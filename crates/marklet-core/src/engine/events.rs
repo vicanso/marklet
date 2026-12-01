@@ -135,6 +135,8 @@ pub struct RunRecord {
     pub workspace_name: String,
     pub workflow_name: String,
     pub source: String,
+    #[serde(default)]
+    pub parent_trace_id: Option<String>,
     pub status: RunStatus,
     pub input_json: Value,
     pub final_output: Option<String>,

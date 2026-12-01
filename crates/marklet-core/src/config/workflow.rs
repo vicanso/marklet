@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ pub enum StepType {
     Tool,
     Llm,
     Branch,
+    Workflow,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +24,18 @@ pub struct StepDefinition {
     pub step_type: StepType,
     #[serde(default)]
     pub tool: Option<String>,
+    #[serde(default)]
+    pub workflow: Option<String>,
+    #[serde(default)]
+    pub workflow_on: Option<String>,
+    #[serde(default)]
+    pub workflow_cases: BTreeMap<String, String>,
+    #[serde(default)]
+    pub foreach: Option<String>,
+    #[serde(default)]
+    pub item_var: Option<String>,
+    #[serde(default)]
+    pub checkpoint_key: Option<String>,
     #[serde(default)]
     pub args: BTreeMap<String, Value>,
     #[serde(default)]
@@ -36,6 +50,12 @@ pub struct StepDefinition {
     pub cases: BTreeMap<String, String>,
     #[serde(default)]
     pub next: Option<String>,
+    #[serde(default)]
+    pub max_visits: Option<usize>,
+    #[serde(default)]
+    pub on_limit: Option<String>,
+    #[serde(default)]
+    pub set_state: BTreeMap<String, Value>,
     #[serde(default)]
     pub terminal: bool,
     #[serde(default)]
@@ -54,6 +74,10 @@ pub struct WorkflowFrontmatter {
     pub max_tool_steps: usize,
     #[serde(default = "default_max_workflow_steps")]
     pub max_workflow_steps: usize,
+    #[serde(default = "default_max_depth")]
+    pub max_depth: usize,
+    #[serde(default = "default_max_context_chars")]
+    pub max_context_chars: usize,
     #[serde(default)]
     pub schedule: Option<WorkflowScheduleInput>,
     #[serde(default)]
@@ -70,6 +94,14 @@ fn default_max_workflow_steps() -> usize {
     50
 }
 
+fn default_max_depth() -> usize {
+    6
+}
+
+fn default_max_context_chars() -> usize {
+    32_000
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptSection {
     pub step_id: String,
@@ -84,6 +116,10 @@ pub struct ParsedWorkflow {
     pub model: String,
     pub max_tool_steps: usize,
     pub max_workflow_steps: usize,
+    #[serde(default = "default_max_depth")]
+    pub max_depth: usize,
+    #[serde(default = "default_max_context_chars")]
+    pub max_context_chars: usize,
     #[serde(default)]
     pub schedule: Option<NormalizedSchedule>,
     #[serde(default)]
@@ -240,6 +276,8 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         model: fm.model,
         max_tool_steps: fm.max_tool_steps,
         max_workflow_steps: fm.max_workflow_steps,
+        max_depth: fm.max_depth,
+        max_context_chars: fm.max_context_chars,
         schedule,
         schedule_error,
         input_schema: fm.input_schema,
@@ -256,10 +294,28 @@ pub fn validate_workflow(
     registered_tools: Option<&HashSet<String>>,
     registered_models: Option<&HashSet<String>>,
 ) -> Vec<WorkflowDiagnostic> {
+    validate_workflow_with_workflows(wf, registered_tools, registered_models, None)
+}
+
+pub fn validate_workflow_with_workflows(
+    wf: &ParsedWorkflow,
+    registered_tools: Option<&HashSet<String>>,
+    registered_models: Option<&HashSet<String>>,
+    available_workflows: Option<&HashSet<String>>,
+) -> Vec<WorkflowDiagnostic> {
     let mut diags = Vec::new();
 
     if wf.name.trim().is_empty() {
         diags.push(diag(1, DiagnosticSeverity::Error, "EMPTY_NAME", "Workflow `name` cannot be empty"));
+    }
+
+    if wf.max_depth == 0 {
+        diags.push(diag(
+            2,
+            DiagnosticSeverity::Error,
+            "INVALID_MAX_DEPTH",
+            "Workflow `max_depth` must be at least 1",
+        ));
     }
 
     if let Some(err) = &wf.schedule_error {
@@ -332,6 +388,39 @@ pub fn validate_workflow(
                     "UNKNOWN_NEXT_STEP",
                     format!("Step `{}` references missing `next` target `{next_id}`", step.id),
                 ));
+            }
+        }
+
+        if let Some(0) = step.max_visits {
+            diags.push(diag(
+                line,
+                DiagnosticSeverity::Error,
+                "INVALID_MAX_VISITS",
+                format!("Step `{}` `max_visits` must be at least 1", step.id),
+            ));
+        }
+
+        if let Some(limit_target) = &step.on_limit {
+            if step.max_visits.is_none() {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Error,
+                    "ON_LIMIT_WITHOUT_MAX_VISITS",
+                    format!("Step `{}` specifies `on_limit` without `max_visits`", step.id),
+                ));
+            }
+            if !step_index.contains_key(limit_target) {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Error,
+                    "UNKNOWN_ON_LIMIT_TARGET",
+                    format!(
+                        "Step `{}` `on_limit` targets missing step `{limit_target}`",
+                        step.id
+                    ),
+                ));
+            } else {
+                branch_targets.insert(limit_target.clone());
             }
         }
 
@@ -449,6 +538,101 @@ pub fn validate_workflow(
                             ));
                         } else {
                             branch_targets.insert(target_id.clone());
+                        }
+                    }
+                }
+            }
+            StepType::Workflow => {
+                let static_wf = step
+                    .workflow
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let dynamic_on = step
+                    .workflow_on
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let has_cases = !step.workflow_cases.is_empty();
+
+                if static_wf.is_none() && dynamic_on.is_none() && !has_cases {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "MISSING_WORKFLOW_TARGET",
+                        format!(
+                            "Workflow step `{}` must specify `workflow` or `workflow_on` + `workflow_cases`",
+                            step.id
+                        ),
+                    ));
+                } else if static_wf.is_some() && (dynamic_on.is_some() || has_cases) {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "AMBIGUOUS_WORKFLOW_TARGET",
+                        format!(
+                            "Workflow step `{}` cannot combine static `workflow` with `workflow_on`/`workflow_cases`",
+                            step.id
+                        ),
+                    ));
+                } else if let Some(wf_target) = static_wf {
+                    if !wf_target.contains("{{") {
+                        if let Some(avail) = available_workflows {
+                            if !avail.contains(wf_target) {
+                                diags.push(diag(
+                                    line,
+                                    DiagnosticSeverity::Error,
+                                    "UNKNOWN_WORKFLOW",
+                                    format!(
+                                        "Step `{}` references unregistered sub-workflow `{wf_target}`",
+                                        step.id
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    if dynamic_on.is_none() {
+                        diags.push(diag(
+                            line,
+                            DiagnosticSeverity::Error,
+                            "MISSING_WORKFLOW_ON",
+                            format!("Workflow step `{}` must specify `workflow_on` expression", step.id),
+                        ));
+                    }
+                    if !has_cases {
+                        diags.push(diag(
+                            line,
+                            DiagnosticSeverity::Error,
+                            "EMPTY_WORKFLOW_CASES",
+                            format!("Workflow step `{}` must define `workflow_cases`", step.id),
+                        ));
+                    } else {
+                        if !step.workflow_cases.contains_key("default") {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Warning,
+                                "MISSING_WORKFLOW_DEFAULT",
+                                format!(
+                                    "Workflow step `{}` has no `default` case in `workflow_cases`; unmatched values will fail at runtime",
+                                    step.id
+                                ),
+                            ));
+                        }
+                        if let Some(avail) = available_workflows {
+                            for (case_key, target_wf) in &step.workflow_cases {
+                                if !target_wf.contains("{{") && !avail.contains(target_wf) {
+                                    diags.push(diag(
+                                        line,
+                                        DiagnosticSeverity::Error,
+                                        "UNKNOWN_WORKFLOW",
+                                        format!(
+                                            "Workflow step `{}` case `{case_key}` references unregistered sub-workflow `{target_wf}`",
+                                            step.id
+                                        ),
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -586,15 +770,24 @@ pub fn infer_input_fields(wf: &ParsedWorkflow) -> Vec<InferredInputField> {
 
     let mut names = HashSet::new();
     for step in &wf.steps {
-        for v in step.args.values() {
+        for v in step.args.values().chain(step.set_state.values()) {
             if let Some(s) = v.as_str() {
                 names.extend(extract_input_fields_from_str(s));
             } else {
                 names.extend(extract_input_fields_from_str(&v.to_string()));
             }
         }
-        if let Some(on) = &step.on {
-            names.extend(extract_input_fields_from_str(on));
+        for expr in [
+            step.on.as_deref(),
+            step.workflow.as_deref(),
+            step.workflow_on.as_deref(),
+            step.foreach.as_deref(),
+            step.checkpoint_key.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            names.extend(extract_input_fields_from_str(expr));
         }
     }
     for section in wf.prompts.values() {
@@ -615,6 +808,30 @@ pub fn infer_input_fields(wf: &ParsedWorkflow) -> Vec<InferredInputField> {
             enum_values: Vec::new(),
         })
         .collect()
+}
+
+pub fn collect_workspace_workflow_names(wf_dir: &Path) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Ok(entries) = std::fs::read_dir(wf_dir) else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            names.insert(stem.to_string());
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = parse_workflow_markdown(&raw) {
+                if !parsed.name.trim().is_empty() {
+                    names.insert(parsed.name);
+                }
+            }
+        }
+    }
+    names
 }
 
 fn diag(line: u32, severity: DiagnosticSeverity, code: &str, message: impl Into<String>) -> WorkflowDiagnostic {

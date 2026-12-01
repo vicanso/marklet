@@ -52,6 +52,7 @@ const workflows = signal<WorkflowSummary[]>([]);
 const selectedWorkflowName = signal<string | null>(null);
 const workflowDetail = signal<WorkflowDetail | null>(null);
 const workflowDraft = signal<string>("");
+let workflowDraftRevision = 0;
 const workflowLiveTraceId = signal<string | null>(null);
 const workflowLiveDetail = signal<RunDetail | null>(null);
 
@@ -195,6 +196,7 @@ export function setGroupBySession(next: boolean) {
 }
 
 export function setWorkflowDraft(content: string) {
+  workflowDraftRevision += 1;
   workflowDraft.set(content);
 }
 
@@ -432,11 +434,20 @@ export async function refreshWorkflows(workspaceId: string = activeWorkspaceId()
 }
 
 export async function openWorkflow(name: string, workspaceId: string = activeWorkspaceId()) {
+  const switchingWorkflow =
+    selectedWorkflowName() !== name || activeWorkspaceId() !== workspaceId;
+  const draftRevAtStart = workflowDraftRevision;
   selectedWorkflowName.set(name);
   const res = await apiJson<{ workflow: WorkflowDetail }>(
     "GET",
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/workflows/${encodeURIComponent(name)}`,
   );
+  if (selectedWorkflowName() !== name || activeWorkspaceId() !== workspaceId) {
+    return;
+  }
+  if (!switchingWorkflow && workflowDraftRevision !== draftRevAtStart) {
+    return;
+  }
   workflowDetail.set(res.workflow);
   workflowDraft.set(res.workflow.raw_markdown);
 }

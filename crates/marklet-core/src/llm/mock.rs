@@ -209,10 +209,71 @@ async fn stream_chunks(text: &str, stream_tx: Option<&tokio::sync::mpsc::Unbound
     }
 }
 
+fn extract_focus_slice(prompt: &str) -> String {
+    for marker in [
+        "问题内容：",
+        "问题内容:",
+        "用户问题：",
+        "用户问题:",
+        "用户提问：",
+        "用户提问:",
+        "故障描述：",
+        "故障描述:",
+    ] {
+        if let Some((_, rest)) = prompt.split_once(marker) {
+            let line = rest.lines().next().unwrap_or(rest).trim();
+            if !line.is_empty() {
+                return line.to_string();
+            }
+        }
+    }
+    prompt.to_string()
+}
+
 fn synthesize_structured_json(prompt: &str, schema: &Value) -> String {
     let lower = prompt.to_ascii_lowercase();
+    let focus = extract_focus_slice(prompt);
+    let focus_lower = focus.to_ascii_lowercase();
     if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
         if props.contains_key("intent") {
+            let enum_vals: Vec<&str> = props["intent"]
+                .get("enum")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            if enum_vals.contains(&"req_analysis") || enum_vals.contains(&"jira_query") {
+                let intent = if focus.contains("Jira")
+                    || focus_lower.contains("jira")
+                    || focus.contains("事项")
+                    || focus.contains("工单")
+                    || focus.contains("排期")
+                {
+                    "jira_query"
+                } else if focus.contains("报错")
+                    || focus.contains("日志")
+                    || focus.contains("排查")
+                    || focus.contains("异常")
+                    || focus.contains("超时")
+                    || focus_lower.contains("error")
+                {
+                    "issue_triage"
+                } else {
+                    "req_analysis"
+                };
+                let need_diagram = focus.contains("流程图")
+                    || focus.contains("时序图")
+                    || focus.contains("画图")
+                    || focus_lower.contains("diagram")
+                    || focus_lower.contains("mermaid");
+                return json!({
+                    "intent": intent,
+                    "need_diagram": need_diagram,
+                    "confidence": 0.94,
+                    "reason": format!("Classified question intent as `{intent}` (need_diagram={need_diagram})")
+                })
+                .to_string();
+            }
+
             let intent = if prompt.contains("退款")
                 || prompt.contains("退货")
                 || prompt.contains("异响")
@@ -253,6 +314,55 @@ fn synthesize_structured_json(prompt: &str, schema: &Value) -> String {
             })
             .to_string();
         }
+        if props.contains_key("satisfied") {
+            let has_second_round = prompt.contains("#2]")
+                || prompt.contains("[query_jira #1]")
+                || prompt.contains("[query_logs #1]")
+                || prompt.contains("[fetch_jira #1]")
+                || prompt.contains("已充足");
+            let satisfied = if prompt.contains("FORCE_UNSATISFIED") {
+                false
+            } else {
+                has_second_round
+            };
+            let need_diagram = focus.contains("流程图")
+                || focus.contains("时序图")
+                || focus.contains("画图")
+                || focus_lower.contains("diagram")
+                || focus_lower.contains("mermaid");
+            let next_query = if satisfied {
+                ""
+            } else {
+                "workflow_engine"
+            };
+            let missing_info = if satisfied {
+                ""
+            } else {
+                "Need deeper implementation references from workflow/engine modules"
+            };
+            let mut obj = serde_json::Map::new();
+            obj.insert("satisfied".to_string(), json!(satisfied));
+            if props.contains_key("need_diagram") {
+                obj.insert("need_diagram".to_string(), json!(need_diagram));
+            }
+            if props.contains_key("next_query") {
+                obj.insert("next_query".to_string(), json!(next_query));
+            }
+            if props.contains_key("missing_info") {
+                obj.insert("missing_info".to_string(), json!(missing_info));
+            }
+            if props.contains_key("summary") {
+                obj.insert(
+                    "summary".to_string(),
+                    json!(if satisfied {
+                        "Collected enough evidence to synthesize final answer."
+                    } else {
+                        "Need one more evidence-gathering iteration."
+                    }),
+                );
+            }
+            return Value::Object(obj).to_string();
+        }
 
         // Generic JSON schema synthesizer
         let mut obj = serde_json::Map::new();
@@ -270,7 +380,12 @@ fn synthesize_structured_json(prompt: &str, schema: &Value) -> String {
                     obj.insert(k.clone(), json!(1));
                 }
                 "boolean" => {
-                    obj.insert(k.clone(), json!(true));
+                    let b = if k == "need_diagram" {
+                        prompt.contains("流程图") || lower.contains("diagram") || lower.contains("mermaid")
+                    } else {
+                        true
+                    };
+                    obj.insert(k.clone(), json!(b));
                 }
                 "array" => {
                     obj.insert(k.clone(), json!([]));
@@ -289,6 +404,7 @@ fn synthesize_structured_json(prompt: &str, schema: &Value) -> String {
 }
 
 fn synthesize_final_reply(prompt: &str, tool_messages: &[&str]) -> String {
+    let lower = prompt.to_ascii_lowercase();
     let denied = tool_messages
         .iter()
         .find(|m| m.contains("APPROVAL_DENIED"));
@@ -342,8 +458,28 @@ fn synthesize_final_reply(prompt: &str, tool_messages: &[&str]) -> String {
         );
     }
 
+    if prompt.contains("diagram_generator")
+        || prompt.contains("输出标准 Mermaid 流程图")
+    {
+        return "```mermaid\nflowchart TD\n  A[接收提问] --> B[检索代码实现]\n  B --> C{证据是否充分}\n  C -- 否 --> B\n  C -- 是 --> D[输出业务需求说明与流程图]\n```".to_string();
+    }
+
+    if prompt.contains("loop_budget=true")
+        || prompt.contains("budget_exhausted=true")
+    {
+        return "### 阶段性结论（已达 Loop Budget 上限）\n\n已基于当前已收集的 Evidence Log 汇总阶段性排查/分析结果；若仍存在待补充的外部信息，请补充单号或日志范围后继续核验。".to_string();
+    }
+
+    if prompt.contains("generate_diagram") || prompt.contains("```mermaid") {
+        return "### 需求业务分析\n\n已基于多轮代码检索上下文整理业务流程与模块职责，并附带生成流程图：\n\n```mermaid\nflowchart TD\n  S[入口触发] --> R[意图识别]\n  R --> Q[代码检索 Loop]\n  Q --> D[生成流程图并交付]\n```".to_string();
+    }
+
     if prompt.contains("正常范围内") || prompt.contains("healthy") {
         return "### 服务健康检查确认\n\n当前核心指标（CPU、内存、P99 延迟与错误率）均处于正常基线范围内，无需执行重启或扩缩容操作。".to_string();
+    }
+
+    if lower.contains("jira") || prompt.contains("query_jira") {
+        return "### Jira / Team 事项汇总\n\n已检索关联工单状态与负责人排期，当前交付风险可控。".to_string();
     }
 
     "### 处理完成\n\n已根据当前上下文信息为您完成核验与答复。如需执行进一步操作，请补充具体订单号或参数信息。".to_string()

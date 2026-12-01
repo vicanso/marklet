@@ -19,6 +19,12 @@ pub struct RunContext {
     #[serde(default)]
     pub context_entries: Vec<String>,
     #[serde(default)]
+    pub state: serde_json::Map<String, Value>,
+    #[serde(default)]
+    pub item: Option<(String, Value)>,
+    #[serde(default)]
+    pub item_index: Option<usize>,
+    #[serde(default)]
     pub step_visits: BTreeMap<String, usize>,
     #[serde(default)]
     pub executed_steps: usize,
@@ -34,6 +40,32 @@ pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
     let trimmed = path.trim();
     if trimmed == "context" {
         return Some(Value::String(ctx.context_entries.join("\n\n")));
+    }
+    if trimmed == "state" {
+        return Some(Value::Object(ctx.state.clone()));
+    }
+    if let Some(rest) = trimmed.strip_prefix("state.") {
+        let mut parts = rest.splitn(2, '.');
+        let key = parts.next()?;
+        let val = ctx.state.get(key)?;
+        return match parts.next() {
+            None => Some(val.clone()),
+            Some(sub) => navigate_json(val, sub),
+        };
+    }
+    if trimmed == "item_index" {
+        return ctx.item_index.map(|i| Value::Number(i.into()));
+    }
+    if let Some((var_name, val)) = &ctx.item {
+        if trimmed == var_name {
+            return Some(val.clone());
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix(var_name.as_str())
+            .and_then(|s| s.strip_prefix('.'))
+        {
+            return navigate_json(val, rest);
+        }
     }
     if trimmed == "loop.step_count" {
         return Some(Value::Number(ctx.executed_steps.into()));

@@ -5,7 +5,7 @@ export function WL<T>(en: T, zh: T): T {
   return currentLang() === "zh" ? zh : en;
 }
 
-export function stepTypeLabel(type: "llm" | "tool" | "branch"): string {
+export function stepTypeLabel(type: "llm" | "tool" | "branch" | "workflow"): string {
   switch (type) {
     case "llm":
       return L("LLM", "模型推理");
@@ -13,6 +13,8 @@ export function stepTypeLabel(type: "llm" | "tool" | "branch"): string {
       return L("Tool", "工具调用");
     case "branch":
       return L("Branch", "条件分支");
+    case "workflow":
+      return L("Sub-workflow", "子工作流");
   }
 }
 

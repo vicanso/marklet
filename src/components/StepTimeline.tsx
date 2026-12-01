@@ -276,7 +276,13 @@ export function WorkflowGraphList(props: { steps: StepDefinition[] }) {
             }}
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Badge size="sm" label={st().type} variant={st().type === "branch" ? "info" : "neutral"} />
+              <Badge
+                size="sm"
+                label={st().type}
+                variant={
+                  st().type === "branch" ? "info" : st().type === "workflow" ? "accent" : "neutral"
+                }
+              />
               <Text style={{ fontFamily: mono, fontSize: 13.5, fontWeight: "500", color: colors.text }}>
                 {st().id}
               </Text>
@@ -284,6 +290,20 @@ export function WorkflowGraphList(props: { steps: StepDefinition[] }) {
                 <Text style={{ fontFamily: mono, fontSize: 12.5, color: colors.muted }}>
                   {`→ ${st().tool}`}
                 </Text>
+              </If>
+              <If when={st().type === "workflow" && Boolean(st().workflow)}>
+                <Text style={{ fontFamily: mono, fontSize: 12.5, color: colors.muted }}>
+                  {`⇒ ${st().workflow}`}
+                </Text>
+              </If>
+              <If when={Boolean(st().foreach)}>
+                <Badge size="sm" label={L("Fan-out", "批量")} variant="info" />
+              </If>
+              <If when={Boolean(st().checkpoint_key)}>
+                <Badge size="sm" label={L("checkpoint", "防重")} variant="neutral" />
+              </If>
+              <If when={typeof st().max_visits === "number"}>
+                <Badge size="sm" label={`≤${String(st().max_visits)}`} variant="neutral" />
               </If>
               <View style={{ flex: 1 }} />
               <If when={Boolean(st().append_context)}>

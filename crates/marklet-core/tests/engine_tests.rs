@@ -228,6 +228,8 @@ async fn end_to_end_workflow_with_mcp_approval_and_jsonl() {
         events_tx,
         approval_timeout_ms: 10_000,
         cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
     })
     .await
     .expect("run completes");
@@ -329,6 +331,8 @@ async fn approval_rejected_in_llm_loop_returns_graceful_reply() {
         events_tx,
         approval_timeout_ms: 10_000,
         cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
     })
     .await
     .expect("run finishes gracefully");
@@ -429,6 +433,8 @@ steps:
         events_tx,
         approval_timeout_ms: 10_000,
         cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
     })
     .await
     .unwrap();
@@ -651,6 +657,8 @@ visits={{loop.visits.classify}} steps={{loop.step_count}}
         events_tx,
         approval_timeout_ms: 10_000,
         cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
     })
     .await
     .unwrap();
@@ -731,4 +739,404 @@ fn multi_protocol_models_and_pricing_yaml_roundtrip() {
       output_per_1m: 5.0
 "#;
     assert!(parse_models_yaml(bad_pricing, "bad.yaml").is_err());
+}
+
+#[tokio::test]
+async fn composable_fanout_checkpoint_state_and_nested_diagram_workflow() {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use marklet_core::config::models::load_models_for_workspace;
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::config::workflow::{collect_workspace_workflow_names, validate_workflow_with_workflows};
+    use serde_json::json;
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("composable-ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("scripts")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+
+    let example_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("examples")
+        .join("composable-qa-workspace");
+
+    // Copy real models.yaml, scripts, and all 6 composable workflows from examples/composable-qa-workspace
+    std::fs::copy(
+        example_root.join("config/models.yaml"),
+        ws_dir.join("config/models.yaml"),
+    )
+    .unwrap();
+    for script in [
+        "extract_questions.sh",
+        "search_code.sh",
+        "query_jira_team.sh",
+        "query_logs.sh",
+        "reply_wecom.sh",
+    ] {
+        let dst = ws_dir.join("scripts").join(script);
+        std::fs::copy(example_root.join("scripts").join(script), &dst).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    for wf_file in [
+        "wecom_qa_watcher.md",
+        "qa_intent_router.md",
+        "req_analysis_loop.md",
+        "diagram_generator.md",
+        "jira_query_loop.md",
+        "issue_triage_loop.md",
+    ] {
+        std::fs::copy(
+            example_root.join("workflows").join(wf_file),
+            ws_dir.join("workflows").join(wf_file),
+        )
+        .unwrap();
+    }
+
+    // Substitute only `capture_wecom_message` with a deterministic snapshot script backed by msgs.json
+    let msgs_file = home.path().join("msgs.json");
+    let capture_mock = ws_dir.join("scripts/capture_mock.sh");
+    std::fs::write(
+        &capture_mock,
+        format!("#!/bin/sh\ncat \"{}\"\n", msgs_file.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&capture_mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let raw_tools = std::fs::read_to_string(example_root.join("config/tools.yaml")).unwrap();
+    let replaced_tools = raw_tools.replace(
+        "command: capture-wecom-message",
+        "command: ./scripts/capture_mock.sh",
+    );
+    std::fs::write(ws_dir.join("config/tools.yaml"), replaced_tools).unwrap();
+
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let known_workflows = collect_workspace_workflow_names(&ws_dir.join("workflows"));
+    assert_eq!(known_workflows.len(), 6);
+
+    let watcher_raw = std::fs::read_to_string(ws_dir.join("workflows/wecom_qa_watcher.md")).unwrap();
+    let watcher_wf = parse_workflow_markdown(&watcher_raw).unwrap();
+    let tool_names: std::collections::HashSet<String> =
+        tools_file.tools.iter().map(|t| t.name.clone()).collect();
+    let model_names: std::collections::HashSet<String> = models.keys().cloned().collect();
+    let diags = validate_workflow_with_workflows(
+        &watcher_wf,
+        Some(&tool_names),
+        Some(&model_names),
+        Some(&known_workflows),
+    );
+    assert!(
+        diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
+        "unexpected watcher diagnostics: {diags:?}"
+    );
+
+    let store = Arc::new(TursoStore::open(&home.path().join("marklet.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_composable_test".to_string(),
+        name: "composable-test".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
+
+    let (events_tx, _) = tokio::sync::broadcast::channel(128);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let mut events_rx = events_tx.subscribe();
+    let broker_bg = broker.clone();
+    let approver_task = tokio::spawn(async move {
+        let mut approved_count = 0usize;
+        while let Ok(ev) = events_rx.recv().await {
+            if let RunEvent::ApprovalRequested { approval } = ev {
+                let _ = broker_bg
+                    .decide(
+                        &approval.approval_id,
+                        ApprovalDecision {
+                            approved: true,
+                            reason: Some("test auto-approved".to_string()),
+                            decided_by: "test-reviewer".to_string(),
+                        },
+                    )
+                    .await;
+                approved_count += 1;
+            }
+        }
+        approved_count
+    });
+
+    // Run 1: 0 triggered messages -> Fan-out short-circuits with zero LLM/sub-workflow cost.
+    std::fs::write(
+        &msgs_file,
+        r#"[{"id":"m0","sender":"alice","content":"大家早安，今天发布会几点？","timestamp":"09:50"}]"#,
+    )
+    .unwrap();
+
+    let run1 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_watch_1".to_string(),
+        session_id: "sess_watch_1".to_string(),
+        workspace: ws.clone(),
+        workflow: watcher_wf.clone(),
+        input: json!({
+            "group": "客服-智能答疑群",
+            "repo_path": PathBuf::from(env!("CARGO_MANIFEST_DIR")).display().to_string()
+        }),
+        source: "test".to_string(),
+        models: models.clone(),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run1.status, RunStatus::Completed);
+    let runs_after_empty = store.list_runs(Some(&ws.id), None, None, 100).await.unwrap();
+    assert_eq!(runs_after_empty.len(), 1);
+
+    // Run 2: 2 triggered messages -> dynamic router + 4-level diagram sub-workflow + approval gate.
+    std::fs::write(
+        &msgs_file,
+        serde_json::to_string(&json!([
+            {"id":"m0","sender":"alice","content":"大家早安","timestamp":"09:50"},
+            {"id":"m1","sender":"bob","content":"/ask 帮我分析订单退款业务流程并画流程图","timestamp":"10:01"},
+            {"id":"m2","sender":"carol","content":"/ask 查一下订单服务 Jira 事项进度","timestamp":"10:02"}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let run2 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_watch_2".to_string(),
+        session_id: "sess_watch_2".to_string(),
+        workspace: ws.clone(),
+        workflow: watcher_wf.clone(),
+        input: json!({
+            "group": "客服-智能答疑群",
+            "repo_path": PathBuf::from(env!("CARGO_MANIFEST_DIR")).display().to_string()
+        }),
+        source: "test".to_string(),
+        models: models.clone(),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 10000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run2.status, RunStatus::Completed, "run2 error: {:?}", run2.error);
+    let detail2 = store.get_run_detail("trace_watch_2").await.unwrap().unwrap();
+    let dispatch2 = detail2.steps.iter().find(|s| s.step_id == "dispatch_questions").unwrap();
+    let dispatch2_json = dispatch2.output_json.as_ref().unwrap();
+    assert_eq!(dispatch2_json["processed"], 2);
+    assert_eq!(dispatch2_json["skipped"], 0);
+    assert_eq!(dispatch2_json["failed"], 0);
+
+    let runs_after_two = store.list_runs(Some(&ws.id), None, None, 100).await.unwrap();
+    // 1 (run1) + 1 watcher (run2) + 2 router + 1 req_analysis + 1 diagram + 1 jira_query = 7 runs
+    assert_eq!(runs_after_two.len(), 7, "runs: {runs_after_two:?}");
+    let router_children: Vec<_> = runs_after_two
+        .iter()
+        .filter(|r| r.parent_trace_id.as_deref() == Some("trace_watch_2"))
+        .collect();
+    assert_eq!(router_children.len(), 2);
+
+    let req_run = runs_after_two
+        .iter()
+        .find(|r| r.workflow_name == "req_analysis_loop")
+        .unwrap();
+    assert!(
+        req_run.final_output.as_deref().unwrap_or("").contains("```mermaid"),
+        "expected mermaid diagram in req_analysis output: {:?}",
+        req_run.final_output
+    );
+    let diagram_run = runs_after_two
+        .iter()
+        .find(|r| r.workflow_name == "diagram_generator")
+        .unwrap();
+    assert_eq!(
+        diagram_run.parent_trace_id.as_deref(),
+        Some(req_run.trace_id.as_str())
+    );
+    let req_detail = store.get_run_detail(&req_run.trace_id).await.unwrap().unwrap();
+    assert_eq!(
+        req_detail
+            .steps
+            .iter()
+            .filter(|s| s.step_id == "search_codebase")
+            .count(),
+        2
+    );
+
+    // Run 3: re-poll exact same snapshot -> Checkpoint skips both items cleanly!
+    let run3 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_watch_3".to_string(),
+        session_id: "sess_watch_3".to_string(),
+        workspace: ws.clone(),
+        workflow: watcher_wf,
+        input: json!({
+            "group": "客服-智能答疑群",
+            "repo_path": PathBuf::from(env!("CARGO_MANIFEST_DIR")).display().to_string()
+        }),
+        source: "test".to_string(),
+        models: BTreeMap::from_iter(models.into_iter()),
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run3.status, RunStatus::Completed);
+    let detail3 = store.get_run_detail("trace_watch_3").await.unwrap().unwrap();
+    let dispatch3 = detail3.steps.iter().find(|s| s.step_id == "dispatch_questions").unwrap();
+    let dispatch3_json = dispatch3.output_json.as_ref().unwrap();
+    assert_eq!(dispatch3_json["processed"], 0);
+    assert_eq!(dispatch3_json["skipped"], 2);
+    assert_eq!(dispatch3_json["failed"], 0);
+
+    let runs_after_dedup = store.list_runs(Some(&ws.id), None, None, 100).await.unwrap();
+    assert_eq!(runs_after_dedup.len(), 8);
+
+    drop(run3);
+    approver_task.abort();
+}
+
+#[tokio::test]
+async fn loop_budget_on_limit_degrades_gracefully_with_partial_answer() {
+    use std::sync::Arc;
+    use marklet_core::config::models::builtin_mock_model;
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use serde_json::json;
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("budget-ws");
+    seed_workspace_files(&ws_dir).unwrap();
+
+    let wf = parse_workflow_markdown(
+        r#"---
+name: loop_budget_test
+model: mock-smart
+max_workflow_steps: 12
+steps:
+  - id: evaluate
+    type: llm
+    max_visits: 2
+    on_limit: partial_reply
+    output_schema:
+      type: object
+      properties:
+        satisfied:
+          type: boolean
+        next_query:
+          type: string
+      required: ["satisfied", "next_query"]
+      additionalProperties: false
+  - id: route
+    type: branch
+    on: "{{steps.evaluate.output.satisfied}}"
+    cases:
+      "true": partial_reply
+      default: evaluate
+  - id: partial_reply
+    type: llm
+    terminal: true
+---
+
+## evaluate
+请评估证据 FORCE_UNSATISFIED 问题：{{input.question}}
+
+## partial_reply
+请总结阶段性结论 [loop_budget={{state.loop_budget_exhausted?}}] 问题：{{input.question}}
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("budget.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_budget".to_string(),
+        name: "budget".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let (events_tx, _) = tokio::sync::broadcast::channel(32);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let mut models = std::collections::BTreeMap::new();
+    models.insert("mock-smart".to_string(), builtin_mock_model());
+
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_budget_1".to_string(),
+        session_id: "sess_budget_1".to_string(),
+        workspace: ws,
+        workflow: wf,
+        input: json!({ "question": "为什么一直查不完？" }),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(run.status, RunStatus::Completed, "err: {:?}", run.error);
+    assert!(
+        run.final_output.as_deref().unwrap_or("").contains("Loop Budget"),
+        "final output: {:?}",
+        run.final_output
+    );
+    let detail = store.get_run_detail("trace_budget_1").await.unwrap().unwrap();
+    let eval_visits: Vec<_> = detail
+        .steps
+        .iter()
+        .filter(|s| s.step_id == "evaluate")
+        .collect();
+    assert_eq!(eval_visits.len(), 3);
+    let budget_dec = eval_visits[2].branch_decision.as_ref().unwrap();
+    assert_eq!(budget_dec.matched_case, "on_limit");
+    assert_eq!(budget_dec.target_step_id, "partial_reply");
 }

@@ -1,6 +1,10 @@
 import type { StepDefinition, UnifiedToolInfo } from "../store/types";
 
-export type WorkflowTemplateId = "simple" | "tool_pipeline" | "decision_loop";
+export type WorkflowTemplateId =
+  | "simple"
+  | "tool_pipeline"
+  | "decision_loop"
+  | "composable_loop_router";
 
 export interface BuiltinTemplateDescriptor {
   id: WorkflowTemplateId;
@@ -35,6 +39,14 @@ export const BUILTIN_WORKFLOW_TEMPLATES: readonly BuiltinTemplateDescriptor[] = 
     summaryEn: "Fetch → triage → intent branch → context accumulation → evaluate loop.",
     summaryZh: "数据采集 → 触发判断 → 意图分支 → 上下文累加 → 循环评估骨架。",
     stepCount: 11,
+  },
+  {
+    id: "composable_loop_router",
+    titleEn: "Composable Loop",
+    titleZh: "可组合循环",
+    summaryEn: "Intent classify + Evidence Log + Workflow State + Loop Budget (`max_visits` / `on_limit`).",
+    summaryZh: "意图分流 + Evidence Log + Workflow State + Loop Budget 兜底收口。",
+    stepCount: 5,
   },
 ];
 
@@ -140,6 +152,75 @@ export function buildWorkflowTemplate(opts: {
       "",
       "## analyze",
       "请基于收集到的信息输出清晰答复：",
+      "{{context}}",
+      "",
+    ].join("\n");
+  }
+
+  if (opts.template === "composable_loop_router") {
+    return [
+      "---",
+      `name: ${opts.name}`,
+      "description: 带 Workflow State、Loop Budget 与可复用子工作流扩展位的多轮分析循环",
+      `model: ${model}`,
+      "max_tool_steps: 4",
+      "max_workflow_steps: 24",
+      "max_depth: 6",
+      "steps:",
+      "  - id: gather_evidence",
+      "    type: llm",
+      "    append_context: true",
+      "    max_visits: 3",
+      "    on_limit: synthesize",
+      "    set_state:",
+      '      last_query: "{{input.question}}"',
+      "",
+      "  - id: evaluate",
+      "    type: llm",
+      "    output_schema:",
+      "      type: object",
+      "      properties:",
+      "        satisfied:",
+      "          type: boolean",
+      "        next_query:",
+      "          type: string",
+      "        need_extra:",
+      "          type: boolean",
+      '      required: ["satisfied"]',
+      "      additionalProperties: false",
+      "    set_state:",
+      '      next_query: "{{steps.evaluate.output.next_query?}}"',
+      '      need_extra: "{{steps.evaluate.output.need_extra?}}"',
+      "",
+      "  - id: route_satisfied",
+      "    type: branch",
+      '    on: "{{steps.evaluate.output.satisfied}}"',
+      "    cases:",
+      '      "true": synthesize',
+      "      default: gather_evidence",
+      "",
+      "  - id: synthesize",
+      "    type: llm",
+      "    terminal: true",
+      "---",
+      "",
+      "## gather_evidence",
+      "第 {{loop.visits.gather_evidence}} 轮信息收集。",
+      "- 用户问题：{{input.question}}",
+      "- 补充查询词（如有）：{{state.next_query?}}",
+      "- 累计 Evidence Log：",
+      "{{context}}",
+      "",
+      "## evaluate",
+      "判断已有 Evidence Log 是否足够回答问题；不足则在 `next_query` 给出下一轮补充方向。",
+      "- 用户问题：{{input.question}}",
+      "- 累计 Evidence Log：",
+      "{{context}}",
+      "",
+      "## synthesize",
+      "综合所有 Evidence Log 给出结构化答复（若达到 Loop Budget 请说明已确认事实与仍缺信息）：",
+      "- budget_exhausted={{state.loop_budget_exhausted?}}",
+      "- 用户问题：{{input.question}}",
       "{{context}}",
       "",
     ].join("\n");
@@ -526,9 +607,10 @@ export function buildLoopEvaluateSnippet(existingStepIds: string[]): {
  * Always produces immediately valid step(s) + prompt section(s) with zero broken targets.
  */
 export function createDefaultStep(
-  kind: "llm" | "tool" | "branch",
+  kind: "llm" | "tool" | "branch" | "workflow",
   existingSteps: StepDefinition[],
   tools: UnifiedToolInfo[],
+  workflowNames: string[] = [],
 ): {
   steps: StepDefinition[];
   prompts: Record<string, string>;
@@ -536,6 +618,26 @@ export function createDefaultStep(
 } {
   const existingIds = existingSteps.map((s) => s.id);
   const prevStep = existingSteps[existingSteps.length - 1];
+
+  if (kind === "workflow") {
+    const id = createUniqueStepId("call_subworkflow", existingIds);
+    const defaultTarget = workflowNames[0] ?? "sub_workflow";
+    const args: Record<string, unknown> = prevStep
+      ? { upstream: `{{steps.${prevStep.id}.output}}`, question: "{{input.question}}" }
+      : { question: "{{input.question}}" };
+    return {
+      steps: [
+        {
+          id,
+          type: "workflow",
+          workflow: defaultTarget,
+          args,
+        },
+      ],
+      prompts: {},
+      selectId: id,
+    };
+  }
 
   if (kind === "llm") {
     const id = createUniqueStepId("llm_step", existingIds);

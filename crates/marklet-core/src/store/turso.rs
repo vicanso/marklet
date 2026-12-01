@@ -13,7 +13,7 @@ use crate::engine::events::{
 };
 use crate::llm::TokenUsage;
 
-const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated";
+const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, parent_trace_id";
 const STEP_SELECT_COLS: &str = "id, trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, latency_ms, error, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text";
 const APPROVAL_SELECT_COLS: &str = "approval_id, trace_id, session_id, workspace_id, workflow_name, step_id, tool_name, arguments_json, status, reason, decided_by, created_at, decided_at, expires_at";
 
@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS runs (
     workspace_name TEXT NOT NULL,
     workflow_name TEXT NOT NULL,
     source TEXT NOT NULL,
+    parent_trace_id TEXT,
     status TEXT NOT NULL,
     input_json TEXT NOT NULL,
     final_output TEXT,
@@ -93,6 +94,16 @@ CREATE TABLE IF NOT EXISTS approvals (
     expires_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS workflow_checkpoints (
+    workspace_id TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    checkpoint_key TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, workflow_name, checkpoint_key)
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_ws_wf ON workflow_checkpoints(workspace_id, workflow_name);
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,6 +215,7 @@ impl TursoStore {
         ensure_column(&conn, "runs", "cached_prompt_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "runs", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "runs", "usage_estimated", "INTEGER NOT NULL DEFAULT 0").await?;
+        ensure_column(&conn, "runs", "parent_trace_id", "TEXT").await?;
         ensure_column(&conn, "run_steps", "cached_prompt_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "usage_estimated", "INTEGER NOT NULL DEFAULT 0").await?;
@@ -320,10 +332,11 @@ impl TursoStore {
             Value::from(run.latency_ms as i64),
             Value::from(run.started_at.as_str()),
             Value::from(run.finished_at.as_deref()),
+            Value::from(run.parent_trace_id.as_deref()),
         ];
         conn.execute(
-            "INSERT INTO runs (trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, latency_ms, started_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            "INSERT INTO runs (trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, latency_ms, started_at, finished_at, parent_trace_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             p,
         )
         .await
@@ -1047,6 +1060,61 @@ impl TursoStore {
         )
         .await
     }
+
+    /// Returns `true` if a workflow checkpoint key has already been committed for this workspace + workflow.
+    pub async fn has_checkpoint(
+        &self,
+        workspace_id: &str,
+        workflow_name: &str,
+        checkpoint_key: &str,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().await;
+        let found = query_optional(
+            &conn,
+            "SELECT 1 FROM workflow_checkpoints WHERE workspace_id = ?1 AND workflow_name = ?2 AND checkpoint_key = ?3 LIMIT 1",
+            params![workspace_id, workflow_name, checkpoint_key],
+            |row| row_i64(row, 0),
+        )
+        .await?;
+        Ok(found.is_some())
+    }
+
+    /// Commits a checkpoint key after the corresponding item/sub-workflow succeeds.
+    pub async fn commit_checkpoint(
+        &self,
+        workspace_id: &str,
+        workflow_name: &str,
+        checkpoint_key: &str,
+        trace_id: &str,
+    ) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO workflow_checkpoints (workspace_id, workflow_name, checkpoint_key, trace_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(workspace_id, workflow_name, checkpoint_key) DO UPDATE SET trace_id = excluded.trace_id, created_at = excluded.created_at",
+            params![workspace_id, workflow_name, checkpoint_key, trace_id, now],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Clears committed checkpoints for a workflow (all keys or a single key).
+    pub async fn clear_checkpoints(
+        &self,
+        workspace_id: &str,
+        workflow_name: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "DELETE FROM workflow_checkpoints WHERE workspace_id = ?1 AND workflow_name = ?2",
+            params![workspace_id, workflow_name],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 async fn ensure_column(
@@ -1190,6 +1258,7 @@ fn row_to_run(row: &Row) -> Result<RunRecord, String> {
         workspace_name: row_str(row, 3)?,
         workflow_name: row_str(row, 4)?,
         source: row_str(row, 5)?,
+        parent_trace_id: row_opt_str(row, 19)?,
         status: RunStatus::from_str(&status_str),
         input_json: serde_json::from_str(&input_str).unwrap_or(JsonValue::Null),
         final_output: row_opt_str(row, 8)?,
@@ -1386,6 +1455,7 @@ mod tests {
             workspace_name: "Legacy WS".to_string(),
             workflow_name: "wf_new".to_string(),
             source: "studio".to_string(),
+            parent_trace_id: Some("trc_legacy".to_string()),
             status: RunStatus::Running,
             input_json: serde_json::json!({"q": "hi"}),
             final_output: None,
@@ -1455,5 +1525,15 @@ mod tests {
         assert_eq!(stats.by_model.len(), 1);
         assert_eq!(stats.by_model[0].tokens.cached_prompt_tokens, 80);
         assert_eq!(stats.by_model[0].tokens.reasoning_tokens, 20);
+        assert_eq!(detail.run.parent_trace_id.as_deref(), Some("trc_legacy"));
+
+        assert!(!store.has_checkpoint("ws1", "wf_new", "msg_1").await.unwrap());
+        store
+            .commit_checkpoint("ws1", "wf_new", "msg_1", "trc_granular")
+            .await
+            .unwrap();
+        assert!(store.has_checkpoint("ws1", "wf_new", "msg_1").await.unwrap());
+        store.clear_checkpoints("ws1", "wf_new").await.unwrap();
+        assert!(!store.has_checkpoint("ws1", "wf_new", "msg_1").await.unwrap());
     }
 }

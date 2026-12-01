@@ -28,6 +28,8 @@ export interface EditableWorkflowDoc {
   model: string;
   max_tool_steps: number;
   max_workflow_steps: number;
+  max_depth?: number;
+  max_context_chars?: number;
   schedule: WorkflowScheduleModel | null;
   input_schema: Record<string, unknown> | null;
   steps: StepDefinition[];
@@ -249,6 +251,12 @@ export function parsedToEditableDoc(
     id: st.id,
     type: st.type,
     tool: st.tool ?? undefined,
+    workflow: st.workflow ?? undefined,
+    workflow_on: st.workflow_on ?? undefined,
+    workflow_cases: st.workflow_cases ? { ...st.workflow_cases } : undefined,
+    foreach: st.foreach ?? undefined,
+    item_var: st.item_var ?? undefined,
+    checkpoint_key: st.checkpoint_key ?? undefined,
     args: st.args ? (JSON.parse(JSON.stringify(st.args)) as Record<string, unknown>) : undefined,
     model: st.model ?? undefined,
     temperature: typeof st.temperature === "number" ? st.temperature : undefined,
@@ -260,6 +268,11 @@ export function parsedToEditableDoc(
     on: st.on ?? undefined,
     cases: st.cases ? { ...st.cases } : undefined,
     next: st.next ?? undefined,
+    max_visits: typeof st.max_visits === "number" ? st.max_visits : undefined,
+    on_limit: st.on_limit ?? undefined,
+    set_state: st.set_state
+      ? (JSON.parse(JSON.stringify(st.set_state)) as Record<string, unknown>)
+      : undefined,
     terminal: Boolean(st.terminal),
     append_context: Boolean(st.append_context),
   }));
@@ -271,11 +284,33 @@ export function parsedToEditableDoc(
     max_tool_steps: typeof parsed.max_tool_steps === "number" ? parsed.max_tool_steps : 5,
     max_workflow_steps:
       typeof parsed.max_workflow_steps === "number" ? parsed.max_workflow_steps : 50,
+    max_depth: typeof parsed.max_depth === "number" ? parsed.max_depth : undefined,
+    max_context_chars:
+      typeof parsed.max_context_chars === "number" ? parsed.max_context_chars : undefined,
     schedule,
     input_schema: inputSchema,
     steps,
     prompts,
   };
+}
+
+function serializeStringMapYaml(
+  fieldName: string,
+  map: Record<string, string> | undefined,
+): string[] {
+  const entries = Object.entries(map ?? {}).filter(([k]) => k.length > 0);
+  if (entries.length === 0) {
+    return [`    ${fieldName}: {}`];
+  }
+  const lines = [`    ${fieldName}:`];
+  const ordered = [
+    ...entries.filter(([k]) => k !== "default"),
+    ...entries.filter(([k]) => k === "default"),
+  ];
+  for (const [k, target] of ordered) {
+    lines.push(`      ${formatYamlKey(k)}: ${formatYamlScalar(target)}`);
+  }
+  return lines;
 }
 
 /** Losslessly serialize an `EditableWorkflowDoc` into canonical Marklet Workflow Markdown. */
@@ -296,6 +331,13 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
   const maxWorkflowSteps = Math.max(1, Math.round(doc.max_workflow_steps || 50));
   if (maxWorkflowSteps !== 50) {
     fm.push(`max_workflow_steps: ${maxWorkflowSteps}`);
+  }
+
+  if (typeof doc.max_depth === "number" && doc.max_depth !== 6) {
+    fm.push(`max_depth: ${Math.max(1, Math.round(doc.max_depth))}`);
+  }
+  if (typeof doc.max_context_chars === "number" && doc.max_context_chars !== 32000) {
+    fm.push(`max_context_chars: ${Math.max(1000, Math.round(doc.max_context_chars))}`);
   }
 
   if (doc.schedule && doc.schedule.expression.trim()) {
@@ -369,21 +411,40 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
         if (step.on !== undefined && step.on !== null) {
           fm.push(`    on: ${JSON.stringify(step.on)}`);
         }
-        const cases = step.cases ?? {};
-        const caseEntries = Object.entries(cases).filter(([k]) => k.length > 0);
-        if (caseEntries.length === 0) {
-          fm.push("    cases: {}");
-        } else {
-          fm.push("    cases:");
-          // Emit non-default keys first, then `default` last for readability
-          const sorted = [
-            ...caseEntries.filter(([k]) => k !== "default"),
-            ...caseEntries.filter(([k]) => k === "default"),
-          ];
-          for (const [k, target] of sorted) {
-            fm.push(`      ${formatYamlKey(k)}: ${formatYamlScalar(target)}`);
-          }
+        fm.push(...serializeStringMapYaml("cases", step.cases));
+      } else if (step.type === "workflow") {
+        if (step.workflow && step.workflow.trim()) {
+          fm.push(`    workflow: ${formatYamlScalar(step.workflow.trim())}`);
         }
+        if (step.workflow_on !== undefined && step.workflow_on !== null && step.workflow_on.trim()) {
+          fm.push(`    workflow_on: ${JSON.stringify(step.workflow_on)}`);
+        }
+        if (step.workflow_cases && Object.keys(step.workflow_cases).length > 0) {
+          fm.push(...serializeStringMapYaml("workflow_cases", step.workflow_cases));
+        }
+        const args = step.args ?? {};
+        if (Object.keys(args).length > 0) {
+          fm.push(...serializeYamlKeyValue("    ", 4, "args", args));
+        }
+      }
+
+      if (step.foreach && step.foreach.trim()) {
+        fm.push(`    foreach: ${JSON.stringify(step.foreach.trim())}`);
+      }
+      if (step.item_var && step.item_var.trim() && step.item_var.trim() !== "item") {
+        fm.push(`    item_var: ${formatYamlScalar(step.item_var.trim())}`);
+      }
+      if (step.checkpoint_key && step.checkpoint_key.trim()) {
+        fm.push(`    checkpoint_key: ${JSON.stringify(step.checkpoint_key.trim())}`);
+      }
+      if (typeof step.max_visits === "number" && step.max_visits >= 1) {
+        fm.push(`    max_visits: ${Math.round(step.max_visits)}`);
+      }
+      if (step.on_limit && step.on_limit.trim()) {
+        fm.push(`    on_limit: ${formatYamlScalar(step.on_limit.trim())}`);
+      }
+      if (step.set_state && Object.keys(step.set_state).length > 0) {
+        fm.push(...serializeYamlKeyValue("    ", 4, "set_state", step.set_state));
       }
 
       if (step.append_context) {
@@ -529,8 +590,17 @@ export function scanInputVariables(doc: EditableWorkflowDoc): string[] {
 
   for (const step of doc.steps) {
     if (step.on) scanStr(step.on);
+    if (step.workflow) scanStr(step.workflow);
+    if (step.workflow_on) scanStr(step.workflow_on);
+    if (step.foreach) scanStr(step.foreach);
+    if (step.checkpoint_key) scanStr(step.checkpoint_key);
     if (step.args) {
       for (const val of Object.values(step.args)) {
+        scanStr(typeof val === "string" ? val : JSON.stringify(val));
+      }
+    }
+    if (step.set_state) {
+      for (const val of Object.values(step.set_state)) {
         scanStr(typeof val === "string" ? val : JSON.stringify(val));
       }
     }

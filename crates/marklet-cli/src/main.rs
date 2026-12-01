@@ -8,7 +8,10 @@ use futures::StreamExt;
 use marklet_core::config::models::load_models_for_workspace;
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::tools::load_tools_file;
-use marklet_core::config::workflow::{parse_workflow_markdown, validate_workflow, DiagnosticSeverity};
+use marklet_core::config::workflow::{
+    collect_workspace_workflow_names, parse_workflow_markdown, validate_workflow_with_workflows,
+    DiagnosticSeverity,
+};
 use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
 use marklet_core::engine::events::{RunEvent, RunStatus};
 use marklet_core::engine::runner::{execute_workflow_run, ExecuteRunParams};
@@ -571,6 +574,8 @@ async fn run_offline_direct(
         events_tx,
         approval_timeout_ms: 300_000,
         cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
     })
     .await?;
 
@@ -629,6 +634,7 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
     let reg_models: HashSet<String> = models.keys().cloned().collect();
 
     let wf_dir = ws_dir.join("workflows");
+    let avail_wfs = collect_workspace_workflow_names(&wf_dir);
     let mut total_errors = 0usize;
     let entries = std::fs::read_dir(&wf_dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
@@ -639,7 +645,12 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
         let raw = std::fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
         match parse_workflow_markdown(&raw) {
             Ok(wf) => {
-                let diags = validate_workflow(&wf, Some(&reg_tools), Some(&reg_models));
+                let diags = validate_workflow_with_workflows(
+                    &wf,
+                    Some(&reg_tools),
+                    Some(&reg_models),
+                    Some(&avail_wfs),
+                );
                 if diags.is_empty() {
                     println!("OK  {name}");
                 } else {

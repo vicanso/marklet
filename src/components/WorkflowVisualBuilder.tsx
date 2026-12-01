@@ -27,6 +27,7 @@ import type {
   StepDefinition,
   UnifiedToolInfo,
   WorkflowDetail,
+  WorkflowSummary,
 } from "../store/types";
 import {
   alpha,
@@ -58,6 +59,7 @@ export interface WorkflowVisualBuilderProps {
   models: ModelConfig[];
   secrets: SecretInfo[];
   tools: UnifiedToolInfo[];
+  workflows?: WorkflowSummary[];
   compact?: boolean;
   onChangeMarkdown: (nextMarkdown: string) => void;
   onSwitchToMarkdown: () => void;
@@ -158,7 +160,9 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
   const outputSchemaDraft = signal("");
   const outputSchemaError = signal<string | null>(null);
   const caseRows = signal<CaseRow[]>([]);
+  const workflowCaseRows = signal<CaseRow[]>([]);
   const newArgKey = signal("");
+  const maxVisitsDraft = signal("");
 
   let lastEmittedMarkdown: string | null = null;
   let lastWorkflowName: string | null = null;
@@ -183,6 +187,8 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
       outputSchemaDraft.set("");
       outputSchemaError.set(null);
       caseRows.set([]);
+      workflowCaseRows.set([]);
+      maxVisitsDraft.set("");
       return;
     }
     stepIdDraft.set(step.id);
@@ -201,6 +207,8 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
     }
     outputSchemaError.set(null);
     caseRows.set(casesToRows(step.cases));
+    workflowCaseRows.set(casesToRows(step.workflow_cases));
+    maxVisitsDraft.set(typeof step.max_visits === "number" ? String(step.max_visits) : "");
     newArgKey.set("");
   };
 
@@ -330,6 +338,7 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
         ...s,
         id: s.id === oldId ? nextId : s.id,
         next: s.next === oldId ? nextId : s.next,
+        on_limit: s.on_limit === oldId ? nextId : s.on_limit,
         cases: updatedCases,
       };
     });
@@ -344,10 +353,13 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
     });
   };
 
-  const handleAddStep = (kind: "llm" | "tool" | "branch") => {
+  const handleAddStep = (kind: "llm" | "tool" | "branch" | "workflow") => {
     const curDoc = doc();
     if (!curDoc) return;
-    const created = createDefaultStep(kind, curDoc.steps, props.tools);
+    const availWfs = (props.workflows ?? [])
+      .map((w) => w.name)
+      .filter((n) => n !== curDoc.name);
+    const created = createDefaultStep(kind, curDoc.steps, props.tools, availWfs);
     const nextDoc: EditableWorkflowDoc = {
       ...curDoc,
       steps: [...curDoc.steps, ...created.steps],
@@ -539,6 +551,21 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
     return (d?.steps ?? [])
       .filter((s) => s.id !== sid)
       .map((s) => ({ value: s.id, title: s.id }));
+  };
+
+  const onLimitOptions = () => [
+    { value: "__none__", title: L("Fail when exhausted", "超限直接失败") },
+    ...branchTargetOptions(),
+  ];
+
+  const workspaceWorkflowOptions = () => {
+    const curName = doc()?.name ?? "";
+    return (props.workflows ?? [])
+      .filter((w) => w.name !== curName)
+      .map((w) => ({
+        value: w.name,
+        title: w.description ? `${w.name} — ${w.description}` : w.name,
+      }));
   };
 
   const toolOptions = () => {
@@ -1298,7 +1325,7 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                   </Text>
                   <Badge size="sm" variant="neutral" label={`${doc()!.steps.length}`} />
                 </View>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
                   <Button
                     size="sm"
                     variant="outline"
@@ -1314,6 +1341,14 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                     label={L("+ Tool", "+ 工具")}
                     testID="wf-add-step-tool"
                     onPress={() => handleAddStep("tool")}
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    icon="workflow"
+                    label={L("+ Subflow", "+ 子流")}
+                    testID="wf-add-step-workflow"
+                    onPress={() => handleAddStep("workflow")}
                   />
                   <Button
                     size="sm"
@@ -1334,6 +1369,11 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                       const s = st();
                       if (s.type === "tool") {
                         return s.tool ? `→ ${s.tool}` : L("(no tool selected)", "（未选择工具）");
+                      }
+                      if (s.type === "workflow") {
+                        if (s.workflow) return `⇒ ${s.workflow}`;
+                        const cnt = Object.keys(s.workflow_cases ?? {}).length;
+                        return L(`${cnt} routes`, `${cnt} 条子流路由`);
                       }
                       if (s.type === "branch") {
                         const cnt = Object.keys(s.cases ?? {}).length;
@@ -1406,7 +1446,13 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                           <Badge
                             size="sm"
                             label={st().type}
-                            variant={st().type === "branch" ? "info" : "neutral"}
+                            variant={
+                              st().type === "branch"
+                                ? "info"
+                                : st().type === "workflow"
+                                  ? "accent"
+                                  : "neutral"
+                            }
                           />
                           <Text
                             style={{
@@ -1585,7 +1631,7 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                         }
                       />
                       <Text style={{ fontSize: 13, color: colors.text }}>
-                        {L("Append output to {{context}}", "输出追加到 {{context}}")}
+                        {L("Append output to Evidence Log", "输出追加到 {{context}}")}
                       </Text>
                     </View>
 
@@ -1602,6 +1648,58 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                         {L("Terminal step (end workflow)", "终止步骤（结束工作流）")}
                       </Text>
                     </View>
+                  </View>
+
+                  {/* Loop Budget Controls */}
+                  <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
+                    <View style={{ flex: 1, minWidth: 160 }}>
+                      <Field
+                        label={L("Loop Budget (max_visits)", "循环上限 (max_visits)")}
+                        description={L("Leave blank for unlimited", "留空则受全局 max_workflow_steps 限制")}
+                      >
+                        <Input
+                          testID="wf-step-max-visits-input"
+                          value={maxVisitsDraft()}
+                          placeholder={L("e.g. 3", "例如 3")}
+                          onChange={(val) => {
+                            maxVisitsDraft.set(val);
+                            const trimmed = val.trim();
+                            if (!trimmed) {
+                              updateSelectedStep((s) => ({
+                                ...s,
+                                max_visits: undefined,
+                                on_limit: undefined,
+                              }));
+                              return;
+                            }
+                            const n = Number.parseInt(trimmed, 10);
+                            if (Number.isFinite(n) && n >= 1) {
+                              updateSelectedStep((s) => ({ ...s, max_visits: n }));
+                            }
+                          }}
+                        />
+                      </Field>
+                    </View>
+                    <If when={typeof selectedStep()!.max_visits === "number"}>
+                      <View style={{ flex: 1, minWidth: 180 }}>
+                        <Field
+                          label={L("On limit fallback (on_limit)", "超限兜底跳转 (on_limit)")}
+                          description={L("Step jumped to when budget exhausted", "达到轮次上限后优雅跳转的目标步骤")}
+                        >
+                          <SelectField
+                            testID="wf-step-on-limit-select"
+                            value={selectedStep()!.on_limit ?? "__none__"}
+                            items={onLimitOptions()}
+                            onChange={(val) =>
+                              updateSelectedStep((s) => ({
+                                ...s,
+                                on_limit: !val || val === "__none__" ? undefined : val,
+                              }))
+                            }
+                          />
+                        </Field>
+                      </View>
+                    </If>
                   </View>
                 </If>
 
@@ -2051,6 +2149,319 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                         </View>
                       );
                     })()}
+                  </View>
+                </If>
+
+                {/* Sub-workflow Step Inspector Body */}
+                <If when={selectedStep()!.type === "workflow"}>
+                  <View style={{ gap: 14 }}>
+                    <Field label={L("Dispatch mode", "调度模式")}>
+                      <Segmented
+                        size="small"
+                        fill
+                        value={
+                          selectedStep()!.workflow_on ||
+                          Object.keys(selectedStep()!.workflow_cases ?? {}).length > 0
+                            ? "dynamic"
+                            : "static"
+                        }
+                        options={[
+                          { value: "static", label: L("Single target", "指定单个子工作流") },
+                          { value: "dynamic", label: L("Dynamic intent map", "按表达式动态路由") },
+                        ]}
+                        onChange={(mode) => {
+                          if (mode === "static") {
+                            workflowCaseRows.set([]);
+                            updateSelectedStep((s) => ({
+                              ...s,
+                              workflow:
+                                s.workflow ??
+                                workspaceWorkflowOptions()[0]?.value ??
+                                "sub_workflow",
+                              workflow_on: undefined,
+                              workflow_cases: undefined,
+                            }));
+                          } else {
+                            const fallbackWf =
+                              workspaceWorkflowOptions()[0]?.value ?? "sub_workflow";
+                            const nextCases =
+                              workflowCaseRows().length > 0
+                                ? workflowCaseRows()
+                                : [
+                                    {
+                                      rowId: nextCaseRowId++,
+                                      key: "default",
+                                      target: fallbackWf,
+                                    },
+                                  ];
+                            workflowCaseRows.set(nextCases);
+                            updateSelectedStep((s) => ({
+                              ...s,
+                              workflow: undefined,
+                              workflow_on: s.workflow_on || "{{input.intent}}",
+                              workflow_cases: rowsToCases(nextCases),
+                            }));
+                          }
+                        }}
+                      />
+                    </Field>
+
+                    <If
+                      when={
+                        !(
+                          selectedStep()!.workflow_on ||
+                          Object.keys(selectedStep()!.workflow_cases ?? {}).length > 0
+                        )
+                      }
+                      else={
+                        <View style={{ gap: 10 }}>
+                          <Field label={L("Dispatch expression (workflow_on)", "路由表达式 (workflow_on)")}>
+                            <Input
+                              value={selectedStep()!.workflow_on ?? ""}
+                              placeholder="{{steps.classify_intent.output.intent}}"
+                              onChange={(val) =>
+                                updateSelectedStep((s) => ({ ...s, workflow_on: val }))
+                              }
+                            />
+                          </Field>
+                          <View style={{ gap: 8 }}>
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                              }}
+                            >
+                              <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
+                                {L("Workflow routes (value → workflow)", "子工作流映射 (匹配值 → 工作流名称)")}
+                              </Text>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                icon="plus"
+                                label={L("Add route", "添加映射")}
+                                onPress={() => {
+                                  const next = [
+                                    ...workflowCaseRows(),
+                                    {
+                                      rowId: nextCaseRowId++,
+                                      key: `intent_${workflowCaseRows().length + 1}`,
+                                      target: workspaceWorkflowOptions()[0]?.value ?? "",
+                                    },
+                                  ];
+                                  workflowCaseRows.set(next);
+                                  updateSelectedStep((s) => ({
+                                    ...s,
+                                    workflow_cases: rowsToCases(next),
+                                  }));
+                                }}
+                              />
+                            </View>
+                            <Each of={workflowCaseRows()} key={(r) => String(r.rowId)}>
+                              {(row) => (
+                                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                                  <View style={{ flex: 1, minWidth: 90 }}>
+                                    <Input
+                                      value={row().key}
+                                      placeholder="default"
+                                      onChange={(val) => {
+                                        const next = workflowCaseRows().map((r) =>
+                                          r.rowId === row().rowId ? { ...r, key: val } : r,
+                                        );
+                                        workflowCaseRows.set(next);
+                                        updateSelectedStep((s) => ({
+                                          ...s,
+                                          workflow_cases: rowsToCases(next),
+                                        }));
+                                      }}
+                                    />
+                                  </View>
+                                  <Text style={{ fontSize: 13, color: colors.faint }}>⇒</Text>
+                                  <View style={{ flex: 1, minWidth: 120 }}>
+                                    <Input
+                                      value={row().target}
+                                      placeholder="target_workflow"
+                                      onChange={(val) => {
+                                        const next = workflowCaseRows().map((r) =>
+                                          r.rowId === row().rowId ? { ...r, target: val } : r,
+                                        );
+                                        workflowCaseRows.set(next);
+                                        updateSelectedStep((s) => ({
+                                          ...s,
+                                          workflow_cases: rowsToCases(next),
+                                        }));
+                                      }}
+                                    />
+                                  </View>
+                                  <IconButton
+                                    icon="trash"
+                                    size="sm"
+                                    label={L("Remove route", "删除映射")}
+                                    onPress={() => {
+                                      const next = workflowCaseRows().filter(
+                                        (r) => r.rowId !== row().rowId,
+                                      );
+                                      workflowCaseRows.set(next);
+                                      updateSelectedStep((s) => ({
+                                        ...s,
+                                        workflow_cases: rowsToCases(next),
+                                      }));
+                                    }}
+                                  />
+                                </View>
+                              )}
+                            </Each>
+                          </View>
+                        </View>
+                      }
+                    >
+                      <Field label={L("Target workflow", "目标子工作流")}>
+                        <Input
+                          testID="wf-step-workflow-input"
+                          value={selectedStep()!.workflow ?? ""}
+                          placeholder="diagram_generator"
+                          onChange={(val) =>
+                            updateSelectedStep((s) => ({ ...s, workflow: val }))
+                          }
+                        />
+                      </Field>
+                      <If when={workspaceWorkflowOptions().length > 0}>
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                          <Each of={workspaceWorkflowOptions()} key={(opt) => opt.value}>
+                            {(opt) => (
+                              <View
+                                role="button"
+                                accessibilityLabel={opt().value}
+                                onPress={() =>
+                                  updateSelectedStep((s) => ({ ...s, workflow: opt().value }))
+                                }
+                                hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
+                                style={{
+                                  height: 24,
+                                  paddingHorizontal: 8,
+                                  justifyContent: "center",
+                                  borderRadius: corner.badge,
+                                  borderCurve: "continuous",
+                                  backgroundColor: alpha(colors.text, fill.rest),
+                                }}
+                              >
+                                <Text style={{ fontFamily: mono, fontSize: 11.5, color: colors.code }}>
+                                  {opt().value}
+                                </Text>
+                              </View>
+                            )}
+                          </Each>
+                        </View>
+                      </If>
+                    </If>
+
+                    {/* Fan-out & Checkpoint */}
+                    <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
+                      <View style={{ flex: 1, minWidth: 160 }}>
+                        <Field label={L("Fan-out array (foreach)", "批量遍历列表 (foreach)")}>
+                          <Input
+                            testID="wf-step-foreach-input"
+                            value={selectedStep()!.foreach ?? ""}
+                            placeholder="{{steps.extract.output.items}}"
+                            onChange={(val) =>
+                              updateSelectedStep((s) => ({
+                                ...s,
+                                foreach: val.trim() ? val : undefined,
+                              }))
+                            }
+                          />
+                        </Field>
+                      </View>
+                      <View style={{ flex: 1, minWidth: 160 }}>
+                        <Field label={L("Checkpoint key (dedup)", "去重键 (checkpoint_key)")}>
+                          <Input
+                            testID="wf-step-checkpoint-input"
+                            value={selectedStep()!.checkpoint_key ?? ""}
+                            placeholder="{{item.dedup_key}}"
+                            onChange={(val) =>
+                              updateSelectedStep((s) => ({
+                                ...s,
+                                checkpoint_key: val.trim() ? val : undefined,
+                              }))
+                            }
+                          />
+                        </Field>
+                      </View>
+                    </View>
+
+                    {/* Sub-workflow Arguments */}
+                    <View style={{ gap: 8 }}>
+                      <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
+                        {L("Child workflow input (args)", "传入子工作流参数 (args)")}
+                      </Text>
+                      <Each of={Object.entries(selectedStep()!.args ?? {})} key={([k]) => k}>
+                        {(pair) => (
+                          <Field label={pair()[0]}>
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                              <View style={{ flex: 1, minWidth: 0 }}>
+                                <Input
+                                  value={(() => {
+                                    const raw = pair()[1];
+                                    return typeof raw === "string" ? raw : JSON.stringify(raw ?? "");
+                                  })()}
+                                  onChange={(val) =>
+                                    updateSelectedStep((s) => ({
+                                      ...s,
+                                      args: { ...(s.args ?? {}), [pair()[0]]: val },
+                                    }))
+                                  }
+                                />
+                              </View>
+                              <IconButton
+                                icon="trash"
+                                size="sm"
+                                label={L("Remove arg", "删除参数")}
+                                onPress={() =>
+                                  updateSelectedStep((s) => {
+                                    const nextArgs = { ...(s.args ?? {}) };
+                                    delete nextArgs[pair()[0]];
+                                    return { ...s, args: nextArgs };
+                                  })
+                                }
+                              />
+                            </View>
+                          </Field>
+                        )}
+                      </Each>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <Input
+                            value={newArgKey()}
+                            placeholder={L("Add input field key…", "添加入参键名…")}
+                            onChange={(val) => newArgKey.set(val)}
+                            onSubmit={() => {
+                              const k = newArgKey().trim();
+                              if (!k) return;
+                              updateSelectedStep((s) => ({
+                                ...s,
+                                args: { ...(s.args ?? {}), [k]: `{{input.${k}}}` },
+                              }));
+                              newArgKey.set("");
+                            }}
+                          />
+                        </View>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          icon="plus"
+                          label={L("Add arg", "添加")}
+                          onPress={() => {
+                            const k = newArgKey().trim();
+                            if (!k) return;
+                            updateSelectedStep((s) => ({
+                              ...s,
+                              args: { ...(s.args ?? {}), [k]: `{{input.${k}}}` },
+                            }));
+                            newArgKey.set("");
+                          }}
+                        />
+                      </View>
+                    </View>
                   </View>
                 </If>
 

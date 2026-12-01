@@ -95,6 +95,7 @@ export interface RunRecord {
   workspace_name: string;
   workflow_name: string;
   source: string;
+  parent_trace_id?: string | null;
   status: RunStatus;
   input_json: unknown;
   final_output?: string | null;
@@ -154,8 +155,14 @@ export interface WorkflowSchedule {
 
 export interface StepDefinition {
   id: string;
-  type: "tool" | "llm" | "branch";
+  type: "tool" | "llm" | "branch" | "workflow";
   tool?: string | null;
+  workflow?: string | null;
+  workflow_on?: string | null;
+  workflow_cases?: Record<string, string>;
+  foreach?: string | null;
+  item_var?: string | null;
+  checkpoint_key?: string | null;
   args?: Record<string, unknown>;
   model?: string | null;
   tools?: string[];
@@ -163,6 +170,9 @@ export interface StepDefinition {
   on?: string | null;
   cases?: Record<string, string>;
   next?: string | null;
+  max_visits?: number | null;
+  on_limit?: string | null;
+  set_state?: Record<string, unknown>;
   terminal?: boolean;
   append_context?: boolean;
   temperature?: number | null;
@@ -179,6 +189,8 @@ export interface ParsedWorkflow {
   model: string;
   max_tool_steps: number;
   max_workflow_steps: number;
+  max_depth?: number;
+  max_context_chars?: number;
   schedule?: WorkflowSchedule | null;
   input_schema?: unknown;
   steps: StepDefinition[];

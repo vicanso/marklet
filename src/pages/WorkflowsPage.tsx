@@ -1090,6 +1090,7 @@ export function WorkflowsPage() {
                     models={getModels()}
                     secrets={getSecrets()}
                     tools={getTools()}
+                    workflows={getWorkflows()}
                     onChangeMarkdown={handleDraftChange}
                     onSwitchToMarkdown={() => viewMode.set("editor")}
                   />
@@ -1115,6 +1116,7 @@ export function WorkflowsPage() {
                         models={getModels()}
                         secrets={getSecrets()}
                         tools={getTools()}
+                        workflows={getWorkflows()}
                         onChangeMarkdown={handleDraftChange}
                         onSwitchToMarkdown={() => viewMode.set("editor")}
                       />
@@ -1416,6 +1418,11 @@ export function WorkflowsPage() {
                   value: "decision_loop",
                   label: L("Decision Loop", "决策循环"),
                   testID: "wf-template-decision_loop",
+                },
+                {
+                  value: "composable_loop_router",
+                  label: L("Composable Loop", "可组合循环"),
+                  testID: "wf-template-composable_loop_router",
                 },
               ]}
               onChange={(v) => {

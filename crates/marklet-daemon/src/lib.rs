@@ -21,8 +21,9 @@ use marklet_core::config::tools::{
     ToolsYamlFile,
 };
 use marklet_core::config::workflow::{
-    infer_input_fields, parse_workflow_markdown, validate_workflow, DiagnosticSeverity,
-    InferredInputField, ParsedWorkflow, WorkflowDiagnostic,
+    collect_workspace_workflow_names, infer_input_fields, parse_workflow_markdown,
+    validate_workflow_with_workflows, DiagnosticSeverity, InferredInputField, ParsedWorkflow,
+    WorkflowDiagnostic,
 };
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::{ApprovalRequestRecord, RunEvent, RunRecord, RunStatus};
@@ -302,6 +303,7 @@ impl DaemonState {
             };
             let reg_tools = rt.registry.registered_names().await;
             let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
+            let avail_wfs = collect_workspace_workflow_names(&wf_dir);
             let Ok(entries) = std::fs::read_dir(&wf_dir) else {
                 continue;
             };
@@ -322,7 +324,12 @@ impl DaemonState {
                 if !sched.enabled {
                     continue;
                 }
-                let diags = validate_workflow(&parsed, Some(&reg_tools), Some(&reg_models));
+                let diags = validate_workflow_with_workflows(
+                    &parsed,
+                    Some(&reg_tools),
+                    Some(&reg_models),
+                    Some(&avail_wfs),
+                );
                 if diags.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
                     continue;
                 }
@@ -600,6 +607,7 @@ impl DaemonState {
         }
         let reg_tools = rt.registry.registered_names().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
+        let avail_wfs = collect_workspace_workflow_names(&wf_dir);
 
         let mut entries: Vec<_> = std::fs::read_dir(&wf_dir)
             .map_err(|e| e.to_string())?
@@ -615,7 +623,12 @@ impl DaemonState {
             let raw = std::fs::read_to_string(entry.path()).unwrap_or_default();
             match parse_workflow_markdown(&raw) {
                 Ok(parsed) => {
-                    let diags = validate_workflow(&parsed, Some(&reg_tools), Some(&reg_models));
+                    let diags = validate_workflow_with_workflows(
+                        &parsed,
+                        Some(&reg_tools),
+                        Some(&reg_models),
+                        Some(&avail_wfs),
+                    );
                     let error_count = diags
                         .iter()
                         .filter(|d| d.severity == DiagnosticSeverity::Error)
@@ -685,9 +698,15 @@ impl DaemonState {
     ) -> WorkflowDetail {
         let reg_tools = rt.registry.registered_names().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
+        let avail_wfs = collect_workspace_workflow_names(&Path::new(&rt.workspace.path).join("workflows"));
         match parse_workflow_markdown(raw) {
             Ok(parsed) => {
-                let diagnostics = validate_workflow(&parsed, Some(&reg_tools), Some(&reg_models));
+                let diagnostics = validate_workflow_with_workflows(
+                    &parsed,
+                    Some(&reg_tools),
+                    Some(&reg_models),
+                    Some(&avail_wfs),
+                );
                 let inputs = infer_input_fields(&parsed);
                 WorkflowDetail {
                     name: parsed.name.clone(),
@@ -1065,6 +1084,7 @@ impl DaemonState {
             workspace_name: rt.workspace.name.clone(),
             workflow_name: workflow.name.clone(),
             source: req.source.clone(),
+            parent_trace_id: None,
             status: RunStatus::Running,
             input_json: rt.redactor.redact_json(&input),
             final_output: None,
@@ -1099,6 +1119,8 @@ impl DaemonState {
             events_tx: self.events_tx.clone(),
             approval_timeout_ms: self.approval_timeout_ms,
             cancel_token: Some(cancel_token),
+            depth: 0,
+            parent_trace_id: None,
         };
 
         state_c.active_runs.fetch_add(1, Ordering::Relaxed);
