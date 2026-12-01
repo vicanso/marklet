@@ -1,0 +1,259 @@
+pub mod bash;
+pub mod http;
+pub mod mcp;
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::RwLock;
+
+use crate::config::secrets::{SecretRedactor, SecretResolver};
+use crate::config::tools::{ToolConfig, ToolType, ToolsYamlFile};
+
+use self::bash::{execute_bash_tool, validate_tool_args, ToolExecOutcome};
+use self::http::execute_http_tool;
+use self::mcp::{McpPool, McpServerStatus};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnifiedToolSource {
+    Bash,
+    Http,
+    Mcp { server: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnifiedToolInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub source: UnifiedToolSource,
+    pub description: String,
+    pub parameters: Value,
+    pub require_approval: bool,
+    pub timeout_ms: u64,
+    pub max_output_chars: usize,
+}
+
+#[derive(Clone)]
+enum ToolHandler {
+    Bash(ToolConfig),
+    Http(ToolConfig),
+    Mcp {
+        server_name: String,
+        tool_name: String,
+        parameters: Value,
+    },
+}
+
+#[derive(Clone)]
+struct RegisteredTool {
+    info: UnifiedToolInfo,
+    handler: ToolHandler,
+}
+
+pub struct ToolRegistry {
+    workspace_dir: RwLock<PathBuf>,
+    tools: RwLock<BTreeMap<String, RegisteredTool>>,
+    mcp_pool: Arc<McpPool>,
+    http_client: reqwest::Client,
+}
+
+impl ToolRegistry {
+    pub fn new(workspace_dir: PathBuf) -> Self {
+        Self {
+            workspace_dir: RwLock::new(workspace_dir),
+            tools: RwLock::new(BTreeMap::new()),
+            mcp_pool: Arc::new(McpPool::new()),
+            http_client: reqwest::Client::new(),
+        }
+    }
+
+    pub fn mcp_pool(&self) -> Arc<McpPool> {
+        self.mcp_pool.clone()
+    }
+
+    pub async fn reload(
+        &self,
+        workspace_dir: &Path,
+        tools_file: &ToolsYamlFile,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) {
+        {
+            let mut ws = self.workspace_dir.write().await;
+            *ws = workspace_dir.to_path_buf();
+        }
+
+        self.mcp_pool
+            .reload_servers(tools_file.mcp_servers.clone(), workspace_dir, resolver, redactor)
+            .await;
+
+        let mut next = BTreeMap::new();
+        for tool in &tools_file.tools {
+            let (source, handler) = match tool.tool_type {
+                ToolType::Bash => (UnifiedToolSource::Bash, ToolHandler::Bash(tool.clone())),
+                ToolType::Http => (UnifiedToolSource::Http, ToolHandler::Http(tool.clone())),
+            };
+            let info = UnifiedToolInfo {
+                name: tool.name.clone(),
+                display_name: tool.display_name.clone(),
+                source,
+                description: tool.description.clone(),
+                parameters: tool.parameters.clone(),
+                require_approval: tool.require_approval,
+                timeout_ms: tool.timeout_ms,
+                max_output_chars: tool.max_output_chars,
+            };
+            next.insert(tool.name.clone(), RegisteredTool { info, handler });
+        }
+
+        for mcp_tool in self.mcp_pool.all_discovered_tools().await {
+            let info = UnifiedToolInfo {
+                name: mcp_tool.qualified_name.clone(),
+                display_name: None,
+                source: UnifiedToolSource::Mcp {
+                    server: mcp_tool.server_name.clone(),
+                },
+                description: mcp_tool.description,
+                parameters: mcp_tool.parameters.clone(),
+                require_approval: mcp_tool.require_approval,
+                timeout_ms: 15_000,
+                max_output_chars: 8_000,
+            };
+            let handler = ToolHandler::Mcp {
+                server_name: mcp_tool.server_name,
+                tool_name: mcp_tool.tool_name,
+                parameters: mcp_tool.parameters,
+            };
+            next.insert(mcp_tool.qualified_name, RegisteredTool { info, handler });
+        }
+
+        let mut guard = self.tools.write().await;
+        *guard = next;
+    }
+
+    pub async fn list_tools(&self) -> Vec<UnifiedToolInfo> {
+        let guard = self.tools.read().await;
+        guard.values().map(|t| t.info.clone()).collect()
+    }
+
+    pub async fn registered_names(&self) -> HashSet<String> {
+        let guard = self.tools.read().await;
+        guard.keys().cloned().collect()
+    }
+
+    pub async fn get_tool_info(&self, name: &str) -> Option<UnifiedToolInfo> {
+        let guard = self.tools.read().await;
+        guard.get(name).map(|t| t.info.clone())
+    }
+
+    pub async fn mcp_statuses(&self) -> Vec<McpServerStatus> {
+        self.mcp_pool.statuses().await
+    }
+
+    pub async fn reconnect_mcp(
+        &self,
+        server_name: &str,
+        tools_file: &ToolsYamlFile,
+        workspace_dir: &Path,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) -> Result<McpServerStatus, String> {
+        let status = self
+            .mcp_pool
+            .reconnect(server_name, resolver, redactor)
+            .await?;
+        // Refresh registered MCP tools in map
+        let mut next = BTreeMap::new();
+        for tool in &tools_file.tools {
+            let (source, handler) = match tool.tool_type {
+                ToolType::Bash => (UnifiedToolSource::Bash, ToolHandler::Bash(tool.clone())),
+                ToolType::Http => (UnifiedToolSource::Http, ToolHandler::Http(tool.clone())),
+            };
+            next.insert(
+                tool.name.clone(),
+                RegisteredTool {
+                    info: UnifiedToolInfo {
+                        name: tool.name.clone(),
+                        display_name: tool.display_name.clone(),
+                        source,
+                        description: tool.description.clone(),
+                        parameters: tool.parameters.clone(),
+                        require_approval: tool.require_approval,
+                        timeout_ms: tool.timeout_ms,
+                        max_output_chars: tool.max_output_chars,
+                    },
+                    handler,
+                },
+            );
+        }
+        for mcp_tool in self.mcp_pool.all_discovered_tools().await {
+            next.insert(
+                mcp_tool.qualified_name.clone(),
+                RegisteredTool {
+                    info: UnifiedToolInfo {
+                        name: mcp_tool.qualified_name.clone(),
+                        display_name: None,
+                        source: UnifiedToolSource::Mcp {
+                            server: mcp_tool.server_name.clone(),
+                        },
+                        description: mcp_tool.description,
+                        parameters: mcp_tool.parameters.clone(),
+                        require_approval: mcp_tool.require_approval,
+                        timeout_ms: 15_000,
+                        max_output_chars: 8_000,
+                    },
+                    handler: ToolHandler::Mcp {
+                        server_name: mcp_tool.server_name,
+                        tool_name: mcp_tool.tool_name,
+                        parameters: mcp_tool.parameters,
+                    },
+                },
+            );
+        }
+        let _ = workspace_dir;
+        let mut guard = self.tools.write().await;
+        *guard = next;
+        Ok(status)
+    }
+
+    pub async fn execute(
+        &self,
+        name: &str,
+        args: &Value,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) -> ToolExecOutcome {
+        let registered = {
+            let guard = self.tools.read().await;
+            guard.get(name).cloned()
+        };
+        let Some(tool) = registered else {
+            return ToolExecOutcome::Error(format!("tool `{name}` is not registered"));
+        };
+        let ws = self.workspace_dir.read().await.clone();
+
+        match tool.handler {
+            ToolHandler::Bash(cfg) => execute_bash_tool(&cfg, args, &ws, resolver, redactor).await,
+            ToolHandler::Http(cfg) => {
+                execute_http_tool(&self.http_client, &cfg, args, resolver, redactor).await
+            }
+            ToolHandler::Mcp {
+                server_name,
+                tool_name,
+                parameters,
+            } => {
+                if let Err(err) = validate_tool_args(&parameters, args) {
+                    return ToolExecOutcome::ValidationError(err);
+                }
+                self.mcp_pool
+                    .call_tool(&server_name, &tool_name, args, resolver, redactor)
+                    .await
+            }
+        }
+    }
+}

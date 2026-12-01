@@ -1,0 +1,424 @@
+import { colorScheme, effect, keymap, mount, Text, View } from "nsh";
+import { Application, isAvailable as desktopAvailable, Menu, Tray, Window } from "nsh/desktop";
+import trayIcon from "./assets/tray.svg";
+import { NewRunDialog } from "./src/components/NewRunDialog";
+import { Sidebar } from "./src/components/Sidebar";
+import { getLangPref, getThemePref, L, setLangPref, setThemePref, toggleTheme } from "./src/lib/i18n";
+import {
+  getQuickRunPresets,
+  initUserPreferences,
+  setCustomizeTabActive,
+} from "./src/lib/preferences";
+import { OverviewPage } from "./src/pages/OverviewPage";
+import { SessionsPage } from "./src/pages/SessionsPage";
+import { SettingsPage } from "./src/pages/SettingsPage";
+import { ToolsMcpPage } from "./src/pages/ToolsMcpPage";
+import { WorkflowsPage } from "./src/pages/WorkflowsPage";
+import {
+  activeSection,
+  bootstrapApp,
+  closeRunDetail,
+  closeWorkflowEditor,
+  getActiveWorkspaceId,
+  getBootError,
+  getPendingApprovalCount,
+  getSessions,
+  getWorkflows,
+  isBooted,
+  isCommandPaletteOpen,
+  isSidebarOpen,
+  isWindowVisible,
+  openRunDetail,
+  openWorkflowEditor,
+  selectSection,
+  setCommandPaletteOpen,
+  setNewRunModalOpen,
+  setSidebarOpen,
+  setWindowVisible,
+  startWorkflowRun,
+} from "./src/store/appStore";
+import {
+  AppToastStack,
+  Button,
+  colors,
+  type CommandItem,
+  CommandPalette,
+  Empty,
+  pageShadow,
+  pushToast,
+  size,
+  Spinner,
+} from "./src/ui";
+
+function WorkbenchShell() {
+  void initUserPreferences();
+  void bootstrapApp();
+
+  keymap.bind({
+    "mod+b": () => setSidebarOpen(!isSidebarOpen()),
+    "mod+k": () => setCommandPaletteOpen(!isCommandPaletteOpen()),
+    "mod+1": () => selectSection("overview"),
+    "mod+2": () => {
+      selectSection("sessions");
+      closeRunDetail();
+    },
+    "mod+3": () => {
+      selectSection("workflows");
+      closeWorkflowEditor();
+    },
+    "mod+4": () => selectSection("tools"),
+    "mod+5": () => selectSection("settings"),
+    "mod+n": () => setNewRunModalOpen(true),
+  });
+
+  const commandItems = (): CommandItem[] => {
+    const navGroup = L("Navigation", "导航");
+    const presetGroup = L("Quick Runs", "快捷运行");
+    const actionGroup = L("Actions", "操作");
+    const wfGroup = L("Workflows", "工作流");
+    const recentGroup = L("Recent runs", "最近运行");
+    const items: CommandItem[] = [
+      { id: "nav:overview", label: L("Go to Overview", "前往概览工作台"), group: navGroup, shortcut: "mod+1" },
+      { id: "nav:sessions", label: L("Go to Runs", "前往运行记录"), group: navGroup, shortcut: "mod+2" },
+      { id: "nav:workflows", label: L("Go to Workflows", "前往工作流"), group: navGroup, shortcut: "mod+3" },
+      { id: "nav:tools", label: L("Go to Tools & MCP", "前往工具与 MCP"), group: navGroup, shortcut: "mod+4" },
+      { id: "nav:settings", label: L("Go to Settings", "前往设置"), group: navGroup, shortcut: "mod+5" },
+      {
+        id: "nav:customize",
+        label: L("Customize Marklet…", "自定义偏好设置…"),
+        group: navGroup,
+        keywords: ["customize", "preferences", "density", "sidebar", "font", "自定义", "密度", "侧栏", "偏好"],
+      },
+      { id: "action:new-run", label: L("New workflow run…", "新建工作流运行…"), group: actionGroup, shortcut: "mod+n" },
+      { id: "action:toggle-sidebar", label: L("Toggle sidebar", "切换侧栏"), group: actionGroup, shortcut: "mod+b" },
+      {
+        id: "action:toggle-theme",
+        label: colorScheme() === "dark" ? L("Switch to Light Mode", "切换到浅色外观") : L("Switch to Dark Mode", "切换到深色外观"),
+        group: actionGroup,
+        keywords: ["theme", "appearance", "light", "dark", "外观", "浅色", "深色"],
+      },
+      {
+        id: "action:lang-zh",
+        label: L("Language: 简体中文", "语言：简体中文"),
+        group: actionGroup,
+        keywords: ["language", "chinese", "zh", "中文"],
+      },
+      {
+        id: "action:lang-en",
+        label: L("Language: English", "语言：English"),
+        group: actionGroup,
+        keywords: ["language", "english", "en", "英文"],
+      },
+      {
+        id: "action:lang-system",
+        label: L("Language: Follow System", "语言：跟随系统"),
+        group: actionGroup,
+        keywords: ["language", "system", "系统"],
+      },
+    ];
+    for (const preset of getQuickRunPresets().filter((p) => p.pinned)) {
+      items.push({
+        id: `preset:${preset.id}`,
+        label: L(`Quick Run: ${preset.title}`, `快捷运行：${preset.title}`),
+        group: presetGroup,
+        keywords: [preset.workflow, "preset", "quick", "快捷"],
+      });
+    }
+    for (const wf of getWorkflows()) {
+      items.push({
+        id: `wf:${wf.name}`,
+        label: L(`Edit workflow: ${wf.name}`, `编辑工作流：${wf.name}`),
+        group: wfGroup,
+        keywords: [wf.description ?? "", wf.model],
+      });
+    }
+    for (const sess of getSessions().slice(0, 15)) {
+      items.push({
+        id: `trace:${sess.latest_trace_id}`,
+        label: L(`Run: ${sess.workflow_name} (${sess.status})`, `运行：${sess.workflow_name} (${sess.status})`),
+        group: recentGroup,
+        keywords: [sess.session_id, sess.input_preview],
+      });
+    }
+    return items;
+  };
+
+  const handleCommandSelect = (id: string) => {
+    if (id === "nav:overview") {
+      selectSection("overview");
+    } else if (id === "nav:sessions") {
+      selectSection("sessions");
+      closeRunDetail();
+    } else if (id === "nav:workflows") {
+      selectSection("workflows");
+      closeWorkflowEditor();
+    } else if (id === "nav:tools") {
+      selectSection("tools");
+    } else if (id === "nav:settings") {
+      setCustomizeTabActive(false);
+      selectSection("settings");
+    } else if (id === "nav:customize") {
+      setCustomizeTabActive(true);
+      selectSection("settings");
+    } else if (id === "action:new-run") {
+      setNewRunModalOpen(true);
+    } else if (id === "action:toggle-sidebar") {
+      setSidebarOpen(!isSidebarOpen());
+    } else if (id === "action:toggle-theme") {
+      toggleTheme();
+    } else if (id === "action:lang-zh") {
+      setLangPref("zh");
+    } else if (id === "action:lang-en") {
+      setLangPref("en");
+    } else if (id === "action:lang-system") {
+      setLangPref("system");
+    } else if (id.startsWith("preset:")) {
+      const presetId = id.slice(7);
+      const preset = getQuickRunPresets().find((p) => p.id === presetId);
+      if (preset) {
+        void startWorkflowRun({
+          workspaceId: getActiveWorkspaceId(),
+          workflowName: preset.workflow,
+          input: preset.input,
+          source: "studio",
+          switchToSessions: true,
+        }).catch((err) => {
+          pushToast({
+            title: L(`Failed to run "${preset.title}"`, `启动「${preset.title}」失败`),
+            description: err instanceof Error ? err.message : String(err),
+            tone: "danger",
+          });
+        });
+      }
+    } else if (id.startsWith("wf:")) {
+      void openWorkflowEditor(id.slice(3));
+    } else if (id.startsWith("trace:")) {
+      void openRunDetail(id.slice(6));
+    }
+  };
+
+  return (
+    <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.sidebar, overflow: "hidden" }}>
+      <If when={isSidebarOpen()}>
+        <View style={{ width: size.sidebar, paddingTop: 8 }}>
+          <Sidebar />
+        </View>
+      </If>
+
+      {/* Rounded floating page over the sidebar */}
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          backgroundColor: colors.background,
+          borderTopLeftRadius: isSidebarOpen() ? 16 : 0,
+          borderBottomLeftRadius: isSidebarOpen() ? 16 : 0,
+          borderCurve: "continuous",
+          overflow: "hidden",
+          ...(isSidebarOpen() ? pageShadow : {}),
+        }}
+      >
+        <If
+          when={isBooted()}
+          else={
+            <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 32 }}>
+              <If
+                when={Boolean(getBootError())}
+                else={
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                    <Spinner size={18} tint={colors.muted} />
+                    <Text style={{ fontSize: 13.5, color: colors.muted }}>
+                      {L("Initializing Marklet engine and MCP pool…", "正在初始化 Marklet 引擎与 MCP 服务池…")}
+                    </Text>
+                  </View>
+                }
+              >
+                <Empty
+                  icon="alert"
+                  title={L("Failed to start Marklet engine", "Marklet 引擎启动失败")}
+                  description={getBootError() ?? ""}
+                  action={
+                    <Button
+                      variant="primary"
+                      label={L("Retry", "重试")}
+                      onPress={() => void bootstrapApp()}
+                    />
+                  }
+                />
+              </If>
+            </View>
+          }
+        >
+          <View style={{ flex: 1, minHeight: 0 }}>
+            <If when={activeSection() === "overview"}>
+              <OverviewPage />
+            </If>
+            <If when={activeSection() === "sessions"}>
+              <SessionsPage />
+            </If>
+            <If when={activeSection() === "workflows"}>
+              <WorkflowsPage />
+            </If>
+            <If when={activeSection() === "tools"}>
+              <ToolsMcpPage />
+            </If>
+            <If when={activeSection() === "settings" || activeSection() === "gallery"}>
+              <SettingsPage />
+            </If>
+          </View>
+        </If>
+      </View>
+
+      <NewRunDialog />
+      <CommandPalette
+        open={isCommandPaletteOpen()}
+        items={commandItems()}
+        onOpenChange={(open) => setCommandPaletteOpen(open)}
+        onSelect={handleCommandSelect}
+      />
+      <AppToastStack />
+    </View>
+  );
+}
+
+function App() {
+  if (desktopAvailable) {
+    Application.setQuitMode("explicit");
+    Application.on("reopen", () => {
+      setWindowVisible(true);
+      Window.get("main")?.focus();
+    });
+
+    effect(() => {
+      const pending = getPendingApprovalCount();
+      const langPref = getLangPref();
+      const themePref = getThemePref();
+
+      Menu.setApplicationMenu([
+        {
+          label: "Marklet",
+          submenu: [
+            { role: "about" },
+            { type: "separator" },
+            { label: L("Settings…", "设置…"), shortcut: "mod+,", onSelect: () => selectSection("settings") },
+            {
+              label: L("Appearance", "外观"),
+              submenu: [
+                { label: L("Follow System", "跟随系统"), checked: themePref === "system", onSelect: () => setThemePref("system") },
+                { label: L("Light Mode", "浅色外观"), checked: themePref === "light", onSelect: () => setThemePref("light") },
+                { label: L("Dark Mode", "深色外观"), checked: themePref === "dark", onSelect: () => setThemePref("dark") },
+              ],
+            },
+            {
+              label: L("Language", "语言"),
+              submenu: [
+                { label: L("Follow System", "跟随系统"), checked: langPref === "system", onSelect: () => setLangPref("system") },
+                { label: "English", checked: langPref === "en", onSelect: () => setLangPref("en") },
+                { label: "简体中文", checked: langPref === "zh", onSelect: () => setLangPref("zh") },
+              ],
+            },
+            { type: "separator" },
+            { role: "hide" },
+            { role: "hideOthers" },
+            { type: "separator" },
+            { role: "quit" },
+          ],
+        },
+        {
+          label: L("Workflow", "工作流"),
+          submenu: [
+            { label: L("New Run…", "新建运行…"), shortcut: "mod+n", onSelect: () => setNewRunModalOpen(true) },
+            { label: L("Command Palette…", "命令面板…"), shortcut: "mod+k", onSelect: () => setCommandPaletteOpen(true) },
+            { label: L("Toggle Sidebar", "切换侧栏"), shortcut: "mod+b", onSelect: () => setSidebarOpen(!isSidebarOpen()) },
+            { type: "separator" },
+            {
+              label: L("Overview", "概览"),
+              shortcut: "mod+1",
+              onSelect: () => selectSection("overview"),
+            },
+            {
+              label: L("Runs", "运行记录"),
+              shortcut: "mod+2",
+              onSelect: () => {
+                selectSection("sessions");
+                closeRunDetail();
+              },
+            },
+            {
+              label: L("Workflows", "工作流"),
+              shortcut: "mod+3",
+              onSelect: () => {
+                selectSection("workflows");
+                closeWorkflowEditor();
+              },
+            },
+            { label: L("Tools & MCP", "工具与 MCP"), shortcut: "mod+4", onSelect: () => selectSection("tools") },
+          ],
+        },
+        {
+          label: L("Edit", "编辑"),
+          submenu: [
+            { role: "undo" },
+            { role: "redo" },
+            { type: "separator" },
+            { role: "cut" },
+            { role: "copy" },
+            { role: "paste" },
+            { role: "selectAll" },
+          ],
+        },
+      ]);
+
+      Tray.set({
+        icon: trayIcon,
+        tooltip: L("Marklet Workflow Engine", "Marklet 工作流引擎"),
+        title:
+          pending > 0
+            ? [{ text: L(` ${pending} pending`, ` ${pending} 项待审批`) }]
+            : undefined,
+        onClick: () => {
+          setWindowVisible(true);
+          Window.get("main")?.focus();
+        },
+        menu: [
+          {
+            label: L("Open Marklet", "打开 Marklet"),
+            onSelect: () => {
+              setWindowVisible(true);
+              Window.get("main")?.focus();
+            },
+          },
+          {
+            label: L("New Workflow Run…", "新建工作流运行…"),
+            onSelect: () => {
+              setWindowVisible(true);
+              Window.get("main")?.focus();
+              setNewRunModalOpen(true);
+            },
+          },
+          { type: "separator" },
+          {
+            label: L("Quit Marklet", "退出 Marklet"),
+            onSelect: () => Application.quit(),
+          },
+        ],
+      });
+    });
+  }
+
+  return (
+    <Window
+      id="main"
+      title="Marklet"
+      titleBar={{ style: "hidden", height: size.bar }}
+      open={isWindowVisible()}
+      closeOnPress={false}
+      restoreBounds
+      onClosePress={() => setWindowVisible(false)}
+    >
+      <WorkbenchShell />
+    </Window>
+  );
+}
+
+mount(App);

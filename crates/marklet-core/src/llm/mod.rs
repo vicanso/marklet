@@ -1,0 +1,338 @@
+pub mod genai_adapter;
+pub mod mock;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+use crate::config::models::{ModelConfig, ModelProviderKind, StructuredOutputMode};
+use crate::config::secrets::{SecretRedactor, SecretResolver};
+use crate::registry::UnifiedToolInfo;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionCallSpec {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallRequest {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub call_type: String,
+    pub function: FunctionCallSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallRequest>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".to_string(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cached_prompt_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    #[serde(default)]
+    pub estimated: bool,
+}
+
+impl TokenUsage {
+    pub fn add(&mut self, other: &TokenUsage) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.total_tokens += other.total_tokens;
+        self.cached_prompt_tokens += other.cached_prompt_tokens;
+        self.reasoning_tokens += other.reasoning_tokens;
+        self.estimated |= other.estimated;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmCompletionRequest {
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<UnifiedToolInfo>,
+    pub output_schema: Option<Value>,
+    pub response_format_mode: Option<ResponseFormatChoice>,
+    pub temperature: f32,
+    pub stream_tx: Option<mpsc::UnboundedSender<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseFormatChoice {
+    JsonSchema,
+    JsonObject,
+    PromptOnly,
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmCompletionResponse {
+    pub content: String,
+    pub tool_calls: Vec<ToolCallRequest>,
+    pub usage: TokenUsage,
+    pub model_id: String,
+    pub reasoning_content: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LlmError {
+    #[error("model configuration error: {0}")]
+    Config(String),
+    #[error("HTTP {0}: {1}")]
+    Http(u16, String),
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error("structured output schema validation failed: {0}")]
+    SchemaValidation(String),
+}
+
+#[async_trait]
+pub trait LlmProvider: Send + Sync {
+    async fn test_connection(&self) -> Result<String, LlmError>;
+
+    async fn complete(
+        &self,
+        req: LlmCompletionRequest,
+    ) -> Result<LlmCompletionResponse, LlmError>;
+}
+
+pub fn build_provider(
+    model: &ModelConfig,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<Box<dyn LlmProvider>, LlmError> {
+    match model.provider {
+        ModelProviderKind::Mock => Ok(Box::new(mock::MockSmartProvider::new(model.clone()))),
+        ModelProviderKind::OpenAiCompatible
+        | ModelProviderKind::Anthropic
+        | ModelProviderKind::Gemini => Ok(Box::new(genai_adapter::GenAiProvider::new(
+            model.clone(),
+            resolver,
+            redactor,
+        )?)),
+    }
+}
+
+pub async fn complete_with_structured_fallback(
+    provider: &dyn LlmProvider,
+    model: &ModelConfig,
+    base_messages: Vec<ChatMessage>,
+    tools: Vec<UnifiedToolInfo>,
+    output_schema: Option<&Value>,
+    temperature: f32,
+    stream_tx: Option<mpsc::UnboundedSender<String>>,
+) -> Result<LlmCompletionResponse, LlmError> {
+    let Some(schema) = output_schema else {
+        return provider
+            .complete(LlmCompletionRequest {
+                messages: base_messages,
+                tools,
+                output_schema: None,
+                response_format_mode: None,
+                temperature,
+                stream_tx,
+            })
+            .await;
+    };
+
+    let validator = jsonschema::validator_for(schema)
+        .map_err(|e| LlmError::Config(format!("invalid output_schema: {e}")))?;
+
+    let initial_mode = match model.structured_output {
+        StructuredOutputMode::Auto | StructuredOutputMode::JsonSchema => {
+            ResponseFormatChoice::JsonSchema
+        }
+        StructuredOutputMode::JsonObject => ResponseFormatChoice::JsonObject,
+        StructuredOutputMode::Prompt => ResponseFormatChoice::PromptOnly,
+    };
+
+    let mut total_usage = TokenUsage::default();
+    let mut messages = base_messages.clone();
+
+    if initial_mode != ResponseFormatChoice::JsonSchema {
+        inject_schema_instruction(&mut messages, schema);
+    }
+
+    let first_res = provider
+        .complete(LlmCompletionRequest {
+            messages: messages.clone(),
+            tools: tools.clone(),
+            output_schema: Some(schema.clone()),
+            response_format_mode: Some(initial_mode),
+            temperature,
+            stream_tx: stream_tx.clone(),
+        })
+        .await;
+
+    let mut resp = match first_res {
+        Ok(r) => r,
+        Err(LlmError::Http(400, msg))
+            if model.structured_output == StructuredOutputMode::Auto
+                && initial_mode == ResponseFormatChoice::JsonSchema =>
+        {
+            let _ = msg;
+            let mut downgraded_msgs = base_messages.clone();
+            inject_schema_instruction(&mut downgraded_msgs, schema);
+            provider
+                .complete(LlmCompletionRequest {
+                    messages: downgraded_msgs.clone(),
+                    tools: tools.clone(),
+                    output_schema: Some(schema.clone()),
+                    response_format_mode: Some(ResponseFormatChoice::JsonObject),
+                    temperature,
+                    stream_tx: stream_tx.clone(),
+                })
+                .await?
+        }
+        Err(err) => return Err(err),
+    };
+
+    total_usage.add(&resp.usage);
+
+    let first_reasoning = resp.reasoning_content.clone();
+
+    // Local JSON Schema validation + 1 automatic self-healing retry
+    if let Err(validation_err) = parse_and_validate_json(&resp.content, &validator) {
+        let mut retry_msgs = messages;
+        retry_msgs.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: Some(resp.content.clone()),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+        retry_msgs.push(ChatMessage::user(format!(
+            "Your previous response did not satisfy the required JSON Schema.\nError: {validation_err}\nReturn ONLY valid JSON matching:\n{}",
+            serde_json::to_string_pretty(schema).unwrap_or_default()
+        )));
+
+        let retry_mode = if initial_mode == ResponseFormatChoice::JsonSchema {
+            ResponseFormatChoice::JsonObject
+        } else {
+            initial_mode
+        };
+
+        let mut retry_resp = provider
+            .complete(LlmCompletionRequest {
+                messages: retry_msgs,
+                tools,
+                output_schema: Some(schema.clone()),
+                response_format_mode: Some(retry_mode),
+                temperature,
+                stream_tx,
+            })
+            .await?;
+
+        total_usage.add(&retry_resp.usage);
+        parse_and_validate_json(&retry_resp.content, &validator)
+            .map_err(LlmError::SchemaValidation)?;
+        retry_resp.reasoning_content = match (first_reasoning, retry_resp.reasoning_content) {
+            (Some(a), Some(b)) if !a.trim().is_empty() && !b.trim().is_empty() => {
+                Some(format!("{a}\n\n{b}"))
+            }
+            (Some(a), None) => Some(a),
+            (_, b) => b,
+        };
+        resp = retry_resp;
+    }
+
+    resp.usage = total_usage;
+    Ok(resp)
+}
+
+fn inject_schema_instruction(messages: &mut Vec<ChatMessage>, schema: &Value) {
+    let schema_str = serde_json::to_string_pretty(schema).unwrap_or_default();
+    let instruction = format!(
+        "Respond strictly with a single valid JSON object matching this JSON Schema (no markdown fences):\n{schema_str}"
+    );
+    if let Some(first) = messages.first_mut() {
+        if first.role == "system" {
+            let existing = first.content.clone().unwrap_or_default();
+            first.content = Some(format!("{existing}\n\n{instruction}"));
+            return;
+        }
+    }
+    messages.insert(0, ChatMessage::system(instruction));
+}
+
+fn parse_and_validate_json(
+    raw: &str,
+    validator: &jsonschema::Validator,
+) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    let cleaned = if trimmed.starts_with("```") {
+        let without_start = trimmed
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim();
+        without_start.trim_end_matches("```").trim()
+    } else {
+        trimmed
+    };
+    let parsed: Value = serde_json::from_str(cleaned)
+        .map_err(|e| format!("invalid JSON: {e} (content: {cleaned})"))?;
+    let errors: Vec<String> = validator
+        .iter_errors(&parsed)
+        .map(|err| format!("{} ({})", err, err.instance_path))
+        .collect();
+    if errors.is_empty() {
+        Ok(parsed)
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+pub fn tools_to_openai_json(tools: &[UnifiedToolInfo]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters
+                }
+            })
+        })
+        .collect()
+}

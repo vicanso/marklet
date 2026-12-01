@@ -1,0 +1,590 @@
+import type {
+  ModelConfig,
+  ParsedWorkflow,
+  SecretInfo,
+  StepDefinition,
+} from "../store/types";
+
+export interface WorkflowScheduleModel {
+  enabled: boolean;
+  mode: "interval" | "cron";
+  expression: string;
+  input?: Record<string, unknown>;
+}
+
+export interface InputFieldSchemaRow {
+  name: string;
+  title: string;
+  type: "string" | "number" | "integer" | "boolean";
+  description: string;
+  defaultValue: string;
+  required: boolean;
+  enumValues: string[];
+}
+
+export interface EditableWorkflowDoc {
+  name: string;
+  description: string;
+  model: string;
+  max_tool_steps: number;
+  max_workflow_steps: number;
+  schedule: WorkflowScheduleModel | null;
+  input_schema: Record<string, unknown> | null;
+  steps: StepDefinition[];
+  prompts: Record<string, string>;
+}
+
+const INTERVAL_RE = /^(?:every\s+)?\d+\s*[smhd]$/i;
+const YAML_RESERVED_SCALAR_RE =
+  /^(?:true|false|yes|no|on|off|null|~|[-+]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][-+]?\d+)?|0x[0-9a-fA-F]+|0o[0-7]+|\.inf|-\.inf|\.nan)$/i;
+const YAML_UNSAFE_CHARS_RE = /[:#[\]{},&*!|>'"%@`?\n\r\t]|^\s|\s$|^[-?]\s|^-\s*$|^\{\{|\}\}/;
+
+export function isIntervalExpression(expr: string): boolean {
+  return INTERVAL_RE.test(expr.trim());
+}
+
+/** Format a YAML key safely (quote boolean/numeric/special keys so serde_yaml reads them as strings). */
+export function formatYamlKey(key: string): string {
+  if (key.length === 0) return '""';
+  if (YAML_RESERVED_SCALAR_RE.test(key) || /[^a-zA-Z0-9_.-]/.test(key)) {
+    return JSON.stringify(key);
+  }
+  return key;
+}
+
+/** Format a scalar YAML value safely. */
+export function formatYamlScalar(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "null";
+  const str = String(value);
+  if (str.length === 0) return '""';
+  if (
+    YAML_RESERVED_SCALAR_RE.test(str) ||
+    YAML_UNSAFE_CHARS_RE.test(str) ||
+    str.includes("{{") ||
+    str.includes("}}")
+  ) {
+    return JSON.stringify(str);
+  }
+  return str;
+}
+
+function isPrimitive(value: unknown): boolean {
+  return (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean"
+  );
+}
+
+/** Serialize an arbitrary JSON/YAML value as clean indented YAML lines (without leading key). */
+function serializeYamlBlock(value: unknown, indent: number): string[] {
+  const pad = " ".repeat(indent);
+
+  if (value === null || value === undefined) {
+    return [`${pad}null`];
+  }
+  if (isPrimitive(value)) {
+    return [`${pad}${formatYamlScalar(value)}`];
+  }
+
+  if (Array.isArray(value)) {
+    if (value.length === 0) return [`${pad}[]`];
+    const lines: string[] = [];
+    for (const item of value) {
+      if (isPrimitive(item)) {
+        lines.push(`${pad}- ${formatYamlScalar(item)}`);
+      } else if (Array.isArray(item)) {
+        if (item.length === 0) {
+          lines.push(`${pad}- []`);
+        } else {
+          lines.push(`${pad}-`);
+          lines.push(...serializeYamlBlock(item, indent + 2));
+        }
+      } else if (typeof item === "object" && item !== null) {
+        const entries = Object.entries(item as Record<string, unknown>).filter(
+          ([, v]) => v !== undefined,
+        );
+        if (entries.length === 0) {
+          lines.push(`${pad}- {}`);
+        } else {
+          entries.forEach(([k, v], idx) => {
+            const prefix = idx === 0 ? `${pad}- ` : `${pad}  `;
+            lines.push(...serializeYamlKeyValue(prefix, indent + 2, k, v));
+          });
+        }
+      }
+    }
+    return lines;
+  }
+
+  const entries = Object.entries(value as Record<string, unknown>).filter(
+    ([, v]) => v !== undefined,
+  );
+  if (entries.length === 0) return [`${pad}{}`];
+
+  const lines: string[] = [];
+  for (const [k, v] of entries) {
+    lines.push(...serializeYamlKeyValue(pad, indent, k, v));
+  }
+  return lines;
+}
+
+function serializeYamlKeyValue(
+  prefix: string,
+  baseIndent: number,
+  key: string,
+  value: unknown,
+): string[] {
+  const formattedKey = formatYamlKey(key);
+
+  if (value === null || value === undefined || isPrimitive(value)) {
+    return [`${prefix}${formattedKey}: ${formatYamlScalar(value)}`];
+  }
+
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      return [`${prefix}${formattedKey}: []`];
+    }
+    if (value.every(isPrimitive)) {
+      const inline = `[${value.map((v) => JSON.stringify(v)).join(", ")}]`;
+      if (inline.length <= 76 && !inline.includes("\n")) {
+        return [`${prefix}${formattedKey}: ${inline}`];
+      }
+    }
+    return [
+      `${prefix}${formattedKey}:`,
+      ...serializeYamlBlock(value, baseIndent + 2),
+    ];
+  }
+
+  const entries = Object.entries(value as Record<string, unknown>).filter(
+    ([, v]) => v !== undefined,
+  );
+  if (entries.length === 0) {
+    return [`${prefix}${formattedKey}: {}`];
+  }
+  return [
+    `${prefix}${formattedKey}:`,
+    ...serializeYamlBlock(value, baseIndent + 2),
+  ];
+}
+
+/** Fallback parser for `## <step_id>` sections from raw Markdown body. */
+export function extractPromptsFromMarkdown(rawMarkdown: string): Record<string, string> {
+  const normalized = rawMarkdown.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = normalized.split("\n");
+  let bodyStart = 0;
+  if (lines[0]?.trim() === "---") {
+    const endIdx = lines.findIndex((l, idx) => idx > 0 && l.trim() === "---");
+    if (endIdx !== -1) bodyStart = endIdx + 1;
+  }
+
+  const prompts: Record<string, string> = {};
+  const headingRe = /^##\s+([A-Za-z0-9_.-]+)\s*$/;
+  let currentId: string | null = null;
+  let buf: string[] = [];
+
+  for (let i = bodyStart; i < lines.length; i += 1) {
+    const line = lines[i];
+    const match = headingRe.exec(line);
+    if (match) {
+      if (currentId !== null) {
+        prompts[currentId] = buf.join("\n").trim();
+      }
+      currentId = match[1];
+      buf = [];
+    } else if (currentId !== null) {
+      buf.push(line);
+    }
+  }
+  if (currentId !== null) {
+    prompts[currentId] = buf.join("\n").trim();
+  }
+  return prompts;
+}
+
+/** Convert daemon `ParsedWorkflow` (+ optional raw markdown fallback) into an editable structured doc. */
+export function parsedToEditableDoc(
+  parsed: ParsedWorkflow,
+  rawMarkdown?: string,
+): EditableWorkflowDoc {
+  const prompts: Record<string, string> = {};
+  if (parsed.prompts && typeof parsed.prompts === "object") {
+    for (const [stepId, section] of Object.entries(parsed.prompts)) {
+      if (section && typeof section.template === "string") {
+        prompts[stepId] = section.template;
+      }
+    }
+  } else if (rawMarkdown) {
+    Object.assign(prompts, extractPromptsFromMarkdown(rawMarkdown));
+  }
+
+  let schedule: WorkflowScheduleModel | null = null;
+  if (parsed.schedule && parsed.schedule.expression) {
+    const expr = parsed.schedule.expression.trim();
+    const rawInput = parsed.schedule.input;
+    const inputObj =
+      rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+        ? (rawInput as Record<string, unknown>)
+        : undefined;
+    schedule = {
+      enabled: parsed.schedule.enabled !== false,
+      mode: isIntervalExpression(expr) ? "interval" : "cron",
+      expression: expr,
+      input: inputObj && Object.keys(inputObj).length > 0 ? { ...inputObj } : undefined,
+    };
+  }
+
+  const inputSchema =
+    parsed.input_schema &&
+    typeof parsed.input_schema === "object" &&
+    !Array.isArray(parsed.input_schema)
+      ? (JSON.parse(JSON.stringify(parsed.input_schema)) as Record<string, unknown>)
+      : null;
+
+  const steps: StepDefinition[] = (parsed.steps ?? []).map((st) => ({
+    id: st.id,
+    type: st.type,
+    tool: st.tool ?? undefined,
+    args: st.args ? (JSON.parse(JSON.stringify(st.args)) as Record<string, unknown>) : undefined,
+    model: st.model ?? undefined,
+    temperature: typeof st.temperature === "number" ? st.temperature : undefined,
+    tools: Array.isArray(st.tools) ? [...st.tools] : undefined,
+    output_schema:
+      st.output_schema !== undefined && st.output_schema !== null
+        ? JSON.parse(JSON.stringify(st.output_schema))
+        : undefined,
+    on: st.on ?? undefined,
+    cases: st.cases ? { ...st.cases } : undefined,
+    next: st.next ?? undefined,
+    terminal: Boolean(st.terminal),
+    append_context: Boolean(st.append_context),
+  }));
+
+  return {
+    name: parsed.name ?? "",
+    description: parsed.description ?? "",
+    model: parsed.model ?? "mock-smart",
+    max_tool_steps: typeof parsed.max_tool_steps === "number" ? parsed.max_tool_steps : 5,
+    max_workflow_steps:
+      typeof parsed.max_workflow_steps === "number" ? parsed.max_workflow_steps : 50,
+    schedule,
+    input_schema: inputSchema,
+    steps,
+    prompts,
+  };
+}
+
+/** Losslessly serialize an `EditableWorkflowDoc` into canonical Marklet Workflow Markdown. */
+export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
+  const fm: string[] = ["---"];
+
+  fm.push(`name: ${formatYamlScalar(doc.name.trim() || "untitled_workflow")}`);
+
+  if (doc.description.trim()) {
+    fm.push(`description: ${formatYamlScalar(doc.description.trim())}`);
+  }
+
+  fm.push(`model: ${formatYamlScalar(doc.model.trim() || "mock-smart")}`);
+
+  const maxToolSteps = Math.max(1, Math.round(doc.max_tool_steps || 5));
+  fm.push(`max_tool_steps: ${maxToolSteps}`);
+
+  const maxWorkflowSteps = Math.max(1, Math.round(doc.max_workflow_steps || 50));
+  if (maxWorkflowSteps !== 50) {
+    fm.push(`max_workflow_steps: ${maxWorkflowSteps}`);
+  }
+
+  if (doc.schedule && doc.schedule.expression.trim()) {
+    const expr = doc.schedule.expression.trim();
+    const hasInput =
+      doc.schedule.input !== undefined &&
+      Object.keys(doc.schedule.input).length > 0;
+    if (doc.schedule.enabled && !hasInput) {
+      fm.push(`schedule: ${JSON.stringify(expr)}`);
+    } else {
+      fm.push("schedule:");
+      const isInterval =
+        doc.schedule.mode === "interval" || isIntervalExpression(expr);
+      if (isInterval) {
+        fm.push(`  every: ${JSON.stringify(expr)}`);
+      } else {
+        fm.push(`  cron: ${JSON.stringify(expr)}`);
+      }
+      fm.push(`  enabled: ${doc.schedule.enabled ? "true" : "false"}`);
+      if (hasInput && doc.schedule.input) {
+        fm.push(...serializeYamlKeyValue("  ", 2, "input", doc.schedule.input));
+      }
+    }
+  }
+
+  if (doc.input_schema && Object.keys(doc.input_schema).length > 0) {
+    fm.push(...serializeYamlKeyValue("", 0, "input_schema", doc.input_schema));
+  }
+
+  if (doc.steps.length === 0) {
+    fm.push("steps: []");
+  } else {
+    fm.push("steps:");
+    doc.steps.forEach((step, idx) => {
+      if (idx > 0) fm.push("");
+      fm.push(`  - id: ${formatYamlScalar(step.id)}`);
+      fm.push(`    type: ${step.type}`);
+
+      if (step.type === "tool") {
+        if (step.tool) {
+          fm.push(`    tool: ${formatYamlScalar(step.tool)}`);
+        }
+        const args = step.args ?? {};
+        if (Object.keys(args).length === 0) {
+          fm.push("    args: {}");
+        } else {
+          fm.push(...serializeYamlKeyValue("    ", 4, "args", args));
+        }
+      } else if (step.type === "llm") {
+        if (step.model && step.model.trim()) {
+          fm.push(`    model: ${formatYamlScalar(step.model.trim())}`);
+        }
+        if (typeof step.temperature === "number" && Number.isFinite(step.temperature)) {
+          fm.push(`    temperature: ${step.temperature}`);
+        }
+        if (Array.isArray(step.tools) && step.tools.length > 0) {
+          const inline = `[${step.tools.map((t) => JSON.stringify(t)).join(", ")}]`;
+          if (inline.length <= 72) {
+            fm.push(`    tools: ${inline}`);
+          } else {
+            fm.push("    tools:");
+            for (const t of step.tools) {
+              fm.push(`      - ${formatYamlScalar(t)}`);
+            }
+          }
+        }
+        if (step.output_schema && typeof step.output_schema === "object") {
+          fm.push(...serializeYamlKeyValue("    ", 4, "output_schema", step.output_schema));
+        }
+      } else if (step.type === "branch") {
+        if (step.on !== undefined && step.on !== null) {
+          fm.push(`    on: ${JSON.stringify(step.on)}`);
+        }
+        const cases = step.cases ?? {};
+        const caseEntries = Object.entries(cases).filter(([k]) => k.length > 0);
+        if (caseEntries.length === 0) {
+          fm.push("    cases: {}");
+        } else {
+          fm.push("    cases:");
+          // Emit non-default keys first, then `default` last for readability
+          const sorted = [
+            ...caseEntries.filter(([k]) => k !== "default"),
+            ...caseEntries.filter(([k]) => k === "default"),
+          ];
+          for (const [k, target] of sorted) {
+            fm.push(`      ${formatYamlKey(k)}: ${formatYamlScalar(target)}`);
+          }
+        }
+      }
+
+      if (step.append_context) {
+        fm.push("    append_context: true");
+      }
+      if (step.terminal) {
+        fm.push("    terminal: true");
+      }
+      if (step.next && step.next.trim()) {
+        fm.push(`    next: ${formatYamlScalar(step.next.trim())}`);
+      }
+    });
+  }
+
+  fm.push("---");
+
+  // Emit `## <step_id>` prompt sections in step order for all LLM steps,
+  // plus preserve any remaining non-empty prompt sections to keep serialization lossless.
+  const bodyBlocks: string[] = [];
+  const emitted = new Set<string>();
+
+  for (const step of doc.steps) {
+    if (step.type !== "llm") continue;
+    emitted.add(step.id);
+    const body = (doc.prompts[step.id] ?? "").trim();
+    bodyBlocks.push(`## ${step.id}\n${body}`);
+  }
+
+  for (const [stepId, body] of Object.entries(doc.prompts)) {
+    if (emitted.has(stepId)) continue;
+    if (body.trim()) {
+      bodyBlocks.push(`## ${stepId}\n${body.trim()}`);
+    }
+  }
+
+  if (bodyBlocks.length === 0) {
+    return `${fm.join("\n")}\n`;
+  }
+  return `${fm.join("\n")}\n\n${bodyBlocks.join("\n\n")}\n`;
+}
+
+/** Convert JSON Schema `input_schema` into flat editable rows for the Visual Input Schema editor. */
+export function inputSchemaToRows(schema: unknown): InputFieldSchemaRow[] {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return [];
+  const obj = schema as Record<string, unknown>;
+  const props =
+    obj.properties && typeof obj.properties === "object" && !Array.isArray(obj.properties)
+      ? (obj.properties as Record<string, Record<string, unknown>>)
+      : {};
+  const requiredSet = new Set(
+    Array.isArray(obj.required)
+      ? obj.required.filter((x): x is string => typeof x === "string")
+      : [],
+  );
+
+  return Object.entries(props).map(([name, def]) => {
+    const rawType = typeof def?.type === "string" ? def.type : "string";
+    const type: InputFieldSchemaRow["type"] =
+      rawType === "number" || rawType === "integer" || rawType === "boolean"
+        ? rawType
+        : "string";
+    const enumValues = Array.isArray(def?.enum)
+      ? def.enum.filter((v): v is string => typeof v === "string")
+      : [];
+    const defaultValue =
+      def?.default !== undefined && def?.default !== null ? String(def.default) : "";
+
+    return {
+      name,
+      title: typeof def?.title === "string" ? def.title : name,
+      type,
+      description: typeof def?.description === "string" ? def.description : "",
+      defaultValue,
+      required: requiredSet.has(name),
+      enumValues,
+    };
+  });
+}
+
+/** Convert Visual Input Schema rows back into a valid JSON Schema object (or null if empty). */
+export function rowsToInputSchema(
+  rows: InputFieldSchemaRow[],
+): Record<string, unknown> | null {
+  const properties: Record<string, unknown> = {};
+  const required: string[] = [];
+
+  for (const row of rows) {
+    const key = row.name.trim();
+    if (!key) continue;
+
+    const entry: Record<string, unknown> = { type: row.type };
+    if (row.title.trim() && row.title.trim() !== key) {
+      entry.title = row.title.trim();
+    }
+    if (row.defaultValue.trim() !== "") {
+      if (row.type === "boolean") {
+        entry.default = row.defaultValue.trim().toLowerCase() === "true";
+      } else if (row.type === "number" || row.type === "integer") {
+        const parsed = Number(row.defaultValue.trim());
+        entry.default = Number.isFinite(parsed) ? parsed : row.defaultValue.trim();
+      } else {
+        entry.default = row.defaultValue;
+      }
+    }
+    if (row.description.trim()) {
+      entry.description = row.description.trim();
+    }
+    const cleanEnums = row.enumValues.map((v) => v.trim()).filter(Boolean);
+    if (cleanEnums.length > 0) {
+      entry.enum = cleanEnums;
+    }
+
+    properties[key] = entry;
+    if (row.required) {
+      required.push(key);
+    }
+  }
+
+  if (Object.keys(properties).length === 0) return null;
+
+  const out: Record<string, unknown> = {
+    type: "object",
+    properties,
+  };
+  if (required.length > 0) {
+    out.required = required;
+  }
+  return out;
+}
+
+/** Scan all `{{input.<field>}}` references across prompts, tool args, and branch expressions. */
+export function scanInputVariables(doc: EditableWorkflowDoc): string[] {
+  const re = /\{\{\s*input\.([a-zA-Z0-9_]+)/g;
+  const found = new Set<string>();
+  const scanStr = (text: string) => {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null = re.exec(text);
+    while (m) {
+      found.add(m[1]);
+      m = re.exec(text);
+    }
+  };
+
+  for (const step of doc.steps) {
+    if (step.on) scanStr(step.on);
+    if (step.args) {
+      for (const val of Object.values(step.args)) {
+        scanStr(typeof val === "string" ? val : JSON.stringify(val));
+      }
+    }
+  }
+  for (const prompt of Object.values(doc.prompts)) {
+    scanStr(prompt);
+  }
+  return Array.from(found).sort();
+}
+
+/** Extract top-level property keys from a step's JSON `output_schema`. */
+export function extractOutputSchemaFields(schema: unknown): string[] {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return [];
+  const props = (schema as Record<string, unknown>).properties;
+  if (!props || typeof props !== "object" || Array.isArray(props)) return [];
+  return Object.keys(props as Record<string, unknown>);
+}
+
+/** Extract secret env variable key referenced by a model's `api_key` (e.g. `${DEEPSEEK_API_KEY}`). */
+export function extractModelSecretKey(apiKey?: string | null): string | null {
+  if (!apiKey) return null;
+  const trimmed = apiKey.trim();
+  const dollarMatch = /^\$\{([A-Za-z0-9_]+)\}$/.exec(trimmed);
+  if (dollarMatch) return dollarMatch[1];
+  const envMatch = /^env:([A-Za-z0-9_]+)$/i.exec(trimmed);
+  if (envMatch) return envMatch[1];
+  return null;
+}
+
+/** Check whether a model is ready to execute (mock, keyless local endpoint, or configured secret). */
+export function isModelReady(model: ModelConfig, secrets: SecretInfo[]): boolean {
+  if (model.provider === "mock") return true;
+  if (!model.api_key || !model.api_key.trim()) return true;
+  const envKey = extractModelSecretKey(model.api_key);
+  if (!envKey) return true;
+  const info = secrets.find((s) => s.key === envKey);
+  return Boolean(info?.is_set);
+}
+
+/**
+ * Pick the best default model for new workflows:
+ * 1) First ready non-mock model (configured API key or keyless local endpoint)
+ * 2) `mock-smart` if registered
+ * 3) Any ready model
+ * 4) First registered model or `"mock-smart"`
+ */
+export function pickDefaultReadyModel(models: ModelConfig[], secrets: SecretInfo[]): string {
+  const readyReal = models.find(
+    (m) => m.provider !== "mock" && isModelReady(m, secrets),
+  );
+  if (readyReal) return readyReal.name;
+  const mockSmart = models.find((m) => m.name === "mock-smart");
+  if (mockSmart) return mockSmart.name;
+  const anyReady = models.find((m) => isModelReady(m, secrets));
+  if (anyReady) return anyReady.name;
+  return models[0]?.name ?? "mock-smart";
+}

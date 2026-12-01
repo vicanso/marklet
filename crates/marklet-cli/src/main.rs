@@ -1,0 +1,740 @@
+use std::collections::HashSet;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use futures::StreamExt;
+use marklet_core::config::models::load_models_for_workspace;
+use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+use marklet_core::config::tools::load_tools_file;
+use marklet_core::config::workflow::{parse_workflow_markdown, validate_workflow, DiagnosticSeverity};
+use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
+use marklet_core::engine::events::{RunEvent, RunStatus};
+use marklet_core::engine::runner::{execute_workflow_run, ExecuteRunParams};
+use marklet_core::registry::mcp::run_demo_mcp_stdio_server;
+use marklet_core::registry::ToolRegistry;
+use marklet_core::store::turso::TursoStore;
+use marklet_core::store::starter::{default_marklet_home, ensure_starter_workspace};
+use marklet_daemon::{
+    discover_healthy_daemon, start_http_server, DaemonConfig, DaemonState, DEFAULT_DAEMON_PORT,
+};
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+
+#[derive(Parser)]
+#[command(name = "marklet", version, about = "Lightweight Markdown Workflow Agent Engine CLI & Daemon")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Start the persistent local HTTP + SSE workflow engine daemon
+    Serve {
+        #[arg(long, default_value_t = DEFAULT_DAEMON_PORT)]
+        port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Execute a Markdown workflow (delegates to local daemon when online, else runs directly)
+    Run {
+        workflow: String,
+        #[arg(long, default_value = "{}")]
+        input: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        no_interactive: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate models.yaml, tools.yaml, and all workflows/*.md statically
+    Check {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// List recent sessions recorded in the local store
+    Sessions {
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Inspect full step-by-step execution trace for a run
+    Trace {
+        trace_id: String,
+    },
+    /// Approve or reject a pending tool call on a running daemon
+    Approve {
+        approval_id: String,
+        #[arg(long)]
+        reject: bool,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Run the built-in CRM & Ops stdio MCP demo server
+    McpDemo,
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let res = match cli.command {
+        Commands::Serve {
+            port,
+            host,
+            workspace,
+        } => cmd_serve(host, port, workspace).await,
+        Commands::Run {
+            workflow,
+            input,
+            session,
+            workspace,
+            no_interactive,
+            json,
+        } => cmd_run(workflow, input, session, workspace, no_interactive, json).await,
+        Commands::Check { workspace } => cmd_check(workspace).await,
+        Commands::Sessions {
+            workspace,
+            status,
+            limit,
+        } => cmd_sessions(workspace, status, limit).await,
+        Commands::Trace { trace_id } => cmd_trace(&trace_id).await,
+        Commands::Approve {
+            approval_id,
+            reject,
+            reason,
+        } => cmd_approve(&approval_id, !reject, reason).await,
+        Commands::McpDemo => run_demo_mcp_stdio_server().await,
+    };
+
+    if let Err(err) = res {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn cmd_serve(host: String, port: u16, workspace: Option<PathBuf>) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: marklet_home.clone(),
+        host: host.clone(),
+        port,
+        approval_timeout_ms: 300_000,
+    })
+    .await?;
+
+    if let Some(ws_path) = workspace {
+        let _ = state
+            .register_workspace(None, &ws_path.to_string_lossy(), false)
+            .await?;
+    }
+
+    let (addr, _handle) = start_http_server(state.clone(), &host, port, false).await?;
+    println!("Marklet daemon listening at http://{addr}");
+    println!("State DB: {}", marklet_home.join("state.db").display());
+
+    tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(marklet_home.join("daemon.json"));
+    Ok(())
+}
+
+async fn cmd_run(
+    workflow: String,
+    input_raw: String,
+    session: Option<String>,
+    workspace: Option<String>,
+    no_interactive: bool,
+    json_output: bool,
+) -> Result<(), String> {
+    let input: Value =
+        serde_json::from_str(&input_raw).map_err(|e| format!("invalid --input JSON: {e}"))?;
+    let marklet_home = default_marklet_home();
+
+    if let Some(daemon) = discover_healthy_daemon(&marklet_home).await {
+        return run_via_daemon(
+            &daemon.url,
+            &workflow,
+            input,
+            session,
+            workspace,
+            no_interactive,
+            json_output,
+        )
+        .await;
+    }
+
+    run_offline_direct(&marklet_home, &workflow, input, session, workspace, no_interactive, json_output).await
+}
+
+async fn run_via_daemon(
+    base_url: &str,
+    workflow: &str,
+    input: Value,
+    session: Option<String>,
+    workspace: Option<String>,
+    no_interactive: bool,
+    json_output: bool,
+) -> Result<(), String> {
+    let client = reqwest::Client::new();
+    let workspace_id = resolve_daemon_workspace(&client, base_url, workspace.as_deref()).await?;
+
+    let resp = client
+        .post(format!("{base_url}/api/v1/runs?stream=true"))
+        .json(&json!({
+            "workspace_id": workspace_id,
+            "workflow_name": workflow,
+            "input": input,
+            "session_id": session,
+            "source": "cli"
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("failed to contact daemon: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("daemon returned HTTP {status}: {text}"));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buffer = String::new();
+    let mut final_run: Option<Value> = None;
+    let mut printed_stream_header = false;
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| e.to_string())?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(nl_idx) = buffer.find('\n') {
+            let line = buffer[..nl_idx].trim_end_matches('\r').to_string();
+            buffer.drain(..=nl_idx);
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let trimmed = data.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(evt) = serde_json::from_str::<RunEvent>(trimmed) else {
+                continue;
+            };
+            match evt {
+                RunEvent::RunStarted { run } => {
+                    if !json_output {
+                        eprintln!(
+                            "[marklet] session={} trace={} workflow={}",
+                            run.session_id, run.trace_id, run.workflow_name
+                        );
+                    }
+                }
+                RunEvent::StepStarted {
+                    step_id, step_type, ..
+                } => {
+                    if !json_output {
+                        printed_stream_header = false;
+                        eprintln!("-> step `{step_id}` ({step_type})");
+                    }
+                }
+                RunEvent::StepStreamDelta { delta, .. } => {
+                    if !json_output {
+                        if !printed_stream_header {
+                            printed_stream_header = true;
+                        }
+                        print!("{delta}");
+                        let _ = io::stdout().flush();
+                    }
+                }
+                RunEvent::StepFinished { step, .. } => {
+                    if !json_output {
+                        if printed_stream_header {
+                            println!();
+                        }
+                        eprintln!(
+                            "   done `{}` status={} latency={}ms tokens={}",
+                            step.step_id,
+                            step.status.as_str(),
+                            step.latency_ms,
+                            step.token_usage.total_tokens
+                        );
+                    }
+                }
+                RunEvent::ApprovalRequested { approval } => {
+                    if !json_output {
+                        eprintln!(
+                            "\n[APPROVAL REQUIRED] id={} tool=`{}` args={}",
+                            approval.approval_id, approval.tool_name, approval.arguments
+                        );
+                        eprintln!("Approve in Marklet Desktop App or run: marklet approve {}", approval.approval_id);
+                    }
+                    if !no_interactive {
+                        let client_c = client.clone();
+                        let base_c = base_url.to_string();
+                        let aid = approval.approval_id.clone();
+                        tokio::spawn(async move {
+                            let answer = tokio::task::spawn_blocking(prompt_terminal_approval)
+                                .await
+                                .ok()
+                                .flatten();
+                            if let Some((approved, reason)) = answer {
+                                let _ = client_c
+                                    .post(format!("{base_c}/api/v1/approvals/{aid}/decide"))
+                                    .json(&json!({
+                                        "approved": approved,
+                                        "reason": reason,
+                                        "decided_by": "cli-user"
+                                    }))
+                                    .send()
+                                    .await;
+                            }
+                        });
+                    }
+                }
+                RunEvent::ApprovalResolved { approval } => {
+                    if !json_output {
+                        eprintln!(
+                            "[APPROVAL RESOLVED] id={} status={} by={}",
+                            approval.approval_id,
+                            approval.status.as_str(),
+                            approval.decided_by.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+                RunEvent::RunFinished { run } => {
+                    final_run = Some(serde_json::to_value(&run).unwrap_or(Value::Null));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if final_run.is_some() {
+            break;
+        }
+    }
+
+    if let Some(run_val) = final_run {
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&run_val).unwrap());
+        }
+        let st = run_val["status"].as_str().unwrap_or("failed");
+        if st == "failed" || st == "rejected" {
+            return Err(format!(
+                "workflow finished with status `{st}`: {}",
+                run_val["error"].as_str().unwrap_or("")
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_daemon_workspace(
+    client: &reqwest::Client,
+    base_url: &str,
+    workspace_arg: Option<&str>,
+) -> Result<String, String> {
+    let resp: Value = client
+        .get(format!("{base_url}/api/v1/workspaces"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    let list = resp["workspaces"].as_array().cloned().unwrap_or_default();
+
+    if let Some(arg) = workspace_arg {
+        if let Some(found) = list
+            .iter()
+            .find(|w| w["id"] == arg || w["name"] == arg || w["path"] == arg)
+        {
+            return Ok(found["id"].as_str().unwrap_or("starter").to_string());
+        }
+        let path = Path::new(arg);
+        if path.exists() {
+            let reg: Value = client
+                .post(format!("{base_url}/api/v1/workspaces"))
+                .json(&json!({ "path": arg, "seed_if_empty": false }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?
+                .json()
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(id) = reg["workspace"]["id"].as_str() {
+                return Ok(id.to_string());
+            }
+        }
+        return Err(format!("workspace `{arg}` not found"));
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_str = cwd.to_string_lossy();
+        if let Some(found) = list.iter().find(|w| w["path"] == cwd_str.as_ref()) {
+            if let Some(id) = found["id"].as_str() {
+                return Ok(id.to_string());
+            }
+        }
+        if cwd.join("workflows").exists() && cwd.join("config").exists() {
+            let reg: Value = client
+                .post(format!("{base_url}/api/v1/workspaces"))
+                .json(&json!({ "path": cwd_str.as_ref(), "seed_if_empty": false }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?
+                .json()
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(id) = reg["workspace"]["id"].as_str() {
+                return Ok(id.to_string());
+            }
+        }
+    }
+
+    Ok(list
+        .first()
+        .and_then(|w| w["id"].as_str())
+        .unwrap_or("starter")
+        .to_string())
+}
+
+async fn run_offline_direct(
+    marklet_home: &Path,
+    workflow_name: &str,
+    input: Value,
+    session: Option<String>,
+    workspace: Option<String>,
+    no_interactive: bool,
+    json_output: bool,
+) -> Result<(), String> {
+    std::fs::create_dir_all(marklet_home).map_err(|e| e.to_string())?;
+    let store = Arc::new(TursoStore::open(&marklet_home.join("state.db")).await?);
+    let starter = ensure_starter_workspace(marklet_home, &store).await?;
+
+    let ws = match workspace {
+        Some(arg) => {
+            if let Some(by_id) = store.get_workspace(&arg).await? {
+                by_id
+            } else {
+                let p = PathBuf::from(&arg);
+                if p.exists() {
+                    let canon = p.canonicalize().unwrap_or(p).to_string_lossy().to_string();
+                    if let Some(existing) = store.get_workspace_by_path(&canon).await? {
+                        existing
+                    } else {
+                        let rec = marklet_core::store::turso::WorkspaceRecord {
+                            id: format!("cli-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]),
+                            name: Path::new(&canon)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("workspace")
+                                .to_string(),
+                            path: canon,
+                            created_at: marklet_core::store::starter::default_marklet_home()
+                                .display()
+                                .to_string(),
+                        };
+                        store.upsert_workspace(&rec).await?;
+                        rec
+                    }
+                } else {
+                    return Err(format!("workspace `{arg}` not found"));
+                }
+            }
+        }
+        None => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            if cwd.join("workflows").exists() && cwd.join("config").exists() {
+                let canon = cwd.canonicalize().unwrap_or(cwd).to_string_lossy().to_string();
+                store
+                    .get_workspace_by_path(&canon)
+                    .await?
+                    .unwrap_or(starter)
+            } else {
+                starter
+            }
+        }
+    };
+
+    let ws_dir = PathBuf::from(&ws.path);
+    let resolver = Arc::new(SecretResolver::new(marklet_home.to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let tools_file = load_tools_file(&ws_dir).map_err(|e| e.to_string())?;
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let models = load_models_for_workspace(marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
+
+    let wf_path = ws_dir.join("workflows").join(format!("{workflow_name}.md"));
+    let raw = std::fs::read_to_string(&wf_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", wf_path.display()))?;
+    let wf = parse_workflow_markdown(&raw).map_err(|diags| {
+        diags
+            .into_iter()
+            .map(|d| format!("line {}: {}", d.line + 1, d.message))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
+
+    let (events_tx, mut events_rx) = broadcast::channel(256);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let broker_c = broker.clone();
+
+    let evt_task = tokio::spawn(async move {
+        while let Ok(evt) = events_rx.recv().await {
+            match evt {
+                RunEvent::StepStreamDelta { delta, .. } if !json_output => {
+                    print!("{delta}");
+                    let _ = io::stdout().flush();
+                }
+                RunEvent::StepFinished { step, .. } if !json_output => {
+                    if !step.output_text.is_empty() && step.step_type == "llm" {
+                        println!();
+                    }
+                    eprintln!(
+                        "   done `{}` status={} latency={}ms",
+                        step.step_id,
+                        step.status.as_str(),
+                        step.latency_ms
+                    );
+                }
+                RunEvent::ApprovalRequested { approval } => {
+                    if no_interactive {
+                        let _ = broker_c
+                            .decide(
+                                &approval.approval_id,
+                                ApprovalDecision {
+                                    approved: false,
+                                    reason: Some("Offline --no-interactive cannot prompt for approval".to_string()),
+                                    decided_by: "cli:non-interactive".to_string(),
+                                },
+                            )
+                            .await;
+                    } else {
+                        eprintln!(
+                            "\n[APPROVAL REQUIRED] tool=`{}` args={}",
+                            approval.tool_name, approval.arguments
+                        );
+                        let b2 = broker_c.clone();
+                        let aid = approval.approval_id.clone();
+                        tokio::spawn(async move {
+                            let answer = tokio::task::spawn_blocking(prompt_terminal_approval)
+                                .await
+                                .ok()
+                                .flatten()
+                                .unwrap_or((false, Some("No input".to_string())));
+                            let _ = b2
+                                .decide(
+                                    &aid,
+                                    ApprovalDecision {
+                                        approved: answer.0,
+                                        reason: answer.1,
+                                        decided_by: "cli-user".to_string(),
+                                    },
+                                )
+                                .await;
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+    let session_id = session.unwrap_or_else(|| {
+        format!("sess_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+    });
+
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id,
+        session_id,
+        workspace: ws,
+        workflow: wf,
+        input,
+        source: "cli-direct".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store,
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 300_000,
+        cancel_token: None,
+    })
+    .await?;
+
+    drop(evt_task);
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&run).unwrap());
+    }
+    if matches!(run.status, RunStatus::Failed | RunStatus::Rejected) {
+        return Err(format!(
+            "workflow finished with status `{}`: {}",
+            run.status.as_str(),
+            run.error.unwrap_or_default()
+        ));
+    }
+    Ok(())
+}
+
+fn prompt_terminal_approval() -> Option<(bool, Option<String>)> {
+    eprint!("Approve execution? [y/N]: ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    let stdin = io::stdin();
+    stdin.lock().read_line(&mut line).ok()?;
+    let trimmed = line.trim().to_ascii_lowercase();
+    if trimmed == "y" || trimmed == "yes" {
+        Some((true, Some("Approved in CLI".to_string())))
+    } else {
+        Some((false, Some("Rejected in CLI".to_string())))
+    }
+}
+
+async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let ws_dir = if let Some(p) = workspace {
+        p
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        if cwd.join("workflows").exists() {
+            cwd
+        } else {
+            marklet_home.join("workspaces").join("starter")
+        }
+    };
+
+    let tools_file = load_tools_file(&ws_dir).map_err(|e| e.to_string())?;
+    let models = load_models_for_workspace(&marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
+    let resolver = SecretResolver::new(marklet_home, Some(&ws_dir));
+    let redactor = SecretRedactor::new();
+    let registry = ToolRegistry::new(ws_dir.clone());
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+
+    let reg_tools = registry.registered_names().await;
+    let reg_models: HashSet<String> = models.keys().cloned().collect();
+
+    let wf_dir = ws_dir.join("workflows");
+    let mut total_errors = 0usize;
+    let entries = std::fs::read_dir(&wf_dir).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        if entry.path().extension().and_then(|x| x.to_str()) != Some("md") {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let raw = std::fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
+        match parse_workflow_markdown(&raw) {
+            Ok(wf) => {
+                let diags = validate_workflow(&wf, Some(&reg_tools), Some(&reg_models));
+                if diags.is_empty() {
+                    println!("OK  {name}");
+                } else {
+                    for d in diags {
+                        let tag = match d.severity {
+                            DiagnosticSeverity::Error => {
+                                total_errors += 1;
+                                "ERR"
+                            }
+                            DiagnosticSeverity::Warning => "WRN",
+                            DiagnosticSeverity::Info => "INF",
+                        };
+                        println!("{tag} {name}:{} [{}] {}", d.line + 1, d.code, d.message);
+                    }
+                }
+            }
+            Err(diags) => {
+                for d in diags {
+                    total_errors += 1;
+                    println!("ERR {name}:{} [{}] {}", d.line + 1, d.code, d.message);
+                }
+            }
+        }
+    }
+
+    if total_errors > 0 {
+        Err(format!("check failed with {total_errors} error(s)"))
+    } else {
+        println!("All workflows and configs passed static checks.");
+        Ok(())
+    }
+}
+
+async fn cmd_sessions(
+    workspace: Option<String>,
+    status: Option<String>,
+    limit: usize,
+) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let store = TursoStore::open(&marklet_home.join("state.db")).await?;
+    let list = store
+        .list_session_summaries(workspace.as_deref(), status.as_deref(), None, limit)
+        .await?;
+    println!(
+        "{:<18} {:<16} {:<16} {:<10} {:<6} {}",
+        "SESSION", "TRACE", "WORKFLOW", "STATUS", "RUNS", "INPUT"
+    );
+    for s in list {
+        println!(
+            "{:<18} {:<16} {:<16} {:<10} {:<6} {}",
+            s.session_id,
+            s.latest_trace_id,
+            s.workflow_name,
+            s.status.as_str(),
+            s.run_count,
+            s.input_preview
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_trace(trace_id: &str) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let store = TursoStore::open(&marklet_home.join("state.db")).await?;
+    let detail = store
+        .get_run_detail(trace_id)
+        .await?
+        .ok_or_else(|| format!("trace `{trace_id}` not found"))?;
+    println!("{}", serde_json::to_string_pretty(&detail).unwrap());
+    Ok(())
+}
+
+async fn cmd_approve(
+    approval_id: &str,
+    approved: bool,
+    reason: Option<String>,
+) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let daemon = discover_healthy_daemon(&marklet_home)
+        .await
+        .ok_or_else(|| "no running marklet daemon found".to_string())?;
+    let resp = reqwest::Client::new()
+        .post(format!("{}/api/v1/approvals/{}/decide", daemon.url, approval_id))
+        .json(&json!({
+            "approved": approved,
+            "reason": reason,
+            "decided_by": "cli-approve"
+        }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(text);
+    }
+    println!("Updated approval {approval_id} (approved={approved})");
+    Ok(())
+}

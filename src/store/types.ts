@@ -1,0 +1,421 @@
+export type AppSection = "overview" | "sessions" | "workflows" | "tools" | "settings" | "gallery";
+
+export type RunStatus = "running" | "waiting_approval" | "completed" | "failed" | "rejected" | "cancelled";
+export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
+export type DiagnosticSeverity = "error" | "warning" | "info";
+
+export interface TokenUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cached_prompt_tokens?: number;
+  reasoning_tokens?: number;
+  estimated?: boolean;
+}
+
+export interface WorkspaceRecord {
+  id: string;
+  name: string;
+  path: string;
+  created_at: string;
+}
+
+export interface DaemonHealth {
+  status: string;
+  version: string;
+  pid: number;
+  uptime_secs: number;
+  uptime_ms?: number;
+  url?: string | null;
+  workspaces_count: number;
+  active_runs: number;
+  pending_approvals: number;
+  mcp_connected: number;
+  mcp_total: number;
+}
+
+export interface ToolCallTrace {
+  call_id: string;
+  tool_name: string;
+  arguments: unknown;
+  output_summary: string;
+  status: string;
+  latency_ms: number;
+  require_approval: boolean;
+}
+
+export interface BranchDecision {
+  on_value: string;
+  matched_case: string;
+  target_step_id: string;
+}
+
+export interface ApprovalRequestRecord {
+  approval_id: string;
+  trace_id: string;
+  session_id: string;
+  workspace_id: string;
+  workflow_name: string;
+  step_id: string;
+  tool_name: string;
+  arguments: unknown;
+  status: ApprovalStatus;
+  reason?: string | null;
+  decided_by?: string | null;
+  created_at: string;
+  decided_at?: string | null;
+  expires_at: string;
+}
+
+export interface StepExecutionRecord {
+  id: number;
+  trace_id: string;
+  step_index: number;
+  step_id: string;
+  step_type: string;
+  status: RunStatus;
+  model?: string | null;
+  input_summary: string;
+  output_text: string;
+  output_json?: unknown;
+  tool_calls: ToolCallTrace[];
+  branch_decision?: BranchDecision | null;
+  token_usage: TokenUsage;
+  reasoning_text?: string | null;
+  latency_ms: number;
+  error?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface RunRecord {
+  trace_id: string;
+  session_id: string;
+  workspace_id: string;
+  workspace_name: string;
+  workflow_name: string;
+  source: string;
+  status: RunStatus;
+  input_json: unknown;
+  final_output?: string | null;
+  error?: string | null;
+  total_tokens: TokenUsage;
+  latency_ms: number;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface SessionSummary {
+  session_id: string;
+  latest_trace_id: string;
+  workspace_id: string;
+  workspace_name: string;
+  workflow_name: string;
+  source: string;
+  status: RunStatus;
+  run_count: number;
+  pending_approvals: number;
+  input_preview: string;
+  output_preview: string;
+  total_tokens: TokenUsage;
+  latency_ms: number;
+  started_at: string;
+  updated_at: string;
+}
+
+export interface RunDetail {
+  run: RunRecord;
+  steps: StepExecutionRecord[];
+  approvals: ApprovalRequestRecord[];
+  sibling_runs: RunRecord[];
+}
+
+export interface InferredInputField {
+  name: string;
+  title: string;
+  field_type: string;
+  required: boolean;
+  description?: string | null;
+  default_value?: unknown;
+  enum_values: string[];
+}
+
+export interface PromptSection {
+  step_id: string;
+  line: number;
+  template: string;
+}
+
+export interface WorkflowSchedule {
+  expression: string;
+  enabled: boolean;
+  input?: Record<string, unknown>;
+}
+
+export interface StepDefinition {
+  id: string;
+  type: "tool" | "llm" | "branch";
+  tool?: string | null;
+  args?: Record<string, unknown>;
+  model?: string | null;
+  tools?: string[];
+  output_schema?: unknown;
+  on?: string | null;
+  cases?: Record<string, string>;
+  next?: string | null;
+  terminal?: boolean;
+  append_context?: boolean;
+  temperature?: number | null;
+}
+
+export interface ScheduleSummary {
+  expression: string;
+  enabled: boolean;
+}
+
+export interface ParsedWorkflow {
+  name: string;
+  description?: string | null;
+  model: string;
+  max_tool_steps: number;
+  max_workflow_steps: number;
+  schedule?: WorkflowSchedule | null;
+  input_schema?: unknown;
+  steps: StepDefinition[];
+  prompts?: Record<string, PromptSection>;
+}
+
+export interface WorkflowDiagnostic {
+  line: number;
+  column: number;
+  end_line: number;
+  end_column: number;
+  severity: DiagnosticSeverity;
+  code: string;
+  message: string;
+}
+
+export interface WorkflowSummary {
+  name: string;
+  file_name: string;
+  description?: string | null;
+  model: string;
+  step_count: number;
+  error_count: number;
+  warning_count: number;
+  inputs: InferredInputField[];
+  schedule?: ScheduleSummary | null;
+}
+
+export interface WorkflowDetail {
+  name: string;
+  file_name: string;
+  raw_markdown: string;
+  parsed?: ParsedWorkflow | null;
+  inputs: InferredInputField[];
+  diagnostics: WorkflowDiagnostic[];
+}
+
+export type UnifiedToolSource = "bash" | "http" | { mcp: { server: string } };
+
+export interface UnifiedToolInfo {
+  name: string;
+  display_name?: string | null;
+  source: UnifiedToolSource;
+  description: string;
+  parameters: unknown;
+  require_approval: boolean;
+  timeout_ms: number;
+  max_output_chars: number;
+}
+
+export interface McpServerStatus {
+  name: string;
+  transport: "stdio" | "streamable_http";
+  state: "connected" | "connecting" | "error" | "disconnected";
+  tools: string[];
+  last_error?: string | null;
+  connected_at?: string | null;
+}
+
+export interface ToolConfig {
+  name: string;
+  display_name?: string | null;
+  type: "bash" | "http";
+  description: string;
+  command?: string | null;
+  args?: string[];
+  cwd?: string | null;
+  url?: string | null;
+  method?: string | null;
+  headers?: Record<string, string>;
+  body?: unknown;
+  timeout_ms: number;
+  max_output_chars: number;
+  require_approval: boolean;
+  parameters: Record<string, unknown>;
+}
+
+export interface McpServerConfig {
+  name: string;
+  transport: "stdio" | "streamable_http";
+  command?: string | null;
+  args?: string[];
+  cwd?: string | null;
+  env?: Record<string, string>;
+  url?: string | null;
+  headers?: Record<string, string>;
+  require_approval_tools?: string[];
+  timeout_ms: number;
+}
+
+export type ModelProviderKind =
+  | "openai_compatible"
+  | "open_ai_compatible"
+  | "anthropic"
+  | "gemini"
+  | "mock";
+
+export type PricingCurrency = "USD" | "CNY";
+
+export interface ModelPricing {
+  input_per_1m: number;
+  output_per_1m: number;
+  cached_input_per_1m?: number | null;
+  currency: PricingCurrency;
+}
+
+export interface ModelConfig {
+  name: string;
+  provider: ModelProviderKind;
+  base_url?: string | null;
+  api_key?: string | null;
+  model_id: string;
+  structured_output: string;
+  temperature?: number | null;
+  headers?: Record<string, string>;
+  pricing?: ModelPricing | null;
+}
+
+export type StatsRange = "today" | "7d" | "30d" | "all";
+export type StatsScope = "workspace" | "all";
+
+export interface ActiveRunSummary {
+  trace_id: string;
+  session_id: string;
+  workspace_id: string;
+  workspace_name: string;
+  workflow_name: string;
+  source: string;
+  status: RunStatus;
+  current_step_id?: string | null;
+  started_at: string;
+  elapsed_ms: number;
+  total_tokens: TokenUsage;
+}
+
+export interface DailyStatsPoint {
+  date: string;
+  runs: number;
+  completed: number;
+  failed: number;
+  total_tokens: number;
+}
+
+export interface ModelUsageStats {
+  model: string;
+  provider?: string | null;
+  calls: number;
+  tokens: TokenUsage;
+  estimated_cost?: number | null;
+  currency?: PricingCurrency | null;
+}
+
+export interface WorkflowUsageStats {
+  workflow_name: string;
+  workspace_id: string;
+  workspace_name: string;
+  runs: number;
+  completed: number;
+  failed: number;
+  avg_latency_ms: number;
+  total_tokens: TokenUsage;
+}
+
+export interface StatsOverview {
+  range: StatsRange;
+  scope: StatsScope;
+  total_runs: number;
+  completed_runs: number;
+  failed_runs: number;
+  rejected_runs: number;
+  cancelled_runs: number;
+  running_runs: number;
+  waiting_approval_runs: number;
+  avg_latency_ms: number;
+  tokens: TokenUsage;
+  estimated_cost_usd: number;
+  estimated_cost_cny: number;
+  active_runs: ActiveRunSummary[];
+  pending_approvals: ApprovalRequestRecord[];
+  daily: DailyStatsPoint[];
+  by_model: ModelUsageStats[];
+  by_workflow: WorkflowUsageStats[];
+}
+
+export interface ScheduleStatusItem {
+  workspace_id: string;
+  workspace_name: string;
+  workflow_name: string;
+  expression: string;
+  enabled: boolean;
+  last_run_at?: string | null;
+  last_run_status?: RunStatus | null;
+  last_trace_id?: string | null;
+  next_run_at?: string | null;
+}
+
+export interface SecretInfo {
+  key: string;
+  source: "env" | "dotenv" | "keychain" | "missing";
+  is_set: boolean;
+  referenced_by: string[];
+}
+
+export type RunEvent =
+  | { event: "run_started"; data: { run: RunRecord } }
+  | {
+      event: "step_started";
+      data: {
+        trace_id: string;
+        session_id: string;
+        step_id: string;
+        step_type: string;
+        step_index: number;
+      };
+    }
+  | {
+      event: "step_stream_delta";
+      data: {
+        trace_id: string;
+        session_id: string;
+        step_id: string;
+        delta: string;
+      };
+    }
+  | {
+      event: "step_finished";
+      data: {
+        trace_id: string;
+        session_id: string;
+        step: StepExecutionRecord;
+      };
+    }
+  | { event: "approval_requested"; data: { approval: ApprovalRequestRecord } }
+  | { event: "approval_resolved"; data: { approval: ApprovalRequestRecord } }
+  | { event: "run_finished"; data: { run: RunRecord } }
+  | {
+      event: "mcp_status_changed";
+      data: { workspace_id: string; servers: McpServerStatus[] };
+    }
+  | { event: "workspace_changed"; data: { workspace_id: string } };

@@ -1,0 +1,41 @@
+{
+  "name": "Marklet",
+  "id": "dev.marklet.app",
+  "version": "0.1.0",
+  "build": 1,
+  "theme": "theme.json",
+  "appearance": "system",
+  "application": {
+    "quitMode": "explicit"
+  },
+  "window": {
+    "title": "Marklet",
+    "defaultSize": {
+      "width": 1320,
+      "height": 840
+    },
+    "minSize": {
+      "width": 920,
+      "height": 620
+    },
+    "titleBar": {
+      "style": "hidden",
+      "height": 52
+    },
+    "restoreBounds": true
+  },
+  "watch": {
+    "ignore": [
+      "logs",
+      "examples",
+      "target"
+    ]
+  },
+  "dependencies": {
+    "marklet-native": {
+      "path": "ext/marklet-native"
+    },
+    "nsh-icon": "^0.2.2",
+    "nsh-icon-lucide": "^0.2.2"
+  }
+}

@@ -1,0 +1,12 @@
+[workspace]
+members = [
+    "crates/marklet-core",
+    "crates/marklet-daemon",
+    "crates/marklet-cli",
+    "ext/marklet-native",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"

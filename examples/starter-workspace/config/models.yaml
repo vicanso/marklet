@@ -1,0 +1,26 @@
+models:
+  mock-smart:
+    provider: mock
+    model_id: "mock-smart"
+    structured_output: json_schema
+
+  gpt-4o-mini:
+    provider: openai_compatible
+    base_url: "https://api.openai.com/v1"
+    api_key: "${OPENAI_API_KEY}"
+    model_id: "gpt-4o-mini"
+    structured_output: auto
+
+  deepseek-chat:
+    provider: openai_compatible
+    base_url: "https://api.deepseek.com/v1"
+    api_key: "${DEEPSEEK_API_KEY}"
+    model_id: "deepseek-chat"
+    structured_output: json_object
+
+  qwen-plus:
+    provider: openai_compatible
+    base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    api_key: "${DASHSCOPE_API_KEY}"
+    model_id: "qwen-plus"
+    structured_output: auto

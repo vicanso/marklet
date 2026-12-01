@@ -1,0 +1,39 @@
+tools:
+  - name: query_order_db
+    type: bash
+    description: "Query order details, payment amount, and current status by order_id"
+    command: "./scripts/query_order.sh"
+    args: ["--order-id", "{{order_id}}"]
+    timeout_ms: 5000
+    max_output_chars: 4000
+    require_approval: false
+    parameters:
+      type: object
+      properties:
+        order_id:
+          type: string
+          description: "Order identifier, e.g. ORD-2026001"
+      required: ["order_id"]
+
+  - name: check_service_metrics
+    type: bash
+    description: "Inspect service health, CPU, memory, and recent error rate"
+    command: "./scripts/check_metrics.sh"
+    args: ["--service", "{{service}}"]
+    timeout_ms: 5000
+    max_output_chars: 4000
+    require_approval: false
+    parameters:
+      type: object
+      properties:
+        service:
+          type: string
+          description: "Service name, e.g. checkout-api"
+      required: ["service"]
+
+mcp_servers:
+  - name: crm
+    transport: stdio
+    command: "marklet"
+    args: ["mcp-demo"]
+    require_approval_tools: ["issue_refund", "restart_service"]
