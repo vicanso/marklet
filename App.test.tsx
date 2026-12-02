@@ -1468,6 +1468,34 @@ test(
       () => (app.value("id:wf-markdown-editor") ?? "").includes("terminal: true"),
       { timeout: 10_000 },
     );
+
+    // 5. Legacy `type: end` with `terminal: true` surfaces quick-fix button to strip disallowed field
+    const yamlWithEndTerminal = [
+      "---",
+      "name: after_sale_qa",
+      "description: Disallowed terminal on end test",
+      "model: mock-smart",
+      'steps: [{"id":"route","type":"branch","on":"{{input.kind}}","cases":{"a":"finish","default":"skip"}},{"id":"finish","type":"end","terminal":true},{"id":"skip","type":"end","terminal":true}]',
+      "---",
+      "",
+      "## finish",
+      "Done.",
+      "",
+      "## skip",
+      "Skipped.",
+      "",
+    ].join("\n");
+    await app.clear("id:wf-markdown-editor");
+    await app.type("id:wf-markdown-editor", yamlWithEndTerminal);
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-diag-clean-fields-btn", { timeout: 10_000 });
+    await app.press("id:wf-diag-clean-fields-btn");
+    await app.waitUntil(
+      () =>
+        !app.shows("id:wf-diag-clean-fields-btn") &&
+        app.texts().some((t) => t === "valid" || t === "通过"),
+      { timeout: 10_000 },
+    );
   },
   45_000,
 );

@@ -8102,10 +8102,8 @@ steps:
       default: slow_end
   - id: fast_end
     type: end
-    terminal: true
   - id: slow_end
     type: end
-    terminal: true
 ---
 ## fast_end
 {"route":"fast"}

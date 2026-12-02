@@ -665,10 +665,49 @@ export function WorkflowsPage() {
     const nextDoc = {
       ...doc,
       steps: doc.steps.map((s) =>
-        s.id === targetId ? { ...s, terminal: true, next: undefined } : s,
+        s.id === targetId && s.type !== "end" && s.type !== "branch"
+          ? { ...s, terminal: true, next: undefined }
+          : s,
       ),
     };
     applySnippetToDraft(serializeWorkflowMarkdown(nextDoc));
+  };
+
+  const hasDisallowedStepFieldDiag = (): boolean =>
+    Boolean(getWorkflowDetail()?.parsed) &&
+    allDiagnostics().some((d) => d.code === "STEP_FIELD_NOT_ALLOWED");
+
+  const handleQuickFixDisallowedFields = () => {
+    const parsed = getWorkflowDetail()?.parsed;
+    if (!parsed) return;
+    const doc = parsedToEditableDoc(parsed, getWorkflowDraft());
+    const disallowedPromptIds = new Set(
+      doc.steps
+        .filter((s) => s.type !== "llm" && s.type !== "end" && s.type !== "input")
+        .map((s) => s.id),
+    );
+    const cleanedPrompts: Record<string, string> = {};
+    for (const [k, v] of Object.entries(doc.prompts)) {
+      if (!disallowedPromptIds.has(k)) {
+        cleanedPrompts[k] = v;
+      }
+    }
+    const cleanedSteps = doc.steps.map((s) =>
+      s.type === "input"
+        ? {
+            ...s,
+            foreach: undefined,
+            item_var: undefined,
+            concurrency: undefined,
+            parallel: undefined,
+            checkpoint_key: undefined,
+            retry: undefined,
+          }
+        : s,
+    );
+    applySnippetToDraft(
+      serializeWorkflowMarkdown({ ...doc, steps: cleanedSteps, prompts: cleanedPrompts }),
+    );
   };
 
   const handleReconnectUnavailableMcp = async () => {
@@ -1231,6 +1270,15 @@ export function WorkflowsPage() {
                             )}
                             testID="wf-diag-set-terminal-btn"
                             onPress={handleQuickFixFallthroughTerminal}
+                          />
+                        </If>
+                        <If when={hasDisallowedStepFieldDiag()}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            label={L("Remove disallowed fields", "一键移除无效字段")}
+                            testID="wf-diag-clean-fields-btn"
+                            onPress={handleQuickFixDisallowedFields}
                           />
                         </If>
                         <If when={hasNoModelResolvedDiag()}>

@@ -3392,7 +3392,7 @@ fn sanitize_filename(name: &str) -> String {
         .trim_end_matches(".md")
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            if c.is_alphanumeric() || c == '_' || c == '-' {
                 c
             } else {
                 '_'

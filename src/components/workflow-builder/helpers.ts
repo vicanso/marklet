@@ -789,15 +789,16 @@ export function countWorkflowAdvancedConfig(doc: EditableWorkflowDoc): number {
 /** Count non-default fields belonging to the Step Inspector `AdvancedSection`. */
 export function countStepAdvancedConfig(step: StepDefinition): number {
   let count = 0;
+  const isAction = step.type !== "branch" && step.type !== "end";
   // Shared Advanced
-  if (step.next && step.next.trim()) count += 1;
-  if (step.terminal) count += 1;
+  if (isAction && step.next && step.next.trim()) count += 1;
+  if (isAction && step.terminal) count += 1;
   if (step.set_state && Object.keys(step.set_state).length > 0) count += 1;
-  if (step.append_context) count += 1;
+  if (isAction && step.append_context) count += 1;
   if (typeof step.max_visits === "number" || (step.on_limit && step.on_limit.trim())) count += 1;
 
   // Action modifiers
-  if (step.type !== "branch" && step.type !== "end") {
+  if (isAction) {
     if (step.type !== "input") {
       if (
         (step.foreach && step.foreach.trim()) ||
@@ -992,7 +993,7 @@ export function applyBranchThen(
 ): StepDefinition[] {
   if (!tailStepId || !choice || choice === "__fallthrough__") return steps;
   return steps.map((s) => {
-    if (s.id !== tailStepId) return s;
+    if (s.id !== tailStepId || s.type === "end" || s.type === "branch") return s;
     if (choice === "__end__") {
       return { ...s, terminal: true, next: undefined };
     }

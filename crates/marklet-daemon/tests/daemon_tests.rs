@@ -3016,3 +3016,31 @@ Use b_shared if needed
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn daemon_create_workflow_preserves_unicode_filename() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .unwrap();
+
+    let (st, raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/workflows",
+            Some(json!({ "name": "客服-智能答疑测试" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "{raw}");
+    let body: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["workflow"]["file_name"], "客服-智能答疑测试.md");
+    assert_eq!(body["workflow"]["name"], "客服-智能答疑测试");
+
+    state.shutdown().await;
+}
