@@ -18,6 +18,8 @@ import type {
   RunDetail,
   RunEvent,
   RunRecord,
+  RunTestsSummary,
+  SaveTestCaseResult,
   SchedulePreviewResult,
   ScheduleStatusItem,
   SecretInfo,
@@ -25,10 +27,13 @@ import type {
   StatsOverview,
   StatsRange,
   StatsScope,
+  TestCaseResult,
+  TestFileDiagnostic,
   ToolConfig,
   UnifiedToolInfo,
   WorkflowDetail,
   WorkflowSummary,
+  WorkflowTestSuiteSummary,
   WorkspaceRecord,
 } from "./types";
 
@@ -63,6 +68,12 @@ const workflowDraft = signal<string>("");
 let workflowDraftRevision = 0;
 const workflowLiveTraceId = signal<string | null>(null);
 const workflowLiveDetail = signal<RunDetail | null>(null);
+const workflowPaneTab = signal<"run" | "tests">("run");
+const workspaceTestSuites = signal<WorkflowTestSuiteSummary[]>([]);
+const workspaceTestDiagnostics = signal<TestFileDiagnostic[]>([]);
+const lastTestRunSummary = signal<RunTestsSummary | null>(null);
+const testResultsByKey = signal<Record<string, TestCaseResult>>({});
+const testsRunning = signal<boolean>(false);
 
 const tools = signal<UnifiedToolInfo[]>([]);
 const mcpServers = signal<McpServerStatus[]>([]);
@@ -132,6 +143,15 @@ export const getWorkflowDetail = () => workflowDetail();
 export const getWorkflowDraft = () => workflowDraft();
 export const getWorkflowLiveTraceId = () => workflowLiveTraceId();
 export const getWorkflowLiveDetail = () => workflowLiveDetail();
+export const getWorkflowPaneTab = () => workflowPaneTab();
+export const setWorkflowPaneTab = (tab: "run" | "tests") => {
+  workflowPaneTab.set(tab);
+};
+export const getWorkspaceTestSuites = () => workspaceTestSuites();
+export const getWorkspaceTestDiagnostics = () => workspaceTestDiagnostics();
+export const getLastTestRunSummary = () => lastTestRunSummary();
+export const getTestResultsByKey = () => testResultsByKey();
+export const isTestsRunning = () => testsRunning();
 
 export const getTools = () => tools();
 export const getMcpServers = () => mcpServers();
@@ -310,6 +330,7 @@ export async function bootstrapApp() {
 async function loadWorkspaceResources(workspaceId: string) {
   await Promise.all([
     refreshWorkflows(workspaceId),
+    refreshWorkspaceTests(workspaceId),
     refreshTools(workspaceId),
     refreshModels(workspaceId),
     refreshSecrets(workspaceId),
@@ -823,9 +844,70 @@ export async function saveWorkflow(
   );
   workflowDetail.set(res.workflow);
   workflowDraft.set(res.workflow.raw_markdown);
-  await refreshWorkflows(workspaceId);
+  await Promise.all([refreshWorkflows(workspaceId), refreshWorkspaceTests(workspaceId)]);
   pushToast({ title: L(`Saved ${name}.md`, `已保存 ${name}.md`), tone: "success" });
   return res.workflow;
+}
+
+export async function refreshWorkspaceTests(
+  workspaceId: string = activeWorkspaceId(),
+): Promise<void> {
+  try {
+    const res = await apiJson<{
+      suites: WorkflowTestSuiteSummary[];
+      diagnostics: TestFileDiagnostic[];
+    }>("GET", `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tests`);
+    workspaceTestSuites.set(res.suites ?? []);
+    workspaceTestDiagnostics.set(res.diagnostics ?? []);
+  } catch {
+    // ignore if workspace not yet ready
+  }
+}
+
+export async function runWorkflowTests(opts?: {
+  workspaceId?: string;
+  workflow?: string;
+  caseName?: string;
+  includeCallers?: boolean;
+}): Promise<RunTestsSummary> {
+  const wsId = opts?.workspaceId ?? activeWorkspaceId();
+  testsRunning.set(true);
+  try {
+    const summary = await apiJson<RunTestsSummary>(
+      "POST",
+      `/api/v1/workspaces/${encodeURIComponent(wsId)}/tests/run`,
+      {
+        workflow: opts?.workflow,
+        case: opts?.caseName,
+        include_callers: Boolean(opts?.includeCallers),
+      },
+    );
+    await refreshWorkspaceTests(wsId);
+    testsRunning.set(false);
+    lastTestRunSummary.set(summary);
+    testResultsByKey.update((prev) => {
+      const next = { ...prev };
+      for (const r of summary.results) {
+        next[`${r.workflow}::${r.case}`] = r;
+      }
+      return next;
+    });
+    return summary;
+  } finally {
+    testsRunning.set(false);
+  }
+}
+
+export async function saveRunAsTestCase(
+  traceId: string,
+  workspaceId: string = activeWorkspaceId(),
+): Promise<SaveTestCaseResult> {
+  const saved = await apiJson<SaveTestCaseResult>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/runs/${encodeURIComponent(traceId)}/save-test`,
+  );
+  await refreshWorkspaceTests(workspaceId);
+  return saved;
 }
 
 export async function createWorkflow(
@@ -1423,6 +1505,7 @@ function handleIncomingEvent(evt: RunEvent) {
     case "workspace_changed": {
       if (evt.data.workspace_id === activeWorkspaceId()) {
         void refreshWorkflows(evt.data.workspace_id);
+        void refreshWorkspaceTests(evt.data.workspace_id);
         void refreshActiveWorkflowDiagnostics(evt.data.workspace_id);
         void refreshSchedules(evt.data.workspace_id);
         void refreshServices(evt.data.workspace_id);

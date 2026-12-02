@@ -8267,6 +8267,91 @@ Prepare check
     .unwrap();
     assert_eq!(pass_summary.passed, 1, "{pass_summary:?}");
 
+    // Also verify workflows whose `llm` step invokes an approval-gated tool round-trip cleanly on replay
+    std::fs::write(
+        wf_dir.join("llm_approval_wf.md"),
+        r#"---
+name: llm_approval_wf
+model: mock-smart
+steps:
+  - id: handle
+    type: llm
+    tools: [notify_ops]
+---
+## handle
+Notify ops team
+"#,
+    )
+    .unwrap();
+    let llm_wf = parse_workflow_markdown(&std::fs::read_to_string(wf_dir.join("llm_approval_wf.md")).unwrap()).unwrap();
+    let (ev_tx2, _) = broadcast::channel::<RunEvent>(64);
+    let broker2 = Arc::new(ApprovalBroker::new(ev_tx2.clone(), persistent_store.clone()));
+    let store_c2 = persistent_store.clone();
+    let broker2_c = broker2.clone();
+    let approver2 = tokio::spawn(async move {
+        for _ in 0..40 {
+            let pending = store_c2.list_pending_approvals().await.unwrap();
+            if let Some(first) = pending.first() {
+                let _ = broker2_c
+                    .decide_checked(
+                        &first.approval_id,
+                        ApprovalDecision {
+                            approved: true,
+                            reason: None,
+                            decided_by: "test".to_string(),
+                            edited_args: None,
+                        },
+                    )
+                    .await;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    });
+    let llm_run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_llm_apr_1".to_string(),
+        session_id: "ses_llm_apr_1".to_string(),
+        workspace: ws_rec.clone(),
+        workflow: llm_wf,
+        input: json!({}),
+        source: "manual".to_string(),
+        models: models.clone(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: persistent_store.clone(),
+        approval_broker: broker2,
+        events_tx: ev_tx2,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    approver2.await.unwrap();
+    assert_eq!(llm_run.status, RunStatus::Completed, "{llm_run:?}");
+    save_run_as_test_case(&persistent_store, &ws_rec, &llm_run.trace_id)
+        .await
+        .unwrap();
+    let llm_replay = run_workspace_tests(RunWorkspaceTestsOptions {
+        workspace: ws_rec.clone(),
+        workflow_filter: Some("llm_approval_wf".to_string()),
+        case_filter: None,
+        include_callers: false,
+        models: models.clone(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        persistent_store: persistent_store.clone(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(llm_replay.passed, 1, "{llm_replay:?}");
+    assert_eq!(llm_replay.failed, 0, "{llm_replay:?}");
+
     // Mutate callee Case Map (`auto: slow_end`) so route diverges -> caller test FAILS!
     let mutated_callee = std::fs::read_to_string(wf_dir.join("route_callee.md"))
         .unwrap()

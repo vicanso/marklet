@@ -25,12 +25,14 @@ import {
   openRunDetail,
   openWorkflowEditor,
   refreshSessions,
+  saveRunAsTestCase,
   setNewRunModalOpen,
   setSessionFilters,
   setSidebarOpen,
+  setWorkflowPaneTab,
   startWorkflowRun,
 } from "../store/appStore";
-import type { RunRecord, SessionSummary } from "../store/types";
+import type { RunRecord, RunStatus, SaveTestCaseResult, SessionSummary } from "../store/types";
 import {
   alpha,
   Badge,
@@ -55,6 +57,7 @@ import {
   Segmented,
   Separator,
   Switch,
+  tints,
 } from "../ui";
 
 function formatClock(iso?: string | null): string {
@@ -127,9 +130,20 @@ function inputEntries(inputJson: unknown): [string, string][] {
   ]);
 }
 
+function isTerminalRunStatus(status: RunStatus): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "rejected" ||
+    status === "cancelled"
+  );
+}
+
 export function SessionsPage() {
   const rerunning = signal(false);
   const cancelling = signal(false);
+  const savingTest = signal(false);
+  const savedTestNotice = signal<{ traceId: string; saved: SaveTestCaseResult } | null>(null);
 
   const compact = () => getUiDensity() === "compact";
 
@@ -201,6 +215,29 @@ export function SessionsPage() {
       });
     } finally {
       rerunning.set(false);
+    }
+  };
+
+  const handleSaveAsTest = async () => {
+    const d = detail();
+    if (!d || savingTest() || !isTerminalRunStatus(d.run.status)) return;
+    savingTest.set(true);
+    try {
+      const saved = await saveRunAsTestCase(d.run.trace_id, d.run.workspace_id);
+      savedTestNotice.set({ traceId: d.run.trace_id, saved });
+      pushToast({
+        title: L(`Saved test case: ${saved.case_name}`, `已保存测试用例：${saved.case_name}`),
+        description: saved.file,
+        tone: "success",
+      });
+    } catch (err) {
+      pushToast({
+        title: L("Failed to save test case", "保存测试用例失败"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      savingTest.set(false);
     }
   };
 
@@ -424,6 +461,18 @@ export function SessionsPage() {
               <Button
                 variant="ghost"
                 size="sm"
+                icon="check"
+                label={L("Save as test case", "保存为测试用例")}
+                loading={savingTest()}
+                disabled={!detail() || !isTerminalRunStatus(detail()!.run.status)}
+                testID="save-as-test-case-btn"
+                onPress={() => void handleSaveAsTest()}
+              />
+            </If>
+            <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
+              <Button
+                variant="ghost"
+                size="sm"
                 icon="edit"
                 label={L("Edit workflow", "编辑工作流")}
                 testID="run-detail-edit-workflow-btn"
@@ -509,6 +558,53 @@ export function SessionsPage() {
                     </Text>
                   </>
                 </PageHeader>
+
+                <If
+                  when={
+                    savedTestNotice() !== null &&
+                    savedTestNotice()!.traceId === detail()!.run.trace_id
+                  }
+                >
+                  <View
+                    testID="saved-test-case-banner"
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      paddingHorizontal: 14,
+                      paddingVertical: 10,
+                      borderRadius: corner.item,
+                      backgroundColor: tints.up,
+                      borderWidth: 1,
+                      borderColor: alpha(colors.up, 0.3),
+                    }}
+                  >
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>
+                        {L(
+                          `Saved case "${savedTestNotice()!.saved.case_name}"`,
+                          `已保存测试用例「${savedTestNotice()!.saved.case_name}」`,
+                        )}
+                      </Text>
+                      <Text style={{ fontSize: 12, fontFamily: mono, color: colors.muted }}>
+                        {savedTestNotice()!.saved.file}
+                      </Text>
+                    </View>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      icon="check"
+                      label={L("Open tests", "查看测试")}
+                      testID="open-saved-test-btn"
+                      onPress={() => {
+                        const targetWf = savedTestNotice()!.saved.workflow_name;
+                        setWorkflowPaneTab("tests");
+                        void openWorkflowEditor(targetWf);
+                      }}
+                    />
+                  </View>
+                </If>
 
                 {/* Shared RunExecutionView (Approvals + Final Output + Input middleSlot + Steps) */}
                 <RunExecutionView

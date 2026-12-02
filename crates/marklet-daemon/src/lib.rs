@@ -1190,6 +1190,10 @@ impl DaemonState {
             ));
         }
         std::fs::remove_file(&canon_path).map_err(|e| e.to_string())?;
+        if let Some(stem) = canon_path.file_stem().and_then(|s| s.to_str()) {
+            let test_path = canon_dir.join(format!("{stem}.test.yaml"));
+            let _ = std::fs::remove_file(&test_path);
+        }
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),
         });

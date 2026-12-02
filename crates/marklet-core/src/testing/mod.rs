@@ -1593,9 +1593,6 @@ pub async fn save_run_as_test_case(
                 if tc.tool_name.starts_with("wf.") || tc.tool_name.starts_with("wf__") {
                     continue;
                 }
-                if tc.require_approval && tc.status != "rejected" {
-                    approvals.push(tc.tool_name.clone());
-                }
                 if tc.status == "rejected" {
                     continue;
                 }

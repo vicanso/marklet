@@ -1524,3 +1524,75 @@ test(
   },
   45_000,
 );
+
+test(
+  "saves finished run as test case and runs debounced Tests suite on workflow save",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    const wfName = `p4_ui_${Date.now().toString(36)}`;
+
+    // 1. Create a fresh workflow and run it to completion in Workflows studio
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:new-wf-name-input", { timeout: 10_000 });
+    await app.type("id:new-wf-name-input", wfName);
+    await app.press("id:create-workflow-submit-btn");
+    await app.waitUntil(() => !app.shows("id:create-workflow-submit-btn"), { timeout: 10_000 });
+
+    await app.waitFor("id:studio-run-workflow-btn", { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes(`workflows/${wfName}.md`)),
+      { timeout: 10_000 },
+    );
+    await app.press("id:studio-run-workflow-btn");
+    await app.waitFor("id:wf-live-open-detail-btn", { timeout: 15_000 });
+    await app.waitUntil(
+      () =>
+        app.texts().some((t) => t === "Completed" || t === "已完成") &&
+        !app.shows("id:wf-live-cancel-btn"),
+      { timeout: 20_000 },
+    );
+    await app.press("id:wf-live-open-detail-btn");
+
+    // 2. Click "Save as test case" on finished run detail and open Tests tab
+    await app.waitFor("id:save-as-test-case-btn", { timeout: 10_000 });
+    await app.press("id:save-as-test-case-btn");
+    await app.waitFor("id:saved-test-case-banner", { timeout: 10_000 });
+    await app.waitFor("id:open-saved-test-btn", { timeout: 10_000 });
+    await app.press("id:open-saved-test-btn");
+
+    // 3. Verify WorkflowsPage Tests tab opens with the exported test case
+    await app.waitFor("id:wf-tests-panel", { timeout: 10_000 });
+    await app.waitFor("id:wf-pane-tab-tests", { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("from run ")),
+      { timeout: 10_000 },
+    );
+
+    // 4. Saving workflow triggers 1000ms-debounced test run and updates badge to Passed
+    await app.waitFor("id:save-workflow-btn", { timeout: 10_000 });
+    await app.press("id:save-workflow-btn");
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "Passed" || t === "通过"),
+      { timeout: 15_000 },
+    );
+
+    // 5. Manual "Run tests" button and switching back to Run pane work cleanly
+    await app.waitFor("id:wf-run-tests-btn", { timeout: 10_000 });
+    await app.press("id:wf-run-tests-btn");
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "Passed" || t === "通过"),
+      { timeout: 15_000 },
+    );
+    await app.press("id:wf-pane-tab-run");
+    await app.waitFor("id:studio-run-workflow-btn", { timeout: 10_000 });
+  },
+  60_000,
+);

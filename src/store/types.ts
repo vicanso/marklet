@@ -640,3 +640,43 @@ export type RunEvent =
       event: "service_status_changed";
       data: { workspace_id: string; service_id: string };
     };
+
+export interface WorkflowTestCaseSummary {
+  name: string;
+  description?: string | null;
+}
+
+export interface WorkflowTestSuiteSummary {
+  workflow: string;
+  file_name: string;
+  cases: WorkflowTestCaseSummary[];
+}
+
+export interface TestFileDiagnostic {
+  file_name: string;
+  severity: "error" | "warning" | "info";
+  code: string;
+  message: string;
+}
+
+export interface TestCaseResult {
+  workflow: string;
+  case: string;
+  passed: boolean;
+  failures: string[];
+  duration_ms: number;
+}
+
+export interface RunTestsSummary {
+  targets: string[];
+  diagnostics: TestFileDiagnostic[];
+  results: TestCaseResult[];
+  passed: number;
+  failed: number;
+}
+
+export interface SaveTestCaseResult {
+  file: string;
+  case_name: string;
+  workflow_name: string;
+}
