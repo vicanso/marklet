@@ -253,6 +253,8 @@ export interface ParsedWorkflow {
   max_workflow_steps: number;
   max_depth?: number;
   max_context_chars?: number;
+  timeout?: string | null;
+  timeout_secs?: number | null;
   schedule?: WorkflowSchedule | null;
   token_budget?: WorkflowTokenBudget | null;
   input_schema?: unknown;

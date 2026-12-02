@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures::future::join_all;
@@ -211,12 +212,41 @@ pub async fn check_workflow_token_budget(
     Ok(())
 }
 
-pub async fn execute_workflow_run(params: ExecuteRunParams) -> Result<RunRecord, String> {
+pub async fn execute_workflow_run(mut params: ExecuteRunParams) -> Result<RunRecord, String> {
     let resolved_input = apply_input_defaults(&params.workflow, &params.input);
     validate_run_input(&params.workflow, &resolved_input)?;
 
     let run_start = Instant::now();
     let started_at = Utc::now().to_rfc3339();
+
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timeout_label = params
+        .workflow
+        .timeout
+        .clone()
+        .or_else(|| params.workflow.timeout_secs.map(|s| format!("{s}s")));
+    let watchdog_handle = if let Some(timeout_secs) = params.workflow.timeout_secs {
+        let run_cancel = params
+            .cancel_token
+            .as_ref()
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
+        params.cancel_token = Some(run_cancel.clone());
+        let watchdog_cancel = run_cancel.clone();
+        let watchdog_flag = timed_out.clone();
+        Some(tokio::spawn(async move {
+            tokio::select! {
+                _ = watchdog_cancel.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
+                    watchdog_flag.store(true, Ordering::SeqCst);
+                    watchdog_cancel.cancel();
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     let ws_path = Path::new(&params.workspace.path);
 
     let mut run = RunRecord {
@@ -1614,6 +1644,15 @@ pub async fn execute_workflow_run(params: ExecuteRunParams) -> Result<RunRecord,
             }
         }
 
+        if timed_out.load(Ordering::SeqCst) && step_record.status == RunStatus::Cancelled {
+            let label = timeout_label.as_deref().unwrap_or("configured limit");
+            let msg = format!("Workflow timed out after {label}");
+            step_record.status = RunStatus::Failed;
+            step_record.error = Some(msg.clone());
+            terminal_status = RunStatus::Failed;
+            run_error = Some(msg);
+        }
+
         step_record.latency_ms = step_timer.elapsed().as_millis() as u64;
         step_record.finished_at = Some(Utc::now().to_rfc3339());
         params.store.finish_step(&step_record).await?;
@@ -1661,6 +1700,16 @@ pub async fn execute_workflow_run(params: ExecuteRunParams) -> Result<RunRecord,
         } else {
             break;
         }
+    }
+
+    if let Some(handle) = watchdog_handle {
+        handle.abort();
+    }
+    if timed_out.load(Ordering::SeqCst) {
+        params.approval_broker.cancel_for_trace(&run.trace_id).await;
+        let label = timeout_label.as_deref().unwrap_or("configured limit");
+        terminal_status = RunStatus::Failed;
+        run_error = Some(format!("Workflow timed out after {label}"));
     }
 
     run.status = terminal_status;

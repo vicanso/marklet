@@ -84,6 +84,8 @@ pub struct WorkflowFrontmatter {
     #[serde(default = "default_max_context_chars")]
     pub max_context_chars: usize,
     #[serde(default)]
+    pub timeout: Option<String>,
+    #[serde(default)]
     pub schedule: Option<WorkflowScheduleInput>,
     #[serde(default)]
     pub token_budget: Option<WorkflowTokenBudgetInput>,
@@ -199,6 +201,49 @@ pub fn parse_token_budget(spec: &WorkflowTokenBudgetInput) -> Result<NormalizedT
     })
 }
 
+/// Parses and validates a workflow-level total run timeout (`<N>s`, `<N>m`, `<N>h`, min 10s, max 24h).
+pub fn parse_workflow_timeout(raw: &str) -> Result<(String, u64), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("workflow timeout cannot be empty".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_str, mult) = if let Some(s) = lower.strip_suffix('s') {
+        (s.trim(), 1u64)
+    } else if let Some(s) = lower.strip_suffix('m') {
+        (s.trim(), 60u64)
+    } else if let Some(s) = lower.strip_suffix('h') {
+        (s.trim(), 3600u64)
+    } else {
+        return Err(format!(
+            "invalid workflow timeout `{trimmed}` (expected `<N>s`, `<N>m`, or `<N>h`)"
+        ));
+    };
+
+    let val = num_str.parse::<u64>().map_err(|_| {
+        format!("invalid workflow timeout `{trimmed}` (expected positive integer duration)")
+    })?;
+    if val == 0 {
+        return Err(format!(
+            "workflow timeout `{trimmed}` must be greater than 0 (minimum is 10s)"
+        ));
+    }
+    let secs = val
+        .checked_mul(mult)
+        .ok_or_else(|| format!("workflow timeout `{trimmed}` overflows"))?;
+    if secs < 10 {
+        return Err(format!(
+            "workflow timeout `{trimmed}` is too short (minimum is 10s)"
+        ));
+    }
+    if secs > 86_400 {
+        return Err(format!(
+            "workflow timeout `{trimmed}` exceeds maximum allowed 24h (86400s)"
+        ));
+    }
+    Ok((lower, secs))
+}
+
 fn default_max_tool_steps() -> usize {
     5
 }
@@ -233,6 +278,12 @@ pub struct ParsedWorkflow {
     pub max_depth: usize,
     #[serde(default = "default_max_context_chars")]
     pub max_context_chars: usize,
+    #[serde(default)]
+    pub timeout: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub timeout_error: Option<String>,
     #[serde(default)]
     pub schedule: Option<NormalizedSchedule>,
     #[serde(default)]
@@ -379,6 +430,19 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         );
     }
 
+    let (timeout, timeout_secs, timeout_error) = match fm
+        .timeout
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => (None, None, None),
+        Some(raw_t) => match parse_workflow_timeout(raw_t) {
+            Ok((norm, secs)) => (Some(norm), Some(secs), None),
+            Err(e) => (None, None, Some(e)),
+        },
+    };
+
     let (schedule, schedule_error) = match fm.schedule {
         None => (None, None),
         Some(spec) => match parse_schedule(&spec) {
@@ -403,6 +467,9 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         max_workflow_steps: fm.max_workflow_steps,
         max_depth: fm.max_depth,
         max_context_chars: fm.max_context_chars,
+        timeout,
+        timeout_secs,
+        timeout_error,
         schedule,
         schedule_error,
         token_budget,
@@ -489,6 +556,15 @@ pub fn validate_workflow_with_context(
             DiagnosticSeverity::Error,
             "INVALID_MAX_DEPTH",
             "Workflow `max_depth` must be at least 1",
+        ));
+    }
+
+    if let Some(err) = &wf.timeout_error {
+        diags.push(diag(
+            2,
+            DiagnosticSeverity::Error,
+            "INVALID_TIMEOUT",
+            format!("Invalid workflow `timeout`: {err}"),
         ));
     }
 

@@ -56,6 +56,7 @@ export interface EditableWorkflowDoc {
   max_workflow_steps: number;
   max_depth?: number;
   max_context_chars?: number;
+  timeout?: string;
   schedule: WorkflowScheduleModel | null;
   token_budget: WorkflowTokenBudget | null;
   input_schema: Record<string, unknown> | null;
@@ -512,6 +513,7 @@ export function parsedToEditableDoc(
     max_depth: typeof parsed.max_depth === "number" ? parsed.max_depth : undefined,
     max_context_chars:
       typeof parsed.max_context_chars === "number" ? parsed.max_context_chars : undefined,
+    timeout: parsed.timeout ?? undefined,
     schedule,
     token_budget: tokenBudget,
     input_schema: inputSchema,
@@ -566,6 +568,9 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
   }
   if (typeof doc.max_context_chars === "number" && doc.max_context_chars !== 32000) {
     fm.push(`max_context_chars: ${Math.max(1000, Math.round(doc.max_context_chars))}`);
+  }
+  if (doc.timeout && doc.timeout.trim().length > 0) {
+    fm.push(`timeout: ${formatYamlScalar(doc.timeout.trim())}`);
   }
 
   if (doc.schedule) {

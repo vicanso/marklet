@@ -1294,6 +1294,13 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                 <If when={Boolean(doc()!.schedule?.enabled)}>
                   <Badge size="sm" variant="info" label={formatScheduleBadgeLabel(doc()!.schedule!)} />
                 </If>
+                <If when={Boolean(doc()!.timeout?.trim())}>
+                  <Badge
+                    size="sm"
+                    variant="neutral"
+                    label={L(`Timeout ${doc()!.timeout!.trim()}`, `超时 ${doc()!.timeout!.trim()}`)}
+                  />
+                </If>
                 <If
                   when={Boolean(props.budgetStatus?.enabled)}
                   else={
@@ -1398,6 +1405,27 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                         }
                       />
                     </Field>
+                    <View style={{ flex: 1, minWidth: 180 }}>
+                      <Field
+                        label={L("Run timeout (optional)", "单次总超时（可选）")}
+                        description={L(
+                          "e.g. 90s, 5m, 30m, 2h (min 10s, max 24h)",
+                          "如 90s、5m、30m、2h（10s~24h，留空不限）",
+                        )}
+                      >
+                        <Input
+                          testID="wf-timeout-input"
+                          value={doc()!.timeout ?? ""}
+                          placeholder="5m"
+                          onChange={(val) =>
+                            updateDoc((prev) => ({
+                              ...prev,
+                              timeout: val.trim() ? val : undefined,
+                            }))
+                          }
+                        />
+                      </Field>
+                    </View>
                   </View>
 
                   <Separator />

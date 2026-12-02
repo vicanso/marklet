@@ -3482,3 +3482,138 @@ fn ordered_multi_rule_schedule_validation_priority_preview_and_yaml_roundtrip() 
     assert_eq!(norm.rules.len(), 2);
     assert_eq!(norm.rules[0].window.as_deref(), Some("08:00-18:00"));
 }
+
+#[tokio::test]
+async fn workflow_timeout_validation_and_enforcement() {
+    use marklet_core::config::models::load_models_for_workspace;
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::config::tools::load_tools_file;
+    use marklet_core::config::workflow::{
+        parse_workflow_timeout, validate_workflow, DiagnosticSeverity,
+    };
+    use std::time::Instant;
+
+    // 1. Valid parsing
+    assert_eq!(parse_workflow_timeout("5m").unwrap(), ("5m".to_string(), 300));
+    assert_eq!(parse_workflow_timeout("90s").unwrap(), ("90s".to_string(), 90));
+    assert_eq!(parse_workflow_timeout("2H").unwrap(), ("2h".to_string(), 7200));
+
+    // 2. Invalid diagnostics (`INVALID_TIMEOUT`)
+    for bad in ["5s", "48h", "abc"] {
+        let md = format!(
+            "---\nname: bad_timeout\nmodel: mock-smart\ntimeout: \"{bad}\"\nsteps:\n  - id: done\n    type: end\n---\n"
+        );
+        let parsed = parse_workflow_markdown(&md).unwrap();
+        assert!(parsed.timeout_secs.is_none());
+        let diags = validate_workflow(&parsed, None, None);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error && d.code == "INVALID_TIMEOUT"),
+            "expected INVALID_TIMEOUT for `{bad}`, got: {diags:?}"
+        );
+    }
+
+    // 3. Live enforcement on a slow bash `sleep 5` tool interrupted at 1s
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("timeout_ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: slow_sleep
+    type: bash
+    description: Sleep for 5 seconds
+    command: "/bin/sleep"
+    args: ["5"]
+    timeout_ms: 15000
+    parameters:
+      type: object
+      properties: {}
+      additionalProperties: false
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "timeout_ws".to_string(),
+        name: "Timeout WS".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: "2026-12-02T00:00:00Z".to_string(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let mut wf = parse_workflow_markdown(
+        r#"---
+name: slow_wf
+model: mock-smart
+timeout: "10s"
+steps:
+  - id: wait_step
+    type: tool
+    tool: slow_sleep
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    assert_eq!(wf.timeout.as_deref(), Some("10s"));
+    assert_eq!(wf.timeout_secs, Some(10));
+
+    // Shorten to 1s for fast deterministic enforcement test
+    wf.timeout = Some("1s".to_string());
+    wf.timeout_secs = Some(1);
+
+    let t0 = Instant::now();
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_timeout_1".to_string(),
+        session_id: "sess_timeout_1".to_string(),
+        workspace: ws,
+        workflow: wf,
+        input: json!({}),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 10_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    let elapsed = t0.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "expected workflow timeout to interrupt within <3s, took {elapsed:?}"
+    );
+    assert_eq!(run.status, RunStatus::Failed);
+    assert!(
+        run.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Workflow timed out"),
+        "expected timeout error, got: {:?}",
+        run.error
+    );
+    let detail = store.get_run_detail("trace_timeout_1").await.unwrap().unwrap();
+    assert_eq!(detail.run.status, RunStatus::Failed);
+    assert_eq!(detail.steps.len(), 1);
+    assert_eq!(detail.steps[0].status, RunStatus::Failed);
+}
