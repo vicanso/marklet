@@ -19,7 +19,9 @@ import {
   getDaemonMode,
   getPendingApprovalCount,
   getPendingApprovals,
+  getScheduleStatuses,
   getSelectedTraceId,
+  getServiceStatuses,
   getSessions,
   getStatsOverview,
   getWorkflows,
@@ -35,7 +37,7 @@ import {
   setSidebarOpen,
   startWorkflowRun,
 } from "../store/appStore";
-import type { RunStatus } from "../store/types";
+import type { RunStatus, SessionSummary } from "../store/types";
 import {
   alpha,
   cardEdge,
@@ -166,16 +168,36 @@ export function Sidebar() {
 
   const pinnedPresets = () => getQuickRunPresets().filter((p) => p.pinned);
   const runningSessions = () => getSessions().filter((s) => s.status === "running");
-  const recentSessions = () =>
-    getSessions()
-      .filter((s) => s.status !== "running")
-      .slice(0, getRecentRunsLimit());
+  const recentSessions = () => {
+    const limit = getRecentRunsLimit();
+    const out: SessionSummary[] = [];
+    const seenEmptyScheduledWf = new Set<string>();
+    for (const s of getSessions()) {
+      if (s.status === "running") continue;
+      const isEmptyScheduledTick =
+        s.source === "schedule" &&
+        s.status === "completed" &&
+        (s.total_tokens?.total_tokens ?? 0) === 0;
+      if (isEmptyScheduledTick) {
+        if (seenEmptyScheduledWf.has(s.workflow_name)) continue;
+        seenEmptyScheduledWf.add(s.workflow_name);
+      }
+      out.push(s);
+      if (out.length >= limit) break;
+    }
+    return out;
+  };
 
   const mcpSummary = () => {
     const h = getDaemonHealth();
     if (!h || h.mcp_total === 0) return "";
     return `${h.mcp_connected}/${h.mcp_total}`;
   };
+
+  const enabledScheduleCount = () =>
+    getScheduleStatuses().filter((s) => s.enabled).length +
+    getServiceStatuses().filter((s) => s.state === "running" || s.state === "starting" || s.enabled)
+      .length;
 
   const openNewPreset = () => {
     editingPreset.set(null);
@@ -458,6 +480,29 @@ export function Sidebar() {
             </SidebarRow>
 
             <SidebarRow
+              onPress={() => selectSection("schedules")}
+              selected={activeSection() === "schedules"}
+              testID="nav-schedules"
+              title={L("Tasks & Services", "任务与服务")}
+            >
+              <>
+                <Icon
+                  name="calendar-clock"
+                  size={17}
+                  tint={activeSection() === "schedules" ? colors.text : colors.muted}
+                />
+                <Text style={{ ...rowText(), fontWeight: activeSection() === "schedules" ? "600" : "400" }}>
+                  {L("Tasks & Services", "任务与服务")}
+                </Text>
+                <If when={enabledScheduleCount() > 0}>
+                  <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                    {String(enabledScheduleCount())}
+                  </Text>
+                </If>
+              </>
+            </SidebarRow>
+
+            <SidebarRow
               onPress={() => selectSection("tools")}
               selected={activeSection() === "tools"}
               testID="nav-tools"
@@ -543,8 +588,8 @@ export function Sidebar() {
             </>
           </If>
 
-          {/* Pending approvals */}
-          <If when={getSidebarSections().approvals}>
+          {/* Pending approvals (only shown when active items exist) */}
+          <If when={getSidebarSections().approvals && getPendingApprovals().length > 0}>
             <>
               <SideHeading
                 title={L("Needs approval", "待审批")}
@@ -574,14 +619,11 @@ export function Sidebar() {
                   </SidebarRow>
                 )}
               </Each>
-              <If when={getPendingApprovals().length === 0}>
-                <SideEmpty text={L("Nothing waiting on you", "暂无待处理审批")} />
-              </If>
             </>
           </If>
 
-          {/* Running */}
-          <If when={getSidebarSections().running}>
+          {/* Running (only shown when active items exist) */}
+          <If when={getSidebarSections().running && runningSessions().length > 0}>
             <>
               <SideHeading
                 title={L("Running", "运行中")}
@@ -614,9 +656,6 @@ export function Sidebar() {
                   </SidebarRow>
                 )}
               </Each>
-              <If when={runningSessions().length === 0}>
-                <SideEmpty text={L("Idle", "空闲")} />
-              </If>
             </>
           </If>
 

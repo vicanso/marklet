@@ -114,6 +114,7 @@ impl SecretStore {
     pub fn new(marklet_home: PathBuf) -> Self {
         let use_file_backend = std::env::var_os("MARKLET_HOME").is_some()
             || std::env::var("MARKLET_SECRETS_BACKEND").as_deref() == Ok("file")
+            || crate::store::starter::is_dev_or_test_env()
             || !cfg!(target_os = "macos");
         Self {
             marklet_home,

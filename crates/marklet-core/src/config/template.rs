@@ -17,6 +17,8 @@ pub struct RunContext {
     #[serde(default)]
     pub steps: BTreeMap<String, StepOutputValue>,
     #[serde(default)]
+    pub last_output_step_id: Option<String>,
+    #[serde(default)]
     pub context_entries: Vec<String>,
     #[serde(default)]
     pub state: serde_json::Map<String, Value>,
@@ -28,6 +30,14 @@ pub struct RunContext {
     pub step_visits: BTreeMap<String, usize>,
     #[serde(default)]
     pub executed_steps: usize,
+}
+
+impl RunContext {
+    pub fn record_step_output(&mut self, step_id: impl Into<String>, output: StepOutputValue) {
+        let id = step_id.into();
+        self.steps.insert(id.clone(), output);
+        self.last_output_step_id = Some(id);
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,11 +97,29 @@ pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
         let mut parts = rest.splitn(3, '.');
         let step_id = parts.next()?;
         let field = parts.next()?;
+        let sub = parts.next();
+        if step_id == "prev" && field == "id" {
+            return match sub {
+                None => ctx
+                    .last_output_step_id
+                    .as_ref()
+                    .map(|id| Value::String(id.clone())),
+                Some(_) => None,
+            };
+        }
         if field != "output" {
             return None;
         }
-        let step_out = ctx.steps.get(step_id)?;
-        match parts.next() {
+        let step_out = ctx.steps.get(step_id).or_else(|| {
+            if step_id == "prev" {
+                ctx.last_output_step_id
+                    .as_deref()
+                    .and_then(|id| ctx.steps.get(id))
+            } else {
+                None
+            }
+        })?;
+        match sub {
             None => {
                 if let Some(parsed) = &step_out.parsed {
                     Some(parsed.clone())

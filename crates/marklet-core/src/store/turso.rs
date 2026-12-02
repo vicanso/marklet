@@ -561,25 +561,73 @@ impl TursoStore {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RunRecord>, String> {
+        self.list_runs_filtered(workspace_id, status, None, false, query, limit)
+            .await
+    }
+
+    pub async fn list_runs_filtered(
+        &self,
+        workspace_id: Option<&str>,
+        status: Option<&str>,
+        source_filter: Option<&str>,
+        hide_empty: bool,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RunRecord>, String> {
         let conn = self.conn.lock().await;
-        let sql = format!("SELECT {RUN_SELECT_COLS} FROM runs ORDER BY started_at DESC LIMIT ?1");
-        let rows = query_all(&conn, &sql, params![(limit.max(50) * 4) as i64], row_to_run).await?;
+        let mut clauses: Vec<String> = Vec::new();
+        let mut bind_params: Vec<Value> = Vec::new();
+
+        if let Some(ws) = workspace_id.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+            bind_params.push(Value::from(ws.to_string()));
+            clauses.push(format!("workspace_id = ?{}", bind_params.len()));
+        }
+        if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+            bind_params.push(Value::from(st.to_string()));
+            clauses.push(format!("status = ?{}", bind_params.len()));
+        }
+        if let Some(src) = source_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        {
+            if src.eq_ignore_ascii_case("manual") {
+                clauses.push("LOWER(source) != 'schedule'".to_string());
+            } else {
+                bind_params.push(Value::from(src.to_ascii_lowercase()));
+                clauses.push(format!("LOWER(source) = ?{}", bind_params.len()));
+            }
+        }
+        if hide_empty {
+            clauses.push(
+                "(total_tokens > 0 OR status IN ('running', 'waiting_approval', 'failed', 'rejected'))"
+                    .to_string(),
+            );
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+
+        let fetch_limit = if query.map(str::trim).is_some_and(|s| !s.is_empty()) {
+            (limit.max(50) * 4) as i64
+        } else {
+            limit.max(1) as i64
+        };
+        bind_params.push(Value::from(fetch_limit));
+        let limit_idx = bind_params.len();
+
+        let sql = format!(
+            "SELECT {RUN_SELECT_COLS} FROM runs{where_sql} ORDER BY started_at DESC LIMIT ?{limit_idx}"
+        );
+        let rows = query_all(&conn, &sql, bind_params, row_to_run).await?;
 
         let q_lower = query
             .map(|q| q.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
         let mut out = Vec::new();
         for run in rows {
-            if let Some(ws) = workspace_id {
-                if !ws.is_empty() && ws != "all" && run.workspace_id != ws {
-                    continue;
-                }
-            }
-            if let Some(st) = status {
-                if !st.is_empty() && st != "all" && run.status.as_str() != st {
-                    continue;
-                }
-            }
             if let Some(q) = &q_lower {
                 let hay = format!(
                     "{} {} {} {} {} {}",
@@ -610,8 +658,28 @@ impl TursoStore {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SessionSummary>, String> {
+        self.list_session_summaries_filtered(workspace_id, status, None, false, query, limit)
+            .await
+    }
+
+    pub async fn list_session_summaries_filtered(
+        &self,
+        workspace_id: Option<&str>,
+        status: Option<&str>,
+        source_filter: Option<&str>,
+        hide_empty: bool,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SessionSummary>, String> {
         let runs = self
-            .list_runs(workspace_id, None, None, limit.max(200))
+            .list_runs_filtered(
+                workspace_id,
+                None,
+                source_filter,
+                hide_empty,
+                None,
+                limit.max(200),
+            )
             .await?;
         let pending = self.list_pending_approvals().await?;
         let mut pending_by_session: HashMap<String, usize> = HashMap::new();
@@ -647,6 +715,26 @@ impl TursoStore {
                 }
             }
 
+            let mut total_tokens = TokenUsage::default();
+            let mut total_latency = 0u64;
+            for r in group {
+                total_tokens.add(&r.total_tokens);
+                total_latency += r.latency_ms;
+            }
+
+            if hide_empty
+                && total_tokens.total_tokens == 0
+                && !matches!(
+                    latest.status,
+                    RunStatus::Running
+                        | RunStatus::WaitingApproval
+                        | RunStatus::Failed
+                        | RunStatus::Rejected
+                )
+            {
+                continue;
+            }
+
             let input_preview = preview_input(&latest.input_json);
             let output_preview = latest
                 .final_output
@@ -672,13 +760,6 @@ impl TursoStore {
                 if !hay.contains(q) {
                     continue;
                 }
-            }
-
-            let mut total_tokens = TokenUsage::default();
-            let mut total_latency = 0u64;
-            for r in group {
-                total_tokens.add(&r.total_tokens);
-                total_latency += r.latency_ms;
             }
 
             summaries.push(SessionSummary {
@@ -1061,6 +1142,26 @@ impl TursoStore {
         .await
     }
 
+    pub async fn latest_run_for_workflow(
+        &self,
+        workspace_id: &str,
+        workflow_name: &str,
+    ) -> Result<Option<(String, String, RunStatus)>, String> {
+        let conn = self.conn.lock().await;
+        query_optional(
+            &conn,
+            "SELECT trace_id, started_at, status FROM runs WHERE workspace_id = ?1 AND workflow_name = ?2 ORDER BY started_at DESC LIMIT 1",
+            params![workspace_id, workflow_name],
+            |row| {
+                let trace_id = row_str(row, 0)?;
+                let started_at = row_str(row, 1)?;
+                let status_str = row_str(row, 2)?;
+                Ok((trace_id, started_at, RunStatus::from_str(&status_str)))
+            },
+        )
+        .await
+    }
+
     /// Returns `true` if a workflow checkpoint key has already been committed for this workspace + workflow.
     pub async fn has_checkpoint(
         &self,
@@ -1114,6 +1215,70 @@ impl TursoStore {
         .await
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Computes effective total tokens consumed by a workflow since `since_rfc3339`,
+    /// returning `(used_tokens, oldest_consuming_started_at)` for exact rolling-window `resets_at`.
+    pub async fn workflow_window_token_usage(
+        &self,
+        workspace_id: &str,
+        workflow_name: &str,
+        since_rfc3339: &str,
+        exclude_trace_id: Option<&str>,
+    ) -> Result<(u64, Option<String>), String> {
+        let since_dt = DateTime::parse_from_rfc3339(since_rfc3339)
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|e| format!("invalid timestamp `{since_rfc3339}`: {e}"))?;
+
+        let conn = self.conn.lock().await;
+        let rows = query_all(
+            &conn,
+            "SELECT r.trace_id, MAX(r.total_tokens, COALESCE((SELECT SUM(s.total_tokens) FROM run_steps s WHERE s.trace_id = r.trace_id), 0)) AS effective_tokens, r.started_at
+             FROM runs r
+             WHERE r.workspace_id = ?1 AND r.workflow_name = ?2
+             ORDER BY r.started_at DESC",
+            params![workspace_id, workflow_name],
+            |row| Ok((row_str(row, 0)?, row_i64(row, 1)?, row_str(row, 2)?)),
+        )
+        .await?;
+
+        let mut total = 0u64;
+        let mut oldest_dt: Option<DateTime<Utc>> = None;
+        for (trace_id, effective_tokens, started_at) in rows {
+            if exclude_trace_id == Some(trace_id.as_str()) {
+                continue;
+            }
+            if let Ok(started_dt) =
+                DateTime::parse_from_rfc3339(&started_at).map(|d| d.with_timezone(&Utc))
+            {
+                if started_dt >= since_dt {
+                    let tokens = effective_tokens.max(0) as u64;
+                    total = total.saturating_add(tokens);
+                    if tokens > 0 {
+                        match oldest_dt {
+                            None => oldest_dt = Some(started_dt),
+                            Some(cur) if started_dt < cur => oldest_dt = Some(started_dt),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        Ok((total, oldest_dt.map(|dt| dt.to_rfc3339())))
+    }
+
+    /// Computes effective total tokens consumed by a workflow since `since_rfc3339`.
+    pub async fn workflow_tokens_since(
+        &self,
+        workspace_id: &str,
+        workflow_name: &str,
+        since_rfc3339: &str,
+        exclude_trace_id: Option<&str>,
+    ) -> Result<u64, String> {
+        let (total, _) = self
+            .workflow_window_token_usage(workspace_id, workflow_name, since_rfc3339, exclude_trace_id)
+            .await?;
+        Ok(total)
     }
 }
 

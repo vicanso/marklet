@@ -31,6 +31,40 @@ tools:
           description: "Service name, e.g. checkout-api"
       required: ["service"]
 
+  - name: wecom_notify
+    display_name: "企微群通知 (Markdown v2)"
+    type: http
+    description: >-
+      通过企业微信群机器人 Webhook URL 发送 markdown_v2 格式通知。
+      content 必须严格遵守企微 markdown_v2 支持的语法子集：
+      1-6级标题（# 后需带空格）、*斜体*、**加粗**、无序/有序列表（支持缩进子列表）、
+      1-3级引用（> / >> / >>>）、链接 [文字](url) 与图片 ![alt](url)、分割线 ---、
+      行内代码 `code` 与独立代码块 ```、以及 Markdown 表格；不要使用不支持的 HTML 或字体颜色标签。
+    method: POST
+    url: "{{webhook_url}}"
+    headers:
+      Content-Type: application/json
+    body:
+      msgtype: markdown_v2
+      markdown_v2:
+        content: "{{content}}"
+    timeout_ms: 10000
+    max_output_chars: 4000
+    require_approval: false
+    parameters:
+      type: object
+      properties:
+        webhook_url:
+          type: string
+          description: "企业微信群机器人 Webhook 通知地址，例如 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+        content:
+          type: string
+          description: "markdown_v2 格式消息正文（仅支持 1-6级标题且#后加空格、*斜体*、**加粗**、无序/有序列表、1-3级引用、链接/图片、---分割线、行内/独立代码块、表格）"
+      required:
+        - webhook_url
+        - content
+      additionalProperties: false
+
 mcp_servers:
   - name: crm
     transport: stdio

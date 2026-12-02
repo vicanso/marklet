@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -6,6 +7,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::Value;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::template::value_to_display_string;
@@ -206,6 +208,278 @@ pub async fn execute_bash_tool(
                     config.max_output_chars,
                 ))
             }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_executable_shebang_script(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.permissions().mode() & 0o111 == 0 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut prefix = [0u8; 2];
+    file.read_exact(&mut prefix).is_ok() && &prefix == b"#!"
+}
+
+#[cfg(not(unix))]
+fn is_executable_shebang_script(_path: &Path) -> bool {
+    false
+}
+
+/// Execute a scheduled Bash/Shell script (inline `command` or `script` file path).
+///
+/// Only `env` values undergo `${SECRET}` resolution so bash `${VAR}` parameter expansions in
+/// `command` pass through verbatim.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_scheduled_bash_script(
+    job_id: &str,
+    command: Option<&str>,
+    script: Option<&str>,
+    cwd: Option<&str>,
+    env: &BTreeMap<String, String>,
+    timeout_ms: u64,
+    max_output_chars: usize,
+    workspace_dir: &Path,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+    cancel_token: Option<&CancellationToken>,
+) -> ToolExecOutcome {
+    let mut resolved_env = BTreeMap::new();
+    for (k, v) in env {
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        match resolver.resolve_template(v, redactor) {
+            Ok(val) => {
+                redactor.register(&val);
+                resolved_env.insert(key.to_string(), val);
+            }
+            Err(e) => return ToolExecOutcome::Error(e.to_string()),
+        }
+    }
+
+    let resolved_cwd = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => {
+            let p = Path::new(c);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                workspace_dir.join(p)
+            }
+        }
+        None => workspace_dir.to_path_buf(),
+    };
+
+    let inline_cmd = command.map(str::trim).filter(|s| !s.is_empty());
+    let script_path = script.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut cmd = match (inline_cmd, script_path) {
+        (Some(raw_cmd), None) => {
+            #[cfg(unix)]
+            {
+                let shell = if Path::new("/bin/bash").exists() {
+                    "/bin/bash"
+                } else {
+                    "/bin/sh"
+                };
+                let mut c = Command::new(shell);
+                c.arg("-c").arg(raw_cmd);
+                c
+            }
+            #[cfg(not(unix))]
+            {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg(raw_cmd);
+                c
+            }
+        }
+        (None, Some(rel_script)) => {
+            let p = Path::new(rel_script);
+            let resolved_script = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                workspace_dir.join(p)
+            };
+            if !resolved_script.is_file() {
+                return ToolExecOutcome::Error(format!(
+                    "scheduled job `{job_id}` script not found: `{}`",
+                    resolved_script.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                if is_executable_shebang_script(&resolved_script) {
+                    Command::new(&resolved_script)
+                } else {
+                    let shell = if Path::new("/bin/bash").exists() {
+                        "/bin/bash"
+                    } else {
+                        "/bin/sh"
+                    };
+                    let mut c = Command::new(shell);
+                    c.arg(&resolved_script);
+                    c
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg(&resolved_script);
+                c
+            }
+        }
+        _ => {
+            return ToolExecOutcome::Error(format!(
+                "scheduled job `{job_id}` must specify either `command` or `script`"
+            ));
+        }
+    };
+
+    cmd.current_dir(&resolved_cwd)
+        .envs(&resolved_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return ToolExecOutcome::Error(format!(
+                "failed to spawn scheduled job `{job_id}`: {err}"
+            ));
+        }
+    };
+
+    let timeout_dur = Duration::from_millis(timeout_ms.max(100));
+    let output_res = if let Some(tok) = cancel_token {
+        tokio::select! {
+            _ = tok.cancelled() => {
+                return ToolExecOutcome::Error(format!("scheduled job `{job_id}` was cancelled"));
+            }
+            _ = tokio::time::sleep(timeout_dur) => {
+                return ToolExecOutcome::Error(format!(
+                    "scheduled job `{job_id}` timed out after {timeout_ms}ms"
+                ));
+            }
+            res = child.wait_with_output() => res,
+        }
+    } else {
+        tokio::select! {
+            _ = tokio::time::sleep(timeout_dur) => {
+                return ToolExecOutcome::Error(format!(
+                    "scheduled job `{job_id}` timed out after {timeout_ms}ms"
+                ));
+            }
+            res = child.wait_with_output() => res,
+        }
+    };
+
+    match output_res {
+        Err(err) => ToolExecOutcome::Error(format!(
+            "failed waiting for scheduled job `{job_id}`: {err}"
+        )),
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if output.status.success() {
+                let text = match (stdout.is_empty(), stderr.is_empty()) {
+                    (false, false) => format!("{stdout}\n--- stderr ---\n{stderr}"),
+                    (false, true) => stdout,
+                    (true, false) => stderr,
+                    (true, true) => "(no output, exit code 0)".to_string(),
+                };
+                let redacted = redactor.redact_str(&text);
+                ToolExecOutcome::Success(truncate_chars(&redacted, max_output_chars))
+            } else {
+                let code = output.status.code().unwrap_or(-1);
+                let detail = match (stdout.is_empty(), stderr.is_empty()) {
+                    (false, false) => format!("{stderr}\n--- stdout ---\n{stdout}"),
+                    (_, false) => stderr,
+                    (false, true) => stdout,
+                    (true, true) => "command exited with no output".to_string(),
+                };
+                let redacted = redactor.redact_str(&detail);
+                ToolExecOutcome::Error(truncate_chars(
+                    &format!("ERROR (exit code {code}): {redacted}"),
+                    max_output_chars,
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn scheduled_bash_preserves_bash_expansion_and_redacts_env_secrets() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join(".env"), "MY_SECRET=super_secret_token_999\n").unwrap();
+
+        let resolver = SecretResolver::new(home, Some(&ws));
+        let redactor = SecretRedactor::new();
+        let mut env = BTreeMap::new();
+        env.insert("API_TOKEN".to_string(), "${MY_SECRET}".to_string());
+
+        let outcome = execute_scheduled_bash_script(
+            "bash_inline",
+            Some("fallback=\"ok\"; echo \"val=${MISSING:-$fallback} tok=$API_TOKEN\""),
+            None,
+            None,
+            &env,
+            5_000,
+            4_000,
+            &ws,
+            &resolver,
+            &redactor,
+            None,
+        )
+        .await;
+
+        match outcome {
+            ToolExecOutcome::Success(out) => {
+                assert!(out.contains("val=ok"), "got: {out}");
+                assert!(out.contains("tok=[REDACTED]"), "got: {out}");
+                assert!(!out.contains("super_secret_token_999"));
+            }
+            other => panic!("expected success, got: {other:?}"),
+        }
+
+        let script_file = ws.join("hello.sh");
+        std::fs::write(&script_file, "echo \"from_file:${1:-done}\"\n").unwrap();
+        let script_outcome = execute_scheduled_bash_script(
+            "bash_file",
+            None,
+            Some("hello.sh"),
+            None,
+            &BTreeMap::new(),
+            5_000,
+            4_000,
+            &ws,
+            &resolver,
+            &redactor,
+            None,
+        )
+        .await;
+
+        match script_outcome {
+            ToolExecOutcome::Success(out) => assert!(out.contains("from_file:done"), "got: {out}"),
+            other => panic!("expected script file success, got: {other:?}"),
         }
     }
 }

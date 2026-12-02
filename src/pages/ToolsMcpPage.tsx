@@ -43,6 +43,7 @@ import {
   mono,
   PageBar,
   pushToast,
+  SearchField,
   Segmented,
   SelectField,
   SettingsGroup,
@@ -54,16 +55,26 @@ import {
 
 interface ToolSchemaField {
   name: string;
-  type: "string" | "integer" | "number" | "boolean";
+  type: "string" | "integer" | "number" | "boolean" | "array" | "object" | "any";
   description?: string;
   required: boolean;
   enumValues: string[];
   defaultValue?: unknown;
 }
 
+const KNOWN_SCHEMA_FIELD_TYPES = new Set<ToolSchemaField["type"]>([
+  "string",
+  "integer",
+  "number",
+  "boolean",
+  "array",
+  "object",
+]);
+
 function sourceLabel(src: UnifiedToolSource): string {
   if (src === "bash") return "bash";
   if (src === "http") return "http";
+  if (typeof src === "object" && src && "ts" in src) return `ts:${src.ts.runtime}`;
   return `mcp:${src.mcp.server}`;
 }
 
@@ -100,11 +111,11 @@ function extractSchemaFields(schema: unknown): ToolSchemaField[] {
       : [],
   );
   return Object.entries(obj.properties).map(([name, def]) => {
-    const rawType = typeof def?.type === "string" ? def.type : "string";
+    const rawType = typeof def?.type === "string" ? def.type : undefined;
     const type: ToolSchemaField["type"] =
-      rawType === "integer" || rawType === "number" || rawType === "boolean"
-        ? rawType
-        : "string";
+      rawType && KNOWN_SCHEMA_FIELD_TYPES.has(rawType as ToolSchemaField["type"])
+        ? (rawType as ToolSchemaField["type"])
+        : "any";
     const enumValues = Array.isArray(def?.enum)
       ? def.enum.map((v) => String(v))
       : [];
@@ -123,9 +134,13 @@ function initialFormValues(fields: ToolSchemaField[]): Record<string, string> {
   const out: Record<string, string> = {};
   for (const f of fields) {
     if (f.defaultValue !== undefined && f.defaultValue !== null) {
-      out[f.name] = String(f.defaultValue);
+      out[f.name] = typeof f.defaultValue === "string" ? f.defaultValue : JSON.stringify(f.defaultValue);
     } else if (f.type === "boolean") {
       out[f.name] = "false";
+    } else if (f.type === "array") {
+      out[f.name] = "[]";
+    } else if (f.type === "object") {
+      out[f.name] = "{}";
     } else if (f.enumValues.length > 0) {
       out[f.name] = f.enumValues[0];
     } else if (f.name === "order_id") {
@@ -139,28 +154,79 @@ function initialFormValues(fields: ToolSchemaField[]): Record<string, string> {
   return out;
 }
 
+function parseSingleFormArg(
+  fieldType: ToolSchemaField["type"] | undefined,
+  raw: string,
+): { value: unknown; errorKind?: "array" | "object" } {
+  if (fieldType === "boolean") {
+    return { value: raw === "true" };
+  }
+  if (fieldType === "integer" || fieldType === "number") {
+    const n = Number(raw);
+    return { value: raw.trim() !== "" && Number.isFinite(n) ? n : raw };
+  }
+  const trimmed = raw.trim();
+  if (fieldType === "array") {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return { value: parsed };
+      }
+    } catch {
+      // fall through
+    }
+    return { value: raw, errorKind: "array" };
+  }
+  if (fieldType === "object") {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return { value: parsed };
+      }
+    } catch {
+      // fall through
+    }
+    return { value: raw, errorKind: "object" };
+  }
+  if (fieldType === "any" && (trimmed.startsWith("[") || trimmed.startsWith("{"))) {
+    try {
+      return { value: JSON.parse(trimmed) };
+    } catch {
+      return { value: raw };
+    }
+  }
+  return { value: raw };
+}
+
+function parseFormArgs(
+  fields: ToolSchemaField[],
+  values: Record<string, string>,
+): { args: Record<string, unknown>; invalidField?: { name: string; kind: "array" | "object" } } {
+  const byName = new Map(fields.map((f) => [f.name, f]));
+  const args: Record<string, unknown> = {};
+  let invalidField: { name: string; kind: "array" | "object" } | undefined;
+  for (const [k, raw] of Object.entries(values)) {
+    const def = byName.get(k);
+    const parsed = parseSingleFormArg(def?.type, raw);
+    args[k] = parsed.value;
+    if (parsed.errorKind && !invalidField) {
+      invalidField = { name: k, kind: parsed.errorKind };
+    }
+  }
+  return { args, invalidField };
+}
+
 function buildArgsFromForm(
   fields: ToolSchemaField[],
   values: Record<string, string>,
 ): Record<string, unknown> {
-  const byName = new Map(fields.map((f) => [f.name, f]));
-  const args: Record<string, unknown> = {};
-  for (const [k, raw] of Object.entries(values)) {
-    const def = byName.get(k);
-    if (def?.type === "boolean") {
-      args[k] = raw === "true";
-    } else if (def?.type === "integer" || def?.type === "number") {
-      const n = Number(raw);
-      args[k] = raw.trim() !== "" && Number.isFinite(n) ? n : raw;
-    } else {
-      args[k] = raw;
-    }
-  }
-  return args;
+  return parseFormArgs(fields, values).args;
 }
 
 export function ToolsMcpPage() {
   const tab = signal<"inspector" | "yaml">("inspector");
+  const toolSearch = signal("");
+  const toolSourceFilter = signal<"all" | "local" | "mcp">("all");
   const selectedToolName = signal<string | null>(null);
   const testInputMode = signal<"form" | "json">("form");
   const showRawSchema = signal(false);
@@ -176,6 +242,28 @@ export function ToolsMcpPage() {
   const editingTool = signal<ToolConfig | null>(null);
   const mcpDialogOpen = signal(false);
   const editingMcp = signal<McpServerConfig | null>(null);
+
+  const isLocalSource = (src: UnifiedToolSource) =>
+    src === "bash" || src === "http" || (typeof src === "object" && Boolean(src) && "ts" in src);
+
+  const localToolsCount = () => getTools().filter((t) => isLocalSource(t.source)).length;
+  const mcpToolsCount = () => getTools().filter((t) => !isLocalSource(t.source)).length;
+
+  const filteredTools = () => {
+    const mode = toolSourceFilter();
+    const q = toolSearch().trim().toLowerCase();
+    return getTools().filter((t) => {
+      if (mode === "local" && !isLocalSource(t.source)) return false;
+      if (mode === "mcp" && isLocalSource(t.source)) return false;
+      if (!q) return true;
+      return (
+        t.name.toLowerCase().includes(q) ||
+        (t.display_name ?? "").toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q) ||
+        sourceLabel(t.source).toLowerCase().includes(q)
+      );
+    });
+  };
 
   const openNewTool = () => {
     editingTool.set(null);
@@ -317,7 +405,19 @@ export function ToolsMcpPage() {
         return;
       }
     } else {
-      args = buildArgsFromForm(fields, testFormValues());
+      const parsed = parseFormArgs(fields, testFormValues());
+      if (parsed.invalidField) {
+        const { name: paramName, kind } = parsed.invalidField;
+        pushToast({
+          title:
+            kind === "array"
+              ? L(`Invalid JSON array for parameter ${paramName}`, `参数 ${paramName} 必须是有效的 JSON 数组`)
+              : L(`Invalid JSON object for parameter ${paramName}`, `参数 ${paramName} 必须是有效的 JSON 对象`),
+          tone: "danger",
+        });
+        return;
+      }
+      args = parsed.args;
     }
 
     testing.set(true);
@@ -499,21 +599,70 @@ export function ToolsMcpPage() {
               </>
             </SettingsGroup>
 
-            <SettingsGroup
-              title={L("Tools", "已注册工具")}
-              hint={L("Bash, HTTP and MCP tools available to workflows.", "工作流可调用的 Bash、HTTP 与 MCP 工具。")}
-            >
-              <>
-                <If when={getTools().length === 0}>
-                  <SettingsItem first>
-                    <Text style={{ fontSize: 13.5, color: colors.faint }}>
-                      {L("No tools discovered yet", "暂未发现可用工具")}
-                    </Text>
-                  </SettingsItem>
-                </If>
-                <Each of={getTools()} key={(t) => t.name}>
+            <View style={{ gap: 10 }}>
+              <View
+                testID="tools-filter-bar"
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 10,
+                }}
+              >
+                <Segmented
+                  size="small"
+                  value={toolSourceFilter()}
+                  options={[
+                    { value: "all", label: L("All", "全部"), count: getTools().length, testID: "tools-filter-all" },
+                    { value: "local", label: L("Local", "本地工具"), count: localToolsCount(), testID: "tools-filter-local" },
+                    { value: "mcp", label: "MCP", count: mcpToolsCount(), testID: "tools-filter-mcp" },
+                  ]}
+                  onChange={(v) => toolSourceFilter.set(v)}
+                />
+                <SearchField
+                  testID="tools-search-input"
+                  value={toolSearch()}
+                  placeholder={L("Search tools…", "搜索工具名称、说明或来源…")}
+                  onChange={(val) => toolSearch.set(val)}
+                  onSubmit={() => {}}
+                  onClear={() => toolSearch.set("")}
+                  style={{ width: 240 }}
+                />
+              </View>
+
+              <SettingsGroup
+                title={L("Tools", "已注册工具")}
+                hint={L(
+                  "Bash, HTTP, TypeScript and MCP tools available to workflows.",
+                  "工作流可调用的 Bash、HTTP、TypeScript 与 MCP 工具。",
+                )}
+              >
+                <>
+                  <If when={getTools().length === 0}>
+                    <SettingsItem first>
+                      <Text style={{ fontSize: 13.5, color: colors.faint }}>
+                        {L("No tools discovered yet", "暂未发现可用工具")}
+                      </Text>
+                    </SettingsItem>
+                  </If>
+                  <If when={getTools().length > 0 && filteredTools().length === 0}>
+                    <SettingsItem first>
+                      <Text style={{ fontSize: 13.5, color: colors.faint }}>
+                        {L("No tools match the current filter.", "没有匹配当前筛选条件的工具。")}
+                      </Text>
+                    </SettingsItem>
+                  </If>
+                  <Each of={filteredTools()} key={(t) => t.name}>
                   {(tool, idx) => {
-                    const editable = () => tool().source === "bash" || tool().source === "http";
+                    const editable = () => {
+                      const src = tool().source;
+                      return (
+                        src === "bash" ||
+                        src === "http" ||
+                        (typeof src === "object" && Boolean(src) && "ts" in src)
+                      );
+                    };
                     const mcpServer = () => mcpServerNameOf(tool().source);
                     const schemaFields = () => extractSchemaFields(tool().parameters);
                     return (
@@ -641,7 +790,11 @@ export function ToolsMcpPage() {
                                           const next: Record<string, string> = {};
                                           for (const f of schemaFields()) {
                                             const v = parsed[f.name];
-                                            next[f.name] = v !== undefined && v !== null ? String(v) : "";
+                                            if (v === undefined || v === null) {
+                                              next[f.name] = "";
+                                            } else {
+                                              next[f.name] = typeof v === "string" ? v : JSON.stringify(v);
+                                            }
                                           }
                                           testFormValues.set(next);
                                         }
@@ -707,7 +860,15 @@ export function ToolsMcpPage() {
                                               else={
                                                 <Input
                                                   value={testFormValues()[field().name] ?? ""}
-                                                  placeholder={field().type}
+                                                  placeholder={
+                                                    field().type === "array"
+                                                      ? '["item1", "item2"]'
+                                                      : field().type === "object"
+                                                        ? '{"key": "value"}'
+                                                        : field().type === "any"
+                                                          ? L("string or JSON", "文本或 JSON")
+                                                          : field().type
+                                                  }
                                                   onChange={(val) =>
                                                     testFormValues.update((prev) => ({
                                                       ...prev,
@@ -802,6 +963,7 @@ export function ToolsMcpPage() {
                 </Each>
               </>
             </SettingsGroup>
+            </View>
           </Column>
         </Scroll>
       </If>

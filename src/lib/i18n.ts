@@ -7,6 +7,16 @@ export type ThemePref = "system" | "light" | "dark";
 export const LANG_STORAGE_KEY = "marklet.lang";
 export const THEME_STORAGE_KEY = "marklet.theme";
 
+let storageNamespace = "";
+
+export function setI18nStorageNamespace(ns: string): void {
+  storageNamespace = ns;
+}
+
+function scopedKey(key: string): string {
+  return storageNamespace ? `${storageNamespace}${key}` : key;
+}
+
 const langPref = signal<LangPref>("system");
 const themePref = signal<ThemePref>("system");
 
@@ -74,10 +84,11 @@ export function localizeActor(actor?: string | null): string {
 /** Update and persist the UI language preference. */
 export function setLangPref(pref: LangPref): void {
   langPref.set(pref);
+  const key = scopedKey(LANG_STORAGE_KEY);
   if (pref === "system") {
-    void Storage.removeItem(LANG_STORAGE_KEY).catch(() => {});
+    void Storage.removeItem(key).catch(() => {});
   } else {
-    void Storage.setItem(LANG_STORAGE_KEY, pref).catch(() => {});
+    void Storage.setItem(key, pref).catch(() => {});
   }
 }
 
@@ -85,10 +96,11 @@ export function setLangPref(pref: LangPref): void {
 export function setThemePref(pref: ThemePref): void {
   themePref.set(pref);
   setColorScheme(pref);
+  const key = scopedKey(THEME_STORAGE_KEY);
   if (pref === "system") {
-    void Storage.removeItem(THEME_STORAGE_KEY).catch(() => {});
+    void Storage.removeItem(key).catch(() => {});
   } else {
-    void Storage.setItem(THEME_STORAGE_KEY, pref).catch(() => {});
+    void Storage.setItem(key, pref).catch(() => {});
   }
 }
 
@@ -101,8 +113,8 @@ export function toggleTheme(): void {
 export async function initPreferences(): Promise<void> {
   try {
     const [savedLang, savedTheme] = await Promise.all([
-      Storage.getItem(LANG_STORAGE_KEY),
-      Storage.getItem(THEME_STORAGE_KEY),
+      Storage.getItem(scopedKey(LANG_STORAGE_KEY)),
+      Storage.getItem(scopedKey(THEME_STORAGE_KEY)),
     ]);
     if (savedLang === "en" || savedLang === "zh" || savedLang === "system") {
       langPref.set(savedLang);

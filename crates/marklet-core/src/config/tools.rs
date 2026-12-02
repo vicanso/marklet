@@ -9,6 +9,24 @@ use serde_json::{json, Value};
 pub enum ToolType {
     Bash,
     Http,
+    Ts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TsRuntime {
+    #[default]
+    Sandbox,
+    Host,
+}
+
+impl TsRuntime {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TsRuntime::Sandbox => "sandbox",
+            TsRuntime::Host => "host",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +43,14 @@ pub struct ToolConfig {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<TsRuntime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,6 +192,31 @@ pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError>
                         "http tool `{}` requires `url`",
                         tool.name
                     )));
+                }
+            }
+            ToolType::Ts => {
+                let has_script = !tool.script.as_deref().unwrap_or("").trim().is_empty();
+                let has_code = !tool.code.as_deref().unwrap_or("").trim().is_empty();
+                if has_script == has_code {
+                    return Err(ToolsConfigError::Validation(format!(
+                        "ts tool `{}` must specify either `script` or `code` (mutually exclusive)",
+                        tool.name
+                    )));
+                }
+                let effective_rt = tool.runtime.unwrap_or_default();
+                if effective_rt == TsRuntime::Sandbox && !tool.env.is_empty() {
+                    return Err(ToolsConfigError::Validation(format!(
+                        "ts tool `{}` uses `runtime: sandbox` which does not accept `env` secrets; switch to `runtime: host`",
+                        tool.name
+                    )));
+                }
+                for k in tool.env.keys() {
+                    if k.trim().is_empty() {
+                        return Err(ToolsConfigError::Validation(format!(
+                            "ts tool `{}` contains an empty `env` key",
+                            tool.name
+                        )));
+                    }
                 }
             }
         }

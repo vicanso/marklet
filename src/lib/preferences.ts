@@ -33,6 +33,16 @@ export const PREFS_STORAGE_KEY = "marklet.prefs.v1";
 export const TEMPLATES_STORAGE_KEY = "marklet.templates.v1";
 export const PRESETS_STORAGE_KEY = "marklet.presets.v1";
 
+let storageNamespace = "";
+
+export function setPrefsStorageNamespace(ns: string): void {
+  storageNamespace = ns;
+}
+
+function scopedKey(key: string): string {
+  return storageNamespace ? `${storageNamespace}${key}` : key;
+}
+
 interface PersistedPrefs {
   density: UiDensity;
   defaultHomeTab: DefaultHomeTab;
@@ -104,15 +114,15 @@ function snapshotPrefs(): PersistedPrefs {
 }
 
 function persistPrefs(): void {
-  void Storage.setItem(PREFS_STORAGE_KEY, JSON.stringify(snapshotPrefs())).catch(() => {});
+  void Storage.setItem(scopedKey(PREFS_STORAGE_KEY), JSON.stringify(snapshotPrefs())).catch(() => {});
 }
 
 function persistTemplates(): void {
-  void Storage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(customTemplates())).catch(() => {});
+  void Storage.setItem(scopedKey(TEMPLATES_STORAGE_KEY), JSON.stringify(customTemplates())).catch(() => {});
 }
 
 function persistPresets(): void {
-  void Storage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(quickRunPresets())).catch(() => {});
+  void Storage.setItem(scopedKey(PRESETS_STORAGE_KEY), JSON.stringify(quickRunPresets())).catch(() => {});
 }
 
 function isValidDensity(v: unknown): v is UiDensity {
@@ -134,9 +144,9 @@ function isValidHomeTab(v: unknown): v is DefaultHomeTab {
 export async function initUserPreferences(): Promise<void> {
   try {
     const [rawPrefs, rawTemplates, rawPresets] = await Promise.all([
-      Storage.getItem(PREFS_STORAGE_KEY),
-      Storage.getItem(TEMPLATES_STORAGE_KEY),
-      Storage.getItem(PRESETS_STORAGE_KEY),
+      Storage.getItem(scopedKey(PREFS_STORAGE_KEY)),
+      Storage.getItem(scopedKey(TEMPLATES_STORAGE_KEY)),
+      Storage.getItem(scopedKey(PRESETS_STORAGE_KEY)),
     ]);
 
     if (rawPrefs) {
@@ -362,5 +372,5 @@ export function resetPreferences(): void {
   sidebarSections.set({ ...DEFAULT_SIDEBAR_SECTIONS });
   recentRunsLimit.set(DEFAULT_PREFS.recentRunsLimit);
   onboardingDismissed.set(DEFAULT_PREFS.onboardingDismissed);
-  void Storage.removeItem(PREFS_STORAGE_KEY).catch(() => {});
+  void Storage.removeItem(scopedKey(PREFS_STORAGE_KEY)).catch(() => {});
 }

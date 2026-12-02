@@ -371,6 +371,10 @@ async fn connect_stdio(
 
     let is_demo_command =
         raw_cmd == "marklet" && cfg.args.len() == 1 && cfg.args[0] == "mcp-demo";
+    if is_demo_command {
+        // Built-in demo MCP runs strictly in-process so desktop `.app` bundles never spawn a second GUI instance.
+        return Ok(spawn_inprocess_demo_mcp());
+    }
 
     if let Some(resolved_exe) = resolve_stdio_command(raw_cmd, workspace_dir) {
         let mut cmd = Command::new(&resolved_exe);
@@ -435,6 +439,19 @@ async fn connect_stdio(
     }
 }
 
+fn exact_child_file(dir: &Path, expected_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        if entry.file_name().to_str() == Some(expected_name) {
+            let path = entry.path();
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_stdio_command(raw_cmd: &str, workspace_dir: &Path) -> Option<PathBuf> {
     let p = Path::new(raw_cmd);
     if p.is_absolute() {
@@ -446,18 +463,20 @@ fn resolve_stdio_command(raw_cmd: &str, workspace_dir: &Path) -> Option<PathBuf>
     }
     if let Ok(cur) = std::env::current_exe() {
         if raw_cmd == "marklet" {
-            if cur.file_name().and_then(|n| n.to_str()) == Some("marklet") {
+            let cur_name = cur.file_name().and_then(|n| n.to_str());
+            if cur_name == Some("marklet") {
                 return Some(cur);
             }
-            if let Some(dir) = cur.parent() {
-                let sibling = dir.join("marklet");
-                if sibling.exists() {
-                    return Some(sibling);
-                }
-                if let Some(parent_dir) = dir.parent() {
-                    let debug_bin = parent_dir.join("marklet");
-                    if debug_bin.exists() {
-                        return Some(debug_bin);
+            let in_macos_app_bundle = cur.to_string_lossy().contains(".app/Contents/MacOS/");
+            if !in_macos_app_bundle {
+                if let Some(dir) = cur.parent() {
+                    if let Some(sibling) = exact_child_file(dir, "marklet") {
+                        return Some(sibling);
+                    }
+                    if let Some(parent_dir) = dir.parent() {
+                        if let Some(debug_bin) = exact_child_file(parent_dir, "marklet") {
+                            return Some(debug_bin);
+                        }
                     }
                 }
             }
@@ -465,8 +484,7 @@ fn resolve_stdio_command(raw_cmd: &str, workspace_dir: &Path) -> Option<PathBuf>
     }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(raw_cmd);
-            if candidate.is_file() {
+            if let Some(candidate) = exact_child_file(&dir, raw_cmd) {
                 return Some(candidate);
             }
         }
@@ -620,7 +638,10 @@ async fn rpc_request(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
-            let body = resp.text().await.map_err(|e| e.to_string())?;
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| format!("MCP HTTP body error: {e}"))?;
             if !status.is_success() {
                 return Err(format!("MCP HTTP {status}: {body}"));
             }
@@ -670,6 +691,7 @@ async fn rpc_notify(transport: &ClientTransport, method: &str, params: Value) ->
             let mut req = conn
                 .client
                 .post(&conn.url)
+                .timeout(Duration::from_secs(2))
                 .header("Accept", "application/json, text/event-stream")
                 .header("Content-Type", "application/json")
                 .json(&payload);
@@ -679,7 +701,9 @@ async fn rpc_notify(transport: &ClientTransport, method: &str, params: Value) ->
             if let Some(sid) = conn.session_id.lock().await.as_ref() {
                 req = req.header("Mcp-Session-Id", sid.as_str());
             }
-            let _ = req.send().await;
+            if let Ok(resp) = req.send().await {
+                let _ = resp.bytes().await;
+            }
             Ok(())
         }
     }
@@ -918,5 +942,18 @@ fn execute_demo_tool(tool_name: &str, args: &Value) -> String {
             .to_string()
         }
         other => format!("unknown demo tool `{other}`"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exact_child_file;
+
+    #[test]
+    fn exact_child_file_respects_filename_case() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Marklet"), b"gui").unwrap();
+        assert!(exact_child_file(dir.path(), "marklet").is_none());
+        assert!(exact_child_file(dir.path(), "Marklet").is_some());
     }
 }

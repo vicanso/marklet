@@ -84,7 +84,7 @@ impl LlmProvider for MockSmartProvider {
             }
         };
 
-        if !req.tools.is_empty() {
+        if !req.disable_tool_calls && !req.tools.is_empty() {
             if tool_messages.is_empty() {
                 if has_tool("crm.get_refund_policy") {
                     let order_id = extract_order_id();

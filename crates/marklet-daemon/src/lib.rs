@@ -1,9 +1,10 @@
 pub mod routes;
+pub mod services;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,22 +15,35 @@ use marklet_core::config::models::{
     config_to_entry, load_models_for_workspace, load_workspace_models_file, parse_models_yaml,
     serialize_models_yaml, validate_model_entry, ModelConfig, ModelProviderKind, PricingCurrency,
 };
-use marklet_core::config::schedule::{cron_matches, ScheduleKind};
+use marklet_core::config::schedule::{
+    cron_matches, parse_schedule, NormalizedSchedule, ScheduleKind, WorkflowScheduleInput,
+};
+use marklet_core::config::schedules::{
+    load_schedules_file, parse_schedules_yaml, serialize_schedules_yaml, ManagedServiceConfig,
+    ScheduledJobConfig, ScheduledJobTarget, SchedulesYamlFile,
+};
 use marklet_core::config::secrets::{extract_env_var_names, SecretRedactor, SecretResolver};
 use marklet_core::config::tools::{
     load_tools_file, parse_tools_yaml, serialize_tools_yaml, McpServerConfig, ToolConfig,
-    ToolsYamlFile,
+    ToolType, ToolsYamlFile, TsRuntime,
 };
 use marklet_core::config::workflow::{
     collect_workspace_workflow_names, infer_input_fields, parse_workflow_markdown,
-    validate_workflow_with_workflows, DiagnosticSeverity, InferredInputField, ParsedWorkflow,
-    WorkflowDiagnostic,
+    validate_workflow_with_context, DiagnosticSeverity, InferredInputField, ParsedWorkflow,
+    TokenBudgetStatus, WorkflowDiagnostic,
 };
 use marklet_core::engine::approval::ApprovalBroker;
-use marklet_core::engine::events::{ApprovalRequestRecord, RunEvent, RunRecord, RunStatus};
-use marklet_core::engine::runner::{execute_workflow_run, validate_run_input, ExecuteRunParams};
+use marklet_core::engine::events::{
+    ApprovalRequestRecord, RunEvent, RunRecord, RunStatus, StepExecutionRecord,
+};
+use marklet_core::engine::runner::{
+    apply_input_defaults, check_workflow_token_budget, evaluate_workflow_token_budget,
+    execute_workflow_run, validate_run_input, ExecuteRunParams,
+};
 use marklet_core::llm::TokenUsage;
-use marklet_core::registry::mcp::McpServerStatus;
+use marklet_core::registry::bash::{execute_scheduled_bash_script, ToolExecOutcome};
+use marklet_core::registry::mcp::{McpServerState, McpServerStatus};
+use marklet_core::registry::ts::execute_ts_tool;
 use marklet_core::registry::{ToolRegistry, UnifiedToolInfo};
 use marklet_core::store::turso::{
     ActiveRunSummary, DailyStatsPoint, TursoStore, WorkflowUsageStats, WorkspaceRecord,
@@ -37,13 +51,32 @@ use marklet_core::store::turso::{
 use marklet_core::store::starter::{ensure_starter_workspace, seed_workspace_files};
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::sync::{broadcast, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
+use crate::services::{ManagedServiceStatus, ServiceManager};
+
 pub const DEFAULT_DAEMON_PORT: u16 = 17890;
+pub const DEFAULT_DEV_DAEMON_PORT: u16 = 17891;
+
+/// Return the default daemon port, keeping dev/test separated from production `17890`.
+pub fn default_daemon_port() -> u16 {
+    if let Some(port) = std::env::var("MARKLET_PORT")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+    {
+        return port;
+    }
+    if marklet_core::store::starter::is_dev_or_test_env() {
+        DEFAULT_DEV_DAEMON_PORT
+    } else {
+        DEFAULT_DAEMON_PORT
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
@@ -58,7 +91,7 @@ impl Default for DaemonConfig {
         Self {
             marklet_home: marklet_core::store::starter::default_marklet_home(),
             host: "127.0.0.1".to_string(),
-            port: DEFAULT_DAEMON_PORT,
+            port: default_daemon_port(),
             approval_timeout_ms: 300_000,
         }
     }
@@ -90,6 +123,8 @@ pub struct WorkflowSummary {
     pub inputs: Vec<InferredInputField>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<ScheduleSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget_status: Option<TokenBudgetStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +135,8 @@ pub struct WorkflowDetail {
     pub parsed: Option<ParsedWorkflow>,
     pub inputs: Vec<InferredInputField>,
     pub diagnostics: Vec<WorkflowDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget_status: Option<TokenBudgetStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,8 +186,29 @@ pub struct StatsOverview {
     pub by_workflow: Vec<WorkflowUsageStats>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleItemKind {
+    Workflow,
+    Job,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledJobsOverview {
+    pub jobs: Vec<ScheduledJobConfig>,
+    pub services: Vec<ManagedServiceConfig>,
+    pub service_statuses: Vec<ManagedServiceStatus>,
+    pub raw_yaml: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleStatusItem {
+    pub kind: ScheduleItemKind,
+    pub item_id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub target_label: String,
     pub workspace_id: String,
     pub workspace_name: String,
     pub workflow_name: String,
@@ -160,6 +218,12 @@ pub struct ScheduleStatusItem {
     pub last_run_status: Option<RunStatus>,
     pub last_trace_id: Option<String>,
     pub next_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget_status: Option<TokenBudgetStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_skip_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -187,10 +251,41 @@ fn normalize_opt_string(value: Option<String>) -> Option<String> {
 pub struct WorkspaceRuntime {
     pub workspace: WorkspaceRecord,
     pub tools_file: ToolsYamlFile,
+    pub schedules_file: SchedulesYamlFile,
     pub registry: Arc<ToolRegistry>,
     pub models: BTreeMap<String, ModelConfig>,
     pub resolver: Arc<SecretResolver>,
     pub redactor: Arc<SecretRedactor>,
+    pub mcp_reconnect_active: AtomicBool,
+}
+
+struct RuntimeReconnectGuard(Arc<WorkspaceRuntime>);
+
+impl Drop for RuntimeReconnectGuard {
+    fn drop(&mut self) {
+        self.0.mcp_reconnect_active.store(false, Ordering::SeqCst);
+    }
+}
+
+fn default_mcp_reconnect_interval() -> Duration {
+    if let Ok(raw) = std::env::var("MARKLET_MCP_RECONNECT_SECS") {
+        if let Ok(secs) = raw.trim().parse::<f64>() {
+            if secs.is_finite() && secs > 0.0 {
+                return Duration::from_secs_f64(secs.clamp(0.05, 3600.0));
+            }
+        }
+    }
+    Duration::from_secs(30)
+}
+
+impl WorkspaceRuntime {
+    pub fn configured_mcp_servers(&self) -> HashSet<String> {
+        self.tools_file
+            .mcp_servers
+            .iter()
+            .map(|s| s.name.clone())
+            .collect()
+    }
 }
 
 pub struct DaemonState {
@@ -198,13 +293,17 @@ pub struct DaemonState {
     pub store: Arc<TursoStore>,
     pub events_tx: broadcast::Sender<RunEvent>,
     pub approval_broker: Arc<ApprovalBroker>,
-    pub runtimes: RwLock<HashMap<String, Arc<WorkspaceRuntime>>>,
+    pub services: Arc<ServiceManager>,
+    pub runtimes: Arc<RwLock<HashMap<String, Arc<WorkspaceRuntime>>>>,
     pub active_runs: AtomicUsize,
     pub running_cancels: RwLock<HashMap<String, CancellationToken>>,
     pub scheduler_last_fire: RwLock<HashMap<(String, String), String>>,
+    pub scheduler_last_skip: RwLock<HashMap<(String, String), String>>,
     pub started_at: Instant,
     pub approval_timeout_ms: u64,
     pub listen_url: RwLock<Option<String>>,
+    pub mcp_reconnect_interval: Arc<RwLock<Duration>>,
+    shutdown_done: Arc<AtomicBool>,
     _watcher_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     _scheduler_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
 }
@@ -219,19 +318,24 @@ impl DaemonState {
 
         let (events_tx, _) = broadcast::channel(512);
         let approval_broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+        let services = Arc::new(ServiceManager::new(events_tx.clone()));
 
         let state = Arc::new(Self {
             marklet_home: config.marklet_home.clone(),
             store,
             events_tx,
             approval_broker,
-            runtimes: RwLock::new(HashMap::new()),
+            services,
+            runtimes: Arc::new(RwLock::new(HashMap::new())),
             active_runs: AtomicUsize::new(0),
             running_cancels: RwLock::new(HashMap::new()),
             scheduler_last_fire: RwLock::new(HashMap::new()),
+            scheduler_last_skip: RwLock::new(HashMap::new()),
             started_at: Instant::now(),
             approval_timeout_ms: config.approval_timeout_ms,
             listen_url: RwLock::new(None),
+            mcp_reconnect_interval: Arc::new(RwLock::new(default_mcp_reconnect_interval())),
+            shutdown_done: Arc::new(AtomicBool::new(false)),
             _watcher_stop: RwLock::new(None),
             _scheduler_stop: RwLock::new(None),
         });
@@ -248,6 +352,34 @@ impl DaemonState {
             state.start_scheduler().await;
         }
         Ok(state)
+    }
+
+    pub async fn shutdown(&self) {
+        if self.shutdown_done.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        {
+            let mut sched_stop = self._scheduler_stop.write().await;
+            if let Some(tx) = sched_stop.take() {
+                let _ = tx.send(());
+            }
+        }
+        {
+            let mut watch_stop = self._watcher_stop.write().await;
+            if let Some(tx) = watch_stop.take() {
+                let _ = tx.send(());
+            }
+        }
+        self.services.shutdown_all().await;
+
+        let discovery_path = self.marklet_home.join("daemon.json");
+        if let Ok(raw) = std::fs::read_to_string(&discovery_path) {
+            if let Ok(info) = serde_json::from_str::<DaemonDiscovery>(&raw) {
+                if info.pid == std::process::id() {
+                    let _ = std::fs::remove_file(&discovery_path);
+                }
+            }
+        }
     }
 
     pub async fn start_scheduler(self: &Arc<Self>) {
@@ -294,89 +426,132 @@ impl DaemonState {
         let now_inst = Instant::now();
 
         for ws in workspaces {
-            let wf_dir = Path::new(&ws.path).join("workflows");
-            if !wf_dir.exists() {
-                continue;
-            }
             let Ok(rt) = self.ensure_runtime(&ws.id).await else {
                 continue;
             };
-            let reg_tools = rt.registry.registered_names().await;
-            let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
-            let avail_wfs = collect_workspace_workflow_names(&wf_dir);
-            let Ok(entries) = std::fs::read_dir(&wf_dir) else {
-                continue;
-            };
 
-            for entry in entries.flatten() {
-                if entry.path().extension().and_then(|x| x.to_str()) != Some("md") {
-                    continue;
-                }
-                let Ok(raw) = std::fs::read_to_string(entry.path()) else {
-                    continue;
-                };
-                let Ok(parsed) = parse_workflow_markdown(&raw) else {
-                    continue;
-                };
-                let Some(sched) = &parsed.schedule else {
-                    continue;
-                };
-                if !sched.enabled {
-                    continue;
-                }
-                let diags = validate_workflow_with_workflows(
-                    &parsed,
-                    Some(&reg_tools),
-                    Some(&reg_models),
-                    Some(&avail_wfs),
-                );
-                if diags.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
-                    continue;
-                }
-
-                let key = (ws.id.clone(), parsed.name.clone());
-                let due = match &sched.kind {
-                    ScheduleKind::IntervalSecs(secs) => match last_interval_fire.get(&key) {
-                        None => {
-                            last_interval_fire.insert(key.clone(), now_inst);
-                            false
+            let wf_dir = Path::new(&ws.path).join("workflows");
+            if wf_dir.exists() {
+                let reg_tools = rt.registry.registered_names().await;
+                let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
+                let avail_wfs = collect_workspace_workflow_names(&wf_dir);
+                let configured_mcp = rt.configured_mcp_servers();
+                if let Ok(entries) = std::fs::read_dir(&wf_dir) {
+                    for entry in entries.flatten() {
+                        if entry.path().extension().and_then(|x| x.to_str()) != Some("md") {
+                            continue;
                         }
-                        Some(prev) => {
-                            if now_inst.duration_since(*prev) >= Duration::from_secs(*secs) {
-                                last_interval_fire.insert(key.clone(), now_inst);
-                                true
-                            } else {
-                                false
+                        let Ok(raw) = std::fs::read_to_string(entry.path()) else {
+                            continue;
+                        };
+                        let Ok(parsed) = parse_workflow_markdown(&raw) else {
+                            continue;
+                        };
+                        let Some(sched) = &parsed.schedule else {
+                            continue;
+                        };
+                        if !sched.enabled {
+                            continue;
+                        }
+                        let diags = validate_workflow_with_context(
+                            &parsed,
+                            Some(&reg_tools),
+                            Some(&reg_models),
+                            Some(&avail_wfs),
+                            Some(&configured_mcp),
+                        );
+                        if diags.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
+                            continue;
+                        }
+
+                        let key = (ws.id.clone(), format!("wf:{}", parsed.name));
+                        if !Self::check_schedule_due(
+                            &sched.kind,
+                            &key,
+                            now_inst,
+                            &now_local,
+                            minute_key,
+                            last_interval_fire,
+                            last_cron_minute,
+                        ) {
+                            continue;
+                        }
+
+                        // Prevent overlapping scheduled runs of the same workflow when already active or waiting approval.
+                        if self.has_inflight_run(&ws.id, &parsed.name).await {
+                            continue;
+                        }
+
+                        if let Some(budget) = &parsed.token_budget {
+                            if let Err(reason) = check_workflow_token_budget(
+                                &self.store,
+                                &ws.id,
+                                &parsed.name,
+                                budget,
+                                None,
+                                0,
+                            )
+                            .await
+                            {
+                                {
+                                    let mut guard = self.scheduler_last_fire.write().await;
+                                    guard.insert(key.clone(), Utc::now().to_rfc3339());
+                                }
+                                {
+                                    let mut skip_guard = self.scheduler_last_skip.write().await;
+                                    skip_guard.insert(key.clone(), reason);
+                                }
+                                continue;
                             }
                         }
-                    },
-                    ScheduleKind::Cron(expr) => {
-                        if cron_matches(expr, &now_local)
-                            && last_cron_minute.get(&key) != Some(&minute_key)
+
                         {
-                            last_cron_minute.insert(key.clone(), minute_key);
-                            true
-                        } else {
-                            false
+                            let mut skip_guard = self.scheduler_last_skip.write().await;
+                            skip_guard.remove(&key);
                         }
+                        {
+                            let mut guard = self.scheduler_last_fire.write().await;
+                            guard.insert(key.clone(), Utc::now().to_rfc3339());
+                        }
+
+                        let state_c = Arc::clone(self);
+                        let req = StartRunRequest {
+                            workspace_id: ws.id.clone(),
+                            workflow_name: parsed.name.clone(),
+                            input: sched.input.clone(),
+                            session_id: None,
+                            source: "schedule".to_string(),
+                        };
+                        tokio::spawn(async move {
+                            let _ = state_c.start_run(req).await;
+                        });
                     }
+                }
+            }
+
+            // Scheduled standalone scripts & tool jobs from config/schedules.yaml
+            for job in &rt.schedules_file.jobs {
+                if !job.enabled {
+                    continue;
+                }
+                let Ok(sched) = parse_schedule(&WorkflowScheduleInput::Shorthand(job.schedule.clone())) else {
+                    continue;
                 };
-                if !due {
+                let key = (ws.id.clone(), format!("job:{}", job.id));
+                if !Self::check_schedule_due(
+                    &sched.kind,
+                    &key,
+                    now_inst,
+                    &now_local,
+                    minute_key,
+                    last_interval_fire,
+                    last_cron_minute,
+                ) {
                     continue;
                 }
 
-                // Prevent overlapping scheduled runs of the same workflow when already active or waiting approval.
-                let has_inflight = self
-                    .store
-                    .list_runs(Some(&ws.id), None, None, 50)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .any(|r| {
-                        r.workflow_name == parsed.name
-                            && matches!(r.status, RunStatus::Running | RunStatus::WaitingApproval)
-                    });
-                if has_inflight {
+                let run_wf_name = format!("job:{}", job.id);
+                if !job.allow_overlap && self.has_inflight_run(&ws.id, &run_wf_name).await {
                     continue;
                 }
 
@@ -386,18 +561,62 @@ impl DaemonState {
                 }
 
                 let state_c = Arc::clone(self);
-                let req = StartRunRequest {
-                    workspace_id: ws.id.clone(),
-                    workflow_name: parsed.name.clone(),
-                    input: sched.input.clone(),
-                    session_id: None,
-                    source: "schedule".to_string(),
-                };
+                let ws_id = ws.id.clone();
+                let job_id = job.id.clone();
                 tokio::spawn(async move {
-                    let _ = state_c.start_run(req).await;
+                    let _ = state_c
+                        .start_scheduled_job_run(&ws_id, &job_id, "schedule")
+                        .await;
                 });
             }
         }
+    }
+
+    fn check_schedule_due(
+        kind: &ScheduleKind,
+        key: &(String, String),
+        now_inst: Instant,
+        now_local: &chrono::DateTime<Local>,
+        minute_key: i64,
+        last_interval_fire: &mut HashMap<(String, String), Instant>,
+        last_cron_minute: &mut HashMap<(String, String), i64>,
+    ) -> bool {
+        match kind {
+            ScheduleKind::IntervalSecs(secs) => match last_interval_fire.get(key) {
+                None => {
+                    last_interval_fire.insert(key.clone(), now_inst);
+                    false
+                }
+                Some(prev) => {
+                    if now_inst.duration_since(*prev) >= Duration::from_secs(*secs) {
+                        last_interval_fire.insert(key.clone(), now_inst);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            },
+            ScheduleKind::Cron(expr) => {
+                if cron_matches(expr, now_local) && last_cron_minute.get(key) != Some(&minute_key) {
+                    last_cron_minute.insert(key.clone(), minute_key);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    async fn has_inflight_run(&self, workspace_id: &str, workflow_name: &str) -> bool {
+        self.store
+            .list_runs(Some(workspace_id), None, None, 50)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .any(|r| {
+                r.workflow_name == workflow_name
+                    && matches!(r.status, RunStatus::Running | RunStatus::WaitingApproval)
+            })
     }
 
     pub async fn start_file_watcher(self: &Arc<Self>) {
@@ -499,8 +718,23 @@ impl DaemonState {
         let resolver = Arc::new(SecretResolver::new(self.marklet_home.clone(), Some(&ws_dir)));
         let redactor = Arc::new(SecretRedactor::new());
         let tools_file = load_tools_file(&ws_dir).map_err(|e| e.to_string())?;
+        let schedules_file = load_schedules_file(&ws_dir).map_err(|e| e.to_string())?;
         let models =
             load_models_for_workspace(&self.marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
+        let allow_autostart =
+            std::env::var("MARKLET_DISABLE_SERVICES").ok().as_deref() != Some("1");
+        self.services
+            .sync_workspace_services(
+                workspace_id,
+                &ws.name,
+                &ws_dir,
+                &schedules_file.services,
+                &resolver,
+                &redactor,
+                allow_autostart,
+            )
+            .await;
+
         let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
         registry
             .reload(&ws_dir, &tools_file, &resolver, &redactor)
@@ -509,13 +743,16 @@ impl DaemonState {
         let rt = Arc::new(WorkspaceRuntime {
             workspace: ws,
             tools_file,
+            schedules_file,
             registry,
             models,
             resolver,
             redactor,
+            mcp_reconnect_active: AtomicBool::new(false),
         });
 
         let servers = rt.registry.mcp_statuses().await;
+        let has_disconnected_mcp = servers.iter().any(|s| s.state != McpServerState::Connected);
         {
             let mut guard = self.runtimes.write().await;
             guard.insert(workspace_id.to_string(), rt.clone());
@@ -525,7 +762,108 @@ impl DaemonState {
             servers,
         });
 
+        if has_disconnected_mcp {
+            self.spawn_mcp_reconnect_if_needed(workspace_id.to_string(), rt.clone());
+        }
+
         Ok(rt)
+    }
+
+    pub async fn set_mcp_reconnect_interval(&self, interval: Duration) {
+        let mut guard = self.mcp_reconnect_interval.write().await;
+        *guard = interval.max(Duration::from_millis(50));
+    }
+
+    fn spawn_mcp_reconnect_if_needed(&self, workspace_id: String, rt: Arc<WorkspaceRuntime>) {
+        if self.shutdown_done.load(Ordering::SeqCst) {
+            return;
+        }
+        if rt.mcp_reconnect_active.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let runtimes = self.runtimes.clone();
+        let events_tx = self.events_tx.clone();
+        let shutdown_done = self.shutdown_done.clone();
+        let reconnect_interval = self.mcp_reconnect_interval.clone();
+        tokio::spawn(async move {
+            let _guard = RuntimeReconnectGuard(rt.clone());
+            let initial_delays = [
+                Duration::from_millis(500),
+                Duration::from_millis(1500),
+                Duration::from_millis(3000),
+                Duration::from_millis(5000),
+                Duration::from_millis(5000),
+            ];
+            let mut attempt: usize = 0;
+
+            loop {
+                let steady = *reconnect_interval.read().await;
+                let delay = if attempt < initial_delays.len() {
+                    initial_delays[attempt].min(steady)
+                } else {
+                    steady
+                };
+                attempt = attempt.saturating_add(1);
+
+                tokio::time::sleep(delay).await;
+                if shutdown_done.load(Ordering::SeqCst) {
+                    return;
+                }
+                let still_current = {
+                    let guard = runtimes.read().await;
+                    guard
+                        .get(&workspace_id)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+                };
+                if !still_current {
+                    return;
+                }
+
+                let failed_servers: Vec<String> = rt
+                    .registry
+                    .mcp_statuses()
+                    .await
+                    .into_iter()
+                    .filter(|s| s.state != McpServerState::Connected)
+                    .map(|s| s.name)
+                    .collect();
+                if failed_servers.is_empty() {
+                    return;
+                }
+
+                let ws_path = Path::new(&rt.workspace.path);
+                let mut reconnected_any = false;
+                for name in failed_servers {
+                    if shutdown_done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Ok(status) = rt
+                        .registry
+                        .reconnect_mcp(&name, &rt.tools_file, ws_path, &rt.resolver, &rt.redactor)
+                        .await
+                    {
+                        if status.state == McpServerState::Connected {
+                            reconnected_any = true;
+                        }
+                    }
+                }
+
+                if reconnected_any {
+                    let servers = rt.registry.mcp_statuses().await;
+                    let all_connected = servers.iter().all(|s| s.state == McpServerState::Connected);
+                    let _ = events_tx.send(RunEvent::McpStatusChanged {
+                        workspace_id: workspace_id.clone(),
+                        servers,
+                    });
+                    let _ = events_tx.send(RunEvent::WorkspaceChanged {
+                        workspace_id: workspace_id.clone(),
+                    });
+                    if all_connected {
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     pub async fn ensure_runtime(&self, workspace_id: &str) -> Result<Arc<WorkspaceRuntime>, String> {
@@ -599,6 +937,24 @@ impl DaemonState {
         Ok(rec)
     }
 
+    async fn compute_token_budget_status(
+        &self,
+        workspace_id: &str,
+        parsed: &ParsedWorkflow,
+    ) -> Option<TokenBudgetStatus> {
+        let budget = parsed.token_budget.as_ref()?;
+        evaluate_workflow_token_budget(
+            &self.store,
+            workspace_id,
+            &parsed.name,
+            budget,
+            None,
+            0,
+        )
+        .await
+        .ok()
+    }
+
     pub async fn list_workflows(&self, workspace_id: &str) -> Result<Vec<WorkflowSummary>, String> {
         let rt = self.ensure_runtime(workspace_id).await?;
         let wf_dir = Path::new(&rt.workspace.path).join("workflows");
@@ -608,6 +964,7 @@ impl DaemonState {
         let reg_tools = rt.registry.registered_names().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
         let avail_wfs = collect_workspace_workflow_names(&wf_dir);
+        let configured_mcp = rt.configured_mcp_servers();
 
         let mut entries: Vec<_> = std::fs::read_dir(&wf_dir)
             .map_err(|e| e.to_string())?
@@ -623,11 +980,12 @@ impl DaemonState {
             let raw = std::fs::read_to_string(entry.path()).unwrap_or_default();
             match parse_workflow_markdown(&raw) {
                 Ok(parsed) => {
-                    let diags = validate_workflow_with_workflows(
+                    let diags = validate_workflow_with_context(
                         &parsed,
                         Some(&reg_tools),
                         Some(&reg_models),
                         Some(&avail_wfs),
+                        Some(&configured_mcp),
                     );
                     let error_count = diags
                         .iter()
@@ -642,6 +1000,9 @@ impl DaemonState {
                         expression: s.expression.clone(),
                         enabled: s.enabled,
                     });
+                    let token_budget_status = self
+                        .compute_token_budget_status(workspace_id, &parsed)
+                        .await;
                     list.push(WorkflowSummary {
                         name: parsed.name,
                         file_name,
@@ -652,6 +1013,7 @@ impl DaemonState {
                         warning_count,
                         inputs,
                         schedule,
+                        token_budget_status,
                     });
                 }
                 Err(diags) => {
@@ -665,6 +1027,7 @@ impl DaemonState {
                         warning_count: 0,
                         inputs: Vec::new(),
                         schedule: None,
+                        token_budget_status: None,
                     });
                 }
             }
@@ -699,15 +1062,20 @@ impl DaemonState {
         let reg_tools = rt.registry.registered_names().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
         let avail_wfs = collect_workspace_workflow_names(&Path::new(&rt.workspace.path).join("workflows"));
+        let configured_mcp = rt.configured_mcp_servers();
         match parse_workflow_markdown(raw) {
             Ok(parsed) => {
-                let diagnostics = validate_workflow_with_workflows(
+                let diagnostics = validate_workflow_with_context(
                     &parsed,
                     Some(&reg_tools),
                     Some(&reg_models),
                     Some(&avail_wfs),
+                    Some(&configured_mcp),
                 );
                 let inputs = infer_input_fields(&parsed);
+                let token_budget_status = self
+                    .compute_token_budget_status(&rt.workspace.id, &parsed)
+                    .await;
                 WorkflowDetail {
                     name: parsed.name.clone(),
                     file_name: file_name.to_string(),
@@ -715,6 +1083,7 @@ impl DaemonState {
                     parsed: Some(parsed),
                     inputs,
                     diagnostics,
+                    token_budget_status,
                 }
             }
             Err(diagnostics) => WorkflowDetail {
@@ -724,6 +1093,7 @@ impl DaemonState {
                 parsed: None,
                 inputs: Vec::new(),
                 diagnostics,
+                token_budget_status: None,
             },
         }
     }
@@ -780,6 +1150,39 @@ impl DaemonState {
             workspace_id: workspace_id.to_string(),
         });
         Ok(workflow_name.to_string())
+    }
+
+    pub async fn toggle_workflow_schedule(
+        &self,
+        workspace_id: &str,
+        workflow_name: &str,
+        enabled: bool,
+    ) -> Result<WorkflowDetail, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let wf_dir = Path::new(&rt.workspace.path).join("workflows");
+        let path = resolve_workflow_path(&wf_dir, workflow_name)?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let parsed = parse_workflow_markdown(&raw).map_err(|diags| {
+            diags
+                .into_iter()
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+                .join("; ")
+        })?;
+        let updated = patch_workflow_schedule_enabled(&raw, &parsed, enabled)?;
+        std::fs::write(&path, &updated).map_err(|e| e.to_string())?;
+        let detail = self
+            .validate_workflow_markdown(&rt, workflow_name, &file_name, &updated)
+            .await;
+        let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+            workspace_id: workspace_id.to_string(),
+        });
+        Ok(detail)
     }
 
     pub async fn save_tools_yaml(
@@ -1007,6 +1410,10 @@ impl DaemonState {
                 self.marklet_home.join("config/models.yaml"),
             ),
             ("config/tools.yaml", ws_path.join("config/tools.yaml")),
+            (
+                "config/schedules.yaml",
+                ws_path.join("config/schedules.yaml"),
+            ),
         ] {
             if let Ok(raw) = std::fs::read_to_string(path) {
                 for key in extract_env_var_names(&raw) {
@@ -1036,11 +1443,86 @@ impl DaemonState {
         Ok(out)
     }
 
+    async fn reconnect_offline_mcp_for_workflow(
+        &self,
+        workspace_id: &str,
+        rt: &Arc<WorkspaceRuntime>,
+        workflow: &ParsedWorkflow,
+    ) -> bool {
+        let configured_mcp = rt.configured_mcp_servers();
+        if configured_mcp.is_empty() {
+            return false;
+        }
+        let referenced = collect_referenced_mcp_servers(workflow, &configured_mcp);
+        if referenced.is_empty() {
+            return false;
+        }
+        let statuses = rt.registry.mcp_statuses().await;
+        let offline: Vec<String> = statuses
+            .into_iter()
+            .filter(|s| s.state != McpServerState::Connected && referenced.contains(&s.name))
+            .map(|s| s.name)
+            .collect();
+        if offline.is_empty() {
+            return false;
+        }
+
+        let ws_path = Path::new(&rt.workspace.path);
+        let mut reconnected_any = false;
+        let mut still_offline = false;
+        for srv_name in offline {
+            let attempt = tokio::time::timeout(
+                Duration::from_secs(5),
+                rt.registry.reconnect_mcp(
+                    &srv_name,
+                    &rt.tools_file,
+                    ws_path,
+                    &rt.resolver,
+                    &rt.redactor,
+                ),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(status)) if status.state == McpServerState::Connected => {
+                    reconnected_any = true;
+                }
+                _ => {
+                    still_offline = true;
+                }
+            }
+        }
+
+        if reconnected_any {
+            let servers = rt.registry.mcp_statuses().await;
+            let _ = self.events_tx.send(RunEvent::McpStatusChanged {
+                workspace_id: workspace_id.to_string(),
+                servers,
+            });
+            let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+                workspace_id: workspace_id.to_string(),
+            });
+        }
+        if still_offline {
+            self.maybe_spawn_mcp_reconnect(workspace_id, rt.clone()).await;
+        }
+        reconnected_any
+    }
+
     pub async fn start_run(self: &Arc<Self>, req: StartRunRequest) -> Result<RunRecord, String> {
         let rt = self.ensure_runtime(&req.workspace_id).await?;
-        let detail = self
+        let mut detail = self
             .get_workflow_detail(&req.workspace_id, &req.workflow_name)
             .await?;
+        if let Some(ref parsed_wf) = detail.parsed {
+            if self
+                .reconnect_offline_mcp_for_workflow(&req.workspace_id, &rt, parsed_wf)
+                .await
+            {
+                detail = self
+                    .get_workflow_detail(&req.workspace_id, &req.workflow_name)
+                    .await?;
+            }
+        }
         let Some(workflow) = detail.parsed else {
             let msgs = detail
                 .diagnostics
@@ -1064,12 +1546,25 @@ impl DaemonState {
             return Err(format!("Workflow `{}` failed validation: {msgs}", workflow.name));
         }
 
-        let input = if req.input.is_null() {
+        let raw_input = if req.input.is_null() {
             Value::Object(serde_json::Map::new())
         } else {
             req.input
         };
+        let input = apply_input_defaults(&workflow, &raw_input);
         validate_run_input(&workflow, &input)?;
+
+        if let Some(budget) = &workflow.token_budget {
+            check_workflow_token_budget(
+                &self.store,
+                &rt.workspace.id,
+                &workflow.name,
+                budget,
+                None,
+                0,
+            )
+            .await?;
+        }
 
         let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
         let session_id = req
@@ -1288,6 +1783,583 @@ impl DaemonState {
         })
     }
 
+    pub async fn get_scheduled_jobs_overview(
+        &self,
+        workspace_id: &str,
+    ) -> Result<ScheduledJobsOverview, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let sched_path = Path::new(&rt.workspace.path)
+            .join("config")
+            .join("schedules.yaml");
+        let raw_yaml = if sched_path.exists() {
+            std::fs::read_to_string(&sched_path).map_err(|e| e.to_string())?
+        } else {
+            String::new()
+        };
+        let service_statuses = self.services.list_statuses(Some(workspace_id)).await;
+        Ok(ScheduledJobsOverview {
+            jobs: rt.schedules_file.jobs.clone(),
+            services: rt.schedules_file.services.clone(),
+            service_statuses,
+            raw_yaml,
+        })
+    }
+
+    pub async fn save_schedules_yaml(
+        &self,
+        workspace_id: &str,
+        raw_yaml: &str,
+    ) -> Result<ScheduledJobsOverview, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        parse_schedules_yaml(raw_yaml, "config/schedules.yaml").map_err(|e| e.to_string())?;
+        let cfg_dir = Path::new(&rt.workspace.path).join("config");
+        std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
+        std::fs::write(cfg_dir.join("schedules.yaml"), raw_yaml).map_err(|e| e.to_string())?;
+        let next_rt = self.reload_workspace(workspace_id).await?;
+        let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+            workspace_id: workspace_id.to_string(),
+        });
+        let service_statuses = self.services.list_statuses(Some(workspace_id)).await;
+        Ok(ScheduledJobsOverview {
+            jobs: next_rt.schedules_file.jobs.clone(),
+            services: next_rt.schedules_file.services.clone(),
+            service_statuses,
+            raw_yaml: raw_yaml.to_string(),
+        })
+    }
+
+    fn normalize_scheduled_job(mut job: ScheduledJobConfig) -> ScheduledJobConfig {
+        job.id = job.id.trim().to_string();
+        job.name = normalize_opt_string(job.name);
+        job.description = normalize_opt_string(job.description);
+        job.schedule = job.schedule.trim().to_string();
+        job.command = normalize_opt_string(job.command);
+        job.script = normalize_opt_string(job.script);
+        job.code = normalize_opt_string(job.code);
+        job.tool_name = normalize_opt_string(job.tool_name);
+        job.cwd = normalize_opt_string(job.cwd);
+        job.env = job
+            .env
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let key = k.trim().to_string();
+                if key.is_empty() {
+                    None
+                } else {
+                    Some((key, v))
+                }
+            })
+            .collect();
+        if job.args.is_null() {
+            job.args = json!({});
+        }
+        match job.target {
+            ScheduledJobTarget::Bash => {
+                job.code = None;
+                job.runtime = None;
+                job.tool_name = None;
+            }
+            ScheduledJobTarget::Ts => {
+                job.command = None;
+                job.tool_name = None;
+                if job.runtime.is_none() {
+                    job.runtime = Some(TsRuntime::Sandbox);
+                }
+            }
+            ScheduledJobTarget::Tool => {
+                job.command = None;
+                job.script = None;
+                job.code = None;
+                job.runtime = None;
+                job.cwd = None;
+                job.env.clear();
+            }
+        }
+        job
+    }
+
+    pub async fn upsert_scheduled_job(
+        &self,
+        workspace_id: &str,
+        original_id: Option<&str>,
+        job: ScheduledJobConfig,
+    ) -> Result<ScheduledJobsOverview, String> {
+        let normalized = Self::normalize_scheduled_job(job);
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let mut next_file = rt.schedules_file.clone();
+        match original_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(orig) => {
+                let Some(idx) = next_file.jobs.iter().position(|j| j.id == orig) else {
+                    return Err(format!("scheduled job `{orig}` not found"));
+                };
+                next_file.jobs[idx] = normalized;
+            }
+            None => next_file.jobs.push(normalized),
+        }
+        let yaml = serialize_schedules_yaml(&next_file).map_err(|e| e.to_string())?;
+        self.save_schedules_yaml(workspace_id, &yaml).await
+    }
+
+    pub async fn delete_scheduled_job(
+        &self,
+        workspace_id: &str,
+        job_id: &str,
+    ) -> Result<ScheduledJobsOverview, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let mut next_file = rt.schedules_file.clone();
+        let before = next_file.jobs.len();
+        next_file.jobs.retain(|j| j.id != job_id);
+        if next_file.jobs.len() == before {
+            return Err(format!("scheduled job `{job_id}` not found"));
+        }
+        let yaml = serialize_schedules_yaml(&next_file).map_err(|e| e.to_string())?;
+        self.save_schedules_yaml(workspace_id, &yaml).await
+    }
+
+    pub async fn toggle_scheduled_job(
+        &self,
+        workspace_id: &str,
+        job_id: &str,
+        enabled: bool,
+    ) -> Result<ScheduledJobsOverview, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let mut next_file = rt.schedules_file.clone();
+        let Some(job) = next_file.jobs.iter_mut().find(|j| j.id == job_id) else {
+            return Err(format!("scheduled job `{job_id}` not found"));
+        };
+        job.enabled = enabled;
+        let yaml = serialize_schedules_yaml(&next_file).map_err(|e| e.to_string())?;
+        self.save_schedules_yaml(workspace_id, &yaml).await
+    }
+
+    fn normalize_managed_service(mut svc: ManagedServiceConfig) -> ManagedServiceConfig {
+        svc.id = svc.id.trim().to_string();
+        svc.name = normalize_opt_string(svc.name);
+        svc.description = normalize_opt_string(svc.description);
+        svc.command = normalize_opt_string(svc.command);
+        svc.script = normalize_opt_string(svc.script);
+        svc.stop_command = normalize_opt_string(svc.stop_command);
+        svc.cwd = normalize_opt_string(svc.cwd);
+        svc.env = svc
+            .env
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let key = k.trim().to_string();
+                if key.is_empty() {
+                    None
+                } else {
+                    Some((key, v))
+                }
+            })
+            .collect();
+        svc
+    }
+
+    pub async fn upsert_managed_service(
+        &self,
+        workspace_id: &str,
+        original_id: Option<&str>,
+        service: ManagedServiceConfig,
+    ) -> Result<ScheduledJobsOverview, String> {
+        let normalized = Self::normalize_managed_service(service);
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let mut next_file = rt.schedules_file.clone();
+        match original_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(orig) => {
+                let Some(idx) = next_file.services.iter().position(|s| s.id == orig) else {
+                    return Err(format!("managed service `{orig}` not found"));
+                };
+                next_file.services[idx] = normalized;
+            }
+            None => next_file.services.push(normalized),
+        }
+        let yaml = serialize_schedules_yaml(&next_file).map_err(|e| e.to_string())?;
+        self.save_schedules_yaml(workspace_id, &yaml).await
+    }
+
+    pub async fn delete_managed_service(
+        &self,
+        workspace_id: &str,
+        service_id: &str,
+    ) -> Result<ScheduledJobsOverview, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let mut next_file = rt.schedules_file.clone();
+        let before = next_file.services.len();
+        next_file.services.retain(|s| s.id != service_id);
+        if next_file.services.len() == before {
+            return Err(format!("managed service `{service_id}` not found"));
+        }
+        let yaml = serialize_schedules_yaml(&next_file).map_err(|e| e.to_string())?;
+        self.save_schedules_yaml(workspace_id, &yaml).await
+    }
+
+    pub async fn toggle_managed_service(
+        &self,
+        workspace_id: &str,
+        service_id: &str,
+        enabled: bool,
+    ) -> Result<ScheduledJobsOverview, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let mut next_file = rt.schedules_file.clone();
+        let Some(svc) = next_file.services.iter_mut().find(|s| s.id == service_id) else {
+            return Err(format!("managed service `{service_id}` not found"));
+        };
+        svc.enabled = enabled;
+        let yaml = serialize_schedules_yaml(&next_file).map_err(|e| e.to_string())?;
+        self.save_schedules_yaml(workspace_id, &yaml).await
+    }
+
+    pub async fn list_managed_services(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<ManagedServiceStatus>, String> {
+        self.ensure_runtime(workspace_id).await?;
+        Ok(self.services.list_statuses(Some(workspace_id)).await)
+    }
+
+    pub(crate) async fn maybe_spawn_mcp_reconnect(
+        &self,
+        workspace_id: &str,
+        rt: Arc<WorkspaceRuntime>,
+    ) {
+        if rt
+            .registry
+            .mcp_statuses()
+            .await
+            .iter()
+            .any(|s| s.state != McpServerState::Connected)
+        {
+            self.spawn_mcp_reconnect_if_needed(workspace_id.to_string(), rt);
+        }
+    }
+
+    pub async fn start_managed_service(
+        &self,
+        workspace_id: &str,
+        service_id: &str,
+    ) -> Result<ManagedServiceStatus, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let status = self.services.start_service(workspace_id, service_id).await?;
+        self.maybe_spawn_mcp_reconnect(workspace_id, rt).await;
+        Ok(status)
+    }
+
+    pub async fn stop_managed_service(
+        &self,
+        workspace_id: &str,
+        service_id: &str,
+    ) -> Result<ManagedServiceStatus, String> {
+        self.ensure_runtime(workspace_id).await?;
+        self.services.stop_service(workspace_id, service_id).await
+    }
+
+    pub async fn restart_managed_service(
+        &self,
+        workspace_id: &str,
+        service_id: &str,
+    ) -> Result<ManagedServiceStatus, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let status = self.services.restart_service(workspace_id, service_id).await?;
+        self.maybe_spawn_mcp_reconnect(workspace_id, rt).await;
+        Ok(status)
+    }
+
+    pub async fn start_scheduled_job_run(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        job_id: &str,
+        source: &str,
+    ) -> Result<RunRecord, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let job = rt
+            .schedules_file
+            .jobs
+            .iter()
+            .find(|j| j.id == job_id)
+            .cloned()
+            .ok_or_else(|| format!("scheduled job `{job_id}` not found"))?;
+
+        let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+        let session_id = format!(
+            "sess_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        let run_wf_name = format!("job:{}", job.id);
+        let started_at = Utc::now().to_rfc3339();
+        let input_raw = match job.target {
+            ScheduledJobTarget::Bash => json!({
+                "target": "bash",
+                "command": job.command,
+                "script": job.script,
+                "cwd": job.cwd,
+            }),
+            ScheduledJobTarget::Ts => json!({
+                "target": "ts",
+                "runtime": job.runtime.unwrap_or_default().as_str(),
+                "script": job.script,
+                "args": job.args,
+            }),
+            ScheduledJobTarget::Tool => json!({
+                "target": "tool",
+                "tool_name": job.tool_name,
+                "args": job.args,
+            }),
+        };
+        let redacted_input = rt.redactor.redact_json(&input_raw);
+
+        let initial_preview = RunRecord {
+            trace_id: trace_id.clone(),
+            session_id: session_id.clone(),
+            workspace_id: rt.workspace.id.clone(),
+            workspace_name: rt.workspace.name.clone(),
+            workflow_name: run_wf_name,
+            source: source.to_string(),
+            parent_trace_id: None,
+            status: RunStatus::Running,
+            input_json: redacted_input.clone(),
+            final_output: None,
+            error: None,
+            total_tokens: TokenUsage::default(),
+            latency_ms: 0,
+            started_at: started_at.clone(),
+            finished_at: None,
+        };
+
+        self.store.insert_run(&initial_preview).await?;
+        let _ = self.events_tx.send(RunEvent::RunStarted {
+            run: initial_preview.clone(),
+        });
+
+        let cancel_token = CancellationToken::new();
+        {
+            let mut guard = self.running_cancels.write().await;
+            guard.insert(trace_id.clone(), cancel_token.clone());
+        }
+
+        self.active_runs.fetch_add(1, Ordering::Relaxed);
+        let state_c = self.clone();
+        let ws_dir = PathBuf::from(&rt.workspace.path);
+        let mut run_record = initial_preview.clone();
+        let trace_id_c = trace_id.clone();
+
+        tokio::spawn(async move {
+            let step_type = match job.target {
+                ScheduledJobTarget::Bash => "bash",
+                ScheduledJobTarget::Ts => "ts",
+                ScheduledJobTarget::Tool => "tool",
+            };
+            let step_started_at = Utc::now().to_rfc3339();
+            let input_summary = rt.redactor.redact_str(
+                &serde_json::to_string(&redacted_input).unwrap_or_else(|_| "{}".to_string()),
+            );
+
+            let mut step = StepExecutionRecord {
+                id: 0,
+                trace_id: trace_id_c.clone(),
+                step_index: 0,
+                step_id: job.id.clone(),
+                step_type: step_type.to_string(),
+                status: RunStatus::Running,
+                model: None,
+                input_summary,
+                output_text: String::new(),
+                output_json: None,
+                tool_calls: Vec::new(),
+                branch_decision: None,
+                token_usage: TokenUsage::default(),
+                reasoning_text: None,
+                latency_ms: 0,
+                error: None,
+                started_at: step_started_at,
+                finished_at: None,
+            };
+            if let Ok(row_id) = state_c.store.insert_step(&step).await {
+                step.id = row_id;
+            }
+            let _ = state_c.events_tx.send(RunEvent::StepStarted {
+                trace_id: trace_id_c.clone(),
+                session_id: session_id.clone(),
+                step_id: step.step_id.clone(),
+                step_type: step.step_type.clone(),
+                step_index: 0,
+            });
+
+            let exec_start = Instant::now();
+            let outcome = match job.target {
+                ScheduledJobTarget::Bash => {
+                    execute_scheduled_bash_script(
+                        &job.id,
+                        job.command.as_deref(),
+                        job.script.as_deref(),
+                        job.cwd.as_deref(),
+                        &job.env,
+                        job.timeout_ms,
+                        job.max_output_chars,
+                        &ws_dir,
+                        &rt.resolver,
+                        &rt.redactor,
+                        Some(&cancel_token),
+                    )
+                    .await
+                }
+                ScheduledJobTarget::Ts => {
+                    let args = if job.args.is_object() {
+                        job.args.clone()
+                    } else {
+                        json!({})
+                    };
+                    let synth = ToolConfig {
+                        name: job.id.clone(),
+                        display_name: job.name.clone(),
+                        tool_type: ToolType::Ts,
+                        description: job.description.clone().unwrap_or_default(),
+                        command: None,
+                        args: Vec::new(),
+                        cwd: job.cwd.clone(),
+                        runtime: Some(job.runtime.unwrap_or_default()),
+                        script: job.script.clone(),
+                        code: job.code.clone(),
+                        env: job.env.clone(),
+                        url: None,
+                        method: None,
+                        headers: BTreeMap::new(),
+                        body: None,
+                        timeout_ms: job.timeout_ms,
+                        max_output_chars: job.max_output_chars,
+                        require_approval: false,
+                        parameters: json!({
+                            "type": "object",
+                            "additionalProperties": true
+                        }),
+                    };
+                    tokio::select! {
+                        _ = cancel_token.cancelled() => {
+                            ToolExecOutcome::Error(format!("scheduled job `{}` was cancelled", job.id))
+                        }
+                        res = execute_ts_tool(&synth, &args, &ws_dir, &rt.resolver, &rt.redactor) => res,
+                    }
+                }
+                ScheduledJobTarget::Tool => {
+                    let tool_name = job.tool_name.as_deref().unwrap_or("");
+                    let args = if job.args.is_object() {
+                        job.args.clone()
+                    } else {
+                        json!({})
+                    };
+                    tokio::select! {
+                        _ = cancel_token.cancelled() => {
+                            ToolExecOutcome::Error(format!("scheduled job `{}` was cancelled", job.id))
+                        }
+                        res = rt.registry.execute(tool_name, &args, &rt.resolver, &rt.redactor) => res,
+                    }
+                }
+            };
+
+            let elapsed_ms = exec_start.elapsed().as_millis() as u64;
+            let finished_at = Utc::now().to_rfc3339();
+            step.latency_ms = elapsed_ms;
+            step.finished_at = Some(finished_at.clone());
+            run_record.latency_ms = elapsed_ms;
+            run_record.finished_at = Some(finished_at);
+
+            if cancel_token.is_cancelled() {
+                let msg = "Cancelled by user".to_string();
+                step.status = RunStatus::Cancelled;
+                step.output_text = msg.clone();
+                step.error = Some(msg.clone());
+                run_record.status = RunStatus::Cancelled;
+                run_record.error = Some(msg);
+            } else {
+                match outcome {
+                    ToolExecOutcome::Success(text) => {
+                        step.status = RunStatus::Completed;
+                        step.output_json = serde_json::from_str::<Value>(&text).ok();
+                        step.output_text = text.clone();
+                        run_record.status = RunStatus::Completed;
+                        run_record.final_output = Some(text);
+                    }
+                    ToolExecOutcome::Error(err) | ToolExecOutcome::ValidationError(err) => {
+                        step.status = RunStatus::Failed;
+                        step.output_text = err.clone();
+                        step.error = Some(err.clone());
+                        run_record.status = RunStatus::Failed;
+                        run_record.error = Some(err);
+                    }
+                }
+            }
+
+            let _ = state_c.store.finish_step(&step).await;
+            let _ = state_c.events_tx.send(RunEvent::StepFinished {
+                trace_id: trace_id_c.clone(),
+                session_id: session_id.clone(),
+                step,
+            });
+            let _ = state_c.store.finish_run(&run_record).await;
+            let _ = state_c.events_tx.send(RunEvent::RunFinished { run: run_record });
+
+            state_c.active_runs.fetch_sub(1, Ordering::Relaxed);
+            let mut guard = state_c.running_cancels.write().await;
+            guard.remove(&trace_id_c);
+        });
+
+        Ok(initial_preview)
+    }
+
+    fn compute_next_run_at(
+        sched: &NormalizedSchedule,
+        last_fire_ts: Option<&String>,
+        last_run_at: Option<&String>,
+        now_utc: chrono::DateTime<Utc>,
+        now_local: chrono::DateTime<Local>,
+    ) -> Option<String> {
+        if !sched.enabled {
+            return None;
+        }
+        match &sched.kind {
+            ScheduleKind::IntervalSecs(secs) => {
+                let step = ChronoDuration::seconds(*secs as i64);
+                let base = last_fire_ts
+                    .or(last_run_at)
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+                let next_dt = match base {
+                    Some(b) if b + step > now_utc => b + step,
+                    _ => now_utc + step,
+                };
+                Some(next_dt.to_rfc3339())
+            }
+            ScheduleKind::Cron(expr) => {
+                // Round up to next whole minute and scan forward up to 7 days.
+                let base_min = now_local
+                    .with_timezone(&Local)
+                    .timestamp()
+                    .div_euclid(60)
+                    * 60
+                    + 60;
+                for offset in 0..(7 * 24 * 60) {
+                    let ts = base_min + offset * 60;
+                    if let Some(dt_utc) = chrono::DateTime::from_timestamp(ts, 0) {
+                        let dt_local = dt_utc.with_timezone(&Local);
+                        if cron_matches(expr, &dt_local) {
+                            return Some(dt_utc.to_rfc3339());
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn job_target_label(job: &ScheduledJobConfig) -> String {
+        match job.target {
+            ScheduledJobTarget::Bash => "bash".to_string(),
+            ScheduledJobTarget::Ts => format!("ts:{}", job.runtime.unwrap_or_default().as_str()),
+            ScheduledJobTarget::Tool => {
+                format!("tool:{}", job.tool_name.as_deref().unwrap_or("unknown"))
+            }
+        }
+    }
+
     pub async fn list_schedules(
         &self,
         workspace_id: Option<&str>,
@@ -1297,6 +2369,7 @@ impl DaemonState {
             .filter(|s| !s.is_empty() && *s != "all");
         let workspaces = self.store.list_workspaces().await?;
         let last_fire_map = self.scheduler_last_fire.read().await.clone();
+        let last_skip_map = self.scheduler_last_skip.read().await.clone();
         let now_utc = Utc::now();
         let now_local = Local::now();
         let mut items = Vec::new();
@@ -1307,97 +2380,135 @@ impl DaemonState {
                     continue;
                 }
             }
+
             let wf_dir = Path::new(&ws.path).join("workflows");
-            if !wf_dir.exists() {
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(&wf_dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                if entry.path().extension().and_then(|x| x.to_str()) != Some("md") {
-                    continue;
+            if wf_dir.exists() {
+                if let Ok(entries) = std::fs::read_dir(&wf_dir) {
+                    for entry in entries.flatten() {
+                        if entry.path().extension().and_then(|x| x.to_str()) != Some("md") {
+                            continue;
+                        }
+                        let Ok(raw) = std::fs::read_to_string(entry.path()) else {
+                            continue;
+                        };
+                        let Ok(parsed) = parse_workflow_markdown(&raw) else {
+                            continue;
+                        };
+                        let Some(sched) = &parsed.schedule else {
+                            continue;
+                        };
+
+                        let key = (ws.id.clone(), format!("wf:{}", parsed.name));
+                        let latest = self
+                            .store
+                            .latest_scheduled_run(&ws.id, &parsed.name)
+                            .await?;
+                        let mem_ts = last_fire_map.get(&key);
+                        let (last_trace_id, last_run_at, last_run_status) = match latest {
+                            Some((tid, ts, st)) => (Some(tid), Some(ts), Some(st)),
+                            None => (None, mem_ts.cloned(), None),
+                        };
+
+                        let next_run_at = Self::compute_next_run_at(
+                            sched,
+                            mem_ts,
+                            last_run_at.as_ref(),
+                            now_utc,
+                            now_local,
+                        );
+                        let token_budget_status = self
+                            .compute_token_budget_status(&ws.id, &parsed)
+                            .await;
+                        let merged_default = apply_input_defaults(&parsed, &sched.input);
+                        let default_input = match merged_default {
+                            Value::Object(ref map) if !map.is_empty() => Some(merged_default),
+                            _ => None,
+                        };
+                        let last_skip_reason = last_skip_map.get(&key).cloned();
+
+                        items.push(ScheduleStatusItem {
+                            kind: ScheduleItemKind::Workflow,
+                            item_id: parsed.name.clone(),
+                            display_name: parsed.name.clone(),
+                            description: parsed.description.clone(),
+                            target_label: "workflow".to_string(),
+                            workspace_id: ws.id.clone(),
+                            workspace_name: ws.name.clone(),
+                            workflow_name: parsed.name,
+                            expression: sched.expression.clone(),
+                            enabled: sched.enabled,
+                            last_run_at,
+                            last_run_status,
+                            last_trace_id,
+                            next_run_at,
+                            token_budget_status,
+                            default_input,
+                            last_skip_reason,
+                        });
+                    }
                 }
-                let Ok(raw) = std::fs::read_to_string(entry.path()) else {
-                    continue;
-                };
-                let Ok(parsed) = parse_workflow_markdown(&raw) else {
-                    continue;
-                };
-                let Some(sched) = &parsed.schedule else {
-                    continue;
-                };
+            }
 
-                let latest = self
-                    .store
-                    .latest_scheduled_run(&ws.id, &parsed.name)
-                    .await?;
-                let (last_trace_id, last_run_at, last_run_status) = match latest {
-                    Some((tid, ts, st)) => (Some(tid), Some(ts), Some(st)),
-                    None => {
-                        let mem_ts = last_fire_map
-                            .get(&(ws.id.clone(), parsed.name.clone()))
-                            .cloned();
-                        (None, mem_ts, None)
-                    }
-                };
+            if let Ok(rt) = self.ensure_runtime(&ws.id).await {
+                for job in &rt.schedules_file.jobs {
+                    let parsed_sched = parse_schedule(&WorkflowScheduleInput::Shorthand(
+                        job.schedule.clone(),
+                    ))
+                    .ok()
+                    .map(|mut s| {
+                        s.enabled = job.enabled;
+                        s
+                    });
+                    let key = (ws.id.clone(), format!("job:{}", job.id));
+                    let run_wf_name = format!("job:{}", job.id);
+                    let latest = self
+                        .store
+                        .latest_run_for_workflow(&ws.id, &run_wf_name)
+                        .await?;
+                    let mem_ts = last_fire_map.get(&key);
+                    let (last_trace_id, last_run_at, last_run_status) = match latest {
+                        Some((tid, ts, st)) => (Some(tid), Some(ts), Some(st)),
+                        None => (None, mem_ts.cloned(), None),
+                    };
+                    let next_run_at = parsed_sched.as_ref().and_then(|s| {
+                        Self::compute_next_run_at(
+                            s,
+                            mem_ts,
+                            last_run_at.as_ref(),
+                            now_utc,
+                            now_local,
+                        )
+                    });
 
-                let next_run_at = if !sched.enabled {
-                    None
-                } else {
-                    match &sched.kind {
-                        ScheduleKind::IntervalSecs(secs) => {
-                            let step = ChronoDuration::seconds(*secs as i64);
-                            let base = last_fire_map
-                                .get(&(ws.id.clone(), parsed.name.clone()))
-                                .or(last_run_at.as_ref())
-                                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                                .map(|dt| dt.with_timezone(&Utc));
-                            let next_dt = match base {
-                                Some(b) if b + step > now_utc => b + step,
-                                _ => now_utc + step,
-                            };
-                            Some(next_dt.to_rfc3339())
-                        }
-                        ScheduleKind::Cron(expr) => {
-                            // Round up to next whole minute and scan forward up to 7 days.
-                            let base_min = now_local
-                                .with_timezone(&Local)
-                                .timestamp()
-                                .div_euclid(60)
-                                * 60
-                                + 60;
-                            let mut found = None;
-                            for offset in 0..(7 * 24 * 60) {
-                                let ts = base_min + offset * 60;
-                                if let Some(dt_utc) = chrono::DateTime::from_timestamp(ts, 0) {
-                                    let dt_local = dt_utc.with_timezone(&Local);
-                                    if cron_matches(expr, &dt_local) {
-                                        found = Some(dt_utc.to_rfc3339());
-                                        break;
-                                    }
-                                }
-                            }
-                            found
-                        }
-                    }
-                };
-
-                items.push(ScheduleStatusItem {
-                    workspace_id: ws.id.clone(),
-                    workspace_name: ws.name.clone(),
-                    workflow_name: parsed.name,
-                    expression: sched.expression.clone(),
-                    enabled: sched.enabled,
-                    last_run_at,
-                    last_run_status,
-                    last_trace_id,
-                    next_run_at,
-                });
+                    items.push(ScheduleStatusItem {
+                        kind: ScheduleItemKind::Job,
+                        item_id: job.id.clone(),
+                        display_name: job.name.clone().unwrap_or_else(|| job.id.clone()),
+                        description: job.description.clone(),
+                        target_label: Self::job_target_label(job),
+                        workspace_id: ws.id.clone(),
+                        workspace_name: ws.name.clone(),
+                        workflow_name: run_wf_name,
+                        expression: job.schedule.clone(),
+                        enabled: job.enabled,
+                        last_run_at,
+                        last_run_status,
+                        last_trace_id,
+                        next_run_at,
+                        token_budget_status: None,
+                        default_input: None,
+                        last_skip_reason: None,
+                    });
+                }
             }
         }
 
-        items.sort_by(|a, b| a.workflow_name.cmp(&b.workflow_name));
+        items.sort_by(|a, b| {
+            let ka = if a.kind == ScheduleItemKind::Job { 0 } else { 1 };
+            let kb = if b.kind == ScheduleItemKind::Job { 0 } else { 1 };
+            ka.cmp(&kb)
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
         Ok(items)
     }
 
@@ -1489,6 +2600,39 @@ pub async fn discover_healthy_daemon(marklet_home: &Path) -> Option<DaemonDiscov
     }
 }
 
+fn collect_referenced_mcp_servers(
+    workflow: &ParsedWorkflow,
+    configured_mcp: &HashSet<String>,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for step in &workflow.steps {
+        if let Some(tool_name) = step.tool.as_deref() {
+            if let Some((prefix, _)) = tool_name.trim().split_once('.') {
+                if configured_mcp.contains(prefix) {
+                    out.insert(prefix.to_string());
+                }
+            }
+        }
+        for allowed in &step.tools {
+            let trimmed = allowed.trim();
+            if trimmed == "*" {
+                out.extend(configured_mcp.iter().cloned());
+                return out;
+            }
+            if let Some(prefix) = trimmed.strip_suffix(".*") {
+                if configured_mcp.contains(prefix) {
+                    out.insert(prefix.to_string());
+                }
+            } else if let Some((prefix, _)) = trimmed.split_once('.') {
+                if configured_mcp.contains(prefix) {
+                    out.insert(prefix.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn resolve_workflow_path(wf_dir: &Path, name_or_file: &str) -> Result<PathBuf, String> {
     let direct = wf_dir.join(name_or_file);
     if direct.exists() {
@@ -1534,4 +2678,283 @@ fn sanitize_filename(name: &str) -> String {
     } else {
         clean
     }
+}
+
+/// Splits a YAML value tail into `(value_trimmed, trailing_comment_with_leading_space)`
+/// while respecting single- and double-quoted strings.
+fn split_yaml_value_and_comment(raw: &str) -> (&str, &str) {
+    let bytes = raw.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'#' => {
+                    let preceded_by_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                    if preceded_by_ws {
+                        let val_slice = raw[..i].trim();
+                        let comment_start = raw[..i].trim_end().len();
+                        return (val_slice, &raw[comment_start..]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (raw.trim(), "")
+}
+
+/// Patches only the `schedule` enabled state inside a workflow's YAML frontmatter in place,
+/// preserving comments, formatting, schedule expression/input, and the Markdown body.
+fn patch_workflow_schedule_enabled(
+    raw: &str,
+    parsed: &ParsedWorkflow,
+    enabled: bool,
+) -> Result<String, String> {
+    let Some(sched) = &parsed.schedule else {
+        return Err(format!(
+            "workflow `{}` has no schedule configured",
+            parsed.name
+        ));
+    };
+
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_newline = raw.ends_with('\n');
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = normalized.split('\n').map(ToString::to_string).collect();
+    if had_trailing_newline && lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return Err("workflow is missing opening YAML frontmatter `---`".to_string());
+    }
+    let Some(fm_end_idx) = lines.iter().enumerate().skip(1).find_map(|(i, l)| {
+        if l.trim() == "---" {
+            Some(i)
+        } else {
+            None
+        }
+    }) else {
+        return Err("workflow is missing closing YAML frontmatter `---`".to_string());
+    };
+
+    let Some(sched_idx) = (1..fm_end_idx).find(|&i| {
+        let line = &lines[i];
+        !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && line
+                .strip_prefix("schedule:")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    }) else {
+        return Err(format!(
+            "could not locate top-level `schedule:` key in `{}` frontmatter",
+            parsed.name
+        ));
+    };
+
+    let after_colon = lines[sched_idx]
+        .strip_prefix("schedule:")
+        .unwrap_or("")
+        .to_string();
+    let (val_part, comment_part) = split_yaml_value_and_comment(&after_colon);
+    let bool_str = if enabled { "true" } else { "false" };
+
+    if val_part.is_empty() {
+        // Block mapping under `schedule:`
+        let mut block_end = sched_idx + 1;
+        while block_end < fm_end_idx {
+            let l = &lines[block_end];
+            let trimmed = l.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || l.starts_with(' ')
+                || l.starts_with('\t')
+            {
+                block_end += 1;
+            } else {
+                break;
+            }
+        }
+
+        let child_indent = (sched_idx + 1..block_end)
+            .find_map(|i| {
+                let l = &lines[i];
+                let trimmed = l.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    None
+                } else {
+                    let ws_len = l.len() - l.trim_start_matches([' ', '\t']).len();
+                    Some(l[..ws_len].to_string())
+                }
+            })
+            .unwrap_or_else(|| "  ".to_string());
+
+        let enabled_line_idx = (sched_idx + 1..block_end).find(|&i| {
+            let l = &lines[i];
+            if let Some(rest) = l.strip_prefix(&child_indent) {
+                !rest.starts_with(' ')
+                    && !rest.starts_with('\t')
+                    && rest.strip_prefix("enabled:").is_some_and(|tail| {
+                        tail.is_empty() || tail.starts_with(char::is_whitespace)
+                    })
+            } else {
+                false
+            }
+        });
+
+        if let Some(idx) = enabled_line_idx {
+            let existing_tail = lines[idx]
+                .strip_prefix(&child_indent)
+                .and_then(|s| s.strip_prefix("enabled:"))
+                .unwrap_or("")
+                .to_string();
+            let (_, trailing_comment) = split_yaml_value_and_comment(&existing_tail);
+            lines[idx] = format!("{child_indent}enabled: {bool_str}{trailing_comment}");
+        } else {
+            let insert_at = (sched_idx + 1..block_end)
+                .find(|&i| {
+                    lines[i].strip_prefix(&child_indent).is_some_and(|rest| {
+                        !rest.starts_with(' ')
+                            && !rest.starts_with('\t')
+                            && (rest.starts_with("every:") || rest.starts_with("cron:"))
+                    })
+                })
+                .map(|i| i + 1)
+                .unwrap_or(sched_idx + 1);
+            lines.insert(insert_at, format!("{child_indent}enabled: {bool_str}"));
+        }
+    } else if val_part.starts_with('{') && val_part.ends_with('}') {
+        // Inline YAML flow mapping: `schedule: { every: "5m", enabled: true }`
+        let inner = val_part[1..val_part.len() - 1].trim();
+        let new_inner = patch_flow_mapping_enabled(inner, bool_str);
+        lines[sched_idx] = format!("schedule: {{ {new_inner} }}{comment_part}");
+    } else {
+        // Shorthand scalar: `schedule: "every 5m"` -> convert in-place to detailed block mapping
+        let kind_key = match sched.kind {
+            ScheduleKind::Cron(_) => "cron",
+            ScheduleKind::IntervalSecs(_) => "every",
+        };
+        let quoted_expr =
+            serde_json::to_string(&sched.expression).unwrap_or_else(|_| format!("\"{}\"", sched.expression));
+        let header = format!("schedule:{comment_part}");
+        let expr_line = format!("  {kind_key}: {quoted_expr}");
+        let enabled_line = format!("  enabled: {bool_str}");
+        lines.splice(sched_idx..=sched_idx, [header, expr_line, enabled_line]);
+    }
+
+    let mut updated = lines.join(eol);
+    if had_trailing_newline {
+        updated.push_str(eol);
+    }
+
+    let reparsed = parse_workflow_markdown(&updated).map_err(|diags| {
+        format!(
+            "toggled workflow failed to re-parse: {}",
+            diags
+                .into_iter()
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })?;
+    if reparsed.schedule.as_ref().map(|s| s.enabled) != Some(enabled) {
+        return Err("failed to update workflow schedule enabled state".to_string());
+    }
+    Ok(updated)
+}
+
+fn patch_flow_mapping_enabled(inner: &str, bool_str: &str) -> String {
+    if inner.trim().is_empty() {
+        return format!("enabled: {bool_str}");
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            cur.push(ch);
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            cur.push(ch);
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else {
+            match ch {
+                '\'' => {
+                    in_single = true;
+                    cur.push(ch);
+                }
+                '"' => {
+                    in_double = true;
+                    cur.push(ch);
+                }
+                '{' | '[' => {
+                    depth += 1;
+                    cur.push(ch);
+                }
+                '}' | ']' => {
+                    depth = depth.saturating_sub(1);
+                    cur.push(ch);
+                }
+                ',' if depth == 0 => {
+                    parts.push(cur.trim().to_string());
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur.trim().to_string());
+    }
+
+    let mut replaced = false;
+    for part in &mut parts {
+        if let Some((k, _)) = part.split_once(':') {
+            if k.trim() == "enabled" {
+                *part = format!("enabled: {bool_str}");
+                replaced = true;
+            }
+        }
+    }
+    if !replaced {
+        parts.push(format!("enabled: {bool_str}"));
+    }
+    parts.join(", ")
 }

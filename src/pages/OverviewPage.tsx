@@ -3,27 +3,40 @@ import { OnboardingBanner } from "../components/OnboardingBanner";
 import { L, localizeRunSource } from "../lib/i18n";
 import { formatProviderLabel } from "../lib/modelI18n";
 import { getOnboardingDismissed, getUiDensity } from "../lib/preferences";
-import { formatDuration, since } from "../lib/time";
+import { formatDuration, formatUpcoming, since } from "../lib/time";
 import {
   cancelRun,
   getScheduleStatuses,
+  getServiceStatuses,
   getStatsOverview,
   getStatsRange,
   getStatsScope,
+  getWorkflows,
   isSidebarOpen,
   isStatsLoading,
   openRunDetail,
   openWorkflowEditor,
   refreshSchedules,
+  refreshServices,
   refreshStats,
+  restartManagedService,
   selectSection,
   setNewRunModalOpen,
   setSettingsTab,
   setSidebarOpen,
   setStatsRange,
   setStatsScope,
+  startManagedService,
 } from "../store/appStore";
-import type { PricingCurrency, RunStatus, StatsRange, StatsScope } from "../store/types";
+import type {
+  ManagedServiceStatus,
+  PricingCurrency,
+  RunStatus,
+  ServiceRunState,
+  StatsRange,
+  StatsScope,
+  TokenBudgetStatus,
+} from "../store/types";
 import {
   alpha,
   Badge,
@@ -58,25 +71,6 @@ function formatMoney(amount: number, currency: PricingCurrency): string {
   if (!Number.isFinite(amount) || amount <= 0) return `${sym}0.00`;
   if (amount < 0.01) return `${sym}${amount.toFixed(4)}`;
   return `${sym}${amount.toFixed(2)}`;
-}
-
-function formatUpcoming(iso?: string | null): string {
-  if (!iso) return L("Off", "未启用");
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return iso;
-  const diffSec = Math.round((ms - Date.now()) / 1000);
-  if (diffSec <= 0) return L("Due now", "即将触发");
-  if (diffSec < 60) return L(`in ${diffSec}s`, `${diffSec} 秒后`);
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return L(`in ${mins}m`, `${mins} 分钟后`);
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return L(`in ${hours}h ${mins % 60}m`, `${hours} 小时 ${mins % 60} 分钟后`);
-  const d = new Date(ms);
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mi = String(d.getMinutes()).padStart(2, "0");
-  return `${mm}-${dd} ${hh}:${mi}`;
 }
 
 function statusToIndicator(status?: RunStatus | null): IndicatorStatus {
@@ -128,6 +122,76 @@ function statusBadgeVariant(status?: RunStatus | null): BadgeVariant {
   }
 }
 
+function serviceIndicatorStatus(state?: ServiceRunState): IndicatorStatus {
+  switch (state) {
+    case "running":
+      return "done";
+    case "starting":
+    case "stopping":
+      return "running";
+    case "crashed":
+      return "error";
+    case "stopped":
+    default:
+      return "idle";
+  }
+}
+
+function serviceBadgeVariant(state?: ServiceRunState): BadgeVariant {
+  switch (state) {
+    case "running":
+      return "info";
+    case "starting":
+    case "stopping":
+      return "warn";
+    case "crashed":
+      return "danger";
+    default:
+      return "neutral";
+  }
+}
+
+function serviceStateLabel(state?: ServiceRunState, pid?: number | null): string {
+  switch (state) {
+    case "running":
+      return pid ? L(`Running · PID ${pid}`, `运行中 · PID ${pid}`) : L("Running", "运行中");
+    case "starting":
+      return L("Starting", "启动中");
+    case "stopping":
+      return L("Stopping", "停止中");
+    case "crashed":
+      return L("Crashed", "异常退出");
+    case "stopped":
+    default:
+      return L("Stopped", "已停止");
+  }
+}
+
+function budgetPillLabel(st: TokenBudgetStatus): string {
+  if (st.exceeded) {
+    return st.max_tokens
+      ? L(
+          `Tripped ${formatTokens(st.used_tokens)}/${formatTokens(st.max_tokens)}`,
+          `已熔断 ${formatTokens(st.used_tokens)}/${formatTokens(st.max_tokens)}`,
+        )
+      : L("Budget tripped", "预算已熔断");
+  }
+  if (st.max_tokens) {
+    const pct = st.utilization_pct ?? Math.min(100, Math.round((st.used_tokens / st.max_tokens) * 100));
+    return L(
+      `${formatTokens(st.used_tokens)}/${formatTokens(st.max_tokens)} (${pct}%)`,
+      `预算 ${formatTokens(st.used_tokens)}/${formatTokens(st.max_tokens)} (${pct}%)`,
+    );
+  }
+  return L(`Window ${st.window}`, `窗口 ${st.window}`);
+}
+
+function budgetPillVariant(st: TokenBudgetStatus): BadgeVariant {
+  if (st.exceeded) return "danger";
+  if ((st.utilization_pct ?? 0) >= 80) return "warn";
+  return "neutral";
+}
+
 function MetricCard(props: {
   label: string;
   value: string;
@@ -176,6 +240,7 @@ function MetricCard(props: {
 
 export function OverviewPage() {
   const cancellingTraceId = signal<string | null>(null);
+  const serviceActionId = signal<string | null>(null);
 
   const stats = () => getStatsOverview();
   const compact = () => getUiDensity() === "compact";
@@ -184,6 +249,20 @@ export function OverviewPage() {
   const dailyPoints = () => (stats()?.daily ?? []).slice(-14);
   const modelRows = () => stats()?.by_model ?? [];
   const workflowRows = () => stats()?.by_workflow ?? [];
+  const services = () => getServiceStatuses();
+  const runningServiceCount = () =>
+    services().filter((s) => s.state === "running" || s.state === "starting").length;
+  const crashedServiceCount = () =>
+    services().filter((s) => s.state === "crashed").length;
+  const budgetByWorkflowName = () => {
+    const map: Record<string, TokenBudgetStatus> = {};
+    for (const wf of getWorkflows()) {
+      if (wf.token_budget_status?.enabled) {
+        map[wf.name] = wf.token_budget_status;
+      }
+    }
+    return map;
+  };
 
   const maxDailyTokens = () => {
     let max = 1;
@@ -284,6 +363,34 @@ export function OverviewPage() {
     }
   };
 
+  const handleServiceAction = async (svc: ManagedServiceStatus, action: "start" | "restart") => {
+    if (serviceActionId()) return;
+    serviceActionId.set(svc.id);
+    try {
+      if (action === "start") {
+        await startManagedService(svc.id, svc.workspace_id);
+      } else {
+        await restartManagedService(svc.id, svc.workspace_id);
+      }
+      pushToast({
+        title:
+          action === "start"
+            ? L(`Started service ${svc.name || svc.id}`, `已启动服务 ${svc.name || svc.id}`)
+            : L(`Restarted service ${svc.name || svc.id}`, `已重启服务 ${svc.name || svc.id}`),
+        tone: "success",
+        timeoutMs: 2500,
+      });
+    } catch (err) {
+      pushToast({
+        title: L("Service operation failed", "服务操作失败"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      serviceActionId.set(null);
+    }
+  };
+
   return (
     <View testID="overview-page" style={{ flex: 1 }}>
       <PageBar
@@ -316,7 +423,7 @@ export function OverviewPage() {
             icon="refresh"
             label={L("Refresh dashboard", "刷新概览")}
             testID="overview-refresh-btn"
-            onPress={() => void Promise.all([refreshStats(), refreshSchedules()])}
+            onPress={() => void Promise.all([refreshStats(), refreshSchedules(), refreshServices()])}
           />
           <Button
             variant="primary"
@@ -515,6 +622,125 @@ export function OverviewPage() {
               </If>
             </View>
           </View>
+
+          {/* Managed Services Health */}
+          <If when={services().length > 0}>
+            <View testID="overview-services-section" style={{ gap: 8 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <SectionLabel title={L("Managed Services", "常驻服务健康度")} />
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Badge
+                    size="sm"
+                    variant={
+                      crashedServiceCount() > 0
+                        ? "danger"
+                        : runningServiceCount() === services().length
+                          ? "info"
+                          : "warn"
+                    }
+                    label={
+                      crashedServiceCount() > 0
+                        ? L(
+                            `${runningServiceCount()}/${services().length} running · ${crashedServiceCount()} crashed`,
+                            `${runningServiceCount()}/${services().length} 运行中 · ${crashedServiceCount()} 异常`,
+                          )
+                        : L(
+                            `${runningServiceCount()}/${services().length} running`,
+                            `${runningServiceCount()}/${services().length} 运行中`,
+                          )
+                    }
+                  />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    label={L("Manage", "管理服务")}
+                    testID="overview-manage-services-btn"
+                    onPress={() => selectSection("schedules")}
+                  />
+                </View>
+              </View>
+              <View
+                style={{
+                  borderRadius: corner.field,
+                  borderCurve: "continuous",
+                  borderWidth: 1,
+                  borderColor: cardEdge(),
+                  backgroundColor: alpha(colors.text, 0.02),
+                  overflow: "hidden",
+                }}
+              >
+                <Each of={services()} key={(s) => `${s.workspace_id}:${s.id}`}>
+                  {(svc, idx) => {
+                    const isRunning = () => svc().state === "running" || svc().state === "starting";
+                    return (
+                      <View
+                        testID={`overview-service-row-${svc().id}`}
+                        style={{
+                          position: "relative",
+                          paddingHorizontal: 14,
+                          paddingVertical: 10,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 10,
+                        }}
+                      >
+                        <If when={idx() > 0}>
+                          <Separator top inset={14} />
+                        </If>
+                        <Indicator status={serviceIndicatorStatus(svc().state)} />
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                            <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
+                              {svc().name || svc().id}
+                            </Text>
+                            <Badge
+                              size="sm"
+                              variant={serviceBadgeVariant(svc().state)}
+                              label={serviceStateLabel(svc().state, svc().pid)}
+                            />
+                            <If when={svc().restart_count > 0}>
+                              <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                                {L(`${svc().restart_count} restarts`, `重拉 ${svc().restart_count} 次`)}
+                              </Text>
+                            </If>
+                          </View>
+                          <If when={Boolean(svc().last_error)}>
+                            <Text style={{ fontSize: 12, color: colors.danger, numberOfLines: 1 }}>
+                              {svc().last_error!}
+                            </Text>
+                          </If>
+                        </View>
+                        <If
+                          when={isRunning()}
+                          else={
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              icon="play"
+                              label={L("Start", "启动")}
+                              loading={serviceActionId() === svc().id}
+                              testID={`overview-service-start-${svc().id}`}
+                              onPress={() => void handleServiceAction(svc(), "start")}
+                            />
+                          }
+                        >
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            icon="refresh"
+                            label={L("Restart", "重启")}
+                            loading={serviceActionId() === svc().id}
+                            testID={`overview-service-restart-${svc().id}`}
+                            onPress={() => void handleServiceAction(svc(), "restart")}
+                          />
+                        </If>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            </View>
+          </If>
 
           {/* KPI Metric Cards */}
           <View testID="overview-kpi-strip" style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
@@ -733,39 +959,57 @@ export function OverviewPage() {
                 >
                   <View>
                     <Each of={workflowRows()} key={(w) => `${w.workspace_id}:${w.workflow_name}`}>
-                      {(wf, idx) => (
-                        <View
-                          role="button"
-                          onPress={() => void openWorkflowEditor(wf().workflow_name)}
-                          hoverStyle={{ backgroundColor: alpha(colors.text, 0.05) }}
-                          style={{
-                            position: "relative",
-                            paddingHorizontal: 14,
-                            paddingVertical: 10,
-                            flexDirection: "row",
-                            alignItems: "center",
-                            gap: 10,
-                          }}
-                        >
-                          <If when={idx() > 0}>
-                            <Separator top inset={14} />
-                          </If>
-                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                            <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
-                              {wf().workflow_name}
-                            </Text>
-                            <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                              {L(
-                                `${wf().runs} runs · ${wf().completed} ok · avg ${formatDuration(wf().avg_latency_ms)}`,
-                                `${wf().runs} 次运行 · ${wf().completed} 成功 · 均耗时 ${formatDuration(wf().avg_latency_ms)}`,
-                              )}
+                      {(wf, idx) => {
+                        const wfBudget = () => budgetByWorkflowName()[wf().workflow_name] ?? null;
+                        return (
+                          <View
+                            role="button"
+                            onPress={() => {
+                              if (wf().workflow_name.startsWith("job:")) {
+                                selectSection("schedules");
+                              } else {
+                                void openWorkflowEditor(wf().workflow_name);
+                              }
+                            }}
+                            hoverStyle={{ backgroundColor: alpha(colors.text, 0.05) }}
+                            style={{
+                              position: "relative",
+                              paddingHorizontal: 14,
+                              paddingVertical: 10,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 10,
+                            }}
+                          >
+                            <If when={idx() > 0}>
+                              <Separator top inset={14} />
+                            </If>
+                            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                              <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                                <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
+                                  {wf().workflow_name}
+                                </Text>
+                                <If when={Boolean(wfBudget()?.enabled)}>
+                                  <Badge
+                                    size="sm"
+                                    variant={budgetPillVariant(wfBudget()!)}
+                                    label={budgetPillLabel(wfBudget()!)}
+                                  />
+                                </If>
+                              </View>
+                              <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                                {L(
+                                  `${wf().runs} runs · ${wf().completed} ok · avg ${formatDuration(wf().avg_latency_ms)}`,
+                                  `${wf().runs} 次运行 · ${wf().completed} 成功 · 均耗时 ${formatDuration(wf().avg_latency_ms)}`,
+                                )}
+                              </Text>
+                            </View>
+                            <Text style={{ fontSize: 13, fontWeight: "500", color: colors.muted, fontVariant: ["tabular-nums"] }}>
+                              {`${formatTokens(wf().total_tokens.total_tokens)} tok`}
                             </Text>
                           </View>
-                          <Text style={{ fontSize: 13, fontWeight: "500", color: colors.muted, fontVariant: ["tabular-nums"] }}>
-                            {`${formatTokens(wf().total_tokens.total_tokens)} tok`}
-                          </Text>
-                        </View>
-                      )}
+                        );
+                      }}
                     </Each>
                   </View>
                 </If>
@@ -798,61 +1042,91 @@ export function OverviewPage() {
                   }
                 >
                   <View>
-                    <Each of={getScheduleStatuses()} key={(s) => `${s.workspace_id}:${s.workflow_name}`}>
-                      {(sched, idx) => (
-                        <View
-                          role="button"
-                          onPress={() => {
-                            const tid = sched().last_trace_id;
-                            if (tid) {
-                              void openRunDetail(tid);
-                            } else {
-                              void openWorkflowEditor(sched().workflow_name);
-                            }
-                          }}
-                          hoverStyle={{ backgroundColor: alpha(colors.text, 0.05) }}
-                          style={{
-                            position: "relative",
-                            paddingHorizontal: 14,
-                            paddingVertical: 10,
-                            flexDirection: "row",
-                            alignItems: "center",
-                            gap: 10,
-                          }}
-                        >
-                          <If when={idx() > 0}>
-                            <Separator top inset={14} />
-                          </If>
-                          <Indicator
-                            status={
-                              sched().enabled
-                                ? sched().last_run_status
-                                  ? statusToIndicator(sched().last_run_status)
-                                  : "online"
-                                : "idle"
-                            }
-                          />
-                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                              <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
-                                {sched().workflow_name}
+                    <Each of={getScheduleStatuses()} key={(s) => `${s.workspace_id}:${s.kind ?? "workflow"}:${s.item_id ?? s.workflow_name}`}>
+                      {(sched, idx) => {
+                        const budget = () => sched().token_budget_status ?? null;
+                        const tripped = () => Boolean(budget()?.enabled && budget()?.exceeded);
+                        return (
+                          <View
+                            role="button"
+                            onPress={() => {
+                              const tid = sched().last_trace_id;
+                              if (tid) {
+                                void openRunDetail(tid);
+                              } else if (sched().kind === "job") {
+                                selectSection("schedules");
+                              } else {
+                                void openWorkflowEditor(sched().workflow_name);
+                              }
+                            }}
+                            hoverStyle={{ backgroundColor: alpha(colors.text, 0.05) }}
+                            style={{
+                              position: "relative",
+                              paddingHorizontal: 14,
+                              paddingVertical: 10,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 10,
+                            }}
+                          >
+                            <If when={idx() > 0}>
+                              <Separator top inset={14} />
+                            </If>
+                            <Indicator
+                              status={
+                                tripped()
+                                  ? "error"
+                                  : sched().enabled
+                                    ? sched().last_run_status
+                                      ? statusToIndicator(sched().last_run_status)
+                                      : "online"
+                                    : "idle"
+                              }
+                            />
+                            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                              <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                                <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
+                                  {sched().display_name ?? sched().workflow_name}
+                                </Text>
+                                <If when={sched().kind === "job" && Boolean(sched().target_label)}>
+                                  <Badge size="sm" variant="neutral" label={sched().target_label!} />
+                                </If>
+                                <Badge size="sm" variant="neutral" label={sched().expression} />
+                                <If when={Boolean(budget()?.enabled)}>
+                                  <Badge
+                                    size="sm"
+                                    variant={budgetPillVariant(budget()!)}
+                                    label={budgetPillLabel(budget()!)}
+                                  />
+                                </If>
+                              </View>
+                              <If when={tripped() || Boolean(sched().last_skip_reason)}>
+                                <Text style={{ fontSize: 12, color: colors.danger, numberOfLines: 1 }}>
+                                  {sched().last_skip_reason
+                                    ? sched().last_skip_reason!
+                                    : budget()?.resets_at
+                                      ? L(
+                                          `Breaker tripped · resets ${formatUpcoming(budget()!.resets_at, true)}`,
+                                          `已触发熔断 · 恢复：${formatUpcoming(budget()!.resets_at, true)}`,
+                                        )
+                                      : L("Breaker tripped · window token limit reached", "已触发熔断 · 窗口 Token 已耗尽")}
+                                </Text>
+                              </If>
+                              <Text style={{ fontSize: 12, color: colors.faint }}>
+                                {sched().last_run_at
+                                  ? L(
+                                      `Last: ${statusLabel(sched().last_run_status)} (${since(sched().last_run_at)})`,
+                                      `上次：${statusLabel(sched().last_run_status)}（${since(sched().last_run_at)}）`,
+                                    )
+                                  : L("No scheduled runs yet", "尚未触发过定时运行")}
                               </Text>
-                              <Badge size="sm" variant="neutral" label={sched().expression} />
                             </View>
-                            <Text style={{ fontSize: 12, color: colors.faint }}>
-                              {sched().last_run_at
-                                ? L(
-                                    `Last: ${statusLabel(sched().last_run_status)} (${since(sched().last_run_at)})`,
-                                    `上次：${statusLabel(sched().last_run_status)}（${since(sched().last_run_at)}）`,
-                                  )
-                                : L("No scheduled runs yet", "尚未触发过定时运行")}
+                            <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>
+                              {formatUpcoming(sched().next_run_at, sched().enabled)}
                             </Text>
                           </View>
-                          <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>
-                            {formatUpcoming(sched().next_run_at)}
-                          </Text>
-                        </View>
-                      )}
+                        );
+                      }}
                     </Each>
                   </View>
                 </If>

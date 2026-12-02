@@ -24,7 +24,7 @@ import {
 interface ModelPreset {
   id: string;
   label: string;
-  provider: "openai_compatible" | "anthropic" | "gemini" | "mock";
+  provider: "openai_compatible" | "openai_responses" | "anthropic" | "gemini" | "mock";
   name: string;
   model_id: string;
   base_url: string;
@@ -131,10 +131,15 @@ const MODEL_PRESETS: ModelPreset[] = [
   },
 ];
 
-function normalizeProvider(p?: ModelProviderKind | string | null): "openai_compatible" | "anthropic" | "gemini" | "mock" {
+function normalizeProvider(
+  p?: ModelProviderKind | string | null,
+): "openai_compatible" | "openai_responses" | "anthropic" | "gemini" | "mock" {
   if (p === "mock") return "mock";
   if (p === "anthropic") return "anthropic";
   if (p === "gemini") return "gemini";
+  if (p === "openai_responses" || p === "responses" || p === "openai_resp") {
+    return "openai_responses";
+  }
   return "openai_compatible";
 }
 
@@ -162,7 +167,9 @@ export function ModelEditorDialog(props: {
 }) {
   const activePreset = signal<string | null>(null);
   const name = signal("");
-  const provider = signal<"openai_compatible" | "anthropic" | "gemini" | "mock">("openai_compatible");
+  const provider = signal<"openai_compatible" | "openai_responses" | "anthropic" | "gemini" | "mock">(
+    "openai_compatible",
+  );
   const baseUrl = signal("");
   const modelId = signal("");
   const apiKeyRef = signal("");
@@ -468,6 +475,11 @@ export function ModelEditorDialog(props: {
                     value: "openai_compatible",
                     label: mL("OpenAI Compat", "OpenAI 兼容"),
                     testID: "model-provider-openai",
+                  },
+                  {
+                    value: "openai_responses",
+                    label: mL("Responses", "Responses"),
+                    testID: "model-provider-openai-responses",
                   },
                   {
                     value: "anthropic",

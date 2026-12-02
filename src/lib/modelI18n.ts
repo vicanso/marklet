@@ -15,6 +15,10 @@ export function formatProviderLabel(provider?: ModelProviderKind | string | null
       return "Gemini";
     case "mock":
       return "Mock";
+    case "openai_responses":
+    case "responses":
+    case "openai_resp":
+      return "OpenAI Responses";
     case "openai_compatible":
     case "open_ai_compatible":
     default:

@@ -1,4 +1,4 @@
-export type AppSection = "overview" | "sessions" | "workflows" | "tools" | "settings" | "gallery";
+export type AppSection = "overview" | "sessions" | "workflows" | "schedules" | "tools" | "settings" | "gallery";
 
 export type RunStatus = "running" | "waiting_approval" | "completed" | "failed" | "rejected" | "cancelled";
 export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
@@ -153,9 +153,30 @@ export interface WorkflowSchedule {
   input?: Record<string, unknown>;
 }
 
+export interface WorkflowTokenBudget {
+  enabled: boolean;
+  window: string;
+  window_secs?: number;
+  max_tokens?: number | null;
+  max_run_tokens?: number | null;
+}
+
+export interface TokenBudgetStatus {
+  enabled: boolean;
+  window: string;
+  window_secs: number;
+  used_tokens: number;
+  max_tokens?: number | null;
+  remaining_tokens?: number | null;
+  max_run_tokens?: number | null;
+  utilization_pct?: number | null;
+  exceeded: boolean;
+  resets_at?: string | null;
+}
+
 export interface StepDefinition {
   id: string;
-  type: "tool" | "llm" | "branch" | "workflow";
+  type: "tool" | "llm" | "branch" | "workflow" | "end";
   tool?: string | null;
   workflow?: string | null;
   workflow_on?: string | null;
@@ -192,6 +213,7 @@ export interface ParsedWorkflow {
   max_depth?: number;
   max_context_chars?: number;
   schedule?: WorkflowSchedule | null;
+  token_budget?: WorkflowTokenBudget | null;
   input_schema?: unknown;
   steps: StepDefinition[];
   prompts?: Record<string, PromptSection>;
@@ -217,6 +239,7 @@ export interface WorkflowSummary {
   warning_count: number;
   inputs: InferredInputField[];
   schedule?: ScheduleSummary | null;
+  token_budget_status?: TokenBudgetStatus | null;
 }
 
 export interface WorkflowDetail {
@@ -226,9 +249,16 @@ export interface WorkflowDetail {
   parsed?: ParsedWorkflow | null;
   inputs: InferredInputField[];
   diagnostics: WorkflowDiagnostic[];
+  token_budget_status?: TokenBudgetStatus | null;
 }
 
-export type UnifiedToolSource = "bash" | "http" | { mcp: { server: string } };
+export type TsRuntime = "sandbox" | "host";
+
+export type UnifiedToolSource =
+  | "bash"
+  | "http"
+  | { ts: { runtime: TsRuntime } }
+  | { mcp: { server: string } };
 
 export interface UnifiedToolInfo {
   name: string;
@@ -253,11 +283,15 @@ export interface McpServerStatus {
 export interface ToolConfig {
   name: string;
   display_name?: string | null;
-  type: "bash" | "http";
+  type: "bash" | "http" | "ts";
   description: string;
   command?: string | null;
   args?: string[];
   cwd?: string | null;
+  runtime?: TsRuntime | null;
+  script?: string | null;
+  code?: string | null;
+  env?: Record<string, string>;
   url?: string | null;
   method?: string | null;
   headers?: Record<string, string>;
@@ -284,6 +318,9 @@ export interface McpServerConfig {
 export type ModelProviderKind =
   | "openai_compatible"
   | "open_ai_compatible"
+  | "openai_responses"
+  | "responses"
+  | "openai_resp"
   | "anthropic"
   | "gemini"
   | "mock";
@@ -375,7 +412,76 @@ export interface StatsOverview {
   by_workflow: WorkflowUsageStats[];
 }
 
+export type ScheduledJobTarget = "bash" | "ts" | "tool";
+export type ServiceRestartPolicy = "never" | "on_failure" | "always";
+export type ServiceRunState = "stopped" | "starting" | "running" | "stopping" | "crashed";
+
+export interface ManagedServiceConfig {
+  id: string;
+  name?: string | null;
+  description?: string | null;
+  enabled: boolean;
+  command?: string | null;
+  script?: string | null;
+  stop_command?: string | null;
+  cwd?: string | null;
+  env?: Record<string, string>;
+  restart_policy: ServiceRestartPolicy;
+  stop_timeout_ms: number;
+}
+
+export interface ManagedServiceStatus {
+  workspace_id: string;
+  workspace_name: string;
+  id: string;
+  name: string;
+  description?: string | null;
+  enabled: boolean;
+  state: ServiceRunState;
+  pid?: number | null;
+  started_at?: string | null;
+  stopped_at?: string | null;
+  exit_code?: number | null;
+  restart_count: number;
+  last_error?: string | null;
+  restart_policy: ServiceRestartPolicy;
+  has_stop_command: boolean;
+  recent_logs: string[];
+}
+
+export interface ScheduledJobConfig {
+  id: string;
+  name?: string | null;
+  description?: string | null;
+  schedule: string;
+  enabled: boolean;
+  target: ScheduledJobTarget;
+  command?: string | null;
+  script?: string | null;
+  code?: string | null;
+  runtime?: TsRuntime | null;
+  tool_name?: string | null;
+  args?: Record<string, unknown>;
+  cwd?: string | null;
+  env?: Record<string, string>;
+  timeout_ms: number;
+  max_output_chars: number;
+  allow_overlap: boolean;
+}
+
+export interface ScheduledJobsOverview {
+  jobs: ScheduledJobConfig[];
+  services?: ManagedServiceConfig[];
+  service_statuses?: ManagedServiceStatus[];
+  raw_yaml: string;
+}
+
 export interface ScheduleStatusItem {
+  kind?: "workflow" | "job";
+  item_id?: string;
+  display_name?: string;
+  description?: string | null;
+  target_label?: string;
   workspace_id: string;
   workspace_name: string;
   workflow_name: string;
@@ -385,6 +491,9 @@ export interface ScheduleStatusItem {
   last_run_status?: RunStatus | null;
   last_trace_id?: string | null;
   next_run_at?: string | null;
+  default_input?: Record<string, unknown> | null;
+  last_skip_reason?: string | null;
+  token_budget_status?: TokenBudgetStatus | null;
 }
 
 export interface SecretInfo {
@@ -430,4 +539,8 @@ export type RunEvent =
       event: "mcp_status_changed";
       data: { workspace_id: string; servers: McpServerStatus[] };
     }
-  | { event: "workspace_changed"; data: { workspace_id: string } };
+  | { event: "workspace_changed"; data: { workspace_id: string } }
+  | {
+      event: "service_status_changed";
+      data: { workspace_id: string; service_id: string };
+    };

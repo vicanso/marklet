@@ -7,20 +7,23 @@ use clap::{Parser, Subcommand};
 use futures::StreamExt;
 use marklet_core::config::models::load_models_for_workspace;
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-use marklet_core::config::tools::load_tools_file;
+use marklet_core::config::tools::{load_tools_file, ToolType, TsRuntime};
 use marklet_core::config::workflow::{
-    collect_workspace_workflow_names, parse_workflow_markdown, validate_workflow_with_workflows,
+    collect_workspace_workflow_names, parse_workflow_markdown, validate_workflow_with_context,
     DiagnosticSeverity,
 };
 use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
 use marklet_core::engine::events::{RunEvent, RunStatus};
 use marklet_core::engine::runner::{execute_workflow_run, ExecuteRunParams};
 use marklet_core::registry::mcp::run_demo_mcp_stdio_server;
+use marklet_core::registry::ts::{
+    check_sandbox_ts_syntax, detect_ts_host_runtime, load_ts_source,
+};
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::turso::TursoStore;
 use marklet_core::store::starter::{default_marklet_home, ensure_starter_workspace};
 use marklet_daemon::{
-    discover_healthy_daemon, start_http_server, DaemonConfig, DaemonState, DEFAULT_DAEMON_PORT,
+    default_daemon_port, discover_healthy_daemon, start_http_server, DaemonConfig, DaemonState,
 };
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
@@ -36,7 +39,7 @@ struct Cli {
 enum Commands {
     /// Start the persistent local HTTP + SSE workflow engine daemon
     Serve {
-        #[arg(long, default_value_t = DEFAULT_DAEMON_PORT)]
+        #[arg(long, default_value_t = default_daemon_port())]
         port: u16,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -146,6 +149,7 @@ async fn cmd_serve(host: String, port: u16, workspace: Option<PathBuf>) -> Resul
     println!("State DB: {}", marklet_home.join("state.db").display());
 
     tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
+    state.shutdown().await;
     let _ = std::fs::remove_file(marklet_home.join("daemon.json"));
     Ok(())
 }
@@ -632,10 +636,50 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
 
     let reg_tools = registry.registered_names().await;
     let reg_models: HashSet<String> = models.keys().cloned().collect();
+    let configured_mcp: HashSet<String> = tools_file
+        .mcp_servers
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+
+    let mut total_errors = 0usize;
+    let mut warned_missing_host_rt = false;
+    for tool in &tools_file.tools {
+        if tool.tool_type != ToolType::Ts {
+            continue;
+        }
+        match load_ts_source(tool, &ws_dir) {
+            Err(err) => {
+                total_errors += 1;
+                println!("ERR tools.yaml [TS_SCRIPT_MISSING] `{}`: {err}", tool.name);
+            }
+            Ok((src, path)) => {
+                let file_label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("{}.ts", tool.name));
+                match tool.runtime.unwrap_or_default() {
+                    TsRuntime::Sandbox => {
+                        if let Err(err) = check_sandbox_ts_syntax(&src, &file_label) {
+                            total_errors += 1;
+                            println!("ERR tools.yaml [TS_SANDBOX_SYNTAX] `{}`: {err}", tool.name);
+                        }
+                    }
+                    TsRuntime::Host => {
+                        if !warned_missing_host_rt {
+                            if let Err(err) = detect_ts_host_runtime() {
+                                warned_missing_host_rt = true;
+                                println!("WRN tools.yaml [TS_HOST_RUNTIME_MISSING] `{}`: {err}", tool.name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let wf_dir = ws_dir.join("workflows");
     let avail_wfs = collect_workspace_workflow_names(&wf_dir);
-    let mut total_errors = 0usize;
     let entries = std::fs::read_dir(&wf_dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
         if entry.path().extension().and_then(|x| x.to_str()) != Some("md") {
@@ -645,11 +689,12 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
         let raw = std::fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
         match parse_workflow_markdown(&raw) {
             Ok(wf) => {
-                let diags = validate_workflow_with_workflows(
+                let diags = validate_workflow_with_context(
                     &wf,
                     Some(&reg_tools),
                     Some(&reg_models),
                     Some(&avail_wfs),
+                    Some(&configured_mcp),
                 );
                 if diags.is_empty() {
                     println!("OK  {name}");

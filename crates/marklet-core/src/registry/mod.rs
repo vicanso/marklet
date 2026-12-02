@@ -1,6 +1,8 @@
 pub mod bash;
 pub mod http;
 pub mod mcp;
+pub mod ts;
+pub mod ts_strip;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -11,17 +13,19 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 
 use crate::config::secrets::{SecretRedactor, SecretResolver};
-use crate::config::tools::{ToolConfig, ToolType, ToolsYamlFile};
+use crate::config::tools::{ToolConfig, ToolType, ToolsYamlFile, TsRuntime};
 
 use self::bash::{execute_bash_tool, validate_tool_args, ToolExecOutcome};
 use self::http::execute_http_tool;
 use self::mcp::{McpPool, McpServerStatus};
+use self::ts::execute_ts_tool;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnifiedToolSource {
     Bash,
     Http,
+    Ts { runtime: TsRuntime },
     Mcp { server: String },
 }
 
@@ -42,11 +46,38 @@ pub struct UnifiedToolInfo {
 enum ToolHandler {
     Bash(ToolConfig),
     Http(ToolConfig),
+    Ts(ToolConfig),
     Mcp {
         server_name: String,
         tool_name: String,
         parameters: Value,
     },
+}
+
+fn tool_config_to_registered(tool: &ToolConfig) -> RegisteredTool {
+    let (source, handler) = match tool.tool_type {
+        ToolType::Bash => (UnifiedToolSource::Bash, ToolHandler::Bash(tool.clone())),
+        ToolType::Http => (UnifiedToolSource::Http, ToolHandler::Http(tool.clone())),
+        ToolType::Ts => (
+            UnifiedToolSource::Ts {
+                runtime: tool.runtime.unwrap_or_default(),
+            },
+            ToolHandler::Ts(tool.clone()),
+        ),
+    };
+    RegisteredTool {
+        info: UnifiedToolInfo {
+            name: tool.name.clone(),
+            display_name: tool.display_name.clone(),
+            source,
+            description: tool.description.clone(),
+            parameters: tool.parameters.clone(),
+            require_approval: tool.require_approval,
+            timeout_ms: tool.timeout_ms,
+            max_output_chars: tool.max_output_chars,
+        },
+        handler,
+    }
 }
 
 #[derive(Clone)]
@@ -94,21 +125,7 @@ impl ToolRegistry {
 
         let mut next = BTreeMap::new();
         for tool in &tools_file.tools {
-            let (source, handler) = match tool.tool_type {
-                ToolType::Bash => (UnifiedToolSource::Bash, ToolHandler::Bash(tool.clone())),
-                ToolType::Http => (UnifiedToolSource::Http, ToolHandler::Http(tool.clone())),
-            };
-            let info = UnifiedToolInfo {
-                name: tool.name.clone(),
-                display_name: tool.display_name.clone(),
-                source,
-                description: tool.description.clone(),
-                parameters: tool.parameters.clone(),
-                require_approval: tool.require_approval,
-                timeout_ms: tool.timeout_ms,
-                max_output_chars: tool.max_output_chars,
-            };
-            next.insert(tool.name.clone(), RegisteredTool { info, handler });
+            next.insert(tool.name.clone(), tool_config_to_registered(tool));
         }
 
         for mcp_tool in self.mcp_pool.all_discovered_tools().await {
@@ -170,26 +187,7 @@ impl ToolRegistry {
         // Refresh registered MCP tools in map
         let mut next = BTreeMap::new();
         for tool in &tools_file.tools {
-            let (source, handler) = match tool.tool_type {
-                ToolType::Bash => (UnifiedToolSource::Bash, ToolHandler::Bash(tool.clone())),
-                ToolType::Http => (UnifiedToolSource::Http, ToolHandler::Http(tool.clone())),
-            };
-            next.insert(
-                tool.name.clone(),
-                RegisteredTool {
-                    info: UnifiedToolInfo {
-                        name: tool.name.clone(),
-                        display_name: tool.display_name.clone(),
-                        source,
-                        description: tool.description.clone(),
-                        parameters: tool.parameters.clone(),
-                        require_approval: tool.require_approval,
-                        timeout_ms: tool.timeout_ms,
-                        max_output_chars: tool.max_output_chars,
-                    },
-                    handler,
-                },
-            );
+            next.insert(tool.name.clone(), tool_config_to_registered(tool));
         }
         for mcp_tool in self.mcp_pool.all_discovered_tools().await {
             next.insert(
@@ -242,6 +240,7 @@ impl ToolRegistry {
             ToolHandler::Http(cfg) => {
                 execute_http_tool(&self.http_client, &cfg, args, resolver, redactor).await
             }
+            ToolHandler::Ts(cfg) => execute_ts_tool(&cfg, args, &ws, resolver, redactor).await,
             ToolHandler::Mcp {
                 server_name,
                 tool_name,

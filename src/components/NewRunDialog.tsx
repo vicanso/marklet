@@ -80,6 +80,7 @@ export function NewRunDialog() {
   const rawJson = signal("{}");
   const sessionId = signal("");
   const advancedOpen = signal(false);
+  const defaultsOpen = signal(false);
   const savingPresetOpen = signal(false);
   const presetTitle = signal("");
   const presetPinned = signal(true);
@@ -92,6 +93,7 @@ export function NewRunDialog() {
     if (!isNewRunModalOpen()) {
       savingPresetOpen.set(false);
       advancedOpen.set(false);
+      defaultsOpen.set(false);
       selectedPresetId.set(null);
       pendingPresetInput.set(null);
       return;
@@ -110,6 +112,22 @@ export function NewRunDialog() {
     return getWorkflows().find((w) => w.name === chosenWorkflow())?.inputs ?? [];
   };
 
+  const isDefaultedOptional = (f: InferredInputField) =>
+    !f.required &&
+    f.default_value !== undefined &&
+    f.default_value !== null &&
+    String(f.default_value).trim() !== "";
+
+  const collapsedDefaultInputs = () => {
+    const opts = inputs().filter(isDefaultedOptional);
+    return opts.length > 2 ? opts : [];
+  };
+
+  const primaryInputs = () => {
+    if (collapsedDefaultInputs().length === 0) return inputs();
+    return inputs().filter((f) => !isDefaultedOptional(f));
+  };
+
   effect(() => {
     const det = getWorkflowDetail();
     if (!det || det.name !== chosenWorkflow()) return;
@@ -125,6 +143,7 @@ export function NewRunDialog() {
   const handleWorkflowChange = (wfName: string | null) => {
     selectedPresetId.set(null);
     pendingPresetInput.set(null);
+    defaultsOpen.set(false);
     chosenWorkflow.set(wfName);
     if (wfName) {
       void openWorkflow(wfName);
@@ -335,7 +354,7 @@ export function NewRunDialog() {
                   )}
                 </Text>
               </If>
-              <Each of={inputs()} key={(f) => f.name}>
+              <Each of={primaryInputs()} key={(f) => f.name}>
                 {(field) => (
                   <If
                     when={field().field_type === "boolean"}
@@ -407,6 +426,118 @@ export function NewRunDialog() {
                   </If>
                 )}
               </Each>
+              <If when={collapsedDefaultInputs().length > 0}>
+                <View style={{ gap: 10, paddingTop: 2 }}>
+                  <View
+                    role="button"
+                    testID="new-run-defaults-toggle"
+                    accessibilityLabel={L("Default config parameters", "默认配置参数")}
+                    onPress={() => defaultsOpen.set(!defaultsOpen())}
+                    hoverStyle={{ opacity: 0.8 }}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      alignSelf: "flex-start",
+                      paddingVertical: 2,
+                    }}
+                  >
+                    <Icon name={defaultsOpen() ? "chevron-down" : "chevron"} size={13} tint={colors.faint} />
+                    <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.muted }}>
+                      {L(
+                        `Default config parameters (${collapsedDefaultInputs().length})`,
+                        `默认配置参数 (${collapsedDefaultInputs().length})`,
+                      )}
+                    </Text>
+                  </View>
+                  <If when={defaultsOpen()}>
+                    <View
+                      style={{
+                        gap: 10,
+                        padding: 10,
+                        borderRadius: corner.field,
+                        borderCurve: "continuous",
+                        borderWidth: 1,
+                        borderColor: cardEdge(),
+                        backgroundColor: alpha(colors.text, 0.02),
+                      }}
+                    >
+                      <Each of={collapsedDefaultInputs()} key={(f) => f.name}>
+                        {(field) => (
+                          <If
+                            when={field().field_type === "boolean"}
+                            else={
+                              <Field
+                                label={field().title || field().name}
+                                required={field().required}
+                                description={field().description ?? undefined}
+                              >
+                                <If
+                                  when={field().enum_values.length > 0}
+                                  else={
+                                    <Input
+                                      value={fieldValues()[field().name] ?? ""}
+                                      placeholder={field().name}
+                                      onChange={(val) =>
+                                        fieldValues.update((prev) => ({
+                                          ...prev,
+                                          [field().name]: val,
+                                        }))
+                                      }
+                                    />
+                                  }
+                                >
+                                  <SelectField
+                                    value={fieldValues()[field().name] || null}
+                                    items={field().enum_values.map((v) => ({ value: v, title: v }))}
+                                    placeholder={L("Select option…", "请选择…")}
+                                    onChange={(val) =>
+                                      fieldValues.update((prev) => ({
+                                        ...prev,
+                                        [field().name]: val ?? "",
+                                      }))
+                                    }
+                                  />
+                                </If>
+                              </Field>
+                            }
+                          >
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                paddingVertical: 4,
+                                gap: 12,
+                              }}
+                            >
+                              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                                <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
+                                  {field().title || field().name}
+                                </Text>
+                                <If when={Boolean(field().description)}>
+                                  <Text style={{ fontSize: 12, color: colors.faint }}>
+                                    {field().description!}
+                                  </Text>
+                                </If>
+                              </View>
+                              <Switch
+                                checked={fieldValues()[field().name] === "true"}
+                                onChange={(checked) =>
+                                  fieldValues.update((prev) => ({
+                                    ...prev,
+                                    [field().name]: checked ? "true" : "false",
+                                  }))
+                                }
+                              />
+                            </View>
+                          </If>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+                </View>
+              </If>
             </View>
           </Scroll>
         </If>

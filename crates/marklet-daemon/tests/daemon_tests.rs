@@ -677,3 +677,1253 @@ async fn daemon_stats_schedules_and_cancel_active_run() {
     assert_eq!(final_stats["stats"]["active_runs"].as_array().unwrap().len(), 0);
     assert!(final_stats["stats"]["tokens"]["total_tokens"].as_u64().unwrap_or(0) > 0);
 }
+
+#[tokio::test]
+async fn daemon_scheduled_jobs_crud_and_execution() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 15_000,
+    })
+    .await
+    .expect("daemon init");
+
+    // Seed a workspace .env secret so bash env redaction is exercised end-to-end.
+    let starter_ws = state
+        .store
+        .get_workspace("starter")
+        .await
+        .unwrap()
+        .expect("starter workspace");
+    std::fs::write(
+        std::path::Path::new(&starter_ws.path).join(".env"),
+        "DEMO_SECRET=topsecret123\n",
+    )
+    .unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    // 1. Upsert bash, ts (sandbox), and tool scheduled jobs
+    let bash_req = json!({
+        "job": {
+            "id": "bash_hello",
+            "name": "Bash Hello",
+            "description": "Checks inline bash + env secret redaction",
+            "schedule": "every 5m",
+            "enabled": true,
+            "target": "bash",
+            "command": "echo \"hello_cron:$DEMO_ENV\"",
+            "env": { "DEMO_ENV": "${DEMO_SECRET}" },
+            "timeout_ms": 10000,
+            "max_output_chars": 8000,
+            "allow_overlap": false
+        }
+    })
+    .to_string();
+    let (st, bash_resp) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/scheduled-jobs/item",
+            Some(bash_req),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "upsert bash job failed: {bash_resp}");
+
+    let ts_req = json!({
+        "job": {
+            "id": "ts_calc",
+            "name": "TS Sandbox Calc",
+            "schedule": "*/10 * * * *",
+            "enabled": true,
+            "target": "ts",
+            "runtime": "sandbox",
+            "code": "export default (input: { mult?: number }) => ({ ok: true, n: (input.mult ?? 1) * 21 });",
+            "args": { "mult": 2 },
+            "timeout_ms": 5000,
+            "max_output_chars": 8000,
+            "allow_overlap": false
+        }
+    })
+    .to_string();
+    let (st, ts_resp) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/scheduled-jobs/item",
+            Some(ts_req),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "upsert ts job failed: {ts_resp}");
+
+    let tool_req = json!({
+        "job": {
+            "id": "poll_order",
+            "name": "Poll Order DB",
+            "schedule": "0 9 * * *",
+            "enabled": true,
+            "target": "tool",
+            "tool_name": "query_order_db",
+            "args": { "order_id": "ORD-2026001" },
+            "timeout_ms": 10000,
+            "max_output_chars": 8000,
+            "allow_overlap": false
+        }
+    })
+    .to_string();
+    let (st, tool_resp) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/scheduled-jobs/item",
+            Some(tool_req),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "upsert tool job failed: {tool_resp}");
+
+    // 2. Verify GET /scheduled-jobs and GET /schedules
+    let (st, jobs_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/scheduled-jobs", None)
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let jobs_val: Value = serde_json::from_str(&jobs_raw).unwrap();
+    assert_eq!(jobs_val["jobs"].as_array().unwrap().len(), 3);
+    assert!(jobs_val["raw_yaml"].as_str().unwrap().contains("bash_hello"));
+
+    let (st, sched_raw) = state
+        .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let sched_val: Value = serde_json::from_str(&sched_raw).unwrap();
+    let sched_list = sched_val["schedules"].as_array().unwrap();
+    for expected_id in ["bash_hello", "ts_calc", "poll_order"] {
+        let item = sched_list
+            .iter()
+            .find(|s| s["kind"] == "job" && s["item_id"] == expected_id)
+            .unwrap_or_else(|| panic!("missing schedule item `{expected_id}`"));
+        assert_eq!(item["enabled"], true);
+        assert!(item["next_run_at"].as_str().is_some());
+    }
+
+    // 3. Toggle poll_order disabled -> enabled == false and next_run_at == null
+    let (st, toggle_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/scheduled-jobs/item/poll_order/toggle",
+            Some(json!({ "enabled": false }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "toggle failed: {toggle_raw}");
+    let (_, sched_raw2) = state
+        .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
+        .await
+        .unwrap();
+    let sched_val2: Value = serde_json::from_str(&sched_raw2).unwrap();
+    let poll_item = sched_val2["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["item_id"] == "poll_order")
+        .unwrap();
+    assert_eq!(poll_item["enabled"], false);
+    assert!(poll_item["next_run_at"].is_null());
+
+    // 4. Trigger bash_hello -> verify completion, secret redaction, and schedule status tracking
+    let (st, run_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/scheduled-jobs/item/bash_hello/run",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 202, "run bash job failed: {run_raw}");
+    let run_val: Value = serde_json::from_str(&run_raw).unwrap();
+    let bash_trace_id = run_val["run"]["trace_id"].as_str().unwrap().to_string();
+
+    let mut bash_detail: Option<Value> = None;
+    for _ in 0..80 {
+        let (_, det_raw) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{bash_trace_id}"), None)
+            .await
+            .unwrap();
+        let det: Value = serde_json::from_str(&det_raw).unwrap();
+        if det["detail"]["run"]["status"] == "completed"
+            || det["detail"]["run"]["status"] == "failed"
+        {
+            bash_detail = Some(det);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let bash_detail = bash_detail.expect("bash job should complete");
+    assert_eq!(bash_detail["detail"]["run"]["status"], "completed");
+    let final_out = bash_detail["detail"]["run"]["final_output"]
+        .as_str()
+        .unwrap_or("");
+    assert!(final_out.contains("hello_cron:"), "got: {final_out}");
+    assert!(final_out.contains("[REDACTED]"), "got: {final_out}");
+    assert!(!final_out.contains("topsecret123"));
+
+    let (_, sched_raw3) = state
+        .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
+        .await
+        .unwrap();
+    let sched_val3: Value = serde_json::from_str(&sched_raw3).unwrap();
+    let bash_item = sched_val3["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["item_id"] == "bash_hello")
+        .unwrap();
+    assert_eq!(bash_item["last_trace_id"], bash_trace_id);
+    assert_eq!(bash_item["last_run_status"], "completed");
+
+    // 5. Trigger ts_calc -> verify JSON output {"n":42,"ok":true}
+    let (st, ts_run_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/scheduled-jobs/item/ts_calc/run",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 202, "run ts job failed: {ts_run_raw}");
+    let ts_run_val: Value = serde_json::from_str(&ts_run_raw).unwrap();
+    let ts_trace_id = ts_run_val["run"]["trace_id"].as_str().unwrap().to_string();
+
+    let mut ts_detail: Option<Value> = None;
+    for _ in 0..80 {
+        let (_, det_raw) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{ts_trace_id}"), None)
+            .await
+            .unwrap();
+        let det: Value = serde_json::from_str(&det_raw).unwrap();
+        if det["detail"]["run"]["status"] == "completed"
+            || det["detail"]["run"]["status"] == "failed"
+        {
+            ts_detail = Some(det);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let ts_detail = ts_detail.expect("ts job should complete");
+    assert_eq!(ts_detail["detail"]["run"]["status"], "completed");
+    assert_eq!(ts_detail["detail"]["steps"][0]["output_json"]["ok"], true);
+    assert_eq!(ts_detail["detail"]["steps"][0]["output_json"]["n"], 42);
+
+    // 6. Trigger poll_order -> verify tool execution completes
+    let (st, tool_run_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/scheduled-jobs/item/poll_order/run",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 202, "run tool job failed: {tool_run_raw}");
+    let tool_run_val: Value = serde_json::from_str(&tool_run_raw).unwrap();
+    let tool_trace_id = tool_run_val["run"]["trace_id"].as_str().unwrap().to_string();
+    let mut tool_status = String::new();
+    for _ in 0..80 {
+        let (_, det_raw) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{tool_trace_id}"), None)
+            .await
+            .unwrap();
+        let det: Value = serde_json::from_str(&det_raw).unwrap();
+        let st_str = det["detail"]["run"]["status"].as_str().unwrap_or("").to_string();
+        if st_str == "completed" || st_str == "failed" {
+            tool_status = st_str;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(tool_status, "completed");
+
+    // 7. Delete poll_order and confirm config/schedules.yaml removes it
+    let (st, del_raw) = state
+        .in_process_request(
+            "DELETE",
+            "/api/v1/workspaces/starter/scheduled-jobs/item/poll_order",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "delete job failed: {del_raw}");
+    let del_val: Value = serde_json::from_str(&del_raw).unwrap();
+    assert_eq!(del_val["jobs"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn daemon_managed_services_lifecycle_logs_and_shutdown() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 15_000,
+    })
+    .await
+    .expect("daemon init");
+
+    let starter_ws = state
+        .store
+        .get_workspace("starter")
+        .await
+        .unwrap()
+        .expect("starter workspace");
+    let ws_path = std::path::Path::new(&starter_ws.path);
+    std::fs::write(ws_path.join(".env"), "DEMO_SECRET=topsecret123\n").unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    let marker_path = ws_path.join("stop_ran.txt");
+
+    // 1. Upsert an auto-starting service with env secret + custom stop_command
+    let svc_req = json!({
+        "service": {
+            "id": "demo_daemon",
+            "name": "Demo Background Watcher",
+            "description": "Starts with Marklet and stops cleanly on exit",
+            "enabled": true,
+            "command": "echo \"svc_ready:$SVC_ENV\"; sleep 60",
+            "stop_command": "echo stopped_marker > stop_ran.txt",
+            "env": { "SVC_ENV": "${DEMO_SECRET}" },
+            "restart_policy": "never",
+            "stop_timeout_ms": 2000
+        }
+    })
+    .to_string();
+    let (st, upsert_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/services/item",
+            Some(svc_req),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "upsert service failed: {upsert_raw}");
+
+    // 2. Poll until service is running and captured redacted log line
+    let mut first_pid: Option<u64> = None;
+    for _ in 0..80 {
+        let (st, list_raw) = state
+            .in_process_request("GET", "/api/v1/workspaces/starter/services", None)
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        let val: Value = serde_json::from_str(&list_raw).unwrap();
+        let svc = val["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "demo_daemon")
+            .unwrap();
+        let logs = svc["recent_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if svc["state"] == "running" && logs.contains("svc_ready:[REDACTED]") {
+            first_pid = svc["pid"].as_u64();
+            assert!(!logs.contains("topsecret123"));
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let first_pid = first_pid.expect("service should auto-start and log redacted stdout");
+
+    // 3. Manual stop -> verify stop_command ran, state == stopped, old PID dead
+    let (st, stop_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/services/item/demo_daemon/stop",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "stop failed: {stop_raw}");
+    let stop_val: Value = serde_json::from_str(&stop_raw).unwrap();
+    assert_eq!(stop_val["status"]["state"], "stopped");
+    assert!(marker_path.exists(), "stop_command should create stop_ran.txt");
+    let kill_check = std::process::Command::new("/bin/kill")
+        .args(["-0", &first_pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(!kill_check.success(), "first PID should no longer exist after stop");
+
+    // 4. Manual start -> verify running again with a fresh PID
+    let _ = std::fs::remove_file(&marker_path);
+    let (st, start_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/services/item/demo_daemon/start",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "start failed: {start_raw}");
+    let mut second_pid: Option<u64> = None;
+    for _ in 0..60 {
+        let (_, list_raw) = state
+            .in_process_request("GET", "/api/v1/workspaces/starter/services", None)
+            .await
+            .unwrap();
+        let val: Value = serde_json::from_str(&list_raw).unwrap();
+        let svc = &val["services"][0];
+        if svc["state"] == "running" && svc["pid"].as_u64().is_some() {
+            second_pid = svc["pid"].as_u64();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let second_pid = second_pid.expect("service should restart cleanly");
+    assert_ne!(second_pid, first_pid);
+
+    // 5. Daemon shutdown -> verify stop_command executes, state == stopped, and PID exits cleanly
+    state.shutdown().await;
+    assert!(marker_path.exists(), "stop_command should run during daemon shutdown");
+    let kill_check_2 = std::process::Command::new("/bin/kill")
+        .args(["-0", &second_pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(!kill_check_2.success(), "second PID should exit on daemon shutdown");
+
+    let (_, final_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/services", None)
+        .await
+        .unwrap();
+    let final_val: Value = serde_json::from_str(&final_raw).unwrap();
+    assert_eq!(final_val["services"][0]["state"], "stopped");
+}
+
+#[tokio::test]
+async fn daemon_auto_reconnects_mcp_after_managed_service_startup() {
+    use axum::http::{header, HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::{routing::post, Json, Router};
+
+    // Reserve a free local port, then drop it so the initial MCP discovery fails.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 15_000,
+    })
+    .await
+    .expect("daemon init");
+
+    let starter_ws = state
+        .store
+        .get_workspace("starter")
+        .await
+        .unwrap()
+        .expect("starter workspace");
+    let ws_path = std::path::Path::new(&starter_ws.path);
+
+    // Configure an enabled managed service and a streamable_http MCP server pointing at `port`.
+    std::fs::write(
+        ws_path.join("config/schedules.yaml"),
+        r#"jobs: []
+services:
+  - id: codegraph_host
+    name: Mock Codegraph Service
+    enabled: true
+    command: "sleep 60"
+    restart_policy: never
+    stop_timeout_ms: 1000
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_path.join("config/tools.yaml"),
+        format!(
+            r#"tools: []
+mcp_servers:
+  - name: codegraph
+    transport: streamable_http
+    url: http://127.0.0.1:{port}/mcp
+    timeout_ms: 2000
+"#
+        ),
+    )
+    .unwrap();
+
+    // Reload while port is still closed -> MCP enters error state and schedules background reconnect.
+    state.reload_workspace("starter").await.unwrap();
+
+    let (st, tools_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/tools", None)
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let tools_val: Value = serde_json::from_str(&tools_raw).unwrap();
+    let cg = tools_val["mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "codegraph")
+        .expect("codegraph entry");
+    assert_eq!(cg["state"], "error");
+
+    // Start mock Streamable HTTP + SSE MCP server on `port` simulating delayed service startup.
+    let mcp_router = Router::new().route(
+        "/mcp",
+        post(|Json(body): Json<Value>| async move {
+            let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = body.get("id").cloned().unwrap_or(Value::Null);
+            let payload = match method {
+                "initialize" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "codegraph", "version": "1.0.0" }
+                    }
+                }),
+                "tools/list" => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [{
+                            "name": "codegraph_explore",
+                            "description": "Explore indexed codebase symbols",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "query": { "type": "string" } },
+                                "required": ["query"]
+                            }
+                        }]
+                    }
+                }),
+                _ => {
+                    return (StatusCode::ACCEPTED, "").into_response();
+                }
+            };
+            let sse_body = format!("event: message\ndata: {}\n\n", payload);
+            (
+                StatusCode::OK,
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                )],
+                sse_body,
+            )
+                .into_response()
+        }),
+    );
+
+    let async_listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("bind mock MCP listener");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(async_listener, mcp_router).await;
+    });
+
+    // Wait for background reconnect loop to pick up `codegraph.codegraph_explore`.
+    let mut reconnected = false;
+    for _ in 0..50 {
+        let (st, raw) = state
+            .in_process_request("GET", "/api/v1/workspaces/starter/tools", None)
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        let cg = val["mcp_servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "codegraph")
+            .unwrap();
+        let has_tool = val["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "codegraph.codegraph_explore");
+        if cg["state"] == "connected" && has_tool {
+            reconnected = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    server_handle.abort();
+    state.shutdown().await;
+    assert!(
+        reconnected,
+        "codegraph MCP server should automatically reconnect once managed service comes up"
+    );
+}
+
+#[tokio::test]
+async fn daemon_token_budget_blocks_start_run_when_exceeded() {
+    use chrono::Duration;
+    use marklet_core::engine::events::RunRecord;
+    use marklet_core::llm::TokenUsage;
+    use marklet_daemon::StartRunRequest;
+
+    let home = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("MARKLET_HOME", home.path());
+    }
+
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon init");
+
+    let ws_path = home.path().join("workspaces/starter");
+    std::fs::write(
+        ws_path.join("workflows/budget_guard.md"),
+        r#"---
+name: budget_guard
+model: mock-smart
+token_budget:
+  window: "1h"
+  max_tokens: 500
+steps:
+  - id: answer
+    type: llm
+    terminal: true
+---
+
+## answer
+Reply ok.
+"#,
+    )
+    .unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    state
+        .store
+        .insert_run(&RunRecord {
+            trace_id: "trace_daemon_prior".to_string(),
+            session_id: "sess_daemon_prior".to_string(),
+            workspace_id: "starter".to_string(),
+            workspace_name: "starter".to_string(),
+            workflow_name: "budget_guard".to_string(),
+            source: "schedule".to_string(),
+            parent_trace_id: None,
+            status: RunStatus::Completed,
+            input_json: json!({}),
+            final_output: Some("done".to_string()),
+            error: None,
+            total_tokens: TokenUsage {
+                prompt_tokens: 300,
+                completion_tokens: 300,
+                total_tokens: 600,
+                cached_prompt_tokens: 0,
+                reasoning_tokens: 0,
+                estimated: false,
+            },
+            latency_ms: 5,
+            started_at: (chrono::Utc::now() - Duration::minutes(2)).to_rfc3339(),
+            finished_at: Some((chrono::Utc::now() - Duration::minutes(2)).to_rfc3339()),
+        })
+        .await
+        .unwrap();
+
+    let err = state
+        .start_run(StartRunRequest {
+            workspace_id: "starter".to_string(),
+            workflow_name: "budget_guard".to_string(),
+            input: json!({}),
+            session_id: None,
+            source: "http".to_string(),
+        })
+        .await
+        .expect_err("expected start_run to block over-budget workflow");
+
+    assert!(
+        err.contains("Token budget exceeded"),
+        "expected Token budget exceeded error, got: {err}"
+    );
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn daemon_token_budget_status_schedule_toggle_and_session_filters() {
+    use chrono::Duration;
+    use marklet_core::engine::events::RunRecord;
+    use marklet_core::llm::TokenUsage;
+
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon init");
+
+    let ws_path = home.path().join("workspaces/starter");
+
+    // 1. Seed a scheduled workflow with block-style schedule (including comments & input),
+    //    input_schema defaults, and token_budget.
+    let block_wf_raw = r#"---
+name: polled_support
+description: Periodic support monitor
+model: mock-smart
+# keep top comment
+schedule:
+  # keep schedule comment
+  every: "every 10s"
+  enabled: true # inline comment
+  input:
+    channel: "support-vip"
+token_budget:
+  window: "1h"
+  max_tokens: 1000
+  max_run_tokens: 400
+input_schema:
+  type: object
+  properties:
+    channel:
+      type: string
+      default: "general"
+    max_age_minutes:
+      type: integer
+      default: 15
+steps:
+  - id: answer
+    type: llm
+    terminal: true
+---
+
+## answer
+Keep body intact: {{input.channel}} / {{input.max_age_minutes}}
+"#;
+    std::fs::write(ws_path.join("workflows/polled_support.md"), block_wf_raw).unwrap();
+
+    // Also seed a shorthand-schedule workflow to test in-place shorthand -> detailed conversion
+    let shorthand_wf_raw = r#"---
+name: shorthand_poll
+model: mock-smart
+schedule: "every 5m" # shorthand comment
+steps:
+  - id: answer
+    type: llm
+    terminal: true
+---
+
+## answer
+Shorthand body untouched.
+"#;
+    std::fs::write(ws_path.join("workflows/shorthand_poll.md"), shorthand_wf_raw).unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    // 2. Insert runs: 1 manual (300 tok), 1 empty scheduled (0 tok), 1 failed scheduled (0 tok), 1 heavy scheduled (800 tok)
+    let now = chrono::Utc::now();
+    let mk_run = |trace_id: &str,
+                  session_id: &str,
+                  source: &str,
+                  status: RunStatus,
+                  tokens: u64,
+                  ago_secs: i64| RunRecord {
+        trace_id: trace_id.to_string(),
+        session_id: session_id.to_string(),
+        workspace_id: "starter".to_string(),
+        workspace_name: "Starter Workspace".to_string(),
+        workflow_name: "polled_support".to_string(),
+        source: source.to_string(),
+        parent_trace_id: None,
+        status,
+        input_json: json!({ "channel": "support-vip" }),
+        final_output: if status == RunStatus::Completed {
+            Some("ok".to_string())
+        } else {
+            None
+        },
+        error: if status == RunStatus::Failed {
+            Some("boom".to_string())
+        } else {
+            None
+        },
+        total_tokens: TokenUsage {
+            prompt_tokens: tokens / 2,
+            completion_tokens: tokens - tokens / 2,
+            total_tokens: tokens,
+            cached_prompt_tokens: 0,
+            reasoning_tokens: 0,
+            estimated: false,
+        },
+        latency_ms: 12,
+        started_at: (now - Duration::seconds(ago_secs)).to_rfc3339(),
+        finished_at: Some((now - Duration::seconds(ago_secs)).to_rfc3339()),
+    };
+
+    state
+        .store
+        .insert_run(&mk_run("trc_m1", "sess_m1", "studio", RunStatus::Completed, 300, 600))
+        .await
+        .unwrap();
+    state
+        .store
+        .insert_run(&mk_run("trc_s_empty", "sess_s_empty", "schedule", RunStatus::Completed, 0, 300))
+        .await
+        .unwrap();
+    state
+        .store
+        .insert_run(&mk_run("trc_s_fail", "sess_s_fail", "schedule", RunStatus::Failed, 0, 200))
+        .await
+        .unwrap();
+    state
+        .store
+        .insert_run(&mk_run("trc_s_heavy", "sess_s_heavy", "schedule", RunStatus::Completed, 800, 100))
+        .await
+        .unwrap();
+
+    // Record a scheduler skip reason to verify it surfaces on ScheduleStatusItem
+    {
+        let mut skips = state.scheduler_last_skip.write().await;
+        skips.insert(
+            ("starter".to_string(), "wf:polled_support".to_string()),
+            "Token budget exceeded: workflow `polled_support` used 1100 / 1000 tokens in the last 1h"
+                .to_string(),
+        );
+    }
+
+    // 3. Verify live token_budget_status on WorkflowSummary, WorkflowDetail, and ScheduleStatusItem
+    let (st, list_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/workflows", None)
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let list_val: Value = serde_json::from_str(&list_raw).unwrap();
+    let wf_sum = list_val["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "polled_support")
+        .expect("polled_support summary");
+    let sum_budget = &wf_sum["token_budget_status"];
+    assert_eq!(sum_budget["used_tokens"], 1100);
+    assert_eq!(sum_budget["max_tokens"], 1000);
+    assert_eq!(sum_budget["remaining_tokens"], 0);
+    assert_eq!(sum_budget["utilization_pct"], 100);
+    assert_eq!(sum_budget["exceeded"], true);
+    assert!(sum_budget["resets_at"].as_str().is_some());
+
+    let (st, det_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/workflows/polled_support", None)
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let det_val: Value = serde_json::from_str(&det_raw).unwrap();
+    assert_eq!(det_val["workflow"]["token_budget_status"]["used_tokens"], 1100);
+    assert_eq!(det_val["workflow"]["token_budget_status"]["exceeded"], true);
+
+    let (st, sched_raw) = state
+        .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let sched_val: Value = serde_json::from_str(&sched_raw).unwrap();
+    let sched_item = sched_val["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "workflow" && s["workflow_name"] == "polled_support")
+        .expect("polled_support schedule item");
+    assert_eq!(sched_item["enabled"], true);
+    assert_eq!(sched_item["token_budget_status"]["exceeded"], true);
+    assert_eq!(sched_item["default_input"]["channel"], "support-vip");
+    assert_eq!(sched_item["default_input"]["max_age_minutes"], 15);
+    assert!(sched_item["last_skip_reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Token budget exceeded"));
+
+    // 4. Toggle block-style workflow schedule OFF then ON, verifying frontmatter comments/input/body stay intact
+    let (st, toggle_off_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/workflows/polled_support/schedule/toggle",
+            Some(json!({ "enabled": false }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "toggle off failed: {toggle_off_raw}");
+    let toggle_off: Value = serde_json::from_str(&toggle_off_raw).unwrap();
+    assert_eq!(toggle_off["workflow"]["parsed"]["schedule"]["enabled"], false);
+    let off_md = toggle_off["workflow"]["raw_markdown"].as_str().unwrap();
+    assert!(off_md.contains("# keep top comment"));
+    assert!(off_md.contains("# keep schedule comment"));
+    assert!(off_md.contains("# inline comment"));
+    assert!(off_md.contains("support-vip"));
+    assert!(off_md.contains("Keep body intact:"));
+    let off_sched = toggle_off["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["workflow_name"] == "polled_support")
+        .unwrap();
+    assert_eq!(off_sched["enabled"], false);
+    assert!(off_sched["next_run_at"].is_null());
+
+    let (st, toggle_on_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/workflows/polled_support/schedule/toggle",
+            Some(json!({ "enabled": true }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "toggle on failed: {toggle_on_raw}");
+    let toggle_on: Value = serde_json::from_str(&toggle_on_raw).unwrap();
+    assert_eq!(toggle_on["workflow"]["parsed"]["schedule"]["enabled"], true);
+
+    // Toggle shorthand workflow OFF -> converts cleanly while keeping expression, comment & body
+    let (st, sh_off_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/workflows/shorthand_poll/schedule/toggle",
+            Some(json!({ "enabled": false }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "shorthand toggle failed: {sh_off_raw}");
+    let sh_off: Value = serde_json::from_str(&sh_off_raw).unwrap();
+    assert_eq!(sh_off["workflow"]["parsed"]["schedule"]["enabled"], false);
+    assert_eq!(sh_off["workflow"]["parsed"]["schedule"]["expression"], "every 5m");
+    let sh_md = sh_off["workflow"]["raw_markdown"].as_str().unwrap();
+    assert!(sh_md.contains("# shorthand comment"));
+    assert!(sh_md.contains("Shorthand body untouched."));
+
+    // 5. Verify GET /api/v1/sessions `source` + `hide_empty` filters
+    let (st, manual_raw) = state
+        .in_process_request("GET", "/api/v1/sessions?workspace_id=starter&source=manual", None)
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let manual_val: Value = serde_json::from_str(&manual_raw).unwrap();
+    let manual_ids: Vec<&str> = manual_val["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(manual_ids, vec!["trc_m1"]);
+
+    let (st, sched_runs_raw) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/sessions?workspace_id=starter&source=schedule&hide_empty=true",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let sched_runs_val: Value = serde_json::from_str(&sched_runs_raw).unwrap();
+    let filtered_run_ids: Vec<&str> = sched_runs_val["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(filtered_run_ids, vec!["trc_s_heavy", "trc_s_fail"]);
+    let filtered_sess_ids: Vec<&str> = sched_runs_val["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(filtered_sess_ids, vec!["sess_s_heavy", "sess_s_fail"]);
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn daemon_persistent_and_ondemand_mcp_reconnect_clears_workflow_warnings() {
+    use axum::http::{header, HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::{routing::post, Json, Router};
+
+    fn build_mock_charts_router(server_name: &'static str) -> Router {
+        Router::new().route(
+            "/mcp",
+            post(move |Json(body): Json<Value>| async move {
+                let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = body.get("id").cloned().unwrap_or(Value::Null);
+                let payload = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": server_name, "version": "1.0.0" }
+                        }
+                    }),
+                    "tools/list" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "render_chart",
+                                "description": "Render chart image",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "title": { "type": "string" } },
+                                    "required": ["title"]
+                                }
+                            }]
+                        }
+                    }),
+                    "tools/call" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "CHART_OK" }]
+                        }
+                    }),
+                    _ => return (StatusCode::ACCEPTED, "").into_response(),
+                };
+                let sse_body = format!("event: message\ndata: {}\n\n", payload);
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    sse_body,
+                )
+                    .into_response()
+            }),
+        )
+    }
+
+    // Reserve two free local ports and drop them so both servers start offline.
+    let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_steady = l1.local_addr().unwrap().port();
+    drop(l1);
+    let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_ondemand = l2.local_addr().unwrap().port();
+    drop(l2);
+
+    // Part A: Steady-state persistent reconnect (NO managed services; server comes up AFTER >5 initial retries)
+    let home1 = TempDir::new().unwrap();
+    let state1 = DaemonState::initialize(DaemonConfig {
+        marklet_home: home1.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon1 init");
+    state1
+        .set_mcp_reconnect_interval(std::time::Duration::from_millis(75))
+        .await;
+
+    let ws1 = home1.path().join("workspaces/starter");
+    std::fs::write(
+        ws1.join("config/tools.yaml"),
+        format!(
+            r#"tools: []
+mcp_servers:
+  - name: charts
+    transport: streamable_http
+    url: http://127.0.0.1:{port_steady}/mcp
+    timeout_ms: 1000
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws1.join("workflows/chart_report.md"),
+        r#"---
+name: chart_report
+model: mock-smart
+steps:
+  - id: draw
+    type: tool
+    tool: charts.render_chart
+    args:
+      title: "Latency"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    state1.reload_workspace("starter").await.unwrap();
+
+    // Workflow detail must initially report MCP_SERVER_UNAVAILABLE warning
+    let (st, det_raw) = state1
+        .in_process_request("GET", "/api/v1/workspaces/starter/workflows/chart_report", None)
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let det: Value = serde_json::from_str(&det_raw).unwrap();
+    assert!(
+        det["workflow"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "MCP_SERVER_UNAVAILABLE"),
+        "expected MCP_SERVER_UNAVAILABLE initially: {det_raw}"
+    );
+
+    // Wait past all 5 initial backoff slots (5 * 75ms = 375ms -> wait 550ms) so steady-state polling is active
+    tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+
+    // Now bring remote `charts` MCP server online (simulating late VPN recovery)
+    let listener1 = tokio::net::TcpListener::bind(("127.0.0.1", port_steady))
+        .await
+        .expect("bind charts listener");
+    let srv1 = tokio::spawn(async move {
+        let _ = axum::serve(listener1, build_mock_charts_router("charts")).await;
+    });
+
+    // Steady-state loop should automatically reconnect and clear MCP_SERVER_UNAVAILABLE
+    let mut cleared = false;
+    for _ in 0..40 {
+        let (_, wf_raw) = state1
+            .in_process_request("GET", "/api/v1/workspaces/starter/workflows/chart_report", None)
+            .await
+            .unwrap();
+        let wf_val: Value = serde_json::from_str(&wf_raw).unwrap();
+        let has_warn = wf_val["workflow"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "MCP_SERVER_UNAVAILABLE");
+        if !has_warn {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    srv1.abort();
+    state1.shutdown().await;
+    assert!(
+        cleared,
+        "steady-state MCP reconnect should recover `charts` and clear MCP_SERVER_UNAVAILABLE"
+    );
+
+    // Part B: On-demand fast reconnect inside `start_run` (without waiting for slow background interval)
+    let home2 = TempDir::new().unwrap();
+    let state2 = DaemonState::initialize(DaemonConfig {
+        marklet_home: home2.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon2 init");
+    state2
+        .set_mcp_reconnect_interval(std::time::Duration::from_secs(600))
+        .await;
+
+    let ws2 = home2.path().join("workspaces/starter");
+    std::fs::write(
+        ws2.join("config/tools.yaml"),
+        format!(
+            r#"tools: []
+mcp_servers:
+  - name: charts2
+    transport: streamable_http
+    url: http://127.0.0.1:{port_ondemand}/mcp
+    timeout_ms: 1000
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws2.join("workflows/chart_ondemand.md"),
+        r#"---
+name: chart_ondemand
+model: mock-smart
+steps:
+  - id: draw
+    type: tool
+    tool: charts2.render_chart
+    args:
+      title: "OnDemand"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    state2.reload_workspace("starter").await.unwrap();
+
+    // Bring `charts2` online right before calling start_run (before background 500ms retry even fires)
+    let listener2 = tokio::net::TcpListener::bind(("127.0.0.1", port_ondemand))
+        .await
+        .expect("bind charts2 listener");
+    let srv2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, build_mock_charts_router("charts2")).await;
+    });
+
+    let run_req = json!({
+        "workspace_id": "starter",
+        "workflow_name": "chart_ondemand",
+        "input": {},
+        "source": "studio"
+    })
+    .to_string();
+    let (st, run_raw) = state2
+        .in_process_request("POST", "/api/v1/runs", Some(run_req))
+        .await
+        .unwrap();
+    assert_eq!(st, 202, "on-demand start_run failed: {run_raw}");
+    let run_val: Value = serde_json::from_str(&run_raw).unwrap();
+    let trace_id = run_val["run"]["trace_id"].as_str().unwrap().to_string();
+
+    let mut finished_out: Option<String> = None;
+    for _ in 0..60 {
+        let (_, det_raw) = state2
+            .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+            .await
+            .unwrap();
+        let det: Value = serde_json::from_str(&det_raw).unwrap();
+        let st_str = det["detail"]["run"]["status"].as_str().unwrap_or("");
+        if st_str == "completed" {
+            finished_out = det["detail"]["run"]["final_output"]
+                .as_str()
+                .map(ToString::to_string);
+            break;
+        }
+        assert_ne!(
+            st_str, "failed",
+            "on-demand run should not fail once charts2 is online: {det_raw}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+
+    // Confirm workflow diagnostics also cleared immediately
+    let (_, wf2_raw) = state2
+        .in_process_request("GET", "/api/v1/workspaces/starter/workflows/chart_ondemand", None)
+        .await
+        .unwrap();
+    let wf2_val: Value = serde_json::from_str(&wf2_raw).unwrap();
+    assert!(
+        wf2_val["workflow"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["code"] != "MCP_SERVER_UNAVAILABLE"),
+        "expected MCP_SERVER_UNAVAILABLE cleared after on-demand reconnect: {wf2_raw}"
+    );
+
+    srv2.abort();
+    state2.shutdown().await;
+    assert_eq!(finished_out.as_deref(), Some("CHART_OK"));
+}

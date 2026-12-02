@@ -1,4 +1,18 @@
 import { expect, open, test } from "nsh/test";
+import {
+  rowsFromSchema,
+  rowsToSchema,
+  schemaRequiresJsonMode,
+} from "./src/components/ToolEditorDialog";
+import {
+  computeArgsForToolSwitch,
+  isToolAllowedByWhitelist,
+  parseToolArgInput,
+  toggleMcpWildcardInWhitelist,
+  toggleToolInWhitelist,
+} from "./src/components/WorkflowVisualBuilder";
+import { createDefaultStep } from "./src/lib/workflowTemplates";
+import type { UnifiedToolInfo } from "./src/store/types";
 
 test(
   "boots starter workspace and navigates across studio sections",
@@ -374,8 +388,8 @@ test(
     await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
     await app.press("id:workflow-item-after_sale_qa");
 
-    await app.waitFor("id:wf-step-inspector", { timeout: 10_000 });
     await app.waitFor("id:wf-add-step-llm", { timeout: 10_000 });
+    expect(app.shows("id:wf-step-inspector")).toBe(false);
     await app.press("id:wf-add-step-llm");
 
     await app.waitUntil(
@@ -575,6 +589,573 @@ test(
       () =>
         app.texts().some((t) => t.includes("provider: anthropic")) &&
         app.texts().some((t) => t.includes("currency: USD")),
+      { timeout: 10_000 },
+    );
+  },
+  45_000,
+);
+
+test("round-trips array, object, and any tool parameter schemas without degrading to string", () => {
+  const original: Record<string, unknown> = {
+    type: "object",
+    additionalProperties: true,
+    properties: {
+      messages: {
+        description: "raw chat messages",
+      },
+      triggers: {
+        type: "array",
+        items: { type: "string" },
+        description: "trigger keywords",
+      },
+      filters: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: { key: { type: "string" } },
+        },
+        description: "complex items array",
+      },
+      meta: {
+        type: "object",
+        additionalProperties: true,
+        default: { env: "prod" },
+      },
+      mode: {
+        type: "string",
+        enum: ["fast", "deep"],
+      },
+    },
+    required: ["messages", "triggers"],
+  };
+
+  expect(schemaRequiresJsonMode(original)).toBe(false);
+  expect(
+    schemaRequiresJsonMode({
+      type: "object",
+      properties: { a: { type: ["string", "array"] } },
+    }),
+  ).toBe(true);
+  expect(
+    schemaRequiresJsonMode({
+      type: "object",
+      oneOf: [{ required: ["a"] }],
+    }),
+  ).toBe(true);
+
+  const rows = rowsFromSchema(original);
+  expect(rows.map((r) => [r.name, r.type, r.itemType])).toEqual([
+    ["messages", "any", "string"],
+    ["triggers", "array", "string"],
+    ["filters", "array", "any"],
+    ["meta", "object", "string"],
+    ["mode", "string", "string"],
+  ]);
+
+  expect(rowsToSchema(rows, original)).toEqual(original);
+
+  // Switching an array row to object drops stale `items`
+  const mutated = rows.map((r) => (r.name === "triggers" ? { ...r, type: "object" as const } : r));
+  const mutatedSchema = rowsToSchema(mutated, original);
+  const triggersProp = (mutatedSchema.properties as Record<string, Record<string, unknown>>).triggers;
+  expect(triggersProp.type).toBe("object");
+  expect("items" in triggersProp).toBe(false);
+});
+
+test("parses structured workflow tool argument inputs while preserving templates", () => {
+  expect(parseToolArgInput('["/ask", "@bot"]', "array")).toEqual({
+    value: ["/ask", "@bot"],
+  });
+  expect(parseToolArgInput('["/ask", "{{input.extra}}"]', "array")).toEqual({
+    value: ["/ask", "{{input.extra}}"],
+  });
+  expect(parseToolArgInput('{"a": 1}', "array").error).toBeTruthy();
+  expect(parseToolArgInput("not-array", "array").error).toBeTruthy();
+  expect(parseToolArgInput("{{input.triggers}}", "array")).toEqual({
+    value: "{{input.triggers}}",
+  });
+
+  expect(parseToolArgInput('{"group": "qa"}', "object")).toEqual({
+    value: { group: "qa" },
+  });
+  expect(parseToolArgInput("[]", "object").error).toBeTruthy();
+
+  expect(parseToolArgInput("true", "boolean")).toEqual({ value: true });
+  expect(parseToolArgInput("false", "boolean")).toEqual({ value: false });
+  expect(parseToolArgInput("yes", "boolean").error).toBeTruthy();
+
+  expect(parseToolArgInput("42", "integer")).toEqual({ value: 42 });
+  expect(parseToolArgInput("3.5", "integer").error).toBeTruthy();
+  expect(parseToolArgInput("3.5", "number")).toEqual({ value: 3.5 });
+
+  expect(parseToolArgInput('["a"]', undefined)).toEqual({ value: ["a"] });
+  expect(parseToolArgInput("plain", undefined)).toEqual({ value: "plain" });
+  expect(parseToolArgInput("{{steps.fetch.output}}", undefined)).toEqual({
+    value: "{{steps.fetch.output}}",
+  });
+});
+
+test(
+  "preserves array and untyped (any) parameters when creating and reopening a TypeScript tool",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-tools", { timeout: 15_000 });
+    await app.press("id:nav-tools");
+    await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
+
+    await app.press("id:add-tool-btn");
+    await app.waitFor("id:tool-type-ts", { timeout: 10_000 });
+    await app.press("id:tool-type-ts");
+    await app.type("id:tool-name-input", "check_trigger_ts");
+    await app.press("id:tool-ts-source-code");
+
+    await app.press("id:tool-editor-tab-params");
+    await app.waitFor("id:tool-param-mode-json", { timeout: 10_000 });
+    await app.press("id:tool-param-mode-json");
+    await app.waitFor("id:tool-schema-json-input", { timeout: 10_000 });
+
+    const schemaJson = JSON.stringify({
+      type: "object",
+      properties: {
+        messages: { description: "raw chat messages" },
+        triggers: {
+          type: "array",
+          items: { type: "string" },
+          description: "trigger keywords",
+        },
+      },
+      required: ["messages", "triggers"],
+      additionalProperties: false,
+    });
+    await app.clear("id:tool-schema-json-input");
+    await app.type("id:tool-schema-json-input", schemaJson);
+
+    await app.press("id:tool-param-mode-form");
+    await app.waitFor("id:tool-param-name-0", { timeout: 10_000 });
+    await app.waitFor("id:tool-param-item-type-1", { timeout: 10_000 });
+    expect(app.value("id:tool-param-name-0")).toBe("messages");
+    expect(app.value("id:tool-param-name-1")).toBe("triggers");
+
+    await app.press("id:tool-param-mode-json");
+    await app.waitFor("id:tool-schema-json-input", { timeout: 10_000 });
+    const roundTripped = JSON.parse(app.value("id:tool-schema-json-input") ?? "{}") as {
+      properties: Record<string, Record<string, unknown>>;
+    };
+    expect(roundTripped.properties.triggers.type).toBe("array");
+    expect((roundTripped.properties.triggers.items as Record<string, unknown>).type).toBe("string");
+    expect("type" in roundTripped.properties.messages).toBe(false);
+
+    await app.press("id:tool-save-btn");
+    await app.waitUntil(() => !app.shows("id:tool-editor-dialog"), { timeout: 10_000 });
+    await app.waitFor("id:edit-tool-check_trigger_ts", { timeout: 10_000 });
+
+    await app.press("id:edit-tool-check_trigger_ts");
+    await app.waitFor("id:tool-editor-tab-params", { timeout: 10_000 });
+    await app.press("id:tool-editor-tab-params");
+    await app.waitFor("id:tool-param-name-0", { timeout: 10_000 });
+    await app.waitFor("id:tool-param-item-type-1", { timeout: 10_000 });
+
+    await app.press("id:tool-param-mode-json");
+    await app.waitFor("id:tool-schema-json-input", { timeout: 10_000 });
+    const reopened = JSON.parse(app.value("id:tool-schema-json-input") ?? "{}") as {
+      properties: Record<string, Record<string, unknown>>;
+    };
+    expect(reopened.properties.triggers.type).toBe("array");
+    expect((reopened.properties.triggers.items as Record<string, unknown>).type).toBe("string");
+    expect("type" in reopened.properties.messages).toBe(false);
+  },
+  45_000,
+);
+
+test("anchors createDefaultStep upstream references to the selected anchor step", () => {
+  const steps = [
+    { id: "fetch_source", type: "tool" as const, tool: "capture" },
+    { id: "check_need_handle", type: "llm" as const },
+    { id: "skip", type: "llm" as const, terminal: true },
+  ];
+
+  const llmCreated = createDefaultStep("llm", steps, [], [], 0);
+  expect(llmCreated.prompts[llmCreated.selectId]).toContain("{{steps.fetch_source.output}}");
+  expect(llmCreated.prompts[llmCreated.selectId]).not.toContain("{{steps.skip.output}}");
+
+  const branchCreated = createDefaultStep("branch", steps, [], [], 1);
+  expect(branchCreated.steps[0].on).toBe("{{steps.check_need_handle.output}}");
+
+  const subflowCreated = createDefaultStep("workflow", steps, [], ["child_wf"], 1);
+  expect(subflowCreated.steps[0].args?.upstream).toBe("{{steps.check_need_handle.output}}");
+});
+
+test(
+  "inserts newly added steps immediately after the currently selected step",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+    await app.press("id:workflow-item-after_sale_qa");
+
+    await app.waitFor("id:wf-step-node-fetch_data", { timeout: 10_000 });
+    await app.waitFor("id:wf-add-step-tool", { timeout: 10_000 });
+    expect(app.shows("id:wf-step-inspector")).toBe(false);
+
+    // Clicking a step opens its inspector; clicking the already-expanded step header collapses it
+    await app.press("id:wf-step-node-fetch_data");
+    await app.waitUntil(() => app.value("id:wf-inspector-step-id") === "fetch_data", {
+      timeout: 5_000,
+    });
+    await app.press("id:wf-step-node-fetch_data");
+    await app.waitUntil(() => !app.shows("id:wf-step-inspector"), { timeout: 5_000 });
+    await app.press("id:wf-step-node-fetch_data");
+    await app.waitUntil(() => app.value("id:wf-inspector-step-id") === "fetch_data", {
+      timeout: 5_000,
+    });
+
+    await app.press("id:wf-add-step-tool");
+    await app.waitUntil(
+      () => {
+        const sid = app.value("id:wf-inspector-step-id");
+        return Boolean(sid && sid !== "fetch_data");
+      },
+      { timeout: 10_000 },
+    );
+    const insertedToolId = app.value("id:wf-inspector-step-id")!;
+
+    const firstArgKey = app.shows("id:wf-tool-arg-chip-order_id-0") ? "order_id" : "service";
+    await app.waitFor(`id:wf-tool-arg-chip-${firstArgKey}-0`, { timeout: 5_000 });
+    await app.press(`id:wf-tool-arg-chip-${firstArgKey}-0`);
+    await app.waitUntil(
+      () => app.value(`id:wf-tool-arg-${firstArgKey}`) === "{{steps.prev.output}}",
+      { timeout: 5_000 },
+    );
+    await app.waitFor(`id:wf-tool-arg-chip-${firstArgKey}-1`, { timeout: 5_000 });
+    await app.press(`id:wf-tool-arg-chip-${firstArgKey}-1`);
+    await app.waitUntil(
+      () => app.value(`id:wf-tool-arg-${firstArgKey}`) === "{{steps.fetch_data.output}}",
+      { timeout: 5_000 },
+    );
+
+    await app.press("id:wf-add-step-llm");
+    await app.waitUntil(() => app.value("id:wf-inspector-step-id") === "llm_step", {
+      timeout: 10_000,
+    });
+
+    const texts = app.texts();
+    const idxFetch = texts.indexOf("fetch_data");
+    const idxTool = texts.indexOf(insertedToolId);
+    const idxLlm = texts.indexOf("llm_step");
+    const idxInspector = texts.findIndex((t) => t === "Step inspector" || t === "步骤配置");
+    const idxAnalyze = texts.indexOf("analyze_intent");
+
+    expect(idxFetch).toBeGreaterThanOrEqual(0);
+    expect(idxTool).toBeGreaterThan(idxFetch);
+    expect(idxLlm).toBeGreaterThan(idxTool);
+    expect(idxInspector).toBeGreaterThan(idxLlm);
+    expect(idxAnalyze).toBeGreaterThan(idxInspector);
+    expect(texts.some((t) => t.includes(`{{steps.${insertedToolId}.output}}`))).toBe(true);
+
+    await app.press("id:wf-inspector-collapse-btn");
+    await app.waitUntil(() => !app.shows("id:wf-step-inspector"), { timeout: 5_000 });
+    await app.press("id:wf-step-node-llm_step");
+    await app.waitFor("id:wf-step-inspector", { timeout: 5_000 });
+
+    await app.clear("id:wf-inspector-step-id");
+    await app.type("id:wf-inspector-step-id", "check_messages_step");
+    await app.waitFor("id:wf-inspector-rename-btn", { timeout: 5_000 });
+    await app.press("id:wf-inspector-rename-btn");
+
+    await app.waitFor("id:wf-step-node-check_messages_step", { timeout: 10_000 });
+    await app.waitUntil(() => app.value("id:wf-inspector-step-id") === "check_messages_step", {
+      timeout: 5_000,
+    });
+    expect(app.shows("id:wf-step-inspector")).toBe(true);
+  },
+  45_000,
+);
+
+test("cleans untouched default arguments when switching tools while preserving custom values", () => {
+  const checkNeedHandleTool: UnifiedToolInfo = {
+    name: "check_need_handle",
+    source: { ts: { runtime: "sandbox" } },
+    description: "Check whether trigger exists",
+    require_approval: false,
+    timeout_ms: 5000,
+    max_output_chars: 4000,
+    parameters: {
+      type: "object",
+      properties: {
+        messages: { description: "upstream messages" },
+        triggers: { type: "array", items: { type: "string" } },
+      },
+      required: ["messages", "triggers"],
+    },
+  };
+
+  // Drops untouched `group: "{{input.group}}"` from capture-wecom-message
+  expect(
+    computeArgsForToolSwitch({ group: "{{input.group}}" }, checkNeedHandleTool),
+  ).toEqual({
+    messages: "{{input.messages}}",
+    triggers: "{{input.triggers}}",
+  });
+
+  // Preserves manually customized values even when key is not on next tool
+  expect(
+    computeArgsForToolSwitch({ group: "研发技术支持群" }, checkNeedHandleTool),
+  ).toEqual({
+    group: "研发技术支持群",
+    messages: "{{input.messages}}",
+    triggers: "{{input.triggers}}",
+  });
+
+  // Preserves shared parameter key even when its value is `{{input.<key>}}`
+  const sharedGroupTool: UnifiedToolInfo = {
+    ...checkNeedHandleTool,
+    name: "another_group_tool",
+    parameters: {
+      type: "object",
+      properties: {
+        group: { type: "string" },
+        limit: { type: "integer" },
+      },
+      required: ["group"],
+    },
+  };
+  expect(
+    computeArgsForToolSwitch({ group: "{{input.group}}" }, sharedGroupTool),
+  ).toEqual({
+    group: "{{input.group}}",
+  });
+});
+
+test("toggles MCP wildcard and individual tool whitelist entries cleanly", () => {
+  const chartTools = [
+    "charts.get_chart_schema",
+    "charts.list_chart_types",
+    "charts.render_chart",
+  ];
+
+  expect(isToolAllowedByWhitelist(["charts.*"], "charts.render_chart", "charts")).toBe(true);
+  expect(isToolAllowedByWhitelist(["charts.*"], "crm.issue_refund", "crm")).toBe(false);
+  expect(isToolAllowedByWhitelist(["*"], "crm.issue_refund", "crm")).toBe(true);
+
+  expect(
+    toggleMcpWildcardInWhitelist(["wecom_notify", "charts.render_chart"], "charts", chartTools),
+  ).toEqual(["wecom_notify", "charts.*"]);
+
+  expect(
+    toggleMcpWildcardInWhitelist(["wecom_notify", "charts.*"], "charts", chartTools),
+  ).toEqual(["wecom_notify"]);
+
+  expect(
+    toggleToolInWhitelist(
+      ["wecom_notify", "charts.*"],
+      "charts.render_chart",
+      "charts",
+      chartTools,
+    ),
+  ).toEqual(["wecom_notify", "charts.get_chart_schema", "charts.list_chart_types"]);
+
+  expect(
+    toggleToolInWhitelist(
+      ["*"],
+      "wecom_notify",
+      null,
+      [],
+      ["wecom_notify", ...chartTools],
+    ),
+  ).toEqual(chartTools);
+});
+
+test(
+  "toggles MCP server wildcard pill cleanly inside workflow LLM step inspector",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+    await app.press("id:workflow-item-after_sale_qa");
+
+    await app.waitFor("id:wf-step-node-handle_refund", { timeout: 10_000 });
+    await app.press("id:wf-step-node-handle_refund");
+    await app.waitFor("id:wf-mcp-wildcard-crm", { timeout: 10_000 });
+    await app.waitFor("id:wf-tool-pill-crm.issue_refund", { timeout: 10_000 });
+
+    await app.press("id:wf-mcp-wildcard-crm");
+    await app.waitUntil(
+      () =>
+        app.texts().some((t) => t.startsWith("crm.*")) &&
+        app.texts().some((t) => t === "4/4"),
+      { timeout: 10_000 },
+    );
+
+    // Unchecking one child tool degrades `crm.*` to the remaining 3 concrete tools cleanly
+    await app.press("id:wf-tool-pill-crm.issue_refund");
+    await app.waitUntil(
+      () =>
+        app.texts().some((t) => t === "3/4") &&
+        app.texts().some((t) => t === "valid" || t === "通过") &&
+        !app.shows("id:wf-diagnostics-banner"),
+      { timeout: 10_000 },
+    );
+  },
+  45_000,
+);
+
+test(
+  "creates, triggers, inspects log, toggles, and persists a scheduled bash script",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-schedules", { timeout: 15_000 });
+    await app.press("id:nav-schedules");
+    await app.waitFor("id:schedules-add-btn", { timeout: 10_000 });
+
+    await app.press("id:schedules-add-btn");
+    await app.waitFor("id:sched-id-input", { timeout: 10_000 });
+
+    await app.type("id:sched-id-input", "hello_script");
+    await app.press("id:sched-preset-5m");
+    await app.type("id:sched-bash-command", 'echo "hello_from_schedule"');
+    await app.press("id:sched-save-btn");
+    await app.waitUntil(() => !app.shows("id:schedule-editor-dialog"), { timeout: 10_000 });
+
+    await app.waitFor("id:schedule-job-row-hello_script", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("hello_script"))).toBe(true);
+
+    await app.press("id:schedule-run-hello_script");
+    await app.waitFor("id:schedule-log-hello_script", { timeout: 10_000 });
+    await app.press("id:schedule-log-hello_script");
+
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("hello_from_schedule")),
+      { timeout: 15_000 },
+    );
+
+    await app.press("id:nav-schedules");
+    await app.waitFor("id:schedule-toggle-hello_script", { timeout: 10_000 });
+    await app.press("id:schedule-toggle-hello_script");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("Paused") || t.includes("已暂停")),
+      { timeout: 10_000 },
+    );
+
+    await app.press("id:schedules-tab-yaml");
+    await app.waitFor("id:schedules-yaml-editor", { timeout: 10_000 });
+    await app.waitUntil(
+      () => {
+        const val = app.value("id:schedules-yaml-editor") ?? "";
+        return (
+          (val.includes("hello_script") && val.includes("enabled: false")) ||
+          app.texts().some((t) => t.includes("hello_script"))
+        );
+      },
+      { timeout: 10_000 },
+    );
+  },
+  45_000,
+);
+
+test(
+  "creates, auto-starts, streams logs, stops, and persists an app-lifecycle background service",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-schedules", { timeout: 15_000 });
+    await app.press("id:nav-schedules");
+    await app.waitFor("id:schedules-add-service-btn", { timeout: 10_000 });
+
+    await app.press("id:schedules-add-service-btn");
+    await app.waitFor("id:service-id-input", { timeout: 10_000 });
+
+    await app.type("id:service-id-input", "demo_watcher");
+    await app.type("id:service-command-input", 'echo "watcher_started_ok"; sleep 30');
+    await app.press("id:service-save-btn");
+    await app.waitUntil(() => !app.shows("id:service-editor-dialog"), { timeout: 10_000 });
+
+    await app.waitFor("id:service-row-demo_watcher", { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.startsWith("Running") || t.startsWith("运行中")),
+      { timeout: 10_000 },
+    );
+
+    await app.press("id:service-logs-btn-demo_watcher");
+    await app.waitFor("id:service-logs-panel-demo_watcher", { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("watcher_started_ok")),
+      { timeout: 10_000 },
+    );
+
+    await app.waitFor("id:service-stop-demo_watcher", { timeout: 10_000 });
+    await app.press("id:service-stop-demo_watcher");
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "Stopped" || t === "已停止"),
+      { timeout: 10_000 },
+    );
+
+    await app.press("id:schedules-tab-yaml");
+    await app.waitFor("id:schedules-yaml-editor", { timeout: 10_000 });
+    await app.waitUntil(
+      () => {
+        const val = app.value("id:schedules-yaml-editor") ?? "";
+        return (
+          (val.includes("services:") && val.includes("demo_watcher")) ||
+          app.texts().some((t) => t.includes("demo_watcher"))
+        );
+      },
+      { timeout: 10_000 },
+    );
+  },
+  45_000,
+);
+
+test(
+  "inserts a zero-token end step visually without validation errors",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+    await app.press("id:workflow-item-after_sale_qa");
+
+    await app.waitFor("id:wf-add-step-end", { timeout: 10_000 });
+    await app.press("id:wf-add-step-end");
+
+    await app.waitFor("id:wf-end-template-input", { timeout: 10_000 });
+    await app.clear("id:wf-end-template-input");
+    await app.type("id:wf-end-template-input", "Static reply: {{steps.prev.output}}");
+
+    await app.waitUntil(
+      () =>
+        app.texts().some((t) => t === "valid" || t === "通过") &&
+        !app.shows("id:wf-diagnostics-banner"),
       { timeout: 10_000 },
     );
   },

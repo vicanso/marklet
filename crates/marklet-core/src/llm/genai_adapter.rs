@@ -7,14 +7,16 @@ use genai::adapter::AdapterKind;
 use genai::chat::{
     ChatMessage as GenAiChatMessage, ChatOptions, ChatRequest, ChatResponseFormat, ChatStreamEvent,
     ContentPart, JsonSpec, MessageContent, Tool as GenAiTool, ToolCall as GenAiToolCall,
-    ToolResponse as GenAiToolResponse, Usage as GenAiUsage,
+    ToolChoice as GenAiToolChoice, ToolResponse as GenAiToolResponse, Usage as GenAiUsage,
 };
 use genai::resolver::{AuthData, Endpoint};
 use genai::{Client, Headers, ModelIden, ServiceTarget};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::config::models::{ModelConfig, ModelProviderKind};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
+use crate::registry::UnifiedToolInfo;
 
 use super::{
     FunctionCallSpec, LlmCompletionRequest, LlmCompletionResponse, LlmError, LlmProvider,
@@ -41,6 +43,7 @@ impl GenAiProvider {
     ) -> Result<Self, LlmError> {
         let adapter_kind = match model.provider {
             ModelProviderKind::OpenAiCompatible => AdapterKind::OpenAI,
+            ModelProviderKind::OpenAiResponses => AdapterKind::OpenAIResp,
             ModelProviderKind::Anthropic => AdapterKind::Anthropic,
             ModelProviderKind::Gemini => AdapterKind::Gemini,
             ModelProviderKind::Mock => AdapterKind::OpenAI,
@@ -55,7 +58,9 @@ impl GenAiProvider {
         let endpoint_url = match raw_base {
             Some(url) => normalize_base_url(url),
             None => match model.provider {
-                ModelProviderKind::OpenAiCompatible | ModelProviderKind::Mock => {
+                ModelProviderKind::OpenAiCompatible
+                | ModelProviderKind::OpenAiResponses
+                | ModelProviderKind::Mock => {
                     "https://api.openai.com/v1/".to_string()
                 }
                 ModelProviderKind::Anthropic => "https://api.anthropic.com/v1/".to_string(),
@@ -123,43 +128,7 @@ impl GenAiProvider {
         req: &LlmCompletionRequest,
         include_temperature: bool,
     ) -> ChatOptions {
-        let mut opts = ChatOptions::default()
-            .with_capture_usage(true)
-            .with_capture_content(true)
-            .with_capture_tool_calls(true)
-            .with_capture_reasoning_content(true)
-            .with_normalize_reasoning_content(true);
-
-        if include_temperature && !self.is_reasoning_model() {
-            opts = opts.with_temperature(req.temperature as f64);
-        }
-
-        if let Some(mode) = req.response_format_mode {
-            match mode {
-                ResponseFormatChoice::JsonSchema => {
-                    if let Some(schema) = &req.output_schema {
-                        opts = opts.with_response_format(ChatResponseFormat::JsonSpec(
-                            JsonSpec::new("marklet_output", schema.clone()),
-                        ));
-                    }
-                }
-                ResponseFormatChoice::JsonObject => {
-                    opts = opts.with_response_format(ChatResponseFormat::JsonMode);
-                }
-                ResponseFormatChoice::PromptOnly => {}
-            }
-        }
-
-        if !self.headers.is_empty() {
-            let pairs: Vec<(String, String)> = self
-                .headers
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            opts = opts.with_extra_headers(Headers::from(pairs));
-        }
-
-        opts
+        build_chat_options(req, &self.headers, include_temperature, self.is_reasoning_model())
     }
 
     async fn exec_streaming(
@@ -168,6 +137,7 @@ impl GenAiProvider {
         opts: &ChatOptions,
         req: &LlmCompletionRequest,
         input_chars: usize,
+        codec: &ToolNameCodec,
     ) -> Result<LlmCompletionResponse, LlmError> {
         let mut stream_resp = self
             .client
@@ -227,7 +197,12 @@ impl GenAiProvider {
 
         let tool_calls = end
             .captured_tool_calls()
-            .map(|calls| calls.into_iter().map(map_genai_tool_call).collect())
+            .map(|calls| {
+                calls
+                    .into_iter()
+                    .map(|tc| map_genai_tool_call(&tc, codec))
+                    .collect()
+            })
             .unwrap_or_default();
 
         let output_chars = content.chars().count()
@@ -252,6 +227,7 @@ impl GenAiProvider {
         opts: &ChatOptions,
         req: &LlmCompletionRequest,
         input_chars: usize,
+        codec: &ToolNameCodec,
     ) -> Result<LlmCompletionResponse, LlmError> {
         let resp = self
             .client
@@ -275,7 +251,7 @@ impl GenAiProvider {
         let tool_calls = resp
             .tool_calls()
             .into_iter()
-            .map(map_genai_tool_call)
+            .map(|tc| map_genai_tool_call(tc, codec))
             .collect();
 
         let output_chars = content.chars().count()
@@ -298,7 +274,10 @@ impl GenAiProvider {
 #[async_trait]
 impl LlmProvider for GenAiProvider {
     async fn test_connection(&self) -> Result<String, LlmError> {
-        if self.provider_kind == ModelProviderKind::OpenAiCompatible {
+        if matches!(
+            self.provider_kind,
+            ModelProviderKind::OpenAiCompatible | ModelProviderKind::OpenAiResponses
+        ) {
             let url = format!("{}models", self.endpoint_url);
             let mut req = self.http_client.get(&url);
             if !self.api_key.is_empty() {
@@ -373,11 +352,11 @@ impl LlmProvider for GenAiProvider {
         &self,
         req: LlmCompletionRequest,
     ) -> Result<LlmCompletionResponse, LlmError> {
-        let (chat_req, input_chars) = build_chat_request(&req);
+        let (chat_req, input_chars, codec) = build_chat_request(&req);
         let opts = self.build_options(&req, true);
 
         match self
-            .exec_streaming(chat_req.clone(), &opts, &req, input_chars)
+            .exec_streaming(chat_req.clone(), &opts, &req, input_chars, &codec)
             .await
         {
             Ok(resp) => Ok(resp),
@@ -385,7 +364,7 @@ impl LlmProvider for GenAiProvider {
                 // Retry non-streaming without temperature for gateways / reasoning endpoints
                 // that reject `stream_options`, `temperature`, or SSE quirks.
                 let fallback_opts = self.build_options(&req, false);
-                self.exec_non_streaming(chat_req, &fallback_opts, &req, input_chars)
+                self.exec_non_streaming(chat_req, &fallback_opts, &req, input_chars, &codec)
                     .await
             }
             Err(err) => Err(err),
@@ -393,12 +372,154 @@ impl LlmProvider for GenAiProvider {
     }
 }
 
+const MAX_WIRE_TOOL_NAME_LEN: usize = 64;
+
+fn is_valid_wire_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_WIRE_TOOL_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn sanitize_wire_tool_name(raw: &str) -> String {
+    let mut sanitized = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '.' {
+            sanitized.push_str("__");
+        } else if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    if sanitized.is_empty() {
+        sanitized.push_str("tool");
+    }
+    if sanitized.len() <= MAX_WIRE_TOOL_NAME_LEN {
+        return sanitized;
+    }
+    let digest = Sha256::digest(raw.as_bytes());
+    let hash8 = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    );
+    format!("{}_{}", &sanitized[..55], hash8)
+}
+
+/// Bidirectional mapper between Marklet canonical tool names (e.g. `codegraph.codegraph_explore`)
+/// and provider-safe wire names matching `^[a-zA-Z0-9_-]+$` up to 64 characters.
+struct ToolNameCodec {
+    to_wire: HashMap<String, String>,
+    from_wire: HashMap<String, String>,
+}
+
+impl ToolNameCodec {
+    fn from_tools(tools: &[UnifiedToolInfo]) -> Self {
+        let mut to_wire = HashMap::with_capacity(tools.len());
+        let mut from_wire = HashMap::with_capacity(tools.len());
+
+        // Pass 1: Keep already-valid wire names untouched so local/canonical names don't drift.
+        for tool in tools {
+            if is_valid_wire_tool_name(&tool.name)
+                && !to_wire.contains_key(&tool.name)
+                && !from_wire.contains_key(&tool.name)
+            {
+                to_wire.insert(tool.name.clone(), tool.name.clone());
+                from_wire.insert(tool.name.clone(), tool.name.clone());
+            }
+        }
+
+        // Pass 2: Sanitize dotted/special/long names and resolve any collisions cleanly.
+        for tool in tools {
+            if to_wire.contains_key(&tool.name) {
+                continue;
+            }
+            let base = sanitize_wire_tool_name(&tool.name);
+            let mut candidate = base.clone();
+            let mut suffix_num = 2usize;
+            while from_wire.contains_key(&candidate) {
+                let suffix = format!("_{suffix_num}");
+                let max_prefix = MAX_WIRE_TOOL_NAME_LEN.saturating_sub(suffix.len());
+                let prefix_len = base.len().min(max_prefix);
+                candidate = format!("{}{}", &base[..prefix_len], suffix);
+                suffix_num += 1;
+            }
+            to_wire.insert(tool.name.clone(), candidate.clone());
+            from_wire.insert(candidate, tool.name.clone());
+        }
+
+        Self { to_wire, from_wire }
+    }
+
+    fn encode(&self, canonical: &str) -> String {
+        self.to_wire
+            .get(canonical)
+            .cloned()
+            .unwrap_or_else(|| sanitize_wire_tool_name(canonical))
+    }
+
+    fn decode(&self, wire: &str) -> String {
+        self.from_wire
+            .get(wire)
+            .cloned()
+            .unwrap_or_else(|| wire.to_string())
+    }
+}
+
+fn build_chat_options(
+    req: &LlmCompletionRequest,
+    headers: &BTreeMap<String, String>,
+    include_temperature: bool,
+    is_reasoning_model: bool,
+) -> ChatOptions {
+    let mut opts = ChatOptions::default()
+        .with_capture_usage(true)
+        .with_capture_content(true)
+        .with_capture_tool_calls(true)
+        .with_capture_reasoning_content(true)
+        .with_normalize_reasoning_content(true);
+
+    if include_temperature && !is_reasoning_model {
+        opts = opts.with_temperature(req.temperature as f64);
+    }
+
+    if req.disable_tool_calls && !req.tools.is_empty() {
+        opts = opts.with_tool_choice(GenAiToolChoice::None);
+    }
+
+    if let Some(mode) = req.response_format_mode {
+        match mode {
+            ResponseFormatChoice::JsonSchema => {
+                if let Some(schema) = &req.output_schema {
+                    opts = opts.with_response_format(ChatResponseFormat::JsonSpec(
+                        JsonSpec::new("marklet_output", schema.clone()),
+                    ));
+                }
+            }
+            ResponseFormatChoice::JsonObject => {
+                opts = opts.with_response_format(ChatResponseFormat::JsonMode);
+            }
+            ResponseFormatChoice::PromptOnly => {}
+        }
+    }
+
+    if !headers.is_empty() {
+        let pairs: Vec<(String, String)> =
+            headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        opts = opts.with_extra_headers(Headers::from(pairs));
+    }
+
+    opts
+}
+
 fn normalize_base_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
     format!("{trimmed}/")
 }
 
-fn build_chat_request(req: &LlmCompletionRequest) -> (ChatRequest, usize) {
+fn build_chat_request(req: &LlmCompletionRequest) -> (ChatRequest, usize, ToolNameCodec) {
+    let codec = ToolNameCodec::from_tools(&req.tools);
     let mut call_names: HashMap<String, String> = HashMap::new();
     let mut input_chars = 0usize;
     let mut converted: Vec<GenAiChatMessage> = Vec::with_capacity(req.messages.len());
@@ -422,12 +543,13 @@ fn build_chat_request(req: &LlmCompletionRequest) -> (ChatRequest, usize) {
                 }
                 if let Some(tcs) = &msg.tool_calls {
                     for tc in tcs {
-                        call_names.insert(tc.id.clone(), tc.function.name.clone());
+                        let wire_name = codec.encode(&tc.function.name);
+                        call_names.insert(tc.id.clone(), wire_name.clone());
                         let fn_arguments = serde_json::from_str::<Value>(&tc.function.arguments)
                             .unwrap_or_else(|_| json!({}));
                         parts.push(ContentPart::ToolCall(GenAiToolCall {
                             call_id: tc.id.clone(),
-                            fn_name: tc.function.name.clone(),
+                            fn_name: wire_name,
                             fn_arguments,
                             thought_signatures: None,
                         }));
@@ -461,7 +583,7 @@ fn build_chat_request(req: &LlmCompletionRequest) -> (ChatRequest, usize) {
             .tools
             .iter()
             .map(|t| {
-                GenAiTool::new(t.name.clone())
+                GenAiTool::new(codec.encode(&t.name))
                     .with_description(t.description.clone())
                     .with_schema(t.parameters.clone())
             })
@@ -469,16 +591,16 @@ fn build_chat_request(req: &LlmCompletionRequest) -> (ChatRequest, usize) {
         chat_req = chat_req.with_tools(tools);
     }
 
-    (chat_req, input_chars)
+    (chat_req, input_chars, codec)
 }
 
-fn map_genai_tool_call(tc: &GenAiToolCall) -> ToolCallRequest {
+fn map_genai_tool_call(tc: &GenAiToolCall, codec: &ToolNameCodec) -> ToolCallRequest {
     let args_str = serde_json::to_string(&tc.fn_arguments).unwrap_or_else(|_| "{}".to_string());
     ToolCallRequest {
         id: tc.call_id.clone(),
         call_type: "function".to_string(),
         function: FunctionCallSpec {
-            name: tc.fn_name.clone(),
+            name: codec.decode(&tc.fn_name),
             arguments: args_str,
         },
     }
@@ -567,5 +689,148 @@ fn map_genai_error(err: genai::Error, redactor: &SecretRedactor) -> LlmError {
             LlmError::Http(400, redactor.redact_str(&body.to_string()))
         }
         _ => LlmError::Transport(redactor.redact_str(&err.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::ChatMessage;
+    use crate::registry::UnifiedToolSource;
+
+    fn dummy_tool(name: &str) -> UnifiedToolInfo {
+        UnifiedToolInfo {
+            name: name.to_string(),
+            display_name: None,
+            source: UnifiedToolSource::Bash,
+            description: format!("Tool {name}"),
+            parameters: json!({"type": "object", "properties": {}}),
+            require_approval: false,
+            timeout_ms: 5_000,
+            max_output_chars: 4_000,
+        }
+    }
+
+    #[test]
+    fn codec_sanitizes_dotted_names_preserves_valid_and_disambiguates_collisions() {
+        let overlong = format!("codegraph.{}", "very_long_symbol_name_".repeat(4));
+        let tools = vec![
+            dummy_tool("capture-wecom-message"),
+            dummy_tool("wecom_notify"),
+            dummy_tool("codegraph.codegraph_explore"),
+            dummy_tool("charts.render_chart"),
+            dummy_tool("codegraph__explore"),
+            dummy_tool("codegraph.explore"),
+            dummy_tool(&overlong),
+        ];
+
+        let codec = ToolNameCodec::from_tools(&tools);
+
+        // 1 & 2: Valid non-dotted names stay unchanged; dotted MCP names use `__`
+        assert_eq!(codec.encode("capture-wecom-message"), "capture-wecom-message");
+        assert_eq!(codec.encode("wecom_notify"), "wecom_notify");
+        assert_eq!(
+            codec.encode("codegraph.codegraph_explore"),
+            "codegraph__codegraph_explore"
+        );
+        assert_eq!(codec.encode("charts.render_chart"), "charts__render_chart");
+
+        // 3: Collision disambiguation (`codegraph__explore` vs `codegraph.explore`)
+        assert_eq!(codec.encode("codegraph__explore"), "codegraph__explore");
+        assert_eq!(codec.encode("codegraph.explore"), "codegraph__explore_2");
+        assert_eq!(codec.decode("codegraph__explore"), "codegraph__explore");
+        assert_eq!(codec.decode("codegraph__explore_2"), "codegraph.explore");
+
+        // 4: Overlong names deterministically cap at <= 64 valid wire characters and round-trip
+        let wire_long = codec.encode(&overlong);
+        assert!(wire_long.len() <= MAX_WIRE_TOOL_NAME_LEN);
+        assert!(is_valid_wire_tool_name(&wire_long));
+        assert_eq!(codec.decode(&wire_long), overlong);
+
+        // Every encoded wire name matches ^[a-zA-Z0-9_-]+$ and round-trips to its canonical name
+        for t in &tools {
+            let wire = codec.encode(&t.name);
+            assert!(
+                is_valid_wire_tool_name(&wire),
+                "wire name `{wire}` for `{}` must be valid",
+                t.name
+            );
+            assert_eq!(codec.decode(&wire), t.name);
+        }
+    }
+
+    #[test]
+    fn build_chat_request_and_map_genai_tool_call_round_trip_canonical_names() {
+        let req = LlmCompletionRequest {
+            messages: vec![
+                ChatMessage::user("Query login handler"),
+                ChatMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                    tool_calls: Some(vec![ToolCallRequest {
+                        id: "call_1".to_string(),
+                        call_type: "function".to_string(),
+                        function: FunctionCallSpec {
+                            name: "codegraph.codegraph_explore".to_string(),
+                            arguments: r#"{"query":"login"}"#.to_string(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "tool".to_string(),
+                    content: Some("matched loginHandler".to_string()),
+                    tool_calls: None,
+                    tool_call_id: Some("call_1".to_string()),
+                },
+            ],
+            tools: vec![
+                dummy_tool("codegraph.codegraph_explore"),
+                dummy_tool("wecom_notify"),
+            ],
+            disable_tool_calls: false,
+            output_schema: None,
+            response_format_mode: None,
+            temperature: 0.3,
+            stream_tx: None,
+        };
+
+        let opts_normal = build_chat_options(&req, &BTreeMap::new(), true, false);
+        assert_eq!(opts_normal.tool_choice, None);
+
+        let mut req_wrapup = req.clone();
+        req_wrapup.disable_tool_calls = true;
+        let opts_wrapup = build_chat_options(&req_wrapup, &BTreeMap::new(), true, false);
+        assert_eq!(opts_wrapup.tool_choice, Some(GenAiToolChoice::None));
+
+        let (chat_req, _input_chars, codec) = build_chat_request(&req);
+        let req_tools = chat_req.tools.as_ref().expect("tools included");
+        let wire_tool_names: Vec<&str> = req_tools.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(
+            wire_tool_names,
+            vec!["codegraph__codegraph_explore", "wecom_notify"]
+        );
+
+        let assistant_tcs = chat_req.messages[1].content.tool_calls();
+        assert_eq!(assistant_tcs.len(), 1);
+        assert_eq!(assistant_tcs[0].fn_name, "codegraph__codegraph_explore");
+
+        let tool_resps = chat_req.messages[2].content.tool_responses();
+        assert_eq!(tool_resps.len(), 1);
+        assert_eq!(
+            tool_resps[0].fn_name.as_deref(),
+            Some("codegraph__codegraph_explore")
+        );
+
+        let mapped = map_genai_tool_call(
+            &GenAiToolCall {
+                call_id: "call_2".to_string(),
+                fn_name: "codegraph__codegraph_explore".to_string(),
+                fn_arguments: json!({"query": "riskAssessment"}),
+                thought_signatures: None,
+            },
+            &codec,
+        );
+        assert_eq!(mapped.function.name, "codegraph.codegraph_explore");
     }
 }

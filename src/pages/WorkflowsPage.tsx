@@ -15,7 +15,14 @@ import {
   removeCustomTemplate,
   upsertQuickRunPreset,
 } from "../lib/preferences";
-import { modelReadinessSuffix } from "../lib/workflowI18n";
+import {
+  budgetBadgeVariant,
+  budgetUtilizationPct,
+  formatBudgetBadgeLabel,
+  formatBudgetResetHint,
+  formatTokenCount,
+  modelReadinessSuffix,
+} from "../lib/workflowI18n";
 import { isModelReady, pickDefaultReadyModel } from "../lib/workflowSerializer";
 import {
   applyTemplateName,
@@ -31,6 +38,7 @@ import {
   type WorkflowTemplateId,
 } from "../lib/workflowTemplates";
 import {
+  cancelRun,
   closeWorkflowEditor,
   createWorkflow,
   deleteWorkflow,
@@ -46,8 +54,10 @@ import {
   getWorkflows,
   isSidebarOpen,
   isWorkflowEditorOpen,
+  openRunDetail,
   openWorkflow,
   openWorkflowEditor,
+  reconnectMcpServer,
   saveWorkflow,
   setSidebarOpen,
   setWorkflowDraft,
@@ -78,6 +88,7 @@ import {
   MarkdownView,
   MenuRow,
   MenuSep,
+  Meter,
   ModalDialog,
   mono,
   PageBar,
@@ -158,8 +169,12 @@ export function WorkflowsPage() {
   const formFields = signal<Record<string, unknown>>({});
   const rawJson = signal("{}");
   const sessionId = signal("");
+  const defaultsExpanded = signal(false);
+  const advancedOpen = signal(false);
   const saving = signal(false);
   const running = signal(false);
+  const cancelling = signal(false);
+  const reconnectingMcp = signal(false);
 
   // Track persisted disk Markdown independently so debounced validation never wipes `unsaved` state
   const savedMarkdown = signal<string>("");
@@ -221,6 +236,8 @@ export function WorkflowsPage() {
       hydratedInputKey = key;
       formFields.set(defaults);
       rawJson.set(JSON.stringify(coerceTypedPayload(det.inputs, defaults), null, 2));
+      defaultsExpanded.set(false);
+      advancedOpen.set(false);
       return;
     }
     // Preserve user-typed values while adding newly declared input fields
@@ -324,6 +341,23 @@ export function WorkflowsPage() {
       });
     } finally {
       running.set(false);
+    }
+  };
+
+  const handleCancelLiveRun = async () => {
+    const traceId = liveDetail()?.run.trace_id;
+    if (!traceId || cancelling()) return;
+    cancelling.set(true);
+    try {
+      await cancelRun(traceId);
+    } catch (err) {
+      pushToast({
+        title: L("Failed to cancel run", "中止运行失败"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      cancelling.set(false);
     }
   };
 
@@ -548,6 +582,56 @@ export function WorkflowsPage() {
   const errorCount = () => allDiagnostics().filter((d) => d.severity === "error").length;
   const warningCount = () => allDiagnostics().filter((d) => d.severity === "warning").length;
 
+  const unavailableMcpServers = (): string[] => {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    const re = /MCP server `([^`]+)`/;
+    for (const d of allDiagnostics()) {
+      if (d.code !== "MCP_SERVER_UNAVAILABLE") continue;
+      const m = re.exec(d.message);
+      const serverName = m?.[1]?.trim();
+      if (serverName && !seen.has(serverName)) {
+        seen.add(serverName);
+        names.push(serverName);
+      }
+    }
+    return names;
+  };
+
+  const hasOnlyMcpUnavailableDiags = (): boolean => {
+    const diags = allDiagnostics();
+    return diags.length > 0 && diags.every((d) => d.code === "MCP_SERVER_UNAVAILABLE");
+  };
+
+  const handleReconnectUnavailableMcp = async () => {
+    const servers = unavailableMcpServers();
+    if (servers.length === 0 || reconnectingMcp()) return;
+    reconnectingMcp.set(true);
+    const wsId = getActiveWorkspaceId();
+    try {
+      const failures: string[] = [];
+      for (const srv of servers) {
+        try {
+          await reconnectMcpServer(srv, wsId);
+        } catch (err) {
+          failures.push(`${srv}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      if (isDirty()) {
+        void validateWorkflowDraft(getWorkflowDraft(), getSelectedWorkflowName() ?? undefined);
+      }
+      if (failures.length > 0) {
+        pushToast({
+          title: L("Failed to reconnect MCP server", "重连 MCP 服务失败"),
+          description: failures.join(" · "),
+          tone: "danger",
+        });
+      }
+    } finally {
+      reconnectingMcp.set(false);
+    }
+  };
+
   const newWorkflowModelOptions = () => {
     const secs = getSecrets();
     const list = getModels().map((m) => {
@@ -578,10 +662,115 @@ export function WorkflowsPage() {
     if (d.run.final_output) return d.run.final_output;
     if (stream) return stream;
     if (d.run.error) return `> **${L("Error", "错误")}:** ${d.run.error}`;
+    if (d.run.status === "cancelled") {
+      return L("_Run was cancelled._", "_运行已中止。_");
+    }
     return d.run.status === "waiting_approval"
       ? L("_Paused for tool approval above._", "_已暂停，请先处理上方的工具审批。_")
       : L("_Running workflow steps…_", "_正在执行工作流步骤…_");
   };
+
+  const isLiveRunActive = () => {
+    const st = liveDetail()?.run.status;
+    return st === "running" || st === "waiting_approval";
+  };
+
+  const showLiveOutputAboveSteps = () => {
+    const d = liveDetail();
+    if (!d) return false;
+    if (d.run.status === "waiting_approval") return false;
+    return (
+      !isLiveRunActive() ||
+      Boolean(d.run.final_output) ||
+      Boolean(d.run.error) ||
+      Boolean(getStreamingText(d.run.trace_id))
+    );
+  };
+
+  const isDefaultedOptionalInput = (f: InferredInputField): boolean =>
+    !f.required &&
+    f.default_value !== undefined &&
+    f.default_value !== null &&
+    String(f.default_value) !== "";
+
+  const partitionedInputs = () => {
+    const all = getWorkflowDetail()?.inputs ?? [];
+    const defaulted = all.filter(isDefaultedOptionalInput);
+    if (defaulted.length > 2) {
+      return {
+        primary: all.filter((f) => !isDefaultedOptionalInput(f)),
+        defaulted,
+      };
+    }
+    return { primary: all, defaulted: [] as InferredInputField[] };
+  };
+
+  const renderTestInputField = (field: () => InferredInputField) => (
+    <Field
+      label={field().title}
+      required={field().required}
+      description={field().description ?? undefined}
+    >
+      <If
+        when={field().enum_values.length > 0}
+        else={
+          <If
+            when={field().field_type === "boolean"}
+            else={
+              <Input
+                value={String(formFields()[field().name] ?? "")}
+                placeholder={
+                  field().field_type === "number" || field().field_type === "integer"
+                    ? "0"
+                    : field().name
+                }
+                onChange={(val) =>
+                  formFields.update((prev) => ({
+                    ...prev,
+                    [field().name]: val,
+                  }))
+                }
+              />
+            }
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 4 }}>
+              <Switch
+                checked={Boolean(formFields()[field().name])}
+                label={field().title}
+                onChange={(checked) =>
+                  formFields.update((prev) => ({
+                    ...prev,
+                    [field().name]: checked,
+                  }))
+                }
+              />
+              <Text style={{ fontFamily: mono, fontSize: 13, color: colors.muted }}>
+                {Boolean(formFields()[field().name]) ? "true" : "false"}
+              </Text>
+            </View>
+          </If>
+        }
+      >
+        <SelectField
+          value={String(formFields()[field().name] ?? "") || null}
+          items={field().enum_values.map((v) => ({ value: v, title: v }))}
+          placeholder={field().name}
+          onChange={(val) =>
+            formFields.update((prev) => ({
+              ...prev,
+              [field().name]: val ?? "",
+            }))
+          }
+        />
+      </If>
+    </Field>
+  );
+
+  const editorDisplayTitle = () =>
+    getWorkflowDetail()?.parsed?.name?.trim() ||
+    getWorkflowDetail()?.name ||
+    getSelectedWorkflowName() ||
+    "";
 
   const isCompact = () => getUiDensity() === "compact";
 
@@ -723,6 +912,15 @@ export function WorkflowsPage() {
                                 <If when={Boolean(wf().schedule?.enabled)}>
                                   <Badge size="sm" variant="info" label={wf().schedule!.expression} />
                                 </If>
+                                <If when={Boolean(wf().token_budget_status?.enabled)}>
+                                  <View testID={`wf-list-budget-${wf().name}`}>
+                                    <Badge
+                                      size="sm"
+                                      variant={budgetBadgeVariant(wf().token_budget_status!)}
+                                      label={formatBudgetBadgeLabel(wf().token_budget_status!)}
+                                    />
+                                  </View>
+                                </If>
                                 <Text
                                   style={{
                                     fontSize: 12.5,
@@ -796,15 +994,38 @@ export function WorkflowsPage() {
       >
         <PageBar
           back={{ label: L("Workflows", "工作流"), onPress: closeWorkflowEditor }}
-          title={`workflows/${getWorkflowDetail()?.file_name ?? ""}`}
+          title={editorDisplayTitle()}
           detail={
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0, flexShrink: 1 }}>
+              <If when={Boolean(getWorkflowDetail()?.file_name)}>
+                <Text
+                  style={{
+                    flexShrink: 2,
+                    minWidth: 0,
+                    fontFamily: mono,
+                    fontSize: 12,
+                    color: colors.faint,
+                    numberOfLines: 1,
+                  }}
+                >
+                  {`workflows/${getWorkflowDetail()?.file_name ?? ""}`}
+                </Text>
+              </If>
               <If when={Boolean(getWorkflowDetail()?.parsed?.schedule?.enabled)}>
                 <Badge
                   size="sm"
                   variant="info"
                   label={getWorkflowDetail()!.parsed!.schedule!.expression}
                 />
+              </If>
+              <If when={Boolean(getWorkflowDetail()?.token_budget_status?.enabled)}>
+                <View testID="wf-editor-budget-badge">
+                  <Badge
+                    size="sm"
+                    variant={budgetBadgeVariant(getWorkflowDetail()!.token_budget_status!)}
+                    label={formatBudgetBadgeLabel(getWorkflowDetail()!.token_budget_status!)}
+                  />
+                </View>
               </If>
               <If when={isDirty()}>
                 <Badge size="sm" variant="warn" label={L("unsaved", "未保存")} />
@@ -1042,15 +1263,33 @@ export function WorkflowsPage() {
                               `发现 ${warningCount()} 处校验警告`,
                             )}
                       </Text>
-                      <If when={viewMode() !== "editor"}>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          label={L("Fix in Markdown", "前往源码修复")}
-                          testID="wf-diag-fix-btn"
-                          onPress={() => viewMode.set("editor")}
-                        />
-                      </If>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        <If when={unavailableMcpServers().length > 0}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            icon="refresh"
+                            label={
+                              reconnectingMcp()
+                                ? L("Reconnecting…", "重连中…")
+                                : L("Reconnect MCP", "重连 MCP")
+                            }
+                            loading={reconnectingMcp()}
+                            disabled={reconnectingMcp()}
+                            testID="wf-banner-reconnect-mcp"
+                            onPress={() => void handleReconnectUnavailableMcp()}
+                          />
+                        </If>
+                        <If when={viewMode() !== "editor" && !hasOnlyMcpUnavailableDiags()}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            label={L("Fix in Markdown", "前往源码修复")}
+                            testID="wf-diag-fix-btn"
+                            onPress={() => viewMode.set("editor")}
+                          />
+                        </If>
+                      </View>
                     </View>
 
                     <View style={{ gap: 3, paddingLeft: 23 }}>
@@ -1091,6 +1330,7 @@ export function WorkflowsPage() {
                     secrets={getSecrets()}
                     tools={getTools()}
                     workflows={getWorkflows()}
+                    budgetStatus={getWorkflowDetail()?.token_budget_status}
                     onChangeMarkdown={handleDraftChange}
                     onSwitchToMarkdown={() => viewMode.set("editor")}
                   />
@@ -1117,6 +1357,7 @@ export function WorkflowsPage() {
                         secrets={getSecrets()}
                         tools={getTools()}
                         workflows={getWorkflows()}
+                        budgetStatus={getWorkflowDetail()?.token_budget_status}
                         onChangeMarkdown={handleDraftChange}
                         onSwitchToMarkdown={() => viewMode.set("editor")}
                       />
@@ -1172,6 +1413,91 @@ export function WorkflowsPage() {
                     />
                   </View>
 
+                  {/* Live Token Budget Telemetry & Tripped-Breaker Strip */}
+                  <If when={Boolean(getWorkflowDetail()?.token_budget_status?.enabled)}>
+                    {(() => {
+                      const status = () => getWorkflowDetail()?.token_budget_status ?? null;
+                      const pct = () => (status() ? budgetUtilizationPct(status()!) : null);
+                      const resetHint = () => formatBudgetResetHint(status()?.resets_at);
+                      return (
+                        <View
+                          testID="wf-runner-budget-strip"
+                          style={{
+                            padding: 10,
+                            borderRadius: corner.item,
+                            borderCurve: "continuous",
+                            borderWidth: 1,
+                            borderColor: status()?.exceeded
+                              ? alpha(colors.danger, 0.35)
+                              : cardEdge(),
+                            backgroundColor: status()?.exceeded ? tints.danger : colors.inset,
+                            gap: 6,
+                          }}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <Icon
+                              name="shield"
+                              size={13}
+                              tint={status()?.exceeded ? colors.danger : colors.muted}
+                            />
+                            <Text
+                              style={{
+                                flex: 1,
+                                fontSize: 12,
+                                fontWeight: "600",
+                                color: status()?.exceeded ? colors.danger : colors.text,
+                              }}
+                            >
+                              {status()?.exceeded
+                                ? L("Token budget tripped", "Token 预算已熔断")
+                                : L(`Budget (${status()?.window ?? "1h"})`, `预算 (${status()?.window ?? "1h"})`)}
+                            </Text>
+                            <If when={Boolean(status())}>
+                              <Badge
+                                size="sm"
+                                variant={budgetBadgeVariant(status()!)}
+                                label={formatBudgetBadgeLabel(status()!)}
+                              />
+                            </If>
+                          </View>
+                          <If when={pct() !== null}>
+                            <Meter
+                              value={(pct() ?? 0) / 100}
+                              tone={
+                                status()?.exceeded
+                                  ? "danger"
+                                  : (pct() ?? 0) >= 80
+                                    ? "warn"
+                                    : "accent"
+                              }
+                            />
+                          </If>
+                          <If when={Boolean(status()?.exceeded) || Boolean(resetHint())}>
+                            <Text
+                              style={{
+                                fontSize: 11.5,
+                                color: status()?.exceeded ? colors.danger : colors.faint,
+                                fontVariant: ["tabular-nums"],
+                              }}
+                            >
+                              {status()?.exceeded
+                                ? resetHint()
+                                  ? L(
+                                      `Cap reached (${formatTokenCount(status()?.used_tokens ?? 0)} used). ${resetHint()}.`,
+                                      `已达窗口上限（已用 ${formatTokenCount(status()?.used_tokens ?? 0)}），${resetHint()}。`,
+                                    )
+                                  : L(
+                                      `Cap reached (${formatTokenCount(status()?.used_tokens ?? 0)} used); new runs blocked.`,
+                                      `已达窗口上限（已用 ${formatTokenCount(status()?.used_tokens ?? 0)}），暂停触发新运行。`,
+                                    )
+                                : resetHint()}
+                            </Text>
+                          </If>
+                        </View>
+                      );
+                    })()}
+                  </If>
+
                   <If
                     when={inputMode() === "form"}
                     else={
@@ -1192,79 +1518,109 @@ export function WorkflowsPage() {
                           )}
                         </Text>
                       </If>
-                      <Each of={getWorkflowDetail()?.inputs ?? []} key={(f) => f.name}>
-                        {(field) => (
-                          <Field
-                            label={field().title}
-                            required={field().required}
-                            description={field().description ?? undefined}
-                          >
-                            <If
-                              when={field().enum_values.length > 0}
-                              else={
-                                <If
-                                  when={field().field_type === "boolean"}
-                                  else={
-                                    <Input
-                                      value={String(formFields()[field().name] ?? "")}
-                                      placeholder={
-                                        field().field_type === "number" ||
-                                        field().field_type === "integer"
-                                          ? "0"
-                                          : field().name
-                                      }
-                                      onChange={(val) =>
-                                        formFields.update((prev) => ({
-                                          ...prev,
-                                          [field().name]: val,
-                                        }))
-                                      }
-                                    />
-                                  }
-                                >
-                                  <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 4 }}>
-                                    <Switch
-                                      checked={Boolean(formFields()[field().name])}
-                                      label={field().title}
-                                      onChange={(checked) =>
-                                        formFields.update((prev) => ({
-                                          ...prev,
-                                          [field().name]: checked,
-                                        }))
-                                      }
-                                    />
-                                    <Text style={{ fontFamily: mono, fontSize: 13, color: colors.muted }}>
-                                      {Boolean(formFields()[field().name]) ? "true" : "false"}
-                                    </Text>
-                                  </View>
-                                </If>
-                              }
-                            >
-                              <SelectField
-                                value={String(formFields()[field().name] ?? "") || null}
-                                items={field().enum_values.map((v) => ({ value: v, title: v }))}
-                                placeholder={field().name}
-                                onChange={(val) =>
-                                  formFields.update((prev) => ({
-                                    ...prev,
-                                    [field().name]: val ?? "",
-                                  }))
-                                }
-                              />
-                            </If>
-                          </Field>
-                        )}
+
+                      <Each of={partitionedInputs().primary} key={(f) => f.name}>
+                        {(field) => renderTestInputField(field)}
                       </Each>
+
+                      <If when={partitionedInputs().defaulted.length > 0}>
+                        <View
+                          style={{
+                            borderRadius: corner.item,
+                            borderCurve: "continuous",
+                            borderWidth: 1,
+                            borderColor: cardEdge(),
+                            overflow: "hidden",
+                          }}
+                        >
+                          <View
+                            role="button"
+                            testID="wf-runner-defaults-toggle"
+                            accessibilityLabel={L("Default config parameters", "默认配置参数")}
+                            accessibilityState={{ expanded: defaultsExpanded() }}
+                            onPress={() => defaultsExpanded.update((v) => !v)}
+                            hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 6,
+                              paddingHorizontal: 10,
+                              paddingVertical: 8,
+                            }}
+                          >
+                            <Icon
+                              name={defaultsExpanded() ? "chevron-down" : "chevron"}
+                              size={13}
+                              tint={colors.faint}
+                            />
+                            <Text style={{ flex: 1, fontSize: 12.5, fontWeight: "500", color: colors.muted }}>
+                              {L(
+                                `Default config (${partitionedInputs().defaulted.length})`,
+                                `默认配置参数 (${partitionedInputs().defaulted.length})`,
+                              )}
+                            </Text>
+                          </View>
+                          <If when={defaultsExpanded()}>
+                            <View
+                              style={{
+                                padding: 10,
+                                gap: 10,
+                                borderTopWidth: 1,
+                                borderTopColor: cardEdge(),
+                                backgroundColor: colors.inset,
+                              }}
+                            >
+                              <Each of={partitionedInputs().defaulted} key={(f) => f.name}>
+                                {(field) => renderTestInputField(field)}
+                              </Each>
+                            </View>
+                          </If>
+                        </View>
+                      </If>
                     </View>
                   </If>
 
-                  <Field label={L("Session ID (optional)", "会话 ID（可选）")}>
-                    <Input
-                      value={sessionId()}
-                      placeholder={L("Auto-generated if empty", "留空将自动生成")}
-                      onChange={(val) => sessionId.set(val)}
-                    />
-                  </Field>
+                  {/* Collapsible Advanced Options (Session ID) */}
+                  <View style={{ gap: 8 }}>
+                    <View
+                      role="button"
+                      testID="wf-runner-advanced-toggle"
+                      accessibilityLabel={L("Advanced options", "高级选项")}
+                      accessibilityState={{ expanded: advancedOpen() }}
+                      onPress={() => advancedOpen.update((v) => !v)}
+                      hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                        paddingVertical: 4,
+                        paddingHorizontal: 4,
+                        borderRadius: corner.icon,
+                      }}
+                    >
+                      <Icon
+                        name={advancedOpen() ? "chevron-down" : "chevron"}
+                        size={13}
+                        tint={colors.faint}
+                      />
+                      <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.muted }}>
+                        {L("Advanced options", "高级选项")}
+                      </Text>
+                      <If when={Boolean(sessionId().trim())}>
+                        <Badge size="sm" variant="info" label={L("Session set", "已指定会话")} />
+                      </If>
+                    </View>
+                    <If when={advancedOpen()}>
+                      <Field label={L("Session ID (optional)", "会话 ID（可选）")}>
+                        <Input
+                          testID="wf-runner-session-id-input"
+                          value={sessionId()}
+                          placeholder={L("Auto-generated if empty", "留空将自动生成")}
+                          onChange={(val) => sessionId.set(val)}
+                        />
+                      </Field>
+                    </If>
+                  </View>
 
                   <View style={{ gap: 8 }}>
                     <View style={{ flexDirection: "row", gap: 8 }}>
@@ -1296,48 +1652,98 @@ export function WorkflowsPage() {
 
                   <If when={Boolean(liveDetail())}>
                     <Separator />
-                    <View style={{ gap: 14 }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                        <Text style={{ fontSize: 13, fontWeight: "600", color: colors.muted }}>
-                          {L("Live run", "实时运行")}
-                        </Text>
-                        <Badge
-                          label={
-                            liveDetail()!.run.status === "waiting_approval"
-                              ? L("waiting approval", "等待审批")
-                              : liveDetail()!.run.status === "running"
-                                ? L("running", "运行中")
-                                : liveDetail()!.run.status === "completed"
-                                  ? L("completed", "已完成")
-                                  : liveDetail()!.run.status === "failed"
-                                    ? L("failed", "失败")
-                                    : liveDetail()!.run.status === "rejected"
-                                      ? L("rejected", "已拒绝")
-                                      : liveDetail()!.run.status
-                          }
-                          variant={
-                            liveDetail()!.run.status === "waiting_approval"
-                              ? "warn"
-                              : liveDetail()!.run.status === "failed" ||
-                                  liveDetail()!.run.status === "rejected"
-                                ? "danger"
+                    <View style={{ gap: 12 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          <Text style={{ fontSize: 13, fontWeight: "600", color: colors.muted }}>
+                            {L("Live run", "实时运行")}
+                          </Text>
+                          <Badge
+                            label={
+                              liveDetail()!.run.status === "waiting_approval"
+                                ? L("waiting approval", "等待审批")
                                 : liveDetail()!.run.status === "running"
-                                  ? "info"
-                                  : "neutral"
-                          }
-                        />
+                                  ? L("running", "运行中")
+                                  : liveDetail()!.run.status === "completed"
+                                    ? L("completed", "已完成")
+                                    : liveDetail()!.run.status === "failed"
+                                      ? L("failed", "失败")
+                                      : liveDetail()!.run.status === "rejected"
+                                        ? L("rejected", "已拒绝")
+                                        : liveDetail()!.run.status === "cancelled"
+                                          ? L("cancelled", "已中止")
+                                          : liveDetail()!.run.status
+                            }
+                            variant={
+                              liveDetail()!.run.status === "waiting_approval"
+                                ? "warn"
+                                : liveDetail()!.run.status === "failed" ||
+                                    liveDetail()!.run.status === "rejected"
+                                  ? "danger"
+                                  : liveDetail()!.run.status === "running"
+                                    ? "info"
+                                    : "neutral"
+                            }
+                          />
+                        </View>
+
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          <If when={isLiveRunActive()}>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              icon="cancel"
+                              label={L("Cancel", "中止运行")}
+                              loading={cancelling()}
+                              testID="wf-live-cancel-btn"
+                              onPress={() => void handleCancelLiveRun()}
+                            />
+                          </If>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            icon="activity"
+                            label={L("Full detail", "查看完整详情")}
+                            testID="wf-live-open-detail-btn"
+                            onPress={() => void openRunDetail(liveDetail()!.run.trace_id)}
+                          />
+                        </View>
                       </View>
 
                       <Each of={liveDetail()!.approvals} key={(a) => a.approval_id}>
                         {(apr) => <ApprovalCard approval={apr()} />}
                       </Each>
 
-                      <StepTimeline compact steps={liveDetail()!.steps} />
-
-                      <MarkdownView
-                        markdown={liveOutput()}
-                        streaming={liveDetail()!.run.status === "running"}
-                      />
+                      <If
+                        when={showLiveOutputAboveSteps()}
+                        else={
+                          <>
+                            <StepTimeline compact steps={liveDetail()!.steps} />
+                            <MarkdownView
+                              markdown={liveOutput()}
+                              streaming={liveDetail()!.run.status === "running"}
+                            />
+                          </>
+                        }
+                      >
+                        <View testID="wf-live-output-section" style={{ gap: 6 }}>
+                          <Text style={{ fontSize: 12, fontWeight: "600", color: colors.faint }}>
+                            {L("Final output", "最终输出")}
+                          </Text>
+                          <MarkdownView
+                            markdown={liveOutput()}
+                            streaming={liveDetail()!.run.status === "running"}
+                          />
+                        </View>
+                        <If when={liveDetail()!.steps.length > 0}>
+                          <View style={{ gap: 6 }}>
+                            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.faint }}>
+                              {L("Steps", "执行步骤")}
+                            </Text>
+                            <StepTimeline compact steps={liveDetail()!.steps} />
+                          </View>
+                        </If>
+                      </If>
                     </View>
                   </If>
                 </View>

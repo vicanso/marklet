@@ -337,7 +337,7 @@ export function buildWorkflowTemplate(opts: {
     "    terminal: true",
     "",
     "  - id: skip",
-    "    type: llm",
+    "    type: end",
     "    terminal: true",
     "---",
     "",
@@ -607,17 +607,21 @@ export function buildLoopEvaluateSnippet(existingStepIds: string[]): {
  * Always produces immediately valid step(s) + prompt section(s) with zero broken targets.
  */
 export function createDefaultStep(
-  kind: "llm" | "tool" | "branch" | "workflow",
+  kind: "llm" | "tool" | "branch" | "workflow" | "end",
   existingSteps: StepDefinition[],
   tools: UnifiedToolInfo[],
   workflowNames: string[] = [],
+  anchorStepIndex?: number,
 ): {
   steps: StepDefinition[];
   prompts: Record<string, string>;
   selectId: string;
 } {
   const existingIds = existingSteps.map((s) => s.id);
-  const prevStep = existingSteps[existingSteps.length - 1];
+  const prevStep =
+    anchorStepIndex !== undefined && anchorStepIndex >= 0 && anchorStepIndex < existingSteps.length
+      ? existingSteps[anchorStepIndex]
+      : existingSteps[existingSteps.length - 1];
 
   if (kind === "workflow") {
     const id = createUniqueStepId("call_subworkflow", existingIds);
@@ -676,6 +680,21 @@ export function createDefaultStep(
         },
       ],
       prompts: {},
+      selectId: id,
+    };
+  }
+
+  if (kind === "end") {
+    const id = createUniqueStepId("end_step", existingIds);
+    return {
+      steps: [
+        {
+          id,
+          type: "end",
+          terminal: true,
+        },
+      ],
+      prompts: { [id]: "当前无需继续处理，流程结束。" },
       selectId: id,
     };
   }

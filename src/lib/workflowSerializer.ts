@@ -3,6 +3,7 @@ import type {
   ParsedWorkflow,
   SecretInfo,
   StepDefinition,
+  WorkflowTokenBudget,
 } from "../store/types";
 
 export interface WorkflowScheduleModel {
@@ -31,6 +32,7 @@ export interface EditableWorkflowDoc {
   max_depth?: number;
   max_context_chars?: number;
   schedule: WorkflowScheduleModel | null;
+  token_budget: WorkflowTokenBudget | null;
   input_schema: Record<string, unknown> | null;
   steps: StepDefinition[];
   prompts: Record<string, string>;
@@ -240,6 +242,23 @@ export function parsedToEditableDoc(
     };
   }
 
+  let tokenBudget: WorkflowTokenBudget | null = null;
+  if (parsed.token_budget) {
+    tokenBudget = {
+      enabled: parsed.token_budget.enabled !== false,
+      window: (parsed.token_budget.window || "1h").trim() || "1h",
+      max_tokens:
+        typeof parsed.token_budget.max_tokens === "number" && parsed.token_budget.max_tokens > 0
+          ? parsed.token_budget.max_tokens
+          : null,
+      max_run_tokens:
+        typeof parsed.token_budget.max_run_tokens === "number" &&
+        parsed.token_budget.max_run_tokens > 0
+          ? parsed.token_budget.max_run_tokens
+          : null,
+    };
+  }
+
   const inputSchema =
     parsed.input_schema &&
     typeof parsed.input_schema === "object" &&
@@ -288,6 +307,7 @@ export function parsedToEditableDoc(
     max_context_chars:
       typeof parsed.max_context_chars === "number" ? parsed.max_context_chars : undefined,
     schedule,
+    token_budget: tokenBudget,
     input_schema: inputSchema,
     steps,
     prompts,
@@ -298,7 +318,9 @@ function serializeStringMapYaml(
   fieldName: string,
   map: Record<string, string> | undefined,
 ): string[] {
-  const entries = Object.entries(map ?? {}).filter(([k]) => k.length > 0);
+  const entries = Object.entries(map ?? {}).filter(
+    ([k, v]) => k.length > 0 || (fieldName === "cases" && v.trim().length > 0),
+  );
   if (entries.length === 0) {
     return [`    ${fieldName}: {}`];
   }
@@ -359,6 +381,29 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
       fm.push(`  enabled: ${doc.schedule.enabled ? "true" : "false"}`);
       if (hasInput && doc.schedule.input) {
         fm.push(...serializeYamlKeyValue("  ", 2, "input", doc.schedule.input));
+      }
+    }
+  }
+
+  if (doc.token_budget) {
+    const maxWin =
+      typeof doc.token_budget.max_tokens === "number" && doc.token_budget.max_tokens > 0
+        ? Math.round(doc.token_budget.max_tokens)
+        : null;
+    const maxRun =
+      typeof doc.token_budget.max_run_tokens === "number" && doc.token_budget.max_run_tokens > 0
+        ? Math.round(doc.token_budget.max_run_tokens)
+        : null;
+    if (maxWin !== null || maxRun !== null) {
+      fm.push("token_budget:");
+      fm.push(`  enabled: ${doc.token_budget.enabled !== false ? "true" : "false"}`);
+      const winExpr = (doc.token_budget.window || "1h").trim() || "1h";
+      fm.push(`  window: ${formatYamlScalar(winExpr)}`);
+      if (maxWin !== null) {
+        fm.push(`  max_tokens: ${maxWin}`);
+      }
+      if (maxRun !== null) {
+        fm.push(`  max_run_tokens: ${maxRun}`);
       }
     }
   }
@@ -467,9 +512,10 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
   const emitted = new Set<string>();
 
   for (const step of doc.steps) {
-    if (step.type !== "llm") continue;
-    emitted.add(step.id);
+    if (step.type !== "llm" && step.type !== "end") continue;
     const body = (doc.prompts[step.id] ?? "").trim();
+    if (step.type === "end" && !body) continue;
+    emitted.add(step.id);
     bodyBlocks.push(`## ${step.id}\n${body}`);
   }
 
@@ -617,6 +663,49 @@ export function extractOutputSchemaFields(schema: unknown): string[] {
   const props = (schema as Record<string, unknown>).properties;
   if (!props || typeof props !== "object" || Array.isArray(props)) return [];
   return Object.keys(props as Record<string, unknown>);
+}
+
+/** Collect all unique keys written by `set_state` across workflow steps (upstream-first order). */
+export function collectStateKeys(steps: StepDefinition[], focusIndex?: number): string[] {
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  const addFrom = (step: StepDefinition) => {
+    if (!step.set_state || typeof step.set_state !== "object") return;
+    for (const k of Object.keys(step.set_state)) {
+      const trimmed = k.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        keys.push(trimmed);
+      }
+    }
+  };
+  const limit =
+    typeof focusIndex === "number" && focusIndex >= 0
+      ? Math.min(focusIndex, steps.length)
+      : steps.length;
+  for (let i = 0; i < limit; i += 1) {
+    addFrom(steps[i]);
+  }
+  for (let i = limit; i < steps.length; i += 1) {
+    addFrom(steps[i]);
+  }
+  return keys;
+}
+
+/** Build a compact summary of distinct branch target step IDs for collapsed pipeline rows. */
+export function summarizeBranchTargets(cases: Record<string, string> | undefined): string {
+  const targets: string[] = [];
+  const seen = new Set<string>();
+  for (const target of Object.values(cases ?? {})) {
+    const t = target.trim();
+    if (t && !seen.has(t)) {
+      seen.add(t);
+      targets.push(t);
+    }
+  }
+  if (targets.length === 0) return "";
+  if (targets.length <= 3) return targets.join(", ");
+  return `${targets.slice(0, 3).join(", ")} +${targets.length - 3}`;
 }
 
 /** Extract secret env variable key referenced by a model's `api_key` (e.g. `${DEEPSEEK_API_KEY}`). */

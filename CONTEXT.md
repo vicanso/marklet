@@ -39,3 +39,15 @@ _Avoid_: Cursor file, Dedup cache, Offset
 **Approval Gate**:
 A human review pause required before a Workflow executes a side-effecting action such as sending messages or modifying external systems.
 _Avoid_: Confirmation popup, Manual pause, Review step
+
+**TypeScript Tool**:
+A `type: ts` tool declared in `tools.yaml` exposing `export default async function (input, ctx)` with JSON Schema argument validation, optional Approval Gate, and structured JSON return values.
+_Avoid_: Inline JS hook, Arbitrary script step
+
+**Sandbox Runtime**:
+The default pure-computation `runtime: sandbox` mode for a TypeScript Tool, executing stripped TypeScript inside embedded QuickJS with `ctx.hash` / `ctx.log`, hard memory and timeout limits, and zero filesystem, network, or subprocess access.
+_Avoid_: Node worker, Unsafe eval
+
+**Host Runtime**:
+The `runtime: host` mode for a TypeScript Tool that spawns an external native TypeScript process (`bun` first, `node >= 22.6` fallback, overridable via `MARKLET_TS_RUNTIME`) with full local APIs and explicit `env:` secret injection and output redaction.
+_Avoid_: Unrestricted shell environment, Browser bridge

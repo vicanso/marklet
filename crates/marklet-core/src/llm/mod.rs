@@ -92,6 +92,7 @@ impl TokenUsage {
 pub struct LlmCompletionRequest {
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<UnifiedToolInfo>,
+    pub disable_tool_calls: bool,
     pub output_schema: Option<Value>,
     pub response_format_mode: Option<ResponseFormatChoice>,
     pub temperature: f32,
@@ -144,6 +145,7 @@ pub fn build_provider(
     match model.provider {
         ModelProviderKind::Mock => Ok(Box::new(mock::MockSmartProvider::new(model.clone()))),
         ModelProviderKind::OpenAiCompatible
+        | ModelProviderKind::OpenAiResponses
         | ModelProviderKind::Anthropic
         | ModelProviderKind::Gemini => Ok(Box::new(genai_adapter::GenAiProvider::new(
             model.clone(),
@@ -158,6 +160,7 @@ pub async fn complete_with_structured_fallback(
     model: &ModelConfig,
     base_messages: Vec<ChatMessage>,
     tools: Vec<UnifiedToolInfo>,
+    disable_tool_calls: bool,
     output_schema: Option<&Value>,
     temperature: f32,
     stream_tx: Option<mpsc::UnboundedSender<String>>,
@@ -167,6 +170,7 @@ pub async fn complete_with_structured_fallback(
             .complete(LlmCompletionRequest {
                 messages: base_messages,
                 tools,
+                disable_tool_calls,
                 output_schema: None,
                 response_format_mode: None,
                 temperature,
@@ -197,6 +201,7 @@ pub async fn complete_with_structured_fallback(
         .complete(LlmCompletionRequest {
             messages: messages.clone(),
             tools: tools.clone(),
+            disable_tool_calls,
             output_schema: Some(schema.clone()),
             response_format_mode: Some(initial_mode),
             temperature,
@@ -217,6 +222,7 @@ pub async fn complete_with_structured_fallback(
                 .complete(LlmCompletionRequest {
                     messages: downgraded_msgs.clone(),
                     tools: tools.clone(),
+                    disable_tool_calls,
                     output_schema: Some(schema.clone()),
                     response_format_mode: Some(ResponseFormatChoice::JsonObject),
                     temperature,
@@ -255,6 +261,7 @@ pub async fn complete_with_structured_fallback(
             .complete(LlmCompletionRequest {
                 messages: retry_msgs,
                 tools,
+                disable_tool_calls,
                 output_schema: Some(schema.clone()),
                 response_format_mode: Some(retry_mode),
                 temperature,

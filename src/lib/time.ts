@@ -50,3 +50,24 @@ export function formatDuration(ms: number): string {
   const secs = Math.floor(totalSec % 60);
   return `${mins}m ${String(secs).padStart(2, "0")}s`;
 }
+
+/** Format upcoming schedule trigger time relative to now, or localized fallback. */
+export function formatUpcoming(iso?: string | null, enabled = true): string {
+  if (!enabled) return L("Paused", "已暂停");
+  if (!iso) return L("Off", "未启用");
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const diffSec = Math.round((ms - Date.now()) / 1000);
+  if (diffSec <= 0) return L("Due now", "即将触发");
+  if (diffSec < 60) return L(`in ${diffSec}s`, `${diffSec} 秒后`);
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return L(`in ${mins}m`, `${mins} 分钟后`);
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return L(`in ${hours}h ${mins % 60}m`, `${hours} 小时 ${mins % 60} 分钟后`);
+  const d = new Date(ms);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${mi}`;
+}

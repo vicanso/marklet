@@ -9,18 +9,22 @@ import {
   cancelRun,
   closeRunDetail,
   getSelectedDetail,
+  getSessionHideEmpty,
   getSessions,
   getSessionSearchQuery,
+  getSessionSourceFilter,
   getSessionStatusFilter,
   getStreamingText,
   isRunDetailOpen,
   isSidebarOpen,
   openRunDetail,
+  openWorkflowEditor,
   refreshSessions,
   setNewRunModalOpen,
   setSessionFilters,
   setSidebarOpen,
   startWorkflowRun,
+  triggerScheduledJob,
 } from "../store/appStore";
 import type { ApprovalRequestRecord, RunRecord, RunStatus, SessionSummary } from "../store/types";
 import {
@@ -51,6 +55,7 @@ import {
   SectionLabel,
   Segmented,
   Separator,
+  Switch,
 } from "../ui";
 
 function statusToIndicator(status: RunStatus): IndicatorStatus {
@@ -110,17 +115,53 @@ function formatClock(iso?: string | null): string {
   return iso.slice(idx + 1, idx + 6);
 }
 
+const IGNORED_HEADLINE_KEYS = new Set([
+  "group",
+  "groups",
+  "webhook_url",
+  "webhook",
+  "trigger",
+  "triggers",
+  "max_age_minutes",
+  "max_age",
+  "channel",
+  "bot_name",
+  "api_url",
+  "base_url",
+  "timeout_ms",
+  "cwd",
+]);
+
+function formatCompactTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 10_000) return `${(n / 1000).toFixed(1)}K`;
+  return n.toLocaleString("en-US");
+}
+
 function runHeadline(run: RunRecord): string {
   const input = run.input_json;
   if (input && typeof input === "object" && !Array.isArray(input)) {
     const obj = input as Record<string, unknown>;
-    const preferred = obj.question ?? obj.symptom ?? obj.prompt ?? obj.query;
+    const preferred =
+      obj.question ??
+      obj.symptom ??
+      obj.prompt ??
+      obj.query ??
+      obj.message ??
+      obj.topic ??
+      obj.title ??
+      obj.task;
     if (typeof preferred === "string" && preferred.trim()) {
       return preferred.trim();
     }
-    for (const val of Object.values(obj)) {
-      if (typeof val === "string" && val.trim()) {
-        return val.trim();
+    for (const [key, val] of Object.entries(obj)) {
+      if (IGNORED_HEADLINE_KEYS.has(key.toLowerCase())) continue;
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (trimmed && !/^https?:\/\//i.test(trimmed)) {
+          return trimmed;
+        }
       }
     }
   }
@@ -306,6 +347,8 @@ export function SessionsPage() {
     !getOnboardingDismissed() &&
     getSessions().length === 0 &&
     getSessionStatusFilter() === "all" &&
+    getSessionSourceFilter() === "all" &&
+    !getSessionHideEmpty() &&
     !getSessionSearchQuery().trim();
 
   const handleRerun = async () => {
@@ -313,14 +356,20 @@ export function SessionsPage() {
     if (!d || rerunning()) return;
     rerunning.set(true);
     try {
-      await startWorkflowRun({
-        workspaceId: d.run.workspace_id,
-        workflowName: d.run.workflow_name,
-        input: (d.run.input_json as Record<string, unknown>) ?? {},
-        sessionId: d.run.session_id,
-        source: "studio",
-        switchToSessions: true,
-      });
+      if (d.run.workflow_name.startsWith("job:")) {
+        await triggerScheduledJob(d.run.workspace_id, d.run.workflow_name.slice(4), {
+          openDetail: true,
+        });
+      } else {
+        await startWorkflowRun({
+          workspaceId: d.run.workspace_id,
+          workflowName: d.run.workflow_name,
+          input: (d.run.input_json as Record<string, unknown>) ?? {},
+          sessionId: d.run.session_id,
+          source: "studio",
+          switchToSessions: true,
+        });
+      }
     } catch (err) {
       pushToast({
         title: L("Failed to re-run workflow", "重新运行工作流失败"),
@@ -376,6 +425,39 @@ export function SessionsPage() {
 
             <Scroll style={{ flex: 1 }}>
               <Column gap={compact() ? 16 : 24}>
+                <View
+                  testID="sessions-secondary-filters"
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 12,
+                  }}
+                >
+                  <Segmented
+                    size="small"
+                    value={getSessionSourceFilter() as "all" | "manual" | "schedule"}
+                    options={[
+                      { value: "all", label: L("All sources", "全部来源"), testID: "sessions-source-all" },
+                      { value: "manual", label: L("Manual", "手动"), testID: "sessions-source-manual" },
+                      { value: "schedule", label: L("Scheduled", "定时"), testID: "sessions-source-schedule" },
+                    ]}
+                    onChange={(src) => void setSessionFilters({ source: src })}
+                  />
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                      {L("Hide empty ticks", "过滤空巡检")}
+                    </Text>
+                    <Switch
+                      testID="sessions-hide-empty-switch"
+                      label={L("Hide empty scheduled runs", "过滤 0 Token 空巡检记录")}
+                      checked={getSessionHideEmpty()}
+                      onChange={(checked) => void setSessionFilters({ hideEmpty: checked })}
+                    />
+                  </View>
+                </View>
+
                 <If
                   when={getSessions().length > 0}
                   else={
@@ -456,6 +538,13 @@ export function SessionsPage() {
                                   </Text>
                                 </View>
                                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                                  <If when={(sess().total_tokens?.total_tokens ?? 0) > 0}>
+                                    <Badge
+                                      size="sm"
+                                      variant="neutral"
+                                      label={`${formatCompactTokens(sess().total_tokens.total_tokens)} tok`}
+                                    />
+                                  </If>
                                   <Badge size="sm" variant="neutral" label={localizeRunSource(sess().source)} />
                                   <If when={sess().run_count > 1}>
                                     <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
@@ -496,6 +585,16 @@ export function SessionsPage() {
                 loading={cancelling()}
                 testID="cancel-run-btn"
                 onPress={() => void handleCancelRun()}
+              />
+            </If>
+            <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
+              <Button
+                variant="ghost"
+                size="sm"
+                icon="edit"
+                label={L("Edit workflow", "编辑工作流")}
+                testID="run-detail-edit-workflow-btn"
+                onPress={() => void openWorkflowEditor(detail()!.run.workflow_name)}
               />
             </If>
             <Button

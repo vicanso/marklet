@@ -12,6 +12,7 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use futures::stream::Stream;
 use marklet_core::config::models::ModelConfig;
+use marklet_core::config::schedules::{ManagedServiceConfig, ScheduledJobConfig};
 use marklet_core::config::tools::{McpServerConfig, ToolConfig};
 use marklet_core::engine::approval::ApprovalDecision;
 use marklet_core::engine::events::RunEvent;
@@ -22,7 +23,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use tower_http::cors::CorsLayer;
 
-use crate::{DaemonState, ModelsOverview, StartRunRequest, ToolsOverview};
+use crate::{DaemonState, ModelsOverview, ScheduledJobsOverview, StartRunRequest, ToolsOverview};
 
 pub fn router(state: Arc<DaemonState>) -> Router {
     Router::new()
@@ -43,6 +44,10 @@ pub fn router(state: Arc<DaemonState>) -> Router {
             get(get_workflow)
                 .put(save_workflow)
                 .delete(delete_workflow_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/workflows/{name}/schedule/toggle",
+            post(toggle_workflow_schedule_route),
         )
         .route(
             "/api/v1/workspaces/{id}/tools",
@@ -100,6 +105,54 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/runs/{trace_id}/cancel", post(cancel_run_route))
         .route("/api/v1/stats", get(get_stats_route))
         .route("/api/v1/schedules", get(list_schedules_route))
+        .route(
+            "/api/v1/workspaces/{id}/scheduled-jobs",
+            get(get_scheduled_jobs).put(save_scheduled_jobs),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/scheduled-jobs/item",
+            post(upsert_scheduled_job_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/scheduled-jobs/item/{job_id}",
+            delete(delete_scheduled_job_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/scheduled-jobs/item/{job_id}/toggle",
+            post(toggle_scheduled_job_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/scheduled-jobs/item/{job_id}/run",
+            post(run_scheduled_job_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/services",
+            get(list_services_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/services/item",
+            post(upsert_service_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/services/item/{service_id}",
+            delete(delete_service_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/services/item/{service_id}/toggle",
+            post(toggle_service_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/services/item/{service_id}/start",
+            post(start_service_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/services/item/{service_id}/stop",
+            post(stop_service_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/services/item/{service_id}/restart",
+            post(restart_service_route),
+        )
         .route("/api/v1/approvals", get(list_approvals))
         .route("/api/v1/approvals/{approval_id}/decide", post(decide_approval))
         .layer(CorsLayer::permissive())
@@ -278,6 +331,30 @@ async fn delete_workflow_route(
 }
 
 #[derive(Deserialize)]
+struct ToggleWorkflowScheduleBody {
+    enabled: bool,
+}
+
+async fn toggle_workflow_schedule_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name)): Path<(String, String)>,
+    Json(body): Json<ToggleWorkflowScheduleBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let workflow = state
+        .toggle_workflow_schedule(&id, &name, body.enabled)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    let schedules = state
+        .list_schedules(Some(&id))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({
+        "workflow": workflow,
+        "schedules": schedules
+    })))
+}
+
+#[derive(Deserialize)]
 struct CreateWorkflowBody {
     name: String,
     content: Option<String>,
@@ -439,9 +516,13 @@ async fn reconnect_mcp(
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     let servers = rt.registry.mcp_statuses().await;
     let _ = state.events_tx.send(RunEvent::McpStatusChanged {
-        workspace_id: id,
+        workspace_id: id.clone(),
         servers: servers.clone(),
     });
+    let _ = state.events_tx.send(RunEvent::WorkspaceChanged {
+        workspace_id: id.clone(),
+    });
+    state.maybe_spawn_mcp_reconnect(&id, rt.clone()).await;
     Ok(Json(json!({
         "server": status,
         "mcp_servers": servers,
@@ -615,10 +696,30 @@ async fn delete_secret(
     Ok(Json(json!({ "key": key, "deleted": true })))
 }
 
+fn deserialize_query_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    let Some(s) = raw else {
+        return Ok(false);
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" | "" => Ok(false),
+        other => Err(serde::de::Error::custom(format!(
+            "invalid boolean query param `{other}`"
+        ))),
+    }
+}
+
 #[derive(Deserialize)]
 struct SessionsQuery {
     workspace_id: Option<String>,
     status: Option<String>,
+    source: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_query_bool")]
+    hide_empty: bool,
     q: Option<String>,
     limit: Option<usize>,
 }
@@ -629,9 +730,11 @@ async fn list_sessions(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let sessions = state
         .store
-        .list_session_summaries(
+        .list_session_summaries_filtered(
             q.workspace_id.as_deref(),
             q.status.as_deref(),
+            q.source.as_deref(),
+            q.hide_empty,
             q.q.as_deref(),
             q.limit.unwrap_or(100),
         )
@@ -639,9 +742,11 @@ async fn list_sessions(
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let runs = state
         .store
-        .list_runs(
+        .list_runs_filtered(
             q.workspace_id.as_deref(),
             q.status.as_deref(),
+            q.source.as_deref(),
+            q.hide_empty,
             q.q.as_deref(),
             q.limit.unwrap_or(100),
         )
@@ -732,6 +837,183 @@ async fn list_schedules_route(
     Ok(Json(json!({ "schedules": schedules })))
 }
 
+async fn get_scheduled_jobs(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .get_scheduled_jobs_overview(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(overview))
+}
+
+#[derive(Deserialize)]
+struct SaveSchedulesYamlBody {
+    raw_yaml: String,
+}
+
+async fn save_scheduled_jobs(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SaveSchedulesYamlBody>,
+) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .save_schedules_yaml(&id, &body.raw_yaml)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+#[derive(Deserialize)]
+struct UpsertScheduledJobBody {
+    #[serde(default)]
+    original_id: Option<String>,
+    job: ScheduledJobConfig,
+}
+
+async fn upsert_scheduled_job_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertScheduledJobBody>,
+) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .upsert_scheduled_job(&id, body.original_id.as_deref(), body.job)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+async fn delete_scheduled_job_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, job_id)): Path<(String, String)>,
+) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .delete_scheduled_job(&id, &job_id)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+#[derive(Deserialize)]
+struct ToggleScheduledJobBody {
+    enabled: bool,
+}
+
+async fn toggle_scheduled_job_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, job_id)): Path<(String, String)>,
+    Json(body): Json<ToggleScheduledJobBody>,
+) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .toggle_scheduled_job(&id, &job_id, body.enabled)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+async fn run_scheduled_job_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, job_id)): Path<(String, String)>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let run = state
+        .start_scheduled_job_run(&id, &job_id, "studio")
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "run": run }))))
+}
+
+async fn list_services_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let services = state
+        .list_managed_services(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({ "services": services })))
+}
+
+#[derive(Deserialize)]
+struct UpsertServiceBody {
+    #[serde(default)]
+    original_id: Option<String>,
+    service: ManagedServiceConfig,
+}
+
+async fn upsert_service_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertServiceBody>,
+) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .upsert_managed_service(&id, body.original_id.as_deref(), body.service)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+async fn delete_service_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, service_id)): Path<(String, String)>,
+) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .delete_managed_service(&id, &service_id)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+#[derive(Deserialize)]
+struct ToggleServiceBody {
+    enabled: bool,
+}
+
+async fn toggle_service_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, service_id)): Path<(String, String)>,
+    Json(body): Json<ToggleServiceBody>,
+) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .toggle_managed_service(&id, &service_id, body.enabled)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+async fn start_service_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, service_id)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let status = state
+        .start_managed_service(&id, &service_id)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "status": status })))
+}
+
+async fn stop_service_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, service_id)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let status = state
+        .stop_managed_service(&id, &service_id)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "status": status })))
+}
+
+async fn restart_service_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, service_id)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let status = state
+        .restart_managed_service(&id, &service_id)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "status": status })))
+}
+
 #[derive(Deserialize)]
 struct RunQuery {
     #[serde(default)]
@@ -775,7 +1057,9 @@ async fn start_run(
                 | RunEvent::StepFinished { trace_id: t, .. } => t == &trace_id,
                 RunEvent::ApprovalRequested { approval }
                 | RunEvent::ApprovalResolved { approval } => approval.trace_id == trace_id,
-                RunEvent::McpStatusChanged { .. } | RunEvent::WorkspaceChanged { .. } => false,
+                RunEvent::McpStatusChanged { .. }
+                | RunEvent::WorkspaceChanged { .. }
+                | RunEvent::ServiceStatusChanged { .. } => false,
             };
             if !matches {
                 return None;

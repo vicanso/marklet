@@ -8,6 +8,10 @@ use serde_json::Value;
 use super::schedule::{parse_schedule, NormalizedSchedule, WorkflowScheduleInput};
 use super::template::extract_input_fields_from_str;
 
+pub const END_TARGET_ID: &str = "__end__";
+pub const BRANCH_EMPTY_CASE: &str = "__empty__";
+pub const BRANCH_NON_EMPTY_CASE: &str = "__non_empty__";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepType {
@@ -15,6 +19,7 @@ pub enum StepType {
     Llm,
     Branch,
     Workflow,
+    End,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,9 +86,117 @@ pub struct WorkflowFrontmatter {
     #[serde(default)]
     pub schedule: Option<WorkflowScheduleInput>,
     #[serde(default)]
+    pub token_budget: Option<WorkflowTokenBudgetInput>,
+    #[serde(default)]
     pub input_schema: Option<Value>,
     #[serde(default)]
     pub steps: Vec<StepDefinition>,
+}
+
+fn default_token_budget_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowTokenBudgetInput {
+    #[serde(default = "default_token_budget_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub window: Option<String>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_run_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NormalizedTokenBudget {
+    pub enabled: bool,
+    pub window: String,
+    pub window_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_run_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenBudgetStatus {
+    pub enabled: bool,
+    pub window: String,
+    pub window_secs: u64,
+    pub used_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_run_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization_pct: Option<u8>,
+    pub exceeded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+}
+
+/// Parses and validates workflow `token_budget` window and token caps.
+pub fn parse_token_budget(spec: &WorkflowTokenBudgetInput) -> Result<NormalizedTokenBudget, String> {
+    if matches!(spec.max_tokens, Some(0)) {
+        return Err("token_budget.max_tokens must be greater than 0".to_string());
+    }
+    if matches!(spec.max_run_tokens, Some(0)) {
+        return Err("token_budget.max_run_tokens must be greater than 0".to_string());
+    }
+    if spec.max_tokens.is_none() && spec.max_run_tokens.is_none() {
+        return Err("token_budget must specify max_tokens and/or max_run_tokens".to_string());
+    }
+
+    let raw_window = spec
+        .window
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1h");
+    let lower = raw_window.to_ascii_lowercase();
+    let (num_str, mult) = if let Some(s) = lower.strip_suffix('s') {
+        (s.trim(), 1u64)
+    } else if let Some(s) = lower.strip_suffix('m') {
+        (s.trim(), 60u64)
+    } else if let Some(s) = lower.strip_suffix('h') {
+        (s.trim(), 3600u64)
+    } else if let Some(s) = lower.strip_suffix('d') {
+        (s.trim(), 86_400u64)
+    } else {
+        return Err(format!(
+            "invalid token_budget.window `{raw_window}` (expected `<N>s`, `<N>m`, `<N>h`, or `<N>d`)"
+        ));
+    };
+
+    let val = num_str.parse::<u64>().map_err(|_| {
+        format!("invalid token_budget.window `{raw_window}` (expected positive integer duration)")
+    })?;
+    let window_secs = val
+        .checked_mul(mult)
+        .ok_or_else(|| format!("token_budget.window `{raw_window}` overflows"))?;
+
+    if window_secs < 60 {
+        return Err(format!(
+            "token_budget.window `{raw_window}` is too short (minimum is 1m / 60s)"
+        ));
+    }
+    if window_secs > 365 * 86_400 {
+        return Err(format!(
+            "token_budget.window `{raw_window}` exceeds maximum allowed 365d"
+        ));
+    }
+
+    Ok(NormalizedTokenBudget {
+        enabled: spec.enabled,
+        window: raw_window.to_string(),
+        window_secs,
+        max_tokens: spec.max_tokens,
+        max_run_tokens: spec.max_run_tokens,
+    })
 }
 
 fn default_max_tool_steps() -> usize {
@@ -124,6 +237,10 @@ pub struct ParsedWorkflow {
     pub schedule: Option<NormalizedSchedule>,
     #[serde(default)]
     pub schedule_error: Option<String>,
+    #[serde(default)]
+    pub token_budget: Option<NormalizedTokenBudget>,
+    #[serde(default)]
+    pub token_budget_error: Option<String>,
     pub input_schema: Option<Value>,
     pub steps: Vec<StepDefinition>,
     pub prompts: BTreeMap<String, PromptSection>,
@@ -270,6 +387,14 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         },
     };
 
+    let (token_budget, token_budget_error) = match fm.token_budget {
+        None => (None, None),
+        Some(spec) => match parse_token_budget(&spec) {
+            Ok(b) => (Some(b), None),
+            Err(e) => (None, Some(e)),
+        },
+    };
+
     Ok(ParsedWorkflow {
         name: fm.name,
         description: fm.description,
@@ -280,6 +405,8 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         max_context_chars: fm.max_context_chars,
         schedule,
         schedule_error,
+        token_budget,
+        token_budget_error,
         input_schema: fm.input_schema,
         steps: fm.steps,
         prompts,
@@ -287,6 +414,37 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         frontmatter_end_line: fm_end_idx as u32,
         step_lines,
     })
+}
+
+fn is_offline_configured_mcp_server(
+    server_prefix: &str,
+    registered_tools: &HashSet<String>,
+    configured_mcp_servers: Option<&HashSet<String>>,
+) -> bool {
+    let Some(servers) = configured_mcp_servers else {
+        return false;
+    };
+    if !servers.contains(server_prefix) {
+        return false;
+    }
+    let dotted = format!("{server_prefix}.");
+    !registered_tools.iter().any(|reg| reg.starts_with(&dotted))
+}
+
+fn mcp_unavailable_diag(
+    line: u32,
+    step_id: &str,
+    server_prefix: &str,
+    tool_ref: &str,
+) -> WorkflowDiagnostic {
+    diag(
+        line,
+        DiagnosticSeverity::Warning,
+        "MCP_SERVER_UNAVAILABLE",
+        format!(
+            "Step `{step_id}` references MCP server `{server_prefix}` (`{tool_ref}`), which currently has no loaded tools (check MCP server status or reconnect)"
+        ),
+    )
 }
 
 pub fn validate_workflow(
@@ -302,6 +460,22 @@ pub fn validate_workflow_with_workflows(
     registered_tools: Option<&HashSet<String>>,
     registered_models: Option<&HashSet<String>>,
     available_workflows: Option<&HashSet<String>>,
+) -> Vec<WorkflowDiagnostic> {
+    validate_workflow_with_context(
+        wf,
+        registered_tools,
+        registered_models,
+        available_workflows,
+        None,
+    )
+}
+
+pub fn validate_workflow_with_context(
+    wf: &ParsedWorkflow,
+    registered_tools: Option<&HashSet<String>>,
+    registered_models: Option<&HashSet<String>>,
+    available_workflows: Option<&HashSet<String>>,
+    configured_mcp_servers: Option<&HashSet<String>>,
 ) -> Vec<WorkflowDiagnostic> {
     let mut diags = Vec::new();
 
@@ -324,6 +498,15 @@ pub fn validate_workflow_with_workflows(
             DiagnosticSeverity::Error,
             "INVALID_SCHEDULE",
             format!("Invalid workflow `schedule`: {err}"),
+        ));
+    }
+
+    if let Some(err) = &wf.token_budget_error {
+        diags.push(diag(
+            2,
+            DiagnosticSeverity::Error,
+            "INVALID_TOKEN_BUDGET",
+            format!("Invalid workflow `token_budget`: {err}"),
         ));
     }
 
@@ -362,26 +545,39 @@ pub fn validate_workflow_with_workflows(
     let mut step_index: HashMap<String, usize> = HashMap::new();
     for (idx, step) in wf.steps.iter().enumerate() {
         let line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
-        if step.id.trim().is_empty() {
+        let trimmed_id = step.id.trim();
+        if trimmed_id.is_empty() {
             diags.push(diag(line, DiagnosticSeverity::Error, "EMPTY_STEP_ID", "Step `id` cannot be empty"));
-        } else if step_index.insert(step.id.clone(), idx).is_some() {
-            diags.push(diag(
-                line,
-                DiagnosticSeverity::Error,
-                "DUPLICATE_STEP_ID",
-                format!("Duplicate step id `{}`", step.id),
-            ));
+        } else {
+            if trimmed_id == "prev" || trimmed_id == END_TARGET_ID {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Warning,
+                    "RESERVED_STEP_ID",
+                    format!(
+                        "Step id `{trimmed_id}` shadows a built-in workflow identifier"
+                    ),
+                ));
+            }
+            if step_index.insert(step.id.clone(), idx).is_some() {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Error,
+                    "DUPLICATE_STEP_ID",
+                    format!("Duplicate step id `{}`", step.id),
+                ));
+            }
         }
     }
 
-    let mut llm_step_ids = HashSet::new();
+    let mut prompt_step_ids = HashSet::new();
     let mut branch_targets = HashSet::new();
 
     for step in &wf.steps {
         let line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
 
         if let Some(next_id) = &step.next {
-            if !step_index.contains_key(next_id) {
+            if next_id != END_TARGET_ID && !step_index.contains_key(next_id) {
                 diags.push(diag(
                     line,
                     DiagnosticSeverity::Error,
@@ -409,18 +605,20 @@ pub fn validate_workflow_with_workflows(
                     format!("Step `{}` specifies `on_limit` without `max_visits`", step.id),
                 ));
             }
-            if !step_index.contains_key(limit_target) {
-                diags.push(diag(
-                    line,
-                    DiagnosticSeverity::Error,
-                    "UNKNOWN_ON_LIMIT_TARGET",
-                    format!(
-                        "Step `{}` `on_limit` targets missing step `{limit_target}`",
-                        step.id
-                    ),
-                ));
-            } else {
-                branch_targets.insert(limit_target.clone());
+            if limit_target != END_TARGET_ID {
+                if !step_index.contains_key(limit_target) {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "UNKNOWN_ON_LIMIT_TARGET",
+                        format!(
+                            "Step `{}` `on_limit` targets missing step `{limit_target}`",
+                            step.id
+                        ),
+                    ));
+                } else {
+                    branch_targets.insert(limit_target.clone());
+                }
             }
         }
 
@@ -449,19 +647,37 @@ pub fn validate_workflow_with_workflows(
                     Some(tool_name) => {
                         if let Some(tools) = registered_tools {
                             if !tools.contains(tool_name) {
-                                diags.push(diag(
-                                    line,
-                                    DiagnosticSeverity::Error,
-                                    "UNKNOWN_TOOL",
-                                    format!("Step `{}` references unregistered tool `{tool_name}`", step.id),
-                                ));
+                                if let Some((prefix, _)) = tool_name
+                                    .split_once('.')
+                                    .filter(|(p, _)| {
+                                        is_offline_configured_mcp_server(
+                                            p,
+                                            tools,
+                                            configured_mcp_servers,
+                                        )
+                                    })
+                                {
+                                    diags.push(mcp_unavailable_diag(
+                                        line,
+                                        &step.id,
+                                        prefix,
+                                        tool_name,
+                                    ));
+                                } else {
+                                    diags.push(diag(
+                                        line,
+                                        DiagnosticSeverity::Error,
+                                        "UNKNOWN_TOOL",
+                                        format!("Step `{}` references unregistered tool `{tool_name}`", step.id),
+                                    ));
+                                }
                             }
                         }
                     }
                 }
             }
             StepType::Llm => {
-                llm_step_ids.insert(step.id.clone());
+                prompt_step_ids.insert(step.id.clone());
                 match wf.prompts.get(&step.id) {
                     None => diags.push(diag(
                         line,
@@ -489,13 +705,66 @@ pub fn validate_workflow_with_workflows(
                 }
                 if let Some(tools) = registered_tools {
                     for t in &step.tools {
-                        if !tools.contains(t) {
-                            diags.push(diag(
-                                line,
-                                DiagnosticSeverity::Error,
-                                "UNKNOWN_ALLOWED_TOOL",
-                                format!("Step `{}` whitelists unregistered tool `{t}`", step.id),
-                            ));
+                        let trimmed = t.trim();
+                        if trimmed == "*" {
+                            continue;
+                        }
+                        if let Some(prefix) = trimmed.strip_suffix(".*") {
+                            if prefix.is_empty()
+                                || !tools.iter().any(|reg| tool_pattern_matches(trimmed, reg))
+                            {
+                                if !prefix.is_empty()
+                                    && is_offline_configured_mcp_server(
+                                        prefix,
+                                        tools,
+                                        configured_mcp_servers,
+                                    )
+                                {
+                                    diags.push(mcp_unavailable_diag(
+                                        line,
+                                        &step.id,
+                                        prefix,
+                                        t,
+                                    ));
+                                } else {
+                                    diags.push(diag(
+                                        line,
+                                        DiagnosticSeverity::Error,
+                                        "UNKNOWN_ALLOWED_TOOL",
+                                        format!(
+                                            "Step `{}` wildcard `{t}` matched no registered tools",
+                                            step.id
+                                        ),
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
+                        if !tools.contains(trimmed) {
+                            if let Some((prefix, _)) = trimmed
+                                .split_once('.')
+                                .filter(|(p, _)| {
+                                    is_offline_configured_mcp_server(
+                                        p,
+                                        tools,
+                                        configured_mcp_servers,
+                                    )
+                                })
+                            {
+                                diags.push(mcp_unavailable_diag(
+                                    line,
+                                    &step.id,
+                                    prefix,
+                                    t,
+                                ));
+                            } else {
+                                diags.push(diag(
+                                    line,
+                                    DiagnosticSeverity::Error,
+                                    "UNKNOWN_ALLOWED_TOOL",
+                                    format!("Step `{}` whitelists unregistered tool `{t}`", step.id),
+                                ));
+                            }
                         }
                     }
                 }
@@ -517,7 +786,10 @@ pub fn validate_workflow_with_workflows(
                         format!("Branch step `{}` must define `cases`", step.id),
                     ));
                 } else {
-                    if !step.cases.contains_key("default") {
+                    let has_exhaustive_empty_split = (step.cases.contains_key("")
+                        || step.cases.contains_key(BRANCH_EMPTY_CASE))
+                        && step.cases.contains_key(BRANCH_NON_EMPTY_CASE);
+                    if !step.cases.contains_key("default") && !has_exhaustive_empty_split {
                         diags.push(diag(
                             line,
                             DiagnosticSeverity::Warning,
@@ -526,6 +798,9 @@ pub fn validate_workflow_with_workflows(
                         ));
                     }
                     for (case_key, target_id) in &step.cases {
+                        if target_id == END_TARGET_ID {
+                            continue;
+                        }
                         if !step_index.contains_key(target_id) {
                             diags.push(diag(
                                 line,
@@ -637,25 +912,28 @@ pub fn validate_workflow_with_workflows(
                     }
                 }
             }
+            StepType::End => {
+                prompt_step_ids.insert(step.id.clone());
+            }
         }
     }
 
     // Warn on orphaned ## sections
     for (section_id, section) in &wf.prompts {
-        if !llm_step_ids.contains(section_id) {
+        if !prompt_step_ids.contains(section_id) {
             diags.push(diag(
                 section.line,
                 DiagnosticSeverity::Warning,
                 "UNUSED_PROMPT_SECTION",
-                format!("Section `## {section_id}` does not correspond to any `type: llm` step"),
+                format!("Section `## {section_id}` does not correspond to any `type: llm` or `type: end` step"),
             ));
         }
     }
 
     // Static fallthrough guard for branch chains:
     // Any chain reachable from a branch target must terminate explicitly (`terminal: true`),
-    // jump explicitly (`next: <step_id>`), or route via another `branch`, otherwise linear
-    // array fallthrough could spill into an adjacent branch!
+    // use `type: end`, jump explicitly (`next: <step_id>` / `next: __end__`), or route via another `branch`,
+    // otherwise linear array fallthrough could spill into an adjacent branch!
     for target_id in &branch_targets {
         let Some(&start_idx) = step_index.get(target_id) else {
             continue;
@@ -667,10 +945,13 @@ pub fn validate_workflow_with_workflows(
                 break;
             }
             let step = &wf.steps[cursor];
-            if step.terminal || step.step_type == StepType::Branch {
+            if step.terminal || step.step_type == StepType::Branch || step.step_type == StepType::End {
                 break;
             }
             if let Some(next_id) = &step.next {
+                if next_id == END_TARGET_ID {
+                    break;
+                }
                 if let Some(&next_idx) = step_index.get(next_id) {
                     cursor = next_idx;
                     continue;
@@ -832,6 +1113,25 @@ pub fn collect_workspace_workflow_names(wf_dir: &Path) -> HashSet<String> {
         }
     }
     names
+}
+
+/// Match a step `tools` whitelist entry (`*`, `<mcp>.*`, or exact tool name) against a concrete tool name.
+pub fn tool_pattern_matches(pattern: &str, tool_name: &str) -> bool {
+    let p = pattern.trim();
+    if p == "*" {
+        return true;
+    }
+    if let Some(prefix) = p.strip_suffix(".*") {
+        return !prefix.is_empty()
+            && tool_name.starts_with(prefix)
+            && tool_name.as_bytes().get(prefix.len()) == Some(&b'.');
+    }
+    p == tool_name
+}
+
+/// Return `true` when `tool_name` is permitted by any entry in `patterns`.
+pub fn is_allowed_tool(patterns: &[String], tool_name: &str) -> bool {
+    patterns.iter().any(|p| tool_pattern_matches(p, tool_name))
 }
 
 fn diag(line: u32, severity: DiagnosticSeverity, code: &str, message: impl Into<String>) -> WorkflowDiagnostic {

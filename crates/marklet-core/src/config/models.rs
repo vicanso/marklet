@@ -9,6 +9,8 @@ pub enum ModelProviderKind {
     #[default]
     #[serde(rename = "openai_compatible", alias = "open_ai_compatible", alias = "openai")]
     OpenAiCompatible,
+    #[serde(rename = "openai_responses", alias = "responses", alias = "openai_resp")]
+    OpenAiResponses,
     Anthropic,
     Gemini,
     Mock,
@@ -144,6 +146,7 @@ pub fn validate_model_entry(name: &str, entry: &ModelConfigEntry) -> Result<(), 
     if matches!(
         entry.provider,
         ModelProviderKind::OpenAiCompatible
+            | ModelProviderKind::OpenAiResponses
             | ModelProviderKind::Anthropic
             | ModelProviderKind::Gemini
     ) {

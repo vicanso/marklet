@@ -283,6 +283,9 @@ export function WorkflowGraphList(props: { steps: StepDefinition[] }) {
                   st().type === "branch" ? "info" : st().type === "workflow" ? "accent" : "neutral"
                 }
               />
+              <If when={st().type === "end"}>
+                <Badge size="sm" label="0 tok" variant="neutral" />
+              </If>
               <Text style={{ fontFamily: mono, fontSize: 13.5, fontWeight: "500", color: colors.text }}>
                 {st().id}
               </Text>

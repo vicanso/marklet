@@ -111,6 +111,10 @@ async fn bash_tool_prevents_shell_injection_and_validates_schema() {
         command: Some("./echo_arg.sh".to_string()),
         args: vec!["{{val}}".to_string()],
         cwd: None,
+        runtime: None,
+        script: None,
+        code: None,
+        env: BTreeMap::new(),
         url: None,
         method: None,
         headers: BTreeMap::new(),
@@ -741,6 +745,81 @@ fn multi_protocol_models_and_pricing_yaml_roundtrip() {
     assert!(parse_models_yaml(bad_pricing, "bad.yaml").is_err());
 }
 
+#[test]
+fn openai_responses_models_yaml_roundtrip_and_build_provider() {
+    use marklet_core::config::models::{
+        parse_models_yaml, serialize_models_yaml, ModelConfig, ModelProviderKind,
+        StructuredOutputMode,
+    };
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::llm::build_provider;
+    use tempfile::tempdir;
+
+    let raw = r#"models:
+  gateway-llm:
+    provider: openai_responses
+    base_url: http://127.0.0.1:3425/v1
+    api_key: gateway-llm
+    model_id: auto/auto
+    structured_output: auto
+    headers:
+      x-gateway-actor-token: gateway-llm
+  responses-alias:
+    provider: responses
+    model_id: gpt-4.1-mini
+"#;
+
+    let parsed = parse_models_yaml(raw, "responses_models.yaml").expect("valid responses yaml");
+    assert_eq!(parsed.models["gateway-llm"].provider, ModelProviderKind::OpenAiResponses);
+    assert_eq!(
+        parsed.models["gateway-llm"]
+            .headers
+            .get("x-gateway-actor-token")
+            .map(String::as_str),
+        Some("gateway-llm")
+    );
+    assert_eq!(
+        parsed.models["responses-alias"].provider,
+        ModelProviderKind::OpenAiResponses
+    );
+
+    let serialized = serialize_models_yaml(&parsed).expect("serialize models yaml");
+    let reparsed = parse_models_yaml(&serialized, "roundtrip.yaml").expect("reparse");
+    assert_eq!(reparsed.models["gateway-llm"].provider, ModelProviderKind::OpenAiResponses);
+    assert_eq!(
+        reparsed.models["gateway-llm"]
+            .headers
+            .get("x-gateway-actor-token")
+            .map(String::as_str),
+        Some("gateway-llm")
+    );
+
+    let bad_url = r#"models:
+  bad-responses:
+    provider: openai_responses
+    base_url: ftp://invalid.local/v1
+    model_id: gpt-4.1-mini
+"#;
+    assert!(parse_models_yaml(bad_url, "bad_url.yaml").is_err());
+
+    let dir = tempdir().unwrap();
+    let resolver = SecretResolver::new(dir.path().to_path_buf(), Some(dir.path()));
+    let redactor = SecretRedactor::new();
+    let entry = &reparsed.models["gateway-llm"];
+    let cfg = ModelConfig {
+        name: "gateway-llm".to_string(),
+        provider: entry.provider,
+        base_url: entry.base_url.clone(),
+        api_key: entry.api_key.clone(),
+        model_id: entry.model_id.clone(),
+        structured_output: StructuredOutputMode::Auto,
+        temperature: entry.temperature,
+        headers: entry.headers.clone(),
+        pricing: entry.pricing.clone(),
+    };
+    build_provider(&cfg, &resolver, &redactor).expect("build OpenAiResponses provider");
+}
+
 #[tokio::test]
 async fn composable_fanout_checkpoint_state_and_nested_diagram_workflow() {
     use std::collections::BTreeMap;
@@ -757,72 +836,369 @@ async fn composable_fanout_checkpoint_state_and_nested_diagram_workflow() {
     std::fs::create_dir_all(ws_dir.join("scripts")).unwrap();
     std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
 
-    let example_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("examples")
-        .join("composable-qa-workspace");
-
-    // Copy real models.yaml, scripts, and all 6 composable workflows from examples/composable-qa-workspace
-    std::fs::copy(
-        example_root.join("config/models.yaml"),
+    // Self-contained fixtures (so cargo test runs hermetically even when examples/ is gitignored)
+    std::fs::write(
         ws_dir.join("config/models.yaml"),
+        "models:\n  mock-smart:\n    provider: mock\n    model_id: mock-smart\n    temperature: 0.2\n",
     )
     .unwrap();
-    for script in [
-        "extract_questions.sh",
-        "search_code.sh",
-        "query_jira_team.sh",
-        "query_logs.sh",
-        "reply_wecom.sh",
-    ] {
-        let dst = ws_dir.join("scripts").join(script);
-        std::fs::copy(example_root.join("scripts").join(script), &dst).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-    for wf_file in [
-        "wecom_qa_watcher.md",
-        "qa_intent_router.md",
-        "req_analysis_loop.md",
-        "diagram_generator.md",
-        "jira_query_loop.md",
-        "issue_triage_loop.md",
-    ] {
-        std::fs::copy(
-            example_root.join("workflows").join(wf_file),
-            ws_dir.join("workflows").join(wf_file),
-        )
-        .unwrap();
-    }
 
-    // Substitute only `capture_wecom_message` with a deterministic snapshot script backed by msgs.json
     let msgs_file = home.path().join("msgs.json");
     let capture_mock = ws_dir.join("scripts/capture_mock.sh");
-    std::fs::write(
-        &capture_mock,
-        format!("#!/bin/sh\ncat \"{}\"\n", msgs_file.display()),
-    )
-    .unwrap();
+    std::fs::write(&capture_mock, format!("#!/bin/sh\ncat \"{}\"\n", msgs_file.display())).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&capture_mock, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let raw_tools = std::fs::read_to_string(example_root.join("config/tools.yaml")).unwrap();
-    let replaced_tools = raw_tools.replace(
-        "command: capture-wecom-message",
-        "command: ./scripts/capture_mock.sh",
-    );
-    std::fs::write(ws_dir.join("config/tools.yaml"), replaced_tools).unwrap();
+    // TypeScript Sandbox script (QuickJS zero-IO filtering + ctx.hash)
+    std::fs::write(
+        ws_dir.join("scripts/extract_questions.ts"),
+        r#"interface RawMsg { id?: string; sender?: string; content?: string; timestamp?: string }
+interface ExtractInput { messages_json: unknown; trigger?: string }
+interface Ctx { hash(algo: "sha1" | "sha256", s: string): string }
+export default async function (input: ExtractInput, ctx: Ctx) {
+  const raw = typeof input.messages_json === "string"
+    ? JSON.parse(input.messages_json) as RawMsg[]
+    : (input.messages_json as RawMsg[]);
+  const trigger = (input.trigger ?? "/ask").toLowerCase();
+  const questions = (Array.isArray(raw) ? raw : [])
+    .map((m, i) => {
+      const text = String(m?.content ?? "").trim();
+      if (!text.toLowerCase().startsWith(trigger)) return null;
+      const question = text.slice(trigger.length).trim();
+      const sender = String(m?.sender ?? "unknown");
+      const ts = String(m?.timestamp ?? i);
+      const dedup_key = m?.id ? `wecom:${m.id}` : `wecom:${ctx.hash("sha1", `${sender}|${ts}|${question}`).slice(0, 12)}`;
+      return { dedup_key, sender, timestamp: ts, question };
+    })
+    .filter((x) => x !== null);
+  return { questions, matched_count: questions.length };
+}
+"#,
+    )
+    .unwrap();
+
+    // TypeScript Host scripts (node:child_process + node:fs)
+    std::fs::write(
+        ws_dir.join("scripts/search_code.ts"),
+        r#"import fs from "node:fs";
+export default async function (input: { query?: string; question?: string; repo_path?: string }) {
+  const q = (input.query ?? "").trim() || (input.question ?? "").trim();
+  const exists = input.repo_path ? fs.existsSync(input.repo_path) : false;
+  return { query: q, repo_exists: exists, matches: [`src/engine/runner.rs: matched ${q}`] };
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("scripts/query_jira_team.ts"),
+        r#"export default async function (input: { query?: string; question?: string }) {
+  return {
+    query: (input.query ?? "").trim() || (input.question ?? "").trim(),
+    issues: [{ key: "ORD-1042", status: "In Progress", title: "订单退款状态机" }],
+  };
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("scripts/reply_wecom.ts"),
+        r#"export default async function (input: { group: string; message: string }, ctx: { env: Record<string, string> }) {
+  return { sent: false, dry_run: true, group: input.group, mode: ctx.env.MARKLET_WECOM_DRY_RUN ?? "1", preview: input.message.slice(0, 120) };
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: capture_wecom_message
+    type: bash
+    description: mock snapshot
+    command: ./scripts/capture_mock.sh
+    args: ["{{group}}"]
+    parameters:
+      type: object
+      properties:
+        group: { type: string }
+      required: ["group"]
+  - name: extract_triggered_questions
+    type: ts
+    runtime: sandbox
+    description: filter triggered questions
+    script: ./scripts/extract_questions.ts
+    parameters:
+      type: object
+      properties:
+        messages_json: {}
+        trigger: { type: string }
+      required: ["messages_json", "trigger"]
+  - name: search_codebase
+    type: ts
+    runtime: host
+    description: search code
+    script: ./scripts/search_code.ts
+    parameters:
+      type: object
+      properties:
+        query: { type: string }
+        question: { type: string }
+        repo_path: { type: string }
+      required: ["query", "question", "repo_path"]
+  - name: query_jira_team
+    type: ts
+    runtime: host
+    description: query jira
+    script: ./scripts/query_jira_team.ts
+    parameters:
+      type: object
+      properties:
+        query: { type: string }
+        question: { type: string }
+      required: ["query", "question"]
+  - name: reply_wecom_group
+    type: ts
+    runtime: host
+    description: reply group
+    script: ./scripts/reply_wecom.ts
+    env:
+      MARKLET_WECOM_DRY_RUN: "1"
+    require_approval: true
+    parameters:
+      type: object
+      properties:
+        group: { type: string }
+        message: { type: string }
+      required: ["group", "message"]
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/wecom_qa_watcher.md"),
+        r#"---
+name: wecom_qa_watcher
+model: mock-smart
+max_workflow_steps: 12
+steps:
+  - id: capture_messages
+    type: tool
+    tool: capture_wecom_message
+    args:
+      group: "{{input.group}}"
+  - id: filter_questions
+    type: tool
+    tool: extract_triggered_questions
+    args:
+      messages_json: "{{steps.capture_messages.output}}"
+      trigger: "/ask"
+  - id: dispatch_questions
+    type: workflow
+    foreach: "{{steps.filter_questions.output.questions}}"
+    item_var: item
+    checkpoint_key: "{{item.dedup_key}}"
+    workflow: qa_intent_router
+    args:
+      group: "{{input.group}}"
+      sender: "{{item.sender}}"
+      question: "{{item.question}}"
+      repo_path: "{{input.repo_path?}}"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/qa_intent_router.md"),
+        r#"---
+name: qa_intent_router
+model: mock-smart
+steps:
+  - id: classify_intent
+    type: llm
+    output_schema:
+      type: object
+      properties:
+        intent: { type: string, enum: ["req_analysis", "jira_query"] }
+        need_diagram: { type: boolean }
+        confidence: { type: number }
+        reason: { type: string }
+      required: ["intent", "need_diagram", "confidence", "reason"]
+      additionalProperties: false
+  - id: run_scenario
+    type: workflow
+    workflow_on: "{{steps.classify_intent.output.intent}}"
+    workflow_cases:
+      req_analysis: req_analysis_loop
+      jira_query: jira_query_loop
+      default: req_analysis_loop
+    args:
+      question: "{{input.question}}"
+      need_diagram: "{{steps.classify_intent.output.need_diagram}}"
+      repo_path: "{{input.repo_path?}}"
+  - id: deliver_reply
+    type: tool
+    tool: reply_wecom_group
+    args:
+      group: "{{input.group}}"
+      message: "{{steps.run_scenario.output.output}}"
+    terminal: true
+---
+
+## classify_intent
+提问人：{{input.sender?}}
+问题内容：{{input.question}}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/req_analysis_loop.md"),
+        r#"---
+name: req_analysis_loop
+model: mock-smart
+max_workflow_steps: 20
+steps:
+  - id: search_codebase
+    type: tool
+    tool: search_codebase
+    append_context: true
+    args:
+      query: "{{state.next_query?}}"
+      question: "{{input.question}}"
+      repo_path: "{{input.repo_path?}}"
+  - id: evaluate
+    type: llm
+    max_visits: 3
+    on_limit: synthesize_spec
+    output_schema:
+      type: object
+      properties:
+        satisfied: { type: boolean }
+        need_diagram: { type: boolean }
+        next_query: { type: string }
+        missing_info: { type: string }
+        summary: { type: string }
+      required: ["satisfied", "need_diagram", "next_query", "missing_info", "summary"]
+      additionalProperties: false
+    set_state:
+      next_query: "{{steps.evaluate.output.next_query?}}"
+      need_diagram: "{{steps.evaluate.output.need_diagram?}}"
+  - id: route_satisfied
+    type: branch
+    on: "{{steps.evaluate.output.satisfied}}"
+    cases:
+      "true": check_diagram
+      default: search_codebase
+  - id: check_diagram
+    type: branch
+    on: "{{state.need_diagram?}}"
+    cases:
+      "true": generate_diagram
+      default: synthesize_spec
+  - id: generate_diagram
+    type: workflow
+    workflow: diagram_generator
+    append_context: true
+    args:
+      topic: "{{input.question}}"
+      context: "{{context}}"
+    next: synthesize_spec
+  - id: synthesize_spec
+    type: llm
+    terminal: true
+---
+
+## evaluate
+用户问题：{{input.question}}
+证据：{{context}}
+
+## synthesize_spec
+[loop_budget={{state.loop_budget_exhausted?}}]
+用户问题：{{input.question}}
+{{context}}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/diagram_generator.md"),
+        r#"---
+name: diagram_generator
+model: mock-smart
+steps:
+  - id: diagram_generator
+    type: llm
+    terminal: true
+---
+
+## diagram_generator
+输出标准 Mermaid 流程图
+主题：{{input.topic}}
+{{input.context?}}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/jira_query_loop.md"),
+        r#"---
+name: jira_query_loop
+model: mock-smart
+max_workflow_steps: 12
+steps:
+  - id: query_jira
+    type: tool
+    tool: query_jira_team
+    append_context: true
+    args:
+      query: "{{state.next_query?}}"
+      question: "{{input.question}}"
+  - id: evaluate
+    type: llm
+    max_visits: 2
+    on_limit: summarize_jira
+    output_schema:
+      type: object
+      properties:
+        satisfied: { type: boolean }
+        next_query: { type: string }
+        missing_info: { type: string }
+        summary: { type: string }
+      required: ["satisfied", "next_query", "missing_info", "summary"]
+      additionalProperties: false
+    set_state:
+      next_query: "{{steps.evaluate.output.next_query?}}"
+  - id: route_satisfied
+    type: branch
+    on: "{{steps.evaluate.output.satisfied}}"
+    cases:
+      "true": summarize_jira
+      default: query_jira
+  - id: summarize_jira
+    type: llm
+    terminal: true
+---
+
+## evaluate
+用户问题：{{input.question}}
+{{context}}
+
+## summarize_jira
+[loop_budget={{state.loop_budget_exhausted?}}] query_jira {{input.question}}
+{{context}}
+"#,
+    )
+    .unwrap();
 
     let tools_file = load_tools_file(&ws_dir).unwrap();
     let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
     let known_workflows = collect_workspace_workflow_names(&ws_dir.join("workflows"));
-    assert_eq!(known_workflows.len(), 6);
+    assert_eq!(known_workflows.len(), 5);
 
     let watcher_raw = std::fs::read_to_string(ws_dir.join("workflows/wecom_qa_watcher.md")).unwrap();
     let watcher_wf = parse_workflow_markdown(&watcher_raw).unwrap();
@@ -1139,4 +1515,1754 @@ steps:
     let budget_dec = eval_visits[2].branch_decision.as_ref().unwrap();
     assert_eq!(budget_dec.matched_case, "on_limit");
     assert_eq!(budget_dec.target_step_id, "partial_reply");
+}
+
+#[tokio::test]
+async fn ts_sandbox_strips_types_hashes_and_enforces_timeout() {
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::config::tools::{parse_tools_yaml, ToolConfig, ToolType, TsRuntime};
+    use marklet_core::registry::ts::execute_ts_tool;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("ts-sandbox-ws");
+    std::fs::create_dir_all(ws_dir.join("scripts")).unwrap();
+
+    // 1. Validate sandbox env restriction & mutually exclusive script/code in tools.yaml parser
+    let bad_env = parse_tools_yaml(
+        r#"tools:
+  - name: bad_sandbox_env
+    type: ts
+    runtime: sandbox
+    description: bad
+    code: "export default async function () { return 1; }"
+    env:
+      SECRET: "${MY_SECRET}"
+"#,
+        "bad.yaml",
+    );
+    assert!(bad_env.is_err());
+
+    let resolver = SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir));
+    let redactor = SecretRedactor::new();
+
+    // 2. Inline TypeScript with interfaces, generics, as/satisfies, ctx.hash & ctx.log
+    let ok_cfg = ToolConfig {
+        name: "inline_transform".to_string(),
+        display_name: None,
+        tool_type: ToolType::Ts,
+        description: "transform".to_string(),
+        command: None,
+        args: Vec::new(),
+        cwd: None,
+        runtime: Some(TsRuntime::Sandbox),
+        script: None,
+        code: Some(
+            r#"
+import type { Anything } from "./virtual";
+interface Payload { text: string; tags?: string[] }
+type Output = { digest: string; sha256: string; count: number };
+const wrap = <T,>(x: T): T => x;
+export default async function (input: Payload, ctx: { hash: (a: "sha1" | "sha256", s: string) => string; log: (...a: unknown[]) => void }): Promise<Output> {
+  ctx.log("processing", input.text);
+  const items = new Set<string>(input.tags ?? []);
+  return wrap({
+    digest: ctx.hash("sha1", input.text).slice(0, 12),
+    sha256: ctx.hash("sha256", input.text),
+    count: items.size,
+  } as Output) satisfies Output;
+}
+"#
+            .to_string(),
+        ),
+        env: BTreeMap::new(),
+        url: None,
+        method: None,
+        headers: BTreeMap::new(),
+        body: None,
+        timeout_ms: 3000,
+        max_output_chars: 4000,
+        require_approval: false,
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "text": { "type": "string" },
+                "tags": { "type": "array" }
+            },
+            "required": ["text"]
+        }),
+    };
+
+    let outcome = execute_ts_tool(
+        &ok_cfg,
+        &json!({ "text": "hello-ts", "tags": ["a", "b", "a"] }),
+        &ws_dir,
+        &resolver,
+        &redactor,
+    )
+    .await;
+    assert!(outcome.is_ok(), "unexpected error: {:?}", outcome);
+    let parsed: serde_json::Value = serde_json::from_str(&outcome.into_tool_content()).unwrap();
+    assert_eq!(parsed["count"], 2);
+    assert_eq!(parsed["digest"].as_str().unwrap().len(), 12);
+    assert_eq!(parsed["sha256"].as_str().unwrap().len(), 64);
+
+    // 3. Reject non-type external imports in sandbox
+    let mut bad_import = ok_cfg.clone();
+    bad_import.code = Some(r#"import fs from "node:fs"; export default async function () { return fs.existsSync("."); }"#.to_string());
+    let import_res = execute_ts_tool(&bad_import, &json!({ "text": "x" }), &ws_dir, &resolver, &redactor).await;
+    assert!(!import_res.is_ok());
+    assert!(import_res.into_tool_content().contains("host"));
+
+    // 4. Hard timeout interrupt on infinite loop
+    let mut loop_cfg = ok_cfg;
+    loop_cfg.timeout_ms = 120;
+    loop_cfg.code = Some("export default async function () { while (true) {} }".to_string());
+    let timeout_res = execute_ts_tool(&loop_cfg, &json!({ "text": "x" }), &ws_dir, &resolver, &redactor).await;
+    assert!(!timeout_res.is_ok());
+    assert!(timeout_res.into_tool_content().contains("timed out"));
+}
+
+#[tokio::test]
+async fn ts_host_runs_on_bun_and_node_with_secret_redaction() {
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::config::tools::{ToolConfig, ToolType, TsRuntime};
+    use marklet_core::registry::ts::{execute_ts_tool_with_runtime_override, resolve_ts_host_runtime};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("ts-host-ws");
+    std::fs::create_dir_all(ws_dir.join("scripts")).unwrap();
+    std::fs::write(
+        ws_dir.join(".env"),
+        "TEST_HOST_SECRET=super-secret-ts-token-9981\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("scripts/inspect_env.ts"),
+        r#"import fs from "node:fs";
+import path from "node:path";
+
+export default async function (
+  input: { echo: string },
+  ctx: { hostKind: string; workspaceDir: string; env: Record<string, string>; hash: (a: "sha1" | "sha256", t: string) => string },
+) {
+  console.log("debug noise that must not corrupt stdout JSON");
+  const envExists = fs.existsSync(path.join(ctx.workspaceDir, ".env"));
+  return {
+    echo: input.echo,
+    hostKind: ctx.hostKind,
+    envExists,
+    leakedToken: ctx.env.INJECTED_SECRET,
+    hashLen: ctx.hash("sha256", input.echo).length,
+  };
+}
+"#,
+    )
+    .unwrap();
+
+    let resolver = SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir));
+    let redactor = SecretRedactor::new();
+    let mut env_map = BTreeMap::new();
+    env_map.insert("INJECTED_SECRET".to_string(), "${TEST_HOST_SECRET}".to_string());
+
+    let cfg = ToolConfig {
+        name: "host_probe".to_string(),
+        display_name: None,
+        tool_type: ToolType::Ts,
+        description: "probe host runtime".to_string(),
+        command: None,
+        args: Vec::new(),
+        cwd: None,
+        runtime: Some(TsRuntime::Host),
+        script: Some("./scripts/inspect_env.ts".to_string()),
+        code: None,
+        env: env_map,
+        url: None,
+        method: None,
+        headers: BTreeMap::new(),
+        body: None,
+        timeout_ms: 8000,
+        max_output_chars: 4000,
+        require_approval: false,
+        parameters: json!({
+            "type": "object",
+            "properties": { "echo": { "type": "string" } },
+            "required": ["echo"]
+        }),
+    };
+
+    let mut tested_runtimes = 0usize;
+    for candidate in ["bun", "node"] {
+        if resolve_ts_host_runtime(Some(candidate)).is_err() {
+            continue;
+        }
+        tested_runtimes += 1;
+        let outcome = execute_ts_tool_with_runtime_override(
+            &cfg,
+            &json!({ "echo": "ping" }),
+            &ws_dir,
+            &resolver,
+            &redactor,
+            Some(candidate),
+        )
+        .await;
+        assert!(outcome.is_ok(), "host `{candidate}` failed: {:?}", outcome);
+        let content = outcome.into_tool_content();
+        assert!(!content.contains("super-secret-ts-token-9981"), "secret leaked: {content}");
+        let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(parsed["echo"], "ping");
+        assert_eq!(parsed["hostKind"], candidate);
+        assert_eq!(parsed["envExists"], true);
+        assert_eq!(parsed["leakedToken"], "[REDACTED]");
+        assert_eq!(parsed["hashLen"], 64);
+    }
+    assert!(tested_runtimes >= 1, "expected at least bun or node >= 22.6 in PATH");
+}
+
+#[tokio::test]
+async fn steps_prev_resolves_across_tool_branch_and_llm() {
+    use marklet_core::config::models::builtin_mock_model;
+    use marklet_core::config::tools::parse_tools_yaml;
+
+    assert_eq!(
+        render_string("{{steps.prev.output?}}", &RunContext::default()).unwrap(),
+        ""
+    );
+
+    let reserved_wf = parse_workflow_markdown(
+        r#"---
+name: reserved_prev_warn
+model: mock-smart
+steps:
+  - id: prev
+    type: llm
+    terminal: true
+---
+## prev
+Hello
+"#,
+    )
+    .unwrap();
+    let diags = validate_workflow(&reserved_wf, None, None);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "RESERVED_STEP_ID" && d.severity == DiagnosticSeverity::Warning),
+        "expected RESERVED_STEP_ID warning, got: {diags:?}"
+    );
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("prev-alias-ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+
+    let tools_yaml = r#"tools:
+  - name: fetch_msgs
+    type: ts
+    runtime: sandbox
+    description: Fetch sample messages
+    code: |
+      export default async function () {
+        return { messages: [{ text: "/ask hi" }] };
+      }
+    parameters:
+      type: object
+      properties: {}
+  - name: check_msgs
+    type: ts
+    runtime: sandbox
+    description: Check if any message contains /ask
+    code: |
+      export default async function (input) {
+        const msgs = input.messages && Array.isArray(input.messages.messages)
+          ? input.messages.messages
+          : [];
+        const hit = msgs.find((m) => String(m.text ?? "").includes("/ask"));
+        return {
+          need_handle: Boolean(hit),
+          question: hit ? String(hit.text) : "",
+        };
+      }
+    parameters:
+      type: object
+      properties:
+        messages:
+          description: Upstream output
+      required: ["messages"]
+"#;
+    let tools_file = parse_tools_yaml(tools_yaml, "tools.yaml").unwrap();
+
+    let wf = parse_workflow_markdown(
+        r#"---
+name: prev_alias_e2e
+model: mock-smart
+max_workflow_steps: 10
+steps:
+  - id: fetch
+    type: tool
+    tool: fetch_msgs
+    args: {}
+  - id: check
+    type: tool
+    tool: check_msgs
+    args:
+      messages: "{{steps.prev.output}}"
+  - id: route
+    type: branch
+    on: "{{steps.prev.output.need_handle}}"
+    cases:
+      "true": answer
+      default: skip
+  - id: answer
+    type: llm
+    terminal: true
+  - id: skip
+    type: llm
+    terminal: true
+---
+
+## answer
+Upstream [{{steps.prev.id}}] -> {{steps.prev.output.question}}
+
+## skip
+Skipped.
+"#,
+    )
+    .unwrap();
+
+    let wf_diags = validate_workflow(&wf, None, None);
+    assert!(
+        wf_diags
+            .iter()
+            .all(|d| d.severity != DiagnosticSeverity::Error),
+        "unexpected workflow errors: {wf_diags:?}"
+    );
+
+    let store = Arc::new(TursoStore::open(&home.path().join("prev.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_prev".to_string(),
+        name: "prev-ws".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+
+    let (events_tx, _) = broadcast::channel(32);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let mut models = BTreeMap::new();
+    models.insert("mock-smart".to_string(), builtin_mock_model());
+
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_prev_1".to_string(),
+        session_id: "sess_prev_1".to_string(),
+        workspace: ws,
+        workflow: wf,
+        input: json!({}),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(run.status, RunStatus::Completed, "err: {:?}", run.error);
+    let detail = store.get_run_detail("trace_prev_1").await.unwrap().unwrap();
+
+    let check_step = detail.steps.iter().find(|s| s.step_id == "check").unwrap();
+    assert_eq!(
+        check_step.tool_calls[0].arguments["messages"],
+        json!({ "messages": [{ "text": "/ask hi" }] })
+    );
+
+    let route_step = detail.steps.iter().find(|s| s.step_id == "route").unwrap();
+    let dec = route_step.branch_decision.as_ref().unwrap();
+    assert_eq!(dec.on_value, "true");
+    assert_eq!(dec.target_step_id, "answer");
+
+    let answer_step = detail.steps.iter().find(|s| s.step_id == "answer").unwrap();
+    assert!(
+        answer_step.input_summary.contains("Upstream [check] -> /ask hi"),
+        "unexpected answer input_summary: {}",
+        answer_step.input_summary
+    );
+}
+
+#[tokio::test]
+async fn mcp_wildcard_tools_allowlist_and_validation() {
+    use marklet_core::config::workflow::tool_pattern_matches;
+
+    assert!(tool_pattern_matches("charts.*", "charts.render_chart"));
+    assert!(!tool_pattern_matches("charts.*", "charts2.render_chart"));
+    assert!(tool_pattern_matches("*", "anything"));
+    assert!(tool_pattern_matches("crm.issue_refund", "crm.issue_refund"));
+    assert!(!tool_pattern_matches("crm.issue_refund", "crm.track_shipment"));
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("wildcard-ws");
+    seed_workspace_files(&ws_dir).unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("wildcard.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_wildcard".to_string(),
+        name: "Wildcard WS".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: "2026-12-02T00:00:00Z".to_string(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let reg_tools = registry.registered_names().await;
+    let reg_models: HashSet<String> = models.keys().cloned().collect();
+
+    // Missing MCP wildcard fails static check
+    let bad_wf = parse_workflow_markdown(
+        r#"---
+name: bad_wildcard
+model: mock-smart
+steps:
+  - id: ask
+    type: llm
+    tools: ["missing.*"]
+    terminal: true
+---
+## ask
+hello
+"#,
+    )
+    .unwrap();
+    let bad_diags = validate_workflow(&bad_wf, Some(&reg_tools), Some(&reg_models));
+    assert!(
+        bad_diags
+            .iter()
+            .any(|d| d.code == "UNKNOWN_ALLOWED_TOOL" && d.severity == DiagnosticSeverity::Error),
+        "expected UNKNOWN_ALLOWED_TOOL for missing.*, got: {bad_diags:?}"
+    );
+
+    // `*` wildcard passes static check
+    let all_wf = parse_workflow_markdown(
+        r#"---
+name: all_wildcard
+model: mock-smart
+steps:
+  - id: ask
+    type: llm
+    tools: ["*"]
+    terminal: true
+---
+## ask
+hello
+"#,
+    )
+    .unwrap();
+    let all_diags = validate_workflow(&all_wf, Some(&reg_tools), Some(&reg_models));
+    assert!(
+        all_diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
+        "unexpected errors for `*`: {all_diags:?}"
+    );
+
+    // `crm.*` wildcard validates & runs all crm MCP tools including approval on crm.issue_refund
+    let wf_raw = std::fs::read_to_string(ws_dir.join("workflows/after_sale_qa.md"))
+        .unwrap()
+        .replace(
+            r#"tools: ["crm.get_refund_policy", "crm.issue_refund"]"#,
+            r#"tools: ["crm.*"]"#,
+        );
+    let wf = parse_workflow_markdown(&wf_raw).unwrap();
+    let diags = validate_workflow(&wf, Some(&reg_tools), Some(&reg_models));
+    assert!(
+        diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
+        "unexpected errors for crm.*: {diags:?}"
+    );
+
+    let (events_tx, mut events_rx) = broadcast::channel(128);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let broker_clone = broker.clone();
+    let approver_task = tokio::spawn(async move {
+        while let Ok(evt) = events_rx.recv().await {
+            if let RunEvent::ApprovalRequested { approval } = evt {
+                broker_clone
+                    .decide(
+                        &approval.approval_id,
+                        ApprovalDecision {
+                            approved: true,
+                            reason: Some("Wildcard approval check".to_string()),
+                            decided_by: "test-reviewer".to_string(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+    });
+
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_wildcard_1".to_string(),
+        session_id: "sess_wildcard_1".to_string(),
+        workspace: ws,
+        workflow: wf,
+        input: json!({
+            "order_id": "ORD-2026001",
+            "question": "键盘有按键异响，想申请全额退款"
+        }),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 10_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .expect("run completes");
+
+    approver_task.await.unwrap();
+    assert_eq!(run.status, RunStatus::Completed, "err: {:?}", run.error);
+    assert!(run.final_output.as_deref().unwrap_or("").contains("售后退款已受理"));
+    let detail = store.get_run_detail("trace_wildcard_1").await.unwrap().unwrap();
+    assert_eq!(detail.approvals.len(), 1);
+    assert_eq!(detail.approvals[0].tool_name, "crm.issue_refund");
+}
+
+#[tokio::test]
+async fn end_step_and_branch_end_target_consume_zero_tokens() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let tools_file = marklet_core::config::tools::parse_tools_yaml(
+        r#"
+tools:
+  - name: check_status
+    type: ts
+    description: Check if handling is needed
+    runtime: sandbox
+    code: |
+      export default async function () {
+        return { need_handle: false, note: "quiet_now" };
+      }
+"#,
+        "tools.yaml",
+    )
+    .unwrap();
+
+    let models = load_models_for_workspace(&home, Some(&ws_dir)).unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let reg_tools = registry.registered_names().await;
+    let reg_models: std::collections::HashSet<String> = models.keys().cloned().collect();
+
+    let store = Arc::new(TursoStore::open(&home.join("end_test.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_end".to_string(),
+        name: "end-ws".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    // Workflow A: branch -> static `type: end` step with `## skip` template
+    let wf_a = parse_workflow_markdown(
+        r#"---
+name: static_end_wf
+model: mock-smart
+steps:
+  - id: check
+    type: tool
+    tool: check_status
+    args: {}
+  - id: route
+    type: branch
+    on: "{{steps.check.output.need_handle}}"
+    cases:
+      "true": reply
+      default: skip
+  - id: reply
+    type: llm
+    terminal: true
+  - id: skip
+    type: end
+    terminal: true
+---
+
+## reply
+Handled.
+
+## skip
+无需处理：{{steps.prev.output.note}}
+"#,
+    )
+    .unwrap();
+    let diags_a = validate_workflow(&wf_a, Some(&reg_tools), Some(&reg_models));
+    assert!(
+        diags_a.is_empty(),
+        "expected zero diagnostics (errors/warnings) for `type: end`, got: {diags_a:?}"
+    );
+
+    let run_a = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_end_a".to_string(),
+        session_id: "sess_end_a".to_string(),
+        workspace: ws.clone(),
+        workflow: wf_a,
+        input: json!({}),
+        source: "test".to_string(),
+        models: models.clone(),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(run_a.status, RunStatus::Completed, "err: {:?}", run_a.error);
+    assert_eq!(run_a.total_tokens.total_tokens, 0);
+    assert_eq!(run_a.final_output.as_deref(), Some("无需处理：quiet_now"));
+    let detail_a = store.get_run_detail("trace_end_a").await.unwrap().unwrap();
+    assert_eq!(detail_a.steps.last().unwrap().step_type, "end");
+
+    // Workflow B: branch -> built-in `__end__` target (no extra step)
+    let wf_b = parse_workflow_markdown(
+        r#"---
+name: builtin_end_wf
+model: mock-smart
+steps:
+  - id: check
+    type: tool
+    tool: check_status
+    args: {}
+  - id: route
+    type: branch
+    on: "{{steps.check.output.need_handle}}"
+    cases:
+      "true": reply
+      default: __end__
+  - id: reply
+    type: llm
+    terminal: true
+---
+
+## reply
+Handled.
+"#,
+    )
+    .unwrap();
+    let diags_b = validate_workflow(&wf_b, Some(&reg_tools), Some(&reg_models));
+    assert!(
+        diags_b.is_empty(),
+        "expected zero diagnostics (errors/warnings) for `__end__`, got: {diags_b:?}"
+    );
+
+    let run_b = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_end_b".to_string(),
+        session_id: "sess_end_b".to_string(),
+        workspace: ws,
+        workflow: wf_b,
+        input: json!({}),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(run_b.status, RunStatus::Completed, "err: {:?}", run_b.error);
+    assert_eq!(run_b.total_tokens.total_tokens, 0);
+    let detail_b = store.get_run_detail("trace_end_b").await.unwrap().unwrap();
+    assert_eq!(detail_b.steps.len(), 2);
+    assert_eq!(
+        detail_b.steps[1]
+            .branch_decision
+            .as_ref()
+            .map(|b| b.target_step_id.as_str()),
+        Some("__end__")
+    );
+}
+
+#[test]
+fn offline_configured_mcp_server_emits_warning_not_error() {
+    use marklet_core::config::workflow::validate_workflow_with_context;
+
+    let reg_models: HashSet<String> = ["mock-smart".to_string()].into_iter().collect();
+    let configured_mcp: HashSet<String> = ["codegraph".to_string()].into_iter().collect();
+
+    let wf_wildcard = parse_workflow_markdown(
+        r#"---
+name: codegraph_wildcard_check
+model: mock-smart
+steps:
+  - id: handle_code
+    type: llm
+    tools:
+      - codegraph.*
+    terminal: true
+---
+
+## handle_code
+Inspect codebase with codegraph.
+"#,
+    )
+    .unwrap();
+
+    // 1. Configured `codegraph` has 0 loaded tools -> Warning `MCP_SERVER_UNAVAILABLE`, 0 Errors
+    let reg_tools_offline: HashSet<String> = ["wecom_notify".to_string()].into_iter().collect();
+    let diags_offline = validate_workflow_with_context(
+        &wf_wildcard,
+        Some(&reg_tools_offline),
+        Some(&reg_models),
+        None,
+        Some(&configured_mcp),
+    );
+    assert!(
+        !diags_offline
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error),
+        "expected no blocking errors when MCP server is configured but offline, got: {diags_offline:?}"
+    );
+    assert!(
+        diags_offline
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Warning && d.code == "MCP_SERVER_UNAVAILABLE"),
+        "expected MCP_SERVER_UNAVAILABLE warning, got: {diags_offline:?}"
+    );
+
+    // 2. StepType::Tool referencing offline configured MCP tool also emits Warning, not Error
+    let wf_direct_tool = parse_workflow_markdown(
+        r#"---
+name: codegraph_tool_step
+model: mock-smart
+steps:
+  - id: run_cg
+    type: tool
+    tool: codegraph.codegraph_explore
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let diags_tool_offline = validate_workflow_with_context(
+        &wf_direct_tool,
+        Some(&reg_tools_offline),
+        Some(&reg_models),
+        None,
+        Some(&configured_mcp),
+    );
+    assert!(
+        !diags_tool_offline
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error),
+        "expected no error for offline configured MCP tool step, got: {diags_tool_offline:?}"
+    );
+    assert!(
+        diags_tool_offline
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Warning && d.code == "MCP_SERVER_UNAVAILABLE"),
+        "expected MCP_SERVER_UNAVAILABLE warning for tool step, got: {diags_tool_offline:?}"
+    );
+
+    // 3. When `codegraph.codegraph_explore` is loaded:
+    //    - `codegraph.*` passes cleanly with 0 diagnostics
+    //    - `codegraph.nope` still emits Error `UNKNOWN_ALLOWED_TOOL`
+    let reg_tools_online: HashSet<String> = ["codegraph.codegraph_explore".to_string()]
+        .into_iter()
+        .collect();
+    let diags_online = validate_workflow_with_context(
+        &wf_wildcard,
+        Some(&reg_tools_online),
+        Some(&reg_models),
+        None,
+        Some(&configured_mcp),
+    );
+    assert!(
+        diags_online.is_empty(),
+        "expected zero diagnostics once codegraph.* is loaded, got: {diags_online:?}"
+    );
+
+    let wf_bad_specific = parse_workflow_markdown(
+        r#"---
+name: codegraph_bad_specific
+model: mock-smart
+steps:
+  - id: handle_code
+    type: llm
+    tools:
+      - codegraph.nope
+    terminal: true
+---
+
+## handle_code
+Call missing tool.
+"#,
+    )
+    .unwrap();
+    let diags_bad_specific = validate_workflow_with_context(
+        &wf_bad_specific,
+        Some(&reg_tools_online),
+        Some(&reg_models),
+        None,
+        Some(&configured_mcp),
+    );
+    assert!(
+        diags_bad_specific
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error && d.code == "UNKNOWN_ALLOWED_TOOL"),
+        "expected UNKNOWN_ALLOWED_TOOL when online MCP server lacks `nope`, got: {diags_bad_specific:?}"
+    );
+
+    // 4. Unconfigured `missing.*` still emits Error `UNKNOWN_ALLOWED_TOOL`
+    let wf_missing = parse_workflow_markdown(
+        r#"---
+name: missing_mcp_check
+model: mock-smart
+steps:
+  - id: handle_missing
+    type: llm
+    tools:
+      - missing.*
+    terminal: true
+---
+
+## handle_missing
+Try missing server.
+"#,
+    )
+    .unwrap();
+    let diags_missing = validate_workflow_with_context(
+        &wf_missing,
+        Some(&reg_tools_offline),
+        Some(&reg_models),
+        None,
+        Some(&configured_mcp),
+    );
+    assert!(
+        diags_missing
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error && d.code == "UNKNOWN_ALLOWED_TOOL"),
+        "expected UNKNOWN_ALLOWED_TOOL for unconfigured MCP server, got: {diags_missing:?}"
+    );
+}
+
+#[tokio::test]
+async fn input_schema_defaults_and_dual_mode_branch_routing() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let tools_file = marklet_core::config::tools::parse_tools_yaml(
+        r#"
+tools:
+  - name: echo_capture
+    type: ts
+    description: Echo typed capture arguments
+    runtime: sandbox
+    parameters:
+      type: object
+      properties:
+        group:
+          type: string
+        max_age_minutes:
+          type: integer
+      required:
+        - group
+        - max_age_minutes
+      additionalProperties: false
+    code: |
+      export default async function (input: Record<string, unknown>) {
+        return { captured_group: input.group, window: input.max_age_minutes };
+      }
+"#,
+        "tools.yaml",
+    )
+    .unwrap();
+
+    let models = load_models_for_workspace(&home, Some(&ws_dir)).unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let reg_tools = registry.registered_names().await;
+    let reg_models: HashSet<String> = models.keys().cloned().collect();
+
+    let wf = parse_workflow_markdown(
+        r#"---
+name: dual_mode_wf
+model: mock-smart
+input_schema:
+  type: object
+  properties:
+    question:
+      type: string
+      default: ""
+    group:
+      type: string
+      default: 研发技术支持群
+    max_age_minutes:
+      type: integer
+      default: 5
+steps:
+  - id: route_input_mode
+    type: branch
+    on: "q:{{input.question?}}"
+    cases:
+      "q:": fetch_source
+      default: answer
+    set_state:
+      question: "{{input.question?}}"
+  - id: fetch_source
+    type: tool
+    tool: echo_capture
+    args:
+      group: "{{input.group}}"
+      max_age_minutes: "{{input.max_age_minutes}}"
+    set_state:
+      question: "来自群{{steps.fetch_source.output.captured_group}}"
+    next: answer
+  - id: answer
+    type: end
+    terminal: true
+---
+
+## answer
+收到问题：{{state.question}}
+"#,
+    )
+    .unwrap();
+
+    let diags = validate_workflow(&wf, Some(&reg_tools), Some(&reg_models));
+    assert!(
+        diags.is_empty(),
+        "expected zero diagnostics for dual-mode parameterized workflow, got: {diags:?}"
+    );
+
+    let store = Arc::new(TursoStore::open(&home.join("dual_mode.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_dual".to_string(),
+        name: "dual-ws".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    // 1. Empty input `{}` fills defaults from `input_schema` and routes via `"q:"` to `fetch_source`.
+    let run_a = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_dual_a".to_string(),
+        session_id: "sess_dual_a".to_string(),
+        workspace: ws.clone(),
+        workflow: wf.clone(),
+        input: json!({}),
+        source: "test".to_string(),
+        models: models.clone(),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(run_a.status, RunStatus::Completed, "err: {:?}", run_a.error);
+    assert_eq!(run_a.final_output.as_deref(), Some("收到问题：来自群研发技术支持群"));
+    let detail_a = store.get_run_detail("trace_dual_a").await.unwrap().unwrap();
+    assert_eq!(detail_a.steps.len(), 3);
+    assert_eq!(
+        detail_a.steps[0]
+            .branch_decision
+            .as_ref()
+            .map(|b| (b.matched_case.as_str(), b.target_step_id.as_str())),
+        Some(("q:", "fetch_source"))
+    );
+    assert_eq!(
+        detail_a.steps[1].output_json,
+        Some(json!({ "captured_group": "研发技术支持群", "window": 5 }))
+    );
+
+    // 2. Non-empty `question` skips `fetch_source` (even with blank numeric string `max_age_minutes: ""`).
+    let run_b = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_dual_b".to_string(),
+        session_id: "sess_dual_b".to_string(),
+        workspace: ws,
+        workflow: wf,
+        input: json!({ "question": "查询风险测评流程", "max_age_minutes": "" }),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(run_b.status, RunStatus::Completed, "err: {:?}", run_b.error);
+    assert_eq!(run_b.final_output.as_deref(), Some("收到问题：查询风险测评流程"));
+    let detail_b = store.get_run_detail("trace_dual_b").await.unwrap().unwrap();
+    assert_eq!(detail_b.steps.len(), 2);
+    assert_eq!(
+        detail_b.steps[0]
+            .branch_decision
+            .as_ref()
+            .map(|b| (b.matched_case.as_str(), b.target_step_id.as_str())),
+        Some(("default", "answer"))
+    );
+}
+
+#[tokio::test]
+async fn llm_step_gracefully_wraps_up_at_max_tool_steps() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    // Register two mock CRM tools so MockProvider normally calls `crm.get_refund_policy`
+    // in round 0 and `crm.issue_refund` in round 1 when the prompt mentions 退款.
+    let tools_file = marklet_core::config::tools::parse_tools_yaml(
+        r#"
+tools:
+  - name: crm.get_refund_policy
+    type: ts
+    description: Fetch refund eligibility policy
+    runtime: sandbox
+    parameters:
+      type: object
+      properties:
+        order_id:
+          type: string
+      required: ["order_id"]
+    code: |
+      export default async function () {
+        return { eligible: true, policy: "7天无理由质保退款" };
+      }
+  - name: crm.issue_refund
+    type: ts
+    description: Issue customer refund
+    runtime: sandbox
+    parameters:
+      type: object
+      properties:
+        order_id:
+          type: string
+        amount_cents:
+          type: number
+        reason:
+          type: string
+      required: ["order_id", "amount_cents", "reason"]
+    code: |
+      export default async function () {
+        return { refunded: true };
+      }
+"#,
+        "tools.yaml",
+    )
+    .unwrap();
+
+    let models = load_models_for_workspace(&home, Some(&ws_dir)).unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+
+    let wf = parse_workflow_markdown(
+        r#"---
+name: wrapup_at_tool_limit
+model: mock-smart
+max_tool_steps: 1
+steps:
+  - id: answer
+    type: llm
+    tools:
+      - crm.get_refund_policy
+      - crm.issue_refund
+    terminal: true
+---
+
+## answer
+请检查订单 ORD-2026001 退款处理资格。
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.join("wrapup.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_wrap".to_string(),
+        name: "wrap-ws".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_wrap_1".to_string(),
+        session_id: "sess_wrap_1".to_string(),
+        workspace: ws,
+        workflow: wf,
+        input: json!({}),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(run.status, RunStatus::Completed, "err: {:?}", run.error);
+    let final_output = run.final_output.as_deref().unwrap_or("");
+    assert!(
+        !final_output.trim().is_empty(),
+        "expected non-empty synthesized final output on graceful wrap-up"
+    );
+
+    let detail = store.get_run_detail("trace_wrap_1").await.unwrap().unwrap();
+    assert_eq!(detail.steps.len(), 1);
+    assert_eq!(detail.steps[0].tool_calls.len(), 1);
+    assert_eq!(
+        detail.steps[0].tool_calls[0].tool_name,
+        "crm.get_refund_policy"
+    );
+}
+
+#[tokio::test]
+async fn workflow_token_budget_validation_and_enforcement() {
+    use chrono::Duration;
+    use marklet_core::config::tools::ToolsYamlFile;
+    use marklet_core::engine::events::RunRecord;
+    use marklet_core::llm::TokenUsage;
+
+    // 1. Parsing valid `token_budget`
+    let parsed_ok = parse_workflow_markdown(
+        r#"---
+name: budget_parse_ok
+model: mock-smart
+token_budget:
+  window: "1h"
+  max_tokens: 1000
+  max_run_tokens: 500
+steps:
+  - id: ask
+    type: llm
+    terminal: true
+---
+
+## ask
+Hello
+"#,
+    )
+    .unwrap();
+    let tb = parsed_ok.token_budget.as_ref().expect("normalized token_budget");
+    assert!(tb.enabled);
+    assert_eq!(tb.window, "1h");
+    assert_eq!(tb.window_secs, 3600);
+    assert_eq!(tb.max_tokens, Some(1000));
+    assert_eq!(tb.max_run_tokens, Some(500));
+
+    // 2. Static validation diagnostics on invalid `token_budget` configs
+    for bad_yaml in [
+        "token_budget:\n  window: \"1h\"\n  max_tokens: 0\n",
+        "token_budget:\n  window: \"5s\"\n  max_tokens: 100\n",
+        "token_budget:\n  window: \"1h\"\n",
+    ] {
+        let md = format!(
+            "---\nname: budget_bad\nmodel: mock-smart\n{bad_yaml}steps:\n  - id: ask\n    type: llm\n    terminal: true\n---\n\n## ask\nhi\n"
+        );
+        let parsed_bad = parse_workflow_markdown(&md).unwrap();
+        let mut models_set = HashSet::new();
+        models_set.insert("mock-smart".to_string());
+        let diags = validate_workflow(&parsed_bad, None, Some(&models_set));
+        assert!(
+            diags.iter().any(|d| d.severity == DiagnosticSeverity::Error && d.code == "INVALID_TOKEN_BUDGET"),
+            "expected INVALID_TOKEN_BUDGET for:\n{bad_yaml}\ngot: {diags:?}"
+        );
+    }
+
+    // 3. Setup store + runtime
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let models = load_models_for_workspace(&home, Some(&ws_dir)).unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &ToolsYamlFile::default(), &resolver, &redactor)
+        .await;
+
+    let store = Arc::new(TursoStore::open(&home.join("budget.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_budget".to_string(),
+        name: "budget-ws".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let wf_window = parse_workflow_markdown(
+        r#"---
+name: window_guarded_wf
+model: mock-smart
+token_budget:
+  window: "1h"
+  max_tokens: 1000
+steps:
+  - id: answer
+    type: llm
+    terminal: true
+---
+
+## answer
+Reply briefly with ok.
+"#,
+    )
+    .unwrap();
+
+    // Insert old run outside the 1h window (2 hours ago) with 10,000 tokens -> new run must SUCCEED
+    store
+        .insert_run(&RunRecord {
+            trace_id: "trace_old_outside_window".to_string(),
+            session_id: "sess_old".to_string(),
+            workspace_id: ws.id.clone(),
+            workspace_name: ws.name.clone(),
+            workflow_name: "window_guarded_wf".to_string(),
+            source: "test".to_string(),
+            parent_trace_id: None,
+            status: RunStatus::Completed,
+            input_json: json!({}),
+            final_output: Some("old".to_string()),
+            error: None,
+            total_tokens: TokenUsage {
+                prompt_tokens: 5000,
+                completion_tokens: 5000,
+                total_tokens: 10_000,
+                cached_prompt_tokens: 0,
+                reasoning_tokens: 0,
+                estimated: false,
+            },
+            latency_ms: 10,
+            started_at: (chrono::Utc::now() - Duration::hours(2)).to_rfc3339(),
+            finished_at: Some((chrono::Utc::now() - Duration::hours(2)).to_rfc3339()),
+        })
+        .await
+        .unwrap();
+
+    let run_ok = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_within_budget".to_string(),
+        session_id: "sess_ok".to_string(),
+        workspace: ws.clone(),
+        workflow: wf_window.clone(),
+        input: json!({}),
+        source: "test".to_string(),
+        models: models.clone(),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run_ok.status, RunStatus::Completed, "err: {:?}", run_ok.error);
+
+    // Insert recent run inside the 1h window (5m ago) with 2,000 tokens -> next run must BLOCK pre-LLM
+    store
+        .insert_run(&RunRecord {
+            trace_id: "trace_recent_heavy".to_string(),
+            session_id: "sess_recent".to_string(),
+            workspace_id: ws.id.clone(),
+            workspace_name: ws.name.clone(),
+            workflow_name: "window_guarded_wf".to_string(),
+            source: "test".to_string(),
+            parent_trace_id: None,
+            status: RunStatus::Completed,
+            input_json: json!({}),
+            final_output: Some("heavy".to_string()),
+            error: None,
+            total_tokens: TokenUsage {
+                prompt_tokens: 1000,
+                completion_tokens: 1000,
+                total_tokens: 2_000,
+                cached_prompt_tokens: 0,
+                reasoning_tokens: 0,
+                estimated: false,
+            },
+            latency_ms: 10,
+            started_at: (chrono::Utc::now() - Duration::minutes(5)).to_rfc3339(),
+            finished_at: Some((chrono::Utc::now() - Duration::minutes(5)).to_rfc3339()),
+        })
+        .await
+        .unwrap();
+
+    let run_blocked = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_blocked_pre".to_string(),
+        session_id: "sess_blocked".to_string(),
+        workspace: ws.clone(),
+        workflow: wf_window,
+        input: json!({}),
+        source: "test".to_string(),
+        models: models.clone(),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run_blocked.status, RunStatus::Failed);
+    assert_eq!(run_blocked.total_tokens.total_tokens, 0);
+    assert!(
+        run_blocked
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Token budget exceeded"),
+        "unexpected error: {:?}",
+        run_blocked.error
+    );
+
+    // 4. Mid-run `max_run_tokens` halts before step 2
+    let wf_per_run = parse_workflow_markdown(
+        r#"---
+name: per_run_guarded_wf
+model: mock-smart
+token_budget:
+  window: "1h"
+  max_run_tokens: 1
+steps:
+  - id: step1
+    type: llm
+  - id: step2
+    type: llm
+    terminal: true
+---
+
+## step1
+Say hi.
+
+## step2
+Say bye.
+"#,
+    )
+    .unwrap();
+
+    let run_mid = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trace_mid_halt".to_string(),
+        session_id: "sess_mid".to_string(),
+        workspace: ws,
+        workflow: wf_per_run,
+        input: json!({}),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run_mid.status, RunStatus::Failed);
+    let mid_err = run_mid.error.as_deref().unwrap_or("");
+    assert!(
+        mid_err.contains("Token budget exceeded") && mid_err.contains("max_run_tokens"),
+        "expected max_run_tokens error, got: {mid_err}"
+    );
+    let mid_detail = store.get_run_detail("trace_mid_halt").await.unwrap().unwrap();
+    assert_eq!(mid_detail.steps.len(), 2);
+    assert_eq!(mid_detail.steps[0].status, RunStatus::Completed);
+    assert_eq!(mid_detail.steps[1].status, RunStatus::Failed);
+    assert_eq!(mid_detail.steps[1].token_usage.total_tokens, 0);
+}
+
+#[tokio::test]
+async fn evaluate_workflow_token_budget_reports_usage_remaining_exceeded_and_resets_at() {
+    use chrono::Duration;
+    use marklet_core::config::workflow::{NormalizedTokenBudget, TokenBudgetStatus};
+    use marklet_core::engine::events::RunRecord;
+    use marklet_core::engine::runner::evaluate_workflow_token_budget;
+    use marklet_core::llm::TokenUsage;
+
+    let home = TempDir::new().unwrap();
+    let store = Arc::new(TursoStore::open(&home.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "budget_eval_ws".to_string(),
+        name: "Budget Eval WS".to_string(),
+        path: home.path().to_string_lossy().to_string(),
+        created_at: "2026-12-01T00:00:00Z".to_string(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+
+    let budget = NormalizedTokenBudget {
+        enabled: true,
+        window: "1h".to_string(),
+        window_secs: 3600,
+        max_tokens: Some(1_000),
+        max_run_tokens: Some(500),
+    };
+
+    // 1. Clean slate: 0 used, full remaining, no resets_at
+    let s0: TokenBudgetStatus =
+        evaluate_workflow_token_budget(&store, &ws.id, "wf_eval", &budget, None, 0)
+            .await
+            .unwrap();
+    assert_eq!(s0.used_tokens, 0);
+    assert_eq!(s0.remaining_tokens, Some(1_000));
+    assert_eq!(s0.utilization_pct, Some(0));
+    assert!(!s0.exceeded);
+    assert!(s0.resets_at.is_none());
+
+    let now = chrono::Utc::now();
+    let mk_run = |trace_id: &str, tokens: u64, ago_mins: i64| RunRecord {
+        trace_id: trace_id.to_string(),
+        session_id: format!("sess_{trace_id}"),
+        workspace_id: ws.id.clone(),
+        workspace_name: ws.name.clone(),
+        workflow_name: "wf_eval".to_string(),
+        source: "schedule".to_string(),
+        parent_trace_id: None,
+        status: RunStatus::Completed,
+        input_json: json!({}),
+        final_output: Some("ok".to_string()),
+        error: None,
+        total_tokens: TokenUsage {
+            prompt_tokens: tokens / 2,
+            completion_tokens: tokens - tokens / 2,
+            total_tokens: tokens,
+            cached_prompt_tokens: 0,
+            reasoning_tokens: 0,
+            estimated: false,
+        },
+        latency_ms: 10,
+        started_at: (now - Duration::minutes(ago_mins)).to_rfc3339(),
+        finished_at: Some((now - Duration::minutes(ago_mins)).to_rfc3339()),
+    };
+
+    // Expired run outside 1h window (ignored)
+    store.insert_run(&mk_run("trc_old", 900, 120)).await.unwrap();
+    // 0-token tick 40m ago (must NOT dictate resets_at)
+    store.insert_run(&mk_run("trc_zero", 0, 40)).await.unwrap();
+    // Oldest consuming run 20m ago (400 tokens) -> drives resets_at = started_at + 1h
+    let oldest_consuming = mk_run("trc_c1", 400, 20);
+    let expected_reset = (chrono::DateTime::parse_from_rfc3339(&oldest_consuming.started_at)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+        + Duration::seconds(3600))
+    .to_rfc3339();
+    store.insert_run(&oldest_consuming).await.unwrap();
+    // Newer consuming run 5m ago (250 tokens)
+    store.insert_run(&mk_run("trc_c2", 250, 5)).await.unwrap();
+
+    let s1 = evaluate_workflow_token_budget(&store, &ws.id, "wf_eval", &budget, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(s1.used_tokens, 650);
+    assert_eq!(s1.remaining_tokens, Some(350));
+    assert_eq!(s1.utilization_pct, Some(65));
+    assert!(!s1.exceeded);
+    assert_eq!(s1.resets_at.as_deref(), Some(expected_reset.as_str()));
+
+    // 2. Adding current_run_tokens pushes over cap -> exceeded == true, clamped to 100%
+    let s2 = evaluate_workflow_token_budget(&store, &ws.id, "wf_eval", &budget, None, 400)
+        .await
+        .unwrap();
+    assert_eq!(s2.used_tokens, 1_050);
+    assert_eq!(s2.remaining_tokens, Some(0));
+    assert_eq!(s2.utilization_pct, Some(100));
+    assert!(s2.exceeded);
+
+    // 3. Disabled budget still reports telemetry while exceeded == false
+    let mut disabled_budget = budget.clone();
+    disabled_budget.enabled = false;
+    let s3 = evaluate_workflow_token_budget(&store, &ws.id, "wf_eval", &disabled_budget, None, 400)
+        .await
+        .unwrap();
+    assert_eq!(s3.used_tokens, 1_050);
+    assert!(!s3.exceeded);
+}
+
+#[tokio::test]
+async fn branch_empty_non_empty_and_exact_priority_matching() {
+    use marklet_core::config::models::load_models_for_workspace;
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::config::workflow::{validate_workflow, DiagnosticSeverity};
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("branch_ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "branch_ws".to_string(),
+        name: "Branch WS".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: "2026-12-01T00:00:00Z".to_string(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    // 1. Exhaustive __empty__ + __non_empty__ (no `default` needed, zero warnings!)
+    let wf_split = parse_workflow_markdown(
+        r#"---
+name: branch_empty_split
+model: mock-smart
+steps:
+  - id: route
+    type: branch
+    on: "{{input.payload?}}"
+    cases:
+      __empty__: empty_end
+      __non_empty__: non_empty_end
+  - id: empty_end
+    type: end
+  - id: non_empty_end
+    type: end
+---
+
+## empty_end
+WAS_EMPTY
+
+## non_empty_end
+HAD_CONTENT
+"#,
+    )
+    .unwrap();
+    let diags = validate_workflow(&wf_split, None, None);
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.severity != DiagnosticSeverity::Error && d.code != "MISSING_BRANCH_DEFAULT"),
+        "unexpected diags: {diags:?}"
+    );
+
+    for (idx, (payload, expected_out, expected_case)) in [
+        ("", "WAS_EMPTY", "__empty__"),
+        ("   \t  ", "WAS_EMPTY", "__empty__"),
+        ("hello", "HAD_CONTENT", "__non_empty__"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let trace_id = format!("trace_split_{idx}");
+        let run = execute_workflow_run(ExecuteRunParams {
+            trace_id: trace_id.clone(),
+            session_id: format!("sess_split_{idx}"),
+            workspace: ws.clone(),
+            workflow: wf_split.clone(),
+            input: json!({ "payload": payload }),
+            source: "test".to_string(),
+            models: models.clone(),
+            registry: registry.clone(),
+            resolver: resolver.clone(),
+            redactor: redactor.clone(),
+            store: store.clone(),
+            approval_broker: broker.clone(),
+            events_tx: events_tx.clone(),
+            approval_timeout_ms: 5_000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(run.status, RunStatus::Completed, "err: {:?}", run.error);
+        assert_eq!(run.final_output.as_deref(), Some(expected_out));
+        let det = store.get_run_detail(&trace_id).await.unwrap().unwrap();
+        assert_eq!(
+            det.steps[0]
+                .branch_decision
+                .as_ref()
+                .map(|b| b.matched_case.as_str()),
+            Some(expected_case)
+        );
+    }
+
+    // 2. Exact match priority (`""` and `"urgent"` beat `__non_empty__`)
+    let wf_priority = parse_workflow_markdown(
+        r#"---
+name: branch_priority
+model: mock-smart
+steps:
+  - id: route
+    type: branch
+    on: "{{input.tag?}}"
+    cases:
+      "": empty_exact
+      urgent: urgent_exact
+      __non_empty__: other_non_empty
+  - id: empty_exact
+    type: end
+  - id: urgent_exact
+    type: end
+  - id: other_non_empty
+    type: end
+---
+
+## empty_exact
+EXACT_EMPTY
+
+## urgent_exact
+EXACT_URGENT
+
+## other_non_empty
+NON_EMPTY_FALLBACK
+"#,
+    )
+    .unwrap();
+    let diags2 = validate_workflow(&wf_priority, None, None);
+    assert!(
+        diags2
+            .iter()
+            .all(|d| d.severity != DiagnosticSeverity::Error && d.code != "MISSING_BRANCH_DEFAULT"),
+        "unexpected diags: {diags2:?}"
+    );
+
+    for (idx, (tag, expected_out, expected_case)) in [
+        ("", "EXACT_EMPTY", ""),
+        ("urgent", "EXACT_URGENT", "urgent"),
+        ("normal", "NON_EMPTY_FALLBACK", "__non_empty__"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let trace_id = format!("trace_prio_{idx}");
+        let run = execute_workflow_run(ExecuteRunParams {
+            trace_id: trace_id.clone(),
+            session_id: format!("sess_prio_{idx}"),
+            workspace: ws.clone(),
+            workflow: wf_priority.clone(),
+            input: json!({ "tag": tag }),
+            source: "test".to_string(),
+            models: models.clone(),
+            registry: registry.clone(),
+            resolver: resolver.clone(),
+            redactor: redactor.clone(),
+            store: store.clone(),
+            approval_broker: broker.clone(),
+            events_tx: events_tx.clone(),
+            approval_timeout_ms: 5_000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(run.status, RunStatus::Completed, "err: {:?}", run.error);
+        assert_eq!(run.final_output.as_deref(), Some(expected_out));
+        let det = store.get_run_detail(&trace_id).await.unwrap().unwrap();
+        assert_eq!(
+            det.steps[0]
+                .branch_decision
+                .as_ref()
+                .map(|b| b.matched_case.as_str()),
+            Some(expected_case)
+        );
+    }
 }

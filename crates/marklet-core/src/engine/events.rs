@@ -214,4 +214,8 @@ pub enum RunEvent {
     WorkspaceChanged {
         workspace_id: String,
     },
+    ServiceStatusChanged {
+        workspace_id: String,
+        service_id: String,
+    },
 }

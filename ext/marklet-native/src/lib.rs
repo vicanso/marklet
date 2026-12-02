@@ -6,9 +6,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::StreamExt;
-use marklet_core::store::starter::default_marklet_home;
+use marklet_core::store::starter::{
+    default_marklet_home, default_storage_namespace, marklet_env_name,
+};
 use marklet_daemon::{
-    discover_healthy_daemon, start_http_server, DaemonConfig, DaemonState, DEFAULT_DAEMON_PORT,
+    default_daemon_port, discover_healthy_daemon, start_http_server, DaemonConfig, DaemonState,
 };
 use nsh_core::prelude::*;
 use serde_json::{json, Value};
@@ -54,6 +56,11 @@ pub struct MarkletNative;
 
 #[module]
 impl MarkletNative {
+    /// Returns the environment-scoped frontend Storage key prefix (`""` in prod, `"dev:"` / `"test:"` in dev/test).
+    pub fn storage_namespace() -> String {
+        default_storage_namespace()
+    }
+
     /// Connects to a healthy local `marklet serve` daemon or starts an in-process daemon,
     /// ensuring the starter workspace exists, and returns bootstrap JSON state.
     pub async fn bootstrap() -> Result<String, String> {
@@ -125,6 +132,27 @@ impl MarkletNative {
         });
         rx.await.map_err(|e| format!("pickDirectory cancelled: {e}"))?
     }
+
+    /// Gracefully shuts down the in-process daemon (stopping managed services and background tasks).
+    pub async fn shutdown() -> Result<(), String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio_rt().spawn(async move {
+            shutdown_inner().await;
+            let _ = tx.send(());
+        });
+        let _ = rx.await;
+        Ok(())
+    }
+}
+
+async fn shutdown_inner() {
+    let handle = {
+        let slot = engine_slot().lock().await;
+        slot.clone()
+    };
+    if let Some(NativeEngineHandle::InProcess { state, .. }) = handle {
+        state.shutdown().await;
+    }
 }
 
 async fn bootstrap_inner() -> Result<String, String> {
@@ -148,19 +176,18 @@ async fn bootstrap_inner() -> Result<String, String> {
                 }
             }
             if slot.is_none() {
+                let port = default_daemon_port();
                 let state = DaemonState::initialize(DaemonConfig {
                     marklet_home: marklet_home.clone(),
                     host: "127.0.0.1".to_string(),
-                    port: DEFAULT_DAEMON_PORT,
+                    port,
                     approval_timeout_ms: 300_000,
                 })
                 .await?;
                 let daemon_url = if disable_bind {
                     None
                 } else {
-                    match start_http_server(state.clone(), "127.0.0.1", DEFAULT_DAEMON_PORT, true)
-                        .await
-                    {
+                    match start_http_server(state.clone(), "127.0.0.1", port, true).await {
                         Ok((addr, _)) => Some(format!("http://{addr}")),
                         Err(_) => None,
                     }
@@ -195,6 +222,8 @@ async fn bootstrap_inner() -> Result<String, String> {
     Ok(json!({
         "daemonUrl": daemon_url,
         "markletHome": marklet_home.to_string_lossy(),
+        "env": marklet_env_name(),
+        "storageNamespace": default_storage_namespace(),
         "mode": mode,
         "health": health,
         "workspaces": ws_val["workspaces"],

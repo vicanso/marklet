@@ -1,15 +1,16 @@
 import { colorScheme, effect, keymap, mount, Text, View } from "nsh";
 import { Application, isAvailable as desktopAvailable, Menu, Tray, Window } from "nsh/desktop";
+import { MarkletNative } from "marklet-native";
 import trayIcon from "./assets/tray.svg";
 import { NewRunDialog } from "./src/components/NewRunDialog";
 import { Sidebar } from "./src/components/Sidebar";
 import { getLangPref, getThemePref, L, setLangPref, setThemePref, toggleTheme } from "./src/lib/i18n";
 import {
   getQuickRunPresets,
-  initUserPreferences,
   setCustomizeTabActive,
 } from "./src/lib/preferences";
 import { OverviewPage } from "./src/pages/OverviewPage";
+import { SchedulesPage } from "./src/pages/SchedulesPage";
 import { SessionsPage } from "./src/pages/SessionsPage";
 import { SettingsPage } from "./src/pages/SettingsPage";
 import { ToolsMcpPage } from "./src/pages/ToolsMcpPage";
@@ -51,7 +52,6 @@ import {
 } from "./src/ui";
 
 function WorkbenchShell() {
-  void initUserPreferences();
   void bootstrapApp();
 
   keymap.bind({
@@ -66,8 +66,9 @@ function WorkbenchShell() {
       selectSection("workflows");
       closeWorkflowEditor();
     },
-    "mod+4": () => selectSection("tools"),
-    "mod+5": () => selectSection("settings"),
+    "mod+4": () => selectSection("schedules"),
+    "mod+5": () => selectSection("tools"),
+    "mod+6": () => selectSection("settings"),
     "mod+n": () => setNewRunModalOpen(true),
   });
 
@@ -81,8 +82,15 @@ function WorkbenchShell() {
       { id: "nav:overview", label: L("Go to Overview", "前往概览工作台"), group: navGroup, shortcut: "mod+1" },
       { id: "nav:sessions", label: L("Go to Runs", "前往运行记录"), group: navGroup, shortcut: "mod+2" },
       { id: "nav:workflows", label: L("Go to Workflows", "前往工作流"), group: navGroup, shortcut: "mod+3" },
-      { id: "nav:tools", label: L("Go to Tools & MCP", "前往工具与 MCP"), group: navGroup, shortcut: "mod+4" },
-      { id: "nav:settings", label: L("Go to Settings", "前往设置"), group: navGroup, shortcut: "mod+5" },
+      {
+        id: "nav:schedules",
+        label: L("Go to Tasks & Services", "前往任务与服务"),
+        group: navGroup,
+        shortcut: "mod+4",
+        keywords: ["schedule", "cron", "script", "timer", "service", "daemon", "background", "startup", "定时", "脚本", "任务", "随启", "常驻", "服务"],
+      },
+      { id: "nav:tools", label: L("Go to Tools & MCP", "前往工具与 MCP"), group: navGroup, shortcut: "mod+5" },
+      { id: "nav:settings", label: L("Go to Settings", "前往设置"), group: navGroup, shortcut: "mod+6" },
       {
         id: "nav:customize",
         label: L("Customize Marklet…", "自定义偏好设置…"),
@@ -152,6 +160,8 @@ function WorkbenchShell() {
     } else if (id === "nav:workflows") {
       selectSection("workflows");
       closeWorkflowEditor();
+    } else if (id === "nav:schedules") {
+      selectSection("schedules");
     } else if (id === "nav:tools") {
       selectSection("tools");
     } else if (id === "nav:settings") {
@@ -259,6 +269,9 @@ function WorkbenchShell() {
             <If when={activeSection() === "workflows"}>
               <WorkflowsPage />
             </If>
+            <If when={activeSection() === "schedules"}>
+              <SchedulesPage />
+            </If>
             <If when={activeSection() === "tools"}>
               <ToolsMcpPage />
             </If>
@@ -283,11 +296,27 @@ function WorkbenchShell() {
 
 function App() {
   if (desktopAvailable) {
+    let quitting = false;
+    const shutdownAndQuit = async () => {
+      if (quitting) return;
+      quitting = true;
+      try {
+        await MarkletNative.shutdown();
+      } catch {
+        // best-effort shutdown before exiting
+      }
+      Application.quit();
+    };
+
     Application.setQuitMode("explicit");
     Application.on("reopen", () => {
       setWindowVisible(true);
       Window.get("main")?.focus();
     });
+    Application.on("quitRequest", () => {
+      void shutdownAndQuit();
+    });
+    Application.on("quit", () => MarkletNative.shutdown().catch(() => {}));
 
     effect(() => {
       const pending = getPendingApprovalCount();
@@ -352,7 +381,8 @@ function App() {
                 closeWorkflowEditor();
               },
             },
-            { label: L("Tools & MCP", "工具与 MCP"), shortcut: "mod+4", onSelect: () => selectSection("tools") },
+            { label: L("Tasks & Services", "任务与服务"), shortcut: "mod+4", onSelect: () => selectSection("schedules") },
+            { label: L("Tools & MCP", "工具与 MCP"), shortcut: "mod+5", onSelect: () => selectSection("tools") },
           ],
         },
         {
@@ -399,7 +429,7 @@ function App() {
           { type: "separator" },
           {
             label: L("Quit Marklet", "退出 Marklet"),
-            onSelect: () => Application.quit(),
+            onSelect: () => void shutdownAndQuit(),
           },
         ],
       });

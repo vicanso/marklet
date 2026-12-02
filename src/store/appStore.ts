@@ -1,19 +1,23 @@
 import { Notifications, signal } from "nsh";
 import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { MarkletNative } from "marklet-native";
-import { initPreferences, L } from "../lib/i18n";
-import { getDefaultHomeTab, initUserPreferences } from "../lib/preferences";
+import { initPreferences, L, setI18nStorageNamespace } from "../lib/i18n";
+import { getDefaultHomeTab, initUserPreferences, setPrefsStorageNamespace } from "../lib/preferences";
 import { dismissToast, pushToast } from "../ui";
 import type {
   AppSection,
   ApprovalRequestRecord,
   DaemonHealth,
+  ManagedServiceConfig,
+  ManagedServiceStatus,
   McpServerConfig,
   McpServerStatus,
   ModelConfig,
   RunDetail,
   RunEvent,
   RunRecord,
+  ScheduledJobConfig,
+  ScheduledJobsOverview,
   ScheduleStatusItem,
   SecretInfo,
   SessionSummary,
@@ -38,6 +42,8 @@ const workspaces = signal<WorkspaceRecord[]>([]);
 const activeWorkspaceId = signal<string>("starter");
 const sessionWorkspaceFilter = signal<string>("all");
 const sessionStatusFilter = signal<string>("all");
+const sessionSourceFilter = signal<string>("all");
+const sessionHideEmpty = signal<boolean>(false);
 const sessionSearchQuery = signal<string>("");
 const groupBySession = signal<boolean>(true);
 
@@ -70,6 +76,10 @@ const statsOverview = signal<StatsOverview | null>(null);
 const statsRange = signal<StatsRange>("7d");
 const statsScope = signal<StatsScope>("workspace");
 const scheduleStatuses = signal<ScheduleStatusItem[]>([]);
+const scheduledJobs = signal<ScheduledJobConfig[]>([]);
+const managedServices = signal<ManagedServiceConfig[]>([]);
+const serviceStatuses = signal<ManagedServiceStatus[]>([]);
+const schedulesYamlDraft = signal<string>("");
 const statsLoading = signal(false);
 
 export type SettingsTab = "general" | "workspaces" | "models" | "secrets" | "engine" | "gallery";
@@ -96,6 +106,8 @@ export const getWorkspaces = () => workspaces();
 export const getActiveWorkspaceId = () => activeWorkspaceId();
 export const getSessionWorkspaceFilter = () => sessionWorkspaceFilter();
 export const getSessionStatusFilter = () => sessionStatusFilter();
+export const getSessionSourceFilter = () => sessionSourceFilter();
+export const getSessionHideEmpty = () => sessionHideEmpty();
 export const getSessionSearchQuery = () => sessionSearchQuery();
 export const isGroupBySession = () => groupBySession();
 
@@ -128,6 +140,10 @@ export const getStatsOverview = () => statsOverview();
 export const getStatsRange = () => statsRange();
 export const getStatsScope = () => statsScope();
 export const getScheduleStatuses = () => scheduleStatuses();
+export const getScheduledJobs = () => scheduledJobs();
+export const getManagedServices = () => managedServices();
+export const getServiceStatuses = () => serviceStatuses();
+export const getSchedulesYamlDraft = () => schedulesYamlDraft();
 export const isStatsLoading = () => statsLoading();
 
 export const isNewRunModalOpen = () => newRunModalOpen();
@@ -188,7 +204,16 @@ export function selectSection(next: AppSection) {
   } else if (next === "overview") {
     void refreshStats();
     void refreshSchedules();
+    void refreshServices();
+  } else if (next === "schedules") {
+    void refreshScheduledJobs();
+    void refreshSchedules();
+    void refreshServices();
   }
+}
+
+export function setSchedulesYamlDraft(content: string) {
+  schedulesYamlDraft.set(content);
 }
 
 export function setGroupBySession(next: boolean) {
@@ -217,6 +242,9 @@ async function apiJson<T>(method: string, path: string, body?: unknown): Promise
 export async function bootstrapApp() {
   try {
     bootError.set(null);
+    const storageNs = MarkletNative.storageNamespace();
+    setI18nStorageNamespace(storageNs);
+    setPrefsStorageNamespace(storageNs);
     await initPreferences();
     await initUserPreferences();
     section.set(getDefaultHomeTab());
@@ -276,7 +304,9 @@ async function loadWorkspaceResources(workspaceId: string) {
     refreshTools(workspaceId),
     refreshModels(workspaceId),
     refreshSecrets(workspaceId),
+    refreshScheduledJobs(workspaceId),
     refreshSchedules(workspaceId),
+    refreshServices(workspaceId),
   ]);
 }
 
@@ -291,10 +321,14 @@ export async function selectWorkspace(workspaceId: string) {
 export async function setSessionFilters(opts: {
   workspaceId?: string;
   status?: string;
+  source?: string;
+  hideEmpty?: boolean;
   q?: string;
 }) {
   if (opts.workspaceId !== undefined) sessionWorkspaceFilter.set(opts.workspaceId);
   if (opts.status !== undefined) sessionStatusFilter.set(opts.status);
+  if (opts.source !== undefined) sessionSourceFilter.set(opts.source);
+  if (opts.hideEmpty !== undefined) sessionHideEmpty.set(opts.hideEmpty);
   if (opts.q !== undefined) sessionSearchQuery.set(opts.q);
   await refreshSessions();
 }
@@ -312,9 +346,13 @@ export async function refreshSessions() {
   const params: string[] = [];
   const ws = sessionWorkspaceFilter();
   const st = sessionStatusFilter();
+  const src = sessionSourceFilter();
+  const hideEmpty = sessionHideEmpty();
   const q = sessionSearchQuery().trim();
   if (ws && ws !== "all") params.push(`workspace_id=${encodeURIComponent(ws)}`);
   if (st && st !== "all") params.push(`status=${encodeURIComponent(st)}`);
+  if (src && src !== "all") params.push(`source=${encodeURIComponent(src)}`);
+  if (hideEmpty) params.push("hide_empty=true");
   if (q) params.push(`q=${encodeURIComponent(q)}`);
   const qs = params.length > 0 ? `?${params.join("&")}` : "";
 
@@ -385,6 +423,248 @@ export async function setStatsScope(next: StatsScope) {
   await Promise.all([refreshStats(), refreshSchedules()]);
 }
 
+function applyScheduledJobsOverview(res: ScheduledJobsOverview) {
+  scheduledJobs.set(res.jobs ?? []);
+  managedServices.set(res.services ?? []);
+  if (res.service_statuses) {
+    serviceStatuses.set(res.service_statuses);
+  }
+  schedulesYamlDraft.set(res.raw_yaml ?? "");
+}
+
+function patchServiceStatus(status: ManagedServiceStatus) {
+  serviceStatuses.update((prev) => {
+    const idx = prev.findIndex((s) => s.id === status.id && s.workspace_id === status.workspace_id);
+    if (idx === -1) return [...prev, status];
+    return prev.map((s, i) => (i === idx ? status : s));
+  });
+}
+
+export async function refreshServices(workspaceId: string = activeWorkspaceId()) {
+  try {
+    const res = await apiJson<{ services: ManagedServiceStatus[] }>(
+      "GET",
+      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services`,
+    );
+    serviceStatuses.set(res.services ?? []);
+  } catch {
+    // ignore transient poll failure
+  }
+}
+
+export async function upsertManagedService(
+  service: ManagedServiceConfig,
+  originalId?: string | null,
+  workspaceId: string = activeWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ScheduledJobsOverview>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services/item`,
+    { original_id: originalId || undefined, service },
+  );
+  applyScheduledJobsOverview(res);
+  await refreshSecrets(workspaceId);
+  pushToast({
+    title: originalId
+      ? L(`Updated service ${service.id}`, `已更新随启服务 ${service.id}`)
+      : L(`Created service ${service.id}`, `已创建随启服务 ${service.id}`),
+    tone: "success",
+  });
+}
+
+export async function deleteManagedService(
+  serviceId: string,
+  workspaceId: string = activeWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ScheduledJobsOverview>(
+    "DELETE",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services/item/${encodeURIComponent(serviceId)}`,
+  );
+  applyScheduledJobsOverview(res);
+  await refreshSecrets(workspaceId);
+  pushToast({
+    title: L(`Deleted service ${serviceId}`, `已删除随启服务 ${serviceId}`),
+    tone: "info",
+  });
+}
+
+export async function toggleManagedService(
+  serviceId: string,
+  enabled: boolean,
+  workspaceId: string = activeWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ScheduledJobsOverview>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services/item/${encodeURIComponent(serviceId)}/toggle`,
+    { enabled },
+  );
+  applyScheduledJobsOverview(res);
+  pushToast({
+    title: enabled
+      ? L(`Enabled auto-start for ${serviceId}`, `已开启 ${serviceId} 随应用启动`)
+      : L(`Disabled auto-start for ${serviceId}`, `已关闭 ${serviceId} 随应用启动`),
+    tone: enabled ? "success" : "info",
+  });
+}
+
+export async function startManagedService(
+  serviceId: string,
+  workspaceId: string = activeWorkspaceId(),
+): Promise<ManagedServiceStatus> {
+  const res = await apiJson<{ status: ManagedServiceStatus }>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services/item/${encodeURIComponent(serviceId)}/start`,
+  );
+  patchServiceStatus(res.status);
+  return res.status;
+}
+
+export async function stopManagedService(
+  serviceId: string,
+  workspaceId: string = activeWorkspaceId(),
+): Promise<ManagedServiceStatus> {
+  const res = await apiJson<{ status: ManagedServiceStatus }>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services/item/${encodeURIComponent(serviceId)}/stop`,
+  );
+  patchServiceStatus(res.status);
+  return res.status;
+}
+
+export async function restartManagedService(
+  serviceId: string,
+  workspaceId: string = activeWorkspaceId(),
+): Promise<ManagedServiceStatus> {
+  const res = await apiJson<{ status: ManagedServiceStatus }>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services/item/${encodeURIComponent(serviceId)}/restart`,
+  );
+  patchServiceStatus(res.status);
+  return res.status;
+}
+
+export async function refreshScheduledJobs(workspaceId: string = activeWorkspaceId()) {
+  const res = await apiJson<ScheduledJobsOverview>(
+    "GET",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/scheduled-jobs`,
+  );
+  applyScheduledJobsOverview(res);
+}
+
+export async function saveSchedulesYaml(
+  rawYaml: string,
+  workspaceId: string = activeWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ScheduledJobsOverview>(
+    "PUT",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/scheduled-jobs`,
+    { raw_yaml: rawYaml },
+  );
+  applyScheduledJobsOverview(res);
+  await Promise.all([refreshSchedules(workspaceId), refreshSecrets(workspaceId)]);
+  pushToast({ title: L("Saved config/schedules.yaml", "已保存定时任务配置 schedules.yaml"), tone: "success" });
+}
+
+export async function upsertScheduledJob(
+  job: ScheduledJobConfig,
+  originalId?: string | null,
+  workspaceId: string = activeWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ScheduledJobsOverview>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/scheduled-jobs/item`,
+    { original_id: originalId || undefined, job },
+  );
+  applyScheduledJobsOverview(res);
+  await Promise.all([refreshSchedules(workspaceId), refreshSecrets(workspaceId)]);
+  pushToast({
+    title: originalId
+      ? L(`Updated scheduled task ${job.id}`, `已更新定时任务 ${job.id}`)
+      : L(`Created scheduled task ${job.id}`, `已创建定时任务 ${job.id}`),
+    tone: "success",
+  });
+}
+
+export async function deleteScheduledJob(
+  jobId: string,
+  workspaceId: string = activeWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ScheduledJobsOverview>(
+    "DELETE",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/scheduled-jobs/item/${encodeURIComponent(jobId)}`,
+  );
+  applyScheduledJobsOverview(res);
+  await Promise.all([refreshSchedules(workspaceId), refreshSecrets(workspaceId)]);
+  pushToast({
+    title: L(`Deleted scheduled task ${jobId}`, `已删除定时任务 ${jobId}`),
+    tone: "info",
+  });
+}
+
+export async function toggleScheduledJob(
+  jobId: string,
+  enabled: boolean,
+  workspaceId: string = activeWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ScheduledJobsOverview>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/scheduled-jobs/item/${encodeURIComponent(jobId)}/toggle`,
+    { enabled },
+  );
+  applyScheduledJobsOverview(res);
+  await refreshSchedules(workspaceId);
+  pushToast({
+    title: enabled
+      ? L(`Enabled scheduled task ${jobId}`, `已启用定时任务 ${jobId}`)
+      : L(`Paused scheduled task ${jobId}`, `已暂停定时任务 ${jobId}`),
+    tone: enabled ? "success" : "info",
+  });
+}
+
+export async function toggleWorkflowSchedule(
+  workspaceId: string,
+  workflowName: string,
+  enabled: boolean,
+): Promise<void> {
+  const res = await apiJson<{ workflow: WorkflowDetail; schedules: ScheduleStatusItem[] }>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/workflows/${encodeURIComponent(workflowName)}/schedule/toggle`,
+    { enabled },
+  );
+  if (res.schedules) {
+    scheduleStatuses.set(res.schedules);
+  } else {
+    await refreshSchedules(workspaceId);
+  }
+  if (selectedWorkflowName() === workflowName && activeWorkspaceId() === workspaceId) {
+    workflowDetail.set(res.workflow);
+    workflowDraft.set(res.workflow.raw_markdown);
+  }
+  await refreshWorkflows(workspaceId);
+  pushToast({
+    title: enabled
+      ? L(`Enabled schedule for ${workflowName}`, `已启用定时工作流 ${workflowName}`)
+      : L(`Paused schedule for ${workflowName}`, `已暂停定时工作流 ${workflowName}`),
+    tone: enabled ? "success" : "info",
+  });
+}
+
+export async function triggerScheduledJob(
+  workspaceId: string,
+  jobId: string,
+  opts?: { openDetail?: boolean },
+): Promise<RunRecord> {
+  const res = await apiJson<{ run: RunRecord }>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/scheduled-jobs/item/${encodeURIComponent(jobId)}/run`,
+  );
+  await Promise.all([refreshSessions(), refreshSchedules(workspaceId), refreshHealth(), refreshStats()]);
+  if (opts?.openDetail) {
+    await openRunDetail(res.run.trace_id);
+  }
+  return res.run;
+}
+
 export async function cancelRun(traceId: string): Promise<void> {
   await apiJson<{ run: RunRecord }>(
     "POST",
@@ -430,6 +710,8 @@ export async function refreshWorkflows(workspaceId: string = activeWorkspaceId()
     }
   } else if (current && !draftIsDirty) {
     await openWorkflow(current, workspaceId);
+  } else if (current && draftIsDirty) {
+    void validateWorkflowDraft(workflowDraft(), current, workspaceId);
   }
 }
 
@@ -452,6 +734,54 @@ export async function openWorkflow(name: string, workspaceId: string = activeWor
   workflowDraft.set(res.workflow.raw_markdown);
 }
 
+export async function refreshActiveWorkflowDiagnostics(
+  workspaceId: string = activeWorkspaceId(),
+): Promise<void> {
+  if (workspaceId !== activeWorkspaceId()) return;
+  const cur = workflowDetail();
+  const curName = cur?.name ?? selectedWorkflowName();
+  if (!cur || !curName) return;
+
+  const draftAtStart = workflowDraft();
+  const draftIsDirty = draftAtStart !== cur.raw_markdown;
+
+  if (draftIsDirty) {
+    await validateWorkflowDraft(draftAtStart, curName, workspaceId);
+    return;
+  }
+
+  try {
+    const res = await apiJson<{ workflow: WorkflowDetail }>(
+      "GET",
+      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/workflows/${encodeURIComponent(curName)}`,
+    );
+    if (activeWorkspaceId() !== workspaceId) return;
+    const latest = workflowDetail();
+    if (!latest || latest.file_name !== cur.file_name || selectedWorkflowName() !== curName) {
+      return;
+    }
+    const editedDuringFetch = workflowDraft() !== latest.raw_markdown;
+    if (editedDuringFetch) {
+      workflowDetail.set({
+        ...latest,
+        diagnostics: res.workflow.diagnostics,
+        token_budget_status: res.workflow.token_budget_status ?? latest.token_budget_status,
+      });
+      void validateWorkflowDraft(workflowDraft(), curName, workspaceId);
+      return;
+    }
+    workflowDetail.set({
+      ...latest,
+      diagnostics: res.workflow.diagnostics,
+      token_budget_status: res.workflow.token_budget_status ?? latest.token_budget_status,
+      inputs: res.workflow.inputs,
+      parsed: res.workflow.parsed,
+    });
+  } catch {
+    // ignore transient refresh failure
+  }
+}
+
 export async function validateWorkflowDraft(
   content: string,
   name?: string,
@@ -470,6 +800,7 @@ export async function validateWorkflowDraft(
         ...res.workflow,
         raw_markdown: prev ? prev.raw_markdown : res.workflow.raw_markdown,
         file_name: prev ? prev.file_name : res.workflow.file_name,
+        token_budget_status: res.workflow.token_budget_status ?? prev?.token_budget_status,
       });
     }
     return res.workflow;
@@ -718,6 +1049,11 @@ export async function reconnectMcpServer(
   );
   mcpServers.set(res.mcp_servers);
   tools.set(res.tools);
+  await Promise.all([
+    refreshActiveWorkflowDiagnostics(workspaceId),
+    refreshWorkflows(workspaceId),
+    refreshHealth(),
+  ]);
   pushToast({
     title: L(`Reconnected MCP server ${serverName}`, `已重连 MCP 服务 ${serverName}`),
     tone: "info",
@@ -879,7 +1215,9 @@ function handleIncomingEvent(evt: RunEvent) {
         pushToast({
           title:
             r.source === "schedule"
-              ? L("Scheduled workflow triggered", "定时工作流已触发")
+              ? r.workflow_name.startsWith("job:")
+                ? L("Scheduled task triggered", "定时任务已触发")
+                : L("Scheduled workflow triggered", "定时工作流已触发")
               : L(
                   `External ${r.source.toUpperCase()} run started`,
                   `外部 ${r.source.toUpperCase()} 运行已启动`,
@@ -950,6 +1288,12 @@ function handleIncomingEvent(evt: RunEvent) {
       void refreshSessions();
       void refreshHealth();
       void refreshStats();
+      if (r.source === "schedule" || r.workflow_name.startsWith("job:") || (r.total_tokens?.total_tokens ?? 0) > 0) {
+        void refreshSchedules();
+      }
+      if ((r.total_tokens?.total_tokens ?? 0) > 0 && r.workspace_id === activeWorkspaceId()) {
+        void refreshWorkflows(r.workspace_id);
+      }
       if (r.trace_id === selectedTraceId()) {
         void selectTrace(r.trace_id);
       }
@@ -968,6 +1312,9 @@ function handleIncomingEvent(evt: RunEvent) {
     case "mcp_status_changed": {
       if (evt.data.workspace_id === activeWorkspaceId()) {
         mcpServers.set(evt.data.servers);
+        void refreshTools(evt.data.workspace_id);
+        void refreshWorkflows(evt.data.workspace_id);
+        void refreshActiveWorkflowDiagnostics(evt.data.workspace_id);
       }
       void refreshHealth();
       break;
@@ -975,9 +1322,18 @@ function handleIncomingEvent(evt: RunEvent) {
     case "workspace_changed": {
       if (evt.data.workspace_id === activeWorkspaceId()) {
         void refreshWorkflows(evt.data.workspace_id);
+        void refreshActiveWorkflowDiagnostics(evt.data.workspace_id);
+        void refreshScheduledJobs(evt.data.workspace_id);
         void refreshSchedules(evt.data.workspace_id);
+        void refreshServices(evt.data.workspace_id);
       }
       void refreshStats();
+      break;
+    }
+    case "service_status_changed": {
+      if (evt.data.workspace_id === activeWorkspaceId()) {
+        void refreshServices(evt.data.workspace_id);
+      }
       break;
     }
   }

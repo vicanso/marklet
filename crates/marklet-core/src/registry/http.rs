@@ -26,9 +26,7 @@ pub async fn execute_http_tool(
         return ToolExecOutcome::Error(format!("http tool `{}` has empty url", config.name));
     }
 
-    let url = match render_tool_param_template(raw_url, args)
-        .and_then(|s| resolver.resolve_template(&s, redactor).map_err(|e| e.to_string()))
-    {
+    let url = match render_http_string_template(raw_url, args, resolver, redactor) {
         Ok(u) => u,
         Err(e) => return ToolExecOutcome::Error(e),
     };
@@ -44,9 +42,7 @@ pub async fn execute_http_tool(
         .timeout(Duration::from_millis(config.timeout_ms.max(100)));
 
     for (k, v) in &config.headers {
-        let rendered = match render_tool_param_template(v, args)
-            .and_then(|s| resolver.resolve_template(&s, redactor).map_err(|e| e.to_string()))
-        {
+        let rendered = match render_http_string_template(v, args, resolver, redactor) {
             Ok(val) => val,
             Err(e) => return ToolExecOutcome::Error(e),
         };
@@ -79,6 +75,20 @@ pub async fn execute_http_tool(
     }
 }
 
+/// Resolve static `${SECRET}` placeholders authored in tool config before runtime `{{param}}` substitution,
+/// so user/LLM payloads containing `${var}` (e.g. code snippets) pass through verbatim without triggering MissingSecret.
+fn render_http_string_template(
+    template: &str,
+    args: &Value,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<String, String> {
+    let with_secrets = resolver
+        .resolve_template(template, redactor)
+        .map_err(|e| e.to_string())?;
+    render_tool_param_template(&with_secrets, args)
+}
+
 fn render_json_template(
     val: &Value,
     args: &Value,
@@ -86,13 +96,9 @@ fn render_json_template(
     redactor: &SecretRedactor,
 ) -> Result<Value, String> {
     match val {
-        Value::String(s) => {
-            let rendered = render_tool_param_template(s, args)?;
-            let with_secrets = resolver
-                .resolve_template(&rendered, redactor)
-                .map_err(|e| e.to_string())?;
-            Ok(Value::String(with_secrets))
-        }
+        Value::String(s) => Ok(Value::String(render_http_string_template(
+            s, args, resolver, redactor,
+        )?)),
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
@@ -108,5 +114,42 @@ fn render_json_template(
             Ok(Value::Object(out))
         }
         _ => Ok(val.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    #[test]
+    fn renders_wecom_markdown_v2_payload_and_preserves_code_dollar_vars() {
+        let dir = TempDir::new().unwrap();
+        let resolver = SecretResolver::new(dir.path().to_path_buf(), None);
+        let redactor = SecretRedactor::new();
+
+        let body_tpl = json!({
+            "msgtype": "markdown_v2",
+            "markdown_v2": {
+                "content": "{{content}}"
+            }
+        });
+        let md = "# 一、标题\n> 引用\n```ts\nconst url = `${endpoint}/send`;\n```\n| 姓名 | 状态 |\n| :--- | :--- |\n| 张三 | OK |";
+        let args = json!({
+            "webhook_url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo",
+            "content": md
+        });
+
+        let rendered = render_json_template(&body_tpl, &args, &resolver, &redactor).unwrap();
+        assert_eq!(
+            rendered,
+            json!({
+                "msgtype": "markdown_v2",
+                "markdown_v2": {
+                    "content": md
+                }
+            })
+        );
     }
 }
