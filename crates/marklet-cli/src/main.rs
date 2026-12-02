@@ -21,8 +21,12 @@ use marklet_core::registry::ts::{
     check_sandbox_ts_syntax, detect_ts_host_runtime, load_ts_source,
 };
 use marklet_core::registry::ToolRegistry;
-use marklet_core::store::turso::TursoStore;
+use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
 use marklet_core::store::starter::{default_marklet_home, ensure_starter_workspace};
+use marklet_core::testing::{
+    run_workspace_tests, validate_workspace_test_files, RunWorkspaceTestsOptions,
+    TestValidationContext,
+};
 use marklet_daemon::{
     default_daemon_port, discover_healthy_daemon, start_http_server, DaemonConfig, DaemonState,
 };
@@ -65,6 +69,17 @@ enum Commands {
     Check {
         #[arg(long)]
         workspace: Option<PathBuf>,
+    },
+    /// Execute sealed workflow test cases
+    Test {
+        /// Optional workflow name or file stem
+        workflow: Option<String>,
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        case: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// List recent sessions recorded in the local store
     Sessions {
@@ -122,6 +137,12 @@ async fn main() {
             json,
         } => cmd_run(workflow, input, session, workspace, no_interactive, json).await,
         Commands::Check { workspace } => cmd_check(workspace).await,
+        Commands::Test {
+            workflow,
+            workspace,
+            case,
+            json,
+        } => cmd_test(workflow, workspace, case, json).await,
         Commands::Sessions {
             workspace,
             status,
@@ -789,10 +810,159 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
         }
     }
 
+    let test_diags = validate_workspace_test_files(
+        &ws_dir,
+        &TestValidationContext {
+            available_workflows: &avail_wfs,
+            workflow_contracts: &wf_contracts,
+            registered_tools: &reg_tools,
+            approval_gated_tools: &approval_tools,
+            configured_mcp_servers: &configured_mcp,
+        },
+    );
+    for d in test_diags {
+        let tag = match d.severity {
+            DiagnosticSeverity::Error => {
+                total_errors += 1;
+                "ERR"
+            }
+            DiagnosticSeverity::Warning => "WRN",
+            DiagnosticSeverity::Info => "INF",
+        };
+        println!("{tag} {} [{}] {}", d.file_name, d.code, d.message);
+    }
+
     if total_errors > 0 {
         Err(format!("check failed with {total_errors} error(s)"))
     } else {
         println!("All workflows and configs passed static checks.");
+        Ok(())
+    }
+}
+
+async fn cmd_test(
+    workflow: Option<String>,
+    workspace: Option<PathBuf>,
+    case: Option<String>,
+    json: bool,
+) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let ws_dir = if let Some(p) = workspace {
+        p
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        if cwd.join("workflows").exists() {
+            cwd
+        } else {
+            marklet_home.join("workspaces").join("starter")
+        }
+    };
+    if !ws_dir.exists() {
+        return Err(format!("Workspace `{}` does not exist", ws_dir.display()));
+    }
+    let canon = ws_dir
+        .canonicalize()
+        .unwrap_or(ws_dir)
+        .to_string_lossy()
+        .to_string();
+    let ws_path = PathBuf::from(&canon);
+    let persistent_store = Arc::new(TursoStore::open(&marklet_home.join("state.db")).await?);
+    let ws_rec = match persistent_store.get_workspace_by_path(&canon).await? {
+        Some(existing) => existing,
+        None => WorkspaceRecord {
+            id: format!("cli-test-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]),
+            name: ws_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("workspace")
+                .to_string(),
+            path: canon,
+            created_at: String::new(),
+        },
+    };
+
+    let tools_file = load_tools_file(&ws_path).map_err(|e| e.to_string())?;
+    let models = load_models_for_workspace(&marklet_home, Some(&ws_path)).map_err(|e| e.to_string())?;
+    let default_model =
+        load_default_model_for_workspace(&marklet_home, Some(&ws_path)).map_err(|e| e.to_string())?;
+    let resolver = Arc::new(SecretResolver::new(marklet_home, Some(&ws_path)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_path.clone()));
+    registry
+        .reload(&ws_path, &tools_file, &resolver, &redactor)
+        .await;
+
+    let summary = run_workspace_tests(RunWorkspaceTestsOptions {
+        workspace: ws_rec,
+        workflow_filter: workflow.clone(),
+        case_filter: case.clone(),
+        include_callers: false,
+        models,
+        default_model,
+        registry,
+        resolver,
+        redactor,
+        persistent_store,
+    })
+    .await?;
+
+    let has_static_err = summary
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == DiagnosticSeverity::Error);
+
+    if summary.results.is_empty() && !has_static_err {
+        if json {
+            println!("[]");
+        } else if let Some(wf) = workflow {
+            println!("No test cases for {wf}");
+        } else {
+            println!("No test cases found");
+        }
+        return Ok(());
+    }
+
+    if json {
+        let formatted = serde_json::to_string_pretty(&summary.results).map_err(|e| e.to_string())?;
+        println!("{formatted}");
+        if has_static_err {
+            for d in &summary.diagnostics {
+                if d.severity == DiagnosticSeverity::Error {
+                    eprintln!("ERR {} [{}] {}", d.file_name, d.code, d.message);
+                }
+            }
+        }
+        if summary.failed > 0 || has_static_err {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if summary.results.is_empty() && has_static_err {
+        for d in &summary.diagnostics {
+            if d.severity == DiagnosticSeverity::Error {
+                eprintln!("ERR {} [{}] {}", d.file_name, d.code, d.message);
+            }
+        }
+        return Err("workflow test static validation failed".to_string());
+    }
+
+    for res in &summary.results {
+        if res.passed {
+            println!("✓ {} :: {} ({}ms)", res.workflow, res.case_name, res.duration_ms);
+        } else {
+            let first_failure = res
+                .failures
+                .first()
+                .map(String::as_str)
+                .unwrap_or("test failed");
+            println!("✗ {} :: {} — {}", res.workflow, res.case_name, first_failure);
+        }
+    }
+
+    if summary.failed > 0 || has_static_err {
+        Err(format!("{} test case(s) failed", summary.failed.max(1)))
+    } else {
         Ok(())
     }
 }

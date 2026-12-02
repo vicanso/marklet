@@ -2840,6 +2840,45 @@ pub fn is_allowed_tool(patterns: &[String], tool_name: &str) -> bool {
     patterns.iter().any(|p| tool_pattern_matches(p, tool_name))
 }
 
+/// Extract all statically declared sub-workflow call targets referenced by `wf`,
+/// covering `type: workflow` (`workflow:`, `cases`, `workflow_cases`) and `type: llm` (`workflows:`).
+pub fn extract_workflow_call_targets(wf: &ParsedWorkflow) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    let mut push_target = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == END_TARGET_ID || trimmed.contains("{{") {
+            return;
+        }
+        if seen.insert(trimmed.to_string()) {
+            targets.push(trimmed.to_string());
+        }
+    };
+
+    for step in &wf.steps {
+        match step.step_type {
+            StepType::Workflow => {
+                if let Some(target) = step.workflow.as_deref() {
+                    push_target(target);
+                }
+                for target in step.cases.values() {
+                    push_target(target);
+                }
+                for target in step.legacy_workflow_cases.values() {
+                    push_target(target);
+                }
+            }
+            StepType::Llm => {
+                for target in &step.workflows {
+                    push_target(target);
+                }
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
 fn diag(line: u32, severity: DiagnosticSeverity, code: &str, message: impl Into<String>) -> WorkflowDiagnostic {
     WorkflowDiagnostic {
         line,

@@ -108,6 +108,15 @@ CREATE TABLE IF NOT EXISTS workflow_checkpoints (
     PRIMARY KEY (workspace_id, workflow_name, checkpoint_key)
 );
 CREATE INDEX IF NOT EXISTS idx_checkpoints_ws_wf ON workflow_checkpoints(workspace_id, workflow_name);
+
+CREATE TABLE IF NOT EXISTS test_token_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    total_tokens INTEGER NOT NULL,
+    started_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_test_tokens_ws_wf ON test_token_usage(workspace_id, workflow_name, started_at);
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,6 +213,18 @@ impl TursoStore {
             .build()
             .await
             .map_err(|e| e.to_string())?;
+        Self::init_from_db(db).await
+    }
+
+    pub async fn open_in_memory() -> Result<Self, String> {
+        let db = Builder::new_local(":memory:")
+            .build()
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::init_from_db(db).await
+    }
+
+    async fn init_from_db(db: Database) -> Result<Self, String> {
         let conn = db.connect().map_err(|e| e.to_string())?;
         let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
 
@@ -1302,7 +1323,94 @@ impl TursoStore {
                 }
             }
         }
+
+        let test_rows = query_all(
+            &conn,
+            "SELECT total_tokens, started_at
+             FROM test_token_usage
+             WHERE workspace_id = ?1 AND workflow_name = ?2
+             ORDER BY started_at DESC",
+            params![workspace_id, workflow_name],
+            |row| Ok((row_i64(row, 0)?, row_str(row, 1)?)),
+        )
+        .await?;
+
+        for (tokens_i64, started_at) in test_rows {
+            if let Ok(started_dt) =
+                DateTime::parse_from_rfc3339(&started_at).map(|d| d.with_timezone(&Utc))
+            {
+                if started_dt >= since_dt {
+                    let tokens = tokens_i64.max(0) as u64;
+                    total = total.saturating_add(tokens);
+                    if tokens > 0 {
+                        match oldest_dt {
+                            None => oldest_dt = Some(started_dt),
+                            Some(cur) if started_dt < cur => oldest_dt = Some(started_dt),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         Ok((total, oldest_dt.map(|dt| dt.to_rfc3339())))
+    }
+
+    pub async fn record_test_token_usage(
+        &self,
+        workspace_id: &str,
+        workflow_name: &str,
+        total_tokens: u64,
+        started_at: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO test_token_usage (workspace_id, workflow_name, total_tokens, started_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                workspace_id,
+                workflow_name,
+                total_tokens.min(i64::MAX as u64) as i64,
+                started_at
+            ],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn list_descendant_runs(
+        &self,
+        root_trace_id: &str,
+    ) -> Result<Vec<(RunRecord, Vec<StepExecutionRecord>)>, String> {
+        let conn = self.conn.lock().await;
+        let child_sql = format!(
+            "SELECT {RUN_SELECT_COLS} FROM runs WHERE parent_trace_id = ?1 ORDER BY started_at ASC"
+        );
+        let step_sql = format!(
+            "SELECT {STEP_SELECT_COLS} FROM run_steps WHERE trace_id = ?1 ORDER BY step_index ASC, id ASC"
+        );
+
+        let mut queue = std::collections::VecDeque::from([root_trace_id.to_string()]);
+        let mut visited = std::collections::HashSet::from([root_trace_id.to_string()]);
+        let mut results = Vec::new();
+
+        while let Some(parent_id) = queue.pop_front() {
+            let children = query_all(&conn, &child_sql, params![parent_id], row_to_run).await?;
+            for child in children {
+                if visited.insert(child.trace_id.clone()) {
+                    let steps = query_all(
+                        &conn,
+                        &step_sql,
+                        params![child.trace_id.as_str()],
+                        row_to_step,
+                    )
+                    .await?;
+                    queue.push_back(child.trace_id.clone());
+                    results.push((child, steps));
+                }
+            }
+        }
+        Ok(results)
     }
 
     /// Computes effective total tokens consumed by a workflow since `since_rfc3339`.

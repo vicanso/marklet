@@ -26,11 +26,37 @@ use crate::registry::bash::{truncate_chars, ToolExecOutcome};
 use crate::registry::{ToolRegistry, UnifiedToolInfo, UnifiedToolSource};
 use crate::store::turso::{TursoStore, WorkspaceRecord};
 use crate::store::trace_jsonl::append_step_trace;
+use crate::testing::{TestMockOutcome, TestSandbox};
 
 use super::approval::{ApprovalBroker, HumanInputOutcome};
 use super::events::{
     BranchDecision, RunEvent, RunOrigin, RunRecord, RunStatus, StepExecutionRecord, ToolCallTrace,
 };
+
+tokio::task_local! {
+    static ACTIVE_TEST_SANDBOX: Arc<TestSandbox>;
+}
+
+pub fn current_test_sandbox() -> Option<Arc<TestSandbox>> {
+    ACTIVE_TEST_SANDBOX.try_with(|sb| sb.clone()).ok()
+}
+
+pub async fn execute_workflow_run_in_sandbox(
+    params: ExecuteRunParams,
+    origin: Option<RunOrigin>,
+    sandbox: Arc<TestSandbox>,
+) -> Result<RunRecord, String> {
+    ACTIVE_TEST_SANDBOX
+        .scope(sandbox, execute_workflow_run_with_origin(params, origin))
+        .await
+}
+
+fn is_test_isolation_error(err: &str) -> bool {
+    err.starts_with("unmocked_tool:")
+        || err.starts_with("unmocked_side_effect_tool:")
+        || err.starts_with("unmocked_llm_step:")
+        || err.starts_with("unmocked_input_step:")
+}
 
 #[derive(Clone)]
 pub struct ExecuteRunParams {
@@ -347,8 +373,13 @@ pub async fn execute_workflow_run_with_origin(
     let mut terminal_status = RunStatus::Completed;
 
     if let Some(budget) = &params.workflow.token_budget {
+        let sb_opt = current_test_sandbox();
+        let budget_store = match &sb_opt {
+            Some(sb) if sb.allow_real_llm => sb.persistent_store.as_ref(),
+            _ => params.store.as_ref(),
+        };
         if let Err(msg) = check_workflow_token_budget(
-            &params.store,
+            budget_store,
             &run.workspace_id,
             &run.workflow_name,
             budget,
@@ -482,13 +513,15 @@ pub async fn execute_workflow_run_with_origin(
                             ),
                         );
                         params.store.finish_step(&step_record).await?;
-                        let _ = append_step_trace(
-                            ws_path,
-                            &run.workflow_name,
-                            &run.session_id,
-                            &step_record,
-                            &params.redactor,
-                        );
+                        if current_test_sandbox().is_none() {
+                            let _ = append_step_trace(
+                                ws_path,
+                                &run.workflow_name,
+                                &run.session_id,
+                                &step_record,
+                                &params.redactor,
+                            );
+                        }
                         let _ = params.events_tx.send(RunEvent::StepFinished {
                             trace_id: run.trace_id.clone(),
                             session_id: run.session_id.clone(),
@@ -661,13 +694,15 @@ pub async fn execute_workflow_run_with_origin(
                 );
 
                 params.store.finish_step(&rec).await?;
-                let _ = append_step_trace(
-                    ws_path,
-                    &run.workflow_name,
-                    &run.session_id,
-                    &rec,
-                    &params.redactor,
-                );
+                if current_test_sandbox().is_none() {
+                    let _ = append_step_trace(
+                        ws_path,
+                        &run.workflow_name,
+                        &run.session_id,
+                        &rec,
+                        &params.redactor,
+                    );
+                }
                 let _ = params.events_tx.send(RunEvent::StepFinished {
                     trace_id: run.trace_id.clone(),
                     session_id: run.session_id.clone(),
@@ -825,13 +860,15 @@ pub async fn execute_workflow_run_with_origin(
                         build_step_meta(RunStatus::Completed, 1, step_record.latency_ms, None),
                     );
                     params.store.finish_step(&step_record).await?;
-                    let _ = append_step_trace(
-                        ws_path,
-                        &run.workflow_name,
-                        &run.session_id,
-                        &step_record,
-                        &params.redactor,
-                    );
+                    if current_test_sandbox().is_none() {
+                        let _ = append_step_trace(
+                            ws_path,
+                            &run.workflow_name,
+                            &run.session_id,
+                            &step_record,
+                            &params.redactor,
+                        );
+                    }
                     let _ = params.events_tx.send(RunEvent::StepFinished {
                         trace_id: run.trace_id.clone(),
                         session_id: run.session_id.clone(),
@@ -958,13 +995,15 @@ pub async fn execute_workflow_run_with_origin(
         );
 
         params.store.finish_step(&step_record).await?;
-        let _ = append_step_trace(
-            ws_path,
-            &run.workflow_name,
-            &run.session_id,
-            &step_record,
-            &params.redactor,
-        );
+        if current_test_sandbox().is_none() {
+            let _ = append_step_trace(
+                ws_path,
+                &run.workflow_name,
+                &run.session_id,
+                &step_record,
+                &params.redactor,
+            );
+        }
         let _ = params.events_tx.send(RunEvent::StepFinished {
             trace_id: run.trace_id.clone(),
             session_id: run.session_id.clone(),
@@ -1084,6 +1123,42 @@ pub async fn execute_workflow_run_with_origin(
     run.error = run_error.map(|e| params.redactor.redact_str(&e));
     run.latency_ms = run_start.elapsed().as_millis() as u64;
     run.finished_at = Some(Utc::now().to_rfc3339());
+
+    if params.depth == 0 {
+        if let Some(sb) = current_test_sandbox() {
+            let mut steps_map = serde_json::Map::new();
+            for (step_id, step_val) in &ctx.steps {
+                let output_val = step_val
+                    .parsed
+                    .clone()
+                    .or_else(|| serde_json::from_str::<Value>(&step_val.raw).ok())
+                    .unwrap_or_else(|| Value::String(step_val.raw.clone()));
+                let mut entry = serde_json::Map::new();
+                entry.insert("output".to_string(), output_val);
+                entry.insert("raw".to_string(), Value::String(step_val.raw.clone()));
+                if let Some(p) = &step_val.parsed {
+                    entry.insert("parsed".to_string(), p.clone());
+                }
+                if let Some(err) = ctx.step_errors.get(step_id) {
+                    if !err.is_empty() {
+                        entry.insert("error".to_string(), Value::String(err.clone()));
+                    }
+                }
+                steps_map.insert(step_id.clone(), Value::Object(entry));
+            }
+            let output_val = match &run.final_output {
+                Some(raw) => serde_json::from_str::<Value>(raw)
+                    .unwrap_or_else(|_| Value::String(raw.clone())),
+                None => Value::Null,
+            };
+            sb.set_captured_root_context(serde_json::json!({
+                "input": ctx.input.clone(),
+                "state": Value::Object(ctx.state.clone()),
+                "steps": Value::Object(steps_map),
+                "output": output_val,
+            }));
+        }
+    }
 
     params.store.finish_run(&run).await?;
     let _ = params.events_tx.send(RunEvent::RunFinished { run: run.clone() });
@@ -2111,6 +2186,83 @@ async fn execute_input_step(
     };
 
     let summary = format!("human_input `{}` (timeout={}ms)", step_def.id, timeout_ms);
+    if let Some(sb) = current_test_sandbox() {
+        let step_key = if params.depth == 0 {
+            step_def.id.clone()
+        } else {
+            format!("{}/{}", params.workflow.name, step_def.id)
+        };
+        return match sb.next_step_mock(&step_key) {
+            None => AttemptOutcome::FatalFailure {
+                error: format!(
+                    "unmocked_input_step: input step `{step_key}` is not mocked in case `{}`",
+                    sb.case_name
+                ),
+                input_summary: Some(summary),
+                output_text: String::new(),
+                output_json: None,
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+            },
+            Some(TestMockOutcome::Error(err)) => AttemptOutcome::RetryableFailure {
+                error: err,
+                input_summary: Some(summary),
+                output_text: String::new(),
+                output_json: None,
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+            },
+            Some(TestMockOutcome::Output(val)) => {
+                match jsonschema::validator_for(&form_schema) {
+                    Err(e) => AttemptOutcome::FatalFailure {
+                        error: format!("invalid form_schema: {e}"),
+                        input_summary: Some(summary),
+                        output_text: String::new(),
+                        output_json: None,
+                        branch_decision: None,
+                        reasoning_text: None,
+                        child_meta: None,
+                    },
+                    Ok(validator) => {
+                        let errs: Vec<String> = validator
+                            .iter_errors(&val)
+                            .map(|e| format!("{} ({})", e, e.instance_path))
+                            .collect();
+                        if !errs.is_empty() {
+                            AttemptOutcome::FatalFailure {
+                                error: format!(
+                                    "human_input form_schema violation: {}",
+                                    errs.join("; ")
+                                ),
+                                input_summary: Some(summary),
+                                output_text: String::new(),
+                                output_json: None,
+                                branch_decision: None,
+                                reasoning_text: None,
+                                child_meta: None,
+                            }
+                        } else {
+                            let json_str = params
+                                .redactor
+                                .redact_str(&serde_json::to_string(&val).unwrap_or_default());
+                            AttemptOutcome::Completed {
+                                output_text: json_str,
+                                output_json: Some(val.clone()),
+                                ctx_parsed: Some(val),
+                                input_summary: Some(summary),
+                                branch_decision: None,
+                                reasoning_text: None,
+                                child_meta: None,
+                            }
+                        }
+                    }
+                }
+            }
+        };
+    }
+
     let _ = params
         .store
         .update_run_status(&run_seed.trace_id, RunStatus::WaitingInput)
@@ -2488,7 +2640,7 @@ async fn execute_tool_attempt(
             output_text: single.content,
             output_json: None,
         },
-        _ if single.is_validation_error => AttemptOutcome::FatalFailure {
+        _ if single.is_validation_error || single.is_fatal_isolation => AttemptOutcome::FatalFailure {
             error: single.error.unwrap_or_else(|| "Invalid tool arguments".to_string()),
             input_summary: Some(summary),
             output_text: single.content,
@@ -2515,6 +2667,119 @@ async fn execute_tool_attempt(
     }
 }
 
+fn build_mocked_llm_attempt_result(
+    mock_outcome: TestMockOutcome,
+    step_def: &StepDefinition,
+    input_summary: String,
+    redactor: &SecretRedactor,
+) -> AttemptResult {
+    match mock_outcome {
+        TestMockOutcome::Error(err) => AttemptResult {
+            outcome: AttemptOutcome::RetryableFailure {
+                error: err,
+                input_summary: Some(input_summary),
+                output_text: String::new(),
+                output_json: None,
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+            },
+            tool_calls: Vec::new(),
+            token_usage: TokenUsage::default(),
+        },
+        TestMockOutcome::Output(val) => {
+            let raw_text = match &val {
+                Value::String(s) => s.clone(),
+                other => serde_json::to_string(other).unwrap_or_default(),
+            };
+            let text = redactor.redact_str(&raw_text);
+            let parsed_json = if let Some(schema) = &step_def.output_schema {
+                match serde_json::from_str::<Value>(&text) {
+                    Err(e) => {
+                        return AttemptResult {
+                            outcome: AttemptOutcome::RetryableFailure {
+                                error: format!(
+                                    "llm_output_schema_violation: mocked output on step `{}` is not valid JSON: {e}",
+                                    step_def.id
+                                ),
+                                input_summary: Some(input_summary),
+                                output_text: String::new(),
+                                output_json: None,
+                                branch_decision: None,
+                                reasoning_text: None,
+                                child_meta: None,
+                            },
+                            tool_calls: Vec::new(),
+                            token_usage: TokenUsage::default(),
+                        };
+                    }
+                    Ok(parsed) => match jsonschema::validator_for(schema) {
+                        Err(e) => {
+                            return AttemptResult {
+                                outcome: AttemptOutcome::FatalFailure {
+                                    error: format!(
+                                        "invalid output_schema on step `{}`: {e}",
+                                        step_def.id
+                                    ),
+                                    input_summary: Some(input_summary),
+                                    output_text: String::new(),
+                                    output_json: None,
+                                    branch_decision: None,
+                                    reasoning_text: None,
+                                    child_meta: None,
+                                },
+                                tool_calls: Vec::new(),
+                                token_usage: TokenUsage::default(),
+                            };
+                        }
+                        Ok(validator) => {
+                            let errs: Vec<String> = validator
+                                .iter_errors(&parsed)
+                                .map(|e| format!("{} ({})", e, e.instance_path))
+                                .collect();
+                            if !errs.is_empty() {
+                                return AttemptResult {
+                                    outcome: AttemptOutcome::RetryableFailure {
+                                        error: format!(
+                                            "llm_output_schema_violation: step `{}` mocked output failed output_schema: {}",
+                                            step_def.id,
+                                            errs.join("; ")
+                                        ),
+                                        input_summary: Some(input_summary),
+                                        output_text: String::new(),
+                                        output_json: None,
+                                        branch_decision: None,
+                                        reasoning_text: None,
+                                        child_meta: None,
+                                    },
+                                    tool_calls: Vec::new(),
+                                    token_usage: TokenUsage::default(),
+                                };
+                            }
+                            Some(parsed)
+                        }
+                    },
+                }
+            } else {
+                serde_json::from_str::<Value>(&text).ok()
+            };
+            AttemptResult {
+                outcome: AttemptOutcome::Completed {
+                    output_text: text,
+                    output_json: parsed_json,
+                    ctx_parsed: None,
+                    input_summary: Some(input_summary),
+                    branch_decision: None,
+                    reasoning_text: None,
+                    child_meta: None,
+                },
+                tool_calls: Vec::new(),
+                token_usage: TokenUsage::default(),
+            }
+        }
+    }
+}
+
 async fn execute_llm_attempt(
     params: &ExecuteRunParams,
     run_seed: &RunRecord,
@@ -2526,6 +2791,55 @@ async fn execute_llm_attempt(
 ) -> AttemptResult {
     let mut local_run = run_seed.clone();
     let run = &mut local_run;
+
+    let prompt_tpl = params
+        .workflow
+        .prompts
+        .get(&step_def.id)
+        .map(|p| p.template.as_str())
+        .unwrap_or("");
+    let rendered_prompt_res = expand_prompt_partials(prompt_tpl, Path::new(&params.workspace.path))
+        .map_err(|e| e.to_string())
+        .and_then(|expanded| render_string(&expanded, ctx).map_err(|e| e.to_string()));
+
+    if let Some(sb) = current_test_sandbox() {
+        let step_key = if params.depth == 0 {
+            step_def.id.clone()
+        } else {
+            format!("{}/{}", params.workflow.name, step_def.id)
+        };
+        let summary = rendered_prompt_res
+            .as_ref()
+            .map(|p| params.redactor.redact_str(&truncate_chars(p, 400)))
+            .unwrap_or_default();
+        if let Some(mock_outcome) = sb.next_step_mock(&step_key) {
+            return build_mocked_llm_attempt_result(
+                mock_outcome,
+                step_def,
+                summary,
+                &params.redactor,
+            );
+        }
+        if !sb.allow_real_llm {
+            return AttemptResult {
+                outcome: AttemptOutcome::FatalFailure {
+                    error: format!(
+                        "unmocked_llm_step: llm step `{step_key}` is not mocked in case `{}`",
+                        sb.case_name
+                    ),
+                    input_summary: Some(summary),
+                    output_text: String::new(),
+                    output_json: None,
+                    branch_decision: None,
+                    reasoning_text: None,
+                    child_meta: None,
+                },
+                tool_calls: Vec::new(),
+                token_usage: TokenUsage::default(),
+            };
+        }
+    }
+
     let Some(m_name) = model_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2548,16 +2862,6 @@ async fn execute_llm_attempt(
         };
     };
     let model_cfg = params.models.get(m_name).cloned();
-    let prompt_tpl = params
-        .workflow
-        .prompts
-        .get(&step_def.id)
-        .map(|p| p.template.as_str())
-        .unwrap_or("");
-
-    let rendered_prompt_res = expand_prompt_partials(prompt_tpl, Path::new(&params.workspace.path))
-        .map_err(|e| e.to_string())
-        .and_then(|expanded| render_string(&expanded, ctx).map_err(|e| e.to_string()));
     let (m_cfg, rendered_prompt) = match (model_cfg, rendered_prompt_res) {
         (None, _) => {
             return AttemptResult {
@@ -2718,8 +3022,13 @@ async fn execute_llm_attempt(
             break;
         }
         if let Some(budget) = &params.workflow.token_budget {
+            let sb_opt = current_test_sandbox();
+            let budget_store = match &sb_opt {
+                Some(sb) if sb.allow_real_llm => sb.persistent_store.as_ref(),
+                _ => params.store.as_ref(),
+            };
             if let Err(msg) = check_workflow_token_budget(
-                &params.store,
+                budget_store,
                 &run.workspace_id,
                 &run.workflow_name,
                 budget,
@@ -2787,6 +3096,21 @@ async fn execute_llm_attempt(
                 attempt_usage.add(&resp.usage);
                 run.total_tokens.add(&resp.usage);
                 run_token_delta.add(&resp.usage);
+                if resp.usage.total_tokens > 0 {
+                    if let Some(sb) = current_test_sandbox() {
+                        if sb.allow_real_llm {
+                            let _ = sb
+                                .persistent_store
+                                .record_test_token_usage(
+                                    &run.workspace_id,
+                                    &run.workflow_name,
+                                    resp.usage.total_tokens,
+                                    &run.started_at,
+                                )
+                                .await;
+                        }
+                    }
+                }
                 if let Some(rc) = resp.reasoning_content.as_deref() {
                     let trimmed = rc.trim();
                     if !trimmed.is_empty() {
@@ -2823,6 +3147,7 @@ async fn execute_llm_attempt(
                 });
 
                 let futs = resp.tool_calls.iter().map(|tc| {
+                    let sandbox_opt = current_test_sandbox();
                     let reg = params.registry.clone();
                     let resolver = params.resolver.clone();
                     let redactor = params.redactor.clone();
@@ -2932,6 +3257,53 @@ async fn execute_llm_attempt(
                                 );
                             }
                             let callee_wf = wf_map.get(&callee_name).cloned().expect("checked");
+                            if let Some(sb) = &sandbox_opt {
+                                if let Some(mock_outcome) = sb.next_workflow_mock(&callee_name) {
+                                    let (mut ok, mut text) = match mock_outcome {
+                                        TestMockOutcome::Error(err) => (false, format!("ERROR: {err}")),
+                                        TestMockOutcome::Output(val) => {
+                                            let raw_text = match &val {
+                                                Value::String(s) => s.clone(),
+                                                other => serde_json::to_string(other)
+                                                    .unwrap_or_default(),
+                                            };
+                                            (true, redactor.redact_str(&raw_text))
+                                        }
+                                    };
+                                    if ok {
+                                        if let Some(out_schema) = &callee_wf.output_schema {
+                                            if let Err(violation) =
+                                                validate_tool_output_against_schema(
+                                                    &canonical_name,
+                                                    out_schema,
+                                                    &text,
+                                                )
+                                            {
+                                                ok = false;
+                                                text = format!("ERROR: {violation}");
+                                            }
+                                        }
+                                    }
+                                    return (
+                                        tc.id.clone(),
+                                        text.clone(),
+                                        ToolCallTrace {
+                                            call_id: tc.id,
+                                            tool_name: canonical_name,
+                                            arguments: redactor.redact_json(&parsed_args),
+                                            original_args: None,
+                                            edited: false,
+                                            output_summary: truncate_chars(&text, 500),
+                                            status: if ok { "ok" } else { "error" }.to_string(),
+                                            latency_ms: t0.elapsed().as_millis() as u64,
+                                            require_approval: false,
+                                            child_trace_id: None,
+                                        },
+                                        TokenUsage::default(),
+                                        None,
+                                    );
+                                }
+                            }
                             let child_trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
                             let child_params = ExecuteRunParams {
                                 trace_id: child_trace_id.clone(),
@@ -3035,6 +3407,8 @@ async fn execute_llm_attempt(
                                                 .as_deref()
                                                 .unwrap_or("Sub-workflow failed");
                                             let msg = format!("ERROR: {err_txt}");
+                                            let fatal_isolation = is_test_isolation_error(err_txt)
+                                                .then(|| (RunStatus::Failed, Some(err_txt.to_string())));
                                             return (
                                                 tc.id.clone(),
                                                 msg.clone(),
@@ -3051,7 +3425,7 @@ async fn execute_llm_attempt(
                                                     child_trace_id: Some(cid),
                                                 },
                                                 wf_tokens,
-                                                None,
+                                                fatal_isolation,
                                             );
                                         }
                                     }
@@ -3067,6 +3441,105 @@ async fn execute_llm_attempt(
                         let orig_args = parsed_args.clone();
                         let mut effective_args = parsed_args;
                         let mut was_edited = false;
+
+                        if let Some(sb) = &sandbox_opt {
+                            if let Some(mock_outcome) = sb.next_tool_mock(&tc.function.name) {
+                                if req_approval {
+                                    sb.record_approval(&tc.function.name);
+                                }
+                                let (mut ok, mut text) = match mock_outcome {
+                                    TestMockOutcome::Error(err) => (false, format!("ERROR: {err}")),
+                                    TestMockOutcome::Output(val) => {
+                                        let raw_text = match &val {
+                                            Value::String(s) => s.clone(),
+                                            other => serde_json::to_string(other).unwrap_or_default(),
+                                        };
+                                        (true, redactor.redact_str(&raw_text))
+                                    }
+                                };
+                                if ok {
+                                    if let Some(out_schema) =
+                                        tool_info.as_ref().and_then(|t| t.output_schema.as_ref())
+                                    {
+                                        if let Err(violation) = validate_tool_output_against_schema(
+                                            &tc.function.name,
+                                            out_schema,
+                                            &text,
+                                        ) {
+                                            ok = false;
+                                            text = format!("ERROR: {violation}");
+                                        }
+                                    }
+                                }
+                                return (
+                                    tc.id.clone(),
+                                    text.clone(),
+                                    ToolCallTrace {
+                                        call_id: tc.id,
+                                        tool_name: tc.function.name,
+                                        arguments: redactor.redact_json(&effective_args),
+                                        original_args: None,
+                                        edited: false,
+                                        output_summary: truncate_chars(&text, 500),
+                                        status: if ok { "ok" } else { "error" }.to_string(),
+                                        latency_ms: t0.elapsed().as_millis() as u64,
+                                        require_approval: req_approval,
+                                        child_trace_id: None,
+                                    },
+                                    TokenUsage::default(),
+                                    None,
+                                );
+                            }
+                            if req_approval {
+                                let err_msg = format!(
+                                    "unmocked_side_effect_tool: side-effecting tool `{}` is not mocked in case `{}`",
+                                    tc.function.name, sb.case_name
+                                );
+                                return (
+                                    tc.id.clone(),
+                                    err_msg.clone(),
+                                    ToolCallTrace {
+                                        call_id: tc.id,
+                                        tool_name: tc.function.name,
+                                        arguments: redactor.redact_json(&effective_args),
+                                        original_args: None,
+                                        edited: false,
+                                        output_summary: truncate_chars(&err_msg, 500),
+                                        status: "error".to_string(),
+                                        latency_ms: t0.elapsed().as_millis() as u64,
+                                        require_approval: true,
+                                        child_trace_id: None,
+                                    },
+                                    TokenUsage::default(),
+                                    Some((RunStatus::Failed, Some(err_msg))),
+                                );
+                            }
+                            if !sb.is_tool_allowed_real(&tc.function.name) {
+                                let tname = &tc.function.name;
+                                let err_msg = format!(
+                                    "unmocked_tool: tool {tname} is not mocked in case {} (add mocks.tools.{tname} or allow_real: [{tname}])",
+                                    sb.case_name
+                                );
+                                return (
+                                    tc.id.clone(),
+                                    err_msg.clone(),
+                                    ToolCallTrace {
+                                        call_id: tc.id,
+                                        tool_name: tc.function.name,
+                                        arguments: redactor.redact_json(&effective_args),
+                                        original_args: None,
+                                        edited: false,
+                                        output_summary: truncate_chars(&err_msg, 500),
+                                        status: "error".to_string(),
+                                        latency_ms: t0.elapsed().as_millis() as u64,
+                                        require_approval: false,
+                                        child_trace_id: None,
+                                    },
+                                    TokenUsage::default(),
+                                    Some((RunStatus::Failed, Some(err_msg))),
+                                );
+                            }
+                        }
 
                         if req_approval {
                             let _ = store
@@ -3200,15 +3673,27 @@ async fn execute_llm_attempt(
     };
 
     let outcome = if let Some((st, err)) = aborted_outcome {
-        AttemptOutcome::Aborted {
-            status: st,
-            error: err,
-            input_summary: Some(input_summary),
-            branch_decision: None,
-            reasoning_text,
-            child_meta: None,
-            output_text: String::new(),
-            output_json: None,
+        if st == RunStatus::Failed && err.as_deref().is_some_and(is_test_isolation_error) {
+            AttemptOutcome::FatalFailure {
+                error: err.unwrap_or_default(),
+                input_summary: Some(input_summary),
+                output_text: String::new(),
+                output_json: None,
+                branch_decision: None,
+                reasoning_text,
+                child_meta: None,
+            }
+        } else {
+            AttemptOutcome::Aborted {
+                status: st,
+                error: err,
+                input_summary: Some(input_summary),
+                branch_decision: None,
+                reasoning_text,
+                child_meta: None,
+                output_text: String::new(),
+                output_json: None,
+            }
         }
     } else if step_cancelled {
         AttemptOutcome::Aborted {
@@ -3317,6 +3802,21 @@ async fn execute_workflow_attempt(
                     output_text: child_out,
                     output_json: parsed_inner,
                 },
+                _ if child_run
+                    .error
+                    .as_deref()
+                    .is_some_and(is_test_isolation_error) =>
+                {
+                    AttemptOutcome::FatalFailure {
+                        error: child_run.error.unwrap_or_default(),
+                        input_summary: Some(summary),
+                        output_text: child_out,
+                        output_json: parsed_inner,
+                        branch_decision,
+                        reasoning_text: None,
+                        child_meta: cm,
+                    }
+                }
                 _ => AttemptOutcome::RetryableFailure {
                     error: child_run.error.unwrap_or_else(|| {
                         format!(
@@ -3350,6 +3850,7 @@ struct SingleToolExecResult {
     error: Option<String>,
     trace_entry: Option<ToolCallTrace>,
     is_validation_error: bool,
+    is_fatal_isolation: bool,
 }
 
 async fn execute_single_tool(
@@ -3367,6 +3868,122 @@ async fn execute_single_tool(
     let orig_args = rendered_args.clone();
     let mut effective_args = rendered_args;
     let mut was_edited = false;
+
+    if let Some(sb) = current_test_sandbox() {
+        if let Some(mock_outcome) = sb.next_tool_mock(tool_name) {
+            if requires_approval {
+                sb.record_approval(tool_name);
+            }
+            let t_ms = t_start.elapsed().as_millis() as u64;
+            let (mut ok, mut content) = match mock_outcome {
+                TestMockOutcome::Error(err) => (false, err),
+                TestMockOutcome::Output(val) => {
+                    let raw = match &val {
+                        Value::String(s) => s.clone(),
+                        other => serde_json::to_string(other).unwrap_or_default(),
+                    };
+                    (true, params.redactor.redact_str(&raw))
+                }
+            };
+            let mut parsed_json = if ok {
+                serde_json::from_str::<Value>(&content).ok()
+            } else {
+                None
+            };
+            if ok {
+                if let Some(out_schema) = tool_info.as_ref().and_then(|t| t.output_schema.as_ref()) {
+                    match validate_tool_output_against_schema(tool_name, out_schema, &content) {
+                        Ok(val) => {
+                            parsed_json = Some(val);
+                        }
+                        Err(violation) => {
+                            ok = false;
+                            parsed_json = None;
+                            content = violation;
+                        }
+                    }
+                }
+            }
+            return SingleToolExecResult {
+                status: if ok {
+                    RunStatus::Completed
+                } else {
+                    RunStatus::Failed
+                },
+                error: if ok { None } else { Some(content.clone()) },
+                trace_entry: Some(ToolCallTrace {
+                    call_id,
+                    tool_name: tool_name.to_string(),
+                    arguments: params.redactor.redact_json(&effective_args),
+                    original_args: None,
+                    edited: false,
+                    output_summary: truncate_chars(&content, 500),
+                    status: if ok { "ok" } else { "error" }.to_string(),
+                    latency_ms: t_ms,
+                    require_approval: requires_approval,
+                    child_trace_id: None,
+                }),
+                content,
+                parsed_json,
+                is_validation_error: false,
+                is_fatal_isolation: false,
+            };
+        }
+
+        if requires_approval {
+            let err_msg = format!(
+                "unmocked_side_effect_tool: side-effecting tool `{tool_name}` is not mocked in case `{}`",
+                sb.case_name
+            );
+            return SingleToolExecResult {
+                status: RunStatus::Failed,
+                content: String::new(),
+                parsed_json: None,
+                error: Some(err_msg.clone()),
+                trace_entry: Some(ToolCallTrace {
+                    call_id,
+                    tool_name: tool_name.to_string(),
+                    arguments: params.redactor.redact_json(&effective_args),
+                    original_args: None,
+                    edited: false,
+                    output_summary: truncate_chars(&err_msg, 500),
+                    status: "error".to_string(),
+                    latency_ms: t_start.elapsed().as_millis() as u64,
+                    require_approval: true,
+                    child_trace_id: None,
+                }),
+                is_validation_error: false,
+                is_fatal_isolation: true,
+            };
+        }
+
+        if !sb.is_tool_allowed_real(tool_name) {
+            let err_msg = format!(
+                "unmocked_tool: tool {tool_name} is not mocked in case {} (add mocks.tools.{tool_name} or allow_real: [{tool_name}])",
+                sb.case_name
+            );
+            return SingleToolExecResult {
+                status: RunStatus::Failed,
+                content: String::new(),
+                parsed_json: None,
+                error: Some(err_msg.clone()),
+                trace_entry: Some(ToolCallTrace {
+                    call_id,
+                    tool_name: tool_name.to_string(),
+                    arguments: params.redactor.redact_json(&effective_args),
+                    original_args: None,
+                    edited: false,
+                    output_summary: truncate_chars(&err_msg, 500),
+                    status: "error".to_string(),
+                    latency_ms: t_start.elapsed().as_millis() as u64,
+                    require_approval: false,
+                    child_trace_id: None,
+                }),
+                is_validation_error: false,
+                is_fatal_isolation: true,
+            };
+        }
+    }
 
     if requires_approval {
         let _ = params
@@ -3401,6 +4018,7 @@ async fn execute_single_tool(
                     error: Some("Cancelled by user".to_string()),
                     trace_entry: None,
                     is_validation_error: false,
+                    is_fatal_isolation: false,
                 };
             }
             Some(decision) => {
@@ -3427,6 +4045,7 @@ async fn execute_single_tool(
                             child_trace_id: None,
                         }),
                         is_validation_error: false,
+                        is_fatal_isolation: false,
                     };
                 }
                 if let Some(edited_args) = decision.edited_args {
@@ -3455,6 +4074,7 @@ async fn execute_single_tool(
             error: Some("Cancelled by user".to_string()),
             trace_entry: None,
             is_validation_error: false,
+            is_fatal_isolation: false,
         },
         Some(outcome) => {
             let t_ms = t0.elapsed().as_millis() as u64;
@@ -3502,6 +4122,7 @@ async fn execute_single_tool(
                 content,
                 parsed_json,
                 is_validation_error,
+                is_fatal_isolation: false,
             }
         }
     }
@@ -3519,6 +4140,92 @@ async fn execute_single_subworkflow(
     let ws_path = Path::new(&params.workspace.path);
     let child_wf = load_workspace_workflow(ws_path, &target_wf_name)?;
     let child_trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+
+    if let Some(sb) = current_test_sandbox() {
+        if let Some(mock_outcome) = sb.next_workflow_mock(&target_wf_name) {
+            let now = Utc::now().to_rfc3339();
+            match mock_outcome {
+                TestMockOutcome::Error(err) => {
+                    return Ok((
+                        RunRecord {
+                            trace_id: child_trace_id,
+                            session_id: parent_run.session_id.clone(),
+                            workspace_id: params.workspace.id.clone(),
+                            workspace_name: params.workspace.name.clone(),
+                            workflow_name: child_wf.name.clone(),
+                            source: format!("subworkflow:{}", parent_run.workflow_name),
+                            origin: parent_run.origin.clone(),
+                            parent_trace_id: Some(parent_run.trace_id.clone()),
+                            status: RunStatus::Failed,
+                            input_json: child_input,
+                            final_output: None,
+                            error: Some(err),
+                            total_tokens: TokenUsage::default(),
+                            latency_ms: 0,
+                            started_at: now.clone(),
+                            finished_at: Some(now),
+                        },
+                        on_val,
+                        matched_case,
+                    ));
+                }
+                TestMockOutcome::Output(val) => {
+                    let raw = match &val {
+                        Value::String(s) => s.clone(),
+                        other => serde_json::to_string(other).unwrap_or_default(),
+                    };
+                    let redacted = params.redactor.redact_str(&raw);
+                    let mut status = RunStatus::Completed;
+                    let mut error = None;
+                    if let Some(schema) = &child_wf.output_schema {
+                        match serde_json::from_str::<Value>(&redacted)
+                            .map_err(|e| format!("output_schema_violation: {e}"))
+                            .and_then(|parsed| {
+                                let validator = jsonschema::validator_for(schema)
+                                    .map_err(|e| format!("output_schema_violation: {e}"))?;
+                                let errs: Vec<String> = validator
+                                    .iter_errors(&parsed)
+                                    .map(|e| format!("{} ({})", e, e.instance_path))
+                                    .collect();
+                                if errs.is_empty() {
+                                    Ok(())
+                                } else {
+                                    Err(format!("output_schema_violation: {}", errs.join("; ")))
+                                }
+                            }) {
+                            Ok(()) => {}
+                            Err(e) => {
+                                status = RunStatus::Failed;
+                                error = Some(e);
+                            }
+                        }
+                    }
+                    return Ok((
+                        RunRecord {
+                            trace_id: child_trace_id,
+                            session_id: parent_run.session_id.clone(),
+                            workspace_id: params.workspace.id.clone(),
+                            workspace_name: params.workspace.name.clone(),
+                            workflow_name: child_wf.name.clone(),
+                            source: format!("subworkflow:{}", parent_run.workflow_name),
+                            origin: parent_run.origin.clone(),
+                            parent_trace_id: Some(parent_run.trace_id.clone()),
+                            status,
+                            input_json: child_input,
+                            final_output: Some(redacted),
+                            error,
+                            total_tokens: TokenUsage::default(),
+                            latency_ms: 0,
+                            started_at: now.clone(),
+                            finished_at: Some(now),
+                        },
+                        on_val,
+                        matched_case,
+                    ));
+                }
+            }
+        }
+    }
 
     let child_params = ExecuteRunParams {
         trace_id: child_trace_id,

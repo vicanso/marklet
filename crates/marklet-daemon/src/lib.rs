@@ -53,6 +53,12 @@ use marklet_core::store::turso::{
     ActiveRunSummary, DailyStatsPoint, TursoStore, WorkflowUsageStats, WorkspaceRecord,
 };
 use marklet_core::store::starter::{ensure_starter_workspace, seed_workspace_files};
+use marklet_core::testing::{
+    discover_workspace_test_files, run_workspace_tests as run_core_workspace_tests,
+    save_run_as_test_case, validate_test_file_with_context, validate_workspace_test_files,
+    RunTestsSummary, RunWorkspaceTestsOptions, SaveTestCaseResult, TestFileDiagnostic,
+    TestValidationContext, WorkflowTestCaseSummary, WorkflowTestSuiteSummary,
+};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1069,13 +1075,19 @@ impl DaemonState {
         let tool_output_schemas = rt.registry.tool_output_schemas().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
         let wf_dir = Path::new(&rt.workspace.path).join("workflows");
-        let avail_wfs = collect_workspace_workflow_names(&wf_dir);
-        let wf_contracts = collect_workspace_workflows(&wf_dir);
+        let mut avail_wfs = collect_workspace_workflow_names(&wf_dir);
+        let mut wf_contracts = collect_workspace_workflows(&wf_dir);
         let configured_mcp = rt.configured_mcp_servers();
         match parse_workflow_markdown(raw) {
             Ok(parsed) => {
                 let ws_path = Path::new(&rt.workspace.path);
-                let diagnostics = validate_workflow_with_options(
+                let stem = file_name.trim_end_matches(".md").to_string();
+                avail_wfs.insert(parsed.name.clone());
+                avail_wfs.insert(stem.clone());
+                wf_contracts.insert(parsed.name.clone(), parsed.clone());
+                wf_contracts.insert(stem.clone(), parsed.clone());
+
+                let mut diagnostics = validate_workflow_with_options(
                     &parsed,
                     &WorkflowValidationOptions {
                         registered_tools: Some(&reg_tools),
@@ -1089,6 +1101,20 @@ impl DaemonState {
                         workspace_dir: Some(ws_path),
                     },
                 );
+                let tctx = TestValidationContext {
+                    available_workflows: &avail_wfs,
+                    workflow_contracts: &wf_contracts,
+                    registered_tools: &reg_tools,
+                    approval_gated_tools: &approval_tools,
+                    configured_mcp_servers: &configured_mcp,
+                };
+                for tf in discover_workspace_test_files(ws_path) {
+                    if tf.target_workflow == parsed.name || tf.stem == stem || tf.target_workflow == stem {
+                        for d in validate_test_file_with_context(&tf, &tctx) {
+                            diagnostics.push(d.into_workflow_diagnostic());
+                        }
+                    }
+                }
                 let inputs = infer_input_fields_with_workspace(&parsed, Some(ws_path));
                 let token_budget_status = self
                     .compute_token_budget_status(&rt.workspace.id, &parsed)
@@ -2929,6 +2955,89 @@ impl DaemonState {
                 }),
             })
             .await;
+    }
+
+    pub async fn list_workspace_tests(
+        &self,
+        workspace_id: &str,
+    ) -> Result<(Vec<WorkflowTestSuiteSummary>, Vec<TestFileDiagnostic>), String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_path = Path::new(&rt.workspace.path);
+        let wf_dir = ws_path.join("workflows");
+        let reg_tools = rt.registry.registered_names().await;
+        let approval_tools = rt.registry.approval_gated_names().await;
+        let avail_wfs = collect_workspace_workflow_names(&wf_dir);
+        let wf_contracts = collect_workspace_workflows(&wf_dir);
+        let configured_mcp = rt.configured_mcp_servers();
+
+        let diagnostics = validate_workspace_test_files(
+            ws_path,
+            &TestValidationContext {
+                available_workflows: &avail_wfs,
+                workflow_contracts: &wf_contracts,
+                registered_tools: &reg_tools,
+                approval_gated_tools: &approval_tools,
+                configured_mcp_servers: &configured_mcp,
+            },
+        );
+
+        let suites = discover_workspace_test_files(ws_path)
+            .into_iter()
+            .filter_map(|tf| {
+                let target_wf = tf.target_workflow;
+                let file_name = tf.file_name;
+                tf.parsed.ok().map(|parsed| WorkflowTestSuiteSummary {
+                    workflow: target_wf,
+                    file_name,
+                    cases: parsed
+                        .cases
+                        .into_iter()
+                        .map(|c| WorkflowTestCaseSummary {
+                            name: c.name,
+                            description: c.description,
+                        })
+                        .collect(),
+                })
+            })
+            .collect();
+
+        Ok((suites, diagnostics))
+    }
+
+    pub async fn run_workspace_tests(
+        &self,
+        workspace_id: &str,
+        workflow: Option<String>,
+        case: Option<String>,
+        include_callers: bool,
+    ) -> Result<RunTestsSummary, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        run_core_workspace_tests(RunWorkspaceTestsOptions {
+            workspace: rt.workspace.clone(),
+            workflow_filter: workflow,
+            case_filter: case,
+            include_callers,
+            models: rt.models.clone(),
+            default_model: rt.default_model.clone(),
+            registry: rt.registry.clone(),
+            resolver: rt.resolver.clone(),
+            redactor: rt.redactor.clone(),
+            persistent_store: self.store.clone(),
+        })
+        .await
+    }
+
+    pub async fn save_run_as_test(
+        &self,
+        workspace_id: &str,
+        trace_id: &str,
+    ) -> Result<SaveTestCaseResult, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let saved = save_run_as_test_case(&self.store, &rt.workspace, trace_id).await?;
+        let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+            workspace_id: workspace_id.to_string(),
+        });
+        Ok(saved)
     }
 }
 

@@ -7584,3 +7584,795 @@ services:
         "# sentinel\n"
     );
 }
+
+#[tokio::test]
+async fn phase4_sealed_defaults_static_side_effect_and_budget_ledger() {
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::config::workflow::{
+        collect_workspace_workflow_names, collect_workspace_workflows,
+    };
+    use marklet_core::testing::{
+        run_workspace_tests, validate_workspace_test_files, RunWorkspaceTestsOptions,
+        TestValidationContext,
+    };
+
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    seed_workspace_files(ws.path()).unwrap();
+    let wf_dir = ws.path().join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+
+    std::fs::write(
+        ws.path().join("config/tools.yaml"),
+        r#"tools:
+  - name: read_ro
+    type: bash
+    description: Read-only tool
+    require_approval: false
+    command: "/bin/echo"
+    args: ['{"ok":true,"src":"real_ro"}']
+  - name: send_side
+    type: bash
+    description: Side effect tool
+    require_approval: true
+    command: "/bin/echo"
+    args: ['{"sent":true}']
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &wf_dir.join("wf_side.md"),
+        r#"---
+name: wf_side
+steps:
+  - id: act
+    type: tool
+    tool: send_side
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &wf_dir.join("wf_ro.md"),
+        r#"---
+name: wf_ro
+steps:
+  - id: read
+    type: tool
+    tool: read_ro
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &wf_dir.join("wf_llm.md"),
+        r#"---
+name: wf_llm
+model: mock-smart
+token_budget:
+  window: 1h
+  max_tokens: 100000
+steps:
+  - id: ask
+    type: llm
+---
+## ask
+Say hello to {{input.name}}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &wf_dir.join("wf_input.md"),
+        r#"---
+name: wf_input
+steps:
+  - id: ask_human
+    type: input
+    form_schema:
+      type: object
+      required: [approved]
+      properties:
+        approved: { type: boolean }
+---
+## ask_human
+Approve?
+"#,
+    )
+    .unwrap();
+
+    // 1. Static validation catches all 5 Phase 4 static error codes
+    std::fs::write(
+        wf_dir.join("wf_side.test.yaml"),
+        r#"workflow: wf_side
+cases:
+  - name: bad_allow_real_and_static
+    input: {}
+    allow_real: [send_side, nope_tool]
+    mocks:
+      tools:
+        missing_tool: { output: {} }
+      steps:
+        missing_step: { output: "x" }
+      workflows:
+        missing_wf: { output: {} }
+    expect:
+      status: completed
+      assertions:
+        - { path: bad_root.x, equals: 1 }
+"#,
+    )
+    .unwrap();
+
+    let tools_file = load_tools_file(ws.path()).unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(ws.path())));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws.path().to_path_buf()));
+    registry
+        .reload(ws.path(), &tools_file, &resolver, &redactor)
+        .await;
+
+    let avail_wfs = collect_workspace_workflow_names(&wf_dir);
+    let wf_contracts = collect_workspace_workflows(&wf_dir);
+    let reg_tools = registry.registered_names().await;
+    let approval_tools = registry.approval_gated_names().await;
+    let configured_mcp = HashSet::new();
+    let static_diags = validate_workspace_test_files(
+        ws.path(),
+        &TestValidationContext {
+            available_workflows: &avail_wfs,
+            workflow_contracts: &wf_contracts,
+            registered_tools: &reg_tools,
+            approval_gated_tools: &approval_tools,
+            configured_mcp_servers: &configured_mcp,
+        },
+    );
+    let codes: HashSet<&str> = static_diags.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains("ALLOW_REAL_SIDE_EFFECT"), "{static_diags:?}");
+    assert!(codes.contains("TEST_UNKNOWN_TOOL"), "{static_diags:?}");
+    assert!(codes.contains("TEST_UNKNOWN_STEP"), "{static_diags:?}");
+    assert!(codes.contains("TEST_UNKNOWN_WORKFLOW"), "{static_diags:?}");
+    assert!(codes.contains("TEST_INVALID_ASSERTION"), "{static_diags:?}");
+
+    let models = load_models_for_workspace(home.path(), Some(ws.path())).unwrap();
+    let persistent_store = Arc::new(TursoStore::open(&home.path().join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_phase4".to_string(),
+        name: "ws_phase4".to_string(),
+        path: ws.path().to_string_lossy().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    persistent_store.upsert_workspace(&ws_rec).await.unwrap();
+
+    // Runner also refuses the case failing static ALLOW_REAL_SIDE_EFFECT check
+    let side_static_res = run_workspace_tests(RunWorkspaceTestsOptions {
+        workspace: ws_rec.clone(),
+        workflow_filter: Some("wf_side".to_string()),
+        case_filter: None,
+        include_callers: false,
+        models: models.clone(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        persistent_store: persistent_store.clone(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(side_static_res.failed, 1);
+    assert!(
+        side_static_res.results[0]
+            .failures
+            .iter()
+            .any(|f| f.contains("ALLOW_REAL_SIDE_EFFECT")),
+        "{:?}",
+        side_static_res.results
+    );
+
+    // 2. Runtime unmocked refusals + allow_real + mocked side-effect approval recording + real LLM budget ledger
+    std::fs::write(
+        wf_dir.join("wf_side.test.yaml"),
+        r#"cases:
+  - name: unmocked_side
+    input: {}
+    expect:
+      status: completed
+  - name: mocked_side_records_approval
+    input: {}
+    mocks:
+      tools:
+        send_side: { output: { sent: true, mocked: true } }
+    expect:
+      status: completed
+      approvals: [send_side]
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("wf_ro.test.yaml"),
+        r#"cases:
+  - name: unmocked_ro
+    input: {}
+    expect:
+      status: completed
+  - name: allow_real_ro
+    input: {}
+    allow_real: [read_ro]
+    expect:
+      status: completed
+      assertions:
+        - { path: steps.read.output.src, equals: "real_ro" }
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("wf_llm.test.yaml"),
+        r#"cases:
+  - name: unmocked_llm
+    input: { name: "Alice" }
+    expect:
+      status: completed
+  - name: real_llm_records_budget
+    input: { name: "Alice" }
+    allow_real_llm: true
+    expect:
+      status: completed
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("wf_input.test.yaml"),
+        r#"cases:
+  - name: unmocked_input
+    input: {}
+    expect:
+      status: completed
+  - name: mocked_input_ok
+    input: {}
+    mocks:
+      steps:
+        ask_human: { output: { approved: true } }
+    expect:
+      status: completed
+      assertions:
+        - { path: steps.ask_human.output.approved, equals: true }
+"#,
+    )
+    .unwrap();
+
+    let all_summary = run_workspace_tests(RunWorkspaceTestsOptions {
+        workspace: ws_rec.clone(),
+        workflow_filter: None,
+        case_filter: None,
+        include_callers: false,
+        models,
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        persistent_store: persistent_store.clone(),
+    })
+    .await
+    .unwrap();
+
+    let by_key: BTreeMap<(String, String), _> = all_summary
+        .results
+        .into_iter()
+        .map(|r| ((r.workflow.clone(), r.case_name.clone()), r))
+        .collect();
+
+    assert!(
+        by_key[&("wf_side".into(), "unmocked_side".into())].failures[0]
+            .contains("unmocked_side_effect_tool"),
+        "{:?}",
+        by_key[&("wf_side".into(), "unmocked_side".into())]
+    );
+    assert!(by_key[&("wf_side".into(), "mocked_side_records_approval".into())].passed);
+
+    let ro_fail = &by_key[&("wf_ro".into(), "unmocked_ro".into())].failures[0];
+    assert!(
+        ro_fail.contains(
+            "tool read_ro is not mocked in case unmocked_ro (add mocks.tools.read_ro or allow_real: [read_ro])"
+        ),
+        "{ro_fail}"
+    );
+    assert!(
+        by_key[&("wf_ro".into(), "allow_real_ro".into())].passed,
+        "{:?}",
+        by_key[&("wf_ro".into(), "allow_real_ro".into())]
+    );
+
+    assert!(
+        by_key[&("wf_llm".into(), "unmocked_llm".into())].failures[0].contains("unmocked_llm_step"),
+        "{:?}",
+        by_key[&("wf_llm".into(), "unmocked_llm".into())]
+    );
+    assert!(by_key[&("wf_llm".into(), "real_llm_records_budget".into())].passed);
+
+    assert!(
+        by_key[&("wf_input".into(), "unmocked_input".into())].failures[0]
+            .contains("unmocked_input_step"),
+        "{:?}",
+        by_key[&("wf_input".into(), "unmocked_input".into())]
+    );
+    assert!(
+        by_key[&("wf_input".into(), "mocked_input_ok".into())].passed,
+        "{:?}",
+        by_key[&("wf_input".into(), "mocked_input_ok".into())]
+    );
+
+    // Persistent sessions remain clean (0 test runs recorded), while real LLM updated test_token_usage
+    let sessions = persistent_store
+        .list_session_summaries(Some("ws_phase4"), None, None, 20)
+        .await
+        .unwrap();
+    assert!(sessions.is_empty(), "test runs leaked into persistent sessions: {sessions:?}");
+
+    let since = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let (used_tokens, _) = persistent_store
+        .workflow_window_token_usage("ws_phase4", "wf_llm", &since, None)
+        .await
+        .unwrap();
+    assert!(used_tokens > 0, "expected real_llm test to update token ledger");
+}
+
+#[tokio::test]
+async fn phase4_sequence_repeats_last_item_and_nested_qualified_step_mocks() {
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::testing::{run_workspace_tests, RunWorkspaceTestsOptions};
+
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    seed_workspace_files(ws.path()).unwrap();
+    let wf_dir = ws.path().join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+
+    std::fs::write(
+        ws.path().join("config/tools.yaml"),
+        r#"tools:
+  - name: query_jira
+    type: bash
+    description: Jira query
+    command: 'echo "{}"'
+"#,
+    )
+    .unwrap();
+
+    // Child workflow loops calling query_jira + LLM evaluate
+    std::fs::write(
+        wf_dir.join("jira_query_loop.md"),
+        r#"---
+name: jira_query_loop
+steps:
+  - id: fetch
+    type: tool
+    tool: query_jira
+  - id: evaluate
+    type: llm
+    output_schema:
+      type: object
+      required: [satisfied]
+      properties:
+        satisfied: { type: boolean }
+  - id: check
+    type: branch
+    on: "{{steps.evaluate.output.satisfied}}"
+    cases:
+      "true": __end__
+      "false": fetch
+---
+## evaluate
+Evaluate jira items
+"#,
+    )
+    .unwrap();
+
+    // Parent workflow calls child workflow + runs root LLM + hits mocked tool 3 times
+    std::fs::write(
+        wf_dir.join("parent_loop.md"),
+        r#"---
+name: parent_loop
+steps:
+  - id: plan
+    type: llm
+  - id: run_loop
+    type: workflow
+    workflow: jira_query_loop
+  - id: extra_fetch
+    type: tool
+    tool: query_jira
+---
+## plan
+Make a plan
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("parent_loop.test.yaml"),
+        r#"workflow: parent_loop
+cases:
+  - name: repeat_last_and_nested_step
+    input: {}
+    mocks:
+      tools:
+        query_jira:
+          sequence:
+            - output: { item: "first" }
+            - output: { item: "second" }
+      steps:
+        plan:
+          output: "planned"
+        jira_query_loop/evaluate:
+          sequence:
+            - output: { satisfied: false }
+            - output: { satisfied: true }
+    expect:
+      status: completed
+      path: [plan, run_loop, extra_fetch]
+      assertions:
+        - { path: steps.plan.output, equals: "planned" }
+        - { path: steps.extra_fetch.output.item, equals: "second" }
+"#,
+    )
+    .unwrap();
+
+    let tools_file = load_tools_file(ws.path()).unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(ws.path())));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws.path().to_path_buf()));
+    registry
+        .reload(ws.path(), &tools_file, &resolver, &redactor)
+        .await;
+    let models = load_models_for_workspace(home.path(), Some(ws.path())).unwrap();
+    let persistent_store = Arc::new(TursoStore::open(&home.path().join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_seq".to_string(),
+        name: "ws_seq".to_string(),
+        path: ws.path().to_string_lossy().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+
+    let summary = run_workspace_tests(RunWorkspaceTestsOptions {
+        workspace: ws_rec,
+        workflow_filter: Some("parent_loop".to_string()),
+        case_filter: None,
+        include_callers: false,
+        models,
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        persistent_store,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(summary.passed, 1, "{summary:?}");
+    assert_eq!(summary.failed, 0);
+}
+
+#[tokio::test]
+async fn phase4_trace_to_test_roundtrip_and_caller_regression() {
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::testing::{
+        run_workspace_tests, save_run_as_test_case, RunWorkspaceTestsOptions, WorkflowTestFile,
+    };
+
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    seed_workspace_files(ws.path()).unwrap();
+    let wf_dir = ws.path().join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+
+    std::fs::write(
+        ws.path().join("config/tools.yaml"),
+        r#"tools:
+  - name: notify_ops
+    type: bash
+    description: Send notification
+    require_approval: true
+    command: "/bin/echo"
+    args: ['{"notified":true}']
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("route_callee.md"),
+        r#"---
+name: route_callee
+output_schema:
+  type: object
+  required: [route]
+  properties:
+    route: { type: string }
+steps:
+  - id: pick_route
+    type: branch
+    on: "{{input.mode}}"
+    cases:
+      auto: fast_end
+      default: slow_end
+  - id: fast_end
+    type: end
+    terminal: true
+  - id: slow_end
+    type: end
+    terminal: true
+---
+## fast_end
+{"route":"fast"}
+
+## slow_end
+{"route":"slow"}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("top_caller.md"),
+        r#"---
+name: top_caller
+model: mock-smart
+output_schema:
+  type: object
+  required: [status]
+  properties:
+    status: { type: string }
+steps:
+  - id: prep
+    type: llm
+  - id: call_callee
+    type: workflow
+    workflow: route_callee
+    args:
+      mode: "auto"
+  - id: route
+    type: branch
+    on: "{{steps.call_callee.output.route}}"
+    cases:
+      fast: notify
+      slow: fallback
+  - id: notify
+    type: tool
+    tool: notify_ops
+    next: finalize
+  - id: fallback
+    type: end
+    terminal: true
+  - id: finalize
+    type: end
+    terminal: true
+---
+## prep
+Prepare check
+
+## notify
+- channel: ops
+
+## fallback
+{"status":"fallback"}
+
+## finalize
+{"status":"ok"}
+"#,
+    )
+    .unwrap();
+
+    let tools_file = load_tools_file(ws.path()).unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(ws.path())));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws.path().to_path_buf()));
+    registry
+        .reload(ws.path(), &tools_file, &resolver, &redactor)
+        .await;
+    let models = load_models_for_workspace(home.path(), Some(ws.path())).unwrap();
+    let persistent_store = Arc::new(TursoStore::open(&home.path().join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_rt".to_string(),
+        name: "ws_rt".to_string(),
+        path: ws.path().to_string_lossy().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    persistent_store.upsert_workspace(&ws_rec).await.unwrap();
+
+    let (events_tx, _) = broadcast::channel::<RunEvent>(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), persistent_store.clone()));
+    let broker_c = broker.clone();
+    let store_c = persistent_store.clone();
+    let approver = tokio::spawn(async move {
+        for _ in 0..40 {
+            let pending = store_c.list_pending_approvals().await.unwrap();
+            if let Some(first) = pending.first() {
+                let _ = broker_c
+                    .decide_checked(
+                        &first.approval_id,
+                        ApprovalDecision {
+                            approved: true,
+                            reason: None,
+                            decided_by: "test".to_string(),
+                            edited_args: None,
+                        },
+                    )
+                    .await;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    });
+
+    let caller_wf = parse_workflow_markdown(&std::fs::read_to_string(wf_dir.join("top_caller.md")).unwrap()).unwrap();
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_roundtrip_1".to_string(),
+        session_id: "ses_roundtrip_1".to_string(),
+        workspace: ws_rec.clone(),
+        workflow: caller_wf,
+        input: json!({}),
+        source: "manual".to_string(),
+        models: models.clone(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: persistent_store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    approver.await.unwrap();
+    assert_eq!(run.status, RunStatus::Completed, "{run:?}");
+
+    let saved = save_run_as_test_case(&persistent_store, &ws_rec, &run.trace_id)
+        .await
+        .unwrap();
+    assert_eq!(saved.file, "workflows/top_caller.test.yaml");
+    assert!(saved.case_name.starts_with("from run trc_roun "), "{}", saved.case_name);
+
+    let generated_raw = std::fs::read_to_string(ws.path().join(&saved.file)).unwrap();
+    let generated_tf: WorkflowTestFile = serde_yaml::from_str(&generated_raw).unwrap();
+    let gen_case = &generated_tf.cases[0];
+    assert!(gen_case.expect.assertions.is_empty());
+    assert!(gen_case.mocks.workflows.is_empty());
+    assert!(gen_case.mocks.steps.contains_key("prep"));
+    assert!(gen_case.mocks.tools.contains_key("notify_ops"));
+    assert_eq!(gen_case.expect.approvals, Some(vec!["notify_ops".to_string()]));
+    assert_eq!(gen_case.expect.output_schema_valid, Some(true));
+
+    // Replay generated test case -> PASSES
+    let pass_summary = run_workspace_tests(RunWorkspaceTestsOptions {
+        workspace: ws_rec.clone(),
+        workflow_filter: Some("top_caller".to_string()),
+        case_filter: None,
+        include_callers: false,
+        models: models.clone(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        persistent_store: persistent_store.clone(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(pass_summary.passed, 1, "{pass_summary:?}");
+
+    // Mutate callee Case Map (`auto: slow_end`) so route diverges -> caller test FAILS!
+    let mutated_callee = std::fs::read_to_string(wf_dir.join("route_callee.md"))
+        .unwrap()
+        .replace("auto: fast_end", "auto: slow_end");
+    std::fs::write(wf_dir.join("route_callee.md"), mutated_callee).unwrap();
+
+    let fail_summary = run_workspace_tests(RunWorkspaceTestsOptions {
+        workspace: ws_rec,
+        workflow_filter: Some("route_callee".to_string()),
+        case_filter: None,
+        include_callers: true,
+        models,
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        persistent_store,
+    })
+    .await
+    .unwrap();
+    assert_eq!(fail_summary.failed, 1, "{fail_summary:?}");
+    let failures = &fail_summary.results[0].failures;
+    assert!(
+        failures.iter().any(|f| f.contains("expected path") || f.contains("expected branch")),
+        "{failures:?}"
+    );
+}
+
+#[test]
+fn phase4_transitive_caller_reverse_graph() {
+    use marklet_core::testing::collect_affected_workflows;
+
+    let ws = TempDir::new().unwrap();
+    let wf_dir = ws.path().join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+
+    std::fs::write(
+        wf_dir.join("B.md"),
+        r#"---
+name: B
+description: Shared callee
+input_schema:
+  type: object
+  properties: {}
+output_schema:
+  type: object
+  properties: {}
+steps:
+  - id: done
+    type: end
+---
+## done
+{}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("A.md"),
+        r#"---
+name: A
+steps:
+  - id: route_to_b
+    type: workflow
+    on: "{{input.k}}"
+    cases:
+      k: B
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("C.md"),
+        r#"---
+name: C
+model: mock-smart
+steps:
+  - id: agent
+    type: llm
+    workflows: [B]
+---
+## agent
+Call B
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("D.md"),
+        r#"---
+name: D
+steps:
+  - id: call_a
+    type: workflow
+    workflow: A
+---
+"#,
+    )
+    .unwrap();
+
+    let affected = collect_affected_workflows(&wf_dir, "B");
+    let set: HashSet<String> = affected.iter().cloned().collect();
+    assert_eq!(affected[0], "B");
+    assert!(set.contains("B"), "{affected:?}");
+    assert!(set.contains("A"), "{affected:?}");
+    assert!(set.contains("C"), "{affected:?}");
+    assert!(set.contains("D"), "{affected:?}");
+}

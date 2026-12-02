@@ -54,6 +54,18 @@ pub fn router(state: Arc<DaemonState>) -> Router {
             post(toggle_workflow_schedule_route),
         )
         .route(
+            "/api/v1/workspaces/{id}/tests",
+            get(list_workspace_tests_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tests/run",
+            post(run_workspace_tests_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/runs/{trace_id}/save-test",
+            post(save_run_as_test_route),
+        )
+        .route(
             "/api/v1/workspaces/{id}/tools",
             get(get_tools).put(save_tools),
         )
@@ -1219,4 +1231,65 @@ async fn submit_human_input(
         .submit(&request_id, body.values)
         .map_err(decide_err)?;
     Ok(Json(json!({ "human_input": record })))
+}
+
+async fn list_workspace_tests_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (suites, diagnostics) = state
+        .list_workspace_tests(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({
+        "suites": suites,
+        "diagnostics": diagnostics,
+    })))
+}
+
+#[derive(Deserialize)]
+struct RunTestsBody {
+    #[serde(default)]
+    workflow: Option<String>,
+    #[serde(default)]
+    case: Option<String>,
+    #[serde(default)]
+    include_callers: bool,
+}
+
+async fn run_workspace_tests_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<RunTestsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let summary = state
+        .run_workspace_tests(&id, body.workflow, body.case, body.include_callers)
+        .await
+        .map_err(|e| {
+            let status = if e.contains("not found in registry") || e.contains("Workspace") && e.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            api_err(status, e)
+        })?;
+    Ok(Json(serde_json::to_value(&summary).unwrap_or(Value::Null)))
+}
+
+async fn save_run_as_test_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, trace_id)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let saved = state
+        .save_run_as_test(&id, &trace_id)
+        .await
+        .map_err(|e| {
+            let status = if e.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            api_err(status, e)
+        })?;
+    Ok(Json(serde_json::to_value(&saved).unwrap_or(Value::Null)))
 }

@@ -2823,3 +2823,196 @@ Process {{input.path}} on {{input.event}}.
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn phase4_daemon_tests_endpoints_save_test_and_caller_regression() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .unwrap();
+
+    let ws = state.store.get_workspace("starter").await.unwrap().unwrap();
+    let wf_dir = std::path::Path::new(&ws.path).join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+
+    std::fs::write(
+        wf_dir.join("b_shared.md"),
+        r#"---
+name: b_shared
+description: Shared callee
+input_schema:
+  type: object
+  properties: {}
+output_schema:
+  type: object
+  required: [ok]
+  properties:
+    ok: { type: boolean }
+steps:
+  - id: done
+    type: end
+---
+## done
+{"ok":true}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("a_casemap.md"),
+        r#"---
+name: a_casemap
+steps:
+  - id: call_b
+    type: workflow
+    on: "{{input.route}}"
+    cases:
+      main: b_shared
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("c_llm.md"),
+        r#"---
+name: c_llm
+model: mock-smart
+steps:
+  - id: agent
+    type: llm
+    workflows: [b_shared]
+---
+## agent
+Use b_shared if needed
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("b_shared.test.yaml"),
+        r#"cases:
+  - name: shared_ok
+    input: {}
+    expect:
+      status: completed
+      output_schema_valid: true
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        wf_dir.join("c_llm.test.yaml"),
+        r#"cases:
+  - name: c_mocked
+    input: {}
+    mocks:
+      steps:
+        agent: { output: "done" }
+    expect:
+      status: completed
+"#,
+    )
+    .unwrap();
+
+    state.reload_workspace("starter").await.unwrap();
+
+    // Run a_casemap once to generate a real trace
+    let (status, start_txt) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "a_casemap",
+                    "input": { "route": "main" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 202, "{start_txt}");
+    let start_json: Value = serde_json::from_str(&start_txt).unwrap();
+    let trace_id = start_json["run"]["trace_id"].as_str().unwrap().to_string();
+
+    for _ in 0..40 {
+        let (_, d_txt) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+            .await
+            .unwrap();
+        let d: Value = serde_json::from_str(&d_txt).unwrap();
+        if d["detail"]["run"]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+
+    // Export run to workflows/a_casemap.test.yaml via save-test endpoint
+    let (save_st, save_txt) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/starter/runs/{trace_id}/save-test"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_st, 200, "{save_txt}");
+    let save_json: Value = serde_json::from_str(&save_txt).unwrap();
+    assert_eq!(save_json["file"], "workflows/a_casemap.test.yaml");
+    assert_eq!(save_json["workflow_name"], "a_casemap");
+
+    // GET /tests lists suites
+    let (list_st, list_txt) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/tests", None)
+        .await
+        .unwrap();
+    assert_eq!(list_st, 200, "{list_txt}");
+    let list_json: Value = serde_json::from_str(&list_txt).unwrap();
+    let suite_wfs: Vec<&str> = list_json["suites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["workflow"].as_str())
+        .collect();
+    assert!(suite_wfs.contains(&"a_casemap"), "{list_json}");
+    assert!(suite_wfs.contains(&"b_shared"), "{list_json}");
+    assert!(suite_wfs.contains(&"c_llm"), "{list_json}");
+
+    // POST /tests/run with include_callers=true on b_shared executes b_shared, a_casemap, and c_llm
+    let (run_st, run_txt) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/tests/run",
+            Some(
+                json!({
+                    "workflow": "b_shared",
+                    "include_callers": true
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run_st, 200, "{run_txt}");
+    let run_json: Value = serde_json::from_str(&run_txt).unwrap();
+    let targets: Vec<&str> = run_json["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(targets.contains(&"b_shared"), "{run_json}");
+    assert!(targets.contains(&"a_casemap"), "{run_json}");
+    assert!(targets.contains(&"c_llm"), "{run_json}");
+    assert_eq!(run_json["passed"], 3, "{run_json}");
+    assert_eq!(run_json["failed"], 0, "{run_json}");
+
+    state.shutdown().await;
+}
