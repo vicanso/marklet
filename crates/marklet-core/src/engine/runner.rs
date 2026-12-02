@@ -27,7 +27,7 @@ use crate::registry::{ToolRegistry, UnifiedToolInfo, UnifiedToolSource};
 use crate::store::turso::{TursoStore, WorkspaceRecord};
 use crate::store::trace_jsonl::append_step_trace;
 
-use super::approval::ApprovalBroker;
+use super::approval::{ApprovalBroker, HumanInputOutcome};
 use super::events::{
     BranchDecision, RunEvent, RunRecord, RunStatus, StepExecutionRecord, ToolCallTrace,
 };
@@ -1296,6 +1296,7 @@ fn step_type_label(step_type: StepType) -> &'static str {
         StepType::Llm => "llm",
         StepType::Branch => "branch",
         StepType::Workflow => "workflow",
+        StepType::Input => "input",
         StepType::End => "end",
     }
 }
@@ -2026,6 +2027,148 @@ async fn execute_action_step_core(
     }
 }
 
+async fn execute_input_step(
+    params: &ExecuteRunParams,
+    run_seed: &RunRecord,
+    step_def: &StepDefinition,
+    ctx: &RunContext,
+) -> AttemptOutcome {
+    let Some(form_schema) = step_def.form_schema.clone() else {
+        return AttemptOutcome::FatalFailure {
+            error: format!("Human input step `{}` is missing form_schema", step_def.id),
+            input_summary: None,
+            output_text: String::new(),
+            output_json: None,
+            branch_decision: None,
+            reasoning_text: None,
+            child_meta: None,
+        };
+    };
+
+    let timeout_ms = match step_def
+        .timeout
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(t) => match parse_step_timeout(t) {
+            Ok((_, ms)) => ms,
+            Err(e) => {
+                return AttemptOutcome::FatalFailure {
+                    error: format!("Invalid timeout on input step `{}`: {e}", step_def.id),
+                    input_summary: None,
+                    output_text: String::new(),
+                    output_json: None,
+                    branch_decision: None,
+                    reasoning_text: None,
+                    child_meta: None,
+                };
+            }
+        },
+        None => params.approval_timeout_ms,
+    };
+
+    let rendered_prompt = match params
+        .workflow
+        .prompts
+        .get(&step_def.id)
+        .map(|s| s.template.trim())
+        .filter(|t| !t.is_empty())
+    {
+        None => None,
+        Some(tpl) => match expand_prompt_partials(tpl, Path::new(&params.workspace.path))
+            .map_err(|e| e.to_string())
+            .and_then(|expanded| render_string(&expanded, ctx).map_err(|e| e.to_string()))
+        {
+            Ok(rendered) => {
+                let redacted = params.redactor.redact_str(&rendered);
+                if redacted.trim().is_empty() {
+                    None
+                } else {
+                    Some(redacted)
+                }
+            }
+            Err(err) => {
+                return AttemptOutcome::FatalFailure {
+                    error: err,
+                    input_summary: None,
+                    output_text: String::new(),
+                    output_json: None,
+                    branch_decision: None,
+                    reasoning_text: None,
+                    child_meta: None,
+                };
+            }
+        },
+    };
+
+    let summary = format!("human_input `{}` (timeout={}ms)", step_def.id, timeout_ms);
+    let _ = params
+        .store
+        .update_run_status(&run_seed.trace_id, RunStatus::WaitingInput)
+        .await;
+    let outcome = tokio::select! {
+        _ = wait_cancelled(&params.cancel_token) => HumanInputOutcome::Cancelled,
+        res = params.approval_broker.human_inputs.request_input(
+            &run_seed.trace_id,
+            &run_seed.session_id,
+            &run_seed.workspace_id,
+            &run_seed.workflow_name,
+            &step_def.id,
+            form_schema,
+            rendered_prompt,
+            timeout_ms,
+        ) => res,
+    };
+    let _ = params
+        .store
+        .update_run_status(&run_seed.trace_id, RunStatus::Running)
+        .await;
+
+    match outcome {
+        HumanInputOutcome::Cancelled => {
+            params
+                .approval_broker
+                .human_inputs
+                .cancel_for_trace(&run_seed.trace_id);
+            AttemptOutcome::Aborted {
+                status: RunStatus::Cancelled,
+                error: Some("Cancelled by user".to_string()),
+                input_summary: Some(summary),
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+                output_text: String::new(),
+                output_json: None,
+            }
+        }
+        HumanInputOutcome::TimedOut => AttemptOutcome::FatalFailure {
+            error: format!(
+                "human_input_timeout: Step `{}` timed out after {}ms waiting for input",
+                step_def.id, timeout_ms
+            ),
+            input_summary: Some(summary),
+            output_text: String::new(),
+            output_json: None,
+            branch_decision: None,
+            reasoning_text: None,
+            child_meta: None,
+        },
+        HumanInputOutcome::Submitted(values) => {
+            let output_text = serde_json::to_string(&values).unwrap_or_else(|_| "{}".to_string());
+            AttemptOutcome::Completed {
+                output_text,
+                output_json: Some(values.clone()),
+                ctx_parsed: Some(values),
+                input_summary: Some(summary),
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+            }
+        }
+    }
+}
+
 async fn execute_action_with_retry(
     params: &ExecuteRunParams,
     run_seed: &RunRecord,
@@ -2034,6 +2177,16 @@ async fn execute_action_with_retry(
     model_name: Option<&str>,
     call_id_prefix: &str,
 ) -> (AttemptOutcome, u32, Vec<ToolCallTrace>, TokenUsage, TokenUsage) {
+    if step_def.step_type == StepType::Input {
+        let outcome = execute_input_step(params, run_seed, step_def, ctx).await;
+        return (
+            outcome,
+            1,
+            Vec::new(),
+            TokenUsage::default(),
+            TokenUsage::default(),
+        );
+    }
     let max_attempts = step_def
         .retry
         .as_ref()
@@ -2137,7 +2290,9 @@ async fn execute_action_with_retry(
                 execute_workflow_attempt(params, run_seed, step_def, ctx, &attempt_cancel_opt)
                     .await
             }
-            StepType::Branch | StepType::End => unreachable!("control steps handled earlier"),
+            StepType::Input | StepType::Branch | StepType::End => {
+                unreachable!("non-retryable step types handled before retry loop")
+            }
         };
 
         if let Some(handle) = timeout_handle {
@@ -2704,6 +2859,8 @@ async fn execute_llm_attempt(
                                     call_id: tc.id,
                                     tool_name: tc.function.name,
                                     arguments: Value::String(tc.function.arguments),
+                                    original_args: None,
+                                    edited: false,
                                     output_summary: msg,
                                     status: "error".to_string(),
                                     latency_ms: 0,
@@ -2727,6 +2884,8 @@ async fn execute_llm_attempt(
                                         call_id: tc.id,
                                         tool_name: tc.function.name,
                                         arguments: Value::String(tc.function.arguments),
+                                        original_args: None,
+                                        edited: false,
                                         output_summary: msg,
                                         status: "error".to_string(),
                                         latency_ms: 0,
@@ -2752,6 +2911,8 @@ async fn execute_llm_attempt(
                                         call_id: tc.id,
                                         tool_name: canonical_name,
                                         arguments: redactor.redact_json(&parsed_args),
+                                        original_args: None,
+                                        edited: false,
                                         output_summary: msg,
                                         status: "error".to_string(),
                                         latency_ms: t0.elapsed().as_millis() as u64,
@@ -2794,6 +2955,8 @@ async fn execute_llm_attempt(
                                             call_id: tc.id,
                                             tool_name: canonical_name,
                                             arguments: redactor.redact_json(&parsed_args),
+                                            original_args: None,
+                                            edited: false,
                                             output_summary: truncate_chars(&msg, 500),
                                             status: "error".to_string(),
                                             latency_ms: t0.elapsed().as_millis() as u64,
@@ -2819,6 +2982,8 @@ async fn execute_llm_attempt(
                                                     call_id: tc.id,
                                                     tool_name: canonical_name,
                                                     arguments: redactor.redact_json(&parsed_args),
+                                                    original_args: None,
+                                                    edited: false,
                                                     output_summary: truncate_chars(&text, 500),
                                                     status: "ok".to_string(),
                                                     latency_ms: t0.elapsed().as_millis() as u64,
@@ -2844,6 +3009,8 @@ async fn execute_llm_attempt(
                                                     call_id: tc.id,
                                                     tool_name: canonical_name,
                                                     arguments: redactor.redact_json(&parsed_args),
+                                                    original_args: None,
+                                                    edited: false,
                                                     output_summary: truncate_chars(&content, 500),
                                                     status: child_run.status.as_str().to_string(),
                                                     latency_ms: t0.elapsed().as_millis() as u64,
@@ -2867,6 +3034,8 @@ async fn execute_llm_attempt(
                                                     call_id: tc.id,
                                                     tool_name: canonical_name,
                                                     arguments: redactor.redact_json(&parsed_args),
+                                                    original_args: None,
+                                                    edited: false,
                                                     output_summary: truncate_chars(&msg, 500),
                                                     status: "error".to_string(),
                                                     latency_ms: t0.elapsed().as_millis() as u64,
@@ -2887,20 +3056,24 @@ async fn execute_llm_attempt(
                             .as_ref()
                             .map(|t| t.require_approval)
                             .unwrap_or(false);
+                        let orig_args = parsed_args.clone();
+                        let mut effective_args = parsed_args;
+                        let mut was_edited = false;
 
                         if req_approval {
                             let _ = store
                                 .update_run_status(&trace_id, RunStatus::WaitingApproval)
                                 .await;
                             let decision = broker
-                                .request_approval(
+                                .request_approval_with_schema(
                                     &trace_id,
                                     &session_id,
                                     &ws_id,
                                     &wf_name,
                                     &step_id,
                                     &tc.function.name,
-                                    redactor.redact_json(&parsed_args),
+                                    redactor.redact_json(&effective_args),
+                                    tool_info.as_ref().map(|t| t.parameters.clone()),
                                     timeout_ms,
                                 )
                                 .await;
@@ -2918,7 +3091,9 @@ async fn execute_llm_attempt(
                                     ToolCallTrace {
                                         call_id: tc.id,
                                         tool_name: tc.function.name,
-                                        arguments: redactor.redact_json(&parsed_args),
+                                        arguments: redactor.redact_json(&effective_args),
+                                        original_args: None,
+                                        edited: false,
                                         output_summary: msg,
                                         status: "rejected".to_string(),
                                         latency_ms: t0.elapsed().as_millis() as u64,
@@ -2929,10 +3104,14 @@ async fn execute_llm_attempt(
                                     None,
                                 );
                             }
+                            if let Some(edited_args) = decision.edited_args {
+                                effective_args = edited_args;
+                                was_edited = true;
+                            }
                         }
 
                         let outcome = reg
-                            .execute(&tc.function.name, &parsed_args, &resolver, &redactor)
+                            .execute(&tc.function.name, &effective_args, &resolver, &redactor)
                             .await;
                         let mut ok = outcome.is_ok();
                         let mut text = redactor.redact_str(&outcome.into_tool_content());
@@ -2956,7 +3135,10 @@ async fn execute_llm_attempt(
                             ToolCallTrace {
                                 call_id: tc.id,
                                 tool_name: tc.function.name,
-                                arguments: redactor.redact_json(&parsed_args),
+                                arguments: redactor.redact_json(&effective_args),
+                                original_args: was_edited
+                                    .then(|| redactor.redact_json(&orig_args)),
+                                edited: was_edited,
                                 output_summary: truncate_chars(&text, 500),
                                 status: if ok { "ok" } else { "error" }.to_string(),
                                 latency_ms: t0.elapsed().as_millis() as u64,
@@ -3174,6 +3356,9 @@ async fn execute_single_tool(
     let t_start = Instant::now();
     let tool_info = params.registry.get_tool_info(tool_name).await;
     let requires_approval = tool_info.as_ref().map(|t| t.require_approval).unwrap_or(false);
+    let orig_args = rendered_args.clone();
+    let mut effective_args = rendered_args;
+    let mut was_edited = false;
 
     if requires_approval {
         let _ = params
@@ -3182,14 +3367,15 @@ async fn execute_single_tool(
             .await;
         let decision_opt = tokio::select! {
             _ = wait_cancelled(attempt_cancel) => None,
-            d = params.approval_broker.request_approval(
+            d = params.approval_broker.request_approval_with_schema(
                 &run.trace_id,
                 &run.session_id,
                 &run.workspace_id,
                 &run.workflow_name,
                 step_id,
                 tool_name,
-                params.redactor.redact_json(&rendered_args),
+                params.redactor.redact_json(&effective_args),
+                tool_info.as_ref().map(|t| t.parameters.clone()),
                 params.approval_timeout_ms,
             ) => Some(d),
         };
@@ -3223,7 +3409,9 @@ async fn execute_single_tool(
                         trace_entry: Some(ToolCallTrace {
                             call_id,
                             tool_name: tool_name.to_string(),
-                            arguments: params.redactor.redact_json(&rendered_args),
+                            arguments: params.redactor.redact_json(&effective_args),
+                            original_args: None,
+                            edited: false,
                             output_summary: format!("APPROVAL_DENIED: {reason}"),
                             status: "rejected".to_string(),
                             latency_ms: t_start.elapsed().as_millis() as u64,
@@ -3232,6 +3420,10 @@ async fn execute_single_tool(
                         }),
                         is_validation_error: false,
                     };
+                }
+                if let Some(edited_args) = decision.edited_args {
+                    effective_args = edited_args;
+                    was_edited = true;
                 }
             }
         }
@@ -3242,7 +3434,7 @@ async fn execute_single_tool(
         _ = wait_cancelled(attempt_cancel) => None,
         out = params.registry.execute(
             tool_name,
-            &rendered_args,
+            &effective_args,
             &params.resolver,
             &params.redactor,
         ) => Some(out),
@@ -3290,7 +3482,9 @@ async fn execute_single_tool(
                 trace_entry: Some(ToolCallTrace {
                     call_id,
                     tool_name: tool_name.to_string(),
-                    arguments: params.redactor.redact_json(&rendered_args),
+                    arguments: params.redactor.redact_json(&effective_args),
+                    original_args: was_edited.then(|| params.redactor.redact_json(&orig_args)),
+                    edited: was_edited,
                     output_summary: truncate_chars(&content, 500),
                     status: if ok { "ok" } else { "error" }.to_string(),
                     latency_ms: t_ms,

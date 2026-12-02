@@ -206,6 +206,7 @@ async fn end_to_end_workflow_with_mcp_approval_and_jsonl() {
                             approved: true,
                             reason: Some("Verified quality defect".to_string()),
                             decided_by: "test-reviewer".to_string(),
+                            edited_args: None,
                         },
                     )
                     .await
@@ -310,6 +311,7 @@ async fn approval_rejected_in_llm_loop_returns_graceful_reply() {
                             approved: false,
                             reason: Some("Exceeds auto-refund limit".to_string()),
                             decided_by: "test-reviewer".to_string(),
+                            edited_args: None,
                         },
                     )
                     .await
@@ -416,6 +418,7 @@ steps:
                             approved: false,
                             reason: Some("Freeze window active".to_string()),
                             decided_by: "sre-lead".to_string(),
+                            edited_args: None,
                         },
                     )
                     .await
@@ -1252,6 +1255,7 @@ steps:
                             approved: true,
                             reason: Some("test auto-approved".to_string()),
                             decided_by: "test-reviewer".to_string(),
+                            edited_args: None,
                         },
                     )
                     .await;
@@ -2027,6 +2031,7 @@ hello
                             approved: true,
                             reason: Some("Wildcard approval check".to_string()),
                             decided_by: "test-reviewer".to_string(),
+                            edited_args: None,
                         },
                     )
                     .await
@@ -4017,6 +4022,7 @@ async fn phase0_rejected_and_cancelled_never_retried_or_on_error() {
                             approved: false,
                             reason: Some("no".to_string()),
                             decided_by: "reviewer".to_string(),
+                            edited_args: None,
                         },
                     )
                     .await;
@@ -6320,6 +6326,7 @@ Run gated_helper.
                             approved: false,
                             reason: Some("denied inside child".to_string()),
                             decided_by: "tester".to_string(),
+                            edited_args: None,
                         },
                     )
                     .await;
@@ -6679,6 +6686,7 @@ steps:
                                 approved: false,
                                 reason: Some("reject b".to_string()),
                                 decided_by: "tester".to_string(),
+                                edited_args: None,
                             },
                         )
                         .await;
@@ -6989,6 +6997,7 @@ steps:
                                 approved: false,
                                 reason: Some("reject p2".to_string()),
                                 decided_by: "tester".to_string(),
+                                edited_args: None,
                             },
                         )
                         .await;
@@ -7020,4 +7029,334 @@ steps:
     .await
     .unwrap();
     assert_eq!(run3.status, RunStatus::Rejected, "{run3:?}");
+}
+
+#[tokio::test]
+async fn phase3_approval_edited_args_validation_and_trace_audit() {
+    use marklet_core::config::workflow::parse_workflow_markdown;
+    use marklet_core::engine::approval::DecideError;
+
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let ws_dir = ws.path().to_path_buf();
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: issue_credit
+    type: bash
+    description: Issue numeric credit
+    require_approval: true
+    command: "/bin/sh"
+    args: ["-c", "printf '{\"credited\":%s}' \"$1\"", "--", "{{amount}}"]
+    parameters:
+      type: object
+      properties:
+        amount:
+          type: integer
+          minimum: 1
+          maximum: 500
+      required: ["amount"]
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("db.sqlite")).await.unwrap());
+    let ws_rec = marklet_core::store::turso::WorkspaceRecord {
+        id: "hitl-apr-ws".to_string(),
+        name: "hitl-apr-ws".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+
+    let wf = parse_workflow_markdown(
+        r#"---
+name: credit_wf
+steps:
+  - id: credit
+    type: tool
+    tool: issue_credit
+    args:
+      amount: 100
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let (tx, mut rx) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+    let broker_c = broker.clone();
+    tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            if let RunEvent::ApprovalRequested { approval } = ev {
+                // First attempt with invalid schema fails Validation and preserves Pending status
+                let err = broker_c
+                    .decide_checked(
+                        &approval.approval_id,
+                        ApprovalDecision {
+                            approved: true,
+                            reason: None,
+                            decided_by: "tester".to_string(),
+                            edited_args: Some(json!({ "amount": -5 })),
+                        },
+                    )
+                    .await
+                    .expect_err("expected validation failure");
+                assert!(matches!(err, DecideError::Validation(_)), "{err:?}");
+
+                // Second attempt with valid override succeeds
+                let ok = broker_c
+                    .decide_checked(
+                        &approval.approval_id,
+                        ApprovalDecision {
+                            approved: true,
+                            reason: Some("adjusted amount".to_string()),
+                            decided_by: "tester".to_string(),
+                            edited_args: Some(json!({ "amount": 42 })),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(ok.edited_args, Some(json!({ "amount": 42 })));
+                break;
+            }
+        }
+    });
+
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_apr_edit".to_string(),
+        session_id: "sess_apr_edit".to_string(),
+        workspace: ws_rec,
+        workflow: wf,
+        input: json!({}),
+        source: "test".to_string(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx: tx,
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run.status, RunStatus::Completed, "{run:?}");
+    assert_eq!(run.final_output.as_deref(), Some("{\"credited\":42}"));
+    let detail = store.get_run_detail("trc_apr_edit").await.unwrap().unwrap();
+    let tc = &detail.steps[0].tool_calls[0];
+    assert_eq!(tc.arguments, json!({ "amount": 42 }));
+    assert_eq!(tc.original_args, Some(json!({ "amount": 100 })));
+    assert!(tc.edited);
+}
+
+#[tokio::test]
+async fn phase3_human_input_static_validation_submit_and_timeout_routing() {
+    use marklet_core::config::workflow::{
+        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
+        WorkflowValidationOptions,
+    };
+    use marklet_core::engine::approval::DecideError;
+
+    // 1. Static validation checks for `type: input`
+    let bad_md = r#"---
+name: bad_input_wf
+steps:
+  - id: missing_schema
+    type: input
+  - id: bad_schema
+    type: input
+    form_schema:
+      type: "not_a_real_json_type"
+  - id: forbidden_mods
+    type: input
+    foreach: "[1, 2]"
+    concurrency: 2
+    checkpoint_key: "k"
+    retry: 2
+    parallel: "g"
+    form_schema:
+      type: object
+      properties:
+        ok: { type: boolean }
+---
+"#;
+    let bad_wf = parse_workflow_markdown(bad_md).unwrap();
+    let diags = validate_workflow_with_options(&bad_wf, &WorkflowValidationOptions::default());
+    let has = |code: &str| {
+        diags
+            .iter()
+            .any(|d| d.code == code && d.severity == DiagnosticSeverity::Error)
+    };
+    assert!(has("MISSING_FORM_SCHEMA"), "{diags:?}");
+    assert!(has("INVALID_FORM_SCHEMA"), "{diags:?}");
+    assert!(has("STEP_FIELD_NOT_ALLOWED"), "{diags:?}");
+
+    // 2. Runtime submission with invalid -> Validation error, then valid -> Completed
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let ws_dir = ws.path().to_path_buf();
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(ws_dir.join("config/tools.yaml"), "tools: []\n").unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("db.sqlite")).await.unwrap());
+    let ws_rec = marklet_core::store::turso::WorkspaceRecord {
+        id: "hitl-inp-ws".to_string(),
+        name: "hitl-inp-ws".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+
+    let valid_wf = parse_workflow_markdown(
+        r#"---
+name: confirm_env_wf
+steps:
+  - id: ask_env
+    type: input
+    form_schema:
+      type: object
+      properties:
+        env:
+          type: string
+          enum: ["prod", "staging"]
+      required: ["env"]
+  - id: done
+    type: end
+---
+
+## ask_env
+Target service: {{input.svc}}
+
+## done
+deploying {{steps.ask_env.output.env}}
+"#,
+    )
+    .unwrap();
+
+    let (tx, mut rx) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+    let broker_c = broker.clone();
+    tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            if let RunEvent::HumanInputRequested {
+                request_id,
+                prompt,
+                ..
+            } = ev
+            {
+                assert_eq!(prompt.as_deref(), Some("Target service: api"));
+                let bad = broker_c
+                    .human_inputs
+                    .submit(&request_id, json!({ "env": "invalid_env" }))
+                    .expect_err("expected invalid enum error");
+                assert!(matches!(bad, DecideError::Validation(_)), "{bad:?}");
+
+                broker_c
+                    .human_inputs
+                    .submit(&request_id, json!({ "env": "prod" }))
+                    .unwrap();
+                break;
+            }
+        }
+    });
+
+    let run1 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_inp_ok".to_string(),
+        session_id: "sess_inp_ok".to_string(),
+        workspace: ws_rec.clone(),
+        workflow: valid_wf,
+        input: json!({ "svc": "api" }),
+        source: "test".to_string(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: tx.clone(),
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run1.status, RunStatus::Completed, "{run1:?}");
+    assert_eq!(run1.final_output.as_deref(), Some("deploying prod"));
+
+    // 3. Expired human input routes to `on_error` via `human_input_timeout`
+    let timeout_wf = parse_workflow_markdown(
+        r#"---
+name: input_timeout_wf
+steps:
+  - id: wait_user
+    type: input
+    timeout: 150ms
+    on_error: fallback
+    form_schema:
+      type: object
+      properties:
+        ack: { type: boolean }
+      required: ["ack"]
+  - id: fallback
+    type: end
+---
+
+## fallback
+timedout={{steps.wait_user.error}}
+"#,
+    )
+    .unwrap();
+
+    let run2 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_inp_to".to_string(),
+        session_id: "sess_inp_to".to_string(),
+        workspace: ws_rec,
+        workflow: timeout_wf,
+        input: json!({}),
+        source: "test".to_string(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        store,
+        approval_broker: broker,
+        events_tx: tx,
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run2.status, RunStatus::Completed, "{run2:?}");
+    assert!(
+        run2.final_output
+            .as_deref()
+            .unwrap_or("")
+            .contains("human_input_timeout"),
+        "{:?}",
+        run2.final_output
+    );
 }

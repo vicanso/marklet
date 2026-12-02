@@ -20,6 +20,7 @@ function stepIndicatorStatus(status: string): IndicatorStatus {
     case "running":
       return "running";
     case "waiting_approval":
+    case "waiting_input":
       return "waiting";
     case "completed":
       return "done";

@@ -16,6 +16,39 @@ import {
   Textarea,
 } from "../ui";
 
+/** Extract typed `InferredInputField[]` from an object JSON Schema; returns `[]` if nested objects/arrays need raw JSON fallback. */
+export function inferFieldsFromJsonSchema(schema: unknown): InferredInputField[] {
+  if (!schema || typeof schema !== "object") return [];
+  const obj = schema as Record<string, unknown>;
+  const props = obj.properties;
+  if (!props || typeof props !== "object" || Array.isArray(props)) return [];
+  const requiredSet = new Set(
+    Array.isArray(obj.required) ? obj.required.filter((r): r is string => typeof r === "string") : [],
+  );
+  const fields: InferredInputField[] = [];
+  for (const [name, propRaw] of Object.entries(props as Record<string, unknown>)) {
+    if (!propRaw || typeof propRaw !== "object") return [];
+    const prop = propRaw as Record<string, unknown>;
+    const rawType = typeof prop.type === "string" ? prop.type : "string";
+    if (rawType === "object" || rawType === "array") {
+      return [];
+    }
+    const enumValues = Array.isArray(prop.enum)
+      ? prop.enum.map((v) => String(v))
+      : [];
+    fields.push({
+      name,
+      title: typeof prop.title === "string" ? prop.title : name,
+      field_type: rawType,
+      required: requiredSet.has(name),
+      description: typeof prop.description === "string" ? prop.description : null,
+      default_value: prop.default,
+      enum_values: enumValues,
+    });
+  }
+  return fields;
+}
+
 /** Whether a field is an optional config field with a non-empty default value. */
 export function isDefaultedOptionalField(field: InferredInputField): boolean {
   return (

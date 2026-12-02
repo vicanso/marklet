@@ -19,6 +19,8 @@ import {
   getDaemonMode,
   getPendingApprovalCount,
   getPendingApprovals,
+  getPendingAttentionCount,
+  getPendingHumanInputs,
   getScheduleStatuses,
   getSelectedTraceId,
   getServiceStatuses,
@@ -70,6 +72,7 @@ function statusToIndicator(status: RunStatus): IndicatorStatus {
     case "running":
       return "running";
     case "waiting_approval":
+    case "waiting_input":
       return "waiting";
     case "completed":
       return "done";
@@ -235,7 +238,10 @@ export function Sidebar() {
     const fromStats = getStatsOverview()?.active_runs ?? [];
     if (fromStats.length > 0) return fromStats;
     return getSessions()
-      .filter((s) => s.status === "running" || s.status === "waiting_approval")
+      .filter(
+        (s) =>
+          s.status === "running" || s.status === "waiting_approval" || s.status === "waiting_input",
+      )
       .map((s) => ({ trace_id: s.latest_trace_id }));
   };
 
@@ -397,8 +403,8 @@ export function Sidebar() {
             <Text style={{ flex: 1, fontSize: 12.5, color: colors.muted, numberOfLines: 1, fontVariant: ["tabular-nums"] }}>
               {liveRunningCount() > 0 || getPendingApprovalCount() > 0
                 ? L(
-                    `${liveRunningCount()} running · ${getPendingApprovalCount()} approval`,
-                    `${liveRunningCount()} 运行中 · ${getPendingApprovalCount()} 待审批`,
+                    `${liveRunningCount()} running · ${getPendingAttentionCount()} pending`,
+                    `${liveRunningCount()} 运行中 · ${getPendingAttentionCount()} 待处理`,
                   )
                 : L("Idle · No active runs", "空闲 · 无运行中会话")}
             </Text>
@@ -588,12 +594,12 @@ export function Sidebar() {
             </>
           </If>
 
-          {/* Pending approvals (only shown when active items exist) */}
-          <If when={getSidebarSections().approvals && getPendingApprovals().length > 0}>
+          {/* Pending attention items: approvals & human inputs (only shown when active items exist) */}
+          <If when={getSidebarSections().approvals && getPendingAttentionCount() > 0}>
             <>
               <SideHeading
-                title={L("Needs approval", "待审批")}
-                count={getPendingApprovals().length || undefined}
+                title={L("Needs attention", "待处理")}
+                count={getPendingAttentionCount() || undefined}
                 accent
                 testID="side-approvals"
               />
@@ -614,6 +620,28 @@ export function Sidebar() {
                       <Text style={rowText()}>{apr().tool_name}</Text>
                       <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
                         {since(apr().created_at)}
+                      </Text>
+                    </>
+                  </SidebarRow>
+                )}
+              </Each>
+              <Each of={getPendingHumanInputs()} key={(h) => h.request_id}>
+                {(req) => (
+                  <SidebarRow
+                    onPress={() => void openRunDetail(req().trace_id)}
+                    selected={
+                      activeSection() === "sessions" &&
+                      isRunDetailOpen() &&
+                      getSelectedTraceId() === req().trace_id
+                    }
+                    testID={`side-human-input-${req().request_id}`}
+                    title={req().step_id}
+                  >
+                    <>
+                      <Indicator status="waiting" />
+                      <Text style={rowText()}>{`${req().workflow_name} · ${req().step_id}`}</Text>
+                      <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                        {since(req().created_at)}
                       </Text>
                     </>
                   </SidebarRow>

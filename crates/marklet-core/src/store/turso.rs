@@ -15,7 +15,7 @@ use crate::llm::TokenUsage;
 
 const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, parent_trace_id";
 const STEP_SELECT_COLS: &str = "id, trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, latency_ms, error, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts, parallel_group";
-const APPROVAL_SELECT_COLS: &str = "approval_id, trace_id, session_id, workspace_id, workflow_name, step_id, tool_name, arguments_json, status, reason, decided_by, created_at, decided_at, expires_at";
+const APPROVAL_SELECT_COLS: &str = "approval_id, trace_id, session_id, workspace_id, workflow_name, step_id, tool_name, arguments_json, status, reason, decided_by, created_at, decided_at, expires_at, edited_args_json";
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -93,7 +93,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     decided_by TEXT,
     created_at TEXT NOT NULL,
     decided_at TEXT,
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    edited_args_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at DESC);
 
@@ -224,6 +225,7 @@ impl TursoStore {
         ensure_column(&conn, "run_steps", "reasoning_text", "TEXT").await?;
         ensure_column(&conn, "run_steps", "attempts", "INTEGER NOT NULL DEFAULT 1").await?;
         ensure_column(&conn, "run_steps", "parallel_group", "TEXT").await?;
+        ensure_column(&conn, "approvals", "edited_args_json", "TEXT").await?;
 
         Ok(Self {
             _db: db,
@@ -235,13 +237,13 @@ impl TursoStore {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().await;
         conn.execute(
-            "UPDATE runs SET status = 'failed', error = COALESCE(error, 'Interrupted by daemon restart'), finished_at = COALESCE(finished_at, ?1) WHERE status IN ('running', 'waiting_approval')",
+            "UPDATE runs SET status = 'failed', error = COALESCE(error, 'Interrupted by daemon restart'), finished_at = COALESCE(finished_at, ?1) WHERE status IN ('running', 'waiting_approval', 'waiting_input')",
             params![now.clone()],
         )
         .await
         .map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE run_steps SET status = 'failed', error = COALESCE(error, 'Interrupted by daemon restart'), finished_at = COALESCE(finished_at, ?1) WHERE status IN ('running', 'waiting_approval')",
+            "UPDATE run_steps SET status = 'failed', error = COALESCE(error, 'Interrupted by daemon restart'), finished_at = COALESCE(finished_at, ?1) WHERE status IN ('running', 'waiting_approval', 'waiting_input')",
             params![now.clone()],
         )
         .await
@@ -500,6 +502,10 @@ impl TursoStore {
     pub async fn insert_approval(&self, apr: &ApprovalRequestRecord) -> Result<(), String> {
         let conn = self.conn.lock().await;
         let args_str = serde_json::to_string(&apr.arguments).unwrap_or_else(|_| "{}".into());
+        let edited_str = apr
+            .edited_args
+            .as_ref()
+            .and_then(|v| serde_json::to_string(v).ok());
         let p = vec![
             Value::from(apr.approval_id.as_str()),
             Value::from(apr.trace_id.as_str()),
@@ -515,10 +521,11 @@ impl TursoStore {
             Value::from(apr.created_at.as_str()),
             Value::from(apr.decided_at.as_deref()),
             Value::from(apr.expires_at.as_str()),
+            Value::from(edited_str),
         ];
         conn.execute(
-            "INSERT INTO approvals (approval_id, trace_id, session_id, workspace_id, workflow_name, step_id, tool_name, arguments_json, status, reason, decided_by, created_at, decided_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO approvals (approval_id, trace_id, session_id, workspace_id, workflow_name, step_id, tool_name, arguments_json, status, reason, decided_by, created_at, decided_at, expires_at, edited_args_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             p,
         )
         .await
@@ -533,11 +540,20 @@ impl TursoStore {
         reason: Option<&str>,
         decided_by: Option<&str>,
         decided_at: &str,
+        edited_args: Option<&JsonValue>,
     ) -> Result<(), String> {
+        let edited_str = edited_args.and_then(|v| serde_json::to_string(v).ok());
         let conn = self.conn.lock().await;
         conn.execute(
-            "UPDATE approvals SET status = ?2, reason = ?3, decided_by = ?4, decided_at = ?5 WHERE approval_id = ?1",
-            params![approval_id, status.as_str(), reason, decided_by, decided_at],
+            "UPDATE approvals SET status = ?2, reason = ?3, decided_by = ?4, decided_at = ?5, edited_args_json = ?6 WHERE approval_id = ?1",
+            params![
+                approval_id,
+                status.as_str(),
+                reason,
+                decided_by,
+                decided_at,
+                edited_str
+            ],
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -590,8 +606,12 @@ impl TursoStore {
             clauses.push(format!("workspace_id = ?{}", bind_params.len()));
         }
         if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
-            bind_params.push(Value::from(st.to_string()));
-            clauses.push(format!("status = ?{}", bind_params.len()));
+            if st == "waiting_approval" {
+                clauses.push("status IN ('waiting_approval', 'waiting_input')".to_string());
+            } else {
+                bind_params.push(Value::from(st.to_string()));
+                clauses.push(format!("status = ?{}", bind_params.len()));
+            }
         }
         if let Some(src) = source_filter
             .map(str::trim)
@@ -606,7 +626,7 @@ impl TursoStore {
         }
         if hide_empty {
             clauses.push(
-                "(total_tokens > 0 OR status IN ('running', 'waiting_approval', 'failed', 'rejected'))"
+                "(total_tokens > 0 OR status IN ('running', 'waiting_approval', 'waiting_input', 'failed', 'rejected'))"
                     .to_string(),
             );
         }
@@ -735,6 +755,7 @@ impl TursoStore {
                     latest.status,
                     RunStatus::Running
                         | RunStatus::WaitingApproval
+                        | RunStatus::WaitingInput
                         | RunStatus::Failed
                         | RunStatus::Rejected
                 )
@@ -853,7 +874,10 @@ impl TursoStore {
             return Ok(None);
         };
 
-        if !matches!(existing.status, RunStatus::Running | RunStatus::WaitingApproval) {
+        if !matches!(
+            existing.status,
+            RunStatus::Running | RunStatus::WaitingApproval | RunStatus::WaitingInput
+        ) {
             return Ok(Some(existing));
         }
 
@@ -866,7 +890,7 @@ impl TursoStore {
         };
 
         conn.execute(
-            "UPDATE run_steps SET status = 'cancelled', error = COALESCE(error, ?2), finished_at = COALESCE(finished_at, ?3) WHERE trace_id = ?1 AND status IN ('running', 'waiting_approval')",
+            "UPDATE run_steps SET status = 'cancelled', error = COALESCE(error, ?2), finished_at = COALESCE(finished_at, ?3) WHERE trace_id = ?1 AND status IN ('running', 'waiting_approval', 'waiting_input')",
             params![trace_id, reason, finished_at],
         )
         .await
@@ -933,7 +957,7 @@ impl TursoStore {
     ) -> Result<Vec<ActiveRunSummary>, String> {
         let conn = self.conn.lock().await;
         let sql = format!(
-            "SELECT {RUN_SELECT_COLS} FROM runs WHERE status IN ('running', 'waiting_approval') ORDER BY started_at DESC"
+            "SELECT {RUN_SELECT_COLS} FROM runs WHERE status IN ('running', 'waiting_approval', 'waiting_input') ORDER BY started_at DESC"
         );
         let runs = query_all(&conn, &sql, (), row_to_run).await?;
         let now = Utc::now();
@@ -1015,7 +1039,9 @@ impl TursoStore {
                 RunStatus::Rejected => agg.rejected_runs += 1,
                 RunStatus::Cancelled => agg.cancelled_runs += 1,
                 RunStatus::Running => agg.running_runs += 1,
-                RunStatus::WaitingApproval => agg.waiting_approval_runs += 1,
+                RunStatus::WaitingApproval | RunStatus::WaitingInput => {
+                    agg.waiting_approval_runs += 1
+                }
             }
             agg.tokens.add(&run.total_tokens);
             if run.latency_ms > 0 {
@@ -1488,6 +1514,8 @@ fn row_to_step(row: &Row) -> Result<StepExecutionRecord, String> {
 fn row_to_approval(row: &Row) -> Result<ApprovalRequestRecord, String> {
     let args_str = row_str(row, 7)?;
     let status_str = row_str(row, 8)?;
+    let edited_args = row_opt_str(row, 14)?
+        .and_then(|s| serde_json::from_str::<JsonValue>(&s).ok());
     Ok(ApprovalRequestRecord {
         approval_id: row_str(row, 0)?,
         trace_id: row_str(row, 1)?,
@@ -1497,6 +1525,7 @@ fn row_to_approval(row: &Row) -> Result<ApprovalRequestRecord, String> {
         step_id: row_str(row, 5)?,
         tool_name: row_str(row, 6)?,
         arguments: serde_json::from_str(&args_str).unwrap_or(JsonValue::Null),
+        edited_args,
         status: ApprovalStatus::from_str(&status_str),
         reason: row_opt_str(row, 9)?,
         decided_by: row_opt_str(row, 10)?,

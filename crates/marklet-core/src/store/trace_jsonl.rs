@@ -45,6 +45,8 @@ pub fn append_step_trace(
             call_id: tc.call_id.clone(),
             tool_name: tc.tool_name.clone(),
             arguments: redactor.redact_json(&tc.arguments),
+            original_args: tc.original_args.as_ref().map(|v| redactor.redact_json(v)),
+            edited: tc.edited,
             output_summary: redactor.redact_str(&tc.output_summary),
             status: tc.status.clone(),
             latency_ms: tc.latency_ms,

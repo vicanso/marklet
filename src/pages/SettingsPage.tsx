@@ -622,7 +622,7 @@ export function SettingsPage() {
                   </SettingsItem>
                   <SettingsItem>
                     <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                      <Text style={{ fontSize: 14, color: colors.text }}>{L("Needs approval", "待审批")}</Text>
+                      <Text style={{ fontSize: 14, color: colors.text }}>{L("Needs attention", "待处理")}</Text>
                       <Switch
                         testID="pref-sidebar-approvals"
                         checked={getSidebarSections().approvals}

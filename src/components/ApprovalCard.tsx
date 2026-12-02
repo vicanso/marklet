@@ -1,6 +1,6 @@
-import { signal, Text, View } from "nsh";
+import { effect, signal, Text, View } from "nsh";
 import { L } from "../lib/i18n";
-import { decideApproval } from "../store/appStore";
+import { decideApproval, getTools } from "../store/appStore";
 import type { ApprovalRequestRecord } from "../store/types";
 import {
   alpha,
@@ -14,7 +14,14 @@ import {
   Icon,
   Input,
   pushToast,
+  Textarea,
 } from "../ui";
+import {
+  buildPayloadFromSchemaValues,
+  inferFieldsFromJsonSchema,
+  initSchemaFormValues,
+  SchemaInputForm,
+} from "./SchemaInputForm";
 
 export interface ApprovalCardProps {
   approval: ApprovalRequestRecord;
@@ -23,16 +30,82 @@ export interface ApprovalCardProps {
 export function ApprovalCard(props: ApprovalCardProps) {
   const reason = signal("");
   const busy = signal(false);
+  const editingArgs = signal(false);
+  const editRawJson = signal("{}");
+  const editError = signal<string | null>(null);
+
+  const schemaFields = () => {
+    const tool = getTools().find((t) => t.name === props.approval.tool_name);
+    return inferFieldsFromJsonSchema(tool?.parameters);
+  };
+
+  const initialOverride = (): Record<string, unknown> => {
+    const a = props.approval.edited_args ?? props.approval.arguments;
+    return a && typeof a === "object" && !Array.isArray(a)
+      ? (a as Record<string, unknown>)
+      : {};
+  };
+
+  const editFormValues = signal<Record<string, string>>(
+    initSchemaFormValues(schemaFields(), initialOverride()),
+  );
+
+  const resetEditDrafts = () => {
+    editFormValues.set(initSchemaFormValues(schemaFields(), initialOverride()));
+    try {
+      editRawJson.set(JSON.stringify(initialOverride(), null, 2));
+    } catch {
+      editRawJson.set("{}");
+    }
+    editError.set(null);
+  };
+
+  let lastAprId = props.approval.approval_id;
+  effect(() => {
+    const aid = props.approval.approval_id;
+    if (aid === lastAprId) return;
+    lastAprId = aid;
+    editingArgs.set(false);
+    resetEditDrafts();
+  });
 
   const handleDecision = async (approved: boolean) => {
     if (busy()) return;
+    editError.set(null);
+    let editedArgsPayload: Record<string, unknown> | undefined;
+    if (approved && editingArgs()) {
+      const fields = schemaFields();
+      if (fields.length > 0) {
+        editedArgsPayload = buildPayloadFromSchemaValues(fields, editFormValues());
+      } else {
+        try {
+          const parsed = JSON.parse(editRawJson());
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            editError.set(L("Edited arguments must be a JSON object", "编辑后的参数必须是 JSON 对象"));
+            return;
+          }
+          editedArgsPayload = parsed as Record<string, unknown>;
+        } catch (err) {
+          editError.set(err instanceof Error ? err.message : String(err));
+          return;
+        }
+      }
+    }
+
     busy.set(true);
     try {
-      await decideApproval(props.approval.approval_id, approved, reason().trim() || undefined);
+      await decideApproval(
+        props.approval.approval_id,
+        approved,
+        reason().trim() || undefined,
+        editedArgsPayload,
+      );
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (editingArgs()) editError.set(msg);
       pushToast({
         title: L("Failed to submit approval decision", "提交审批决定失败"),
-        description: err instanceof Error ? err.message : String(err),
+        description: msg,
         tone: "danger",
       });
     } finally {
@@ -103,7 +176,39 @@ export function ApprovalCard(props: ApprovalCardProps) {
           </Text>
         </View>
 
-        <CodeBlock text={argsJson()} />
+        <If
+          when={isPending() && editingArgs()}
+          else={<CodeBlock text={argsJson()} />}
+        >
+          <View style={{ gap: 8 }}>
+            <If
+              when={schemaFields().length > 0}
+              else={
+                <Textarea
+                  testID="approval-edit-args-json"
+                  monospace
+                  minHeight={96}
+                  value={editRawJson()}
+                  onChange={(val) => {
+                    editRawJson.set(val);
+                    editError.set(null);
+                  }}
+                />
+              }
+            >
+              <SchemaInputForm
+                fields={schemaFields()}
+                values={editFormValues()}
+                onChange={(next) => editFormValues.set(next)}
+                testIdPrefix={`approval-arg-${props.approval.approval_id}`}
+                resetKey={props.approval.approval_id}
+              />
+            </If>
+            <If when={Boolean(editError())}>
+              <Text style={{ fontSize: 12.5, color: colors.danger }}>{editError()!}</Text>
+            </If>
+          </View>
+        </If>
 
         <If
           when={isPending()}
@@ -121,30 +226,67 @@ export function ApprovalCard(props: ApprovalCardProps) {
           }
         >
           <View style={{ gap: 10 }}>
+            <View
+              testID="approval-restart-notice"
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                paddingHorizontal: 10,
+                paddingVertical: 7,
+                borderRadius: corner.control,
+                borderCurve: "continuous",
+                borderWidth: 1,
+                borderColor: cardEdge(),
+                backgroundColor: alpha(colors.warn, 0.06),
+              }}
+            >
+              <Icon name="info" size={13} tint={colors.warn} />
+              <Text style={{ flex: 1, fontSize: 12, color: colors.muted }}>
+                {L(
+                  "Restarting the engine aborts runs waiting for input/approval",
+                  "重启引擎会中止正在等待输入或审批的运行",
+                )}
+              </Text>
+            </View>
             <Input
               value={reason()}
               placeholder={L("Optional note or rejection reason…", "可选备注或拒绝原因…")}
               onChange={(val) => reason.set(val)}
             />
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <Button
-                variant="outline"
-                tone="danger"
+                variant="ghost"
                 size="sm"
-                label={L("Reject", "拒绝")}
-                loading={busy()}
-                testID="reject-btn"
-                onPress={() => void handleDecision(false)}
+                icon="edit"
+                label={editingArgs() ? L("Cancel edit", "取消修改") : L("Edit arguments", "编辑参数")}
+                testID="approval-edit-args-toggle"
+                onPress={() => {
+                  const next = !editingArgs();
+                  if (next) resetEditDrafts();
+                  editingArgs.set(next);
+                }}
               />
-              <Button
-                variant="primary"
-                size="sm"
-                icon="check"
-                label={L("Approve", "批准")}
-                loading={busy()}
-                testID="approve-btn"
-                onPress={() => void handleDecision(true)}
-              />
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Button
+                  variant="outline"
+                  tone="danger"
+                  size="sm"
+                  label={L("Reject", "拒绝")}
+                  loading={busy()}
+                  testID="reject-btn"
+                  onPress={() => void handleDecision(false)}
+                />
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon="check"
+                  label={L("Approve", "批准")}
+                  loading={busy()}
+                  testID="approve-btn"
+                  onPress={() => void handleDecision(true)}
+                />
+              </View>
             </View>
           </View>
         </If>

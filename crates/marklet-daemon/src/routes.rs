@@ -18,7 +18,7 @@ use marklet_core::config::schedule::{
 };
 use marklet_core::config::schedules::{ManagedServiceConfig, ScheduledJobConfig};
 use marklet_core::config::tools::{McpServerConfig, ToolConfig};
-use marklet_core::engine::approval::ApprovalDecision;
+use marklet_core::engine::approval::{ApprovalDecision, DecideError};
 use marklet_core::engine::events::RunEvent;
 use marklet_core::llm::build_provider;
 use serde::Deserialize;
@@ -172,6 +172,11 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/v1/approvals", get(list_approvals))
         .route("/api/v1/approvals/{approval_id}/decide", post(decide_approval))
+        .route("/api/v1/human-inputs", get(list_human_inputs))
+        .route(
+            "/api/v1/human-inputs/{request_id}/submit",
+            post(submit_human_input),
+        )
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -1164,7 +1169,9 @@ async fn start_run(
                 }
                 RunEvent::StepStarted { trace_id: t, .. }
                 | RunEvent::StepStreamDelta { trace_id: t, .. }
-                | RunEvent::StepFinished { trace_id: t, .. } => t == &trace_id,
+                | RunEvent::StepFinished { trace_id: t, .. }
+                | RunEvent::HumanInputRequested { trace_id: t, .. }
+                | RunEvent::HumanInputResolved { trace_id: t, .. } => t == &trace_id,
                 RunEvent::ApprovalRequested { approval }
                 | RunEvent::ApprovalResolved { approval } => approval.trace_id == trace_id,
                 RunEvent::McpStatusChanged { .. }
@@ -1195,12 +1202,23 @@ async fn list_approvals(
     Ok(Json(json!({ "approvals": approvals })))
 }
 
+fn decide_err(err: DecideError) -> (StatusCode, Json<Value>) {
+    match err {
+        DecideError::Validation(msg) => api_err(StatusCode::UNPROCESSABLE_ENTITY, msg),
+        DecideError::NotFound(msg) => api_err(StatusCode::NOT_FOUND, msg),
+        DecideError::Conflict(msg) => api_err(StatusCode::BAD_REQUEST, msg),
+        DecideError::Internal(msg) => api_err(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
 #[derive(Deserialize)]
 struct DecideApprovalBody {
     approved: bool,
     reason: Option<String>,
     #[serde(default = "default_decider")]
     decided_by: String,
+    #[serde(default)]
+    edited_args: Option<Value>,
 }
 
 fn default_decider() -> String {
@@ -1214,15 +1232,41 @@ async fn decide_approval(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let updated = state
         .approval_broker
-        .decide(
+        .decide_checked(
             &approval_id,
             ApprovalDecision {
                 approved: body.approved,
                 reason: body.reason,
                 decided_by: body.decided_by,
+                edited_args: body.edited_args,
             },
         )
         .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        .map_err(decide_err)?;
     Ok(Json(json!({ "approval": updated })))
+}
+
+async fn list_human_inputs(
+    State(state): State<Arc<DaemonState>>,
+) -> Json<Value> {
+    let human_inputs = state.approval_broker.human_inputs.list_pending();
+    Json(json!({ "human_inputs": human_inputs }))
+}
+
+#[derive(Deserialize)]
+struct SubmitHumanInputBody {
+    values: Value,
+}
+
+async fn submit_human_input(
+    State(state): State<Arc<DaemonState>>,
+    Path(request_id): Path<String>,
+    Json(body): Json<SubmitHumanInputBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let record = state
+        .approval_broker
+        .human_inputs
+        .submit(&request_id, body.values)
+        .map_err(decide_err)?;
+    Ok(Json(json!({ "human_input": record })))
 }

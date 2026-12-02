@@ -655,6 +655,19 @@ export function buildStepSummary(step: StepDefinition, doc: EditableWorkflowDoc)
     const base = L(`${cnt} cases`, `${cnt} 条分支`);
     return targets ? `${base} → ${targets}` : base;
   }
+  if (step.type === "input") {
+    const propsCount =
+      step.form_schema &&
+      typeof step.form_schema === "object" &&
+      "properties" in step.form_schema &&
+      step.form_schema.properties &&
+      typeof step.form_schema.properties === "object"
+        ? Object.keys(step.form_schema.properties as Record<string, unknown>).length
+        : 0;
+    return propsCount > 0
+      ? L(`${propsCount} form fields`, `${propsCount} 个表单字段`)
+      : L("form input", "人工表单输入");
+  }
   if (step.type === "end") {
     const firstLine = (doc.prompts[step.id] ?? "")
       .split(/\r?\n/)
@@ -784,16 +797,18 @@ export function countStepAdvancedConfig(step: StepDefinition): number {
 
   // Action modifiers
   if (step.type !== "branch" && step.type !== "end") {
-    if (
-      (step.foreach && step.foreach.trim()) ||
-      (step.item_var && step.item_var.trim() && step.item_var.trim() !== "item") ||
-      (typeof step.concurrency === "number" && step.concurrency !== 1)
-    ) {
-      count += 1;
+    if (step.type !== "input") {
+      if (
+        (step.foreach && step.foreach.trim()) ||
+        (step.item_var && step.item_var.trim() && step.item_var.trim() !== "item") ||
+        (typeof step.concurrency === "number" && step.concurrency !== 1)
+      ) {
+        count += 1;
+      }
+      if (step.parallel && step.parallel.trim()) count += 1;
+      if (step.checkpoint_key && step.checkpoint_key.trim()) count += 1;
+      if (step.retry !== undefined && step.retry !== null) count += 1;
     }
-    if (step.parallel && step.parallel.trim()) count += 1;
-    if (step.checkpoint_key && step.checkpoint_key.trim()) count += 1;
-    if (step.retry !== undefined && step.retry !== null) count += 1;
     if (step.timeout && step.timeout.trim()) count += 1;
     if (step.on_error && step.on_error.trim()) count += 1;
   }

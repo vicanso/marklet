@@ -2398,3 +2398,220 @@ async fn daemon_split_tool_configs_writeback_and_raw_routes() {
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn phase3_approval_edited_args_and_human_input_http_endpoints() {
+    let home = TempDir::new().unwrap();
+    let config = DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    };
+    let state = DaemonState::initialize(config).await.unwrap();
+    let starter_path = home.path().join("workspaces/starter");
+
+    std::fs::write(
+        starter_path.join("config/tools.yaml"),
+        r#"tools:
+  - name: credit_tool
+    type: bash
+    description: Apply numeric credit
+    require_approval: true
+    command: "/bin/sh"
+    args: ["-c", "printf '{\"applied\":%s}' \"$1\"", "--", "{{amount}}"]
+    parameters:
+      type: object
+      properties:
+        amount:
+          type: integer
+          minimum: 1
+      required: ["amount"]
+"#,
+    )
+    .unwrap();
+
+    let hitl_md = r#"---
+name: hitl_http_wf
+steps:
+  - id: ask_env
+    type: input
+    form_schema:
+      type: object
+      properties:
+        env:
+          type: string
+          enum: ["prod", "staging"]
+      required: ["env"]
+  - id: apply_credit
+    type: tool
+    tool: credit_tool
+    args:
+      amount: 100
+  - id: done
+    type: end
+---
+
+## ask_env
+Confirm environment for {{input.svc}}
+
+## done
+env={{steps.ask_env.output.env}} credit={{steps.apply_credit.output.applied}}
+"#;
+    std::fs::write(starter_path.join("workflows/hitl_http_wf.md"), hitl_md).unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    // Start run
+    let (st, start_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "hitl_http_wf",
+                    "input": { "svc": "checkout" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 202, "start run failed: {start_raw}");
+    let start_val: Value = serde_json::from_str(&start_raw).unwrap();
+    let trace_id = start_val["run"]["trace_id"].as_str().unwrap().to_string();
+
+    // Poll GET /api/v1/human-inputs until pending request appears
+    let mut req_id = String::new();
+    for _ in 0..40 {
+        let (gst, raw) = state
+            .in_process_request("GET", "/api/v1/human-inputs", None)
+            .await
+            .unwrap();
+        assert_eq!(gst, 200);
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        if let Some(found) = v["human_inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["trace_id"] == trace_id)
+        {
+            assert_eq!(found["prompt"], "Confirm environment for checkout");
+            req_id = found["request_id"].as_str().unwrap().to_string();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(!req_id.is_empty(), "human input request did not appear");
+
+    // Invalid human input returns 422 and stays pending
+    let (st, err_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/human-inputs/{req_id}/submit"),
+            Some(json!({ "values": { "env": "dev" } }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 422, "expected 422 on invalid form values: {err_raw}");
+
+    let (_, list_after_422) = state
+        .in_process_request("GET", "/api/v1/human-inputs", None)
+        .await
+        .unwrap();
+    assert!(list_after_422.contains(&req_id), "{list_after_422}");
+
+    // Valid submit advances to approval gate
+    let (st, ok_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/human-inputs/{req_id}/submit"),
+            Some(json!({ "values": { "env": "staging" } }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "valid submit failed: {ok_raw}");
+
+    // Poll GET /api/v1/approvals for pending credit approval
+    let mut approval_id = String::new();
+    for _ in 0..40 {
+        let (gst, raw) = state
+            .in_process_request("GET", "/api/v1/approvals", None)
+            .await
+            .unwrap();
+        assert_eq!(gst, 200);
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        if let Some(found) = v["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["trace_id"] == trace_id)
+        {
+            approval_id = found["approval_id"].as_str().unwrap().to_string();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(!approval_id.is_empty(), "approval request did not appear");
+
+    // Invalid edited_args returns 422 and leaves approval pending
+    let (st, apr_err) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/approvals/{approval_id}/decide"),
+            Some(
+                json!({
+                    "approved": true,
+                    "decided_by": "reviewer",
+                    "edited_args": { "amount": -10 }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 422, "expected 422 on invalid edited_args: {apr_err}");
+
+    // Valid edited_args completes run with edited argument + audit trail
+    let (st, apr_ok) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/approvals/{approval_id}/decide"),
+            Some(
+                json!({
+                    "approved": true,
+                    "decided_by": "reviewer",
+                    "edited_args": { "amount": 75 }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "valid decide failed: {apr_ok}");
+
+    let mut last_det = Value::Null;
+    for _ in 0..80 {
+        let (_, det_raw) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+            .await
+            .unwrap();
+        let det: Value = serde_json::from_str(&det_raw).unwrap();
+        let st_str = det["detail"]["run"]["status"].as_str().unwrap_or("");
+        last_det = det.clone();
+        if matches!(st_str, "completed" | "failed" | "rejected" | "cancelled") {
+            assert_eq!(st_str, "completed", "unexpected status: {det}");
+            assert_eq!(det["detail"]["run"]["final_output"], "env=staging credit=75");
+            let tc = &det["detail"]["steps"][1]["tool_calls"][0];
+            assert_eq!(tc["arguments"], json!({ "amount": 75 }));
+            assert_eq!(tc["original_args"], json!({ "amount": 100 }));
+            assert_eq!(tc["edited"], true);
+            assert_eq!(det["detail"]["approvals"][0]["edited_args"], json!({ "amount": 75 }));
+            state.shutdown().await;
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    state.shutdown().await;
+    panic!("hitl_http_wf did not complete in time: {last_det}");
+}

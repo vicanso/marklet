@@ -405,7 +405,13 @@ export function SessionsPage() {
           onOpenSidebar={() => setSidebarOpen(true)}
         >
           <>
-            <If when={detail()?.run.status === "running" || detail()?.run.status === "waiting_approval"}>
+            <If
+              when={
+                detail()?.run.status === "running" ||
+                detail()?.run.status === "waiting_approval" ||
+                detail()?.run.status === "waiting_input"
+              }
+            >
               <Button
                 variant="ghost"
                 tone="danger"

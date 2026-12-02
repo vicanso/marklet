@@ -507,6 +507,10 @@ export function parsedToEditableDoc(
         st.output_schema !== undefined && st.output_schema !== null
           ? JSON.parse(JSON.stringify(st.output_schema))
           : undefined,
+      form_schema:
+        st.type === "input" && st.form_schema !== undefined && st.form_schema !== null
+          ? JSON.parse(JSON.stringify(st.form_schema))
+          : undefined,
       on: st.on ?? undefined,
       cases: st.cases ? { ...st.cases } : undefined,
       next: isAction ? (st.next ?? undefined) : undefined,
@@ -761,35 +765,45 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
           if (Object.keys(args).length > 0) {
             fm.push(...serializeYamlKeyValue("    ", 4, "args", args));
           }
+        } else if (step.type === "input") {
+          if (step.form_schema && typeof step.form_schema === "object") {
+            fm.push(...serializeYamlKeyValue("    ", 4, "form_schema", step.form_schema));
+          }
         }
 
         if (isAction) {
-          if (step.foreach && step.foreach.trim()) {
-            fm.push(`    foreach: ${JSON.stringify(step.foreach.trim())}`);
-          }
-          if (step.item_var && step.item_var.trim() && step.item_var.trim() !== "item") {
-            fm.push(`    item_var: ${formatYamlScalar(step.item_var.trim())}`);
-          }
-          if (
-            typeof step.concurrency === "number" &&
-            Number.isFinite(step.concurrency) &&
-            step.concurrency !== 1
-          ) {
-            fm.push(`    concurrency: ${Math.round(step.concurrency)}`);
-          }
-          if (step.parallel && step.parallel.trim()) {
-            fm.push(`    parallel: ${formatYamlScalar(step.parallel.trim())}`);
-          }
-          if (step.checkpoint_key && step.checkpoint_key.trim()) {
-            fm.push(`    checkpoint_key: ${JSON.stringify(step.checkpoint_key.trim())}`);
-          }
-          if (typeof step.retry === "number") {
-            fm.push(`    retry: ${Math.round(step.retry)}`);
-          } else if (step.retry && typeof step.retry === "object") {
-            fm.push("    retry:");
-            fm.push(`      max_attempts: ${Math.round(step.retry.max_attempts)}`);
-            if (step.retry.backoff && step.retry.backoff.trim() && step.retry.backoff.trim() !== "1s") {
-              fm.push(`      backoff: ${formatYamlScalar(step.retry.backoff.trim())}`);
+          if (step.type !== "input") {
+            if (step.foreach && step.foreach.trim()) {
+              fm.push(`    foreach: ${JSON.stringify(step.foreach.trim())}`);
+            }
+            if (step.item_var && step.item_var.trim() && step.item_var.trim() !== "item") {
+              fm.push(`    item_var: ${formatYamlScalar(step.item_var.trim())}`);
+            }
+            if (
+              typeof step.concurrency === "number" &&
+              Number.isFinite(step.concurrency) &&
+              step.concurrency !== 1
+            ) {
+              fm.push(`    concurrency: ${Math.round(step.concurrency)}`);
+            }
+            if (step.parallel && step.parallel.trim()) {
+              fm.push(`    parallel: ${formatYamlScalar(step.parallel.trim())}`);
+            }
+            if (step.checkpoint_key && step.checkpoint_key.trim()) {
+              fm.push(`    checkpoint_key: ${JSON.stringify(step.checkpoint_key.trim())}`);
+            }
+            if (typeof step.retry === "number") {
+              fm.push(`    retry: ${Math.round(step.retry)}`);
+            } else if (step.retry && typeof step.retry === "object") {
+              fm.push("    retry:");
+              fm.push(`      max_attempts: ${Math.round(step.retry.max_attempts)}`);
+              if (
+                step.retry.backoff &&
+                step.retry.backoff.trim() &&
+                step.retry.backoff.trim() !== "1s"
+              ) {
+                fm.push(`      backoff: ${formatYamlScalar(step.retry.backoff.trim())}`);
+              }
             }
           }
           if (step.timeout && step.timeout.trim()) {
@@ -840,9 +854,9 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
   const emitted = new Set<string>();
 
   for (const step of doc.steps) {
-    if (step.type !== "llm" && step.type !== "end") continue;
+    if (step.type !== "llm" && step.type !== "end" && step.type !== "input") continue;
     const body = (doc.prompts[step.id] ?? "").trim();
-    if (step.type === "end" && !body) continue;
+    if ((step.type === "end" || step.type === "input") && !body) continue;
     emitted.add(step.id);
     bodyBlocks.push(`## ${step.id}\n${body}`);
   }

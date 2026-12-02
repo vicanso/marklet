@@ -8,6 +8,7 @@ import type {
   AppSection,
   ApprovalRequestRecord,
   DaemonHealth,
+  HumanInputRequestRecord,
   ManagedServiceConfig,
   ManagedServiceStatus,
   McpServerConfig,
@@ -54,6 +55,7 @@ const selectedTraceId = signal<string | null>(null);
 const selectedDetail = signal<RunDetail | null>(null);
 const streamingOutputs = signal<Record<string, string>>({});
 const pendingApprovals = signal<ApprovalRequestRecord[]>([]);
+const pendingHumanInputs = signal<HumanInputRequestRecord[]>([]);
 
 const workflows = signal<WorkflowSummary[]>([]);
 const selectedWorkflowName = signal<string | null>(null);
@@ -121,7 +123,10 @@ export const getSelectedTraceId = () => selectedTraceId();
 export const getSelectedDetail = () => selectedDetail();
 export const getStreamingText = (traceId: string) => streamingOutputs()[traceId] ?? "";
 export const getPendingApprovals = () => pendingApprovals();
-export const getPendingApprovalCount = () => pendingApprovals().length;
+export const getPendingHumanInputs = () => pendingHumanInputs();
+export const getPendingAttentionCount = () =>
+  pendingApprovals().length + pendingHumanInputs().length;
+export const getPendingApprovalCount = getPendingAttentionCount;
 
 export const getWorkflows = () => workflows();
 export const getSelectedWorkflowName = () => selectedWorkflowName();
@@ -268,7 +273,8 @@ export async function bootstrapApp() {
     daemonHealth.set(info.health);
     workspaces.set(info.workspaces);
     pendingApprovals.set(info.pendingApprovals ?? []);
-    updateDockBadge(info.pendingApprovals?.length ?? 0);
+    updateDockBadge(getPendingAttentionCount());
+    void refreshHumanInputs().catch(() => {});
 
     const firstWs = info.workspaces[0]?.id ?? "starter";
     activeWorkspaceId.set(firstWs);
@@ -726,7 +732,43 @@ export async function cancelRun(traceId: string): Promise<void> {
 export async function refreshApprovals() {
   const res = await apiJson<{ approvals: ApprovalRequestRecord[] }>("GET", "/api/v1/approvals");
   pendingApprovals.set(res.approvals);
-  updateDockBadge(res.approvals.length);
+  updateDockBadge(getPendingAttentionCount());
+}
+
+export async function refreshHumanInputs() {
+  try {
+    const res = await apiJson<{ human_inputs: HumanInputRequestRecord[] }>(
+      "GET",
+      "/api/v1/human-inputs",
+    );
+    pendingHumanInputs.set(res.human_inputs ?? []);
+    updateDockBadge(getPendingAttentionCount());
+  } catch {
+    // older daemons/mocks may not serve /api/v1/human-inputs
+  }
+}
+
+export async function submitHumanInput(
+  requestId: string,
+  values: Record<string, unknown>,
+): Promise<void> {
+  await apiJson("POST", `/api/v1/human-inputs/${encodeURIComponent(requestId)}/submit`, {
+    values,
+  });
+  pendingHumanInputs.update((list) => list.filter((item) => item.request_id !== requestId));
+  updateDockBadge(getPendingAttentionCount());
+  await refreshHumanInputs();
+  const tid = selectedTraceId();
+  if (tid) await selectTrace(tid);
+  const liveTid = workflowLiveTraceId();
+  if (liveTid && liveTid !== tid) {
+    await refreshWorkflowLiveDetail(liveTid);
+  }
+  pushToast({
+    title: L("Human input submitted", "已提交人工输入"),
+    tone: "success",
+    timeoutMs: 2500,
+  });
 }
 
 export async function refreshWorkflows(workspaceId: string = activeWorkspaceId()) {
@@ -937,11 +979,13 @@ export async function decideApproval(
   approvalId: string,
   approved: boolean,
   reason?: string,
+  editedArgs?: Record<string, unknown>,
 ): Promise<void> {
   await apiJson("POST", `/api/v1/approvals/${encodeURIComponent(approvalId)}/decide`, {
     approved,
     reason: reason || undefined,
     decided_by: "studio-user",
+    ...(editedArgs !== undefined ? { edited_args: editedArgs } : {}),
   });
   await refreshApprovals();
   const tid = selectedTraceId();
@@ -1379,6 +1423,39 @@ function handleIncomingEvent(evt: RunEvent) {
       }
       if (apr.trace_id === workflowLiveTraceId()) {
         void refreshWorkflowLiveDetail(apr.trace_id);
+      }
+      break;
+    }
+    case "human_input_requested": {
+      const req = evt.data;
+      pendingHumanInputs.update((list) => {
+        const filtered = list.filter((item) => item.request_id !== req.request_id);
+        return [{ ...req, created_at: new Date().toISOString() }, ...filtered];
+      });
+      updateDockBadge(getPendingAttentionCount());
+      void refreshHumanInputs();
+      void refreshSessions();
+      if (req.trace_id === selectedTraceId()) {
+        void selectTrace(req.trace_id);
+      }
+      if (req.trace_id === workflowLiveTraceId()) {
+        void refreshWorkflowLiveDetail(req.trace_id);
+      }
+      break;
+    }
+    case "human_input_resolved": {
+      const ev = evt.data;
+      pendingHumanInputs.update((list) =>
+        list.filter((item) => item.request_id !== ev.request_id),
+      );
+      updateDockBadge(getPendingAttentionCount());
+      void refreshHumanInputs();
+      void refreshSessions();
+      if (ev.trace_id === selectedTraceId()) {
+        void selectTrace(ev.trace_id);
+      }
+      if (ev.trace_id === workflowLiveTraceId()) {
+        void refreshWorkflowLiveDetail(ev.trace_id);
       }
       break;
     }

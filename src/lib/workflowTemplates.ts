@@ -606,7 +606,7 @@ export function buildLoopEvaluateSnippet(existingStepIds: string[]): {
  * Always produces immediately valid step(s) + prompt section(s) with zero broken targets.
  */
 export function createDefaultStep(
-  kind: "llm" | "tool" | "branch" | "workflow" | "end",
+  kind: "llm" | "tool" | "branch" | "workflow" | "input" | "end",
   existingSteps: StepDefinition[],
   tools: UnifiedToolInfo[],
   workflowNames: string[] = [],
@@ -679,6 +679,27 @@ export function createDefaultStep(
         },
       ],
       prompts: {},
+      selectId: id,
+    };
+  }
+
+  if (kind === "input") {
+    const id = createUniqueStepId("confirm_input", existingIds);
+    return {
+      steps: [
+        {
+          id,
+          type: "input",
+          form_schema: {
+            type: "object",
+            properties: {
+              confirm: { type: "string", title: "Decision" },
+            },
+            required: ["confirm"],
+          },
+        },
+      ],
+      prompts: { [id]: "Please provide input before continuing." },
       selectId: id,
     };
   }

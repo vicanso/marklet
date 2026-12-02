@@ -26,7 +26,7 @@ import {
 import { buildStepSummary } from "./helpers";
 import { WorkflowStepInspector } from "./WorkflowStepInspector";
 
-export type AddStepKind = "llm" | "tool" | "branch" | "workflow" | "end";
+export type AddStepKind = "llm" | "tool" | "branch" | "workflow" | "input" | "end";
 
 export interface WorkflowStepListProps {
   doc: EditableWorkflowDoc;
@@ -120,6 +120,14 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
             label={L("+ Branch", "+ 分支")}
             testID="wf-add-step-branch"
             onPress={() => props.onAddStep("branch")}
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            icon="edit"
+            label={L("+ Input", "+ 输入")}
+            testID="wf-add-step-input"
+            onPress={() => props.onAddStep("input")}
           />
           <Button
             size="sm"

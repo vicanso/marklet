@@ -9,6 +9,7 @@ use crate::registry::mcp::McpServerStatus;
 pub enum RunStatus {
     Running,
     WaitingApproval,
+    WaitingInput,
     Completed,
     Failed,
     Rejected,
@@ -20,6 +21,7 @@ impl RunStatus {
         match self {
             RunStatus::Running => "running",
             RunStatus::WaitingApproval => "waiting_approval",
+            RunStatus::WaitingInput => "waiting_input",
             RunStatus::Completed => "completed",
             RunStatus::Failed => "failed",
             RunStatus::Rejected => "rejected",
@@ -31,6 +33,7 @@ impl RunStatus {
         match s {
             "running" => RunStatus::Running,
             "waiting_approval" => RunStatus::WaitingApproval,
+            "waiting_input" => RunStatus::WaitingInput,
             "completed" => RunStatus::Completed,
             "rejected" => RunStatus::Rejected,
             "cancelled" => RunStatus::Cancelled,
@@ -73,6 +76,10 @@ pub struct ToolCallTrace {
     pub call_id: String,
     pub tool_name: String,
     pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_args: Option<Value>,
+    #[serde(default)]
+    pub edited: bool,
     pub output_summary: String,
     pub status: String,
     pub latency_ms: u64,
@@ -98,12 +105,29 @@ pub struct ApprovalRequestRecord {
     pub step_id: String,
     pub tool_name: String,
     pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_args: Option<Value>,
     pub status: ApprovalStatus,
     pub reason: Option<String>,
     pub decided_by: Option<String>,
     pub created_at: String,
     pub decided_at: Option<String>,
     pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HumanInputRequestRecord {
+    pub request_id: String,
+    pub trace_id: String,
+    pub session_id: String,
+    pub workspace_id: String,
+    pub workflow_name: String,
+    pub step_id: String,
+    pub form_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    pub expires_at: String,
+    pub created_at: String,
 }
 
 fn default_attempts() -> u32 {
@@ -213,6 +237,23 @@ pub enum RunEvent {
     },
     ApprovalResolved {
         approval: ApprovalRequestRecord,
+    },
+    HumanInputRequested {
+        request_id: String,
+        trace_id: String,
+        session_id: String,
+        workspace_id: String,
+        workflow_name: String,
+        step_id: String,
+        form_schema: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        expires_at: String,
+    },
+    HumanInputResolved {
+        request_id: String,
+        trace_id: String,
+        status: String,
     },
     RunFinished {
         run: RunRecord,

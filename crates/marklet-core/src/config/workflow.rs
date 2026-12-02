@@ -22,6 +22,7 @@ pub enum StepType {
     Llm,
     Branch,
     Workflow,
+    Input,
     End,
 }
 
@@ -32,6 +33,7 @@ impl StepType {
             StepType::Llm => "llm",
             StepType::Branch => "branch",
             StepType::Workflow => "workflow",
+            StepType::Input => "input",
             StepType::End => "end",
         }
     }
@@ -125,6 +127,8 @@ pub struct StepDefinition {
     pub workflows: Vec<String>,
     #[serde(default)]
     pub output_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_schema: Option<Value>,
     #[serde(default)]
     pub on: Option<String>,
     #[serde(default)]
@@ -969,6 +973,26 @@ pub fn validate_workflow_with_options(
             }
         }
 
+        if step.step_type == StepType::Input {
+            if step.foreach.is_some() {
+                diags.push(disallow_diag("foreach"));
+            }
+            if step.item_var.is_some() {
+                diags.push(disallow_diag("item_var"));
+            }
+            if step.concurrency.is_some() {
+                diags.push(disallow_diag("concurrency"));
+            }
+            if step.checkpoint_key.is_some() {
+                diags.push(disallow_diag("checkpoint_key"));
+            }
+            if step.retry.is_some() {
+                diags.push(disallow_diag("retry"));
+            }
+            if step.parallel.is_some() {
+                diags.push(disallow_diag("parallel"));
+            }
+        }
         if step.tool.is_some() && step.step_type != StepType::Tool {
             diags.push(disallow_diag("tool"));
         }
@@ -978,10 +1002,12 @@ pub fn validate_workflow_with_options(
         if !step.args.is_empty() && !matches!(step.step_type, StepType::Tool | StepType::Workflow) {
             diags.push(disallow_diag("args"));
         }
-        if step.on.is_some() && matches!(step.step_type, StepType::Llm | StepType::End) {
+        if step.on.is_some() && matches!(step.step_type, StepType::Llm | StepType::End | StepType::Input) {
             diags.push(disallow_diag("on"));
         }
-        if !step.cases.is_empty() && matches!(step.step_type, StepType::Llm | StepType::End) {
+        if !step.cases.is_empty()
+            && matches!(step.step_type, StepType::Llm | StepType::End | StepType::Input)
+        {
             diags.push(disallow_diag("cases"));
         }
         if step.model.is_some() && step.step_type != StepType::Llm {
@@ -998,6 +1024,9 @@ pub fn validate_workflow_with_options(
         }
         if step.output_schema.is_some() && step.step_type != StepType::Llm {
             diags.push(disallow_diag("output_schema"));
+        }
+        if step.form_schema.is_some() && step.step_type != StepType::Input {
+            diags.push(disallow_diag("form_schema"));
         }
 
         if let Some(retry) = &step.retry {
@@ -1624,6 +1653,40 @@ pub fn validate_workflow_with_options(
                     }
                 }
             }
+            StepType::Input => {
+                prompt_step_ids.insert(step.id.clone());
+                match &step.form_schema {
+                    None => diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "MISSING_FORM_SCHEMA",
+                        format!("Human input step `{}` must declare `form_schema`", step.id),
+                    )),
+                    Some(schema) => {
+                        if !schema.is_object() {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Error,
+                                "INVALID_FORM_SCHEMA",
+                                format!(
+                                    "Human input step `{}` has invalid `form_schema`: schema must be an object",
+                                    step.id
+                                ),
+                            ));
+                        } else if let Err(err) = jsonschema::validator_for(schema) {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Error,
+                                "INVALID_FORM_SCHEMA",
+                                format!(
+                                    "Human input step `{}` has invalid `form_schema`: {err}",
+                                    step.id
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
             StepType::End => {
                 prompt_step_ids.insert(step.id.clone());
             }
@@ -1633,7 +1696,10 @@ pub fn validate_workflow_with_options(
     // Warn on orphaned ## sections or prompt sections attached to non-prompt steps
     for (section_id, section) in &wf.prompts {
         if let Some(&idx) = step_index.get(section_id) {
-            if !matches!(wf.steps[idx].step_type, StepType::Llm | StepType::End) {
+            if !matches!(
+                wf.steps[idx].step_type,
+                StepType::Llm | StepType::End | StepType::Input
+            ) {
                 diags.push(diag(
                     section.line,
                     DiagnosticSeverity::Error,
@@ -1649,7 +1715,9 @@ pub fn validate_workflow_with_options(
                 section.line,
                 DiagnosticSeverity::Warning,
                 "UNUSED_PROMPT_SECTION",
-                format!("Section `## {section_id}` does not correspond to any `type: llm` or `type: end` step"),
+                format!(
+                    "Section `## {section_id}` does not correspond to any `type: llm`, `type: input`, or `type: end` step"
+                ),
             ));
         }
     }
@@ -2225,6 +2293,38 @@ pub fn validate_workflow_with_options(
                             }
                         }
                         if !verified_any {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Warning,
+                                "OUTPUT_SCHEMA_UNVERIFIED",
+                                format!(
+                                    "Terminal step `{}` has no declared output schema to verify workflow `output_schema`",
+                                    step.id
+                                ),
+                            ));
+                        }
+                    }
+                    StepType::Input => {
+                        if let Some(props) = step
+                            .form_schema
+                            .as_ref()
+                            .and_then(|s| s.get("properties"))
+                            .and_then(|p| p.as_object())
+                        {
+                            for req in &wf_required {
+                                if !props.contains_key(*req) {
+                                    diags.push(diag(
+                                        line,
+                                        DiagnosticSeverity::Error,
+                                        "OUTPUT_SCHEMA_MISSING_REQUIRED",
+                                        format!(
+                                            "Terminal step `{}` output schema misses required workflow output field `{req}`",
+                                            step.id
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else {
                             diags.push(diag(
                                 line,
                                 DiagnosticSeverity::Warning,

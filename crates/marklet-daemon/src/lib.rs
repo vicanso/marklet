@@ -615,7 +615,10 @@ impl DaemonState {
             .into_iter()
             .any(|r| {
                 r.workflow_name == workflow_name
-                    && matches!(r.status, RunStatus::Running | RunStatus::WaitingApproval)
+                    && matches!(
+                        r.status,
+                        RunStatus::Running | RunStatus::WaitingApproval | RunStatus::WaitingInput
+                    )
             })
     }
 
@@ -1884,7 +1887,10 @@ impl DaemonState {
             for _ in 0..16 {
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 if let Ok(Some(detail)) = self.store.get_run_detail(trace_id).await {
-                    if !matches!(detail.run.status, RunStatus::Running | RunStatus::WaitingApproval) {
+                    if !matches!(
+                        detail.run.status,
+                        RunStatus::Running | RunStatus::WaitingApproval | RunStatus::WaitingInput
+                    ) {
                         return Ok(detail.run);
                     }
                 }

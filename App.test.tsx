@@ -1484,3 +1484,56 @@ test(
   },
   45_000,
 );
+
+test(
+  "renders Needs attention sidebar, editable approval notice/toggle, and visual human input step editor",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    // 1. Trigger ops_diagnose approval pause to verify Sidebar "Needs attention" + restart notice + Edit arguments toggle
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+
+    await app.waitFor("id:workflow-item-ops_diagnose", { timeout: 10_000 });
+    await app.press("id:workflow-item-ops_diagnose");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("workflows/ops_diagnose.md")),
+      { timeout: 10_000 },
+    );
+
+    await app.press("id:studio-run-workflow-btn");
+    await app.waitFor("id:approval-restart-notice", { timeout: 20_000 });
+    await app.waitFor("id:side-approvals", { timeout: 10_000 });
+    expect(
+      app.texts().some((t) => t.includes("Needs attention") || t.includes("待处理")),
+    ).toBe(true);
+    expect(
+      app
+        .texts()
+        .some(
+          (t) =>
+            t.includes("Restarting the engine aborts runs waiting for input/approval") ||
+            t.includes("重启引擎会中止正在等待输入或审批的运行"),
+        ),
+    ).toBe(true);
+
+    // Toggle editable approval arguments and approve cleanly
+    await app.waitFor("id:approval-edit-args-toggle", { timeout: 10_000 });
+    await app.press("id:approval-edit-args-toggle");
+    await app.press("id:approve-btn");
+    await app.waitUntil(() => !app.shows("id:approve-btn"), { timeout: 20_000 });
+
+    // 2. In Workflows visual builder, add a `type: input` step and verify form_schema Basic editor + disallowed modifier hiding
+    await app.waitFor("id:wf-view-visual", { timeout: 10_000 });
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-add-step-input", { timeout: 10_000 });
+    await app.press("id:wf-add-step-input");
+    await app.waitFor("id:wf-step-form-schema-input", { timeout: 10_000 });
+    expect(app.shows("id:wf-step-input-prompt")).toBe(true);
+  },
+  45_000,
+);

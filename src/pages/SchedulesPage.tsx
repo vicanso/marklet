@@ -69,6 +69,7 @@ function statusToIndicator(status?: RunStatus | null): IndicatorStatus {
     case "running":
       return "running";
     case "waiting_approval":
+    case "waiting_input":
       return "waiting";
     case "completed":
       return "done";
@@ -86,6 +87,7 @@ function statusBadgeVariant(status?: RunStatus | null): BadgeVariant {
     case "completed":
       return "info";
     case "waiting_approval":
+    case "waiting_input":
       return "warn";
     case "failed":
     case "rejected":
@@ -101,6 +103,8 @@ function statusLabel(status?: RunStatus | null): string {
       return L("Running", "运行中");
     case "waiting_approval":
       return L("Waiting approval", "待审批");
+    case "waiting_input":
+      return L("Waiting input", "等待输入");
     case "completed":
       return L("Completed", "已完成");
     case "failed":

@@ -85,6 +85,14 @@ enum Commands {
         reject: bool,
         #[arg(long)]
         reason: Option<String>,
+        #[arg(long)]
+        args: Option<String>,
+    },
+    /// Submit values for a pending human input step on a running daemon
+    Input {
+        request_id: String,
+        #[arg(long)]
+        json: String,
     },
     /// Run the built-in CRM & Ops stdio MCP demo server
     McpDemo,
@@ -118,7 +126,9 @@ async fn main() {
             approval_id,
             reject,
             reason,
-        } => cmd_approve(&approval_id, !reject, reason).await,
+            args,
+        } => cmd_approve(&approval_id, !reject, reason, args).await,
+        Commands::Input { request_id, json } => cmd_human_input(&request_id, &json).await,
         Commands::McpDemo => run_demo_mcp_stdio_server().await,
     };
 
@@ -525,6 +535,7 @@ async fn run_offline_direct(
                                     approved: false,
                                     reason: Some("Offline --no-interactive cannot prompt for approval".to_string()),
                                     decided_by: "cli:non-interactive".to_string(),
+                                    edited_args: None,
                                 },
                             )
                             .await;
@@ -548,11 +559,23 @@ async fn run_offline_direct(
                                         approved: answer.0,
                                         reason: answer.1,
                                         decided_by: "cli-user".to_string(),
+                                        edited_args: None,
                                     },
                                 )
                                 .await;
                         });
                     }
+                }
+                RunEvent::HumanInputRequested {
+                    request_id,
+                    step_id,
+                    form_schema,
+                    ..
+                } => {
+                    eprintln!(
+                        "\n[HUMAN INPUT REQUIRED] id={request_id} step=`{step_id}` schema={form_schema}"
+                    );
+                    eprintln!("Submit via daemon or run: marklet input {request_id} --json '{{...}}'");
                 }
                 _ => {}
             }
@@ -806,7 +829,15 @@ async fn cmd_approve(
     approval_id: &str,
     approved: bool,
     reason: Option<String>,
+    args: Option<String>,
 ) -> Result<(), String> {
+    let edited_args: Option<serde_json::Value> = match args {
+        Some(raw) => Some(
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid JSON for --args: {e}"))?,
+        ),
+        None => None,
+    };
     let marklet_home = default_marklet_home();
     let daemon = discover_healthy_daemon(&marklet_home)
         .await
@@ -816,7 +847,8 @@ async fn cmd_approve(
         .json(&json!({
             "approved": approved,
             "reason": reason,
-            "decided_by": "cli-approve"
+            "decided_by": "cli-approve",
+            "edited_args": edited_args
         }))
         .send()
         .await
@@ -826,5 +858,29 @@ async fn cmd_approve(
         return Err(text);
     }
     println!("Updated approval {approval_id} (approved={approved})");
+    Ok(())
+}
+
+async fn cmd_human_input(request_id: &str, raw_json: &str) -> Result<(), String> {
+    let values: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("invalid JSON for --json: {e}"))?;
+    let marklet_home = default_marklet_home();
+    let daemon = discover_healthy_daemon(&marklet_home)
+        .await
+        .ok_or_else(|| "no running marklet daemon found".to_string())?;
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/human-inputs/{}/submit",
+            daemon.url, request_id
+        ))
+        .json(&json!({ "values": values }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(text);
+    }
+    println!("Submitted human input {request_id}");
     Ok(())
 }

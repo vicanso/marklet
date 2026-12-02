@@ -22,7 +22,9 @@ import {
   MarkdownView,
   SectionLabel,
 } from "../ui";
+import { getPendingHumanInputs } from "../store/appStore";
 import { ApprovalCard } from "./ApprovalCard";
+import { HumanInputCard } from "./HumanInputCard";
 import { StepTimeline } from "./StepTimeline";
 
 export function runStatusIndicator(status: RunStatus): IndicatorStatus {
@@ -30,6 +32,7 @@ export function runStatusIndicator(status: RunStatus): IndicatorStatus {
     case "running":
       return "running";
     case "waiting_approval":
+    case "waiting_input":
       return "waiting";
     case "completed":
       return "done";
@@ -45,6 +48,7 @@ export function runStatusIndicator(status: RunStatus): IndicatorStatus {
 export function runStatusBadgeVariant(status: RunStatus): BadgeVariant {
   switch (status) {
     case "waiting_approval":
+    case "waiting_input":
       return "warn";
     case "running":
       return "info";
@@ -64,6 +68,8 @@ export function runStatusLabel(status: RunStatus): string {
       return L("Running", "运行中");
     case "waiting_approval":
       return L("Waiting for approval", "等待审批");
+    case "waiting_input":
+      return L("Waiting for input", "等待输入");
     case "completed":
       return L("Completed", "已完成");
     case "failed":
@@ -87,7 +93,11 @@ export function computeEffectiveRunMetrics(detail: RunDetail): {
     const stepSum = detail.steps.reduce((acc, s) => acc + (s.latency_ms ?? 0), 0);
     if (stepSum > 0) {
       latencyMs = stepSum;
-    } else if (detail.run.status === "running" || detail.run.status === "waiting_approval") {
+    } else if (
+      detail.run.status === "running" ||
+      detail.run.status === "waiting_approval" ||
+      detail.run.status === "waiting_input"
+    ) {
       const started = Date.parse(detail.run.started_at);
       if (Number.isFinite(started)) {
         latencyMs = Math.max(0, Date.now() - started);
@@ -215,11 +225,14 @@ export function RunExecutionView(props: RunExecutionViewProps) {
 
   const isActive = () => {
     const st = props.detail.run.status;
-    return st === "running" || st === "waiting_approval";
+    return st === "running" || st === "waiting_approval" || st === "waiting_input";
   };
 
   const pendingApprovals = () =>
     props.detail.approvals.filter((a) => a.status === "pending");
+
+  const pendingHumanInputs = () =>
+    getPendingHumanInputs().filter((h) => h.trace_id === props.detail.run.trace_id);
 
   const resolvedApprovals = () =>
     props.detail.approvals.filter((a) => a.status !== "pending");
@@ -229,20 +242,25 @@ export function RunExecutionView(props: RunExecutionViewProps) {
     const stream = props.streamingText ?? "";
     if (d.run.status === "running" && stream) return stream;
     if (d.run.final_output) return d.run.final_output;
-    if (d.run.status !== "waiting_approval" && stream) return stream;
+    if (d.run.status !== "waiting_approval" && d.run.status !== "waiting_input" && stream) {
+      return stream;
+    }
     if (d.run.error) return `> **${L("Error", "错误")}:** ${d.run.error}`;
     if (d.run.status === "cancelled") {
       return L("_Run was cancelled._", "_运行已中止。_");
+    }
+    if (d.run.status === "waiting_input") {
+      return L("_Paused for human input above._", "_已暂停，请先完成上方的人工输入。_");
     }
     return d.run.status === "waiting_approval"
       ? L("_Paused for tool approval above._", "_已暂停，请先处理上方的工具审批。_")
       : L("_Running workflow steps…_", "_正在执行工作流步骤…_");
   };
 
-  /** Always keep pending approval cards unobstructed; place Final Output above Steps once output/error/completion arrives. */
+  /** Always keep pending approval/input cards unobstructed; place Final Output above Steps once output/error/completion arrives. */
   const showOutputAboveSteps = () => {
     const d = props.detail;
-    if (d.run.status === "waiting_approval") return false;
+    if (d.run.status === "waiting_approval" || d.run.status === "waiting_input") return false;
     return (
       !isActive() ||
       Boolean(d.run.final_output) ||
@@ -321,6 +339,15 @@ export function RunExecutionView(props: RunExecutionViewProps) {
                 .join(" · ")}
             </Text>
           </If>
+        </View>
+      </If>
+
+      {/* Pending Human Inputs */}
+      <If when={pendingHumanInputs().length > 0}>
+        <View style={{ gap: props.compact ? 8 : 12 }}>
+          <Each of={pendingHumanInputs()} key={(h) => h.request_id}>
+            {(req) => <HumanInputCard request={req()} />}
+          </Each>
         </View>
       </If>
 

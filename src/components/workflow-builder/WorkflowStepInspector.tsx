@@ -86,6 +86,8 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
   const outputSchemaOpen = signal(false);
   const outputSchemaDraft = signal("");
   const outputSchemaError = signal<string | null>(null);
+  const formSchemaDraft = signal("");
+  const formSchemaError = signal<string | null>(null);
   const caseRows = signal<CaseRow[]>([]);
   const newArgKey = signal("");
   const newSetStateKey = signal("");
@@ -116,6 +118,12 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
         outputSchemaOpen.set(false);
       }
       outputSchemaError.set(null);
+      if (step.form_schema && typeof step.form_schema === "object") {
+        formSchemaDraft.set(JSON.stringify(step.form_schema, null, 2));
+      } else {
+        formSchemaDraft.set("");
+      }
+      formSchemaError.set(null);
       caseRows.set(casesToRows(step.cases));
       maxVisitsDraft.set(typeof step.max_visits === "number" ? String(step.max_visits) : "");
       concurrencyDraft.set(
@@ -934,6 +942,67 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
               />
             </View>
           </View>
+        </View>
+      </If>
+
+      {/* Human Input Step Inspector Basic Tier */}
+      <If when={props.step.type === "input"}>
+        <View style={{ gap: 14 }}>
+          <Field
+            label={L("Form JSON Schema (form_schema)", "表单 Schema (form_schema)")}
+            description={L(
+              "JSON Schema defining required human input fields before the run continues.",
+              "定义运行时暂停收集人工输入的 JSON Schema。",
+            )}
+            error={formSchemaError() ?? undefined}
+          >
+            <Textarea
+              testID="wf-step-form-schema-input"
+              monospace
+              minHeight={130}
+              value={formSchemaDraft()}
+              placeholder={'{\n  "type": "object",\n  "properties": { "env": { "type": "string" } },\n  "required": ["env"]\n}'}
+              onChange={(val) => {
+                formSchemaDraft.set(val);
+                const trimmed = val.trim();
+                if (!trimmed) {
+                  formSchemaError.set(L("form_schema is required", "必须提供 form_schema"));
+                  return;
+                }
+                try {
+                  const parsed = JSON.parse(trimmed);
+                  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                    formSchemaError.set(L("Schema must be a JSON object", "Schema 必须是 JSON 对象"));
+                    return;
+                  }
+                  formSchemaError.set(null);
+                  props.onUpdateStep((s) => ({ ...s, form_schema: parsed }));
+                } catch (err) {
+                  formSchemaError.set(err instanceof Error ? err.message : String(err));
+                }
+              }}
+            />
+          </Field>
+
+          <Field label={L(`Prompt (## ${props.step.id}, optional)`, `提示说明 (## ${props.step.id}，可选)`)}>
+            <Textarea
+              testID="wf-step-input-prompt"
+              monospace
+              minHeight={88}
+              value={props.doc.prompts[props.step.id] ?? ""}
+              placeholder={L(
+                "Optional instructions shown above the form…",
+                "可选：展示在表单上方的说明文案…",
+              )}
+              onChange={(val) => {
+                const sid = props.step.id;
+                props.onUpdateDoc((prev) => ({
+                  ...prev,
+                  prompts: { ...prev.prompts, [sid]: val },
+                }));
+              }}
+            />
+          </Field>
         </View>
       </If>
 
@@ -1969,94 +2038,97 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
               </View>
             </If>
 
-            {/* Action Modifiers: Fan-out, item_var, Checkpoint */}
-            <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
-              <View style={{ flex: 1, minWidth: 160 }}>
-                <Field label={L("Fan-out array (foreach)", "批量遍历列表 (foreach)")}>
-                  <Input
-                    testID="wf-step-foreach-input"
-                    value={props.step.foreach ?? ""}
-                    placeholder="{{steps.extract.output.items}}"
-                    onChange={(val) =>
-                      props.onUpdateStep((s) => ({
-                        ...s,
-                        foreach: val.trim() ? val : undefined,
-                      }))
-                    }
-                  />
-                </Field>
-              </View>
-              <View style={{ flex: 1, minWidth: 110 }}>
-                <Field label={L("Item variable (item_var)", "迭代变量名")}>
-                  <Input
-                    testID="wf-step-item-var-input"
-                    value={props.step.item_var ?? ""}
-                    placeholder="item"
-                    onChange={(val) =>
-                      props.onUpdateStep((s) => ({
-                        ...s,
-                        item_var: val.trim() && val.trim() !== "item" ? val.trim() : undefined,
-                      }))
-                    }
-                  />
-                </Field>
-              </View>
-              <View style={{ flex: 1, minWidth: 160 }}>
-                <Field label={L("Checkpoint key (dedup)", "去重键 (checkpoint_key)")}>
-                  <Input
-                    testID="wf-step-checkpoint-input"
-                    value={props.step.checkpoint_key ?? ""}
-                    placeholder="{{item.dedup_key}}"
-                    onChange={(val) =>
-                      props.onUpdateStep((s) => ({
-                        ...s,
-                        checkpoint_key: val.trim() ? val : undefined,
-                      }))
-                    }
-                  />
-                </Field>
-              </View>
-            </View>
+            {/* Action Modifiers: Fan-out, item_var, Checkpoint, Concurrency & Parallel group (not valid on `input`) */}
+            <If when={props.step.type !== "input"}>
+              <View style={{ gap: 14 }}>
+                <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
+                  <View style={{ flex: 1, minWidth: 160 }}>
+                    <Field label={L("Fan-out array (foreach)", "批量遍历列表 (foreach)")}>
+                      <Input
+                        testID="wf-step-foreach-input"
+                        value={props.step.foreach ?? ""}
+                        placeholder="{{steps.extract.output.items}}"
+                        onChange={(val) =>
+                          props.onUpdateStep((s) => ({
+                            ...s,
+                            foreach: val.trim() ? val : undefined,
+                          }))
+                        }
+                      />
+                    </Field>
+                  </View>
+                  <View style={{ flex: 1, minWidth: 110 }}>
+                    <Field label={L("Item variable (item_var)", "迭代变量名")}>
+                      <Input
+                        testID="wf-step-item-var-input"
+                        value={props.step.item_var ?? ""}
+                        placeholder="item"
+                        onChange={(val) =>
+                          props.onUpdateStep((s) => ({
+                            ...s,
+                            item_var: val.trim() && val.trim() !== "item" ? val.trim() : undefined,
+                          }))
+                        }
+                      />
+                    </Field>
+                  </View>
+                  <View style={{ flex: 1, minWidth: 160 }}>
+                    <Field label={L("Checkpoint key (dedup)", "去重键 (checkpoint_key)")}>
+                      <Input
+                        testID="wf-step-checkpoint-input"
+                        value={props.step.checkpoint_key ?? ""}
+                        placeholder="{{item.dedup_key}}"
+                        onChange={(val) =>
+                          props.onUpdateStep((s) => ({
+                            ...s,
+                            checkpoint_key: val.trim() ? val : undefined,
+                          }))
+                        }
+                      />
+                    </Field>
+                  </View>
+                </View>
 
-            {/* Concurrency & Parallel group */}
-            <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
-              <View style={{ flex: 1, minWidth: 130 }}>
-                <Field label={L("Fan-out concurrency (1..16)", "并发数 concurrency (1..16)")}>
-                  <Input
-                    testID="wf-step-concurrency-input"
-                    value={concurrencyDraft()}
-                    placeholder="1"
-                    onChange={(val) => {
-                      concurrencyDraft.set(val);
-                      const t = val.trim();
-                      if (!t) {
-                        props.onUpdateStep((s) => ({ ...s, concurrency: undefined }));
-                        return;
-                      }
-                      const n = Number(t);
-                      if (Number.isInteger(n) && n >= 1) {
-                        props.onUpdateStep((s) => ({ ...s, concurrency: n }));
-                      }
-                    }}
-                  />
-                </Field>
+                <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
+                  <View style={{ flex: 1, minWidth: 130 }}>
+                    <Field label={L("Fan-out concurrency (1..16)", "并发数 concurrency (1..16)")}>
+                      <Input
+                        testID="wf-step-concurrency-input"
+                        value={concurrencyDraft()}
+                        placeholder="1"
+                        onChange={(val) => {
+                          concurrencyDraft.set(val);
+                          const t = val.trim();
+                          if (!t) {
+                            props.onUpdateStep((s) => ({ ...s, concurrency: undefined }));
+                            return;
+                          }
+                          const n = Number(t);
+                          if (Number.isInteger(n) && n >= 1) {
+                            props.onUpdateStep((s) => ({ ...s, concurrency: n }));
+                          }
+                        }}
+                      />
+                    </Field>
+                  </View>
+                  <View style={{ flex: 1, minWidth: 160 }}>
+                    <Field label={L("Parallel group (parallel)", "并行组名 (parallel)")}>
+                      <Input
+                        testID="wf-step-parallel-input"
+                        value={props.step.parallel ?? ""}
+                        placeholder="e.g. gather"
+                        onChange={(val) =>
+                          props.onUpdateStep((s) => ({
+                            ...s,
+                            parallel: val.trim() ? val : undefined,
+                          }))
+                        }
+                      />
+                    </Field>
+                  </View>
+                </View>
               </View>
-              <View style={{ flex: 1, minWidth: 160 }}>
-                <Field label={L("Parallel group (parallel)", "并行组名 (parallel)")}>
-                  <Input
-                    testID="wf-step-parallel-input"
-                    value={props.step.parallel ?? ""}
-                    placeholder="e.g. gather"
-                    onChange={(val) =>
-                      props.onUpdateStep((s) => ({
-                        ...s,
-                        parallel: val.trim() ? val : undefined,
-                      }))
-                    }
-                  />
-                </Field>
-              </View>
-            </View>
+            </If>
 
             {/* Resilience: timeout, retry, on_error */}
             <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
@@ -2075,34 +2147,35 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                   />
                 </Field>
               </View>
-              <View style={{ flex: 1, minWidth: 110 }}>
-                <Field label={L("Retry attempts", "重试总次数 (1..10)")}>
-                  <Input
-                    testID="wf-step-retry-attempts-input"
-                    value={retryMaxDraft()}
-                    placeholder="1 (none)"
-                    onChange={(val) => {
-                      retryMaxDraft.set(val);
-                      const trimmed = val.trim();
-                      if (!trimmed) {
-                        props.onUpdateStep((s) => ({ ...s, retry: undefined }));
-                        return;
-                      }
-                      const n = Number.parseInt(trimmed, 10);
-                      if (Number.isFinite(n) && n >= 1 && n <= 10) {
-                        const backoff = retryBackoffDraft().trim() || "1s";
-                        props.onUpdateStep((s) => ({
-                          ...s,
-                          retry: backoff === "1s" ? n : { max_attempts: n, backoff },
-                        }));
-                      }
-                    }}
-                  />
-                </Field>
-              </View>
-              <If when={Boolean(retryMaxDraft().trim())}>
+              <If when={props.step.type !== "input"}>
                 <View style={{ flex: 1, minWidth: 110 }}>
-                  <Field label={L("Retry backoff", "重试退避 (backoff)")}>
+                  <Field label={L("Retry attempts", "重试总次数 (1..10)")}>
+                    <Input
+                      testID="wf-step-retry-attempts-input"
+                      value={retryMaxDraft()}
+                      placeholder="1 (none)"
+                      onChange={(val) => {
+                        retryMaxDraft.set(val);
+                        const trimmed = val.trim();
+                        if (!trimmed) {
+                          props.onUpdateStep((s) => ({ ...s, retry: undefined }));
+                          return;
+                        }
+                        const n = Number.parseInt(trimmed, 10);
+                        if (Number.isFinite(n) && n >= 1 && n <= 10) {
+                          const backoff = retryBackoffDraft().trim() || "1s";
+                          props.onUpdateStep((s) => ({
+                            ...s,
+                            retry: backoff === "1s" ? n : { max_attempts: n, backoff },
+                          }));
+                        }
+                      }}
+                    />
+                  </Field>
+                </View>
+                <If when={Boolean(retryMaxDraft().trim())}>
+                  <View style={{ flex: 1, minWidth: 110 }}>
+                    <Field label={L("Retry backoff", "重试退避 (backoff)")}>
                     <Input
                       testID="wf-step-retry-backoff-input"
                       value={retryBackoffDraft()}
@@ -2118,8 +2191,9 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                         }));
                       }}
                     />
-                  </Field>
-                </View>
+                    </Field>
+                  </View>
+                </If>
               </If>
               <View style={{ flex: 1, minWidth: 160 }}>
                 <Field label={L("On error fallback (on_error)", "异常跳转 (on_error)")}>

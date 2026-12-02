@@ -1,6 +1,13 @@
 export type AppSection = "overview" | "sessions" | "workflows" | "schedules" | "tools" | "settings" | "gallery";
 
-export type RunStatus = "running" | "waiting_approval" | "completed" | "failed" | "rejected" | "cancelled";
+export type RunStatus =
+  | "running"
+  | "waiting_approval"
+  | "waiting_input"
+  | "completed"
+  | "failed"
+  | "rejected"
+  | "cancelled";
 export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
 export type DiagnosticSeverity = "error" | "warning" | "info";
 
@@ -38,6 +45,8 @@ export interface ToolCallTrace {
   call_id: string;
   tool_name: string;
   arguments: unknown;
+  original_args?: unknown;
+  edited?: boolean;
   output_summary: string;
   status: string;
   latency_ms: number;
@@ -60,12 +69,26 @@ export interface ApprovalRequestRecord {
   step_id: string;
   tool_name: string;
   arguments: unknown;
+  edited_args?: unknown;
   status: ApprovalStatus;
   reason?: string | null;
   decided_by?: string | null;
   created_at: string;
   decided_at?: string | null;
   expires_at: string;
+}
+
+export interface HumanInputRequestRecord {
+  request_id: string;
+  trace_id: string;
+  session_id: string;
+  workspace_id: string;
+  workflow_name: string;
+  step_id: string;
+  form_schema: unknown;
+  prompt?: string | null;
+  expires_at: string;
+  created_at: string;
 }
 
 export interface StepExecutionRecord {
@@ -225,7 +248,7 @@ export interface StepRetryPolicy {
 
 export interface StepDefinition {
   id: string;
-  type: "tool" | "llm" | "branch" | "workflow" | "end";
+  type: "tool" | "llm" | "branch" | "workflow" | "input" | "end";
   tool?: string | null;
   workflow?: string | null;
   foreach?: string | null;
@@ -241,6 +264,7 @@ export interface StepDefinition {
   tools?: string[];
   workflows?: string[];
   output_schema?: unknown;
+  form_schema?: unknown;
   on?: string | null;
   cases?: Record<string, string>;
   next?: string | null;
@@ -606,6 +630,11 @@ export type RunEvent =
     }
   | { event: "approval_requested"; data: { approval: ApprovalRequestRecord } }
   | { event: "approval_resolved"; data: { approval: ApprovalRequestRecord } }
+  | { event: "human_input_requested"; data: HumanInputRequestRecord }
+  | {
+      event: "human_input_resolved";
+      data: { request_id: string; trace_id: string; status: string };
+    }
   | { event: "run_finished"; data: { run: RunRecord } }
   | {
       event: "mcp_status_changed";
