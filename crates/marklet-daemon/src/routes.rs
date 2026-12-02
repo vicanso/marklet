@@ -16,7 +16,7 @@ use marklet_core::config::models::ModelConfig;
 use marklet_core::config::schedule::{
     evaluate_schedule_at, parse_schedule, preview_next_fires, WorkflowScheduleInput,
 };
-use marklet_core::config::schedules::{ManagedServiceConfig, ScheduledJobConfig};
+use marklet_core::config::schedules::ManagedServiceConfig;
 use marklet_core::config::tools::{McpServerConfig, ToolConfig};
 use marklet_core::engine::approval::{ApprovalDecision, DecideError};
 use marklet_core::engine::events::RunEvent;
@@ -27,7 +27,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use tower_http::cors::CorsLayer;
 
-use crate::{DaemonState, ModelsOverview, ScheduledJobsOverview, StartRunRequest, ToolsOverview};
+use crate::{DaemonState, ManagedServicesOverview, ModelsOverview, StartRunRequest, ToolsOverview};
 
 pub fn router(state: Arc<DaemonState>) -> Router {
     Router::new()
@@ -127,28 +127,8 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/schedules", get(list_schedules_route))
         .route("/api/v1/schedules/preview", post(preview_schedule_route))
         .route(
-            "/api/v1/workspaces/{id}/scheduled-jobs",
-            get(get_scheduled_jobs).put(save_scheduled_jobs),
-        )
-        .route(
-            "/api/v1/workspaces/{id}/scheduled-jobs/item",
-            post(upsert_scheduled_job_route),
-        )
-        .route(
-            "/api/v1/workspaces/{id}/scheduled-jobs/item/{job_id}",
-            delete(delete_scheduled_job_route),
-        )
-        .route(
-            "/api/v1/workspaces/{id}/scheduled-jobs/item/{job_id}/toggle",
-            post(toggle_scheduled_job_route),
-        )
-        .route(
-            "/api/v1/workspaces/{id}/scheduled-jobs/item/{job_id}/run",
-            post(run_scheduled_job_route),
-        )
-        .route(
             "/api/v1/workspaces/{id}/services",
-            get(list_services_route),
+            get(list_services_route).put(save_schedules_yaml_route),
         )
         .route(
             "/api/v1/workspaces/{id}/services/item",
@@ -957,27 +937,16 @@ async fn preview_schedule_route(
     })))
 }
 
-async fn get_scheduled_jobs(
-    State(state): State<Arc<DaemonState>>,
-    Path(id): Path<String>,
-) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
-    let overview = state
-        .get_scheduled_jobs_overview(&id)
-        .await
-        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
-    Ok(Json(overview))
-}
-
 #[derive(Deserialize)]
 struct SaveSchedulesYamlBody {
     raw_yaml: String,
 }
 
-async fn save_scheduled_jobs(
+async fn save_schedules_yaml_route(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
     Json(body): Json<SaveSchedulesYamlBody>,
-) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
+) -> Result<Json<ManagedServicesOverview>, (StatusCode, Json<Value>)> {
     let overview = state
         .save_schedules_yaml(&id, &body.raw_yaml)
         .await
@@ -985,73 +954,19 @@ async fn save_scheduled_jobs(
     Ok(Json(overview))
 }
 
-#[derive(Deserialize)]
-struct UpsertScheduledJobBody {
-    #[serde(default)]
-    original_id: Option<String>,
-    job: ScheduledJobConfig,
-}
-
-async fn upsert_scheduled_job_route(
-    State(state): State<Arc<DaemonState>>,
-    Path(id): Path<String>,
-    Json(body): Json<UpsertScheduledJobBody>,
-) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
-    let overview = state
-        .upsert_scheduled_job(&id, body.original_id.as_deref(), body.job)
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(overview))
-}
-
-async fn delete_scheduled_job_route(
-    State(state): State<Arc<DaemonState>>,
-    Path((id, job_id)): Path<(String, String)>,
-) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
-    let overview = state
-        .delete_scheduled_job(&id, &job_id)
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(overview))
-}
-
-#[derive(Deserialize)]
-struct ToggleScheduledJobBody {
-    enabled: bool,
-}
-
-async fn toggle_scheduled_job_route(
-    State(state): State<Arc<DaemonState>>,
-    Path((id, job_id)): Path<(String, String)>,
-    Json(body): Json<ToggleScheduledJobBody>,
-) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
-    let overview = state
-        .toggle_scheduled_job(&id, &job_id, body.enabled)
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(overview))
-}
-
-async fn run_scheduled_job_route(
-    State(state): State<Arc<DaemonState>>,
-    Path((id, job_id)): Path<(String, String)>,
-) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    let run = state
-        .start_scheduled_job_run(&id, &job_id, "studio")
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "run": run }))))
-}
-
 async fn list_services_route(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let services = state
-        .list_managed_services(&id)
+    let overview = state
+        .get_services_overview(&id)
         .await
         .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
-    Ok(Json(json!({ "services": services })))
+    Ok(Json(json!({
+        "services": overview.service_statuses,
+        "configs": overview.services,
+        "raw_yaml": overview.raw_yaml,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1065,7 +980,7 @@ async fn upsert_service_route(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
     Json(body): Json<UpsertServiceBody>,
-) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
+) -> Result<Json<ManagedServicesOverview>, (StatusCode, Json<Value>)> {
     let overview = state
         .upsert_managed_service(&id, body.original_id.as_deref(), body.service)
         .await
@@ -1076,7 +991,7 @@ async fn upsert_service_route(
 async fn delete_service_route(
     State(state): State<Arc<DaemonState>>,
     Path((id, service_id)): Path<(String, String)>,
-) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
+) -> Result<Json<ManagedServicesOverview>, (StatusCode, Json<Value>)> {
     let overview = state
         .delete_managed_service(&id, &service_id)
         .await
@@ -1093,7 +1008,7 @@ async fn toggle_service_route(
     State(state): State<Arc<DaemonState>>,
     Path((id, service_id)): Path<(String, String)>,
     Json(body): Json<ToggleServiceBody>,
-) -> Result<Json<ScheduledJobsOverview>, (StatusCode, Json<Value>)> {
+) -> Result<Json<ManagedServicesOverview>, (StatusCode, Json<Value>)> {
     let overview = state
         .toggle_managed_service(&id, &service_id, body.enabled)
         .await

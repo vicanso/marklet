@@ -29,7 +29,6 @@ import {
   setSessionFilters,
   setSidebarOpen,
   startWorkflowRun,
-  triggerScheduledJob,
 } from "../store/appStore";
 import type { RunRecord, SessionSummary } from "../store/types";
 import {
@@ -186,20 +185,14 @@ export function SessionsPage() {
     if (!d || rerunning()) return;
     rerunning.set(true);
     try {
-      if (d.run.workflow_name.startsWith("job:")) {
-        await triggerScheduledJob(d.run.workspace_id, d.run.workflow_name.slice(4), {
-          openDetail: true,
-        });
-      } else {
-        await startWorkflowRun({
-          workspaceId: d.run.workspace_id,
-          workflowName: d.run.workflow_name,
-          input: (d.run.input_json as Record<string, unknown>) ?? {},
-          sessionId: d.run.session_id,
-          source: "studio",
-          switchToSessions: true,
-        });
-      }
+      await startWorkflowRun({
+        workspaceId: d.run.workspace_id,
+        workflowName: d.run.workflow_name,
+        input: (d.run.input_json as Record<string, unknown>) ?? {},
+        sessionId: d.run.session_id,
+        source: "studio",
+        switchToSessions: true,
+      });
     } catch (err) {
       pushToast({
         title: L("Failed to re-run workflow", "重新运行工作流失败"),

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use futures::StreamExt;
 use marklet_core::config::models::{load_default_model_for_workspace, load_models_for_workspace};
+use marklet_core::config::schedules::{check_deprecated_scheduled_jobs, migrate_scheduled_jobs};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::tools::{load_tools_file, validate_tools_diagnostics, ToolType, TsRuntime};
 use marklet_core::config::workflow::{
@@ -94,6 +95,11 @@ enum Commands {
         #[arg(long)]
         json: String,
     },
+    /// Migrate legacy scheduled jobs in config/schedules.yaml into Workflows
+    MigrateJobs {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     /// Run the built-in CRM & Ops stdio MCP demo server
     McpDemo,
 }
@@ -129,6 +135,7 @@ async fn main() {
             args,
         } => cmd_approve(&approval_id, !reject, reason, args).await,
         Commands::Input { request_id, json } => cmd_human_input(&request_id, &json).await,
+        Commands::MigrateJobs { workspace } => cmd_migrate_jobs(workspace),
         Commands::McpDemo => run_demo_mcp_stdio_server().await,
     };
 
@@ -672,6 +679,10 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
         .map(|s| s.name.clone())
         .collect();
 
+    if let Some(d) = check_deprecated_scheduled_jobs(&ws_dir) {
+        println!("WRN config/schedules.yaml [{}] {}", d.code, d.message);
+    }
+
     let mut total_errors = 0usize;
     for d in validate_tools_diagnostics(&tools_file) {
         let tag = match d.severity {
@@ -882,5 +893,31 @@ async fn cmd_human_input(request_id: &str, raw_json: &str) -> Result<(), String>
         return Err(text);
     }
     println!("Submitted human input {request_id}");
+    Ok(())
+}
+
+fn cmd_migrate_jobs(workspace: Option<PathBuf>) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let ws_dir = if let Some(p) = workspace {
+        p
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        if cwd.join("workflows").exists() || cwd.join("config").exists() {
+            cwd
+        } else {
+            marklet_home.join("workspaces").join("starter")
+        }
+    };
+    let report = migrate_scheduled_jobs(&ws_dir)?;
+    if report.skipped_empty {
+        println!("No legacy scheduled jobs found in `{}`.", ws_dir.display());
+    } else {
+        println!(
+            "Migrated {} job(s) -> workflows: {}; tools file: {}",
+            report.migrated_jobs.len(),
+            report.created_workflows.join(", "),
+            report.updated_tools_file.as_deref().unwrap_or("(none)")
+        );
+    }
     Ok(())
 }

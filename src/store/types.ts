@@ -520,7 +520,6 @@ export interface StatsOverview {
   by_workflow: WorkflowUsageStats[];
 }
 
-export type ScheduledJobTarget = "bash" | "ts" | "tool";
 export type ServiceRestartPolicy = "never" | "on_failure" | "always";
 export type ServiceRunState = "stopped" | "starting" | "running" | "stopping" | "crashed";
 
@@ -557,35 +556,14 @@ export interface ManagedServiceStatus {
   recent_logs: string[];
 }
 
-export interface ScheduledJobConfig {
-  id: string;
-  name?: string | null;
-  description?: string | null;
-  schedule: ScheduleInputSpec;
-  enabled: boolean;
-  target: ScheduledJobTarget;
-  command?: string | null;
-  script?: string | null;
-  code?: string | null;
-  runtime?: TsRuntime | null;
-  tool_name?: string | null;
-  args?: Record<string, unknown>;
-  cwd?: string | null;
-  env?: Record<string, string>;
-  timeout_ms: number;
-  max_output_chars: number;
-  allow_overlap: boolean;
-}
-
-export interface ScheduledJobsOverview {
-  jobs: ScheduledJobConfig[];
+export interface ManagedServicesOverview {
   services?: ManagedServiceConfig[];
   service_statuses?: ManagedServiceStatus[];
   raw_yaml: string;
 }
 
 export interface ScheduleStatusItem {
-  kind?: "workflow" | "job";
+  kind?: "workflow";
   item_id?: string;
   display_name?: string;
   description?: string | null;
@@ -608,8 +586,6 @@ export interface ScheduleStatusItem {
   last_skip_reason?: string | null;
   token_budget_status?: TokenBudgetStatus | null;
 }
-
-export type ScheduledJobStatusItem = ScheduleStatusItem;
 
 export interface SecretInfo {
   key: string;

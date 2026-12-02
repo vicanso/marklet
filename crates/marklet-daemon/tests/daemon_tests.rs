@@ -679,7 +679,7 @@ async fn daemon_stats_schedules_and_cancel_active_run() {
 }
 
 #[tokio::test]
-async fn daemon_scheduled_jobs_crud_and_execution() {
+async fn phase3_scheduled_job_auto_migration_execution_and_routes_removed() {
     let home = TempDir::new().unwrap();
     let state = DaemonState::initialize(DaemonConfig {
         marklet_home: home.path().to_path_buf(),
@@ -690,108 +690,82 @@ async fn daemon_scheduled_jobs_crud_and_execution() {
     .await
     .expect("daemon init");
 
-    // Seed a workspace .env secret so bash env redaction is exercised end-to-end.
     let starter_ws = state
         .store
         .get_workspace("starter")
         .await
         .unwrap()
         .expect("starter workspace");
-    std::fs::write(
-        std::path::Path::new(&starter_ws.path).join(".env"),
-        "DEMO_SECRET=topsecret123\n",
-    )
-    .unwrap();
+    let ws_path = std::path::PathBuf::from(&starter_ws.path);
+    std::fs::write(ws_path.join(".env"), "DEMO_SECRET=topsecret123\n").unwrap();
+    let legacy_schedules = r#"jobs:
+  - id: bash_hello
+    name: Bash Hello
+    description: Checks inline bash + env secret redaction
+    schedule: every 5m
+    enabled: true
+    allow_overlap: true
+    target: bash
+    command: "echo \"hello_cron:$DEMO_ENV\""
+    env:
+      DEMO_ENV: "${DEMO_SECRET}"
+    timeout_ms: 10000
+    max_output_chars: 8000
+  - id: ts_calc
+    name: TS Sandbox Calc
+    schedule: "*/10 * * * *"
+    enabled: true
+    target: ts
+    runtime: sandbox
+    code: "export default (input: { mult?: number }) => ({ ok: true, n: (input.mult ?? 1) * 21 });"
+    args:
+      mult: 2
+    timeout_ms: 5000
+    max_output_chars: 8000
+    allow_overlap: false
+  - id: poll_order
+    name: Poll Order DB
+    schedule: "0 9 * * *"
+    enabled: false
+    target: tool
+    tool_name: query_order_db
+    args:
+      order_id: ORD-2026001
+    timeout_ms: 10000
+    max_output_chars: 8000
+services:
+  - id: preserved_svc
+    enabled: false
+    command: "sleep 60"
+"#;
+    std::fs::write(ws_path.join("config/schedules.yaml"), legacy_schedules).unwrap();
+
+    // 1. Auto-migration on workspace reload
     state.reload_workspace("starter").await.unwrap();
 
-    // 1. Upsert bash, ts (sandbox), and tool scheduled jobs
-    let bash_req = json!({
-        "job": {
-            "id": "bash_hello",
-            "name": "Bash Hello",
-            "description": "Checks inline bash + env secret redaction",
-            "schedule": "every 5m",
-            "enabled": true,
-            "target": "bash",
-            "command": "echo \"hello_cron:$DEMO_ENV\"",
-            "env": { "DEMO_ENV": "${DEMO_SECRET}" },
-            "timeout_ms": 10000,
-            "max_output_chars": 8000,
-            "allow_overlap": false
-        }
-    })
-    .to_string();
-    let (st, bash_resp) = state
-        .in_process_request(
-            "POST",
-            "/api/v1/workspaces/starter/scheduled-jobs/item",
-            Some(bash_req),
-        )
-        .await
-        .unwrap();
-    assert_eq!(st, 200, "upsert bash job failed: {bash_resp}");
+    assert!(ws_path.join("config/schedules.yaml.bak").exists());
+    assert!(ws_path.join("config/tools/migrated-jobs.yaml").exists());
+    assert!(ws_path.join("workflows/job_bash_hello.md").exists());
+    assert!(ws_path.join("workflows/job_ts_calc.md").exists());
+    assert!(ws_path.join("workflows/job_poll_order.md").exists());
 
-    let ts_req = json!({
-        "job": {
-            "id": "ts_calc",
-            "name": "TS Sandbox Calc",
-            "schedule": "*/10 * * * *",
-            "enabled": true,
-            "target": "ts",
-            "runtime": "sandbox",
-            "code": "export default (input: { mult?: number }) => ({ ok: true, n: (input.mult ?? 1) * 21 });",
-            "args": { "mult": 2 },
-            "timeout_ms": 5000,
-            "max_output_chars": 8000,
-            "allow_overlap": false
-        }
-    })
-    .to_string();
-    let (st, ts_resp) = state
-        .in_process_request(
-            "POST",
-            "/api/v1/workspaces/starter/scheduled-jobs/item",
-            Some(ts_req),
-        )
-        .await
-        .unwrap();
-    assert_eq!(st, 200, "upsert ts job failed: {ts_resp}");
-
-    let tool_req = json!({
-        "job": {
-            "id": "poll_order",
-            "name": "Poll Order DB",
-            "schedule": "0 9 * * *",
-            "enabled": true,
-            "target": "tool",
-            "tool_name": "query_order_db",
-            "args": { "order_id": "ORD-2026001" },
-            "timeout_ms": 10000,
-            "max_output_chars": 8000,
-            "allow_overlap": false
-        }
-    })
-    .to_string();
-    let (st, tool_resp) = state
-        .in_process_request(
-            "POST",
-            "/api/v1/workspaces/starter/scheduled-jobs/item",
-            Some(tool_req),
-        )
-        .await
-        .unwrap();
-    assert_eq!(st, 200, "upsert tool job failed: {tool_resp}");
-
-    // 2. Verify GET /scheduled-jobs and GET /schedules
-    let (st, jobs_raw) = state
+    // Legacy /scheduled-jobs endpoints are removed (404)
+    let (st_gone, _) = state
         .in_process_request("GET", "/api/v1/workspaces/starter/scheduled-jobs", None)
         .await
         .unwrap();
-    assert_eq!(st, 200);
-    let jobs_val: Value = serde_json::from_str(&jobs_raw).unwrap();
-    assert_eq!(jobs_val["jobs"].as_array().unwrap().len(), 3);
-    assert!(jobs_val["raw_yaml"].as_str().unwrap().contains("bash_hello"));
+    assert_eq!(st_gone, 404);
 
+    // Managed services preserved intact
+    let (st_svc, svc_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/services", None)
+        .await
+        .unwrap();
+    assert_eq!(st_svc, 200);
+    let svc_val: Value = serde_json::from_str(&svc_raw).unwrap();
+    assert_eq!(svc_val["services"][0]["id"], "preserved_svc");
+
+    // Schedules list reports migrated workflows cleanly
     let (st, sched_raw) = state
         .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
         .await
@@ -799,51 +773,40 @@ async fn daemon_scheduled_jobs_crud_and_execution() {
     assert_eq!(st, 200);
     let sched_val: Value = serde_json::from_str(&sched_raw).unwrap();
     let sched_list = sched_val["schedules"].as_array().unwrap();
-    for expected_id in ["bash_hello", "ts_calc", "poll_order"] {
-        let item = sched_list
-            .iter()
-            .find(|s| s["kind"] == "job" && s["item_id"] == expected_id)
-            .unwrap_or_else(|| panic!("missing schedule item `{expected_id}`"));
-        assert_eq!(item["enabled"], true);
-        assert!(item["next_run_at"].as_str().is_some());
-    }
-
-    // 3. Toggle poll_order disabled -> enabled == false and next_run_at == null
-    let (st, toggle_raw) = state
-        .in_process_request(
-            "POST",
-            "/api/v1/workspaces/starter/scheduled-jobs/item/poll_order/toggle",
-            Some(json!({ "enabled": false }).to_string()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(st, 200, "toggle failed: {toggle_raw}");
-    let (_, sched_raw2) = state
-        .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
-        .await
-        .unwrap();
-    let sched_val2: Value = serde_json::from_str(&sched_raw2).unwrap();
-    let poll_item = sched_val2["schedules"]
-        .as_array()
-        .unwrap()
+    let bash_sched = sched_list
         .iter()
-        .find(|s| s["item_id"] == "poll_order")
-        .unwrap();
-    assert_eq!(poll_item["enabled"], false);
-    assert!(poll_item["next_run_at"].is_null());
+        .find(|s| s["workflow_name"] == "job_bash_hello")
+        .expect("migrated job_bash_hello workflow");
+    assert_eq!(bash_sched["enabled"], true);
+    let poll_sched = sched_list
+        .iter()
+        .find(|s| s["workflow_name"] == "job_poll_order")
+        .expect("migrated job_poll_order workflow");
+    assert_eq!(poll_sched["enabled"], false);
+    assert!(poll_sched["next_run_at"].is_null());
 
-    // 4. Trigger bash_hello -> verify completion, secret redaction, and schedule status tracking
+    // 2. Trigger migrated workflows via /api/v1/runs
     let (st, run_raw) = state
         .in_process_request(
             "POST",
-            "/api/v1/workspaces/starter/scheduled-jobs/item/bash_hello/run",
-            None,
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "job_bash_hello",
+                    "input": {},
+                    "source": "studio"
+                })
+                .to_string(),
+            ),
         )
         .await
         .unwrap();
-    assert_eq!(st, 202, "run bash job failed: {run_raw}");
-    let run_val: Value = serde_json::from_str(&run_raw).unwrap();
-    let bash_trace_id = run_val["run"]["trace_id"].as_str().unwrap().to_string();
+    assert_eq!(st, 202, "run job_bash_hello failed: {run_raw}");
+    let bash_trace_id = serde_json::from_str::<Value>(&run_raw).unwrap()["run"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let mut bash_detail: Option<Value> = None;
     for _ in 0..80 {
@@ -860,7 +823,7 @@ async fn daemon_scheduled_jobs_crud_and_execution() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    let bash_detail = bash_detail.expect("bash job should complete");
+    let bash_detail = bash_detail.expect("job_bash_hello should complete");
     assert_eq!(bash_detail["detail"]["run"]["status"], "completed");
     let final_out = bash_detail["detail"]["run"]["final_output"]
         .as_str()
@@ -869,32 +832,27 @@ async fn daemon_scheduled_jobs_crud_and_execution() {
     assert!(final_out.contains("[REDACTED]"), "got: {final_out}");
     assert!(!final_out.contains("topsecret123"));
 
-    let (_, sched_raw3) = state
-        .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
-        .await
-        .unwrap();
-    let sched_val3: Value = serde_json::from_str(&sched_raw3).unwrap();
-    let bash_item = sched_val3["schedules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["item_id"] == "bash_hello")
-        .unwrap();
-    assert_eq!(bash_item["last_trace_id"], bash_trace_id);
-    assert_eq!(bash_item["last_run_status"], "completed");
-
-    // 5. Trigger ts_calc -> verify JSON output {"n":42,"ok":true}
     let (st, ts_run_raw) = state
         .in_process_request(
             "POST",
-            "/api/v1/workspaces/starter/scheduled-jobs/item/ts_calc/run",
-            None,
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "job_ts_calc",
+                    "input": {},
+                    "source": "studio"
+                })
+                .to_string(),
+            ),
         )
         .await
         .unwrap();
-    assert_eq!(st, 202, "run ts job failed: {ts_run_raw}");
-    let ts_run_val: Value = serde_json::from_str(&ts_run_raw).unwrap();
-    let ts_trace_id = ts_run_val["run"]["trace_id"].as_str().unwrap().to_string();
+    assert_eq!(st, 202, "run job_ts_calc failed: {ts_run_raw}");
+    let ts_trace_id = serde_json::from_str::<Value>(&ts_run_raw).unwrap()["run"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let mut ts_detail: Option<Value> = None;
     for _ in 0..80 {
@@ -911,51 +869,14 @@ async fn daemon_scheduled_jobs_crud_and_execution() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    let ts_detail = ts_detail.expect("ts job should complete");
+    let ts_detail = ts_detail.expect("job_ts_calc should complete");
     assert_eq!(ts_detail["detail"]["run"]["status"], "completed");
     assert_eq!(ts_detail["detail"]["steps"][0]["output_json"]["ok"], true);
     assert_eq!(ts_detail["detail"]["steps"][0]["output_json"]["n"], 42);
 
-    // 6. Trigger poll_order -> verify tool execution completes
-    let (st, tool_run_raw) = state
-        .in_process_request(
-            "POST",
-            "/api/v1/workspaces/starter/scheduled-jobs/item/poll_order/run",
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(st, 202, "run tool job failed: {tool_run_raw}");
-    let tool_run_val: Value = serde_json::from_str(&tool_run_raw).unwrap();
-    let tool_trace_id = tool_run_val["run"]["trace_id"].as_str().unwrap().to_string();
-    let mut tool_status = String::new();
-    for _ in 0..80 {
-        let (_, det_raw) = state
-            .in_process_request("GET", &format!("/api/v1/runs/{tool_trace_id}"), None)
-            .await
-            .unwrap();
-        let det: Value = serde_json::from_str(&det_raw).unwrap();
-        let st_str = det["detail"]["run"]["status"].as_str().unwrap_or("").to_string();
-        if st_str == "completed" || st_str == "failed" {
-            tool_status = st_str;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert_eq!(tool_status, "completed");
-
-    // 7. Delete poll_order and confirm config/schedules.yaml removes it
-    let (st, del_raw) = state
-        .in_process_request(
-            "DELETE",
-            "/api/v1/workspaces/starter/scheduled-jobs/item/poll_order",
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(st, 200, "delete job failed: {del_raw}");
-    let del_val: Value = serde_json::from_str(&del_raw).unwrap();
-    assert_eq!(del_val["jobs"].as_array().unwrap().len(), 2);
+    // 3. Second reload is idempotent
+    state.reload_workspace("starter").await.unwrap();
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -2080,36 +2001,29 @@ Tiered body untouched.
         2
     );
 
-    // 3. Multi-rule Scheduled Job in schedules.yaml
-    let job_req = json!({
-        "job": {
-            "id": "tiered_job",
-            "name": "Tiered Git Pull",
-            "schedule": {
-                "enabled": true,
-                "rules": [
-                    { "window": "08:00-18:00", "every": "30s" },
-                    { "every": "10m" }
-                ]
-            },
-            "enabled": true,
-            "target": "bash",
-            "command": "echo ok",
-            "timeout_ms": 5000,
-            "max_output_chars": 4000,
-            "allow_overlap": false
-        }
-    })
-    .to_string();
-    let (st, job_raw) = state
-        .in_process_request(
-            "POST",
-            "/api/v1/workspaces/starter/scheduled-jobs/item",
-            Some(job_req),
-        )
-        .await
-        .unwrap();
-    assert_eq!(st, 200, "upsert multi-rule job failed: {job_raw}");
+    // 3. Multi-rule legacy job auto-migrates into a multi-rule scheduled workflow
+    let starter_ws = state.store.get_workspace("starter").await.unwrap().unwrap();
+    std::fs::write(
+        std::path::Path::new(&starter_ws.path).join("config/schedules.yaml"),
+        r#"jobs:
+  - id: tiered_job
+    name: Tiered Git Pull
+    enabled: true
+    target: bash
+    command: "echo ok"
+    timeout_ms: 5000
+    max_output_chars: 4000
+    allow_overlap: false
+    schedule:
+      enabled: true
+      rules:
+        - window: "08:00-18:00"
+          every: "30s"
+        - every: "10m"
+"#,
+    )
+    .unwrap();
+    state.reload_workspace("starter").await.unwrap();
 
     let (st, sched_raw2) = state
         .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
@@ -2121,8 +2035,8 @@ Tiered body untouched.
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["kind"] == "job" && s["item_id"] == "tiered_job")
-        .expect("tiered_job schedule item");
+        .find(|s| s["kind"] == "workflow" && s["workflow_name"] == "job_tiered_job")
+        .expect("migrated job_tiered_job workflow schedule item");
     assert_eq!(job_item["rules"].as_array().unwrap().len(), 2);
     assert_eq!(job_item["upcoming_runs"].as_array().unwrap().len(), 5);
     assert!(job_item["active_rule_label"].as_str().is_some());

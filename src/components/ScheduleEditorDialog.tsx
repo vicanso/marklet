@@ -1,11 +1,9 @@
 import { batch, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { formatKeyValueLines, parseKeyValueLines, suggestToolNameFromCommand } from "../lib/shellSplit";
-import { getTools, previewSchedule, upsertScheduledJob } from "../store/appStore";
+import { type EditableWorkflowDoc, serializeWorkflowMarkdown } from "../lib/workflowSerializer";
+import { createWorkflow, getTools, previewSchedule, refreshSchedules, upsertTool } from "../store/appStore";
 import type {
-  ScheduledJobConfig,
-  ScheduledJobTarget,
-  ScheduleInputSpec,
   TsRuntime,
   UnifiedToolInfo,
 } from "../store/types";
@@ -64,9 +62,10 @@ function starterArgsForTool(tool: UnifiedToolInfo | undefined): string {
   return JSON.stringify(obj, null, 2);
 }
 
+export type ScriptTarget = "bash" | "ts" | "tool";
+
 export function ScheduleEditorDialog(props: {
   open: boolean;
-  initial: ScheduledJobConfig | null;
   onOpenChange: (open: boolean) => void;
 }) {
   const id = signal("");
@@ -75,9 +74,8 @@ export function ScheduleEditorDialog(props: {
   const description = signal("");
   const scheduleModel = signal<WorkflowScheduleModel>(scheduleApiToModel("every 5m", true));
   const enabled = signal(true);
-  const allowOverlap = signal(false);
 
-  const target = signal<ScheduledJobTarget>("bash");
+  const target = signal<ScriptTarget>("bash");
   const bashSourceMode = signal<"code" | "script">("code");
   const bashCommand = signal("");
   const bashScript = signal("");
@@ -100,67 +98,34 @@ export function ScheduleEditorDialog(props: {
 
   effect(() => {
     if (!props.open) return;
-    const init = props.initial;
     const availableTools = untracked(() => getTools());
 
     batch(() => {
       errorMsg.set(null);
-      if (init) {
-        id.set(init.id);
-        idTouched.set(true);
-        name.set(init.name ?? "");
-        description.set(init.description ?? "");
-        scheduleModel.set(scheduleApiToModel(init.schedule, init.enabled));
-        enabled.set(init.enabled);
-        allowOverlap.set(Boolean(init.allow_overlap));
-        target.set(init.target);
-
-        const hasBashScript = init.target === "bash" && Boolean(init.script && init.script.trim());
-        bashSourceMode.set(hasBashScript ? "script" : "code");
-        bashCommand.set(init.target === "bash" ? (init.command ?? "") : "");
-        bashScript.set(init.target === "bash" ? (init.script ?? "") : "");
-
-        tsRuntime.set(init.runtime === "host" ? "host" : "sandbox");
-        const hasTsScript = init.target === "ts" && Boolean(init.script && init.script.trim());
-        tsSourceMode.set(hasTsScript ? "script" : "code");
-        tsCode.set(init.target === "ts" && init.code ? init.code : DEFAULT_TS_TEMPLATE);
-        tsScript.set(init.target === "ts" ? (init.script ?? "") : "");
-
-        toolName.set(init.tool_name ?? availableTools[0]?.name ?? null);
-        argsText.set(
-          init.args && Object.keys(init.args).length > 0 ? JSON.stringify(init.args, null, 2) : "{}",
-        );
-        cwd.set(init.cwd ?? "");
-        envText.set(formatKeyValueLines(init.env, "="));
-        timeoutMs.set(String(init.timeout_ms ?? 60000));
-        maxOutputChars.set(String(init.max_output_chars ?? 16000));
-      } else {
-        id.set("");
-        idTouched.set(false);
-        name.set("");
-        description.set("");
-        scheduleModel.set(scheduleApiToModel("every 5m", true));
-        enabled.set(true);
-        allowOverlap.set(false);
-        target.set("bash");
-        bashSourceMode.set("code");
-        bashCommand.set("");
-        bashScript.set("");
-        tsRuntime.set("sandbox");
-        tsSourceMode.set("code");
-        tsCode.set(DEFAULT_TS_TEMPLATE);
-        tsScript.set("");
-        toolName.set(availableTools[0]?.name ?? null);
-        argsText.set("{}");
-        cwd.set("");
-        envText.set("");
-        timeoutMs.set("60000");
-        maxOutputChars.set("16000");
-      }
+      id.set("");
+      idTouched.set(false);
+      name.set("");
+      description.set("");
+      scheduleModel.set(scheduleApiToModel("every 5m", true));
+      enabled.set(true);
+      target.set("bash");
+      bashSourceMode.set("code");
+      bashCommand.set("");
+      bashScript.set("");
+      tsRuntime.set("sandbox");
+      tsSourceMode.set("code");
+      tsCode.set(DEFAULT_TS_TEMPLATE);
+      tsScript.set("");
+      toolName.set(availableTools[0]?.name ?? null);
+      argsText.set("{}");
+      cwd.set("");
+      envText.set("");
+      timeoutMs.set("60000");
+      maxOutputChars.set("16000");
     });
   });
 
-  const handleTargetChange = (next: ScheduledJobTarget) => {
+  const handleTargetChange = (next: ScriptTarget) => {
     const firstTool = untracked(() => getTools()[0]);
     batch(() => {
       target.set(next);
@@ -206,7 +171,7 @@ export function ScheduleEditorDialog(props: {
     }
 
     const curSchedule = scheduleModel();
-    if (isMultiRuleSchedule(curSchedule)) {
+    if (curSchedule.rules && isMultiRuleSchedule(curSchedule)) {
       const rules = curSchedule.rules ?? [];
       if (rules.length === 0 || rules.some((r) => !r.expression.trim())) {
         errorMsg.set(L("Every schedule rule must have a valid interval or cron expression.", "每条分时段规则都必须填写有效的间隔或 Cron 表达式。"));
@@ -216,10 +181,6 @@ export function ScheduleEditorDialog(props: {
       errorMsg.set(L("Schedule expression is required.", "请填写定时周期或 Cron 表达式。"));
       return;
     }
-    const apiSchedule = scheduleModelToApiSpec(curSchedule, {
-      includeEnabled: false,
-      includeInput: false,
-    }) as ScheduleInputSpec;
 
     const curTarget = target();
     let parsedArgs: Record<string, unknown> = {};
@@ -270,42 +231,82 @@ export function ScheduleEditorDialog(props: {
 
     const parsedTimeout = Number.parseInt(timeoutMs().trim(), 10);
     const parsedMaxChars = Number.parseInt(maxOutputChars().trim(), 10);
+    const effectiveTimeout =
+      Number.isFinite(parsedTimeout) && parsedTimeout >= 100 ? parsedTimeout : 60000;
+    const effectiveMaxChars =
+      Number.isFinite(parsedMaxChars) && parsedMaxChars >= 100 ? parsedMaxChars : 16000;
     const parsedEnv =
       curTarget === "bash" || (curTarget === "ts" && tsRuntime() === "host")
         ? parseKeyValueLines(envText(), "=")
         : {};
 
-    const payload: ScheduledJobConfig = {
-      id: trimmedId,
-      name: name().trim() || undefined,
-      description: description().trim() || undefined,
-      schedule: apiSchedule,
-      enabled: enabled(),
-      allow_overlap: allowOverlap(),
-      target: curTarget,
-      command: curTarget === "bash" && bashSourceMode() === "code" ? bashCommand() : undefined,
-      script:
-        curTarget === "bash" && bashSourceMode() === "script"
-          ? bashScript().trim()
-          : curTarget === "ts" && tsSourceMode() === "script"
-            ? tsScript().trim()
-            : undefined,
-      code: curTarget === "ts" && tsSourceMode() === "code" ? tsCode() : undefined,
-      runtime: curTarget === "ts" ? tsRuntime() : undefined,
-      tool_name: curTarget === "tool" ? (toolName() ?? undefined) : undefined,
-      args: curTarget === "ts" || curTarget === "tool" ? parsedArgs : {},
-      cwd:
-        (curTarget === "bash" || (curTarget === "ts" && tsRuntime() === "host")) && cwd().trim()
-          ? cwd().trim()
-          : undefined,
-      env: Object.keys(parsedEnv).length > 0 ? parsedEnv : undefined,
-      timeout_ms: Number.isFinite(parsedTimeout) && parsedTimeout >= 100 ? parsedTimeout : 60000,
-      max_output_chars: Number.isFinite(parsedMaxChars) && parsedMaxChars > 0 ? parsedMaxChars : 16000,
-    };
-
     saving.set(true);
     try {
-      await upsertScheduledJob(payload, props.initial?.id);
+      let stepToolName = trimmedId;
+      if (curTarget === "bash") {
+        await upsertTool({
+          name: trimmedId,
+          display_name: name().trim() || undefined,
+          type: "bash",
+          description: description().trim() || `Scheduled bash script ${trimmedId}`,
+          command: "/bin/sh",
+          args: bashSourceMode() === "code" ? ["-c", bashCommand()] : [bashScript().trim()],
+          cwd: cwd().trim() || undefined,
+          env: Object.keys(parsedEnv).length > 0 ? parsedEnv : undefined,
+          timeout_ms: effectiveTimeout,
+          max_output_chars: effectiveMaxChars,
+          require_approval: false,
+          source_file: "config/tools/scheduled-scripts.yaml",
+        });
+      } else if (curTarget === "ts") {
+        await upsertTool({
+          name: trimmedId,
+          display_name: name().trim() || undefined,
+          type: "ts",
+          description: description().trim() || `Scheduled TypeScript script ${trimmedId}`,
+          runtime: tsRuntime(),
+          script: tsSourceMode() === "script" ? tsScript().trim() : undefined,
+          code: tsSourceMode() === "code" ? tsCode() : undefined,
+          cwd: tsRuntime() === "host" && cwd().trim() ? cwd().trim() : undefined,
+          env:
+            tsRuntime() === "host" && Object.keys(parsedEnv).length > 0 ? parsedEnv : undefined,
+          timeout_ms: effectiveTimeout,
+          max_output_chars: effectiveMaxChars,
+          require_approval: false,
+          source_file: "config/tools/scheduled-scripts.yaml",
+        });
+      } else {
+        stepToolName = toolName()!.trim();
+      }
+
+      const wfDoc: EditableWorkflowDoc = {
+        name: trimmedId,
+        description: (description().trim() || name().trim()),
+        model: "",
+        max_tool_steps: 5,
+        max_workflow_steps: 50,
+        schedule: { ...curSchedule, enabled: enabled() },
+        token_budget: null,
+        triggers: [],
+        input_schema: null,
+        output_schema: null,
+        steps: [
+          {
+            id: "run",
+            type: "tool",
+            tool: stepToolName,
+            args:
+              (curTarget === "ts" || curTarget === "tool") && Object.keys(parsedArgs).length > 0
+                ? parsedArgs
+                : undefined,
+            terminal: true,
+          },
+        ],
+        prompts: {},
+      };
+      const markdown = serializeWorkflowMarkdown(wfDoc);
+      await createWorkflow(trimmedId, markdown);
+      await refreshSchedules();
       props.onOpenChange(false);
     } catch (err) {
       errorMsg.set(err instanceof Error ? err.message : String(err));
@@ -319,14 +320,10 @@ export function ScheduleEditorDialog(props: {
       open={props.open}
       testID="schedule-editor-dialog"
       width={620}
-      title={
-        props.initial
-          ? L(`Edit Scheduled Task: ${props.initial.id}`, `编辑定时任务：${props.initial.id}`)
-          : L("New Scheduled Task", "新建定时任务")
-      }
+      title={L("New scheduled script", "新建定时脚本")}
       description={L(
-        "Schedule Bash scripts, TypeScript scripts (Sandbox/Host), or registered Tools & MCP calls in config/schedules.yaml.",
-        "配置周期或 Cron 定时执行的 Shell 脚本、TypeScript 脚本（沙箱/宿主）或已注册工具/MCP，自动保存至 config/schedules.yaml。",
+        "Creates a tool in config/tools/scheduled-scripts.yaml (for Bash/TS) and a scheduled workflow in workflows/.",
+        "为 Bash / TypeScript 在 config/tools/scheduled-scripts.yaml 中生成工具，并在 workflows/ 下生成对应的定时工作流。",
       )}
       onOpenChange={(open) => props.onOpenChange(open)}
     >
@@ -341,7 +338,7 @@ export function ScheduleEditorDialog(props: {
                     value={name()}
                     placeholder={L("Daily report sync", "每日报表同步")}
                     onChange={(val) => {
-                      const shouldAuto = !props.initial && !untracked(() => idTouched());
+                      const shouldAuto = !untracked(() => idTouched());
                       batch(() => {
                         name.set(val);
                         if (shouldAuto) {
@@ -353,7 +350,7 @@ export function ScheduleEditorDialog(props: {
                 </Field>
               </View>
               <View style={{ flex: 1 }}>
-                <Field label={L("Task ID", "任务标识 ID")} required>
+                <Field label={L("Script / Workflow ID", "脚本 / 工作流 ID")} required>
                   <Input
                     testID="sched-id-input"
                     value={id()}
@@ -373,7 +370,7 @@ export function ScheduleEditorDialog(props: {
               <Input
                 testID="sched-description-input"
                 value={description()}
-                placeholder={L("What this scheduled task does", "简述该定时任务的用途")}
+                placeholder={L("What this scheduled script does", "简述该定时脚本的用途")}
                 onChange={(val) => description.set(val)}
               />
             </Field>
@@ -408,7 +405,7 @@ export function ScheduleEditorDialog(props: {
                     {L("Enable automatic schedule", "启用自动定时触发")}
                   </Text>
                   <Text style={{ fontSize: 12, color: colors.muted }}>
-                    {L("When paused, you can still trigger it manually.", "暂停后不会自动触发，但仍可手动点击立即运行。")}
+                    {L("Skips overlapping runs automatically; you can still run it manually anytime.", "默认自动跳过重叠周期，暂停或启用均可随时手动运行。")}
                   </Text>
                 </View>
                 <Switch
@@ -420,21 +417,6 @@ export function ScheduleEditorDialog(props: {
                       scheduleModel.update((prev) => ({ ...prev, enabled: val }));
                     });
                   }}
-                />
-              </View>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                <View style={{ flex: 1, gap: 2 }}>
-                  <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
-                    {L("Allow concurrent runs", "允许并发重叠执行")}
-                  </Text>
-                  <Text style={{ fontSize: 12, color: colors.muted }}>
-                    {L("By default, skips a tick if the previous run is still active.", "默认若上一次任务仍在运行则跳过本次周期。")}
-                  </Text>
-                </View>
-                <Switch
-                  testID="sched-overlap-switch"
-                  checked={allowOverlap()}
-                  onChange={(val) => allowOverlap.set(val)}
                 />
               </View>
             </View>

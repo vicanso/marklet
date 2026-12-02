@@ -17,21 +17,20 @@ use marklet_core::config::models::{
     ModelConfig, ModelProviderKind, PricingCurrency,
 };
 use marklet_core::config::schedule::{
-    cron_matches, effective_rule_input, evaluate_schedule_at, parse_schedule,
-    preview_next_fires_with_last_fire, NormalizedSchedule, NormalizedScheduleRule,
-    ScheduleFirePreview, ScheduleKind, WorkflowScheduleInput,
+    cron_matches, effective_rule_input, evaluate_schedule_at, preview_next_fires_with_last_fire,
+    NormalizedSchedule, NormalizedScheduleRule, ScheduleFirePreview, ScheduleKind,
 };
 use marklet_core::config::schedules::{
-    load_schedules_file, parse_schedules_yaml, serialize_schedules_yaml, ManagedServiceConfig,
-    ScheduledJobConfig, ScheduledJobTarget, SchedulesYamlFile,
+    load_schedules_file, migrate_scheduled_jobs, parse_schedules_yaml, serialize_schedules_yaml,
+    ManagedServiceConfig, SchedulesYamlFile,
 };
 use marklet_core::config::secrets::{extract_env_var_names, SecretRedactor, SecretResolver};
 use marklet_core::config::template::{render_tool_args, RunContext};
 use marklet_core::config::tools::{
     list_tool_config_files, load_single_tools_file, load_tools_file, parse_tools_yaml,
     read_single_tools_file, serialize_tools_yaml, validate_rel_tool_config_path,
-    validate_tools_diagnostics, write_single_tools_file, McpServerConfig, ToolConfig, ToolType,
-    ToolsYamlFile, TsRuntime,
+    validate_tools_diagnostics, write_single_tools_file, McpServerConfig, ToolConfig,
+    ToolsYamlFile,
 };
 use marklet_core::config::workflow::{
     collect_workspace_workflow_names, collect_workspace_workflows, compile_trigger_glob,
@@ -41,16 +40,14 @@ use marklet_core::config::workflow::{
 };
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::{
-    ApprovalRequestRecord, RunEvent, RunOrigin, RunRecord, RunStatus, StepExecutionRecord,
+    ApprovalRequestRecord, RunEvent, RunOrigin, RunRecord, RunStatus,
 };
 use marklet_core::engine::runner::{
     apply_input_defaults, check_workflow_token_budget, evaluate_workflow_token_budget,
     execute_workflow_run_with_origin, validate_run_input, ExecuteRunParams,
 };
 use marklet_core::llm::TokenUsage;
-use marklet_core::registry::bash::{execute_scheduled_bash_script, ToolExecOutcome};
 use marklet_core::registry::mcp::{McpServerState, McpServerStatus};
-use marklet_core::registry::ts::execute_ts_tool;
 use marklet_core::registry::{ToolRegistry, UnifiedToolInfo};
 use marklet_core::store::turso::{
     ActiveRunSummary, DailyStatsPoint, TursoStore, WorkflowUsageStats, WorkspaceRecord,
@@ -58,7 +55,7 @@ use marklet_core::store::turso::{
 use marklet_core::store::starter::{ensure_starter_workspace, seed_workspace_files};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::sync::{broadcast, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -202,12 +199,10 @@ pub struct StatsOverview {
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleItemKind {
     Workflow,
-    Job,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScheduledJobsOverview {
-    pub jobs: Vec<ScheduledJobConfig>,
+pub struct ManagedServicesOverview {
     pub services: Vec<ManagedServiceConfig>,
     pub service_statuses: Vec<ManagedServiceStatus>,
     pub raw_yaml: String,
@@ -581,50 +576,6 @@ impl DaemonState {
                     }
                 }
             }
-
-            // Scheduled standalone scripts & tool jobs from config/schedules.yaml
-            for job in &rt.schedules_file.jobs {
-                if !job.enabled {
-                    continue;
-                }
-                let Ok(mut sched) = parse_schedule(&job.schedule) else {
-                    continue;
-                };
-                sched.enabled = job.enabled;
-                let key = (ws.id.clone(), format!("job:{}", job.id));
-                if check_multi_rule_schedule_due(
-                    &sched,
-                    &key,
-                    now_inst,
-                    &now_local,
-                    minute_key,
-                    last_interval_fire,
-                    last_cron_minute,
-                )
-                .is_none()
-                {
-                    continue;
-                }
-
-                let run_wf_name = format!("job:{}", job.id);
-                if !job.allow_overlap && self.has_inflight_run(&ws.id, &run_wf_name).await {
-                    continue;
-                }
-
-                {
-                    let mut guard = self.scheduler_last_fire.write().await;
-                    guard.insert(key.clone(), Utc::now().to_rfc3339());
-                }
-
-                let state_c = Arc::clone(self);
-                let ws_id = ws.id.clone();
-                let job_id = job.id.clone();
-                tokio::spawn(async move {
-                    let _ = state_c
-                        .start_scheduled_job_run(&ws_id, &job_id, "schedule")
-                        .await;
-                });
-            }
         }
     }
 
@@ -745,6 +696,7 @@ impl DaemonState {
             .await?
             .ok_or_else(|| format!("workspace `{workspace_id}` not found"))?;
         let ws_dir = PathBuf::from(&ws.path);
+        migrate_scheduled_jobs(&ws_dir)?;
         let resolver = Arc::new(SecretResolver::new(self.marklet_home.clone(), Some(&ws_dir)));
         let redactor = Arc::new(SecretRedactor::new());
         let tools_file = load_tools_file(&ws_dir).map_err(|e| e.to_string())?;
@@ -2069,10 +2021,10 @@ impl DaemonState {
         })
     }
 
-    pub async fn get_scheduled_jobs_overview(
+    pub async fn get_services_overview(
         &self,
         workspace_id: &str,
-    ) -> Result<ScheduledJobsOverview, String> {
+    ) -> Result<ManagedServicesOverview, String> {
         let rt = self.ensure_runtime(workspace_id).await?;
         let sched_path = Path::new(&rt.workspace.path)
             .join("config")
@@ -2083,8 +2035,7 @@ impl DaemonState {
             String::new()
         };
         let service_statuses = self.services.list_statuses(Some(workspace_id)).await;
-        Ok(ScheduledJobsOverview {
-            jobs: rt.schedules_file.jobs.clone(),
+        Ok(ManagedServicesOverview {
             services: rt.schedules_file.services.clone(),
             service_statuses,
             raw_yaml,
@@ -2095,7 +2046,7 @@ impl DaemonState {
         &self,
         workspace_id: &str,
         raw_yaml: &str,
-    ) -> Result<ScheduledJobsOverview, String> {
+    ) -> Result<ManagedServicesOverview, String> {
         let rt = self.ensure_runtime(workspace_id).await?;
         parse_schedules_yaml(raw_yaml, "config/schedules.yaml").map_err(|e| e.to_string())?;
         let cfg_dir = Path::new(&rt.workspace.path).join("config");
@@ -2106,145 +2057,11 @@ impl DaemonState {
             workspace_id: workspace_id.to_string(),
         });
         let service_statuses = self.services.list_statuses(Some(workspace_id)).await;
-        Ok(ScheduledJobsOverview {
-            jobs: next_rt.schedules_file.jobs.clone(),
+        Ok(ManagedServicesOverview {
             services: next_rt.schedules_file.services.clone(),
             service_statuses,
             raw_yaml: raw_yaml.to_string(),
         })
-    }
-
-    fn normalize_schedule_input(input: WorkflowScheduleInput) -> WorkflowScheduleInput {
-        match input {
-            WorkflowScheduleInput::Shorthand(s) => {
-                WorkflowScheduleInput::Shorthand(s.trim().to_string())
-            }
-            WorkflowScheduleInput::Detailed(mut spec) => {
-                spec.cron = normalize_opt_string(spec.cron);
-                spec.every = normalize_opt_string(spec.every);
-                if let Some(rules) = &mut spec.rules {
-                    for r in rules.iter_mut() {
-                        r.cron = normalize_opt_string(r.cron.take());
-                        r.every = normalize_opt_string(r.every.take());
-                        r.window = normalize_opt_string(r.window.take());
-                        r.days = r
-                            .days
-                            .iter()
-                            .map(|d| d.trim().to_string())
-                            .filter(|d| !d.is_empty())
-                            .collect();
-                    }
-                }
-                WorkflowScheduleInput::Detailed(spec)
-            }
-        }
-    }
-
-    fn normalize_scheduled_job(mut job: ScheduledJobConfig) -> ScheduledJobConfig {
-        job.id = job.id.trim().to_string();
-        job.name = normalize_opt_string(job.name);
-        job.description = normalize_opt_string(job.description);
-        job.schedule = Self::normalize_schedule_input(job.schedule);
-        job.command = normalize_opt_string(job.command);
-        job.script = normalize_opt_string(job.script);
-        job.code = normalize_opt_string(job.code);
-        job.tool_name = normalize_opt_string(job.tool_name);
-        job.cwd = normalize_opt_string(job.cwd);
-        job.env = job
-            .env
-            .into_iter()
-            .filter_map(|(k, v)| {
-                let key = k.trim().to_string();
-                if key.is_empty() {
-                    None
-                } else {
-                    Some((key, v))
-                }
-            })
-            .collect();
-        if job.args.is_null() {
-            job.args = json!({});
-        }
-        match job.target {
-            ScheduledJobTarget::Bash => {
-                job.code = None;
-                job.runtime = None;
-                job.tool_name = None;
-            }
-            ScheduledJobTarget::Ts => {
-                job.command = None;
-                job.tool_name = None;
-                if job.runtime.is_none() {
-                    job.runtime = Some(TsRuntime::Sandbox);
-                }
-            }
-            ScheduledJobTarget::Tool => {
-                job.command = None;
-                job.script = None;
-                job.code = None;
-                job.runtime = None;
-                job.cwd = None;
-                job.env.clear();
-            }
-        }
-        job
-    }
-
-    pub async fn upsert_scheduled_job(
-        &self,
-        workspace_id: &str,
-        original_id: Option<&str>,
-        job: ScheduledJobConfig,
-    ) -> Result<ScheduledJobsOverview, String> {
-        let normalized = Self::normalize_scheduled_job(job);
-        let rt = self.ensure_runtime(workspace_id).await?;
-        let mut next_file = rt.schedules_file.clone();
-        match original_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(orig) => {
-                let Some(idx) = next_file.jobs.iter().position(|j| j.id == orig) else {
-                    return Err(format!("scheduled job `{orig}` not found"));
-                };
-                next_file.jobs[idx] = normalized;
-            }
-            None => next_file.jobs.push(normalized),
-        }
-        let yaml = serialize_schedules_yaml(&next_file).map_err(|e| e.to_string())?;
-        self.save_schedules_yaml(workspace_id, &yaml).await
-    }
-
-    pub async fn delete_scheduled_job(
-        &self,
-        workspace_id: &str,
-        job_id: &str,
-    ) -> Result<ScheduledJobsOverview, String> {
-        let rt = self.ensure_runtime(workspace_id).await?;
-        let mut next_file = rt.schedules_file.clone();
-        let before = next_file.jobs.len();
-        next_file.jobs.retain(|j| j.id != job_id);
-        if next_file.jobs.len() == before {
-            return Err(format!("scheduled job `{job_id}` not found"));
-        }
-        let yaml = serialize_schedules_yaml(&next_file).map_err(|e| e.to_string())?;
-        self.save_schedules_yaml(workspace_id, &yaml).await
-    }
-
-    pub async fn toggle_scheduled_job(
-        &self,
-        workspace_id: &str,
-        job_id: &str,
-        enabled: bool,
-    ) -> Result<ScheduledJobsOverview, String> {
-        let rt = self.ensure_runtime(workspace_id).await?;
-        let mut next_file = rt.schedules_file.clone();
-        let Some(job) = next_file.jobs.iter_mut().find(|j| j.id == job_id) else {
-            return Err(format!("scheduled job `{job_id}` not found"));
-        };
-        job.enabled = enabled;
-        if let WorkflowScheduleInput::Detailed(ref mut spec) = job.schedule {
-            spec.enabled = enabled;
-        }
-        let yaml = serialize_schedules_yaml(&next_file).map_err(|e| e.to_string())?;
-        self.save_schedules_yaml(workspace_id, &yaml).await
     }
 
     fn normalize_managed_service(mut svc: ManagedServiceConfig) -> ManagedServiceConfig {
@@ -2275,7 +2092,7 @@ impl DaemonState {
         workspace_id: &str,
         original_id: Option<&str>,
         service: ManagedServiceConfig,
-    ) -> Result<ScheduledJobsOverview, String> {
+    ) -> Result<ManagedServicesOverview, String> {
         let normalized = Self::normalize_managed_service(service);
         let rt = self.ensure_runtime(workspace_id).await?;
         let mut next_file = rt.schedules_file.clone();
@@ -2296,7 +2113,7 @@ impl DaemonState {
         &self,
         workspace_id: &str,
         service_id: &str,
-    ) -> Result<ScheduledJobsOverview, String> {
+    ) -> Result<ManagedServicesOverview, String> {
         let rt = self.ensure_runtime(workspace_id).await?;
         let mut next_file = rt.schedules_file.clone();
         let before = next_file.services.len();
@@ -2313,7 +2130,7 @@ impl DaemonState {
         workspace_id: &str,
         service_id: &str,
         enabled: bool,
-    ) -> Result<ScheduledJobsOverview, String> {
+    ) -> Result<ManagedServicesOverview, String> {
         let rt = self.ensure_runtime(workspace_id).await?;
         let mut next_file = rt.schedules_file.clone();
         let Some(svc) = next_file.services.iter_mut().find(|s| s.id == service_id) else {
@@ -2379,252 +2196,6 @@ impl DaemonState {
         Ok(status)
     }
 
-    pub async fn start_scheduled_job_run(
-        self: &Arc<Self>,
-        workspace_id: &str,
-        job_id: &str,
-        source: &str,
-    ) -> Result<RunRecord, String> {
-        let rt = self.ensure_runtime(workspace_id).await?;
-        let job = rt
-            .schedules_file
-            .jobs
-            .iter()
-            .find(|j| j.id == job_id)
-            .cloned()
-            .ok_or_else(|| format!("scheduled job `{job_id}` not found"))?;
-
-        let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
-        let session_id = format!(
-            "sess_{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..12]
-        );
-        let run_wf_name = format!("job:{}", job.id);
-        let started_at = Utc::now().to_rfc3339();
-        let input_raw = match job.target {
-            ScheduledJobTarget::Bash => json!({
-                "target": "bash",
-                "command": job.command,
-                "script": job.script,
-                "cwd": job.cwd,
-            }),
-            ScheduledJobTarget::Ts => json!({
-                "target": "ts",
-                "runtime": job.runtime.unwrap_or_default().as_str(),
-                "script": job.script,
-                "args": job.args,
-            }),
-            ScheduledJobTarget::Tool => json!({
-                "target": "tool",
-                "tool_name": job.tool_name,
-                "args": job.args,
-            }),
-        };
-        let redacted_input = rt.redactor.redact_json(&input_raw);
-
-        let initial_preview = RunRecord {
-            trace_id: trace_id.clone(),
-            session_id: session_id.clone(),
-            workspace_id: rt.workspace.id.clone(),
-            workspace_name: rt.workspace.name.clone(),
-            workflow_name: run_wf_name,
-            source: source.to_string(),
-            origin: RunOrigin::from_source(source),
-            parent_trace_id: None,
-            status: RunStatus::Running,
-            input_json: redacted_input.clone(),
-            final_output: None,
-            error: None,
-            total_tokens: TokenUsage::default(),
-            latency_ms: 0,
-            started_at: started_at.clone(),
-            finished_at: None,
-        };
-
-        self.store.insert_run(&initial_preview).await?;
-        let _ = self.events_tx.send(RunEvent::RunStarted {
-            run: initial_preview.clone(),
-        });
-
-        let cancel_token = CancellationToken::new();
-        {
-            let mut guard = self.running_cancels.write().await;
-            guard.insert(trace_id.clone(), cancel_token.clone());
-        }
-
-        self.active_runs.fetch_add(1, Ordering::Relaxed);
-        let state_c = self.clone();
-        let ws_dir = PathBuf::from(&rt.workspace.path);
-        let mut run_record = initial_preview.clone();
-        let trace_id_c = trace_id.clone();
-
-        tokio::spawn(async move {
-            let step_type = match job.target {
-                ScheduledJobTarget::Bash => "bash",
-                ScheduledJobTarget::Ts => "ts",
-                ScheduledJobTarget::Tool => "tool",
-            };
-            let step_started_at = Utc::now().to_rfc3339();
-            let input_summary = rt.redactor.redact_str(
-                &serde_json::to_string(&redacted_input).unwrap_or_else(|_| "{}".to_string()),
-            );
-
-            let mut step = StepExecutionRecord {
-                id: 0,
-                trace_id: trace_id_c.clone(),
-                step_index: 0,
-                step_id: job.id.clone(),
-                step_type: step_type.to_string(),
-                status: RunStatus::Running,
-                model: None,
-                input_summary,
-                output_text: String::new(),
-                output_json: None,
-                tool_calls: Vec::new(),
-                branch_decision: None,
-                token_usage: TokenUsage::default(),
-                reasoning_text: None,
-                attempts: 1,
-                latency_ms: 0,
-                error: None,
-                started_at: step_started_at,
-                finished_at: None,
-                parallel_group: None,
-            };
-            if let Ok(row_id) = state_c.store.insert_step(&step).await {
-                step.id = row_id;
-            }
-            let _ = state_c.events_tx.send(RunEvent::StepStarted {
-                trace_id: trace_id_c.clone(),
-                session_id: session_id.clone(),
-                step_id: step.step_id.clone(),
-                step_type: step.step_type.clone(),
-                step_index: 0,
-            });
-
-            let exec_start = Instant::now();
-            let outcome = match job.target {
-                ScheduledJobTarget::Bash => {
-                    execute_scheduled_bash_script(
-                        &job.id,
-                        job.command.as_deref(),
-                        job.script.as_deref(),
-                        job.cwd.as_deref(),
-                        &job.env,
-                        job.timeout_ms,
-                        job.max_output_chars,
-                        &ws_dir,
-                        &rt.resolver,
-                        &rt.redactor,
-                        Some(&cancel_token),
-                    )
-                    .await
-                }
-                ScheduledJobTarget::Ts => {
-                    let args = if job.args.is_object() {
-                        job.args.clone()
-                    } else {
-                        json!({})
-                    };
-                    let synth = ToolConfig {
-                        name: job.id.clone(),
-                        display_name: job.name.clone(),
-                        tool_type: ToolType::Ts,
-                        description: job.description.clone().unwrap_or_default(),
-                        command: None,
-                        args: Vec::new(),
-                        cwd: job.cwd.clone(),
-                        runtime: Some(job.runtime.unwrap_or_default()),
-                        script: job.script.clone(),
-                        code: job.code.clone(),
-                        env: job.env.clone(),
-                        url: None,
-                        method: None,
-                        headers: BTreeMap::new(),
-                        body: None,
-                        timeout_ms: job.timeout_ms,
-                        max_output_chars: job.max_output_chars,
-                        require_approval: false,
-                        parameters: Some(json!({
-                            "type": "object",
-                            "additionalProperties": true
-                        })),
-                        output_schema: None,
-                        source_file: None,
-                    };
-                    tokio::select! {
-                        _ = cancel_token.cancelled() => {
-                            ToolExecOutcome::Error(format!("scheduled job `{}` was cancelled", job.id))
-                        }
-                        res = execute_ts_tool(&synth, &args, &ws_dir, &rt.resolver, &rt.redactor) => res,
-                    }
-                }
-                ScheduledJobTarget::Tool => {
-                    let tool_name = job.tool_name.as_deref().unwrap_or("");
-                    let args = if job.args.is_object() {
-                        job.args.clone()
-                    } else {
-                        json!({})
-                    };
-                    tokio::select! {
-                        _ = cancel_token.cancelled() => {
-                            ToolExecOutcome::Error(format!("scheduled job `{}` was cancelled", job.id))
-                        }
-                        res = rt.registry.execute(tool_name, &args, &rt.resolver, &rt.redactor) => res,
-                    }
-                }
-            };
-
-            let elapsed_ms = exec_start.elapsed().as_millis() as u64;
-            let finished_at = Utc::now().to_rfc3339();
-            step.latency_ms = elapsed_ms;
-            step.finished_at = Some(finished_at.clone());
-            run_record.latency_ms = elapsed_ms;
-            run_record.finished_at = Some(finished_at);
-
-            if cancel_token.is_cancelled() {
-                let msg = "Cancelled by user".to_string();
-                step.status = RunStatus::Cancelled;
-                step.output_text = msg.clone();
-                step.error = Some(msg.clone());
-                run_record.status = RunStatus::Cancelled;
-                run_record.error = Some(msg);
-            } else {
-                match outcome {
-                    ToolExecOutcome::Success(text) => {
-                        step.status = RunStatus::Completed;
-                        step.output_json = serde_json::from_str::<Value>(&text).ok();
-                        step.output_text = text.clone();
-                        run_record.status = RunStatus::Completed;
-                        run_record.final_output = Some(text);
-                    }
-                    ToolExecOutcome::Error(err) | ToolExecOutcome::ValidationError(err) => {
-                        step.status = RunStatus::Failed;
-                        step.output_text = err.clone();
-                        step.error = Some(err.clone());
-                        run_record.status = RunStatus::Failed;
-                        run_record.error = Some(err);
-                    }
-                }
-            }
-
-            let _ = state_c.store.finish_step(&step).await;
-            let _ = state_c.events_tx.send(RunEvent::StepFinished {
-                trace_id: trace_id_c.clone(),
-                session_id: session_id.clone(),
-                step,
-            });
-            let _ = state_c.store.finish_run(&run_record).await;
-            let _ = state_c.events_tx.send(RunEvent::RunFinished { run: run_record });
-
-            state_c.active_runs.fetch_sub(1, Ordering::Relaxed);
-            let mut guard = state_c.running_cancels.write().await;
-            guard.remove(&trace_id_c);
-        });
-
-        Ok(initial_preview)
-    }
-
     fn parse_last_fire_local(
         last_fire_ts: Option<&String>,
         last_run_at: Option<&String>,
@@ -2633,16 +2204,6 @@ impl DaemonState {
             .or(last_run_at)
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&Local))
-    }
-
-    fn job_target_label(job: &ScheduledJobConfig) -> String {
-        match job.target {
-            ScheduledJobTarget::Bash => "bash".to_string(),
-            ScheduledJobTarget::Ts => format!("ts:{}", job.runtime.unwrap_or_default().as_str()),
-            ScheduledJobTarget::Tool => {
-                format!("tool:{}", job.tool_name.as_deref().unwrap_or("unknown"))
-            }
-        }
     }
 
     pub async fn list_schedules(
@@ -2685,7 +2246,7 @@ impl DaemonState {
                         let key = (ws.id.clone(), format!("wf:{}", parsed.name));
                         let latest = self
                             .store
-                            .latest_scheduled_run(&ws.id, &parsed.name)
+                            .latest_run_for_workflow(&ws.id, &parsed.name)
                             .await?;
                         let mem_ts = last_fire_map.get(&key);
                         let (last_trace_id, last_run_at, last_run_status) = match latest {
@@ -2748,102 +2309,9 @@ impl DaemonState {
                     }
                 }
             }
-
-            if let Ok(rt) = self.ensure_runtime(&ws.id).await {
-                for job in &rt.schedules_file.jobs {
-                    let parsed_sched = parse_schedule(&job.schedule).ok().map(|mut s| {
-                        s.enabled = job.enabled;
-                        s
-                    });
-                    let key = (ws.id.clone(), format!("job:{}", job.id));
-                    let run_wf_name = format!("job:{}", job.id);
-                    let latest = self
-                        .store
-                        .latest_run_for_workflow(&ws.id, &run_wf_name)
-                        .await?;
-                    let mem_ts = last_fire_map.get(&key);
-                    let (last_trace_id, last_run_at, last_run_status) = match latest {
-                        Some((tid, ts, st)) => (Some(tid), Some(ts), Some(st)),
-                        None => (None, mem_ts.cloned(), None),
-                    };
-                    let last_fire_local = Self::parse_last_fire_local(mem_ts, last_run_at.as_ref());
-                    let (
-                        expression,
-                        rules,
-                        active_rule_index,
-                        active_rule_label,
-                        in_silent_window,
-                        upcoming_runs,
-                        next_run_at,
-                    ) = match parsed_sched.as_ref() {
-                        Some(s) => {
-                            let eval = evaluate_schedule_at(s, &now_local);
-                            let upcoming = if s.enabled {
-                                preview_next_fires_with_last_fire(
-                                    s,
-                                    &now_local,
-                                    last_fire_local.as_ref(),
-                                    5,
-                                )
-                            } else {
-                                Vec::new()
-                            };
-                            let next_at = upcoming.first().map(|f| f.fire_at.clone());
-                            (
-                                s.expression.clone(),
-                                s.rules.clone(),
-                                eval.rule_index,
-                                eval.rule_label,
-                                eval.in_silent_window,
-                                upcoming,
-                                next_at,
-                            )
-                        }
-                        None => (
-                            String::new(),
-                            Vec::new(),
-                            None,
-                            None,
-                            false,
-                            Vec::new(),
-                            None,
-                        ),
-                    };
-
-                    items.push(ScheduleStatusItem {
-                        kind: ScheduleItemKind::Job,
-                        item_id: job.id.clone(),
-                        display_name: job.name.clone().unwrap_or_else(|| job.id.clone()),
-                        description: job.description.clone(),
-                        target_label: Self::job_target_label(job),
-                        workspace_id: ws.id.clone(),
-                        workspace_name: ws.name.clone(),
-                        workflow_name: run_wf_name,
-                        expression,
-                        enabled: job.enabled,
-                        last_run_at,
-                        last_run_status,
-                        last_trace_id,
-                        next_run_at,
-                        rules,
-                        active_rule_index,
-                        active_rule_label,
-                        in_silent_window,
-                        upcoming_runs,
-                        token_budget_status: None,
-                        default_input: None,
-                        last_skip_reason: None,
-                    });
-                }
-            }
         }
 
-        items.sort_by(|a, b| {
-            let ka = if a.kind == ScheduleItemKind::Job { 0 } else { 1 };
-            let kb = if b.kind == ScheduleItemKind::Job { 0 } else { 1 };
-            ka.cmp(&kb)
-                .then_with(|| a.display_name.cmp(&b.display_name))
-        });
+        items.sort_by(|a, b| a.display_name.cmp(&b.display_name));
         Ok(items)
     }
 

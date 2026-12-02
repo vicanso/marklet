@@ -7451,3 +7451,136 @@ ok
     );
     assert_eq!(redactor.redact_str("token=s3cr3t-v1"), "token=[REDACTED]");
 }
+
+#[test]
+fn phase3_scheduled_jobs_deprecation_and_idempotent_migration() {
+    use marklet_core::config::schedules::{
+        check_deprecated_scheduled_jobs, load_schedules_file, migrate_scheduled_jobs,
+    };
+    use marklet_core::config::tools::load_tools_file;
+    use marklet_core::config::workflow::{
+        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
+        WorkflowValidationOptions,
+    };
+
+    let ws = TempDir::new().unwrap();
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::create_dir_all(ws.path().join("workflows")).unwrap();
+    std::fs::write(
+        ws.path().join("config/tools.yaml"),
+        r#"tools:
+  - name: query_order_db
+    type: bash
+    description: Lookup order
+    command: "/bin/sh"
+    args: ["-c", "echo order:{{order_id}}"]
+"#,
+    )
+    .unwrap();
+    let legacy_schedules = r#"jobs:
+  - id: nightly_echo
+    name: Nightly Echo
+    schedule: every 5m
+    enabled: true
+    allow_overlap: true
+    target: bash
+    command: "echo hi:$DEMO_ENV"
+    env:
+      DEMO_ENV: "${DEMO_SECRET}"
+  - id: sandbox_calc
+    schedule: "*/10 * * * *"
+    enabled: true
+    target: ts
+    runtime: sandbox
+    code: "export default (i) => ({ n: (i.mult ?? 1) * 21 });"
+    args:
+      mult: 2
+  - id: poll_order
+    schedule: "0 9 * * *"
+    enabled: false
+    target: tool
+    tool_name: query_order_db
+    args:
+      order_id: ORD-2026001
+services:
+  - id: dev_tunnel
+    enabled: false
+    command: "sleep 60"
+"#;
+    std::fs::write(ws.path().join("config/schedules.yaml"), legacy_schedules).unwrap();
+
+    // 1. Offline static check emits DEPRECATED_SCHEDULED_JOBS warning before migration
+    let dep_diag = check_deprecated_scheduled_jobs(ws.path())
+        .expect("expected DEPRECATED_SCHEDULED_JOBS warning");
+    assert_eq!(dep_diag.code, "DEPRECATED_SCHEDULED_JOBS");
+    assert_eq!(dep_diag.severity, DiagnosticSeverity::Warning);
+
+    // 2. Auto-migrate
+    let report = migrate_scheduled_jobs(ws.path()).unwrap();
+    assert!(!report.skipped_empty);
+    assert_eq!(report.migrated_jobs, vec!["nightly_echo", "sandbox_calc", "poll_order"]);
+    assert_eq!(report.backup_path.as_deref(), Some("config/schedules.yaml.bak"));
+    assert_eq!(
+        report.updated_tools_file.as_deref(),
+        Some("config/tools/migrated-jobs.yaml")
+    );
+    assert!(check_deprecated_scheduled_jobs(ws.path()).is_none());
+
+    // Backup holds exact original file
+    let bak_content = std::fs::read_to_string(ws.path().join("config/schedules.yaml.bak")).unwrap();
+    assert_eq!(bak_content, legacy_schedules);
+
+    // schedules.yaml clears jobs and keeps services intact
+    let post_sched = load_schedules_file(ws.path()).unwrap();
+    assert!(post_sched.jobs.is_empty());
+    assert_eq!(post_sched.services.len(), 1);
+    assert_eq!(post_sched.services[0].id, "dev_tunnel");
+
+    // Generated workflows validate cleanly with migrated tools loaded
+    let tools_file = load_tools_file(ws.path()).unwrap();
+    let reg_tools: HashSet<String> = tools_file.tools.iter().map(|t| t.name.clone()).collect();
+    assert!(reg_tools.contains("job_nightly_echo"));
+    assert!(reg_tools.contains("job_sandbox_calc"));
+
+    for wf_file in [
+        "workflows/job_nightly_echo.md",
+        "workflows/job_sandbox_calc.md",
+        "workflows/job_poll_order.md",
+    ] {
+        let raw = std::fs::read_to_string(ws.path().join(wf_file)).unwrap();
+        let parsed = parse_workflow_markdown(&raw).unwrap_or_else(|d| panic!("{wf_file}: {d:?}"));
+        let diags = validate_workflow_with_options(
+            &parsed,
+            &WorkflowValidationOptions {
+                registered_tools: Some(&reg_tools),
+                workspace_dir: Some(ws.path()),
+                ..WorkflowValidationOptions::default()
+            },
+        );
+        let errs: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(errs.is_empty(), "{wf_file} errors: {errs:?}");
+    }
+
+    let echo_md = std::fs::read_to_string(ws.path().join("workflows/job_nightly_echo.md")).unwrap();
+    assert!(
+        echo_md.contains("# Note: allow_overlap was enabled on legacy job; workflow schedules skip overlapping runs."),
+        "{echo_md}"
+    );
+    let poll_parsed = parse_workflow_markdown(
+        &std::fs::read_to_string(ws.path().join("workflows/job_poll_order.md")).unwrap(),
+    )
+    .unwrap();
+    assert!(!poll_parsed.schedule.unwrap().enabled);
+
+    // 3. Second migration run is an idempotent no-op and preserves .bak
+    std::fs::write(ws.path().join("config/schedules.yaml.bak"), "# sentinel\n").unwrap();
+    let report2 = migrate_scheduled_jobs(ws.path()).unwrap();
+    assert!(report2.skipped_empty);
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("config/schedules.yaml.bak")).unwrap(),
+        "# sentinel\n"
+    );
+}

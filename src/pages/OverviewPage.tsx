@@ -1027,8 +1027,6 @@ export function OverviewPage() {
                               const tid = sched().last_trace_id;
                               if (tid) {
                                 void openRunDetail(tid);
-                              } else if (sched().kind === "job") {
-                                selectSection("schedules");
                               } else {
                                 void openWorkflowEditor(sched().workflow_name);
                               }
@@ -1062,9 +1060,6 @@ export function OverviewPage() {
                                 <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
                                   {sched().display_name ?? sched().workflow_name}
                                 </Text>
-                                <If when={sched().kind === "job" && Boolean(sched().target_label)}>
-                                  <Badge size="sm" variant="neutral" label={sched().target_label!} />
-                                </If>
                                 <Badge size="sm" variant="neutral" label={sched().expression} />
                                 <If when={sched().enabled && Boolean(sched().in_silent_window)}>
                                   <Badge

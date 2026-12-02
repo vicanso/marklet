@@ -4,8 +4,14 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::config::schedule::{parse_schedule, WorkflowScheduleInput};
-use crate::config::tools::TsRuntime;
+use crate::config::schedule::{
+    parse_schedule, ScheduleKind, WorkflowScheduleInput, WorkflowScheduleSpec,
+};
+use crate::config::tools::{
+    load_single_tools_file, serialize_tools_yaml, write_single_tools_file, ToolConfig, ToolType,
+    TsRuntime,
+};
+use crate::config::workflow::{DiagnosticSeverity, WorkflowDiagnostic};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -287,6 +293,317 @@ pub fn validate_schedules_file(file: &SchedulesYamlFile) -> Result<(), Schedules
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledJobsMigrationReport {
+    pub migrated_jobs: Vec<String>,
+    pub created_workflows: Vec<String>,
+    pub updated_tools_file: Option<String>,
+    pub backup_path: Option<String>,
+    pub skipped_empty: bool,
+}
+
+fn job_schedule_to_workflow_spec(
+    input: &WorkflowScheduleInput,
+    enabled: bool,
+) -> WorkflowScheduleSpec {
+    match input {
+        WorkflowScheduleInput::Shorthand(expr) => {
+            let trimmed = expr.trim();
+            let kind = parse_schedule(input)
+                .map(|n| n.kind)
+                .unwrap_or_else(|_| ScheduleKind::Cron(trimmed.to_string()));
+            match kind {
+                ScheduleKind::IntervalSecs(_) => WorkflowScheduleSpec {
+                    cron: None,
+                    every: Some(
+                        trimmed
+                            .strip_prefix("every ")
+                            .or_else(|| trimmed.strip_prefix("EVERY "))
+                            .unwrap_or(trimmed)
+                            .trim()
+                            .to_string(),
+                    ),
+                    enabled,
+                    input: Value::Null,
+                    rules: None,
+                },
+                ScheduleKind::Cron(_) => WorkflowScheduleSpec {
+                    cron: Some(trimmed.to_string()),
+                    every: None,
+                    enabled,
+                    input: Value::Null,
+                    rules: None,
+                },
+            }
+        }
+        WorkflowScheduleInput::Detailed(spec) => {
+            let mut out = spec.clone();
+            out.enabled = enabled && spec.enabled;
+            out
+        }
+    }
+}
+
+fn upsert_migrated_tool(tools: &mut Vec<ToolConfig>, tool: ToolConfig) {
+    if let Some(existing) = tools.iter_mut().find(|t| t.name == tool.name) {
+        *existing = tool;
+    } else {
+        tools.push(tool);
+    }
+}
+
+fn serialize_migrated_workflow_md(
+    wf_name: &str,
+    description: Option<&str>,
+    tool_name: &str,
+    args: &Value,
+    schedule: &WorkflowScheduleSpec,
+    allow_overlap: bool,
+) -> Result<String, String> {
+    #[derive(Serialize)]
+    struct Header<'a> {
+        name: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<&'a str>,
+    }
+
+    #[derive(Serialize)]
+    struct SchedBlock<'a> {
+        schedule: &'a WorkflowScheduleSpec,
+    }
+
+    #[derive(Serialize)]
+    struct StepItem<'a> {
+        id: &'a str,
+        #[serde(rename = "type")]
+        step_type: &'a str,
+        tool: &'a str,
+        #[serde(skip_serializing_if = "is_empty_object")]
+        args: &'a Value,
+        terminal: bool,
+    }
+
+    #[derive(Serialize)]
+    struct StepsBlock<'a> {
+        steps: Vec<StepItem<'a>>,
+    }
+
+    let hdr = serde_yaml::to_string(&Header {
+        name: wf_name,
+        description,
+    })
+    .map_err(|e| e.to_string())?;
+    let sched_yaml = serde_yaml::to_string(&SchedBlock { schedule }).map_err(|e| e.to_string())?;
+    let steps_yaml = serde_yaml::to_string(&StepsBlock {
+        steps: vec![StepItem {
+            id: "run",
+            step_type: "tool",
+            tool: tool_name,
+            args,
+            terminal: true,
+        }],
+    })
+    .map_err(|e| e.to_string())?;
+
+    let mut out = String::from("---\n");
+    out.push_str(hdr.trim_start_matches("---\n").trim_end());
+    out.push('\n');
+    if allow_overlap {
+        out.push_str("# Note: allow_overlap was enabled on legacy job; workflow schedules skip overlapping runs.\n");
+    }
+    out.push_str(sched_yaml.trim_start_matches("---\n").trim_end());
+    out.push('\n');
+    out.push_str(steps_yaml.trim_start_matches("---\n").trim_end());
+    out.push_str("\n---\n");
+    Ok(out)
+}
+
+/// Automatically migrates legacy `jobs:` from `config/schedules.yaml` into Workflows + `config/tools/migrated-jobs.yaml`.
+/// Idempotent: returns `skipped_empty: true` without touching disk once `jobs:` is absent or empty.
+pub fn migrate_scheduled_jobs(workspace_dir: &Path) -> Result<ScheduledJobsMigrationReport, String> {
+    let sched_path = workspace_dir.join("config").join("schedules.yaml");
+    if !sched_path.exists() {
+        return Ok(ScheduledJobsMigrationReport {
+            skipped_empty: true,
+            ..Default::default()
+        });
+    }
+    let raw = std::fs::read_to_string(&sched_path).map_err(|e| e.to_string())?;
+    let parsed = parse_schedules_yaml(&raw, &sched_path.display().to_string())
+        .map_err(|e| e.to_string())?;
+    if parsed.jobs.is_empty() {
+        return Ok(ScheduledJobsMigrationReport {
+            skipped_empty: true,
+            ..Default::default()
+        });
+    }
+
+    let bak_path = workspace_dir.join("config").join("schedules.yaml.bak");
+    if !bak_path.exists() {
+        std::fs::write(&bak_path, &raw).map_err(|e| e.to_string())?;
+    }
+
+    const MIGRATED_TOOLS_REL: &str = "config/tools/migrated-jobs.yaml";
+    let mut migrated_tools =
+        load_single_tools_file(workspace_dir, MIGRATED_TOOLS_REL).map_err(|e| e.to_string())?;
+    let mut tools_dirty = false;
+
+    let wf_dir = workspace_dir.join("workflows");
+    std::fs::create_dir_all(&wf_dir).map_err(|e| e.to_string())?;
+
+    let mut report = ScheduledJobsMigrationReport {
+        backup_path: Some("config/schedules.yaml.bak".to_string()),
+        ..Default::default()
+    };
+
+    for job in &parsed.jobs {
+        let job_id = job.id.trim();
+        let wf_name = format!("job_{job_id}");
+        let step_tool_name = match job.target {
+            ScheduledJobTarget::Tool => job.tool_name.clone().unwrap_or_default(),
+            ScheduledJobTarget::Bash => {
+                let (cmd, args) = if let Some(cmd_str) =
+                    job.command.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    ("/bin/sh".to_string(), vec!["-c".to_string(), cmd_str.to_string()])
+                } else {
+                    (
+                        "/bin/sh".to_string(),
+                        vec![job.script.as_deref().unwrap_or("").trim().to_string()],
+                    )
+                };
+                upsert_migrated_tool(
+                    &mut migrated_tools.tools,
+                    ToolConfig {
+                        name: wf_name.clone(),
+                        display_name: job.name.clone(),
+                        tool_type: ToolType::Bash,
+                        description: job
+                            .description
+                            .clone()
+                            .unwrap_or_else(|| format!("Migrated bash job `{job_id}`")),
+                        command: Some(cmd),
+                        args,
+                        cwd: job.cwd.clone(),
+                        runtime: None,
+                        script: None,
+                        code: None,
+                        env: job.env.clone(),
+                        url: None,
+                        method: None,
+                        headers: BTreeMap::new(),
+                        body: None,
+                        timeout_ms: job.timeout_ms,
+                        max_output_chars: job.max_output_chars,
+                        require_approval: false,
+                        parameters: None,
+                        output_schema: None,
+                        source_file: None,
+                    },
+                );
+                tools_dirty = true;
+                wf_name.clone()
+            }
+            ScheduledJobTarget::Ts => {
+                upsert_migrated_tool(
+                    &mut migrated_tools.tools,
+                    ToolConfig {
+                        name: wf_name.clone(),
+                        display_name: job.name.clone(),
+                        tool_type: ToolType::Ts,
+                        description: job
+                            .description
+                            .clone()
+                            .unwrap_or_else(|| format!("Migrated TypeScript job `{job_id}`")),
+                        command: None,
+                        args: Vec::new(),
+                        cwd: job.cwd.clone(),
+                        runtime: Some(job.runtime.unwrap_or_default()),
+                        script: job.script.clone(),
+                        code: job.code.clone(),
+                        env: job.env.clone(),
+                        url: None,
+                        method: None,
+                        headers: BTreeMap::new(),
+                        body: None,
+                        timeout_ms: job.timeout_ms,
+                        max_output_chars: job.max_output_chars,
+                        require_approval: false,
+                        parameters: None,
+                        output_schema: None,
+                        source_file: None,
+                    },
+                );
+                tools_dirty = true;
+                wf_name.clone()
+            }
+        };
+
+        let sched_spec = job_schedule_to_workflow_spec(&job.schedule, job.enabled);
+        let desc = job
+            .description
+            .as_deref()
+            .or(job.name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let wf_md = serialize_migrated_workflow_md(
+            &wf_name,
+            desc,
+            &step_tool_name,
+            &job.args,
+            &sched_spec,
+            job.allow_overlap,
+        )?;
+        let wf_rel = format!("workflows/{wf_name}.md");
+        std::fs::write(workspace_dir.join(&wf_rel), wf_md).map_err(|e| e.to_string())?;
+        report.migrated_jobs.push(job_id.to_string());
+        report.created_workflows.push(wf_rel);
+    }
+
+    if tools_dirty {
+        let tools_yaml = serialize_tools_yaml(&migrated_tools).map_err(|e| e.to_string())?;
+        write_single_tools_file(workspace_dir, MIGRATED_TOOLS_REL, &tools_yaml)
+            .map_err(|e| e.to_string())?;
+        report.updated_tools_file = Some(MIGRATED_TOOLS_REL.to_string());
+    }
+
+    let next_sched = SchedulesYamlFile {
+        jobs: Vec::new(),
+        services: parsed.services,
+    };
+    let next_yaml = if next_sched.services.is_empty() {
+        "services: []\n".to_string()
+    } else {
+        serialize_schedules_yaml(&next_sched).map_err(|e| e.to_string())?
+    };
+    std::fs::write(&sched_path, next_yaml).map_err(|e| e.to_string())?;
+
+    Ok(report)
+}
+
+/// Emits warning `DEPRECATED_SCHEDULED_JOBS` when `config/schedules.yaml` still contains unmigrated `jobs:`.
+pub fn check_deprecated_scheduled_jobs(workspace_dir: &Path) -> Option<WorkflowDiagnostic> {
+    let sched_path = workspace_dir.join("config").join("schedules.yaml");
+    if !sched_path.exists() {
+        return None;
+    }
+    let Ok(parsed) = load_schedules_file(workspace_dir) else {
+        return None;
+    };
+    if parsed.jobs.is_empty() {
+        return None;
+    }
+    Some(WorkflowDiagnostic {
+        line: 0,
+        column: 0,
+        end_line: 0,
+        end_column: 0,
+        severity: DiagnosticSeverity::Warning,
+        code: "DEPRECATED_SCHEDULED_JOBS".to_string(),
+        message: "`jobs` in config/schedules.yaml is deprecated; load workspace or run `marklet migrate-jobs` to convert jobs into Workflows".to_string(),
+    })
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
@@ -181,9 +181,13 @@ pub async fn execute_bash_tool(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    // Explicitly sanitize sensitive inherited env if needed; keep PATH and standard vars
-    let extra_env: HashMap<String, String> = HashMap::new();
-    let _ = extra_env;
+    for (k, v) in &config.env {
+        let resolved_val = match resolver.resolve_template(v, redactor) {
+            Ok(val) => val,
+            Err(e) => return ToolExecOutcome::Error(e.to_string()),
+        };
+        cmd.env(k, resolved_val);
+    }
 
     let timeout_dur = Duration::from_millis(config.timeout_ms.max(100));
     let output_res = tokio::time::timeout(timeout_dur, cmd.output()).await;

@@ -7,17 +7,14 @@ import { getEditorFontSize } from "../lib/preferences";
 import { formatUpcoming, since } from "../lib/time";
 import {
   deleteManagedService,
-  deleteScheduledJob,
   getActiveWorkspaceId,
   getManagedServices,
-  getScheduledJobs,
   getSchedulesYamlDraft,
   getScheduleStatuses,
   getServiceStatuses,
   isSidebarOpen,
   openRunDetail,
   openWorkflowEditor,
-  refreshScheduledJobs,
   refreshSchedules,
   refreshServices,
   restartManagedService,
@@ -28,16 +25,12 @@ import {
   startWorkflowRun,
   stopManagedService,
   toggleManagedService,
-  toggleScheduledJob,
   toggleWorkflowSchedule,
-  triggerScheduledJob,
 } from "../store/appStore";
 import type {
   ManagedServiceConfig,
   ManagedServiceStatus,
   RunStatus,
-  ScheduledJobConfig,
-  ScheduleInputSpec,
   ScheduleStatusItem,
   ServiceRestartPolicy,
   ServiceRunState,
@@ -118,32 +111,6 @@ function statusLabel(status?: RunStatus | null): string {
   }
 }
 
-function jobTargetLabel(job: ScheduledJobConfig): string {
-  if (job.target === "bash") return "bash";
-  if (job.target === "ts") return `ts:${job.runtime ?? "sandbox"}`;
-  return `tool:${job.tool_name ?? "unknown"}`;
-}
-
-function jobPreview(job: ScheduledJobConfig): string {
-  if (job.target === "bash") {
-    if (job.script?.trim()) return `script: ${job.script.trim()}`;
-    const firstLine = (job.command ?? "")
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find(Boolean);
-    return firstLine ?? "";
-  }
-  if (job.target === "ts") {
-    if (job.script?.trim()) return `script: ${job.script.trim()}`;
-    const firstLine = (job.code ?? "")
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find(Boolean);
-    return firstLine ?? "";
-  }
-  return `${job.tool_name ?? ""}(${JSON.stringify(job.args ?? {})})`;
-}
-
 function serviceIndicatorStatus(state?: ServiceRunState): IndicatorStatus {
   switch (state) {
     case "running":
@@ -210,28 +177,10 @@ function servicePreview(svc: ManagedServiceConfig): string {
   return firstLine ?? "";
 }
 
-function formatJobScheduleSummary(spec: ScheduleInputSpec, statusExpr?: string): string {
-  if (statusExpr && statusExpr.trim()) return statusExpr.trim();
-  if (typeof spec === "string") return spec;
-  if (spec.rules && spec.rules.length > 0) {
-    const first = spec.rules[0];
-    const parts: string[] = [];
-    if (first.days && first.days.length > 0) parts.push(first.days.join(","));
-    if (first.window) parts.push(first.window);
-    const cadence = first.every ? `every ${first.every.replace(/^every\s+/i, "")}` : (first.cron ?? "");
-    if (cadence) parts.push(cadence);
-    const base = parts.join(" ");
-    return spec.rules.length > 1 ? `${base}; +${spec.rules.length - 1}` : base;
-  }
-  if (spec.every) return `every ${spec.every.replace(/^every\s+/i, "")}`;
-  return spec.cron ?? "";
-}
-
 export function SchedulesPage() {
   const tab = signal<"tasks" | "yaml">("tasks");
-  const filter = signal<"all" | "services" | "jobs" | "workflows">("all");
+  const filter = signal<"all" | "services" | "workflows">("all");
   const dialogOpen = signal(false);
-  const editingJob = signal<ScheduledJobConfig | null>(null);
   const serviceDialogOpen = signal(false);
   const editingService = signal<ManagedServiceConfig | null>(null);
   const togglingId = signal<string | null>(null);
@@ -239,17 +188,6 @@ export function SchedulesPage() {
   const serviceActionId = signal<string | null>(null);
   const expandedServiceLogs = signal<Record<string, boolean>>({});
   const savingYaml = signal(false);
-
-  const jobStatusesById = (): Record<string, ScheduleStatusItem> => {
-    const map: Record<string, ScheduleStatusItem> = {};
-    for (const s of getScheduleStatuses()) {
-      if ((s.kind ?? "workflow") === "job") {
-        const key = s.item_id ?? (s.workflow_name.startsWith("job:") ? s.workflow_name.slice(4) : s.workflow_name);
-        map[key] = s;
-      }
-    }
-    return map;
-  };
 
   const serviceStatusById = (): Record<string, ManagedServiceStatus> => {
     const map: Record<string, ManagedServiceStatus> = {};
@@ -259,16 +197,9 @@ export function SchedulesPage() {
     return map;
   };
 
-  const workflowSchedules = (): ScheduleStatusItem[] =>
-    getScheduleStatuses().filter((s) => (s.kind ?? "workflow") === "workflow");
+  const workflowSchedules = (): ScheduleStatusItem[] => getScheduleStatuses();
 
-  const openNewJob = () => {
-    editingJob.set(null);
-    dialogOpen.set(true);
-  };
-
-  const openEditJob = (job: ScheduledJobConfig) => {
-    editingJob.set(job);
+  const openNewScript = () => {
     dialogOpen.set(true);
   };
 
@@ -348,63 +279,6 @@ export function SchedulesPage() {
         description: err instanceof Error ? err.message : String(err),
         tone: "danger",
       });
-    }
-  };
-
-  const handleToggleJob = async (job: ScheduledJobConfig, enabled: boolean) => {
-    togglingId.set(job.id);
-    try {
-      await toggleScheduledJob(job.id, enabled);
-    } catch (err) {
-      pushToast({
-        title: L("Failed to toggle schedule", "切换定时开关失败"),
-        description: err instanceof Error ? err.message : String(err),
-        tone: "danger",
-      });
-    } finally {
-      togglingId.set(null);
-    }
-  };
-
-  const handleDeleteJob = async (job: ScheduledJobConfig) => {
-    const confirmed = await confirmDestructiveAction({
-      title: L(`Delete scheduled task "${job.id}"?`, `删除定时任务“${job.id}”？`),
-      description: L(
-        "Removes this task from config/schedules.yaml. Past run logs remain searchable in Runs.",
-        "将从 config/schedules.yaml 中移除该任务，历史运行日志仍会保留在「运行记录」中。",
-      ),
-      confirmLabel: L("Delete", "删除"),
-    });
-    if (!confirmed) return;
-    try {
-      await deleteScheduledJob(job.id);
-    } catch (err) {
-      pushToast({
-        title: L("Failed to delete scheduled task", "删除定时任务失败"),
-        description: err instanceof Error ? err.message : String(err),
-        tone: "danger",
-      });
-    }
-  };
-
-  const handleTriggerJob = async (job: ScheduledJobConfig) => {
-    if (runningId()) return;
-    runningId.set(job.id);
-    try {
-      await triggerScheduledJob(getActiveWorkspaceId(), job.id);
-      pushToast({
-        title: L(`Triggered "${job.name || job.id}"`, `已触发执行“${job.name || job.id}”`),
-        description: L("Click Last log or open Runs to inspect stdout/stderr.", "可点击「查看日志」或在运行记录中查看输出。"),
-        tone: "info",
-      });
-    } catch (err) {
-      pushToast({
-        title: L(`Failed to trigger "${job.id}"`, `触发执行“${job.id}”失败`),
-        description: err instanceof Error ? err.message : String(err),
-        tone: "danger",
-      });
-    } finally {
-      runningId.set(null);
     }
   };
 
@@ -491,8 +365,8 @@ export function SchedulesPage() {
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <IconButton
                   icon="refresh"
-                  label={L("Refresh tasks & services", "刷新任务与服务状态")}
-                  onPress={() => void Promise.all([refreshScheduledJobs(), refreshSchedules(), refreshServices()])}
+                  label={L("Refresh schedules & services", "刷新定时工作流与服务状态")}
+                  onPress={() => void Promise.all([refreshSchedules(), refreshServices()])}
                 />
                 <Button
                   size="sm"
@@ -506,9 +380,9 @@ export function SchedulesPage() {
                   size="sm"
                   variant="primary"
                   icon="plus"
-                  label={L("New scheduled task", "新建定时任务")}
+                  label={L("New scheduled script", "新建定时脚本")}
                   testID="schedules-add-btn"
-                  onPress={openNewJob}
+                  onPress={openNewScript}
                 />
               </View>
             }
@@ -519,7 +393,7 @@ export function SchedulesPage() {
                 variant="outline"
                 icon="refresh"
                 label={L("Reload", "重新加载")}
-                onPress={() => void refreshScheduledJobs()}
+                onPress={() => void refreshServices()}
               />
               <Button
                 size="sm"
@@ -558,7 +432,7 @@ export function SchedulesPage() {
                   {
                     value: "all",
                     label: L("All", "全部"),
-                    count: getManagedServices().length + getScheduledJobs().length + workflowSchedules().length,
+                    count: getManagedServices().length + workflowSchedules().length,
                     testID: "schedules-filter-all",
                   },
                   {
@@ -568,14 +442,8 @@ export function SchedulesPage() {
                     testID: "schedules-filter-services",
                   },
                   {
-                    value: "jobs",
-                    label: L("Scheduled Scripts", "定时脚本"),
-                    count: getScheduledJobs().length,
-                    testID: "schedules-filter-jobs",
-                  },
-                  {
                     value: "workflows",
-                    label: L("Workflows", "定时工作流"),
+                    label: L("Scheduled Workflows", "定时工作流"),
                     count: workflowSchedules().length,
                     testID: "schedules-filter-workflows",
                   },
@@ -583,7 +451,10 @@ export function SchedulesPage() {
                 onChange={(next) => filter.set(next)}
               />
               <Text style={{ fontSize: 12.5, color: colors.faint }}>
-                {L("Configured in config/schedules.yaml", "统一声明在 config/schedules.yaml")}
+                {L(
+                  "Services live in config/schedules.yaml; schedules live on workflows",
+                  "常驻服务声明在 config/schedules.yaml；定时计划声明在工作流中",
+                )}
               </Text>
             </View>
 
@@ -799,176 +670,6 @@ export function SchedulesPage() {
               </SettingsGroup>
             </If>
 
-            <If when={filter() === "all" || filter() === "jobs"}>
-              <SettingsGroup
-                title={L("Scheduled Scripts & Tools", "脚本与工具定时任务")}
-                hint={L(
-                  "Periodic or Cron jobs stored in config/schedules.yaml for Shell scripts, TypeScript scripts, or registered tools.",
-                  "保存在 config/schedules.yaml 中的固定间隔或 Cron 任务，直接执行 Shell 脚本、TypeScript 脚本或已注册工具。",
-                )}
-              >
-                <>
-                  <If when={getScheduledJobs().length === 0}>
-                    <SettingsItem first>
-                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                        <Text style={{ fontSize: 13.5, color: colors.faint }}>
-                          {L("No scheduled scripts configured yet.", "暂未配置脚本定时任务。")}
-                        </Text>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          icon="plus"
-                          label={L("Create first task", "新建第一个任务")}
-                          onPress={openNewJob}
-                        />
-                      </View>
-                    </SettingsItem>
-                  </If>
-
-                  <Each of={getScheduledJobs()} key={(j) => j.id}>
-                    {(job, idx) => {
-                      const st = () => jobStatusesById()[job().id];
-                      return (
-                        <SettingsItem first={idx() === 0} testID={`schedule-job-row-${job().id}`}>
-                          <View style={{ gap: 8 }}>
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                              <Indicator
-                                status={
-                                  job().enabled
-                                    ? st()?.last_run_status
-                                      ? statusToIndicator(st()!.last_run_status)
-                                      : "online"
-                                    : "idle"
-                                }
-                              />
-                              <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                                <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                                  <Text style={{ fontSize: 14.5, fontWeight: "500", color: colors.text }}>
-                                    {job().name || job().id}
-                                  </Text>
-                                  <If when={Boolean(job().name && job().name !== job().id)}>
-                                    <Text style={{ fontFamily: mono, fontSize: 12.5, color: colors.faint }}>
-                                      {job().id}
-                                    </Text>
-                                  </If>
-                                  <Badge size="sm" variant="neutral" label={jobTargetLabel(job())} />
-                                  <Badge size="sm" variant="info" label={formatJobScheduleSummary(job().schedule, st()?.expression)} />
-                                  <If when={job().enabled && Boolean(st()?.in_silent_window)}>
-                                    <Badge
-                                      size="sm"
-                                      variant="neutral"
-                                      label={L("Silent window", "静默时段")}
-                                    />
-                                  </If>
-                                  <If when={job().enabled && !st()?.in_silent_window && Boolean(st()?.active_rule_label)}>
-                                    <Badge
-                                      size="sm"
-                                      variant="neutral"
-                                      label={L(`Active: ${st()!.active_rule_label!}`, `命中：${st()!.active_rule_label!}`)}
-                                    />
-                                  </If>
-                                  <If when={job().allow_overlap}>
-                                    <Badge size="sm" variant="neutral" label={L("Overlap", "可并发")} />
-                                  </If>
-                                  <If when={Boolean(st()?.last_run_status)}>
-                                    <Badge
-                                      size="sm"
-                                      variant={statusBadgeVariant(st()!.last_run_status)}
-                                      label={statusLabel(st()!.last_run_status)}
-                                    />
-                                  </If>
-                                </View>
-
-                                <If when={Boolean(job().description)}>
-                                  <Text style={{ fontSize: 13, color: colors.muted, numberOfLines: 1 }}>
-                                    {job().description!}
-                                  </Text>
-                                </If>
-
-                                <Text
-                                  style={{
-                                    fontFamily: mono,
-                                    fontSize: 12,
-                                    color: colors.faint,
-                                    numberOfLines: 1,
-                                    backgroundColor: alpha(colors.text, 0.03),
-                                    paddingHorizontal: 6,
-                                    paddingVertical: 2,
-                                    borderRadius: 4,
-                                    alignSelf: "flex-start",
-                                  }}
-                                >
-                                  {jobPreview(job())}
-                                </Text>
-
-                                <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                                  {[
-                                    st()?.last_run_at
-                                      ? L(
-                                          `Last: ${since(st()!.last_run_at)}`,
-                                          `上次：${since(st()!.last_run_at)}`,
-                                        )
-                                      : L("Never run", "尚未运行"),
-                                    L(
-                                      `Next: ${formatUpcoming(st()?.next_run_at, job().enabled)}`,
-                                      `下次：${formatUpcoming(st()?.next_run_at, job().enabled)}`,
-                                    ),
-                                  ].join(" · ")}
-                                </Text>
-                              </View>
-
-                              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                                <If when={Boolean(st()?.last_trace_id)}>
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    icon="activity"
-                                    label={L("Last log", "查看日志")}
-                                    testID={`schedule-log-${job().id}`}
-                                    onPress={() => void openRunDetail(st()!.last_trace_id!)}
-                                  />
-                                </If>
-                                <Button
-                                  size="sm"
-                                  variant="ghost"
-                                  icon="play"
-                                  label={L("Run", "立即运行")}
-                                  loading={runningId() === job().id}
-                                  testID={`schedule-run-${job().id}`}
-                                  onPress={() => void handleTriggerJob(job())}
-                                />
-                                <Switch
-                                  testID={`schedule-toggle-${job().id}`}
-                                  label={L(`Toggle ${job().id}`, `启停 ${job().id}`)}
-                                  checked={job().enabled}
-                                  disabled={togglingId() === job().id}
-                                  onChange={(checked) => void handleToggleJob(job(), checked)}
-                                />
-                                <IconButton
-                                  icon="edit"
-                                  size="sm"
-                                  label={L("Edit task", "编辑任务")}
-                                  testID={`schedule-edit-${job().id}`}
-                                  onPress={() => openEditJob(job())}
-                                />
-                                <IconButton
-                                  icon="trash"
-                                  size="sm"
-                                  label={L("Delete task", "删除任务")}
-                                  testID={`schedule-delete-${job().id}`}
-                                  onPress={() => void handleDeleteJob(job())}
-                                />
-                              </View>
-                            </View>
-                          </View>
-                        </SettingsItem>
-                      );
-                    }}
-                  </Each>
-                </>
-              </SettingsGroup>
-            </If>
-
             <If when={filter() === "all" || filter() === "workflows"}>
               <SettingsGroup
                 title={L("Scheduled Workflows", "定时工作流")}
@@ -1074,6 +775,7 @@ export function SchedulesPage() {
                                   variant="outline"
                                   icon="activity"
                                   label={L("Last log", "查看日志")}
+                                  testID={`schedule-workflow-log-${sched().workflow_name}`}
                                   onPress={() => void openRunDetail(sched().last_trace_id!)}
                                 />
                               </If>
@@ -1114,7 +816,6 @@ export function SchedulesPage() {
 
       <ScheduleEditorDialog
         open={dialogOpen()}
-        initial={editingJob()}
         onOpenChange={(open) => dialogOpen.set(open)}
       />
 

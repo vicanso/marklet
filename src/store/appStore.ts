@@ -10,6 +10,7 @@ import type {
   DaemonHealth,
   HumanInputRequestRecord,
   ManagedServiceConfig,
+  ManagedServicesOverview,
   ManagedServiceStatus,
   McpServerConfig,
   McpServerStatus,
@@ -17,8 +18,6 @@ import type {
   RunDetail,
   RunEvent,
   RunRecord,
-  ScheduledJobConfig,
-  ScheduledJobsOverview,
   SchedulePreviewResult,
   ScheduleStatusItem,
   SecretInfo,
@@ -82,7 +81,6 @@ const statsOverview = signal<StatsOverview | null>(null);
 const statsRange = signal<StatsRange>("7d");
 const statsScope = signal<StatsScope>("workspace");
 const scheduleStatuses = signal<ScheduleStatusItem[]>([]);
-const scheduledJobs = signal<ScheduledJobConfig[]>([]);
 const managedServices = signal<ManagedServiceConfig[]>([]);
 const serviceStatuses = signal<ManagedServiceStatus[]>([]);
 const schedulesYamlDraft = signal<string>("");
@@ -152,7 +150,6 @@ export const getStatsOverview = () => statsOverview();
 export const getStatsRange = () => statsRange();
 export const getStatsScope = () => statsScope();
 export const getScheduleStatuses = () => scheduleStatuses();
-export const getScheduledJobs = () => scheduledJobs();
 export const getManagedServices = () => managedServices();
 export const getServiceStatuses = () => serviceStatuses();
 export const getSchedulesYamlDraft = () => schedulesYamlDraft();
@@ -218,7 +215,6 @@ export function selectSection(next: AppSection) {
     void refreshSchedules();
     void refreshServices();
   } else if (next === "schedules") {
-    void refreshScheduledJobs();
     void refreshSchedules();
     void refreshServices();
   }
@@ -317,7 +313,6 @@ async function loadWorkspaceResources(workspaceId: string) {
     refreshTools(workspaceId),
     refreshModels(workspaceId),
     refreshSecrets(workspaceId),
-    refreshScheduledJobs(workspaceId),
     refreshSchedules(workspaceId),
     refreshServices(workspaceId),
   ]);
@@ -468,8 +463,7 @@ export async function setStatsScope(next: StatsScope) {
   await Promise.all([refreshStats(), refreshSchedules()]);
 }
 
-function applyScheduledJobsOverview(res: ScheduledJobsOverview) {
-  scheduledJobs.set(res.jobs ?? []);
+function applyServicesOverview(res: ManagedServicesOverview) {
   managedServices.set(res.services ?? []);
   if (res.service_statuses) {
     serviceStatuses.set(res.service_statuses);
@@ -487,11 +481,18 @@ function patchServiceStatus(status: ManagedServiceStatus) {
 
 export async function refreshServices(workspaceId: string = activeWorkspaceId()) {
   try {
-    const res = await apiJson<{ services: ManagedServiceStatus[] }>(
-      "GET",
-      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services`,
-    );
+    const res = await apiJson<{
+      services: ManagedServiceStatus[];
+      configs?: ManagedServiceConfig[];
+      raw_yaml?: string;
+    }>("GET", `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services`);
     serviceStatuses.set(res.services ?? []);
+    if (Array.isArray(res.configs)) {
+      managedServices.set(res.configs);
+    }
+    if (typeof res.raw_yaml === "string") {
+      schedulesYamlDraft.set(res.raw_yaml);
+    }
   } catch {
     // ignore transient poll failure
   }
@@ -502,12 +503,12 @@ export async function upsertManagedService(
   originalId?: string | null,
   workspaceId: string = activeWorkspaceId(),
 ): Promise<void> {
-  const res = await apiJson<ScheduledJobsOverview>(
+  const res = await apiJson<ManagedServicesOverview>(
     "POST",
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services/item`,
     { original_id: originalId || undefined, service },
   );
-  applyScheduledJobsOverview(res);
+  applyServicesOverview(res);
   await refreshSecrets(workspaceId);
   pushToast({
     title: originalId
@@ -521,11 +522,11 @@ export async function deleteManagedService(
   serviceId: string,
   workspaceId: string = activeWorkspaceId(),
 ): Promise<void> {
-  const res = await apiJson<ScheduledJobsOverview>(
+  const res = await apiJson<ManagedServicesOverview>(
     "DELETE",
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services/item/${encodeURIComponent(serviceId)}`,
   );
-  applyScheduledJobsOverview(res);
+  applyServicesOverview(res);
   await refreshSecrets(workspaceId);
   pushToast({
     title: L(`Deleted service ${serviceId}`, `已删除随启服务 ${serviceId}`),
@@ -538,12 +539,12 @@ export async function toggleManagedService(
   enabled: boolean,
   workspaceId: string = activeWorkspaceId(),
 ): Promise<void> {
-  const res = await apiJson<ScheduledJobsOverview>(
+  const res = await apiJson<ManagedServicesOverview>(
     "POST",
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services/item/${encodeURIComponent(serviceId)}/toggle`,
     { enabled },
   );
-  applyScheduledJobsOverview(res);
+  applyServicesOverview(res);
   pushToast({
     title: enabled
       ? L(`Enabled auto-start for ${serviceId}`, `已开启 ${serviceId} 随应用启动`)
@@ -588,82 +589,18 @@ export async function restartManagedService(
   return res.status;
 }
 
-export async function refreshScheduledJobs(workspaceId: string = activeWorkspaceId()) {
-  const res = await apiJson<ScheduledJobsOverview>(
-    "GET",
-    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/scheduled-jobs`,
-  );
-  applyScheduledJobsOverview(res);
-}
-
 export async function saveSchedulesYaml(
   rawYaml: string,
   workspaceId: string = activeWorkspaceId(),
 ): Promise<void> {
-  const res = await apiJson<ScheduledJobsOverview>(
+  const res = await apiJson<ManagedServicesOverview>(
     "PUT",
-    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/scheduled-jobs`,
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services`,
     { raw_yaml: rawYaml },
   );
-  applyScheduledJobsOverview(res);
-  await Promise.all([refreshSchedules(workspaceId), refreshSecrets(workspaceId)]);
-  pushToast({ title: L("Saved config/schedules.yaml", "已保存定时任务配置 schedules.yaml"), tone: "success" });
-}
-
-export async function upsertScheduledJob(
-  job: ScheduledJobConfig,
-  originalId?: string | null,
-  workspaceId: string = activeWorkspaceId(),
-): Promise<void> {
-  const res = await apiJson<ScheduledJobsOverview>(
-    "POST",
-    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/scheduled-jobs/item`,
-    { original_id: originalId || undefined, job },
-  );
-  applyScheduledJobsOverview(res);
-  await Promise.all([refreshSchedules(workspaceId), refreshSecrets(workspaceId)]);
-  pushToast({
-    title: originalId
-      ? L(`Updated scheduled task ${job.id}`, `已更新定时任务 ${job.id}`)
-      : L(`Created scheduled task ${job.id}`, `已创建定时任务 ${job.id}`),
-    tone: "success",
-  });
-}
-
-export async function deleteScheduledJob(
-  jobId: string,
-  workspaceId: string = activeWorkspaceId(),
-): Promise<void> {
-  const res = await apiJson<ScheduledJobsOverview>(
-    "DELETE",
-    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/scheduled-jobs/item/${encodeURIComponent(jobId)}`,
-  );
-  applyScheduledJobsOverview(res);
-  await Promise.all([refreshSchedules(workspaceId), refreshSecrets(workspaceId)]);
-  pushToast({
-    title: L(`Deleted scheduled task ${jobId}`, `已删除定时任务 ${jobId}`),
-    tone: "info",
-  });
-}
-
-export async function toggleScheduledJob(
-  jobId: string,
-  enabled: boolean,
-  workspaceId: string = activeWorkspaceId(),
-): Promise<void> {
-  const res = await apiJson<ScheduledJobsOverview>(
-    "POST",
-    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/scheduled-jobs/item/${encodeURIComponent(jobId)}/toggle`,
-    { enabled },
-  );
-  applyScheduledJobsOverview(res);
-  await refreshSchedules(workspaceId);
-  pushToast({
-    title: enabled
-      ? L(`Enabled scheduled task ${jobId}`, `已启用定时任务 ${jobId}`)
-      : L(`Paused scheduled task ${jobId}`, `已暂停定时任务 ${jobId}`),
-    tone: enabled ? "success" : "info",
-  });
+  applyServicesOverview(res);
+  await Promise.all([refreshSchedules(workspaceId), refreshSecrets(workspaceId), refreshServices(workspaceId)]);
+  pushToast({ title: L("Saved config/schedules.yaml", "已保存服务配置 schedules.yaml"), tone: "success" });
 }
 
 export async function toggleWorkflowSchedule(
@@ -692,22 +629,6 @@ export async function toggleWorkflowSchedule(
       : L(`Paused schedule for ${workflowName}`, `已暂停定时工作流 ${workflowName}`),
     tone: enabled ? "success" : "info",
   });
-}
-
-export async function triggerScheduledJob(
-  workspaceId: string,
-  jobId: string,
-  opts?: { openDetail?: boolean },
-): Promise<RunRecord> {
-  const res = await apiJson<{ run: RunRecord }>(
-    "POST",
-    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/scheduled-jobs/item/${encodeURIComponent(jobId)}/run`,
-  );
-  await Promise.all([refreshSessions(), refreshSchedules(workspaceId), refreshHealth(), refreshStats()]);
-  if (opts?.openDetail) {
-    await openRunDetail(res.run.trace_id);
-  }
-  return res.run;
 }
 
 export async function cancelRun(traceId: string): Promise<void> {
@@ -1464,7 +1385,11 @@ function handleIncomingEvent(evt: RunEvent) {
       void refreshSessions();
       void refreshHealth();
       void refreshStats();
-      if (r.source === "schedule" || r.workflow_name.startsWith("job:") || (r.total_tokens?.total_tokens ?? 0) > 0) {
+      if (
+        r.source === "schedule" ||
+        scheduleStatuses().some((s) => s.workflow_name === r.workflow_name) ||
+        (r.total_tokens?.total_tokens ?? 0) > 0
+      ) {
         void refreshSchedules();
       }
       if ((r.total_tokens?.total_tokens ?? 0) > 0 && r.workspace_id === activeWorkspaceId()) {
@@ -1499,7 +1424,6 @@ function handleIncomingEvent(evt: RunEvent) {
       if (evt.data.workspace_id === activeWorkspaceId()) {
         void refreshWorkflows(evt.data.workspace_id);
         void refreshActiveWorkflowDiagnostics(evt.data.workspace_id);
-        void refreshScheduledJobs(evt.data.workspace_id);
         void refreshSchedules(evt.data.workspace_id);
         void refreshServices(evt.data.workspace_id);
       }

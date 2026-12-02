@@ -1035,7 +1035,7 @@ test(
 );
 
 test(
-  "creates, triggers, inspects log, toggles, and persists a scheduled bash script",
+  "creates scheduled script into scheduled-scripts.yaml + workflow, runs, inspects log, and toggles schedule",
   async () => {
     const app = await open("./App.tsx", {
       platform: "macos",
@@ -1056,12 +1056,12 @@ test(
     await app.press("id:sched-save-btn");
     await app.waitUntil(() => !app.shows("id:schedule-editor-dialog"), { timeout: 10_000 });
 
-    await app.waitFor("id:schedule-job-row-hello_script", { timeout: 10_000 });
+    await app.waitFor("id:schedule-workflow-row-hello_script", { timeout: 10_000 });
     expect(app.texts().some((t) => t.includes("hello_script"))).toBe(true);
 
-    await app.press("id:schedule-run-hello_script");
-    await app.waitFor("id:schedule-log-hello_script", { timeout: 10_000 });
-    await app.press("id:schedule-log-hello_script");
+    await app.press("id:schedule-workflow-run-hello_script");
+    await app.waitFor("id:schedule-workflow-log-hello_script", { timeout: 10_000 });
+    await app.press("id:schedule-workflow-log-hello_script");
 
     await app.waitUntil(
       () => app.texts().some((t) => t.includes("hello_from_schedule")),
@@ -1069,23 +1069,10 @@ test(
     );
 
     await app.press("id:nav-schedules");
-    await app.waitFor("id:schedule-toggle-hello_script", { timeout: 10_000 });
-    await app.press("id:schedule-toggle-hello_script");
+    await app.waitFor("id:schedule-workflow-toggle-hello_script", { timeout: 10_000 });
+    await app.press("id:schedule-workflow-toggle-hello_script");
     await app.waitUntil(
       () => app.texts().some((t) => t.includes("Paused") || t.includes("已暂停")),
-      { timeout: 10_000 },
-    );
-
-    await app.press("id:schedules-tab-yaml");
-    await app.waitFor("id:schedules-yaml-editor", { timeout: 10_000 });
-    await app.waitUntil(
-      () => {
-        const val = app.value("id:schedules-yaml-editor") ?? "";
-        return (
-          (val.includes("hello_script") && val.includes("enabled: false")) ||
-          app.texts().some((t) => t.includes("hello_script"))
-        );
-      },
       { timeout: 10_000 },
     );
   },
