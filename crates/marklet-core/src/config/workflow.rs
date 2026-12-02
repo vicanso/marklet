@@ -92,10 +92,10 @@ pub struct StepDefinition {
     pub tool: Option<String>,
     #[serde(default)]
     pub workflow: Option<String>,
-    #[serde(default)]
-    pub workflow_on: Option<String>,
-    #[serde(default)]
-    pub workflow_cases: BTreeMap<String, String>,
+    #[serde(default, rename = "workflow_on", skip_serializing)]
+    pub legacy_workflow_on: Option<String>,
+    #[serde(default, rename = "workflow_cases", skip_serializing)]
+    pub legacy_workflow_cases: BTreeMap<String, String>,
     #[serde(default)]
     pub foreach: Option<String>,
     #[serde(default)]
@@ -162,6 +162,8 @@ pub struct WorkflowFrontmatter {
     pub token_budget: Option<WorkflowTokenBudgetInput>,
     #[serde(default)]
     pub input_schema: Option<Value>,
+    #[serde(default)]
+    pub output_schema: Option<Value>,
     #[serde(default)]
     pub steps: Vec<StepDefinition>,
 }
@@ -374,6 +376,8 @@ pub struct ParsedWorkflow {
     #[serde(default)]
     pub token_budget_error: Option<String>,
     pub input_schema: Option<Value>,
+    #[serde(default)]
+    pub output_schema: Option<Value>,
     pub steps: Vec<StepDefinition>,
     pub prompts: BTreeMap<String, PromptSection>,
     pub raw_markdown: String,
@@ -556,6 +560,7 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         token_budget,
         token_budget_error,
         input_schema: fm.input_schema,
+        output_schema: fm.output_schema,
         steps: fm.steps,
         prompts,
         raw_markdown: normalized,
@@ -602,6 +607,34 @@ pub struct WorkflowValidationOptions<'a> {
     pub registered_models: Option<&'a HashSet<String>>,
     pub available_workflows: Option<&'a HashSet<String>>,
     pub configured_mcp_servers: Option<&'a HashSet<String>>,
+    pub workflow_contracts: Option<&'a HashMap<String, ParsedWorkflow>>,
+}
+
+/// Shared Case Map matcher (`branch`, `workflow`, `tool`) preserving `__empty__` / `__non_empty__` / `default` priority.
+pub fn resolve_case_map<'a>(
+    cases: &'a BTreeMap<String, String>,
+    raw_val: &str,
+) -> Option<(String, &'a String)> {
+    let trimmed = raw_val.trim();
+    if let Some(target) = cases.get(trimmed) {
+        return Some((trimmed.to_string(), target));
+    }
+    if trimmed.is_empty() {
+        if let Some(target) = cases.get(BRANCH_EMPTY_CASE) {
+            return Some((BRANCH_EMPTY_CASE.to_string(), target));
+        }
+        if let Some(target) = cases.get("default") {
+            return Some(("default".to_string(), target));
+        }
+        return None;
+    }
+    if let Some(target) = cases.get(BRANCH_NON_EMPTY_CASE) {
+        return Some((BRANCH_NON_EMPTY_CASE.to_string(), target));
+    }
+    if let Some(target) = cases.get("default") {
+        return Some(("default".to_string(), target));
+    }
+    None
 }
 
 pub fn validate_workflow(
@@ -642,6 +675,7 @@ pub fn validate_workflow_with_context(
             registered_models,
             available_workflows,
             configured_mcp_servers,
+            workflow_contracts: None,
         },
     )
 }
@@ -655,6 +689,7 @@ pub fn validate_workflow_with_options(
     let registered_models = opts.registered_models;
     let available_workflows = opts.available_workflows;
     let configured_mcp_servers = opts.configured_mcp_servers;
+    let workflow_contracts = opts.workflow_contracts;
     let mut diags = Vec::new();
 
     if wf.name.trim().is_empty() {
@@ -716,6 +751,21 @@ pub fn validate_workflow_with_options(
                 "INVALID_INPUT_SCHEMA",
                 format!("Invalid workflow `input_schema`: {err}"),
             ));
+        }
+    }
+
+    let mut wf_output_schema_valid = false;
+    if let Some(schema) = &wf.output_schema {
+        match jsonschema::validator_for(schema) {
+            Ok(_) => wf_output_schema_valid = true,
+            Err(err) => {
+                diags.push(diag(
+                    3,
+                    DiagnosticSeverity::Error,
+                    "INVALID_OUTPUT_SCHEMA",
+                    format!("Invalid workflow `output_schema`: {err}"),
+                ));
+            }
         }
     }
 
@@ -925,6 +975,18 @@ pub fn validate_workflow_with_options(
             }
         }
 
+        if step.legacy_workflow_on.is_some() || !step.legacy_workflow_cases.is_empty() {
+            diags.push(diag(
+                line,
+                DiagnosticSeverity::Error,
+                "LEGACY_WORKFLOW_CASE_MAP",
+                format!(
+                    "Rename `workflow_on`→`on`, `workflow_cases`→`cases` on step `{}`",
+                    step.id
+                ),
+            ));
+        }
+
         if let Some(next_id) = &step.next {
             if next_id != END_TARGET_ID && !step_index.contains_key(next_id) {
                 diags.push(diag(
@@ -986,56 +1048,126 @@ pub fn validate_workflow_with_options(
 
         match step.step_type {
             StepType::Tool => {
-                match &step.tool {
-                    None => diags.push(diag(
+                let static_tool = step
+                    .tool
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let dynamic_on = step
+                    .on
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let has_cases = !step.cases.is_empty();
+
+                let mut candidate_tools: Vec<&str> = Vec::new();
+                if static_tool.is_none() && dynamic_on.is_none() && !has_cases {
+                    diags.push(diag(
                         line,
                         DiagnosticSeverity::Error,
-                        "MISSING_TOOL_NAME",
-                        format!("Tool step `{}` must specify `tool`", step.id),
-                    )),
-                    Some(tool_name) => {
-                        if let Some(tools) = registered_tools {
-                            if !tools.contains(tool_name) {
-                                if let Some((prefix, _)) = tool_name
-                                    .split_once('.')
-                                    .filter(|(p, _)| {
-                                        is_offline_configured_mcp_server(
-                                            p,
-                                            tools,
-                                            configured_mcp_servers,
-                                        )
-                                    })
-                                {
-                                    diags.push(mcp_unavailable_diag(
-                                        line,
-                                        &step.id,
-                                        prefix,
-                                        tool_name,
-                                    ));
-                                } else {
-                                    diags.push(diag(
-                                        line,
-                                        DiagnosticSeverity::Error,
-                                        "UNKNOWN_TOOL",
-                                        format!("Step `{}` references unregistered tool `{tool_name}`", step.id),
-                                    ));
-                                }
+                        "MISSING_TOOL_TARGET",
+                        format!("Tool step `{}` must specify `tool` or `on` + `cases`", step.id),
+                    ));
+                } else if static_tool.is_some() && (dynamic_on.is_some() || has_cases) {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "AMBIGUOUS_TOOL_TARGET",
+                        format!(
+                            "Tool step `{}` cannot combine static `tool` with `on`/`cases`",
+                            step.id
+                        ),
+                    ));
+                } else if let Some(tool_name) = static_tool {
+                    candidate_tools.push(tool_name);
+                } else {
+                    if dynamic_on.is_none() {
+                        diags.push(diag(
+                            line,
+                            DiagnosticSeverity::Error,
+                            "MISSING_CASE_ON",
+                            format!(
+                                "Step `{}` must specify `on` expression alongside `cases`",
+                                step.id
+                            ),
+                        ));
+                    }
+                    if !has_cases {
+                        diags.push(diag(
+                            line,
+                            DiagnosticSeverity::Error,
+                            "EMPTY_CASES",
+                            format!("Step `{}` must define non-empty `cases`", step.id),
+                        ));
+                    } else {
+                        let has_exhaustive_empty_split = (step.cases.contains_key("")
+                            || step.cases.contains_key(BRANCH_EMPTY_CASE))
+                            && step.cases.contains_key(BRANCH_NON_EMPTY_CASE);
+                        if !step.cases.contains_key("default") && !has_exhaustive_empty_split {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Warning,
+                                "MISSING_CASE_DEFAULT",
+                                format!(
+                                    "Step `{}` has no `default` case; unmatched values will fail at runtime",
+                                    step.id
+                                ),
+                            ));
+                        }
+                        for target_tool in step.cases.values() {
+                            let t = target_tool.trim();
+                            if !t.is_empty() {
+                                candidate_tools.push(t);
                             }
                         }
-                        if let Some(gated) = approval_gated_tools {
-                            if step.retry.as_ref().is_some_and(|r| r.max_attempts > 1)
-                                && gated.contains(tool_name)
+                    }
+                }
+
+                for tool_name in candidate_tools {
+                    if let Some(tools) = registered_tools {
+                        if !tools.contains(tool_name) {
+                            if let Some((prefix, _)) = tool_name
+                                .split_once('.')
+                                .filter(|(p, _)| {
+                                    is_offline_configured_mcp_server(
+                                        p,
+                                        tools,
+                                        configured_mcp_servers,
+                                    )
+                                })
                             {
+                                diags.push(mcp_unavailable_diag(
+                                    line,
+                                    &step.id,
+                                    prefix,
+                                    tool_name,
+                                ));
+                            } else {
                                 diags.push(diag(
                                     line,
-                                    DiagnosticSeverity::Warning,
-                                    "RETRY_REQUESTS_APPROVAL_AGAIN",
+                                    DiagnosticSeverity::Error,
+                                    "UNKNOWN_TOOL",
                                     format!(
-                                        "Step `{}` uses `retry` with approval-gated tool `{tool_name}`; each retry attempt will request approval again",
+                                        "Step `{}` references unregistered tool `{tool_name}`",
                                         step.id
                                     ),
                                 ));
                             }
+                        }
+                    }
+                    if let Some(gated) = approval_gated_tools {
+                        if step.retry.as_ref().is_some_and(|r| r.max_attempts > 1)
+                            && gated.contains(tool_name)
+                        {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Warning,
+                                "RETRY_REQUESTS_APPROVAL_AGAIN",
+                                format!(
+                                    "Step `{}` uses `retry` with approval-gated tool `{tool_name}`; each retry attempt will request approval again",
+                                    step.id
+                                ),
+                            ));
                         }
                     }
                 }
@@ -1138,16 +1270,19 @@ pub fn validate_workflow_with_options(
                     diags.push(diag(
                         line,
                         DiagnosticSeverity::Error,
-                        "MISSING_BRANCH_ON",
-                        format!("Branch step `{}` must specify `on` expression", step.id),
+                        "MISSING_CASE_ON",
+                        format!(
+                            "Step `{}` must specify `on` expression alongside `cases`",
+                            step.id
+                        ),
                     ));
                 }
                 if step.cases.is_empty() {
                     diags.push(diag(
                         line,
                         DiagnosticSeverity::Error,
-                        "EMPTY_BRANCH_CASES",
-                        format!("Branch step `{}` must define `cases`", step.id),
+                        "EMPTY_CASES",
+                        format!("Step `{}` must define non-empty `cases`", step.id),
                     ));
                 } else {
                     let has_exhaustive_empty_split = (step.cases.contains_key("")
@@ -1157,8 +1292,11 @@ pub fn validate_workflow_with_options(
                         diags.push(diag(
                             line,
                             DiagnosticSeverity::Warning,
-                            "MISSING_BRANCH_DEFAULT",
-                            format!("Branch step `{}` has no `default` case; unmatched values will fail at runtime", step.id),
+                            "MISSING_CASE_DEFAULT",
+                            format!(
+                                "Step `{}` has no `default` case; unmatched values will fail at runtime",
+                                step.id
+                            ),
                         ));
                     }
                     for (case_key, target_id) in &step.cases {
@@ -1188,88 +1326,141 @@ pub fn validate_workflow_with_options(
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 let dynamic_on = step
-                    .workflow_on
+                    .on
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let has_cases = !step.workflow_cases.is_empty();
+                let has_cases = !step.cases.is_empty();
+                let has_legacy =
+                    step.legacy_workflow_on.is_some() || !step.legacy_workflow_cases.is_empty();
 
+                let mut candidate_wfs: Vec<&str> = Vec::new();
                 if static_wf.is_none() && dynamic_on.is_none() && !has_cases {
-                    diags.push(diag(
-                        line,
-                        DiagnosticSeverity::Error,
-                        "MISSING_WORKFLOW_TARGET",
-                        format!(
-                            "Workflow step `{}` must specify `workflow` or `workflow_on` + `workflow_cases`",
-                            step.id
-                        ),
-                    ));
+                    if !has_legacy {
+                        diags.push(diag(
+                            line,
+                            DiagnosticSeverity::Error,
+                            "MISSING_WORKFLOW_TARGET",
+                            format!(
+                                "Workflow step `{}` must specify `workflow` or `on` + `cases`",
+                                step.id
+                            ),
+                        ));
+                    }
                 } else if static_wf.is_some() && (dynamic_on.is_some() || has_cases) {
                     diags.push(diag(
                         line,
                         DiagnosticSeverity::Error,
                         "AMBIGUOUS_WORKFLOW_TARGET",
                         format!(
-                            "Workflow step `{}` cannot combine static `workflow` with `workflow_on`/`workflow_cases`",
+                            "Workflow step `{}` cannot combine static `workflow` with `on`/`cases`",
                             step.id
                         ),
                     ));
                 } else if let Some(wf_target) = static_wf {
-                    if !wf_target.contains("{{") {
-                        if let Some(avail) = available_workflows {
-                            if !avail.contains(wf_target) {
-                                diags.push(diag(
-                                    line,
-                                    DiagnosticSeverity::Error,
-                                    "UNKNOWN_WORKFLOW",
-                                    format!(
-                                        "Step `{}` references unregistered sub-workflow `{wf_target}`",
-                                        step.id
-                                    ),
-                                ));
-                            }
-                        }
-                    }
+                    candidate_wfs.push(wf_target);
                 } else {
                     if dynamic_on.is_none() {
                         diags.push(diag(
                             line,
                             DiagnosticSeverity::Error,
-                            "MISSING_WORKFLOW_ON",
-                            format!("Workflow step `{}` must specify `workflow_on` expression", step.id),
+                            "MISSING_CASE_ON",
+                            format!(
+                                "Step `{}` must specify `on` expression alongside `cases`",
+                                step.id
+                            ),
                         ));
                     }
                     if !has_cases {
                         diags.push(diag(
                             line,
                             DiagnosticSeverity::Error,
-                            "EMPTY_WORKFLOW_CASES",
-                            format!("Workflow step `{}` must define `workflow_cases`", step.id),
+                            "EMPTY_CASES",
+                            format!("Step `{}` must define non-empty `cases`", step.id),
                         ));
                     } else {
-                        if !step.workflow_cases.contains_key("default") {
+                        let has_exhaustive_empty_split = (step.cases.contains_key("")
+                            || step.cases.contains_key(BRANCH_EMPTY_CASE))
+                            && step.cases.contains_key(BRANCH_NON_EMPTY_CASE);
+                        if !step.cases.contains_key("default") && !has_exhaustive_empty_split {
                             diags.push(diag(
                                 line,
                                 DiagnosticSeverity::Warning,
-                                "MISSING_WORKFLOW_DEFAULT",
+                                "MISSING_CASE_DEFAULT",
                                 format!(
-                                    "Workflow step `{}` has no `default` case in `workflow_cases`; unmatched values will fail at runtime",
+                                    "Step `{}` has no `default` case; unmatched values will fail at runtime",
                                     step.id
                                 ),
                             ));
                         }
-                        if let Some(avail) = available_workflows {
-                            for (case_key, target_wf) in &step.workflow_cases {
-                                if !target_wf.contains("{{") && !avail.contains(target_wf) {
-                                    diags.push(diag(
-                                        line,
-                                        DiagnosticSeverity::Error,
-                                        "UNKNOWN_WORKFLOW",
-                                        format!(
-                                            "Workflow step `{}` case `{case_key}` references unregistered sub-workflow `{target_wf}`",
-                                            step.id
-                                        ),
-                                    ));
+                        for target_wf in step.cases.values() {
+                            let t = target_wf.trim();
+                            if !t.is_empty() {
+                                candidate_wfs.push(t);
+                            }
+                        }
+                    }
+                }
+
+                for wf_target in candidate_wfs {
+                    if wf_target.contains("{{") {
+                        continue;
+                    }
+                    if let Some(avail) = available_workflows {
+                        if !avail.contains(wf_target) {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Error,
+                                "UNKNOWN_WORKFLOW",
+                                format!(
+                                    "Step `{}` references unregistered sub-workflow `{wf_target}`",
+                                    step.id
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(contracts) = workflow_contracts {
+                        if let Some(callee) = contracts.get(wf_target) {
+                            if let Some(schema_obj) =
+                                callee.input_schema.as_ref().and_then(|s| s.as_object())
+                            {
+                                if let Some(req_arr) =
+                                    schema_obj.get("required").and_then(|r| r.as_array())
+                                {
+                                    for req_key in req_arr.iter().filter_map(|v| v.as_str()) {
+                                        if !step.args.contains_key(req_key) {
+                                            diags.push(diag(
+                                                line,
+                                                DiagnosticSeverity::Error,
+                                                "MISSING_SUBWORKFLOW_ARG",
+                                                format!(
+                                                    "Step `{}` omits required argument `{req_key}` for sub-workflow `{wf_target}`",
+                                                    step.id
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                                if schema_obj.get("additionalProperties").and_then(|v| v.as_bool())
+                                    == Some(false)
+                                {
+                                    if let Some(props) =
+                                        schema_obj.get("properties").and_then(|p| p.as_object())
+                                    {
+                                        for arg_key in step.args.keys() {
+                                            if !props.contains_key(arg_key) {
+                                                diags.push(diag(
+                                                    line,
+                                                    DiagnosticSeverity::Warning,
+                                                    "UNKNOWN_SUBWORKFLOW_ARG",
+                                                    format!(
+                                                        "Step `{}` passes unknown argument `{arg_key}` to sub-workflow `{wf_target}`",
+                                                        step.id
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1367,7 +1558,211 @@ pub fn validate_workflow_with_options(
         }
     }
 
+    // Legacy sub-workflow output path & cross-workflow output field validation
+    let wf_out_field_re =
+        Regex::new(r"\{\{\s*steps\.([A-Za-z0-9_.-]+)\.output\.([A-Za-z0-9_-]+)").expect("regex");
+    let mut scan_texts: Vec<(u32, String)> = Vec::new();
+    for step in &wf.steps {
+        let line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
+        for v in step.args.values().chain(step.set_state.values()) {
+            let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+            scan_texts.push((line, s));
+        }
+        for expr in [
+            step.on.as_deref(),
+            step.workflow.as_deref(),
+            step.foreach.as_deref(),
+            step.checkpoint_key.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            scan_texts.push((line, expr.to_string()));
+        }
+    }
+    for section in wf.prompts.values() {
+        scan_texts.push((section.line, section.template.clone()));
+    }
+
+    for (line, text) in &scan_texts {
+        for caps in wf_out_field_re.captures_iter(text) {
+            let ref_step_id = &caps[1];
+            let ref_field = &caps[2];
+            let Some(&idx) = step_index.get(ref_step_id) else {
+                continue;
+            };
+            let target_step = &wf.steps[idx];
+            if target_step.step_type != StepType::Workflow {
+                continue;
+            }
+            if matches!(
+                ref_field,
+                "output" | "parsed" | "trace_id" | "status" | "workflow"
+            ) {
+                diags.push(diag(
+                    *line,
+                    DiagnosticSeverity::Error,
+                    "LEGACY_SUBWORKFLOW_OUTPUT_PATH",
+                    format!(
+                        "Legacy sub-workflow path `steps.{ref_step_id}.output.{ref_field}` is removed; use `steps.{ref_step_id}.output` (or `steps.{ref_step_id}.output.<field>`) for data and `steps.{ref_step_id}.meta.{ref_field}` for metadata"
+                    ),
+                ));
+                continue;
+            }
+            if let Some(contracts) = workflow_contracts {
+                let candidates = collect_workflow_step_targets(target_step);
+                for callee_name in candidates {
+                    if let Some(callee) = contracts.get(callee_name) {
+                        if let Some(props) = callee
+                            .output_schema
+                            .as_ref()
+                            .and_then(|s| s.get("properties"))
+                            .and_then(|p| p.as_object())
+                        {
+                            if !props.contains_key(ref_field) {
+                                diags.push(diag(
+                                    *line,
+                                    DiagnosticSeverity::Warning,
+                                    "UNKNOWN_SUBWORKFLOW_OUTPUT_FIELD",
+                                    format!(
+                                        "Referenced field `{ref_field}` is not declared in `{callee_name}` output_schema"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Workflow-level output_schema compatibility check against terminal-producing steps
+    if wf_output_schema_valid {
+        if let Some(wf_schema) = &wf.output_schema {
+            let wf_required: Vec<&str> = wf_schema
+                .get("required")
+                .and_then(|r| r.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+
+            for (idx, step) in wf.steps.iter().enumerate() {
+                let is_producing_terminal = step.terminal
+                    || step.next.as_deref() == Some(END_TARGET_ID)
+                    || step.step_type == StepType::End
+                    || (idx + 1 == wf.steps.len()
+                        && step.next.is_none()
+                        && step.step_type != StepType::Branch);
+                if !is_producing_terminal {
+                    continue;
+                }
+                let line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
+                match step.step_type {
+                    StepType::Llm => {
+                        if let Some(props) = step
+                            .output_schema
+                            .as_ref()
+                            .and_then(|s| s.get("properties"))
+                            .and_then(|p| p.as_object())
+                        {
+                            for req in &wf_required {
+                                if !props.contains_key(*req) {
+                                    diags.push(diag(
+                                        line,
+                                        DiagnosticSeverity::Error,
+                                        "OUTPUT_SCHEMA_MISSING_REQUIRED",
+                                        format!(
+                                            "Terminal step `{}` output schema misses required workflow output field `{req}`",
+                                            step.id
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Warning,
+                                "OUTPUT_SCHEMA_UNVERIFIED",
+                                format!(
+                                    "Terminal step `{}` has no declared output schema to verify workflow `output_schema`",
+                                    step.id
+                                ),
+                            ));
+                        }
+                    }
+                    StepType::Workflow => {
+                        let candidates = collect_workflow_step_targets(step);
+                        let mut verified_any = false;
+                        if let Some(contracts) = workflow_contracts {
+                            for callee_name in &candidates {
+                                if let Some(props) = contracts
+                                    .get(*callee_name)
+                                    .and_then(|c| c.output_schema.as_ref())
+                                    .and_then(|s| s.get("properties"))
+                                    .and_then(|p| p.as_object())
+                                {
+                                    verified_any = true;
+                                    for req in &wf_required {
+                                        if !props.contains_key(*req) {
+                                            diags.push(diag(
+                                                line,
+                                                DiagnosticSeverity::Error,
+                                                "OUTPUT_SCHEMA_MISSING_REQUIRED",
+                                                format!(
+                                                    "Terminal step `{}` output schema misses required workflow output field `{req}`",
+                                                    step.id
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !verified_any {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Warning,
+                                "OUTPUT_SCHEMA_UNVERIFIED",
+                                format!(
+                                    "Terminal step `{}` has no declared output schema to verify workflow `output_schema`",
+                                    step.id
+                                ),
+                            ));
+                        }
+                    }
+                    StepType::Tool | StepType::End => {
+                        diags.push(diag(
+                            line,
+                            DiagnosticSeverity::Warning,
+                            "OUTPUT_SCHEMA_UNVERIFIED",
+                            format!(
+                                "Terminal step `{}` has no declared output schema to verify workflow `output_schema`",
+                                step.id
+                            ),
+                        ));
+                    }
+                    StepType::Branch => {}
+                }
+            }
+        }
+    }
+
     diags
+}
+
+fn collect_workflow_step_targets(step: &StepDefinition) -> Vec<&str> {
+    if let Some(static_wf) = step
+        .workflow
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("{{"))
+    {
+        return vec![static_wf];
+    }
+    step.cases
+        .values()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.contains("{{"))
+        .collect()
 }
 
 pub fn infer_input_fields(wf: &ParsedWorkflow) -> Vec<InferredInputField> {
@@ -1437,7 +1832,6 @@ pub fn infer_input_fields(wf: &ParsedWorkflow) -> Vec<InferredInputField> {
         for expr in [
             step.on.as_deref(),
             step.workflow.as_deref(),
-            step.workflow_on.as_deref(),
             step.foreach.as_deref(),
             step.checkpoint_key.as_deref(),
         ]
@@ -1489,6 +1883,30 @@ pub fn collect_workspace_workflow_names(wf_dir: &Path) -> HashSet<String> {
         }
     }
     names
+}
+
+pub fn collect_workspace_workflows(wf_dir: &Path) -> HashMap<String, ParsedWorkflow> {
+    let mut map = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(wf_dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = parse_workflow_markdown(&raw) {
+                if !parsed.name.trim().is_empty() {
+                    map.insert(parsed.name.clone(), parsed.clone());
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    map.entry(stem.to_string()).or_insert(parsed);
+                }
+            }
+        }
+    }
+    map
 }
 
 /// Match a step `tools` whitelist entry (`*`, `<mcp>.*`, or exact tool name) against a concrete tool name.

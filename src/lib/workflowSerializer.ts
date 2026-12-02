@@ -60,6 +60,7 @@ export interface EditableWorkflowDoc {
   schedule: WorkflowScheduleModel | null;
   token_budget: WorkflowTokenBudget | null;
   input_schema: Record<string, unknown> | null;
+  output_schema?: Record<string, unknown> | null;
   steps: StepDefinition[];
   prompts: Record<string, string>;
 }
@@ -473,35 +474,46 @@ export function parsedToEditableDoc(
       ? (JSON.parse(JSON.stringify(parsed.input_schema)) as Record<string, unknown>)
       : null;
 
-  const steps: StepDefinition[] = (parsed.steps ?? []).map((st) => ({
-    id: st.id,
-    type: st.type,
-    tool: st.tool ?? undefined,
-    workflow: st.workflow ?? undefined,
-    workflow_on: st.workflow_on ?? undefined,
-    workflow_cases: st.workflow_cases ? { ...st.workflow_cases } : undefined,
-    foreach: st.foreach ?? undefined,
-    item_var: st.item_var ?? undefined,
-    checkpoint_key: st.checkpoint_key ?? undefined,
-    args: st.args ? (JSON.parse(JSON.stringify(st.args)) as Record<string, unknown>) : undefined,
-    model: st.model ?? undefined,
-    temperature: typeof st.temperature === "number" ? st.temperature : undefined,
-    tools: Array.isArray(st.tools) ? [...st.tools] : undefined,
-    output_schema:
-      st.output_schema !== undefined && st.output_schema !== null
-        ? JSON.parse(JSON.stringify(st.output_schema))
+  const outputSchema =
+    parsed.output_schema &&
+    typeof parsed.output_schema === "object" &&
+    !Array.isArray(parsed.output_schema)
+      ? (JSON.parse(JSON.stringify(parsed.output_schema)) as Record<string, unknown>)
+      : null;
+
+  const steps: StepDefinition[] = (parsed.steps ?? []).map((st) => {
+    const isAction = st.type !== "branch" && st.type !== "end";
+    return {
+      id: st.id,
+      type: st.type,
+      tool: st.tool ?? undefined,
+      workflow: st.workflow ?? undefined,
+      foreach: isAction ? (st.foreach ?? undefined) : undefined,
+      item_var: isAction ? (st.item_var ?? undefined) : undefined,
+      checkpoint_key: isAction ? (st.checkpoint_key ?? undefined) : undefined,
+      retry: isAction && st.retry ? JSON.parse(JSON.stringify(st.retry)) : undefined,
+      timeout: isAction ? (st.timeout ?? undefined) : undefined,
+      on_error: isAction ? (st.on_error ?? undefined) : undefined,
+      args: st.args ? (JSON.parse(JSON.stringify(st.args)) as Record<string, unknown>) : undefined,
+      model: st.model ?? undefined,
+      temperature: typeof st.temperature === "number" ? st.temperature : undefined,
+      tools: Array.isArray(st.tools) ? [...st.tools] : undefined,
+      output_schema:
+        st.output_schema !== undefined && st.output_schema !== null
+          ? JSON.parse(JSON.stringify(st.output_schema))
+          : undefined,
+      on: st.on ?? undefined,
+      cases: st.cases ? { ...st.cases } : undefined,
+      next: isAction ? (st.next ?? undefined) : undefined,
+      max_visits: typeof st.max_visits === "number" ? st.max_visits : undefined,
+      on_limit: st.on_limit ?? undefined,
+      set_state: st.set_state
+        ? (JSON.parse(JSON.stringify(st.set_state)) as Record<string, unknown>)
         : undefined,
-    on: st.on ?? undefined,
-    cases: st.cases ? { ...st.cases } : undefined,
-    next: st.next ?? undefined,
-    max_visits: typeof st.max_visits === "number" ? st.max_visits : undefined,
-    on_limit: st.on_limit ?? undefined,
-    set_state: st.set_state
-      ? (JSON.parse(JSON.stringify(st.set_state)) as Record<string, unknown>)
-      : undefined,
-    terminal: Boolean(st.terminal),
-    append_context: Boolean(st.append_context),
-  }));
+      terminal: isAction ? Boolean(st.terminal) : false,
+      append_context: isAction ? Boolean(st.append_context) : false,
+    };
+  });
 
   return {
     name: parsed.name ?? "",
@@ -517,6 +529,7 @@ export function parsedToEditableDoc(
     schedule,
     token_budget: tokenBudget,
     input_schema: inputSchema,
+    output_schema: outputSchema,
     steps,
     prompts,
   };
@@ -654,6 +667,9 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
   if (doc.input_schema && Object.keys(doc.input_schema).length > 0) {
     fm.push(...serializeYamlKeyValue("", 0, "input_schema", doc.input_schema));
   }
+  if (doc.output_schema && Object.keys(doc.output_schema).length > 0) {
+    fm.push(...serializeYamlKeyValue("", 0, "output_schema", doc.output_schema));
+  }
 
   if (doc.steps.length === 0) {
     fm.push("steps: []");
@@ -663,10 +679,18 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
       if (idx > 0) fm.push("");
       fm.push(`  - id: ${formatYamlScalar(step.id)}`);
       fm.push(`    type: ${step.type}`);
+      const isAction = step.type !== "branch" && step.type !== "end";
 
       if (step.type === "tool") {
-        if (step.tool) {
-          fm.push(`    tool: ${formatYamlScalar(step.tool)}`);
+        if (step.tool && step.tool.trim()) {
+          fm.push(`    tool: ${formatYamlScalar(step.tool.trim())}`);
+        } else {
+          if (step.on !== undefined && step.on !== null && step.on.trim()) {
+            fm.push(`    on: ${JSON.stringify(step.on)}`);
+          }
+          if (step.cases && Object.keys(step.cases).length > 0) {
+            fm.push(...serializeStringMapYaml("cases", step.cases));
+          }
         }
         const args = step.args ?? {};
         if (Object.keys(args).length === 0) {
@@ -703,12 +727,13 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
       } else if (step.type === "workflow") {
         if (step.workflow && step.workflow.trim()) {
           fm.push(`    workflow: ${formatYamlScalar(step.workflow.trim())}`);
-        }
-        if (step.workflow_on !== undefined && step.workflow_on !== null && step.workflow_on.trim()) {
-          fm.push(`    workflow_on: ${JSON.stringify(step.workflow_on)}`);
-        }
-        if (step.workflow_cases && Object.keys(step.workflow_cases).length > 0) {
-          fm.push(...serializeStringMapYaml("workflow_cases", step.workflow_cases));
+        } else {
+          if (step.on !== undefined && step.on !== null && step.on.trim()) {
+            fm.push(`    on: ${JSON.stringify(step.on)}`);
+          }
+          if (step.cases && Object.keys(step.cases).length > 0) {
+            fm.push(...serializeStringMapYaml("cases", step.cases));
+          }
         }
         const args = step.args ?? {};
         if (Object.keys(args).length > 0) {
@@ -716,14 +741,31 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
         }
       }
 
-      if (step.foreach && step.foreach.trim()) {
-        fm.push(`    foreach: ${JSON.stringify(step.foreach.trim())}`);
-      }
-      if (step.item_var && step.item_var.trim() && step.item_var.trim() !== "item") {
-        fm.push(`    item_var: ${formatYamlScalar(step.item_var.trim())}`);
-      }
-      if (step.checkpoint_key && step.checkpoint_key.trim()) {
-        fm.push(`    checkpoint_key: ${JSON.stringify(step.checkpoint_key.trim())}`);
+      if (isAction) {
+        if (step.foreach && step.foreach.trim()) {
+          fm.push(`    foreach: ${JSON.stringify(step.foreach.trim())}`);
+        }
+        if (step.item_var && step.item_var.trim() && step.item_var.trim() !== "item") {
+          fm.push(`    item_var: ${formatYamlScalar(step.item_var.trim())}`);
+        }
+        if (step.checkpoint_key && step.checkpoint_key.trim()) {
+          fm.push(`    checkpoint_key: ${JSON.stringify(step.checkpoint_key.trim())}`);
+        }
+        if (typeof step.retry === "number") {
+          fm.push(`    retry: ${Math.round(step.retry)}`);
+        } else if (step.retry && typeof step.retry === "object") {
+          fm.push("    retry:");
+          fm.push(`      max_attempts: ${Math.round(step.retry.max_attempts)}`);
+          if (step.retry.backoff && step.retry.backoff.trim() && step.retry.backoff.trim() !== "1s") {
+            fm.push(`      backoff: ${formatYamlScalar(step.retry.backoff.trim())}`);
+          }
+        }
+        if (step.timeout && step.timeout.trim()) {
+          fm.push(`    timeout: ${formatYamlScalar(step.timeout.trim())}`);
+        }
+        if (step.on_error && step.on_error.trim()) {
+          fm.push(`    on_error: ${formatYamlScalar(step.on_error.trim())}`);
+        }
       }
       if (typeof step.max_visits === "number" && step.max_visits >= 1) {
         fm.push(`    max_visits: ${Math.round(step.max_visits)}`);
@@ -735,14 +777,16 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
         fm.push(...serializeYamlKeyValue("    ", 4, "set_state", step.set_state));
       }
 
-      if (step.append_context) {
-        fm.push("    append_context: true");
-      }
-      if (step.terminal) {
-        fm.push("    terminal: true");
-      }
-      if (step.next && step.next.trim()) {
-        fm.push(`    next: ${formatYamlScalar(step.next.trim())}`);
+      if (isAction) {
+        if (step.append_context) {
+          fm.push("    append_context: true");
+        }
+        if (step.terminal) {
+          fm.push("    terminal: true");
+        }
+        if (step.next && step.next.trim()) {
+          fm.push(`    next: ${formatYamlScalar(step.next.trim())}`);
+        }
       }
     });
   }
@@ -880,7 +924,6 @@ export function scanInputVariables(doc: EditableWorkflowDoc): string[] {
   for (const step of doc.steps) {
     if (step.on) scanStr(step.on);
     if (step.workflow) scanStr(step.workflow);
-    if (step.workflow_on) scanStr(step.workflow_on);
     if (step.foreach) scanStr(step.foreach);
     if (step.checkpoint_key) scanStr(step.checkpoint_key);
     if (step.args) {

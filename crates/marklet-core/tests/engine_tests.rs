@@ -1031,8 +1031,8 @@ steps:
       additionalProperties: false
   - id: run_scenario
     type: workflow
-    workflow_on: "{{steps.classify_intent.output.intent}}"
-    workflow_cases:
+    on: "{{steps.classify_intent.output.intent}}"
+    cases:
       req_analysis: req_analysis_loop
       jira_query: jira_query_loop
       default: req_analysis_loop
@@ -1045,7 +1045,7 @@ steps:
     tool: reply_wecom_group
     args:
       group: "{{input.group}}"
-      message: "{{steps.run_scenario.output.output}}"
+      message: "{{steps.run_scenario.output}}"
     terminal: true
 ---
 
@@ -3136,7 +3136,7 @@ HAD_CONTENT
     assert!(
         diags
             .iter()
-            .all(|d| d.severity != DiagnosticSeverity::Error && d.code != "MISSING_BRANCH_DEFAULT"),
+            .all(|d| d.severity != DiagnosticSeverity::Error && d.code != "MISSING_CASE_DEFAULT"),
         "unexpected diags: {diags:?}"
     );
 
@@ -3218,7 +3218,7 @@ NON_EMPTY_FALLBACK
     assert!(
         diags2
             .iter()
-            .all(|d| d.severity != DiagnosticSeverity::Error && d.code != "MISSING_BRANCH_DEFAULT"),
+            .all(|d| d.severity != DiagnosticSeverity::Error && d.code != "MISSING_CASE_DEFAULT"),
         "unexpected diags: {diags2:?}"
     );
 
@@ -4334,6 +4334,7 @@ Should not allow prompt section on tool step
             registered_models: Some(&reg_models),
             available_workflows: None,
             configured_mcp_servers: None,
+            workflow_contracts: None,
         },
     );
 
@@ -4347,4 +4348,503 @@ Should not allow prompt section on tool step
     assert!(has("FOREACH_NOT_LIST", DiagnosticSeverity::Error), "{diags:?}");
     assert!(has("INVALID_RETRY", DiagnosticSeverity::Error), "{diags:?}");
     assert!(has("RETRY_REQUESTS_APPROVAL_AGAIN", DiagnosticSeverity::Warning), "{diags:?}");
+}
+
+#[tokio::test]
+async fn phase0_child_output_schema_violation_and_unwrapped_meta() {
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("p0_contracts_ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: emit_json
+    type: bash
+    description: Echo JSON payload
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' \"$1\"", "--", "{{payload}}"]
+    parameters:
+      type: object
+      properties:
+        payload: { type: string }
+      required: ["payload"]
+"#,
+    )
+    .unwrap();
+
+    // Child workflow with strict output_schema
+    std::fs::write(
+        ws_dir.join("workflows/strict_child.md"),
+        r#"---
+name: strict_child
+model: mock-smart
+output_schema:
+  type: object
+  properties:
+    answer: { type: string }
+  required: ["answer"]
+  additionalProperties: false
+steps:
+  - id: emit
+    type: tool
+    tool: emit_json
+    args:
+      payload: "{{input.payload}}"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "p0_contracts_ws".to_string(),
+        name: "Contracts WS".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: "2026-12-03T00:00:00Z".to_string(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let wf_parent = parse_workflow_markdown(
+        r#"---
+name: parent_contract
+model: mock-smart
+output_schema:
+  type: object
+  properties:
+    wrapped_answer: { type: string }
+    child_status: { type: string }
+  required: ["wrapped_answer", "child_status"]
+steps:
+  - id: child
+    type: workflow
+    workflow: strict_child
+    args:
+      payload: "{{input.payload}}"
+    on_error: fallback
+  - id: format_ok
+    type: end
+  - id: fallback
+    type: end
+---
+
+## format_ok
+{"wrapped_answer": "{{steps.child.output.answer}}", "child_status": "{{steps.child.meta.status}}", "has_trace": "{{steps.child.meta.trace_id}}"}
+
+## fallback
+{"wrapped_answer": "fallback:{{steps.child.error}}", "child_status": "{{steps.child.meta.status}}"}
+"#,
+    )
+    .unwrap();
+
+    // 1. Valid child output unwraps cleanly into steps.child.output.answer & steps.child.meta.*
+    let run_ok = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_contract_ok".to_string(),
+        session_id: "sess_contract_ok".to_string(),
+        workspace: ws.clone(),
+        workflow: wf_parent.clone(),
+        input: json!({ "payload": r#"{"answer":"ok"}"# }),
+        source: "test".to_string(),
+        models: models.clone(),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run_ok.status, RunStatus::Completed, "err: {:?}", run_ok.error);
+    let out_val: serde_json::Value =
+        serde_json::from_str(run_ok.final_output.as_deref().unwrap()).unwrap();
+    assert_eq!(out_val["wrapped_answer"], "ok");
+    assert_eq!(out_val["child_status"], "completed");
+    assert!(out_val["has_trace"].as_str().unwrap().starts_with("trc_"));
+
+    // 2. Invalid child output fails child with output_schema_violation and routes parent on_error
+    let run_fallback = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_contract_fb".to_string(),
+        session_id: "sess_contract_fb".to_string(),
+        workspace: ws.clone(),
+        workflow: wf_parent,
+        input: json!({ "payload": "not valid json" }),
+        source: "test".to_string(),
+        models: models.clone(),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run_fallback.status, RunStatus::Completed);
+    let fb_val: serde_json::Value =
+        serde_json::from_str(run_fallback.final_output.as_deref().unwrap()).unwrap();
+    assert!(
+        fb_val["wrapped_answer"]
+            .as_str()
+            .unwrap()
+            .contains("output_schema_violation"),
+        "got: {fb_val:?}"
+    );
+    assert_eq!(fb_val["child_status"], "failed");
+
+    // 3. Direct workflow output_schema mismatch fails the run itself
+    let strict_child_wf =
+        parse_workflow_markdown(&std::fs::read_to_string(ws_dir.join("workflows/strict_child.md")).unwrap())
+            .unwrap();
+    let run_child_bad = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_child_bad".to_string(),
+        session_id: "sess_child_bad".to_string(),
+        workspace: ws,
+        workflow: strict_child_wf,
+        input: json!({ "payload": r#"{"wrong":123}"# }),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store,
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run_child_bad.status, RunStatus::Failed);
+    assert!(
+        run_child_bad
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("output_schema_violation:"),
+        "got: {:?}",
+        run_child_bad.error
+    );
+}
+
+#[tokio::test]
+async fn phase0_tool_case_map_dispatch_and_fanout_workflow_meta() {
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("casemap_ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: tool_a
+    type: bash
+    description: Tool A
+    command: "/bin/sh"
+    args: ["-c", "echo from_a:{{v}}"]
+    parameters:
+      type: object
+      properties:
+        v: { type: string }
+  - name: tool_b
+    type: bash
+    description: Tool B
+    command: "/bin/sh"
+    args: ["-c", "echo from_b:{{v}}"]
+    parameters:
+      type: object
+      properties:
+        v: { type: string }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/mini_child.md"),
+        r#"---
+name: mini_child
+model: mock-smart
+steps:
+  - id: run
+    type: end
+---
+
+## run
+{"v": "{{input.v}}"}
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "casemap_ws".to_string(),
+        name: "CaseMap WS".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: "2026-12-03T00:00:00Z".to_string(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let wf = parse_workflow_markdown(
+        r#"---
+name: tool_casemap_and_fanout
+model: mock-smart
+steps:
+  - id: dispatch_tool
+    type: tool
+    on: "{{input.ch}}"
+    cases:
+      a: tool_a
+      default: tool_b
+    args:
+      v: "{{input.ch}}"
+  - id: fan_wf
+    type: workflow
+    foreach: '["x", "y"]'
+    item_var: elem
+    workflow: mini_child
+    args:
+      v: "{{elem}}"
+  - id: done
+    type: end
+---
+
+## done
+{{steps.dispatch_tool.output}}
+"#,
+    )
+    .unwrap();
+
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_cm_1".to_string(),
+        session_id: "sess_cm_1".to_string(),
+        workspace: ws,
+        workflow: wf,
+        input: json!({ "ch": "a" }),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.final_output.as_deref(), Some("from_a:a"));
+
+    let detail = store.get_run_detail("trc_cm_1").await.unwrap().unwrap();
+    let bd = detail.steps[0].branch_decision.as_ref().unwrap();
+    assert_eq!(bd.on_value, "a");
+    assert_eq!(bd.matched_case, "a");
+    assert_eq!(bd.target_step_id, "tool_a");
+
+    // Fan-out workflow item uses unwrapped output & `meta`
+    let fan_json = detail.steps[1].output_json.as_ref().unwrap();
+    let item0 = &fan_json["items"][0];
+    assert!(item0.get("workflow").is_none());
+    assert!(item0.get("trace_id").is_none());
+    assert_eq!(item0["meta"]["workflow"], "mini_child");
+    assert_eq!(item0["meta"]["status"], "completed");
+    assert_eq!(item0["meta"]["attempts"], 1);
+    assert_eq!(item0["output"]["v"], "x");
+}
+
+#[test]
+fn phase0_commit2_legacy_and_cross_workflow_diagnostics() {
+    use marklet_core::config::workflow::{
+        validate_workflow_with_options, WorkflowValidationOptions,
+    };
+    use std::collections::HashMap;
+
+    let mut reg_tools = HashSet::new();
+    reg_tools.insert("safe_tool".to_string());
+    let mut avail_wfs = HashSet::new();
+    avail_wfs.insert("callee_wf".to_string());
+    let mut reg_models = HashSet::new();
+    reg_models.insert("mock-smart".to_string());
+
+    let callee = parse_workflow_markdown(
+        r#"---
+name: callee_wf
+model: mock-smart
+input_schema:
+  type: object
+  properties:
+    query: { type: string }
+  required: ["query"]
+  additionalProperties: false
+output_schema:
+  type: object
+  properties:
+    result: { type: string }
+  required: ["result"]
+steps:
+  - id: ask
+    type: llm
+    output_schema:
+      type: object
+      properties:
+        result: { type: string }
+      required: ["result"]
+    terminal: true
+---
+
+## ask
+{{input.query}}
+"#,
+    )
+    .unwrap();
+    let mut contracts = HashMap::new();
+    contracts.insert("callee_wf".to_string(), callee);
+
+    // 1. Legacy syntax + ambiguous/missing Case Map + cross-workflow errors/warnings
+    let caller = parse_workflow_markdown(
+        r#"---
+name: legacy_and_cross
+model: mock-smart
+output_schema:
+  type: object
+  properties:
+    must_have: { type: string }
+  required: ["must_have"]
+steps:
+  - id: old_wf
+    type: workflow
+    workflow_on: "{{input.x?}}"
+    workflow_cases:
+      a: callee_wf
+  - id: bad_tool
+    type: tool
+    tool: safe_tool
+    on: "x"
+    cases:
+      x: safe_tool
+  - id: missing_tool
+    type: tool
+  - id: bad_casemap
+    type: tool
+    cases:
+      only: safe_tool
+  - id: call_contract
+    type: workflow
+    workflow: callee_wf
+    args:
+      wrong_key: "abc"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let caller_with_ref = parse_workflow_markdown(
+        &format!(
+            "{}\n",
+            caller.raw_markdown.replace(
+                "wrong_key: \"abc\"",
+                "wrong_key: \"{{steps.call_contract.output.output}} {{steps.call_contract.output.nonexistent}}\""
+            )
+        ),
+    )
+    .unwrap();
+
+    let diags = validate_workflow_with_options(
+        &caller_with_ref,
+        &WorkflowValidationOptions {
+            registered_tools: Some(&reg_tools),
+            approval_gated_tools: None,
+            registered_models: Some(&reg_models),
+            available_workflows: Some(&avail_wfs),
+            configured_mcp_servers: None,
+            workflow_contracts: Some(&contracts),
+        },
+    );
+
+    let has = |code: &str, sev: DiagnosticSeverity| {
+        diags.iter().any(|d| d.code == code && d.severity == sev)
+    };
+    assert!(has("LEGACY_WORKFLOW_CASE_MAP", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("LEGACY_SUBWORKFLOW_OUTPUT_PATH", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("AMBIGUOUS_TOOL_TARGET", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("MISSING_TOOL_TARGET", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("MISSING_CASE_ON", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("MISSING_CASE_DEFAULT", DiagnosticSeverity::Warning), "{diags:?}");
+    assert!(has("MISSING_SUBWORKFLOW_ARG", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("UNKNOWN_SUBWORKFLOW_ARG", DiagnosticSeverity::Warning), "{diags:?}");
+    assert!(has("UNKNOWN_SUBWORKFLOW_OUTPUT_FIELD", DiagnosticSeverity::Warning), "{diags:?}");
+    assert!(has("OUTPUT_SCHEMA_MISSING_REQUIRED", DiagnosticSeverity::Error), "{diags:?}");
+
+    // 2. Invalid output_schema and unverified terminal step
+    let bad_schema_wf = parse_workflow_markdown(
+        r#"---
+name: bad_out_schema
+model: mock-smart
+output_schema:
+  type: 12345
+steps:
+  - id: done
+    type: end
+---
+"#,
+    )
+    .unwrap();
+    let d_bad = validate_workflow(&bad_schema_wf, None, None);
+    assert!(d_bad.iter().any(|d| d.code == "INVALID_OUTPUT_SCHEMA"), "{d_bad:?}");
+
+    let unverified_wf = parse_workflow_markdown(
+        r#"---
+name: unverified_out
+model: mock-smart
+output_schema:
+  type: object
+  required: ["x"]
+steps:
+  - id: done
+    type: end
+---
+"#,
+    )
+    .unwrap();
+    let d_unv = validate_workflow(&unverified_wf, None, None);
+    assert!(
+        d_unv
+            .iter()
+            .any(|d| d.code == "OUTPUT_SCHEMA_UNVERIFIED" && d.severity == DiagnosticSeverity::Warning),
+        "{d_unv:?}"
+    );
 }

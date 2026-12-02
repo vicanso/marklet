@@ -82,6 +82,7 @@ export interface StepExecutionRecord {
   branch_decision?: BranchDecision | null;
   token_usage: TokenUsage;
   reasoning_text?: string | null;
+  attempts?: number;
   latency_ms: number;
   error?: string | null;
   started_at: string;
@@ -215,16 +216,22 @@ export interface TokenBudgetStatus {
   resets_at?: string | null;
 }
 
+export interface StepRetryPolicy {
+  max_attempts: number;
+  backoff?: string;
+}
+
 export interface StepDefinition {
   id: string;
   type: "tool" | "llm" | "branch" | "workflow" | "end";
   tool?: string | null;
   workflow?: string | null;
-  workflow_on?: string | null;
-  workflow_cases?: Record<string, string>;
   foreach?: string | null;
   item_var?: string | null;
   checkpoint_key?: string | null;
+  retry?: number | StepRetryPolicy | null;
+  timeout?: string | null;
+  on_error?: string | null;
   args?: Record<string, unknown>;
   model?: string | null;
   tools?: string[];
@@ -258,6 +265,7 @@ export interface ParsedWorkflow {
   schedule?: WorkflowSchedule | null;
   token_budget?: WorkflowTokenBudget | null;
   input_schema?: unknown;
+  output_schema?: unknown;
   steps: StepDefinition[];
   prompts?: Record<string, PromptSection>;
 }

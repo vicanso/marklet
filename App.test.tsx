@@ -12,7 +12,8 @@ import {
   toggleToolInWhitelist,
 } from "./src/components/WorkflowVisualBuilder";
 import { createDefaultStep } from "./src/lib/workflowTemplates";
-import type { UnifiedToolInfo } from "./src/store/types";
+import { parsedToEditableDoc, serializeWorkflowMarkdown } from "./src/lib/workflowSerializer";
+import type { ParsedWorkflow, UnifiedToolInfo } from "./src/store/types";
 
 test(
   "boots starter workspace and navigates across studio sections",
@@ -1168,3 +1169,66 @@ test(
   },
   45_000,
 );
+
+test("round-trips output_schema, retry, timeout, on_error, and tool/workflow Case Maps without loss", () => {
+  const parsed: ParsedWorkflow = {
+    name: "resilient_roundtrip",
+    description: "Tests Phase 0 fields",
+    model: "mock-smart",
+    max_tool_steps: 4,
+    max_workflow_steps: 20,
+    output_schema: {
+      type: "object",
+      properties: { answer: { type: "string" } },
+      required: ["answer"],
+    },
+    steps: [
+      {
+        id: "route_tool",
+        type: "tool",
+        on: "{{input.ch}}",
+        cases: { a: "tool_a", default: "tool_b" },
+        args: { id: "{{input.id}}" },
+        timeout: "500ms",
+        retry: { max_attempts: 3, backoff: "2s" },
+        on_error: "recover",
+      },
+      {
+        id: "route_wf",
+        type: "workflow",
+        on: "{{steps.route_tool.output}}",
+        cases: { ok: "wf_ok", default: "wf_fb" },
+        args: { q: "{{input.q}}" },
+        terminal: true,
+      },
+      {
+        id: "recover",
+        type: "end",
+        terminal: true,
+      },
+    ],
+    prompts: {
+      recover: { step_id: "recover", line: 1, template: "{\"answer\":\"recovered\"}" },
+    },
+  };
+
+  const doc = parsedToEditableDoc(parsed);
+  // End step should strip disallowed terminal: true
+  expect(doc.steps[2].terminal).toBe(false);
+  expect(doc.output_schema).toEqual(parsed.output_schema);
+  expect(doc.steps[0].on).toBe("{{input.ch}}");
+  expect(doc.steps[0].cases).toEqual({ a: "tool_a", default: "tool_b" });
+  expect(doc.steps[0].retry).toEqual({ max_attempts: 3, backoff: "2s" });
+  expect(doc.steps[0].timeout).toBe("500ms");
+  expect(doc.steps[0].on_error).toBe("recover");
+
+  const md = serializeWorkflowMarkdown(doc);
+  expect(md.includes("output_schema:")).toBe(true);
+  expect(md.includes("workflow_on:")).toBe(false);
+  expect(md.includes("workflow_cases:")).toBe(false);
+  expect(md.includes("max_attempts: 3")).toBe(true);
+  expect(md.includes("backoff: 2s")).toBe(true);
+  expect(md.includes("timeout: 500ms")).toBe(true);
+  expect(md.includes("on_error: recover")).toBe(true);
+  expect(md.includes("- id: recover\n    type: end\n---")).toBe(true);
+});

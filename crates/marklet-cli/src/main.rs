@@ -9,8 +9,8 @@ use marklet_core::config::models::load_models_for_workspace;
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::tools::{load_tools_file, ToolType, TsRuntime};
 use marklet_core::config::workflow::{
-    collect_workspace_workflow_names, parse_workflow_markdown, validate_workflow_with_options,
-    DiagnosticSeverity, WorkflowValidationOptions,
+    collect_workspace_workflow_names, collect_workspace_workflows, parse_workflow_markdown,
+    validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
 };
 use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
 use marklet_core::engine::events::{RunEvent, RunStatus};
@@ -681,6 +681,7 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
 
     let wf_dir = ws_dir.join("workflows");
     let avail_wfs = collect_workspace_workflow_names(&wf_dir);
+    let wf_contracts = collect_workspace_workflows(&wf_dir);
     let entries = std::fs::read_dir(&wf_dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
         if entry.path().extension().and_then(|x| x.to_str()) != Some("md") {
@@ -698,6 +699,7 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
                         registered_models: Some(&reg_models),
                         available_workflows: Some(&avail_wfs),
                         configured_mcp_servers: Some(&configured_mcp),
+                        workflow_contracts: Some(&wf_contracts),
                     },
                 );
                 if diags.is_empty() {

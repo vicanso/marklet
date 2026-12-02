@@ -625,11 +625,14 @@ export function buildToolArgUpstreamChips(
 
 export function buildStepSummary(step: StepDefinition, doc: EditableWorkflowDoc): string {
   if (step.type === "tool") {
-    return step.tool ? `→ ${step.tool}` : L("(no tool selected)", "（未选择工具）");
+    if (step.tool) return `→ ${step.tool}`;
+    const cnt = Object.keys(step.cases ?? {}).length;
+    if (cnt > 0) return L(`${cnt} tool cases`, `${cnt} 条工具映射`);
+    return L("(no tool selected)", "（未选择工具）");
   }
   if (step.type === "workflow") {
     if (step.workflow) return `⇒ ${step.workflow}`;
-    const cnt = Object.keys(step.workflow_cases ?? {}).length;
+    const cnt = Object.keys(step.cases ?? {}).length;
     return L(`${cnt} routes`, `${cnt} 条子流路由`);
   }
   if (step.type === "branch") {

@@ -30,9 +30,10 @@ use marklet_core::config::tools::{
     ToolType, ToolsYamlFile, TsRuntime,
 };
 use marklet_core::config::workflow::{
-    collect_workspace_workflow_names, infer_input_fields, parse_workflow_markdown,
-    validate_workflow_with_options, DiagnosticSeverity, InferredInputField, ParsedWorkflow,
-    TokenBudgetStatus, WorkflowDiagnostic, WorkflowValidationOptions,
+    collect_workspace_workflow_names, collect_workspace_workflows, infer_input_fields,
+    parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
+    InferredInputField, ParsedWorkflow, TokenBudgetStatus, WorkflowDiagnostic,
+    WorkflowValidationOptions,
 };
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::{
@@ -448,6 +449,7 @@ impl DaemonState {
                 let approval_tools = rt.registry.approval_gated_names().await;
                 let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
                 let avail_wfs = collect_workspace_workflow_names(&wf_dir);
+                let wf_contracts = collect_workspace_workflows(&wf_dir);
                 let configured_mcp = rt.configured_mcp_servers();
                 if let Ok(entries) = std::fs::read_dir(&wf_dir) {
                     for entry in entries.flatten() {
@@ -474,6 +476,7 @@ impl DaemonState {
                                 registered_models: Some(&reg_models),
                                 available_workflows: Some(&avail_wfs),
                                 configured_mcp_servers: Some(&configured_mcp),
+                                workflow_contracts: Some(&wf_contracts),
                             },
                         );
                         if diags.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
@@ -949,6 +952,7 @@ impl DaemonState {
         let approval_tools = rt.registry.approval_gated_names().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
         let avail_wfs = collect_workspace_workflow_names(&wf_dir);
+        let wf_contracts = collect_workspace_workflows(&wf_dir);
         let configured_mcp = rt.configured_mcp_servers();
 
         let mut entries: Vec<_> = std::fs::read_dir(&wf_dir)
@@ -973,6 +977,7 @@ impl DaemonState {
                             registered_models: Some(&reg_models),
                             available_workflows: Some(&avail_wfs),
                             configured_mcp_servers: Some(&configured_mcp),
+                            workflow_contracts: Some(&wf_contracts),
                         },
                     );
                     let error_count = diags
@@ -1050,7 +1055,9 @@ impl DaemonState {
         let reg_tools = rt.registry.registered_names().await;
         let approval_tools = rt.registry.approval_gated_names().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
-        let avail_wfs = collect_workspace_workflow_names(&Path::new(&rt.workspace.path).join("workflows"));
+        let wf_dir = Path::new(&rt.workspace.path).join("workflows");
+        let avail_wfs = collect_workspace_workflow_names(&wf_dir);
+        let wf_contracts = collect_workspace_workflows(&wf_dir);
         let configured_mcp = rt.configured_mcp_servers();
         match parse_workflow_markdown(raw) {
             Ok(parsed) => {
@@ -1062,6 +1069,7 @@ impl DaemonState {
                         registered_models: Some(&reg_models),
                         available_workflows: Some(&avail_wfs),
                         configured_mcp_servers: Some(&configured_mcp),
+                        workflow_contracts: Some(&wf_contracts),
                     },
                 );
                 let inputs = infer_input_fields(&parsed);

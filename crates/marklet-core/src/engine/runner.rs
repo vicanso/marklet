@@ -16,9 +16,9 @@ use crate::config::template::{
     render_json_value, render_string, render_tool_args, RunContext, StepOutputValue,
 };
 use crate::config::workflow::{
-    is_allowed_tool, parse_step_timeout, parse_workflow_markdown, NormalizedTokenBudget,
-    ParsedWorkflow, StepDefinition, StepType, TokenBudgetStatus, BRANCH_EMPTY_CASE,
-    BRANCH_NON_EMPTY_CASE, END_TARGET_ID,
+    is_allowed_tool, parse_step_timeout, parse_workflow_markdown, resolve_case_map,
+    NormalizedTokenBudget, ParsedWorkflow, StepDefinition, StepType, TokenBudgetStatus,
+    END_TARGET_ID,
 };
 use crate::llm::{build_provider, complete_with_structured_fallback, ChatMessage, TokenUsage};
 use crate::registry::bash::{truncate_chars, ToolExecOutcome};
@@ -560,8 +560,9 @@ pub async fn execute_workflow_run(mut params: ExecuteRunParams) -> Result<RunRec
                                 }
                             }
 
+                            let item_timer = Instant::now();
                             let call_id = format!("step_{step_idx}_{idx}");
-                            let (outcome, _attempts, calls, usage) = execute_action_with_retry(
+                            let (outcome, item_attempts, calls, usage) = execute_action_with_retry(
                                 &params,
                                 &mut run,
                                 step_def,
@@ -570,6 +571,7 @@ pub async fn execute_workflow_run(mut params: ExecuteRunParams) -> Result<RunRec
                                 &call_id,
                             )
                             .await;
+                            let item_duration_ms = item_timer.elapsed().as_millis() as u64;
                             step_record.tool_calls.extend(calls);
                             step_record.token_usage.add(&usage);
 
@@ -608,10 +610,15 @@ pub async fn execute_workflow_run(mut params: ExecuteRunParams) -> Result<RunRec
                                                 .unwrap_or(Value::String(output_text));
                                         item_results.push(serde_json::json!({
                                             "index": idx,
-                                            "workflow": wf_name,
-                                            "trace_id": trace_id,
                                             "checkpoint_key": ck,
                                             "status": "completed",
+                                            "meta": {
+                                                "workflow": wf_name,
+                                                "trace_id": trace_id,
+                                                "status": "completed",
+                                                "attempts": item_attempts,
+                                                "duration_ms": item_duration_ms
+                                            },
                                             "output": child_val
                                         }));
                                     } else {
@@ -639,10 +646,15 @@ pub async fn execute_workflow_run(mut params: ExecuteRunParams) -> Result<RunRec
                                             item_child_meta.unwrap_or_default();
                                         item_results.push(serde_json::json!({
                                             "index": idx,
-                                            "workflow": wf_name,
-                                            "trace_id": trace_id,
                                             "checkpoint_key": ck,
                                             "status": "failed",
+                                            "meta": {
+                                                "workflow": wf_name,
+                                                "trace_id": trace_id,
+                                                "status": "failed",
+                                                "attempts": item_attempts,
+                                                "duration_ms": item_duration_ms
+                                            },
                                             "error": error
                                         }));
                                     } else {
@@ -1005,8 +1017,44 @@ pub async fn execute_workflow_run(mut params: ExecuteRunParams) -> Result<RunRec
         run_error = Some(format!("Workflow timed out after {label}"));
     }
 
+    let final_output = last_output.map(|o| params.redactor.redact_str(&o));
+    if terminal_status == RunStatus::Completed {
+        if let Some(schema) = &params.workflow.output_schema {
+            let candidate = final_output.as_deref().unwrap_or("");
+            match serde_json::from_str::<Value>(candidate) {
+                Err(err) => {
+                    terminal_status = RunStatus::Failed;
+                    run_error = Some(format!(
+                        "output_schema_violation: final output is not valid JSON ({err})"
+                    ));
+                }
+                Ok(parsed) => match jsonschema::validator_for(schema) {
+                    Err(err) => {
+                        terminal_status = RunStatus::Failed;
+                        run_error = Some(format!(
+                            "output_schema_violation: invalid workflow output_schema ({err})"
+                        ));
+                    }
+                    Ok(validator) => {
+                        let errors: Vec<String> = validator
+                            .iter_errors(&parsed)
+                            .map(|e| format!("{} ({})", e, e.instance_path))
+                            .collect();
+                        if !errors.is_empty() {
+                            terminal_status = RunStatus::Failed;
+                            run_error = Some(format!(
+                                "output_schema_violation: {}",
+                                errors.join("; ")
+                            ));
+                        }
+                    }
+                },
+            }
+        }
+    }
+
     run.status = terminal_status;
-    run.final_output = last_output.map(|o| params.redactor.redact_str(&o));
+    run.final_output = final_output;
     run.error = run_error.map(|e| params.redactor.redact_str(&e));
     run.latency_ms = run_start.elapsed().as_millis() as u64;
     run.finished_at = Some(Utc::now().to_rfc3339());
@@ -1104,32 +1152,16 @@ fn execute_control_step(
                 Ok(val) => {
                     let trimmed = val.trim().to_string();
                     step_record.input_summary = format!("on={trimmed}");
-                    let matched = if let Some(target) = step_def.cases.get(&trimmed) {
-                        Some((trimmed.clone(), target.clone()))
-                    } else if trimmed.is_empty() {
-                        if let Some(target) = step_def.cases.get(BRANCH_EMPTY_CASE) {
-                            Some((BRANCH_EMPTY_CASE.to_string(), target.clone()))
-                        } else if let Some(def) = step_def.cases.get("default") {
-                            Some(("default".to_string(), def.clone()))
-                        } else {
-                            None
-                        }
-                    } else if let Some(target) = step_def.cases.get(BRANCH_NON_EMPTY_CASE) {
-                        Some((BRANCH_NON_EMPTY_CASE.to_string(), target.clone()))
-                    } else if let Some(def) = step_def.cases.get("default") {
-                        Some(("default".to_string(), def.clone()))
-                    } else {
-                        None
-                    };
-                    match matched {
+                    match resolve_case_map(&step_def.cases, &trimmed) {
                         None => {
                             step_record.status = RunStatus::Failed;
                             step_record.error = Some(format!(
-                                "Branch `{}` value `{trimmed}` matched no case and no `default`",
+                                "case_not_matched: Branch `{}` value `{trimmed}` matched no case and no `default`",
                                 step_def.id
                             ));
                         }
-                        Some((matched_case, target_id)) => {
+                        Some((matched_case, target_ref)) => {
+                            let target_id = target_ref.clone();
                             if target_id == END_TARGET_ID {
                                 if let Err(e) = apply_set_state(&step_def.set_state, ctx) {
                                     step_record.status = RunStatus::Failed;
@@ -1434,7 +1466,33 @@ async fn execute_tool_attempt(
     call_id: String,
     attempt_cancel: &Option<CancellationToken>,
 ) -> AttemptResult {
-    let tool_name = step_def.tool.as_deref().unwrap_or("");
+    let (tool_name, on_val, matched_case) = match resolve_tool_target(step_def, ctx) {
+        Ok(res) => res,
+        Err(e) => {
+            return AttemptResult {
+                outcome: AttemptOutcome::FatalFailure {
+                    error: e,
+                    input_summary: None,
+                    output_text: String::new(),
+                    output_json: None,
+                    branch_decision: None,
+                    reasoning_text: None,
+                    child_meta: None,
+                },
+                tool_calls: Vec::new(),
+                token_usage: TokenUsage::default(),
+            };
+        }
+    };
+    let branch_decision = match (on_val, matched_case) {
+        (Some(ov), Some(mc)) => Some(BranchDecision {
+            on_value: ov,
+            matched_case: mc,
+            target_step_id: tool_name.clone(),
+        }),
+        _ => None,
+    };
+
     let rendered_args = match render_tool_args(&step_def.args, ctx) {
         Ok(args) => args,
         Err(e) => {
@@ -1444,7 +1502,7 @@ async fn execute_tool_attempt(
                     input_summary: None,
                     output_text: String::new(),
                     output_json: None,
-                    branch_decision: None,
+                    branch_decision,
                     reasoning_text: None,
                     child_meta: None,
                 },
@@ -1463,7 +1521,7 @@ async fn execute_tool_attempt(
         run,
         &step_def.id,
         call_id,
-        tool_name,
+        &tool_name,
         rendered_args,
         attempt_cancel,
     )
@@ -1477,7 +1535,7 @@ async fn execute_tool_attempt(
             output_json: single.parsed_json,
             ctx_parsed: None,
             input_summary: Some(summary),
-            branch_decision: None,
+            branch_decision,
             reasoning_text: None,
             child_meta: None,
         },
@@ -1485,7 +1543,7 @@ async fn execute_tool_attempt(
             status: single.status,
             error: single.error,
             input_summary: Some(summary),
-            branch_decision: None,
+            branch_decision,
             reasoning_text: None,
             child_meta: None,
             output_text: single.content,
@@ -1496,7 +1554,7 @@ async fn execute_tool_attempt(
             input_summary: Some(summary),
             output_text: single.content,
             output_json: None,
-            branch_decision: None,
+            branch_decision,
             reasoning_text: None,
             child_meta: None,
         },
@@ -1505,7 +1563,7 @@ async fn execute_tool_attempt(
             input_summary: Some(summary),
             output_text: single.content,
             output_json: None,
-            branch_decision: None,
+            branch_decision,
             reasoning_text: None,
             child_meta: None,
         },
@@ -1968,19 +2026,12 @@ async fn execute_workflow_attempt(
             let cm = Some((child_run.workflow_name.clone(), child_run.trace_id.clone()));
             let child_out = child_run.final_output.clone().unwrap_or_default();
             let parsed_inner = serde_json::from_str::<Value>(&child_out).ok();
-            let wrapper_json = serde_json::json!({
-                "workflow": child_run.workflow_name,
-                "trace_id": child_run.trace_id,
-                "status": child_run.status.as_str(),
-                "output": child_out,
-                "parsed": parsed_inner,
-            });
 
             let outcome = match child_run.status {
                 RunStatus::Completed => AttemptOutcome::Completed {
                     output_text: child_out,
-                    output_json: Some(wrapper_json.clone()),
-                    ctx_parsed: Some(wrapper_json),
+                    output_json: parsed_inner.clone(),
+                    ctx_parsed: parsed_inner,
                     input_summary: Some(summary),
                     branch_decision,
                     reasoning_text: None,
@@ -2000,7 +2051,7 @@ async fn execute_workflow_attempt(
                     reasoning_text: None,
                     child_meta: cm,
                     output_text: child_out,
-                    output_json: Some(wrapper_json),
+                    output_json: parsed_inner,
                 },
                 _ => AttemptOutcome::RetryableFailure {
                     error: child_run.error.unwrap_or_else(|| {
@@ -2012,7 +2063,7 @@ async fn execute_workflow_attempt(
                     }),
                     input_summary: Some(summary),
                     output_text: child_out,
-                    output_json: Some(wrapper_json),
+                    output_json: parsed_inner,
                     branch_decision,
                     reasoning_text: None,
                     child_meta: cm,
@@ -2201,6 +2252,31 @@ async fn execute_single_subworkflow(
     Ok((child_run, on_val, matched_case))
 }
 
+fn resolve_tool_target(
+    step_def: &StepDefinition,
+    ctx: &RunContext,
+) -> Result<(String, Option<String>, Option<String>), String> {
+    if let Some(static_tpl) = step_def
+        .tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok((static_tpl.to_string(), None, None));
+    }
+
+    let on_tpl = step_def.on.as_deref().unwrap_or("");
+    let on_val = render_string(on_tpl, ctx).map_err(|e| e.to_string())?;
+    let trimmed = on_val.trim().to_string();
+    if let Some((matched_case, target)) = resolve_case_map(&step_def.cases, &trimmed) {
+        return Ok((target.clone(), Some(trimmed), Some(matched_case)));
+    }
+    Err(format!(
+        "case_not_matched: Tool step `{}` value `{trimmed}` matched no case in `cases` and no `default`",
+        step_def.id
+    ))
+}
+
 fn resolve_sub_workflow_name(
     step_def: &StepDefinition,
     ctx: &RunContext,
@@ -2222,21 +2298,14 @@ fn resolve_sub_workflow_name(
         return Ok((trimmed, None, None));
     }
 
-    let on_tpl = step_def.workflow_on.as_deref().unwrap_or("");
+    let on_tpl = step_def.on.as_deref().unwrap_or("");
     let on_val = render_string(on_tpl, ctx).map_err(|e| e.to_string())?;
     let trimmed = on_val.trim().to_string();
-    if let Some(target) = step_def.workflow_cases.get(&trimmed) {
-        return Ok((target.clone(), Some(trimmed.clone()), Some(trimmed)));
-    }
-    if let Some(target) = step_def.workflow_cases.get("default") {
-        return Ok((
-            target.clone(),
-            Some(trimmed),
-            Some("default".to_string()),
-        ));
+    if let Some((matched_case, target)) = resolve_case_map(&step_def.cases, &trimmed) {
+        return Ok((target.clone(), Some(trimmed), Some(matched_case)));
     }
     Err(format!(
-        "Workflow step `{}` value `{trimmed}` matched no case in `workflow_cases` and no `default`",
+        "case_not_matched: Workflow step `{}` value `{trimmed}` matched no case in `cases` and no `default`",
         step_def.id
     ))
 }

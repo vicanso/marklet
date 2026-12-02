@@ -1,4 +1,4 @@
-import { Text, View } from "nsh";
+import { effect, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { formatScheduleBadgeLabel } from "../../lib/workflowI18n";
 import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
@@ -22,10 +22,12 @@ import {
   SelectField,
   Separator,
   Switch,
+  Textarea,
 } from "../../ui";
 import { ScheduleEditor } from "../ScheduleEditor";
 import { TokenBudgetBadge, TokenBudgetMeter } from "../TokenBudgetView";
 import {
+  DEFAULT_OUTPUT_SCHEMA_TEMPLATE,
   formatTokenBudgetLabel,
   parsePositiveIntInput,
   type SelectOption,
@@ -42,6 +44,28 @@ export interface WorkflowSettingsCardProps {
 }
 
 export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
+  const wfOutputSchemaOpen = signal(Boolean(props.doc.output_schema));
+  const wfOutputSchemaDraft = signal(
+    props.doc.output_schema && typeof props.doc.output_schema === "object"
+      ? JSON.stringify(props.doc.output_schema, null, 2)
+      : "",
+  );
+  const wfOutputSchemaError = signal<string | null>(null);
+  let lastWfName: string | null = props.doc.name;
+
+  effect(() => {
+    const name = props.doc.name;
+    const schema = props.doc.output_schema;
+    if (name !== lastWfName) {
+      lastWfName = name;
+      wfOutputSchemaDraft.set(
+        schema && typeof schema === "object" ? JSON.stringify(schema, null, 2) : "",
+      );
+      wfOutputSchemaOpen.set(Boolean(schema));
+      wfOutputSchemaError.set(null);
+    }
+  });
+
   return (
     <View
       style={{
@@ -144,6 +168,99 @@ export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
                 />
               </Field>
             </View>
+          </View>
+
+          {/* Workflow-level Output Schema */}
+          <View style={{ gap: 8 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+              }}
+            >
+              <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
+                {L("Workflow output_schema (JSON)", "工作流输出契约 output_schema (JSON)")}
+              </Text>
+              <View style={{ flexDirection: "row", gap: 6 }}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  label={
+                    wfOutputSchemaOpen()
+                      ? L("Hide schema", "收起定义")
+                      : props.doc.output_schema
+                        ? L("Edit schema", "编辑定义")
+                        : L("Add output schema", "添加输出契约")
+                  }
+                  onPress={() => wfOutputSchemaOpen.set(!wfOutputSchemaOpen())}
+                />
+                <If when={!props.doc.output_schema}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    label={L("Insert schema", "填充模板")}
+                    onPress={() => {
+                      wfOutputSchemaDraft.set(DEFAULT_OUTPUT_SCHEMA_TEMPLATE);
+                      wfOutputSchemaError.set(null);
+                      wfOutputSchemaOpen.set(true);
+                      props.onUpdateDoc((prev) => ({
+                        ...prev,
+                        output_schema: JSON.parse(DEFAULT_OUTPUT_SCHEMA_TEMPLATE),
+                      }));
+                    }}
+                  />
+                </If>
+                <If when={Boolean(props.doc.output_schema)}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    label={L("Clear", "清除")}
+                    onPress={() => {
+                      wfOutputSchemaDraft.set("");
+                      wfOutputSchemaError.set(null);
+                      props.onUpdateDoc((prev) => ({ ...prev, output_schema: null }));
+                    }}
+                  />
+                </If>
+              </View>
+            </View>
+            <If when={wfOutputSchemaOpen()}>
+              <Field
+                label={L("JSON Schema", "JSON Schema 定义")}
+                error={wfOutputSchemaError() ?? undefined}
+              >
+                <Textarea
+                  testID="wf-setting-output-schema"
+                  monospace
+                  minHeight={110}
+                  value={wfOutputSchemaDraft()}
+                  placeholder={DEFAULT_OUTPUT_SCHEMA_TEMPLATE}
+                  onChange={(val) => {
+                    wfOutputSchemaDraft.set(val);
+                    const trimmed = val.trim();
+                    if (!trimmed) {
+                      wfOutputSchemaError.set(null);
+                      props.onUpdateDoc((prev) => ({ ...prev, output_schema: null }));
+                      return;
+                    }
+                    try {
+                      const parsed = JSON.parse(trimmed);
+                      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                        wfOutputSchemaError.set(L("Must be a JSON object", "必须是 JSON 对象"));
+                        return;
+                      }
+                      wfOutputSchemaError.set(null);
+                      props.onUpdateDoc((prev) => ({ ...prev, output_schema: parsed }));
+                    } catch (err) {
+                      wfOutputSchemaError.set(
+                        err instanceof Error ? err.message : L("Invalid JSON", "JSON 格式无效"),
+                      );
+                    }
+                  }}
+                />
+              </Field>
+            </If>
           </View>
 
           <Separator />

@@ -82,9 +82,10 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
   const outputSchemaDraft = signal("");
   const outputSchemaError = signal<string | null>(null);
   const caseRows = signal<CaseRow[]>([]);
-  const workflowCaseRows = signal<CaseRow[]>([]);
   const newArgKey = signal("");
   const maxVisitsDraft = signal("");
+  const retryMaxDraft = signal("");
+  const retryBackoffDraft = signal("");
   const toolArgDrafts = signal<Record<string, string>>({});
   const toolArgErrors = signal<Record<string, string | null>>({});
 
@@ -109,8 +110,17 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
       }
       outputSchemaError.set(null);
       caseRows.set(casesToRows(step.cases));
-      workflowCaseRows.set(casesToRows(step.workflow_cases));
       maxVisitsDraft.set(typeof step.max_visits === "number" ? String(step.max_visits) : "");
+      if (typeof step.retry === "number") {
+        retryMaxDraft.set(String(step.retry));
+        retryBackoffDraft.set("1s");
+      } else if (step.retry && typeof step.retry === "object") {
+        retryMaxDraft.set(String(step.retry.max_attempts ?? ""));
+        retryBackoffDraft.set(step.retry.backoff ?? "1s");
+      } else {
+        retryMaxDraft.set("");
+        retryBackoffDraft.set("");
+      }
       toolArgDrafts.set(draftsFromArgs(step.args));
       toolArgErrors.set({});
       newArgKey.set("");
@@ -470,6 +480,87 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
               </Field>
             </View>
           </If>
+        </View>
+
+        {/* Action Step Resilience Controls: timeout, retry, on_error */}
+        <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
+          <View style={{ flex: 1, minWidth: 130 }}>
+            <Field label={L("Attempt timeout", "单次超时 (timeout)")}>
+              <Input
+                testID="wf-step-timeout-input"
+                value={props.step.timeout ?? ""}
+                placeholder="e.g. 500ms, 15s"
+                onChange={(val) =>
+                  props.onUpdateStep((s) => ({
+                    ...s,
+                    timeout: val.trim() ? val : undefined,
+                  }))
+                }
+              />
+            </Field>
+          </View>
+          <View style={{ flex: 1, minWidth: 110 }}>
+            <Field label={L("Retry attempts", "重试总次数 (1..10)")}>
+              <Input
+                testID="wf-step-retry-attempts-input"
+                value={retryMaxDraft()}
+                placeholder="1 (none)"
+                onChange={(val) => {
+                  retryMaxDraft.set(val);
+                  const trimmed = val.trim();
+                  if (!trimmed) {
+                    props.onUpdateStep((s) => ({ ...s, retry: undefined }));
+                    return;
+                  }
+                  const n = Number.parseInt(trimmed, 10);
+                  if (Number.isFinite(n) && n >= 1 && n <= 10) {
+                    const backoff = retryBackoffDraft().trim() || "1s";
+                    props.onUpdateStep((s) => ({
+                      ...s,
+                      retry: backoff === "1s" ? n : { max_attempts: n, backoff },
+                    }));
+                  }
+                }}
+              />
+            </Field>
+          </View>
+          <If when={Boolean(retryMaxDraft().trim())}>
+            <View style={{ flex: 1, minWidth: 110 }}>
+              <Field label={L("Retry backoff", "重试退避 (backoff)")}>
+                <Input
+                  testID="wf-step-retry-backoff-input"
+                  value={retryBackoffDraft()}
+                  placeholder="1s"
+                  onChange={(val) => {
+                    retryBackoffDraft.set(val);
+                    const n = Number.parseInt(retryMaxDraft().trim(), 10);
+                    if (!Number.isFinite(n) || n < 1 || n > 10) return;
+                    const backoff = val.trim() || "1s";
+                    props.onUpdateStep((s) => ({
+                      ...s,
+                      retry: backoff === "1s" ? n : { max_attempts: n, backoff },
+                    }));
+                  }}
+                />
+              </Field>
+            </View>
+          </If>
+          <View style={{ flex: 1, minWidth: 160 }}>
+            <Field label={L("On error fallback (on_error)", "异常跳转 (on_error)")}>
+              <SelectField
+                testID="wf-step-on-error-select"
+                value={props.step.on_error ?? "__none__"}
+                items={onLimitOptions()}
+                searchable={onLimitOptions().length > 5}
+                onChange={(val) =>
+                  props.onUpdateStep((s) => ({
+                    ...s,
+                    on_error: !val || val === "__none__" ? undefined : val,
+                  }))
+                }
+              />
+            </Field>
+          </View>
         </View>
       </If>
 
@@ -887,25 +978,176 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
       {/* Tool Step Inspector Body */}
       <If when={props.step.type === "tool"}>
         <View style={{ gap: 14 }}>
-          <Field label={L("Tool", "调用工具")}>
-            <SelectField
-              testID="wf-step-tool-select"
-              value={props.step.tool ?? null}
-              items={toolOptions()}
-              searchable={toolOptions().length > 5}
-              placeholder={L("Select a registered tool", "选择已注册工具")}
-              onChange={(val) => {
-                if (!val) return;
-                const nextTool = props.tools.find((t) => t.name === val);
-                const nextArgs = computeArgsForToolSwitch(props.step.args, nextTool);
-                batch(() => {
-                  toolArgDrafts.set(draftsFromArgs(nextArgs));
-                  toolArgErrors.set({});
-                  props.onUpdateStep((s) => ({ ...s, tool: val, args: nextArgs }));
-                });
+          <Field label={L("Dispatch mode", "调度模式")}>
+            <Segmented
+              size="small"
+              fill
+              value={
+                props.step.on || Object.keys(props.step.cases ?? {}).length > 0
+                  ? "dynamic"
+                  : "static"
+              }
+              options={[
+                { value: "static", label: L("Single tool", "指定单个工具") },
+                { value: "dynamic", label: L("Case Map (on/cases)", "按表达式动态映射") },
+              ]}
+              onChange={(mode) => {
+                if (mode === "static") {
+                  caseRows.set([]);
+                  props.onUpdateStep((s) => ({
+                    ...s,
+                    tool: s.tool ?? toolOptions()[0]?.value ?? "",
+                    on: undefined,
+                    cases: undefined,
+                  }));
+                } else {
+                  const fallbackTool = props.step.tool || toolOptions()[0]?.value || "";
+                  const nextCases =
+                    caseRows().length > 0
+                      ? caseRows()
+                      : [
+                          {
+                            rowId: createCaseRowId(),
+                            key: "default",
+                            target: fallbackTool,
+                          },
+                        ];
+                  caseRows.set(nextCases);
+                  props.onUpdateStep((s) => ({
+                    ...s,
+                    tool: undefined,
+                    on: s.on || "{{input.channel}}",
+                    cases: rowsToCases(nextCases),
+                  }));
+                }
               }}
             />
           </Field>
+
+          <If
+            when={!(props.step.on || Object.keys(props.step.cases ?? {}).length > 0)}
+            else={
+              <View style={{ gap: 10 }}>
+                <Field label={L("Dispatch expression (on)", "映射表达式 (on)")}>
+                  <Input
+                    testID="wf-tool-case-on-input"
+                    value={props.step.on ?? ""}
+                    placeholder="{{input.channel}}"
+                    onChange={(val) => props.onUpdateStep((s) => ({ ...s, on: val }))}
+                  />
+                </Field>
+                <View style={{ gap: 8 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                    }}
+                  >
+                    <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
+                      {L("Tool routes (value → tool)", "工具映射 (匹配值 → 工具名称)")}
+                    </Text>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      icon="plus"
+                      label={L("Add route", "添加映射")}
+                      onPress={() => {
+                        const next = [
+                          ...caseRows(),
+                          {
+                            rowId: createCaseRowId(),
+                            key: `case_${caseRows().length + 1}`,
+                            target: toolOptions()[0]?.value ?? "",
+                          },
+                        ];
+                        caseRows.set(next);
+                        props.onUpdateStep((s) => ({
+                          ...s,
+                          cases: rowsToCases(next),
+                        }));
+                      }}
+                    />
+                  </View>
+                  <Each of={caseRows()} key={(r) => String(r.rowId)}>
+                    {(row) => (
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                        <View style={{ flex: 1, minWidth: 90 }}>
+                          <Input
+                            value={row().key}
+                            placeholder="default"
+                            onChange={(val) => {
+                              const next = caseRows().map((r) =>
+                                r.rowId === row().rowId ? { ...r, key: val } : r,
+                              );
+                              caseRows.set(next);
+                              props.onUpdateStep((s) => ({
+                                ...s,
+                                cases: rowsToCases(next),
+                              }));
+                            }}
+                          />
+                        </View>
+                        <Text style={{ fontSize: 13, color: colors.faint }}>⇒</Text>
+                        <View style={{ flex: 1, minWidth: 120 }}>
+                          <SelectField
+                            value={row().target || null}
+                            items={toolOptions()}
+                            searchable={toolOptions().length > 5}
+                            placeholder={L("Select tool", "选择工具")}
+                            onChange={(val) => {
+                              if (!val) return;
+                              const next = caseRows().map((r) =>
+                                r.rowId === row().rowId ? { ...r, target: val } : r,
+                              );
+                              caseRows.set(next);
+                              props.onUpdateStep((s) => ({
+                                ...s,
+                                cases: rowsToCases(next),
+                              }));
+                            }}
+                          />
+                        </View>
+                        <IconButton
+                          icon="trash"
+                          size="sm"
+                          label={L("Remove route", "删除映射")}
+                          onPress={() => {
+                            const next = caseRows().filter((r) => r.rowId !== row().rowId);
+                            caseRows.set(next);
+                            props.onUpdateStep((s) => ({
+                              ...s,
+                              cases: rowsToCases(next),
+                            }));
+                          }}
+                        />
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </View>
+            }
+          >
+            <Field label={L("Tool", "调用工具")}>
+              <SelectField
+                testID="wf-step-tool-select"
+                value={props.step.tool ?? null}
+                items={toolOptions()}
+                searchable={toolOptions().length > 5}
+                placeholder={L("Select a registered tool", "选择已注册工具")}
+                onChange={(val) => {
+                  if (!val) return;
+                  const nextTool = props.tools.find((t) => t.name === val);
+                  const nextArgs = computeArgsForToolSwitch(props.step.args, nextTool);
+                  batch(() => {
+                    toolArgDrafts.set(draftsFromArgs(nextArgs));
+                    toolArgErrors.set({});
+                    props.onUpdateStep((s) => ({ ...s, tool: val, args: nextArgs }));
+                  });
+                }}
+              />
+            </Field>
+          </If>
 
           {/* Schema-derived & custom Tool arguments */}
           <View style={{ gap: 10 }}>
@@ -1110,28 +1352,28 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
               size="small"
               fill
               value={
-                props.step.workflow_on || Object.keys(props.step.workflow_cases ?? {}).length > 0
+                props.step.on || Object.keys(props.step.cases ?? {}).length > 0
                   ? "dynamic"
                   : "static"
               }
               options={[
                 { value: "static", label: L("Single target", "指定单个子工作流") },
-                { value: "dynamic", label: L("Dynamic intent map", "按表达式动态路由") },
+                { value: "dynamic", label: L("Case Map (on/cases)", "按表达式动态路由") },
               ]}
               onChange={(mode) => {
                 if (mode === "static") {
-                  workflowCaseRows.set([]);
+                  caseRows.set([]);
                   props.onUpdateStep((s) => ({
                     ...s,
                     workflow: s.workflow ?? workspaceWorkflowOptions()[0]?.value ?? "sub_workflow",
-                    workflow_on: undefined,
-                    workflow_cases: undefined,
+                    on: undefined,
+                    cases: undefined,
                   }));
                 } else {
                   const fallbackWf = workspaceWorkflowOptions()[0]?.value ?? "sub_workflow";
                   const nextCases =
-                    workflowCaseRows().length > 0
-                      ? workflowCaseRows()
+                    caseRows().length > 0
+                      ? caseRows()
                       : [
                           {
                             rowId: createCaseRowId(),
@@ -1139,12 +1381,12 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                             target: fallbackWf,
                           },
                         ];
-                  workflowCaseRows.set(nextCases);
+                  caseRows.set(nextCases);
                   props.onUpdateStep((s) => ({
                     ...s,
                     workflow: undefined,
-                    workflow_on: s.workflow_on || "{{input.intent}}",
-                    workflow_cases: rowsToCases(nextCases),
+                    on: s.on || "{{input.intent}}",
+                    cases: rowsToCases(nextCases),
                   }));
                 }
               }}
@@ -1152,18 +1394,14 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
           </Field>
 
           <If
-            when={
-              !(
-                props.step.workflow_on || Object.keys(props.step.workflow_cases ?? {}).length > 0
-              )
-            }
+            when={!(props.step.on || Object.keys(props.step.cases ?? {}).length > 0)}
             else={
               <View style={{ gap: 10 }}>
-                <Field label={L("Dispatch expression (workflow_on)", "路由表达式 (workflow_on)")}>
+                <Field label={L("Dispatch expression (on)", "路由表达式 (on)")}>
                   <Input
-                    value={props.step.workflow_on ?? ""}
+                    value={props.step.on ?? ""}
                     placeholder="{{steps.classify_intent.output.intent}}"
-                    onChange={(val) => props.onUpdateStep((s) => ({ ...s, workflow_on: val }))}
+                    onChange={(val) => props.onUpdateStep((s) => ({ ...s, on: val }))}
                   />
                 </Field>
                 <View style={{ gap: 8 }}>
@@ -1187,22 +1425,22 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                       label={L("Add route", "添加映射")}
                       onPress={() => {
                         const next = [
-                          ...workflowCaseRows(),
+                          ...caseRows(),
                           {
                             rowId: createCaseRowId(),
-                            key: `intent_${workflowCaseRows().length + 1}`,
+                            key: `intent_${caseRows().length + 1}`,
                             target: workspaceWorkflowOptions()[0]?.value ?? "",
                           },
                         ];
-                        workflowCaseRows.set(next);
+                        caseRows.set(next);
                         props.onUpdateStep((s) => ({
                           ...s,
-                          workflow_cases: rowsToCases(next),
+                          cases: rowsToCases(next),
                         }));
                       }}
                     />
                   </View>
-                  <Each of={workflowCaseRows()} key={(r) => String(r.rowId)}>
+                  <Each of={caseRows()} key={(r) => String(r.rowId)}>
                     {(row) => (
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                         <View style={{ flex: 1, minWidth: 90 }}>
@@ -1210,13 +1448,13 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                             value={row().key}
                             placeholder="default"
                             onChange={(val) => {
-                              const next = workflowCaseRows().map((r) =>
+                              const next = caseRows().map((r) =>
                                 r.rowId === row().rowId ? { ...r, key: val } : r,
                               );
-                              workflowCaseRows.set(next);
+                              caseRows.set(next);
                               props.onUpdateStep((s) => ({
                                 ...s,
-                                workflow_cases: rowsToCases(next),
+                                cases: rowsToCases(next),
                               }));
                             }}
                           />
@@ -1227,13 +1465,13 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                             value={row().target}
                             placeholder="target_workflow"
                             onChange={(val) => {
-                              const next = workflowCaseRows().map((r) =>
+                              const next = caseRows().map((r) =>
                                 r.rowId === row().rowId ? { ...r, target: val } : r,
                               );
-                              workflowCaseRows.set(next);
+                              caseRows.set(next);
                               props.onUpdateStep((s) => ({
                                 ...s,
-                                workflow_cases: rowsToCases(next),
+                                cases: rowsToCases(next),
                               }));
                             }}
                           />
@@ -1243,13 +1481,11 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                           size="sm"
                           label={L("Remove route", "删除映射")}
                           onPress={() => {
-                            const next = workflowCaseRows().filter(
-                              (r) => r.rowId !== row().rowId,
-                            );
-                            workflowCaseRows.set(next);
+                            const next = caseRows().filter((r) => r.rowId !== row().rowId);
+                            caseRows.set(next);
                             props.onUpdateStep((s) => ({
                               ...s,
-                              workflow_cases: rowsToCases(next),
+                              cases: rowsToCases(next),
                             }));
                           }}
                         />
