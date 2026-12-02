@@ -51,3 +51,23 @@ _Avoid_: Node worker, Unsafe eval
 **Host Runtime**:
 The `runtime: host` mode for a TypeScript Tool that spawns an external native TypeScript process (`bun` first, `node >= 22.6` fallback, overridable via `MARKLET_TS_RUNTIME`) with full local APIs and explicit `env:` secret injection and output redaction.
 _Avoid_: Unrestricted shell environment, Browser bridge
+
+**Schedule**:
+A workspace-local cadence policy attached to a Workflow or Scheduled Job, evaluated top-to-bottom from ordered Schedule Rules in local machine time.
+_Avoid_: Cron string, Timer, Trigger list
+
+**Schedule Rule**:
+A single entry inside a Schedule pairing optional weekday and half-open time-window constraints (`[start, end)`) with an interval or cron cadence and optional input overrides; the first matching rule governs execution.
+_Avoid_: Time slot, Cron entry, Sub-schedule
+
+**Scheduled Job**:
+A standalone Bash, TypeScript, or Tool execution declared in `config/schedules.yaml` that runs on a Schedule without LLM orchestration.
+_Avoid_: Cron script, Background task, Mini-workflow
+
+**Managed Service**:
+A long-running local background process declared in `config/schedules.yaml` (such as an MCP server) supervised by the daemon with a restart policy.
+_Avoid_: Daemon plugin, Sidecar, Worker
+
+**Token Budget**:
+A workflow-scoped hard circuit breaker capping cumulative tokens over a rolling time window and/or a single run, distinct from a graceful Loop Budget.
+_Avoid_: Quota, Rate limit, Loop limit
