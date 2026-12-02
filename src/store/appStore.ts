@@ -18,6 +18,7 @@ import type {
   RunRecord,
   ScheduledJobConfig,
   ScheduledJobsOverview,
+  SchedulePreviewResult,
   ScheduleStatusItem,
   SecretInfo,
   SessionSummary,
@@ -410,6 +411,38 @@ export async function refreshSchedules(workspaceId?: string) {
     scheduleStatuses.set(res.schedules ?? []);
   } catch {
     // ignore
+  }
+}
+
+export async function previewSchedule(
+  schedule: unknown,
+  count = 5,
+): Promise<SchedulePreviewResult | null> {
+  try {
+    return await apiJson<SchedulePreviewResult>("POST", "/api/v1/schedules/preview", {
+      schedule,
+      count,
+    });
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    let message = raw;
+    const jsonStart = raw.indexOf("{");
+    if (jsonStart !== -1) {
+      try {
+        const parsed = JSON.parse(raw.slice(jsonStart)) as { error?: unknown };
+        if (typeof parsed.error === "string" && parsed.error.trim()) {
+          message = parsed.error.trim();
+        }
+      } catch {
+        // fall back to raw message
+      }
+    }
+    return {
+      ok: false,
+      in_silent_window: false,
+      upcoming_runs: [],
+      error: message,
+    };
   }
 }
 

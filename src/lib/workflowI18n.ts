@@ -1,6 +1,7 @@
 import type { TokenBudgetStatus } from "../store/types";
 import { currentLang, L } from "./i18n";
 import { formatUpcoming } from "./time";
+import { isMultiRuleSchedule, type WorkflowScheduleModel } from "./workflowSerializer";
 
 /** Localized Workflow Studio helper reading active locale from `src/lib/i18n.ts`. */
 export function WL<T>(en: T, zh: T): T {
@@ -24,17 +25,58 @@ export function stepTypeLabel(type: "llm" | "tool" | "branch" | "workflow" | "en
 
 export function schedulePresetLabel(expr: string): string {
   switch (expr) {
+    case "every 10s":
+      return L("10s", "每 10 秒");
     case "every 1m":
       return L("1m", "每 1 分钟");
     case "every 5m":
       return L("5m", "每 5 分钟");
     case "every 15m":
       return L("15m", "每 15 分钟");
+    case "every 30m":
+      return L("30m", "每 30 分钟");
     case "every 1h":
       return L("1h", "每小时");
     default:
       return expr;
   }
+}
+
+/** Compact summary badge text for single or multi-rule schedules. */
+export function formatScheduleBadgeLabel(schedule: WorkflowScheduleModel): string {
+  if (isMultiRuleSchedule(schedule)) {
+    const rules = schedule.rules ?? [];
+    if (rules.length > 1) {
+      return L(`${rules.length} time-window rules`, `${rules.length} 条时段规则`);
+    }
+    const only = rules[0];
+    if (only) {
+      const prefix = [only.days.join(","), only.window].filter(Boolean).join(" ");
+      return prefix ? `${prefix} · ${only.expression}` : only.expression;
+    }
+  }
+  return schedule.expression || "every 5m";
+}
+
+/** Compact local timestamp formatter for predicted schedule fire previews. */
+export function formatPreviewFireTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const d = new Date(ms);
+  const now = new Date();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return `${hh}:${mi}:${ss}`;
+  }
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${mi}:${ss}`;
 }
 
 export function modelReadinessSuffix(ready: boolean, isMock: boolean): string {

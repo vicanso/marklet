@@ -1927,3 +1927,290 @@ steps:
     state2.shutdown().await;
     assert_eq!(finished_out.as_deref(), Some("CHART_OK"));
 }
+
+#[tokio::test]
+async fn daemon_multi_rule_schedule_preview_toggle_jobs_and_shared_clock() {
+    use chrono::{Local, NaiveDate, TimeZone};
+    use marklet_core::config::schedule::{
+        parse_schedule, ScheduleRuleSpec, WorkflowScheduleInput, WorkflowScheduleSpec,
+    };
+    use marklet_daemon::check_multi_rule_schedule_due;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon init");
+
+    // 1. POST /api/v1/schedules/preview valid multi-rule schedule and invalid rejection
+    let preview_req = json!({
+        "schedule": {
+            "enabled": true,
+            "rules": [
+                { "window": "08:00-18:00", "every": "10s" },
+                { "every": "5m", "input": { "max_age_minutes": 10 } }
+            ]
+        },
+        "count": 5
+    })
+    .to_string();
+    let (st, raw) = state
+        .in_process_request("POST", "/api/v1/schedules/preview", Some(preview_req))
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "preview failed: {raw}");
+    let prev: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(prev["ok"], true);
+    assert_eq!(prev["in_silent_window"], false);
+    assert!(prev["active_rule_index"].as_u64().is_some());
+    assert!(prev["active_rule_label"].as_str().is_some());
+    assert_eq!(prev["upcoming_runs"].as_array().unwrap().len(), 5);
+
+    let bad_preview = json!({
+        "schedule": {
+            "enabled": true,
+            "rules": [
+                { "window": "08:00-08:00", "every": "10s" }
+            ]
+        }
+    })
+    .to_string();
+    let (st, bad_raw) = state
+        .in_process_request("POST", "/api/v1/schedules/preview", Some(bad_preview))
+        .await
+        .unwrap();
+    assert_eq!(st, 400, "invalid preview should 400: {bad_raw}");
+
+    // 2. Multi-rule scheduled workflow + ScheduleStatusItem + toggle roundtrip preserving rules
+    let ws_path = home.path().join("workspaces/starter");
+    let wf_raw = r#"---
+name: tiered_qa
+description: Work-hours fast poll + off-hours slow poll
+model: mock-smart
+schedule:
+  # keep multi-rule comment
+  enabled: true
+  rules:
+    - window: "08:00-18:00"
+      every: "10s"
+    - every: "5m"
+      input:
+        max_age_minutes: 10
+steps:
+  - id: answer
+    type: llm
+    terminal: true
+---
+
+## answer
+Tiered body untouched.
+"#;
+    std::fs::write(ws_path.join("workflows/tiered_qa.md"), wf_raw).unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    let (st, sched_raw) = state
+        .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let sched_val: Value = serde_json::from_str(&sched_raw).unwrap();
+    let wf_item = sched_val["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "workflow" && s["workflow_name"] == "tiered_qa")
+        .expect("tiered_qa schedule item");
+    assert_eq!(wf_item["enabled"], true);
+    assert_eq!(wf_item["expression"], "08:00-18:00 10s; +1");
+    assert_eq!(wf_item["rules"].as_array().unwrap().len(), 2);
+    assert_eq!(wf_item["upcoming_runs"].as_array().unwrap().len(), 5);
+    assert!(wf_item["next_run_at"].as_str().is_some());
+    assert_eq!(wf_item["in_silent_window"], false);
+    assert!(wf_item["active_rule_label"].as_str().is_some());
+
+    // Toggle OFF then ON and verify rules + comments + body survive intact
+    let (st, off_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/workflows/tiered_qa/schedule/toggle",
+            Some(json!({ "enabled": false }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "toggle off failed: {off_raw}");
+    let off_val: Value = serde_json::from_str(&off_raw).unwrap();
+    assert_eq!(off_val["workflow"]["parsed"]["schedule"]["enabled"], false);
+    assert_eq!(
+        off_val["workflow"]["parsed"]["schedule"]["rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let off_md = off_val["workflow"]["raw_markdown"].as_str().unwrap();
+    assert!(off_md.contains("# keep multi-rule comment"));
+    assert!(off_md.contains("max_age_minutes: 10"));
+    assert!(off_md.contains("Tiered body untouched."));
+
+    let (st, on_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/workflows/tiered_qa/schedule/toggle",
+            Some(json!({ "enabled": true }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "toggle on failed: {on_raw}");
+    let on_val: Value = serde_json::from_str(&on_raw).unwrap();
+    assert_eq!(on_val["workflow"]["parsed"]["schedule"]["enabled"], true);
+    assert_eq!(
+        on_val["workflow"]["parsed"]["schedule"]["rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 3. Multi-rule Scheduled Job in schedules.yaml
+    let job_req = json!({
+        "job": {
+            "id": "tiered_job",
+            "name": "Tiered Git Pull",
+            "schedule": {
+                "enabled": true,
+                "rules": [
+                    { "window": "08:00-18:00", "every": "30s" },
+                    { "every": "10m" }
+                ]
+            },
+            "enabled": true,
+            "target": "bash",
+            "command": "echo ok",
+            "timeout_ms": 5000,
+            "max_output_chars": 4000,
+            "allow_overlap": false
+        }
+    })
+    .to_string();
+    let (st, job_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/scheduled-jobs/item",
+            Some(job_req),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "upsert multi-rule job failed: {job_raw}");
+
+    let (st, sched_raw2) = state
+        .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let sched_val2: Value = serde_json::from_str(&sched_raw2).unwrap();
+    let job_item = sched_val2["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "job" && s["item_id"] == "tiered_job")
+        .expect("tiered_job schedule item");
+    assert_eq!(job_item["rules"].as_array().unwrap().len(), 2);
+    assert_eq!(job_item["upcoming_runs"].as_array().unwrap().len(), 5);
+    assert!(job_item["active_rule_label"].as_str().is_some());
+
+    // 4. Shared-clock window transitions:
+    //    - 07:59 (5m) -> 08:00 (10s): 60s elapsed >= 10s -> fires immediately (rule 0)
+    //    - 17:59:55 (10s) -> 18:00:05 (5m): 10s elapsed < 300s -> waits until 18:04:55 (rule 1)
+    let sched = parse_schedule(&WorkflowScheduleInput::Detailed(WorkflowScheduleSpec {
+        cron: None,
+        every: None,
+        enabled: true,
+        input: json!({}),
+        rules: Some(vec![
+            ScheduleRuleSpec {
+                days: vec![],
+                window: Some("08:00-18:00".to_string()),
+                every: Some("10s".to_string()),
+                cron: None,
+                input: None,
+            },
+            ScheduleRuleSpec {
+                days: vec![],
+                window: None,
+                every: Some("5m".to_string()),
+                cron: None,
+                input: None,
+            },
+        ]),
+    }))
+    .unwrap();
+    let local_dt = |hh: u32, mm: u32, ss: u32| {
+        let naive = NaiveDate::from_ymd_opt(2026, 12, 7)
+            .unwrap()
+            .and_hms_opt(hh, mm, ss)
+            .unwrap();
+        Local.from_local_datetime(&naive).earliest().unwrap()
+    };
+
+    let key = ("starter".to_string(), "wf:tiered_qa".to_string());
+    let base_inst = Instant::now();
+    let mut last_interval: HashMap<(String, String), Instant> = HashMap::new();
+    let mut last_cron: HashMap<(String, String), i64> = HashMap::new();
+
+    // Seed last_fire at 07:59:00
+    last_interval.insert(key.clone(), base_inst);
+    let t_0800 = local_dt(8, 0, 0);
+    assert_eq!(
+        check_multi_rule_schedule_due(
+            &sched,
+            &key,
+            base_inst + Duration::from_secs(60),
+            &t_0800,
+            t_0800.timestamp().div_euclid(60),
+            &mut last_interval,
+            &mut last_cron,
+        ),
+        Some(0),
+        "crossing from 5m rule at 07:59 into 10s rule at 08:00 must fire immediately"
+    );
+
+    // Seed last_fire at 17:59:55
+    let inst_175955 = base_inst + Duration::from_secs(36_000);
+    last_interval.insert(key.clone(), inst_175955);
+    let t_180005 = local_dt(18, 0, 5);
+    assert_eq!(
+        check_multi_rule_schedule_due(
+            &sched,
+            &key,
+            inst_175955 + Duration::from_secs(10),
+            &t_180005,
+            t_180005.timestamp().div_euclid(60),
+            &mut last_interval,
+            &mut last_cron,
+        ),
+        None,
+        "crossing from 10s rule at 17:59:55 into 5m rule at 18:00:05 must wait 5m"
+    );
+    let t_180455 = local_dt(18, 4, 55);
+    assert_eq!(
+        check_multi_rule_schedule_due(
+            &sched,
+            &key,
+            inst_175955 + Duration::from_secs(300),
+            &t_180455,
+            t_180455.timestamp().div_euclid(60),
+            &mut last_interval,
+            &mut last_cron,
+        ),
+        Some(1),
+        "5m after 17:59:55 fire at 18:04:55 must trigger rule 1"
+    );
+
+    state.shutdown().await;
+}

@@ -1092,6 +1092,20 @@ export function OverviewPage() {
                                   <Badge size="sm" variant="neutral" label={sched().target_label!} />
                                 </If>
                                 <Badge size="sm" variant="neutral" label={sched().expression} />
+                                <If when={sched().enabled && Boolean(sched().in_silent_window)}>
+                                  <Badge
+                                    size="sm"
+                                    variant="neutral"
+                                    label={L("Silent window", "静默时段")}
+                                  />
+                                </If>
+                                <If when={sched().enabled && !sched().in_silent_window && Boolean(sched().active_rule_label)}>
+                                  <Badge
+                                    size="sm"
+                                    variant="neutral"
+                                    label={L(`Active: ${sched().active_rule_label!}`, `命中：${sched().active_rule_label!}`)}
+                                  />
+                                </If>
                                 <If when={Boolean(budget()?.enabled)}>
                                   <Badge
                                     size="sm"

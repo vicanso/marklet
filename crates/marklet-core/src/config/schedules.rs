@@ -22,7 +22,7 @@ pub struct ScheduledJobConfig {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    pub schedule: String,
+    pub schedule: WorkflowScheduleInput,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     pub target: ScheduledJobTarget,
@@ -183,10 +183,10 @@ pub fn validate_schedules_file(file: &SchedulesYamlFile) -> Result<(), Schedules
                 trimmed_id
             )));
         }
-        parse_schedule(&WorkflowScheduleInput::Shorthand(job.schedule.clone())).map_err(|e| {
+        parse_schedule(&job.schedule).map_err(|e| {
             SchedulesConfigError::Validation(format!(
-                "scheduled job `{}` has invalid schedule `{}`: {e}",
-                trimmed_id, job.schedule
+                "scheduled job `{}` has invalid schedule: {e}",
+                trimmed_id
             ))
         })?;
         if job.timeout_ms < 100 || job.timeout_ms > 3_600_000 {
@@ -305,7 +305,7 @@ mod tests {
                     id: "nightly_cleanup".to_string(),
                     name: Some("Nightly Cleanup".to_string()),
                     description: Some("Clean temp logs".to_string()),
-                    schedule: "0 2 * * *".to_string(),
+                    schedule: WorkflowScheduleInput::Shorthand("0 2 * * *".to_string()),
                     enabled: true,
                     target: ScheduledJobTarget::Bash,
                     command: Some("echo cleanup".to_string()),
@@ -324,7 +324,7 @@ mod tests {
                     id: "sandbox_calc".to_string(),
                     name: None,
                     description: None,
-                    schedule: "every 5m".to_string(),
+                    schedule: WorkflowScheduleInput::Shorthand("every 5m".to_string()),
                     enabled: true,
                     target: ScheduledJobTarget::Ts,
                     command: None,
@@ -343,7 +343,7 @@ mod tests {
                     id: "poll_order".to_string(),
                     name: Some("Poll Order".to_string()),
                     description: None,
-                    schedule: "*/5 * * * *".to_string(),
+                    schedule: WorkflowScheduleInput::Shorthand("*/5 * * * *".to_string()),
                     enabled: false,
                     target: ScheduledJobTarget::Tool,
                     command: None,

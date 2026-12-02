@@ -1,8 +1,14 @@
 import { batch, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { formatKeyValueLines, parseKeyValueLines, suggestToolNameFromCommand } from "../lib/shellSplit";
-import { getTools, upsertScheduledJob } from "../store/appStore";
-import type { ScheduledJobConfig, ScheduledJobTarget, TsRuntime, UnifiedToolInfo } from "../store/types";
+import { getTools, previewSchedule, upsertScheduledJob } from "../store/appStore";
+import type {
+  ScheduledJobConfig,
+  ScheduledJobTarget,
+  ScheduleInputSpec,
+  TsRuntime,
+  UnifiedToolInfo,
+} from "../store/types";
 import {
   alpha,
   Button,
@@ -17,15 +23,16 @@ import {
   Switch,
   Textarea,
 } from "../ui";
+import {
+  isMultiRuleSchedule,
+  scheduleApiToModel,
+  ScheduleEditor,
+  scheduleModelToApiSpec,
+  type WorkflowScheduleModel,
+} from "./ScheduleEditor";
 
 const DEFAULT_TS_TEMPLATE =
   "export default async function (input: Record<string, unknown>, ctx) {\n  return { ok: true, at: new Date().toISOString(), input };\n}\n";
-
-interface SchedulePresetChip {
-  label: string;
-  expr: string;
-  testID: string;
-}
 
 function starterArgsForTool(tool: UnifiedToolInfo | undefined): string {
   const schema = tool?.parameters as
@@ -66,7 +73,7 @@ export function ScheduleEditorDialog(props: {
   const idTouched = signal(false);
   const name = signal("");
   const description = signal("");
-  const scheduleExpr = signal("every 5m");
+  const scheduleModel = signal<WorkflowScheduleModel>(scheduleApiToModel("every 5m", true));
   const enabled = signal(true);
   const allowOverlap = signal(false);
 
@@ -103,7 +110,7 @@ export function ScheduleEditorDialog(props: {
         idTouched.set(true);
         name.set(init.name ?? "");
         description.set(init.description ?? "");
-        scheduleExpr.set(init.schedule);
+        scheduleModel.set(scheduleApiToModel(init.schedule, init.enabled));
         enabled.set(init.enabled);
         allowOverlap.set(Boolean(init.allow_overlap));
         target.set(init.target);
@@ -132,7 +139,7 @@ export function ScheduleEditorDialog(props: {
         idTouched.set(false);
         name.set("");
         description.set("");
-        scheduleExpr.set("every 5m");
+        scheduleModel.set(scheduleApiToModel("every 5m", true));
         enabled.set(true);
         allowOverlap.set(false);
         target.set("bash");
@@ -152,15 +159,6 @@ export function ScheduleEditorDialog(props: {
       }
     });
   });
-
-  const schedulePresets = (): SchedulePresetChip[] => [
-    { label: L("1m", "每1分钟"), expr: "every 1m", testID: "sched-preset-1m" },
-    { label: L("5m", "每5分钟"), expr: "every 5m", testID: "sched-preset-5m" },
-    { label: L("30m", "每30分钟"), expr: "every 30m", testID: "sched-preset-30m" },
-    { label: L("1h", "每小时"), expr: "every 1h", testID: "sched-preset-1h" },
-    { label: L("Daily 09:00", "每天9点"), expr: "0 9 * * *", testID: "sched-preset-daily" },
-    { label: L("Weekdays 09:00", "工作日9点"), expr: "0 9 * * 1-5", testID: "sched-preset-weekday" },
-  ];
 
   const handleTargetChange = (next: ScheduledJobTarget) => {
     const firstTool = untracked(() => getTools()[0]);
@@ -207,11 +205,21 @@ export function ScheduleEditorDialog(props: {
       return;
     }
 
-    const trimmedExpr = scheduleExpr().trim();
-    if (!trimmedExpr) {
+    const curSchedule = scheduleModel();
+    if (isMultiRuleSchedule(curSchedule)) {
+      const rules = curSchedule.rules ?? [];
+      if (rules.length === 0 || rules.some((r) => !r.expression.trim())) {
+        errorMsg.set(L("Every schedule rule must have a valid interval or cron expression.", "每条分时段规则都必须填写有效的间隔或 Cron 表达式。"));
+        return;
+      }
+    } else if (!curSchedule.expression.trim()) {
       errorMsg.set(L("Schedule expression is required.", "请填写定时周期或 Cron 表达式。"));
       return;
     }
+    const apiSchedule = scheduleModelToApiSpec(curSchedule, {
+      includeEnabled: false,
+      includeInput: false,
+    }) as ScheduleInputSpec;
 
     const curTarget = target();
     let parsedArgs: Record<string, unknown> = {};
@@ -271,7 +279,7 @@ export function ScheduleEditorDialog(props: {
       id: trimmedId,
       name: name().trim() || undefined,
       description: description().trim() || undefined,
-      schedule: trimmedExpr,
+      schedule: apiSchedule,
       enabled: enabled(),
       allow_overlap: allowOverlap(),
       target: curTarget,
@@ -371,34 +379,16 @@ export function ScheduleEditorDialog(props: {
             </Field>
 
             <Field
-              label={L("Schedule Expression", "触发周期 / Cron 表达式")}
-              description={L(
-                "Supports intervals (`every 30s`, `every 5m`, `every 1h`) or 5-field Cron (`min hour dom mon dow`, local timezone).",
-                "支持固定间隔（如 `every 30s`、`every 5m`、`every 1h`）或 5 段式本地时区 Cron（分 时 日 月 周）。",
-              )}
+              label={L("Schedule", "触发计划")}
               required
             >
-              <View style={{ gap: 8 }}>
-                <Input
-                  testID="sched-expression-input"
-                  value={scheduleExpr()}
-                  placeholder="every 5m or 0 9 * * 1-5"
-                  onChange={(val) => scheduleExpr.set(val)}
-                />
-                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                  <Each of={schedulePresets()} key={(p) => p.testID}>
-                    {(preset) => (
-                      <Button
-                        size="sm"
-                        variant={scheduleExpr().trim() === preset().expr ? "primary" : "outline"}
-                        label={preset().label}
-                        testID={preset().testID}
-                        onPress={() => scheduleExpr.set(preset().expr)}
-                      />
-                    )}
-                  </Each>
-                </View>
-              </View>
+              <ScheduleEditor
+                value={scheduleModel()}
+                onChange={(next) => scheduleModel.set({ ...next, enabled: enabled() })}
+                showInputOverride={false}
+                previewFetcher={previewSchedule}
+                expressionTestID="sched-expression-input"
+              />
             </Field>
 
             <View
@@ -424,7 +414,12 @@ export function ScheduleEditorDialog(props: {
                 <Switch
                   testID="sched-enabled-switch"
                   checked={enabled()}
-                  onChange={(val) => enabled.set(val)}
+                  onChange={(val) => {
+                    batch(() => {
+                      enabled.set(val);
+                      scheduleModel.update((prev) => ({ ...prev, enabled: val }));
+                    });
+                  }}
                 />
               </View>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>

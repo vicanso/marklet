@@ -5,9 +5,9 @@ import {
   budgetUtilizationPct,
   formatBudgetBadgeLabel,
   formatBudgetResetHint,
+  formatScheduleBadgeLabel,
   formatTokenCount,
   modelReadinessSuffix,
-  schedulePresetLabel,
   stepTypeLabel,
 } from "../lib/workflowI18n";
 import {
@@ -16,7 +16,6 @@ import {
   extractOutputSchemaFields,
   type InputFieldSchemaRow,
   inputSchemaToRows,
-  isIntervalExpression,
   isModelReady,
   parsedToEditableDoc,
   rowsToInputSchema,
@@ -28,6 +27,7 @@ import {
   createDefaultStep,
   createUniqueStepId,
 } from "../lib/workflowTemplates";
+import { previewSchedule } from "../store/appStore";
 import type {
   ModelConfig,
   SecretInfo,
@@ -38,6 +38,7 @@ import type {
   WorkflowSummary,
   WorkflowTokenBudget,
 } from "../store/types";
+import { ScheduleEditor } from "./ScheduleEditor";
 import {
   alpha,
   Badge,
@@ -82,7 +83,6 @@ interface CaseRow {
   target: string;
 }
 
-const SCHEDULE_PRESETS = ["every 1m", "every 5m", "every 15m", "every 1h"] as const;
 const TOKEN_WINDOW_PRESETS = ["10m", "1h", "24h", "7d"] as const;
 
 function formatCompactTokens(n: number): string {
@@ -409,8 +409,6 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
   const outputSchemaOpen = signal(false);
 
   // Local text drafts to prevent mid-typing re-formatting/cursor jitter
-  const scheduleInputDraft = signal("");
-  const scheduleInputError = signal<string | null>(null);
   const inputRows = signal<InputFieldSchemaRow[]>([]);
   const enumDrafts = signal<Record<number, string>>({});
 
@@ -523,12 +521,6 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
     batch(() => {
       doc.set(hydrated);
       hydrateInputRows(hydrated.input_schema);
-      scheduleInputDraft.set(
-        hydrated.schedule?.input && Object.keys(hydrated.schedule.input).length > 0
-          ? JSON.stringify(hydrated.schedule.input, null, 2)
-          : "",
-      );
-      scheduleInputError.set(null);
 
       if (workflowSwitched) {
         settingsOpen.set(false);
@@ -1300,7 +1292,7 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                 </Text>
                 <Badge size="sm" variant="neutral" label={doc()!.model || "mock-smart"} />
                 <If when={Boolean(doc()!.schedule?.enabled)}>
-                  <Badge size="sm" variant="info" label={doc()!.schedule!.expression} />
+                  <Badge size="sm" variant="info" label={formatScheduleBadgeLabel(doc()!.schedule!)} />
                 </If>
                 <If
                   when={Boolean(props.budgetStatus?.enabled)}
@@ -1424,7 +1416,7 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                             variant={doc()!.schedule!.enabled ? "info" : "neutral"}
                             label={
                               doc()!.schedule!.enabled
-                                ? doc()!.schedule!.expression
+                                ? formatScheduleBadgeLabel(doc()!.schedule!)
                                 : L("Paused", "已暂停")
                             }
                           />
@@ -1436,11 +1428,9 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                             size="sm"
                             variant="ghost"
                             label={L("Clear", "移除")}
-                            onPress={() => {
-                              scheduleInputDraft.set("");
-                              scheduleInputError.set(null);
-                              updateDoc((prev) => ({ ...prev, schedule: null }));
-                            }}
+                            onPress={() =>
+                              updateDoc((prev) => ({ ...prev, schedule: null }))
+                            }
                           />
                         </If>
                         <Switch
@@ -1474,162 +1464,18 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                     </View>
 
                     <If when={Boolean(doc()!.schedule)}>
-                      <View
-                        style={{
-                          padding: 12,
-                          borderRadius: corner.item,
-                          borderCurve: "continuous",
-                          backgroundColor: colors.inset,
-                          gap: 10,
-                        }}
-                      >
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                          <Segmented
-                            size="small"
-                            value={doc()!.schedule!.mode}
-                            options={[
-                              { value: "interval", label: L("Interval", "固定间隔") },
-                              { value: "cron", label: "Cron" },
-                            ]}
-                            onChange={(mode) => {
-                              updateDoc((prev) => {
-                                if (!prev.schedule) return prev;
-                                const nextExpr =
-                                  mode === "interval"
-                                    ? isIntervalExpression(prev.schedule.expression)
-                                      ? prev.schedule.expression
-                                      : "every 5m"
-                                    : isIntervalExpression(prev.schedule.expression)
-                                      ? "0 9 * * 1-5"
-                                      : prev.schedule.expression;
-                                return {
-                                  ...prev,
-                                  schedule: {
-                                    ...prev.schedule,
-                                    mode,
-                                    expression: nextExpr,
-                                  },
-                                };
-                              });
-                            }}
-                          />
-
-                          <If when={doc()!.schedule!.mode === "interval"}>
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <Each of={[...SCHEDULE_PRESETS]} key={(p) => p}>
-                                {(preset) => {
-                                  const active = () => doc()!.schedule?.expression === preset();
-                                  return (
-                                    <Button
-                                      size="sm"
-                                      variant={active() ? "secondary" : "ghost"}
-                                      checked={active()}
-                                      label={schedulePresetLabel(preset())}
-                                      onPress={() =>
-                                        updateDoc((prev) =>
-                                          prev.schedule
-                                            ? {
-                                                ...prev,
-                                                schedule: {
-                                                  ...prev.schedule,
-                                                  mode: "interval",
-                                                  expression: preset(),
-                                                },
-                                              }
-                                            : prev,
-                                        )
-                                      }
-                                    />
-                                  );
-                                }}
-                              </Each>
-                            </View>
-                          </If>
-                        </View>
-
-                        <Field
-                          label={
-                            doc()!.schedule!.mode === "interval"
-                              ? L("Interval expression", "间隔表达式")
-                              : L("Cron expression (5 fields)", "Cron 表达式（5 段）")
-                          }
-                          description={
-                            doc()!.schedule!.mode === "interval"
-                              ? L("e.g. every 30s, every 5m, every 1h (minimum 10s)", "例如 every 30s、every 5m、every 1h（最小 10s）")
-                              : L("min hour dom mon dow (e.g. 0 9 * * 1-5)", "分 时 日 月 周（例如 0 9 * * 1-5）")
-                          }
-                        >
-                          <Input
-                            testID="wf-schedule-expr-input"
-                            value={doc()!.schedule!.expression}
-                            placeholder={doc()!.schedule!.mode === "interval" ? "every 5m" : "0 9 * * 1-5"}
-                            onChange={(val) =>
-                              updateDoc((prev) =>
-                                prev.schedule
-                                  ? {
-                                      ...prev,
-                                      schedule: {
-                                        ...prev.schedule,
-                                        expression: val,
-                                      },
-                                    }
-                                  : prev,
-                              )
-                            }
-                          />
-                        </Field>
-
-                        <Field
-                          label={L("Scheduled input JSON (optional)", "定时入参 JSON（可选）")}
-                          error={scheduleInputError() ?? undefined}
-                        >
-                          <Textarea
-                            monospace
-                            minHeight={58}
-                            value={scheduleInputDraft()}
-                            placeholder='{"question": "Daily status digest"}'
-                            onChange={(val) => {
-                              scheduleInputDraft.set(val);
-                              const trimmed = val.trim();
-                              if (!trimmed) {
-                                scheduleInputError.set(null);
-                                updateDoc((prev) =>
-                                  prev.schedule
-                                    ? {
-                                        ...prev,
-                                        schedule: { ...prev.schedule, input: undefined },
-                                      }
-                                    : prev,
-                                );
-                                return;
-                              }
-                              try {
-                                const parsed = JSON.parse(trimmed);
-                                if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-                                  scheduleInputError.set(L("Must be a JSON object", "必须是 JSON 对象"));
-                                  return;
-                                }
-                                scheduleInputError.set(null);
-                                updateDoc((prev) =>
-                                  prev.schedule
-                                    ? {
-                                        ...prev,
-                                        schedule: {
-                                          ...prev.schedule,
-                                          input: parsed as Record<string, unknown>,
-                                        },
-                                      }
-                                    : prev,
-                                );
-                              } catch (err) {
-                                scheduleInputError.set(
-                                  err instanceof Error ? err.message : L("Invalid JSON", "JSON 格式无效"),
-                                );
-                              }
-                            }}
-                          />
-                        </Field>
-                      </View>
+                      <ScheduleEditor
+                        value={doc()!.schedule!}
+                        showInputOverride
+                        previewFetcher={previewSchedule}
+                        expressionTestID="wf-schedule-expr-input"
+                        onChange={(nextSchedule) =>
+                          updateDoc((prev) => ({
+                            ...prev,
+                            schedule: nextSchedule,
+                          }))
+                        }
+                      />
                     </If>
                   </View>
 

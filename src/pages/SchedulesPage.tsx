@@ -36,6 +36,7 @@ import type {
   ManagedServiceStatus,
   RunStatus,
   ScheduledJobConfig,
+  ScheduleInputSpec,
   ScheduleStatusItem,
   ServiceRestartPolicy,
   ServiceRunState,
@@ -203,6 +204,23 @@ function servicePreview(svc: ManagedServiceConfig): string {
     .map((l) => l.trim())
     .find(Boolean);
   return firstLine ?? "";
+}
+
+function formatJobScheduleSummary(spec: ScheduleInputSpec, statusExpr?: string): string {
+  if (statusExpr && statusExpr.trim()) return statusExpr.trim();
+  if (typeof spec === "string") return spec;
+  if (spec.rules && spec.rules.length > 0) {
+    const first = spec.rules[0];
+    const parts: string[] = [];
+    if (first.days && first.days.length > 0) parts.push(first.days.join(","));
+    if (first.window) parts.push(first.window);
+    const cadence = first.every ? `every ${first.every.replace(/^every\s+/i, "")}` : (first.cron ?? "");
+    if (cadence) parts.push(cadence);
+    const base = parts.join(" ");
+    return spec.rules.length > 1 ? `${base}; +${spec.rules.length - 1}` : base;
+  }
+  if (spec.every) return `every ${spec.every.replace(/^every\s+/i, "")}`;
+  return spec.cron ?? "";
 }
 
 function formatBudgetTokens(n: number): string {
@@ -868,7 +886,21 @@ export function SchedulesPage() {
                                     </Text>
                                   </If>
                                   <Badge size="sm" variant="neutral" label={jobTargetLabel(job())} />
-                                  <Badge size="sm" variant="info" label={job().schedule} />
+                                  <Badge size="sm" variant="info" label={formatJobScheduleSummary(job().schedule, st()?.expression)} />
+                                  <If when={job().enabled && Boolean(st()?.in_silent_window)}>
+                                    <Badge
+                                      size="sm"
+                                      variant="neutral"
+                                      label={L("Silent window", "静默时段")}
+                                    />
+                                  </If>
+                                  <If when={job().enabled && !st()?.in_silent_window && Boolean(st()?.active_rule_label)}>
+                                    <Badge
+                                      size="sm"
+                                      variant="neutral"
+                                      label={L(`Active: ${st()!.active_rule_label!}`, `命中：${st()!.active_rule_label!}`)}
+                                    />
+                                  </If>
                                   <If when={job().allow_overlap}>
                                     <Badge size="sm" variant="neutral" label={L("Overlap", "可并发")} />
                                   </If>
@@ -1016,6 +1048,20 @@ export function SchedulesPage() {
                                 </Text>
                                 <Badge size="sm" variant="neutral" label="workflow" />
                                 <Badge size="sm" variant="info" label={sched().expression} />
+                                <If when={sched().enabled && Boolean(sched().in_silent_window)}>
+                                  <Badge
+                                    size="sm"
+                                    variant="neutral"
+                                    label={L("Silent window", "静默时段")}
+                                  />
+                                </If>
+                                <If when={sched().enabled && !sched().in_silent_window && Boolean(sched().active_rule_label)}>
+                                  <Badge
+                                    size="sm"
+                                    variant="neutral"
+                                    label={L(`Active: ${sched().active_rule_label!}`, `命中：${sched().active_rule_label!}`)}
+                                  />
+                                </If>
                                 <If when={Boolean(sched().last_run_status)}>
                                   <Badge
                                     size="sm"

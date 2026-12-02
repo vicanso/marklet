@@ -16,7 +16,9 @@ use marklet_core::config::models::{
     serialize_models_yaml, validate_model_entry, ModelConfig, ModelProviderKind, PricingCurrency,
 };
 use marklet_core::config::schedule::{
-    cron_matches, parse_schedule, NormalizedSchedule, ScheduleKind, WorkflowScheduleInput,
+    cron_matches, effective_rule_input, evaluate_schedule_at, parse_schedule,
+    preview_next_fires_with_last_fire, NormalizedSchedule, NormalizedScheduleRule,
+    ScheduleFirePreview, ScheduleKind, WorkflowScheduleInput,
 };
 use marklet_core::config::schedules::{
     load_schedules_file, parse_schedules_yaml, serialize_schedules_yaml, ManagedServiceConfig,
@@ -218,6 +220,16 @@ pub struct ScheduleStatusItem {
     pub last_run_status: Option<RunStatus>,
     pub last_trace_id: Option<String>,
     pub next_run_at: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<NormalizedScheduleRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_rule_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_rule_label: Option<String>,
+    #[serde(default)]
+    pub in_silent_window: bool,
+    #[serde(default)]
+    pub upcoming_runs: Vec<ScheduleFirePreview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget_status: Option<TokenBudgetStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -465,17 +477,17 @@ impl DaemonState {
                         }
 
                         let key = (ws.id.clone(), format!("wf:{}", parsed.name));
-                        if !Self::check_schedule_due(
-                            &sched.kind,
+                        let Some(active_rule_idx) = check_multi_rule_schedule_due(
+                            sched,
                             &key,
                             now_inst,
                             &now_local,
                             minute_key,
                             last_interval_fire,
                             last_cron_minute,
-                        ) {
+                        ) else {
                             continue;
-                        }
+                        };
 
                         // Prevent overlapping scheduled runs of the same workflow when already active or waiting approval.
                         if self.has_inflight_run(&ws.id, &parsed.name).await {
@@ -518,7 +530,7 @@ impl DaemonState {
                         let req = StartRunRequest {
                             workspace_id: ws.id.clone(),
                             workflow_name: parsed.name.clone(),
-                            input: sched.input.clone(),
+                            input: effective_rule_input(sched, active_rule_idx),
                             session_id: None,
                             source: "schedule".to_string(),
                         };
@@ -534,19 +546,22 @@ impl DaemonState {
                 if !job.enabled {
                     continue;
                 }
-                let Ok(sched) = parse_schedule(&WorkflowScheduleInput::Shorthand(job.schedule.clone())) else {
+                let Ok(mut sched) = parse_schedule(&job.schedule) else {
                     continue;
                 };
+                sched.enabled = job.enabled;
                 let key = (ws.id.clone(), format!("job:{}", job.id));
-                if !Self::check_schedule_due(
-                    &sched.kind,
+                if check_multi_rule_schedule_due(
+                    &sched,
                     &key,
                     now_inst,
                     &now_local,
                     minute_key,
                     last_interval_fire,
                     last_cron_minute,
-                ) {
+                )
+                .is_none()
+                {
                     continue;
                 }
 
@@ -568,41 +583,6 @@ impl DaemonState {
                         .start_scheduled_job_run(&ws_id, &job_id, "schedule")
                         .await;
                 });
-            }
-        }
-    }
-
-    fn check_schedule_due(
-        kind: &ScheduleKind,
-        key: &(String, String),
-        now_inst: Instant,
-        now_local: &chrono::DateTime<Local>,
-        minute_key: i64,
-        last_interval_fire: &mut HashMap<(String, String), Instant>,
-        last_cron_minute: &mut HashMap<(String, String), i64>,
-    ) -> bool {
-        match kind {
-            ScheduleKind::IntervalSecs(secs) => match last_interval_fire.get(key) {
-                None => {
-                    last_interval_fire.insert(key.clone(), now_inst);
-                    false
-                }
-                Some(prev) => {
-                    if now_inst.duration_since(*prev) >= Duration::from_secs(*secs) {
-                        last_interval_fire.insert(key.clone(), now_inst);
-                        true
-                    } else {
-                        false
-                    }
-                }
-            },
-            ScheduleKind::Cron(expr) => {
-                if cron_matches(expr, now_local) && last_cron_minute.get(key) != Some(&minute_key) {
-                    last_cron_minute.insert(key.clone(), minute_key);
-                    true
-                } else {
-                    false
-                }
             }
         }
     }
@@ -1828,11 +1808,37 @@ impl DaemonState {
         })
     }
 
+    fn normalize_schedule_input(input: WorkflowScheduleInput) -> WorkflowScheduleInput {
+        match input {
+            WorkflowScheduleInput::Shorthand(s) => {
+                WorkflowScheduleInput::Shorthand(s.trim().to_string())
+            }
+            WorkflowScheduleInput::Detailed(mut spec) => {
+                spec.cron = normalize_opt_string(spec.cron);
+                spec.every = normalize_opt_string(spec.every);
+                if let Some(rules) = &mut spec.rules {
+                    for r in rules.iter_mut() {
+                        r.cron = normalize_opt_string(r.cron.take());
+                        r.every = normalize_opt_string(r.every.take());
+                        r.window = normalize_opt_string(r.window.take());
+                        r.days = r
+                            .days
+                            .iter()
+                            .map(|d| d.trim().to_string())
+                            .filter(|d| !d.is_empty())
+                            .collect();
+                    }
+                }
+                WorkflowScheduleInput::Detailed(spec)
+            }
+        }
+    }
+
     fn normalize_scheduled_job(mut job: ScheduledJobConfig) -> ScheduledJobConfig {
         job.id = job.id.trim().to_string();
         job.name = normalize_opt_string(job.name);
         job.description = normalize_opt_string(job.description);
-        job.schedule = job.schedule.trim().to_string();
+        job.schedule = Self::normalize_schedule_input(job.schedule);
         job.command = normalize_opt_string(job.command);
         job.script = normalize_opt_string(job.script);
         job.code = normalize_opt_string(job.code);
@@ -1928,6 +1934,9 @@ impl DaemonState {
             return Err(format!("scheduled job `{job_id}` not found"));
         };
         job.enabled = enabled;
+        if let WorkflowScheduleInput::Detailed(ref mut spec) = job.schedule {
+            spec.enabled = enabled;
+        }
         let yaml = serialize_schedules_yaml(&next_file).map_err(|e| e.to_string())?;
         self.save_schedules_yaml(workspace_id, &yaml).await
     }
@@ -2305,49 +2314,14 @@ impl DaemonState {
         Ok(initial_preview)
     }
 
-    fn compute_next_run_at(
-        sched: &NormalizedSchedule,
+    fn parse_last_fire_local(
         last_fire_ts: Option<&String>,
         last_run_at: Option<&String>,
-        now_utc: chrono::DateTime<Utc>,
-        now_local: chrono::DateTime<Local>,
-    ) -> Option<String> {
-        if !sched.enabled {
-            return None;
-        }
-        match &sched.kind {
-            ScheduleKind::IntervalSecs(secs) => {
-                let step = ChronoDuration::seconds(*secs as i64);
-                let base = last_fire_ts
-                    .or(last_run_at)
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.with_timezone(&Utc));
-                let next_dt = match base {
-                    Some(b) if b + step > now_utc => b + step,
-                    _ => now_utc + step,
-                };
-                Some(next_dt.to_rfc3339())
-            }
-            ScheduleKind::Cron(expr) => {
-                // Round up to next whole minute and scan forward up to 7 days.
-                let base_min = now_local
-                    .with_timezone(&Local)
-                    .timestamp()
-                    .div_euclid(60)
-                    * 60
-                    + 60;
-                for offset in 0..(7 * 24 * 60) {
-                    let ts = base_min + offset * 60;
-                    if let Some(dt_utc) = chrono::DateTime::from_timestamp(ts, 0) {
-                        let dt_local = dt_utc.with_timezone(&Local);
-                        if cron_matches(expr, &dt_local) {
-                            return Some(dt_utc.to_rfc3339());
-                        }
-                    }
-                }
-                None
-            }
-        }
+    ) -> Option<chrono::DateTime<Local>> {
+        last_fire_ts
+            .or(last_run_at)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Local))
     }
 
     fn job_target_label(job: &ScheduledJobConfig) -> String {
@@ -2370,7 +2344,6 @@ impl DaemonState {
         let workspaces = self.store.list_workspaces().await?;
         let last_fire_map = self.scheduler_last_fire.read().await.clone();
         let last_skip_map = self.scheduler_last_skip.read().await.clone();
-        let now_utc = Utc::now();
         let now_local = Local::now();
         let mut items = Vec::new();
 
@@ -2409,17 +2382,28 @@ impl DaemonState {
                             None => (None, mem_ts.cloned(), None),
                         };
 
-                        let next_run_at = Self::compute_next_run_at(
-                            sched,
-                            mem_ts,
-                            last_run_at.as_ref(),
-                            now_utc,
-                            now_local,
-                        );
+                        let eval = evaluate_schedule_at(sched, &now_local);
+                        let last_fire_local =
+                            Self::parse_last_fire_local(mem_ts, last_run_at.as_ref());
+                        let upcoming_runs = if sched.enabled {
+                            preview_next_fires_with_last_fire(
+                                sched,
+                                &now_local,
+                                last_fire_local.as_ref(),
+                                5,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        let next_run_at = upcoming_runs.first().map(|f| f.fire_at.clone());
                         let token_budget_status = self
                             .compute_token_budget_status(&ws.id, &parsed)
                             .await;
-                        let merged_default = apply_input_defaults(&parsed, &sched.input);
+                        let effective_base = match eval.rule_index {
+                            Some(idx) => effective_rule_input(sched, idx),
+                            None => sched.input.clone(),
+                        };
+                        let merged_default = apply_input_defaults(&parsed, &effective_base);
                         let default_input = match merged_default {
                             Value::Object(ref map) if !map.is_empty() => Some(merged_default),
                             _ => None,
@@ -2441,6 +2425,11 @@ impl DaemonState {
                             last_run_status,
                             last_trace_id,
                             next_run_at,
+                            rules: sched.rules.clone(),
+                            active_rule_index: eval.rule_index,
+                            active_rule_label: eval.rule_label,
+                            in_silent_window: eval.in_silent_window,
+                            upcoming_runs,
                             token_budget_status,
                             default_input,
                             last_skip_reason,
@@ -2451,11 +2440,7 @@ impl DaemonState {
 
             if let Ok(rt) = self.ensure_runtime(&ws.id).await {
                 for job in &rt.schedules_file.jobs {
-                    let parsed_sched = parse_schedule(&WorkflowScheduleInput::Shorthand(
-                        job.schedule.clone(),
-                    ))
-                    .ok()
-                    .map(|mut s| {
+                    let parsed_sched = parse_schedule(&job.schedule).ok().map(|mut s| {
                         s.enabled = job.enabled;
                         s
                     });
@@ -2470,15 +2455,49 @@ impl DaemonState {
                         Some((tid, ts, st)) => (Some(tid), Some(ts), Some(st)),
                         None => (None, mem_ts.cloned(), None),
                     };
-                    let next_run_at = parsed_sched.as_ref().and_then(|s| {
-                        Self::compute_next_run_at(
-                            s,
-                            mem_ts,
-                            last_run_at.as_ref(),
-                            now_utc,
-                            now_local,
-                        )
-                    });
+                    let last_fire_local = Self::parse_last_fire_local(mem_ts, last_run_at.as_ref());
+                    let (
+                        expression,
+                        rules,
+                        active_rule_index,
+                        active_rule_label,
+                        in_silent_window,
+                        upcoming_runs,
+                        next_run_at,
+                    ) = match parsed_sched.as_ref() {
+                        Some(s) => {
+                            let eval = evaluate_schedule_at(s, &now_local);
+                            let upcoming = if s.enabled {
+                                preview_next_fires_with_last_fire(
+                                    s,
+                                    &now_local,
+                                    last_fire_local.as_ref(),
+                                    5,
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            let next_at = upcoming.first().map(|f| f.fire_at.clone());
+                            (
+                                s.expression.clone(),
+                                s.rules.clone(),
+                                eval.rule_index,
+                                eval.rule_label,
+                                eval.in_silent_window,
+                                upcoming,
+                                next_at,
+                            )
+                        }
+                        None => (
+                            String::new(),
+                            Vec::new(),
+                            None,
+                            None,
+                            false,
+                            Vec::new(),
+                            None,
+                        ),
+                    };
 
                     items.push(ScheduleStatusItem {
                         kind: ScheduleItemKind::Job,
@@ -2489,12 +2508,17 @@ impl DaemonState {
                         workspace_id: ws.id.clone(),
                         workspace_name: ws.name.clone(),
                         workflow_name: run_wf_name,
-                        expression: job.schedule.clone(),
+                        expression,
                         enabled: job.enabled,
                         last_run_at,
                         last_run_status,
                         last_trace_id,
                         next_run_at,
+                        rules,
+                        active_rule_index,
+                        active_rule_label,
+                        in_silent_window,
+                        upcoming_runs,
                         token_budget_status: None,
                         default_input: None,
                         last_skip_reason: None,
@@ -2535,6 +2559,47 @@ impl DaemonState {
             .map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&bytes).to_string();
         Ok((status, text))
+    }
+}
+
+/// Evaluates an ordered multi-rule `NormalizedSchedule` against the shared `last_interval_fire`
+/// and `last_cron_minute` clocks, returning `Some(rule_idx)` when the active rule is due to fire.
+pub fn check_multi_rule_schedule_due(
+    sched: &NormalizedSchedule,
+    key: &(String, String),
+    now_inst: Instant,
+    now_local: &chrono::DateTime<Local>,
+    minute_key: i64,
+    last_interval_fire: &mut HashMap<(String, String), Instant>,
+    last_cron_minute: &mut HashMap<(String, String), i64>,
+) -> Option<usize> {
+    let eval = evaluate_schedule_at(sched, now_local);
+    let rule_idx = eval.rule_index?;
+    let rule = sched.rules.get(rule_idx)?;
+    match &rule.kind {
+        ScheduleKind::IntervalSecs(secs) => match last_interval_fire.get(key) {
+            None => {
+                last_interval_fire.insert(key.clone(), now_inst);
+                None
+            }
+            Some(prev) => {
+                if now_inst.duration_since(*prev) >= Duration::from_secs(*secs) {
+                    last_interval_fire.insert(key.clone(), now_inst);
+                    Some(rule_idx)
+                } else {
+                    None
+                }
+            }
+        },
+        ScheduleKind::Cron(expr) => {
+            if cron_matches(expr, now_local) && last_cron_minute.get(key) != Some(&minute_key) {
+                last_cron_minute.insert(key.clone(), minute_key);
+                last_interval_fire.insert(key.clone(), now_inst);
+                Some(rule_idx)
+            } else {
+                None
+            }
+        }
     }
 }
 

@@ -147,10 +147,51 @@ export interface PromptSection {
   template: string;
 }
 
+export interface ScheduleRule {
+  expression: string;
+  every?: string | null;
+  cron?: string | null;
+  days?: string[];
+  window?: string | null;
+  input?: Record<string, unknown> | null;
+}
+
+export interface ScheduleFirePreview {
+  fire_at: string;
+  rule_index: number;
+  rule_label: string;
+}
+
+export interface SchedulePreviewResult {
+  ok: boolean;
+  active_rule_index?: number | null;
+  active_rule_label?: string | null;
+  in_silent_window: boolean;
+  upcoming_runs: ScheduleFirePreview[];
+  error?: string;
+}
+
+export type ScheduleInputSpec =
+  | string
+  | {
+      enabled?: boolean;
+      every?: string;
+      cron?: string;
+      input?: Record<string, unknown>;
+      rules?: Array<{
+        days?: string[];
+        window?: string;
+        every?: string;
+        cron?: string;
+        input?: Record<string, unknown>;
+      }>;
+    };
+
 export interface WorkflowSchedule {
   expression: string;
   enabled: boolean;
   input?: Record<string, unknown>;
+  rules?: ScheduleRule[];
 }
 
 export interface WorkflowTokenBudget {
@@ -453,7 +494,7 @@ export interface ScheduledJobConfig {
   id: string;
   name?: string | null;
   description?: string | null;
-  schedule: string;
+  schedule: ScheduleInputSpec;
   enabled: boolean;
   target: ScheduledJobTarget;
   command?: string | null;
@@ -487,6 +528,11 @@ export interface ScheduleStatusItem {
   workflow_name: string;
   expression: string;
   enabled: boolean;
+  rules?: ScheduleRule[];
+  active_rule_index?: number | null;
+  active_rule_label?: string | null;
+  in_silent_window?: boolean;
+  upcoming_runs?: ScheduleFirePreview[];
   last_run_at?: string | null;
   last_run_status?: RunStatus | null;
   last_trace_id?: string | null;
@@ -495,6 +541,8 @@ export interface ScheduleStatusItem {
   last_skip_reason?: string | null;
   token_budget_status?: TokenBudgetStatus | null;
 }
+
+export type ScheduledJobStatusItem = ScheduleStatusItem;
 
 export interface SecretInfo {
   key: string;

@@ -10,8 +10,12 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use chrono::Local;
 use futures::stream::Stream;
 use marklet_core::config::models::ModelConfig;
+use marklet_core::config::schedule::{
+    evaluate_schedule_at, parse_schedule, preview_next_fires, WorkflowScheduleInput,
+};
 use marklet_core::config::schedules::{ManagedServiceConfig, ScheduledJobConfig};
 use marklet_core::config::tools::{McpServerConfig, ToolConfig};
 use marklet_core::engine::approval::ApprovalDecision;
@@ -105,6 +109,7 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/runs/{trace_id}/cancel", post(cancel_run_route))
         .route("/api/v1/stats", get(get_stats_route))
         .route("/api/v1/schedules", get(list_schedules_route))
+        .route("/api/v1/schedules/preview", post(preview_schedule_route))
         .route(
             "/api/v1/workspaces/{id}/scheduled-jobs",
             get(get_scheduled_jobs).put(save_scheduled_jobs),
@@ -835,6 +840,30 @@ async fn list_schedules_route(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({ "schedules": schedules })))
+}
+
+#[derive(Deserialize)]
+struct PreviewScheduleBody {
+    schedule: WorkflowScheduleInput,
+    #[serde(default)]
+    count: Option<usize>,
+}
+
+async fn preview_schedule_route(
+    Json(body): Json<PreviewScheduleBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let sched = parse_schedule(&body.schedule).map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    let now = Local::now();
+    let count = body.count.unwrap_or(5).min(10);
+    let eval = evaluate_schedule_at(&sched, &now);
+    let upcoming_runs = preview_next_fires(&sched, &now, count);
+    Ok(Json(json!({
+        "ok": true,
+        "active_rule_index": eval.rule_index,
+        "active_rule_label": eval.rule_label,
+        "in_silent_window": eval.in_silent_window,
+        "upcoming_runs": upcoming_runs
+    })))
 }
 
 async fn get_scheduled_jobs(

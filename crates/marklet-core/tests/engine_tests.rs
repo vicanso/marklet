@@ -3266,3 +3266,219 @@ NON_EMPTY_FALLBACK
         );
     }
 }
+
+#[test]
+fn ordered_multi_rule_schedule_validation_priority_preview_and_yaml_roundtrip() {
+    use chrono::{Local, NaiveDate, TimeZone};
+    use marklet_core::config::schedule::{
+        effective_rule_input, evaluate_schedule_at, parse_schedule, preview_next_fires,
+        ScheduleRuleSpec, WorkflowScheduleInput, WorkflowScheduleSpec,
+    };
+    use marklet_core::config::schedules::{parse_schedules_yaml, serialize_schedules_yaml};
+
+    let local_dt = |y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32| {
+        let naive = NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(hh, mm, ss)
+            .unwrap();
+        Local.from_local_datetime(&naive).earliest().unwrap()
+    };
+
+    // 1. Validation rejections
+    assert!(parse_schedule(&WorkflowScheduleInput::Detailed(WorkflowScheduleSpec {
+        cron: None,
+        every: None,
+        enabled: true,
+        input: json!({}),
+        rules: Some(vec![]),
+    }))
+    .is_err());
+    assert!(parse_schedule(&WorkflowScheduleInput::Detailed(WorkflowScheduleSpec {
+        cron: None,
+        every: Some("5m".to_string()),
+        enabled: true,
+        input: json!({}),
+        rules: Some(vec![ScheduleRuleSpec {
+            every: Some("10s".to_string()),
+            ..Default::default()
+        }]),
+    }))
+    .is_err());
+    assert!(parse_schedule(&WorkflowScheduleInput::Detailed(WorkflowScheduleSpec {
+        cron: None,
+        every: None,
+        enabled: true,
+        input: json!({}),
+        rules: Some(vec![ScheduleRuleSpec {
+            days: vec!["funday".to_string()],
+            every: Some("1m".to_string()),
+            ..Default::default()
+        }]),
+    }))
+    .is_err());
+    assert!(parse_schedule(&WorkflowScheduleInput::Detailed(WorkflowScheduleSpec {
+        cron: None,
+        every: None,
+        enabled: true,
+        input: json!({}),
+        rules: Some(vec![ScheduleRuleSpec {
+            window: Some("08:00-08:00".to_string()),
+            every: Some("1m".to_string()),
+            ..Default::default()
+        }]),
+    }))
+    .is_err());
+
+    // 2. Ordered first-match + cross-midnight + days + effective_rule_input
+    // 2026-12-07 is Monday; 2026-12-12 is Saturday
+    let sched = parse_schedule(&WorkflowScheduleInput::Detailed(WorkflowScheduleSpec {
+        cron: None,
+        every: None,
+        enabled: true,
+        input: json!({ "group": "support", "max_age_minutes": 3 }),
+        rules: Some(vec![
+            ScheduleRuleSpec {
+                days: vec!["mon-fri".to_string()],
+                window: Some("08:00-18:00".to_string()),
+                every: Some("10s".to_string()),
+                cron: None,
+                input: None,
+            },
+            ScheduleRuleSpec {
+                days: vec![],
+                window: Some("22:00-06:00".to_string()),
+                every: Some("5m".to_string()),
+                cron: None,
+                input: Some(json!({ "max_age_minutes": 10 })),
+            },
+            ScheduleRuleSpec {
+                days: vec!["sat-sun".to_string()],
+                window: None,
+                every: None,
+                cron: Some("0 10 * * *".to_string()),
+                input: Some(json!({ "weekend": true })),
+            },
+        ]),
+    }))
+    .expect("valid multi-rule schedule");
+    assert_eq!(sched.rules.len(), 3);
+    assert_eq!(sched.expression, "mon-fri 08:00-18:00 10s; +2");
+
+    // Mon 08:00:00 -> rule 0 (half-open start inclusive)
+    let e_start = evaluate_schedule_at(&sched, &local_dt(2026, 12, 7, 8, 0, 0));
+    assert_eq!(e_start.rule_index, Some(0));
+    assert!(!e_start.in_silent_window);
+
+    // Mon 18:00:00 -> NOT rule 0 (half-open end exclusive), NOT 22:00-06:00, NOT sat-sun -> silent window!
+    let e_silent = evaluate_schedule_at(&sched, &local_dt(2026, 12, 7, 18, 0, 0));
+    assert_eq!(e_silent.rule_index, None);
+    assert!(e_silent.in_silent_window);
+
+    // Mon 23:30:00 and Tue 05:59:00 -> rule 1 (cross-midnight 22:00-06:00)
+    assert_eq!(
+        evaluate_schedule_at(&sched, &local_dt(2026, 12, 7, 23, 30, 0)).rule_index,
+        Some(1)
+    );
+    assert_eq!(
+        evaluate_schedule_at(&sched, &local_dt(2026, 12, 8, 5, 59, 0)).rule_index,
+        Some(1)
+    );
+    // Tue 06:00:00 -> silent (end of cross-midnight window is exclusive)
+    assert!(evaluate_schedule_at(&sched, &local_dt(2026, 12, 8, 6, 0, 0)).in_silent_window);
+
+    // Sat 11:00:00 -> rule 2 (sat-sun wraparound)
+    assert_eq!(
+        evaluate_schedule_at(&sched, &local_dt(2026, 12, 12, 11, 0, 0)).rule_index,
+        Some(2)
+    );
+
+    // Shallow input merge: rule 1 overrides max_age_minutes while keeping group
+    let merged_r1 = effective_rule_input(&sched, 1);
+    assert_eq!(merged_r1["group"], "support");
+    assert_eq!(merged_r1["max_age_minutes"], 10);
+
+    // 3. preview_next_fires across rule transitions (shared clock)
+    let tiered = parse_schedule(&WorkflowScheduleInput::Detailed(WorkflowScheduleSpec {
+        cron: None,
+        every: None,
+        enabled: true,
+        input: json!({}),
+        rules: Some(vec![
+            ScheduleRuleSpec {
+                days: vec![],
+                window: Some("08:00-18:00".to_string()),
+                every: Some("every 10s".to_string()),
+                cron: None,
+                input: None,
+            },
+            ScheduleRuleSpec {
+                days: vec![],
+                window: None,
+                every: Some("every 5m".to_string()),
+                cron: None,
+                input: None,
+            },
+        ]),
+    }))
+    .unwrap();
+
+    // 17:59:45 -> fire 0 at 17:59:55 (rule 0), fire 1 at 18:04:55 (rule 1, 5m after 17:59:55!)
+    let fires_eve = preview_next_fires(&tiered, &local_dt(2026, 12, 7, 17, 59, 45), 2);
+    assert_eq!(fires_eve.len(), 2);
+    assert_eq!(fires_eve[0].rule_index, 0);
+    assert_eq!(
+        fires_eve[0].fire_at,
+        local_dt(2026, 12, 7, 17, 59, 55)
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339()
+    );
+    assert_eq!(fires_eve[1].rule_index, 1);
+    assert_eq!(
+        fires_eve[1].fire_at,
+        local_dt(2026, 12, 7, 18, 4, 55)
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339()
+    );
+
+    // 07:59:00 -> entering 08:00 fast window fires immediately at 08:00:00 (rule 0), then 08:00:10
+    let fires_morn = preview_next_fires(&tiered, &local_dt(2026, 12, 7, 7, 59, 0), 2);
+    assert_eq!(fires_morn.len(), 2);
+    assert_eq!(fires_morn[0].rule_index, 0);
+    assert_eq!(
+        fires_morn[0].fire_at,
+        local_dt(2026, 12, 7, 8, 0, 0)
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339()
+    );
+    assert_eq!(
+        fires_morn[1].fire_at,
+        local_dt(2026, 12, 7, 8, 0, 10)
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339()
+    );
+
+    // 4. schedules.yaml multi-rule job roundtrip alongside shorthand job
+    let yaml = r#"jobs:
+  - id: tiered_gitpull
+    schedule:
+      rules:
+        - days: ["mon-fri"]
+          window: "08:00-18:00"
+          every: "10s"
+        - every: "5m"
+    target: bash
+    command: "echo pull"
+  - id: legacy_job
+    schedule: "every 15m"
+    target: bash
+    command: "echo legacy"
+"#;
+    let parsed_file = parse_schedules_yaml(yaml, "config/schedules.yaml").unwrap();
+    assert_eq!(parsed_file.jobs.len(), 2);
+    let dumped = serialize_schedules_yaml(&parsed_file).unwrap();
+    let reparsed = parse_schedules_yaml(&dumped, "config/schedules.yaml").unwrap();
+    assert_eq!(reparsed.jobs.len(), 2);
+    let norm = parse_schedule(&reparsed.jobs[0].schedule).unwrap();
+    assert_eq!(norm.rules.len(), 2);
+    assert_eq!(norm.rules[0].window.as_deref(), Some("08:00-18:00"));
+}
