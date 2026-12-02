@@ -21,7 +21,12 @@ import {
   upsertQuickRunPreset,
 } from "../lib/preferences";
 import { modelReadinessSuffix } from "../lib/workflowI18n";
-import { isModelReady, pickDefaultReadyModel } from "../lib/workflowSerializer";
+import {
+  parsedToEditableDoc,
+  serializeWorkflowMarkdown,
+  isModelReady,
+  pickDefaultReadyModel,
+} from "../lib/workflowSerializer";
 import {
   applyTemplateName,
   buildBranchSnippet,
@@ -58,6 +63,8 @@ import {
   openWorkflowEditor,
   reconnectMcpServer,
   saveWorkflow,
+  selectSection,
+  setSettingsTab,
   setSidebarOpen,
   setWorkflowDraft,
   startWorkflowRun,
@@ -543,6 +550,36 @@ export function WorkflowsPage() {
   const hasOnlyMcpUnavailableDiags = (): boolean => {
     const diags = allDiagnostics();
     return diags.length > 0 && diags.every((d) => d.code === "MCP_SERVER_UNAVAILABLE");
+  };
+
+  const hasNoModelResolvedDiag = (): boolean =>
+    allDiagnostics().some(
+      (d) => d.code === "NO_MODEL_RESOLVED" || d.code === "UNKNOWN_DEFAULT_MODEL",
+    );
+
+  const fallthroughTargetStepId = (): string | null => {
+    for (const d of allDiagnostics()) {
+      if (d.code !== "BRANCH_FALLTHROUGH_RISK") continue;
+      const m =
+        /Branch step chain ending at `([^`]+)`/.exec(d.message) ||
+        /Step `([^`]+)` in branch target/.exec(d.message);
+      if (m?.[1]) return m[1];
+    }
+    return null;
+  };
+
+  const handleQuickFixFallthroughTerminal = () => {
+    const targetId = fallthroughTargetStepId();
+    const parsed = getWorkflowDetail()?.parsed;
+    if (!targetId || !parsed) return;
+    const doc = parsedToEditableDoc(parsed, getWorkflowDraft());
+    const nextDoc = {
+      ...doc,
+      steps: doc.steps.map((s) =>
+        s.id === targetId ? { ...s, terminal: true, next: undefined } : s,
+      ),
+    };
+    applySnippetToDraft(serializeWorkflowMarkdown(nextDoc));
   };
 
   const handleReconnectUnavailableMcp = async () => {
@@ -1095,6 +1132,30 @@ export function WorkflowsPage() {
                             )}
                       </Text>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        <If when={Boolean(fallthroughTargetStepId())}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            label={L(
+                              `Set terminal on ${fallthroughTargetStepId()!}`,
+                              `为 ${fallthroughTargetStepId()!} 设为终止`,
+                            )}
+                            testID="wf-diag-set-terminal-btn"
+                            onPress={handleQuickFixFallthroughTerminal}
+                          />
+                        </If>
+                        <If when={hasNoModelResolvedDiag()}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            label={L("Open model settings", "前往配置默认模型")}
+                            testID="wf-diag-open-models-btn"
+                            onPress={() => {
+                              selectSection("settings");
+                              setSettingsTab("models");
+                            }}
+                          />
+                        </If>
                         <If when={unavailableMcpServers().length > 0}>
                           <Button
                             size="sm"

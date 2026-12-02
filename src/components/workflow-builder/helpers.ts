@@ -14,6 +14,7 @@ import type {
   ModelConfig,
   SecretInfo,
   StepDefinition,
+  ToolConfig,
   UnifiedToolInfo,
   WorkflowSummary,
   WorkflowTokenBudget,
@@ -754,4 +755,243 @@ export function deleteStepFromDoc(
     removedId: removed.id,
     fallbackId,
   };
+}
+
+/** Count non-default fields belonging to the Workflow Settings `AdvancedSection`. */
+export function countWorkflowAdvancedConfig(doc: EditableWorkflowDoc): number {
+  let count = 0;
+  if (doc.model.trim()) count += 1;
+  if (doc.output_schema && Object.keys(doc.output_schema).length > 0) count += 1;
+  if (doc.timeout && doc.timeout.trim()) count += 1;
+  if (doc.max_tool_steps !== 5) count += 1;
+  if (doc.max_workflow_steps !== 50) count += 1;
+  if (typeof doc.max_depth === "number" && doc.max_depth !== 6) count += 1;
+  if (typeof doc.max_context_chars === "number" && doc.max_context_chars !== 32000) count += 1;
+  if (doc.token_budget) count += 1;
+  if (doc.schedule) count += 1;
+  return count;
+}
+
+/** Count non-default fields belonging to the Step Inspector `AdvancedSection`. */
+export function countStepAdvancedConfig(step: StepDefinition): number {
+  let count = 0;
+  // Shared Advanced
+  if (step.next && step.next.trim()) count += 1;
+  if (step.terminal) count += 1;
+  if (step.set_state && Object.keys(step.set_state).length > 0) count += 1;
+  if (step.append_context) count += 1;
+  if (typeof step.max_visits === "number" || (step.on_limit && step.on_limit.trim())) count += 1;
+
+  // Action modifiers
+  if (step.type !== "branch" && step.type !== "end") {
+    if (
+      (step.foreach && step.foreach.trim()) ||
+      (step.item_var && step.item_var.trim() && step.item_var.trim() !== "item")
+    ) {
+      count += 1;
+    }
+    if (step.checkpoint_key && step.checkpoint_key.trim()) count += 1;
+    if (step.retry !== undefined && step.retry !== null) count += 1;
+    if (step.timeout && step.timeout.trim()) count += 1;
+    if (step.on_error && step.on_error.trim()) count += 1;
+  }
+
+  // Per-type Advanced
+  if (step.type === "llm") {
+    if (step.model && step.model.trim()) count += 1;
+    if (typeof step.temperature === "number") count += 1;
+    if (Array.isArray(step.tools) && step.tools.length > 0) count += 1;
+  } else if (step.type === "tool" || step.type === "workflow") {
+    if (
+      (step.on && step.on.trim()) ||
+      (step.cases && Object.keys(step.cases).length > 0)
+    ) {
+      count += 1;
+    }
+  }
+
+  return count;
+}
+
+/** Count non-default fields belonging to the Tool Editor `AdvancedSection`. */
+export function countToolAdvancedConfig(opts: {
+  timeoutMs: string | number;
+  maxOutputChars: string | number;
+  cwd?: string | null;
+  envText?: string | null;
+  hasExplicitParams: boolean;
+  outputSchemaText?: string | null;
+  toolType: ToolConfig["type"];
+  tsRuntime?: "sandbox" | "host";
+}): number {
+  let count = 0;
+  const timeout =
+    typeof opts.timeoutMs === "number" ? opts.timeoutMs : Number.parseInt(opts.timeoutMs, 10);
+  if (Number.isFinite(timeout) && timeout !== 10000) count += 1;
+  const maxChars =
+    typeof opts.maxOutputChars === "number"
+      ? opts.maxOutputChars
+      : Number.parseInt(opts.maxOutputChars, 10);
+  if (Number.isFinite(maxChars) && maxChars !== 8000) count += 1;
+  if (
+    (opts.toolType === "bash" || (opts.toolType === "ts" && opts.tsRuntime === "host")) &&
+    opts.cwd &&
+    opts.cwd.trim()
+  ) {
+    count += 1;
+  }
+  if (opts.toolType === "ts" && opts.tsRuntime === "host" && opts.envText && opts.envText.trim()) {
+    count += 1;
+  }
+  if (opts.hasExplicitParams) count += 1;
+  if (opts.outputSchemaText && opts.outputSchemaText.trim()) count += 1;
+  return count;
+}
+
+/** Preview inferred JSON Schema for bash/http/ts tools omitting explicit `parameters`. */
+export function inferClientToolParameters(opts: {
+  toolType: "bash" | "http" | "ts";
+  argsLines: string[];
+  url: string;
+  headersText: string;
+  bodyText: string;
+}): Record<string, unknown> {
+  if (opts.toolType === "ts") {
+    return { type: "object" };
+  }
+  const sources: string[] = [];
+  if (opts.toolType === "bash") {
+    sources.push(...opts.argsLines);
+  } else {
+    sources.push(opts.url, opts.headersText, opts.bodyText);
+  }
+  const order: string[] = [];
+  const reqMap = new Map<string, boolean>();
+  const re = /\{\{\s*([A-Za-z0-9_.-]+)(\?)?\s*\}\}/g;
+  for (const src of sources) {
+    for (const m of src.matchAll(re)) {
+      const rawName = m[1].startsWith("input.") ? m[1].slice(6) : m[1];
+      const name = rawName.split(".")[0]?.trim() ?? "";
+      if (!name) continue;
+      const isReq = !m[2];
+      if (!reqMap.has(name)) {
+        order.push(name);
+        reqMap.set(name, isReq);
+      } else if (isReq) {
+        reqMap.set(name, true);
+      }
+    }
+  }
+  const properties: Record<string, unknown> = {};
+  const required: string[] = [];
+  for (const name of order) {
+    properties[name] = { type: "string" };
+    if (reqMap.get(name)) required.push(name);
+  }
+  return {
+    type: "object",
+    properties,
+    required,
+    additionalProperties: false,
+  };
+}
+
+export interface BranchTailResolution {
+  tailStepId: string | null;
+  value: string;
+  editable: boolean;
+}
+
+function collectAllBranchTargets(steps: StepDefinition[]): Set<string> {
+  const targets = new Set<string>();
+  for (const s of steps) {
+    if (s.type !== "branch" || !s.cases) continue;
+    for (const target of Object.values(s.cases)) {
+      const t = target?.trim();
+      if (t && t !== "__end__") targets.add(t);
+    }
+  }
+  return targets;
+}
+
+/**
+ * Mirror `workflow.rs` linear fallthrough walk to find the tail step controlled by
+ * a branch case's `"Then"` selector.
+ */
+export function resolveBranchCaseTail(
+  steps: StepDefinition[],
+  targetStepId: string,
+): BranchTailResolution {
+  const target = targetStepId.trim();
+  if (!target || target === "__end__") {
+    return { tailStepId: null, value: "__end__", editable: false };
+  }
+  const startIdx = steps.findIndex((s) => s.id === target);
+  if (startIdx < 0) {
+    return { tailStepId: null, value: "__fallthrough__", editable: false };
+  }
+
+  const branchTargets = collectAllBranchTargets(steps);
+  let cursor = startIdx;
+  const visited = new Set<number>();
+
+  while (!visited.has(cursor)) {
+    visited.add(cursor);
+    const step = steps[cursor];
+    if (step.type === "end") {
+      return { tailStepId: step.id, value: "__end__", editable: false };
+    }
+    if (step.type === "branch") {
+      return { tailStepId: step.id, value: step.id, editable: false };
+    }
+    if (step.terminal) {
+      return { tailStepId: step.id, value: "__end__", editable: true };
+    }
+    if (step.next && step.next.trim()) {
+      const nx = step.next.trim();
+      return {
+        tailStepId: step.id,
+        value: nx === "__end__" ? "__end__" : nx,
+        editable: true,
+      };
+    }
+    if (cursor + 1 >= steps.length || branchTargets.has(steps[cursor + 1].id)) {
+      return { tailStepId: step.id, value: "__fallthrough__", editable: true };
+    }
+    cursor += 1;
+  }
+
+  const tail = steps[cursor];
+  return { tailStepId: tail?.id ?? null, value: "__fallthrough__", editable: Boolean(tail) };
+}
+
+/** Apply `"Then"` selection (`"__end__"` or step id) to the resolved branch chain-tail step. */
+export function applyBranchThen(
+  steps: StepDefinition[],
+  tailStepId: string,
+  choice: string,
+): StepDefinition[] {
+  if (!tailStepId || !choice || choice === "__fallthrough__") return steps;
+  return steps.map((s) => {
+    if (s.id !== tailStepId) return s;
+    if (choice === "__end__") {
+      return { ...s, terminal: true, next: undefined };
+    }
+    return { ...s, terminal: false, next: choice };
+  });
+}
+
+/** Count how many branch cases resolve to the same tail step id (for shared-tail notice). */
+export function computeSharedBranchTailCounts(
+  steps: StepDefinition[],
+  caseTargets: string[],
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const t of caseTargets) {
+    const res = resolveBranchCaseTail(steps, t);
+    if (res.tailStepId) {
+      counts[res.tailStepId] = (counts[res.tailStepId] ?? 0) + 1;
+    }
+  }
+  return counts;
 }

@@ -10,9 +10,11 @@ import {
 import { upsertTool } from "../store/appStore";
 import type { ToolConfig } from "../store/types";
 import {
+  AdvancedSection,
   alpha,
   Button,
   cardEdge,
+  CodeBlock,
   colors,
   corner,
   Field,
@@ -24,6 +26,7 @@ import {
   Switch,
   Textarea,
 } from "../ui";
+import { countToolAdvancedConfig, inferClientToolParameters } from "./workflow-builder/helpers";
 
 export type ToolParamType =
   | "string"
@@ -237,7 +240,6 @@ export function ToolEditorDialog(props: {
   initial: ToolConfig | null;
   onOpenChange: (open: boolean) => void;
 }) {
-  const sectionTab = signal<"setup" | "params">("setup");
   const toolType = signal<"bash" | "http" | "ts">("bash");
   const displayName = signal("");
   const name = signal("");
@@ -278,7 +280,6 @@ export function ToolEditorDialog(props: {
   effect(() => {
     if (!props.open) return;
     const init = props.initial;
-    sectionTab.set("setup");
     errorMsg.set(null);
     quickCommand.set("");
 
@@ -383,6 +384,7 @@ export function ToolEditorDialog(props: {
   const handleSyncTemplateParams = () => {
     const missing = missingTemplateParams();
     if (missing.length === 0) return;
+    hasExplicitParams.set(true);
     params.update((prev) => [
       ...prev,
       ...missing.map((m) => ({
@@ -433,12 +435,10 @@ export function ToolEditorDialog(props: {
     const toolName = name().trim();
     if (!toolName) {
       errorMsg.set(L("Tool name is required.", "请输入工具名称。"));
-      sectionTab.set("setup");
       return;
     }
     if (!/^[a-z0-9_.-]+$/.test(toolName)) {
       errorMsg.set(L("Tool name may only contain lowercase letters, digits, _, ., and -.", "工具名称仅支持小写字母、数字、下划线、点号与连字符。"));
-      sectionTab.set("setup");
       return;
     }
 
@@ -453,7 +453,6 @@ export function ToolEditorDialog(props: {
             `参数 JSON Schema 格式无效：${err instanceof Error ? err.message : String(err)}`,
           ),
         );
-        sectionTab.set("params");
         return;
       }
     } else if (params().length > 0 || hasExplicitParams()) {
@@ -476,7 +475,6 @@ export function ToolEditorDialog(props: {
             `output_schema JSON 格式无效：${err instanceof Error ? err.message : String(err)}`,
           ),
         );
-        sectionTab.set("params");
         return;
       }
     }
@@ -532,12 +530,10 @@ export function ToolEditorDialog(props: {
 
     if (payload.type === "bash" && !payload.command) {
       errorMsg.set(L("Executable command is required for Bash tools.", "Bash 工具必须填写可执行命令。"));
-      sectionTab.set("setup");
       return;
     }
     if (payload.type === "http" && !payload.url) {
       errorMsg.set(L("Request URL is required for HTTP tools.", "HTTP 工具必须填写请求 URL。"));
-      sectionTab.set("setup");
       return;
     }
     if (payload.type === "ts" && !payload.script && !payload.code) {
@@ -546,7 +542,6 @@ export function ToolEditorDialog(props: {
           ? L("Script file path is required for TypeScript tools.", "请填写 TypeScript 脚本路径。")
           : L("Inline TypeScript code is required.", "请填写内联 TypeScript 代码。"),
       );
-      sectionTab.set("setup");
       return;
     }
 
@@ -560,6 +555,34 @@ export function ToolEditorDialog(props: {
       saving.set(false);
     }
   };
+
+  const toolAdvancedCount = () =>
+    countToolAdvancedConfig({
+      timeoutMs: timeoutMs(),
+      maxOutputChars: maxOutputChars(),
+      cwd: cwd(),
+      envText: tsEnvText(),
+      hasExplicitParams: hasExplicitParams() || params().length > 0,
+      outputSchemaText: outputSchemaText(),
+      toolType: toolType(),
+      tsRuntime: tsRuntime(),
+    });
+
+  const inferredParamsJson = () =>
+    JSON.stringify(
+      inferClientToolParameters({
+        toolType: toolType(),
+        argsLines: argsText()
+          .split(/\r?\n/)
+          .map((line) => line.trimEnd())
+          .filter((line) => line.length > 0),
+        url: url(),
+        headersText: headersText(),
+        bodyText: bodyText(),
+      }),
+      null,
+      2,
+    );
 
   return (
     <ModalDialog
@@ -577,37 +600,296 @@ export function ToolEditorDialog(props: {
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <Segmented
             size="small"
-            value={sectionTab()}
+            value={toolType()}
             options={[
-              { value: "setup", label: L("Setup & Approval", "基础与审批"), testID: "tool-editor-tab-setup" },
-              {
-                value: "params",
-                label: L("Parameters & Limits", "入参与限制"),
-                count: params().length > 0 ? params().length : undefined,
-                testID: "tool-editor-tab-params",
-              },
+              { value: "bash", label: L("Bash", "本地命令"), testID: "tool-type-bash" },
+              { value: "http", label: "HTTP", testID: "tool-type-http" },
+              { value: "ts", label: "TypeScript", testID: "tool-type-ts" },
             ]}
-            onChange={(v) => sectionTab.set(v)}
+            onChange={(v) => toolType.set(v)}
           />
-          <If when={sectionTab() === "setup"}>
-            <Segmented
-              size="small"
-              value={toolType()}
-              options={[
-                { value: "bash", label: L("Bash", "本地命令"), testID: "tool-type-bash" },
-                { value: "http", label: "HTTP", testID: "tool-type-http" },
-                { value: "ts", label: "TypeScript", testID: "tool-type-ts" },
-              ]}
-              onChange={(v) => toolType.set(v)}
-            />
-          </If>
         </View>
 
         <Scroll style={{ maxHeight: 490 }}>
-          <If
-            when={sectionTab() === "setup"}
-            else={
-              <View style={{ gap: 14, paddingRight: 4 }}>
+          <View style={{ gap: 12, paddingRight: 4 }}>
+            {/* Basic Tier */}
+            <View style={{ flexDirection: "row", gap: 10 }}>
+              <View style={{ flex: 1 }}>
+                <Field label={L("Display Name (optional)", "显示名称（可选）")}>
+                  <Input
+                    testID="tool-display-name-input"
+                    value={displayName()}
+                    placeholder={L("e.g. Query Service Logs", "例如：查询服务日志")}
+                    onChange={(val) => displayName.set(val)}
+                  />
+                </Field>
+              </View>
+              <View style={{ flex: 1 }}>
+                <Field label={L("Tool ID", "工具标识 (ID)")} required>
+                  <Input
+                    testID="tool-name-input"
+                    value={name()}
+                    placeholder="query_logs"
+                    onChange={(val) => name.set(val)}
+                  />
+                </Field>
+              </View>
+            </View>
+
+            <Field label={L("Description", "功能说明")}>
+              <Input
+                testID="tool-desc-input"
+                value={description()}
+                placeholder={L("What this tool does and when the workflow should call it", "描述工具用途，供工作流与大模型理解何时调用")}
+                onChange={(val) => description.set(val)}
+              />
+            </Field>
+
+            <If when={toolType() === "bash"}>
+              <View style={{ gap: 10 }}>
+                <Field
+                  label={L("Quick Parse Full Command", "快速解析完整命令行")}
+                  description={L(
+                    "Paste a full CLI command with quoted arguments, then click Parse.",
+                    "粘贴完整命令（支持带空格和引号的参数），点击「解析填充」即可自动拆分。",
+                  )}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <Input
+                      testID="tool-quick-cmd-input"
+                      value={quickCommand()}
+                      placeholder={L(
+                        'my-cli "quoted arg" --json --limit {{limit}}',
+                        'my-cli "含空格参数" --json --limit {{limit}}',
+                      )}
+                      onChange={(val) => quickCommand.set(val)}
+                      onSubmit={handleParseQuickCommand}
+                      style={{ flex: 1 }}
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      label={L("Parse", "解析填充")}
+                      testID="tool-parse-cmd-btn"
+                      onPress={handleParseQuickCommand}
+                    />
+                  </View>
+                </Field>
+
+                <Field label={L("Executable Command", "可执行命令")} required>
+                  <Input
+                    testID="tool-command-input"
+                    value={command()}
+                    placeholder="/usr/local/bin/my-cli"
+                    onChange={(val) => command.set(val)}
+                  />
+                </Field>
+
+                <Field
+                  label={L("Arguments (one per line)", "命令参数（每行一个参数）")}
+                  description={L(
+                    "Use {{param}} or {{param?}} for dynamic variables.",
+                    "含空格参数无需引号；动态传参请写成 {{param}} 或可选 {{param?}}。",
+                  )}
+                >
+                  <Textarea
+                    testID="tool-args-input"
+                    value={argsText()}
+                    monospace
+                    minHeight={78}
+                    placeholder={"--format\njson\n--limit\n{{limit}}"}
+                    onChange={(val) => argsText.set(val)}
+                  />
+                </Field>
+              </View>
+            </If>
+
+            <If when={toolType() === "http"}>
+              <View style={{ gap: 12 }}>
+                <View style={{ flexDirection: "row", gap: 10 }}>
+                  <View style={{ width: 120 }}>
+                    <Field label={L("Method", "请求方法")}>
+                      <SelectField
+                        value={method()}
+                        items={HTTP_METHODS}
+                        onChange={(val) => method.set(val)}
+                      />
+                    </Field>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Field label={L("Endpoint URL", "请求地址 (URL)")} required>
+                      <Input
+                        value={url()}
+                        placeholder="https://api.example.com/v1/orders/{{order_id}}"
+                        onChange={(val) => url.set(val)}
+                      />
+                    </Field>
+                  </View>
+                </View>
+                <Field label={L("Headers (Header: Value per line)", "请求头（每行一条 Header: Value）")}>
+                  <Textarea
+                    value={headersText()}
+                    monospace
+                    minHeight={64}
+                    placeholder="Authorization: Bearer {{secret.API_TOKEN}}"
+                    onChange={(val) => headersText.set(val)}
+                  />
+                </Field>
+                <Field label={L("Request Body JSON (optional)", "请求体 JSON（可选）")}>
+                  <Textarea
+                    value={bodyText()}
+                    monospace
+                    minHeight={68}
+                    placeholder={'{\n  "query": "{{question}}"\n}'}
+                    onChange={(val) => bodyText.set(val)}
+                  />
+                </Field>
+              </View>
+            </If>
+
+            <If when={toolType() === "ts"}>
+              <View style={{ gap: 12 }}>
+                <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 10, flexWrap: "wrap" }}>
+                  <View style={{ flex: 1, minWidth: 210 }}>
+                    <Field
+                      label={L("Execution Runtime", "执行运行时")}
+                      description={L(
+                        "Sandbox is pure QuickJS (zero I/O); Host runs Bun/Node with local APIs.",
+                        "Sandbox 为内嵌 QuickJS 沙箱（零 IO）；Host 调用本地 Bun/Node 进程。",
+                      )}
+                    >
+                      <Segmented
+                        size="small"
+                        fill
+                        value={tsRuntime()}
+                        options={[
+                          { value: "sandbox", label: L("Sandbox (QuickJS)", "沙箱 (QuickJS)"), testID: "tool-ts-runtime-sandbox" },
+                          { value: "host", label: L("Host (Bun / Node)", "宿主 (Bun / Node)"), testID: "tool-ts-runtime-host" },
+                        ]}
+                        onChange={(v) => tsRuntime.set(v)}
+                      />
+                    </Field>
+                  </View>
+                  <View style={{ flex: 1, minWidth: 200 }}>
+                    <Field label={L("Source", "源码来源")}>
+                      <Segmented
+                        size="small"
+                        fill
+                        value={tsSourceMode()}
+                        options={[
+                          { value: "script", label: L("Script file (.ts)", "脚本文件 (.ts)"), testID: "tool-ts-source-script" },
+                          { value: "code", label: L("Inline code", "内联代码"), testID: "tool-ts-source-code" },
+                        ]}
+                        onChange={(v) => tsSourceMode.set(v)}
+                      />
+                    </Field>
+                  </View>
+                </View>
+
+                <If
+                  when={tsSourceMode() === "script"}
+                  else={
+                    <Field
+                      label={L("Inline TypeScript (export default async function)", "内联 TypeScript 代码（导出 export default）")}
+                      required
+                    >
+                      <Textarea
+                        testID="tool-ts-code-input"
+                        value={tsCode()}
+                        monospace
+                        minHeight={130}
+                        onChange={(val) => tsCode.set(val)}
+                      />
+                    </Field>
+                  }
+                >
+                  <Field
+                    label={L("Script File Path", "TypeScript 脚本路径")}
+                    description={L(
+                      "Workspace-relative .ts file exporting `export default async function (input, ctx)`.",
+                      "相对于当前工作区的 .ts 文件，默认导出 `export default async function (input, ctx)`。",
+                    )}
+                    required
+                  >
+                    <Input
+                      testID="tool-ts-script-input"
+                      value={tsScript()}
+                      placeholder="./scripts/my_tool.ts"
+                      onChange={(val) => tsScript.set(val)}
+                    />
+                  </Field>
+                </If>
+              </View>
+            </If>
+
+            {/* Human approval toggle is always in Basic tier (never hidden) */}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: 12,
+                borderRadius: corner.field,
+                borderCurve: "continuous",
+                borderWidth: 1,
+                borderColor: cardEdge(),
+                backgroundColor: alpha(colors.text, 0.025),
+              }}
+            >
+              <View style={{ flex: 1, paddingRight: 12, gap: 2 }}>
+                <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
+                  {L("Require human approval", "执行前需要人工审批")}
+                </Text>
+                <Text style={{ fontSize: 12, color: colors.muted }}>
+                  {L(
+                    "Pause the run and ask for confirmation before running this tool.",
+                    "开启后每次调用此工具都会先暂停并等待人工批准。",
+                  )}
+                </Text>
+              </View>
+              <Switch
+                testID="tool-require-approval-switch"
+                checked={requireApproval()}
+                onChange={(val) => requireApproval.set(val)}
+              />
+            </View>
+
+            {/* Advanced Tier */}
+            <AdvancedSection
+              testID="tool-advanced-section"
+              configuredCount={toolAdvancedCount()}
+              resetKey={`${props.open ? 1 : 0}:${props.initial?.name ?? "__new__"}`}
+            >
+              <View style={{ gap: 14 }}>
+                <If when={toolType() === "bash" || (toolType() === "ts" && tsRuntime() === "host")}>
+                  <Field label={L("Working Directory (optional)", "工作目录（可选）")}>
+                    <Input
+                      value={cwd()}
+                      placeholder={L("Workspace root", "默认当前工作区目录")}
+                      onChange={(val) => cwd.set(val)}
+                    />
+                  </Field>
+                </If>
+
+                <If when={toolType() === "ts" && tsRuntime() === "host"}>
+                  <Field
+                    label={L("Environment & Secrets (KEY=VALUE per line)", "环境变量与密钥（每行一条 KEY=VALUE）")}
+                    description={L(
+                      "Reference secrets as API_KEY=${MY_API_KEY}; redacted automatically in outputs.",
+                      "支持引用密钥如 API_KEY=${MY_API_KEY}，执行输出会自动脱敏。",
+                    )}
+                  >
+                    <Textarea
+                      testID="tool-ts-env-input"
+                      value={tsEnvText()}
+                      monospace
+                      minHeight={64}
+                      placeholder={"WECOM_CHAT_ID=${MARKLET_WECOM_CHAT_ID}\nMARKLET_WECOM_DRY_RUN=1"}
+                      onChange={(val) => tsEnvText.set(val)}
+                    />
+                  </Field>
+                </If>
+
                 {/* Parameters section */}
                 <View
                   style={{
@@ -659,12 +941,25 @@ export function ToolEditorDialog(props: {
                   >
                     <View style={{ gap: 8 }}>
                       <If when={params().length === 0}>
-                        <Text style={{ fontSize: 12.5, color: colors.muted }}>
-                          {L(
-                            "No parameters required (fixed-argument tool). Add rows only if passing {{param}} variables.",
-                            "当前无参数（固定参数工具直接留空即可）。如使用了 {{param}} 变量，请添加对应参数。",
-                          )}
-                        </Text>
+                        <View style={{ gap: 8 }}>
+                          <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                            {L(
+                              "Optional when using {{placeholders}}: parameters are inferred automatically unless you add an explicit schema.",
+                              "使用 {{占位符}} 时可留空：系统将自动推断入参；如需自定义类型或枚举可手动添加参数。",
+                            )}
+                          </Text>
+                          <If when={!hasExplicitParams()}>
+                            <View testID="tool-inferred-params-preview" style={{ gap: 6 }}>
+                              <Text style={{ fontSize: 11.5, fontWeight: "500", color: colors.faint }}>
+                                {L(
+                                  "Auto-inferred parameters preview:",
+                                  "自动推断的入参 Schema 预览：",
+                                )}
+                              </Text>
+                              <CodeBlock text={inferredParamsJson()} />
+                            </View>
+                          </If>
+                        </View>
                       </If>
                       <Each of={params()} key={(row) => String(row.id)}>
                         {(row, idx) => (
@@ -826,292 +1121,8 @@ export function ToolEditorDialog(props: {
                   </View>
                 </View>
               </View>
-            }
-          >
-            <View style={{ gap: 12, paddingRight: 4 }}>
-              <View style={{ flexDirection: "row", gap: 10 }}>
-                <View style={{ flex: 1 }}>
-                  <Field label={L("Display Name (optional)", "显示名称（可选）")}>
-                    <Input
-                      testID="tool-display-name-input"
-                      value={displayName()}
-                      placeholder={L("e.g. Query Service Logs", "例如：查询服务日志")}
-                      onChange={(val) => displayName.set(val)}
-                    />
-                  </Field>
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Field label={L("Tool ID", "工具标识 (ID)")} required>
-                    <Input
-                      testID="tool-name-input"
-                      value={name()}
-                      placeholder="query_logs"
-                      onChange={(val) => name.set(val)}
-                    />
-                  </Field>
-                </View>
-              </View>
-
-              <Field label={L("Description", "功能说明")}>
-                <Input
-                  testID="tool-desc-input"
-                  value={description()}
-                  placeholder={L("What this tool does and when the workflow should call it", "描述工具用途，供工作流与大模型理解何时调用")}
-                  onChange={(val) => description.set(val)}
-                />
-              </Field>
-
-              <If when={toolType() === "bash"}>
-                <View style={{ gap: 10 }}>
-                  <Field
-                    label={L("Quick Parse Full Command", "快速解析完整命令行")}
-                    description={L(
-                      "Paste a full CLI command with quoted arguments, then click Parse.",
-                      "粘贴完整命令（支持带空格和引号的参数），点击「解析填充」即可自动拆分。",
-                    )}
-                  >
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                      <Input
-                        testID="tool-quick-cmd-input"
-                        value={quickCommand()}
-                        placeholder={L(
-                          'my-cli "quoted arg" --json --limit {{limit}}',
-                          'my-cli "含空格参数" --json --limit {{limit}}',
-                        )}
-                        onChange={(val) => quickCommand.set(val)}
-                        onSubmit={handleParseQuickCommand}
-                        style={{ flex: 1 }}
-                      />
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        label={L("Parse", "解析填充")}
-                        testID="tool-parse-cmd-btn"
-                        onPress={handleParseQuickCommand}
-                      />
-                    </View>
-                  </Field>
-
-                  <View style={{ flexDirection: "row", gap: 10 }}>
-                    <View style={{ flex: 1 }}>
-                      <Field label={L("Executable Command", "可执行命令")} required>
-                        <Input
-                          testID="tool-command-input"
-                          value={command()}
-                          placeholder="/usr/local/bin/my-cli"
-                          onChange={(val) => command.set(val)}
-                        />
-                      </Field>
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Field label={L("Working Directory (optional)", "工作目录（可选）")}>
-                        <Input
-                          value={cwd()}
-                          placeholder={L("Workspace root", "默认当前工作区目录")}
-                          onChange={(val) => cwd.set(val)}
-                        />
-                      </Field>
-                    </View>
-                  </View>
-
-                  <Field
-                    label={L("Arguments (one per line)", "命令参数（每行一个参数）")}
-                    description={L(
-                      "Use {{param}} for dynamic variables.",
-                      "含空格参数无需引号；动态传参请写成 {{param}}。",
-                    )}
-                  >
-                    <Textarea
-                      testID="tool-args-input"
-                      value={argsText()}
-                      monospace
-                      minHeight={78}
-                      placeholder={"--format\njson\n--limit\n{{limit}}"}
-                      onChange={(val) => argsText.set(val)}
-                    />
-                  </Field>
-                </View>
-              </If>
-
-              <If when={toolType() === "http"}>
-                <View style={{ gap: 12 }}>
-                  <View style={{ flexDirection: "row", gap: 10 }}>
-                    <View style={{ width: 120 }}>
-                      <Field label={L("Method", "请求方法")}>
-                        <SelectField
-                          value={method()}
-                          items={HTTP_METHODS}
-                          onChange={(val) => method.set(val)}
-                        />
-                      </Field>
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Field label={L("Endpoint URL", "请求地址 (URL)")} required>
-                        <Input
-                          value={url()}
-                          placeholder="https://api.example.com/v1/orders/{{order_id}}"
-                          onChange={(val) => url.set(val)}
-                        />
-                      </Field>
-                    </View>
-                  </View>
-                  <Field label={L("Headers (Header: Value per line)", "请求头（每行一条 Header: Value）")}>
-                    <Textarea
-                      value={headersText()}
-                      monospace
-                      minHeight={64}
-                      placeholder="Authorization: Bearer {{secret.API_TOKEN}}"
-                      onChange={(val) => headersText.set(val)}
-                    />
-                  </Field>
-                  <Field label={L("Request Body JSON (optional)", "请求体 JSON（可选）")}>
-                    <Textarea
-                      value={bodyText()}
-                      monospace
-                      minHeight={68}
-                      placeholder={'{\n  "query": "{{question}}"\n}'}
-                      onChange={(val) => bodyText.set(val)}
-                    />
-                  </Field>
-                </View>
-              </If>
-
-              <If when={toolType() === "ts"}>
-                <View style={{ gap: 12 }}>
-                  <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 10, flexWrap: "wrap" }}>
-                    <View style={{ flex: 1, minWidth: 210 }}>
-                      <Field
-                        label={L("Execution Runtime", "执行运行时")}
-                        description={L(
-                          "Sandbox is pure QuickJS (zero I/O); Host runs Bun/Node with local APIs.",
-                          "Sandbox 为内嵌 QuickJS 沙箱（零 IO）；Host 调用本地 Bun/Node 进程。",
-                        )}
-                      >
-                        <Segmented
-                          size="small"
-                          fill
-                          value={tsRuntime()}
-                          options={[
-                            { value: "sandbox", label: L("Sandbox (QuickJS)", "沙箱 (QuickJS)"), testID: "tool-ts-runtime-sandbox" },
-                            { value: "host", label: L("Host (Bun / Node)", "宿主 (Bun / Node)"), testID: "tool-ts-runtime-host" },
-                          ]}
-                          onChange={(v) => tsRuntime.set(v)}
-                        />
-                      </Field>
-                    </View>
-                    <View style={{ flex: 1, minWidth: 200 }}>
-                      <Field label={L("Source", "源码来源")}>
-                        <Segmented
-                          size="small"
-                          fill
-                          value={tsSourceMode()}
-                          options={[
-                            { value: "script", label: L("Script file (.ts)", "脚本文件 (.ts)"), testID: "tool-ts-source-script" },
-                            { value: "code", label: L("Inline code", "内联代码"), testID: "tool-ts-source-code" },
-                          ]}
-                          onChange={(v) => tsSourceMode.set(v)}
-                        />
-                      </Field>
-                    </View>
-                  </View>
-
-                  <If
-                    when={tsSourceMode() === "script"}
-                    else={
-                      <Field
-                        label={L("Inline TypeScript (export default async function)", "内联 TypeScript 代码（导出 export default）")}
-                        required
-                      >
-                        <Textarea
-                          testID="tool-ts-code-input"
-                          value={tsCode()}
-                          monospace
-                          minHeight={130}
-                          onChange={(val) => tsCode.set(val)}
-                        />
-                      </Field>
-                    }
-                  >
-                    <Field
-                      label={L("Script File Path", "TypeScript 脚本路径")}
-                      description={L(
-                        "Workspace-relative .ts file exporting `export default async function (input, ctx)`.",
-                        "相对于当前工作区的 .ts 文件，默认导出 `export default async function (input, ctx)`。",
-                      )}
-                      required
-                    >
-                      <Input
-                        testID="tool-ts-script-input"
-                        value={tsScript()}
-                        placeholder="./scripts/my_tool.ts"
-                        onChange={(val) => tsScript.set(val)}
-                      />
-                    </Field>
-                  </If>
-
-                  <If when={tsRuntime() === "host"}>
-                    <View style={{ gap: 10 }}>
-                      <Field label={L("Working Directory (optional)", "工作目录（可选）")}>
-                        <Input
-                          value={cwd()}
-                          placeholder={L("Workspace root", "默认当前工作区目录")}
-                          onChange={(val) => cwd.set(val)}
-                        />
-                      </Field>
-                      <Field
-                        label={L("Environment & Secrets (KEY=VALUE per line)", "环境变量与密钥（每行一条 KEY=VALUE）")}
-                        description={L(
-                          "Reference secrets as API_KEY=${MY_API_KEY}; redacted automatically in outputs.",
-                          "支持引用密钥如 API_KEY=${MY_API_KEY}，执行输出会自动脱敏。",
-                        )}
-                      >
-                        <Textarea
-                          testID="tool-ts-env-input"
-                          value={tsEnvText()}
-                          monospace
-                          minHeight={64}
-                          placeholder={"WECOM_CHAT_ID=${MARKLET_WECOM_CHAT_ID}\nMARKLET_WECOM_DRY_RUN=1"}
-                          onChange={(val) => tsEnvText.set(val)}
-                        />
-                      </Field>
-                    </View>
-                  </If>
-                </View>
-              </If>
-
-              {/* Human approval toggle immediately accessible on Setup tab */}
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  padding: 12,
-                  borderRadius: corner.field,
-                  borderCurve: "continuous",
-                  borderWidth: 1,
-                  borderColor: cardEdge(),
-                  backgroundColor: alpha(colors.text, 0.025),
-                }}
-              >
-                <View style={{ flex: 1, paddingRight: 12, gap: 2 }}>
-                  <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
-                    {L("Require human approval", "执行前需要人工审批")}
-                  </Text>
-                  <Text style={{ fontSize: 12, color: colors.muted }}>
-                    {L(
-                      "Pause the run and ask for confirmation before running this tool.",
-                      "开启后每次调用此工具都会先暂停并等待人工批准。",
-                    )}
-                  </Text>
-                </View>
-                <Switch
-                  testID="tool-require-approval-switch"
-                  checked={requireApproval()}
-                  onChange={(val) => requireApproval.set(val)}
-                />
-              </View>
-            </View>
-          </If>
+            </AdvancedSection>
+          </View>
         </Scroll>
 
         <If when={Boolean(errorMsg())}>

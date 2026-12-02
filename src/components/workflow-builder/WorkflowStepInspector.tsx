@@ -10,6 +10,7 @@ import type {
   WorkflowSummary,
 } from "../../store/types";
 import {
+  AdvancedSection,
   alpha,
   Badge,
   Button,
@@ -32,6 +33,7 @@ import {
   tints,
 } from "../../ui";
 import {
+  applyBranchThen,
   buildBranchOnChips,
   buildBranchTargetOptions,
   buildNextStepOptions,
@@ -44,6 +46,8 @@ import {
   type CaseRow,
   casesToRows,
   computeArgsForToolSwitch,
+  computeSharedBranchTailCounts,
+  countStepAdvancedConfig,
   createCaseRowId,
   DEFAULT_OUTPUT_SCHEMA_TEMPLATE,
   draftsFromArgs,
@@ -52,6 +56,7 @@ import {
   isToolAllowedByWhitelist,
   mcpServerOfTool,
   parseToolArgInput,
+  resolveBranchCaseTail,
   rowsToCases,
   toggleMcpWildcardInWhitelist,
   toggleToolInWhitelist,
@@ -83,6 +88,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
   const outputSchemaError = signal<string | null>(null);
   const caseRows = signal<CaseRow[]>([]);
   const newArgKey = signal("");
+  const newSetStateKey = signal("");
   const maxVisitsDraft = signal("");
   const retryMaxDraft = signal("");
   const retryBackoffDraft = signal("");
@@ -124,6 +130,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
       toolArgDrafts.set(draftsFromArgs(step.args));
       toolArgErrors.set({});
       newArgKey.set("");
+      newSetStateKey.set("");
     });
   };
 
@@ -345,7 +352,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
         />
       </View>
 
-      {/* Step ID & Flow Controls */}
+      {/* Shared Basic Tier: Step ID */}
       <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
         <View style={{ flex: 1, minWidth: 180 }}>
           <Field
@@ -382,426 +389,13 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
             </View>
           </Field>
         </View>
-
-        <If when={props.step.type !== "branch" && props.step.type !== "end"}>
-          <View style={{ flex: 1, minWidth: 180 }}>
-            <Field label={L("Next step", "下一步跳转 (next)")}>
-              <SelectField
-                value={props.step.next ?? "__auto__"}
-                items={nextStepOptions()}
-                searchable={nextStepOptions().length > 5}
-                onChange={(val) =>
-                  props.onUpdateStep((s) => ({
-                    ...s,
-                    next: !val || val === "__auto__" ? undefined : val,
-                  }))
-                }
-              />
-            </Field>
-          </View>
-        </If>
       </View>
-
-      <If when={props.step.type !== "branch" && props.step.type !== "end"}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 20, flexWrap: "wrap" }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Switch
-              testID="wf-step-append-context-switch"
-              checked={Boolean(props.step.append_context)}
-              label={L("Append to {{context}}", "追加到 {{context}}")}
-              onChange={(checked) => props.onUpdateStep((s) => ({ ...s, append_context: checked }))}
-            />
-            <Text style={{ fontSize: 13, color: colors.text }}>
-              {L("Append output to Evidence Log", "输出追加到 {{context}}")}
-            </Text>
-          </View>
-
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Switch
-              testID="wf-step-terminal-switch"
-              checked={Boolean(props.step.terminal)}
-              label={L("Terminal step", "终止步骤")}
-              onChange={(checked) => props.onUpdateStep((s) => ({ ...s, terminal: checked }))}
-            />
-            <Text style={{ fontSize: 13, color: colors.text }}>
-              {L("Terminal step (end workflow)", "终止步骤（结束工作流）")}
-            </Text>
-          </View>
-        </View>
-
-        {/* Loop Budget Controls */}
-        <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
-          <View style={{ flex: 1, minWidth: 160 }}>
-            <Field
-              label={L("Loop Budget (max_visits)", "循环上限 (max_visits)")}
-              description={L("Leave blank for unlimited", "留空则受全局 max_workflow_steps 限制")}
-            >
-              <Input
-                testID="wf-step-max-visits-input"
-                value={maxVisitsDraft()}
-                placeholder={L("e.g. 3", "例如 3")}
-                onChange={(val) => {
-                  maxVisitsDraft.set(val);
-                  const trimmed = val.trim();
-                  if (!trimmed) {
-                    props.onUpdateStep((s) => ({
-                      ...s,
-                      max_visits: undefined,
-                      on_limit: undefined,
-                    }));
-                    return;
-                  }
-                  const n = Number.parseInt(trimmed, 10);
-                  if (Number.isFinite(n) && n >= 1) {
-                    props.onUpdateStep((s) => ({ ...s, max_visits: n }));
-                  }
-                }}
-              />
-            </Field>
-          </View>
-          <If when={typeof props.step.max_visits === "number"}>
-            <View style={{ flex: 1, minWidth: 180 }}>
-              <Field
-                label={L("On limit fallback (on_limit)", "超限兜底跳转 (on_limit)")}
-                description={L("Step jumped to when budget exhausted", "达到轮次上限后优雅跳转的目标步骤")}
-              >
-                <SelectField
-                  testID="wf-step-on-limit-select"
-                  value={props.step.on_limit ?? "__none__"}
-                  items={onLimitOptions()}
-                  searchable={onLimitOptions().length > 5}
-                  onChange={(val) =>
-                    props.onUpdateStep((s) => ({
-                      ...s,
-                      on_limit: !val || val === "__none__" ? undefined : val,
-                    }))
-                  }
-                />
-              </Field>
-            </View>
-          </If>
-        </View>
-
-        {/* Action Step Resilience Controls: timeout, retry, on_error */}
-        <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
-          <View style={{ flex: 1, minWidth: 130 }}>
-            <Field label={L("Attempt timeout", "单次超时 (timeout)")}>
-              <Input
-                testID="wf-step-timeout-input"
-                value={props.step.timeout ?? ""}
-                placeholder="e.g. 500ms, 15s"
-                onChange={(val) =>
-                  props.onUpdateStep((s) => ({
-                    ...s,
-                    timeout: val.trim() ? val : undefined,
-                  }))
-                }
-              />
-            </Field>
-          </View>
-          <View style={{ flex: 1, minWidth: 110 }}>
-            <Field label={L("Retry attempts", "重试总次数 (1..10)")}>
-              <Input
-                testID="wf-step-retry-attempts-input"
-                value={retryMaxDraft()}
-                placeholder="1 (none)"
-                onChange={(val) => {
-                  retryMaxDraft.set(val);
-                  const trimmed = val.trim();
-                  if (!trimmed) {
-                    props.onUpdateStep((s) => ({ ...s, retry: undefined }));
-                    return;
-                  }
-                  const n = Number.parseInt(trimmed, 10);
-                  if (Number.isFinite(n) && n >= 1 && n <= 10) {
-                    const backoff = retryBackoffDraft().trim() || "1s";
-                    props.onUpdateStep((s) => ({
-                      ...s,
-                      retry: backoff === "1s" ? n : { max_attempts: n, backoff },
-                    }));
-                  }
-                }}
-              />
-            </Field>
-          </View>
-          <If when={Boolean(retryMaxDraft().trim())}>
-            <View style={{ flex: 1, minWidth: 110 }}>
-              <Field label={L("Retry backoff", "重试退避 (backoff)")}>
-                <Input
-                  testID="wf-step-retry-backoff-input"
-                  value={retryBackoffDraft()}
-                  placeholder="1s"
-                  onChange={(val) => {
-                    retryBackoffDraft.set(val);
-                    const n = Number.parseInt(retryMaxDraft().trim(), 10);
-                    if (!Number.isFinite(n) || n < 1 || n > 10) return;
-                    const backoff = val.trim() || "1s";
-                    props.onUpdateStep((s) => ({
-                      ...s,
-                      retry: backoff === "1s" ? n : { max_attempts: n, backoff },
-                    }));
-                  }}
-                />
-              </Field>
-            </View>
-          </If>
-          <View style={{ flex: 1, minWidth: 160 }}>
-            <Field label={L("On error fallback (on_error)", "异常跳转 (on_error)")}>
-              <SelectField
-                testID="wf-step-on-error-select"
-                value={props.step.on_error ?? "__none__"}
-                items={onLimitOptions()}
-                searchable={onLimitOptions().length > 5}
-                onChange={(val) =>
-                  props.onUpdateStep((s) => ({
-                    ...s,
-                    on_error: !val || val === "__none__" ? undefined : val,
-                  }))
-                }
-              />
-            </Field>
-          </View>
-        </View>
-      </If>
 
       <Separator />
 
-      {/* LLM Step Inspector Body */}
+      {/* LLM Step Inspector Basic Tier */}
       <If when={props.step.type === "llm"}>
         <View style={{ gap: 14 }}>
-          <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
-            <View style={{ flex: 2, minWidth: 200 }}>
-              <Field label={L("Model override", "步骤模型覆盖")}>
-                <SelectField
-                  testID="wf-step-model-select"
-                  value={props.step.model || "__default__"}
-                  items={stepModelOptions()}
-                  onChange={(val) =>
-                    props.onUpdateStep((s) => ({
-                      ...s,
-                      model: !val || val === "__default__" ? undefined : val,
-                    }))
-                  }
-                />
-              </Field>
-            </View>
-            <View style={{ flex: 1, minWidth: 110 }}>
-              <Field label={L("Temperature", "温度（可选）")}>
-                <Input
-                  value={tempDraft()}
-                  placeholder={L("Default", "默认")}
-                  onChange={(val) => {
-                    tempDraft.set(val);
-                    const trimmed = val.trim();
-                    if (!trimmed) {
-                      props.onUpdateStep((s) => ({ ...s, temperature: undefined }));
-                      return;
-                    }
-                    const num = Number(trimmed);
-                    if (Number.isFinite(num) && num >= 0 && num <= 2) {
-                      props.onUpdateStep((s) => ({ ...s, temperature: num }));
-                    }
-                  }}
-                />
-              </Field>
-            </View>
-          </View>
-
-          {/* Tool Whitelist Pills */}
-          <Field
-            label={L("Allowed tools (whitelist)", "允许调用的工具（白名单）")}
-            description={L(
-              "Click pills to allow this LLM step to invoke specific tools, or toggle `<mcp>.*` for an entire MCP server.",
-              "点击切换工具白名单；支持对整个 MCP 服务一键开启 `<mcp>.*` 通配权限。",
-            )}
-          >
-            <If
-              when={props.tools.length > 0}
-              else={
-                <Text style={{ fontSize: 12.5, color: colors.faint }}>
-                  {L("No tools registered in this workspace.", "当前工作区尚未配置工具。")}
-                </Text>
-              }
-            >
-              <View style={{ gap: 10 }}>
-                <If when={(props.step.tools ?? []).includes("*")}>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                    <View
-                      role="button"
-                      testID="wf-tool-wildcard-all"
-                      accessibilityLabel="*"
-                      accessibilityState={{ checked: true }}
-                      onPress={() =>
-                        props.onUpdateStep((s) => ({
-                          ...s,
-                          tools: (s.tools ?? []).filter((t) => t !== "*"),
-                        }))
-                      }
-                      hoverStyle={{ backgroundColor: tints.info }}
-                      activeStyle={{ transform: [{ scale: press.control }] }}
-                      style={{
-                        height: 28,
-                        paddingHorizontal: 10,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 5,
-                        borderRadius: corner.control,
-                        borderCurve: "continuous",
-                        borderWidth: 1,
-                        borderColor: alpha(colors.info, 0.5),
-                        backgroundColor: tints.info,
-                      }}
-                    >
-                      <Icon name="check" size={12} tint={colors.info} />
-                      <Text
-                        style={{
-                          fontFamily: mono,
-                          fontSize: 12,
-                          fontWeight: "600",
-                          color: colors.info,
-                        }}
-                      >
-                        {L("All tools (*)", "全部工具 (*)")}
-                      </Text>
-                    </View>
-                  </View>
-                </If>
-
-                <If when={localAllowedTools().length > 0}>
-                  <View style={{ gap: 6 }}>
-                    <If when={mcpAllowedToolGroups().length > 0}>
-                      <Text style={{ fontSize: 11.5, fontWeight: "500", color: colors.muted }}>
-                        {L("Local tools", "本地工具")}
-                      </Text>
-                    </If>
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                      <Each of={localAllowedTools()} key={(t) => t.name}>
-                        {(tool) => renderAllowedToolPill(tool, null, () => [], () => tool().name)}
-                      </Each>
-                    </View>
-                  </View>
-                </If>
-
-                <Each of={mcpAllowedToolGroups()} key={(g) => g.server}>
-                  {(group) => {
-                    const serverNames = () => group().tools.map((t) => t.name);
-                    const hasWildcard = () =>
-                      (props.step.tools ?? []).includes(`${group().server}.*`);
-                    const selectedCount = () =>
-                      group().tools.filter((t) =>
-                        isToolAllowedByWhitelist(props.step.tools, t.name, group().server),
-                      ).length;
-                    return (
-                      <View
-                        style={{
-                          padding: 8,
-                          gap: 8,
-                          borderRadius: corner.control,
-                          borderCurve: "continuous",
-                          borderWidth: 1,
-                          borderColor: hasWildcard() ? alpha(colors.info, 0.4) : cardEdge(),
-                          backgroundColor: alpha(colors.text, 0.02),
-                        }}
-                      >
-                        <View
-                          style={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                            flexWrap: "wrap",
-                          }}
-                        >
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                            <Badge size="sm" variant="neutral" label="MCP" />
-                            <Text
-                              style={{
-                                fontFamily: mono,
-                                fontSize: 12.5,
-                                fontWeight: "600",
-                                color: colors.text,
-                              }}
-                            >
-                              {group().server}
-                            </Text>
-                            <Text
-                              style={{
-                                fontSize: 11.5,
-                                fontVariant: ["tabular-nums"],
-                                color: colors.faint,
-                              }}
-                            >
-                              {`${selectedCount()}/${group().tools.length}`}
-                            </Text>
-                          </View>
-                          <View
-                            role="button"
-                            testID={`wf-mcp-wildcard-${group().server}`}
-                            accessibilityLabel={`${group().server}.*`}
-                            accessibilityState={{ checked: hasWildcard() }}
-                            onPress={() => toggleMcpWildcard(group().server, serverNames())}
-                            hoverStyle={{
-                              backgroundColor: hasWildcard()
-                                ? tints.info
-                                : alpha(colors.text, fill.ghostHover),
-                            }}
-                            activeStyle={{ transform: [{ scale: press.control }] }}
-                            style={{
-                              height: 24,
-                              paddingHorizontal: 9,
-                              flexDirection: "row",
-                              alignItems: "center",
-                              gap: 4,
-                              borderRadius: corner.badge,
-                              borderCurve: "continuous",
-                              borderWidth: 1,
-                              borderColor: hasWildcard()
-                                ? alpha(colors.info, 0.55)
-                                : colors.border,
-                              backgroundColor: hasWildcard() ? tints.info : colors.surface,
-                              transitionProperty: "background-color, border-color, transform",
-                              transitionDuration: duration.quick,
-                            }}
-                          >
-                            <If when={hasWildcard()}>
-                              <Icon name="check" size={11} tint={colors.info} />
-                            </If>
-                            <Text
-                              style={{
-                                fontFamily: mono,
-                                fontSize: 11.5,
-                                fontWeight: hasWildcard() ? "600" : "500",
-                                color: hasWildcard() ? colors.info : colors.muted,
-                              }}
-                            >
-                              {hasWildcard()
-                                ? L(`${group().server}.* (All)`, `${group().server}.*（全部）`)
-                                : L(`Allow all (${group().server}.*)`, `允许全部 (${group().server}.*)`)}
-                            </Text>
-                          </View>
-                        </View>
-
-                        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                          <Each of={group().tools} key={(t) => t.name}>
-                            {(tool) =>
-                              renderAllowedToolPill(tool, group().server, serverNames, () => {
-                                const prefix = `${group().server}.`;
-                                const fullName = tool().name;
-                                return fullName.startsWith(prefix)
-                                  ? fullName.slice(prefix.length)
-                                  : fullName;
-                              })
-                            }
-                          </Each>
-                        </View>
-                      </View>
-                    );
-                  }}
-                </Each>
-              </View>
-            </If>
-          </Field>
-
           {/* Prompt Template Editor + Clickable Variable Chips */}
           <View style={{ gap: 6 }}>
             <View
@@ -975,156 +569,20 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
         </View>
       </If>
 
-      {/* Tool Step Inspector Body */}
+      {/* Tool Step Inspector Basic Tier */}
       <If when={props.step.type === "tool"}>
         <View style={{ gap: 14 }}>
-          <Field label={L("Dispatch mode", "调度模式")}>
-            <Segmented
-              size="small"
-              fill
-              value={
-                props.step.on || Object.keys(props.step.cases ?? {}).length > 0
-                  ? "dynamic"
-                  : "static"
-              }
-              options={[
-                { value: "static", label: L("Single tool", "指定单个工具") },
-                { value: "dynamic", label: L("Case Map (on/cases)", "按表达式动态映射") },
-              ]}
-              onChange={(mode) => {
-                if (mode === "static") {
-                  caseRows.set([]);
-                  props.onUpdateStep((s) => ({
-                    ...s,
-                    tool: s.tool ?? toolOptions()[0]?.value ?? "",
-                    on: undefined,
-                    cases: undefined,
-                  }));
-                } else {
-                  const fallbackTool = props.step.tool || toolOptions()[0]?.value || "";
-                  const nextCases =
-                    caseRows().length > 0
-                      ? caseRows()
-                      : [
-                          {
-                            rowId: createCaseRowId(),
-                            key: "default",
-                            target: fallbackTool,
-                          },
-                        ];
-                  caseRows.set(nextCases);
-                  props.onUpdateStep((s) => ({
-                    ...s,
-                    tool: undefined,
-                    on: s.on || "{{input.channel}}",
-                    cases: rowsToCases(nextCases),
-                  }));
-                }
-              }}
-            />
-          </Field>
-
           <If
             when={!(props.step.on || Object.keys(props.step.cases ?? {}).length > 0)}
             else={
-              <View style={{ gap: 10 }}>
-                <Field label={L("Dispatch expression (on)", "映射表达式 (on)")}>
-                  <Input
-                    testID="wf-tool-case-on-input"
-                    value={props.step.on ?? ""}
-                    placeholder="{{input.channel}}"
-                    onChange={(val) => props.onUpdateStep((s) => ({ ...s, on: val }))}
-                  />
-                </Field>
-                <View style={{ gap: 8 }}>
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                    }}
-                  >
-                    <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
-                      {L("Tool routes (value → tool)", "工具映射 (匹配值 → 工具名称)")}
-                    </Text>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      icon="plus"
-                      label={L("Add route", "添加映射")}
-                      onPress={() => {
-                        const next = [
-                          ...caseRows(),
-                          {
-                            rowId: createCaseRowId(),
-                            key: `case_${caseRows().length + 1}`,
-                            target: toolOptions()[0]?.value ?? "",
-                          },
-                        ];
-                        caseRows.set(next);
-                        props.onUpdateStep((s) => ({
-                          ...s,
-                          cases: rowsToCases(next),
-                        }));
-                      }}
-                    />
-                  </View>
-                  <Each of={caseRows()} key={(r) => String(r.rowId)}>
-                    {(row) => (
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                        <View style={{ flex: 1, minWidth: 90 }}>
-                          <Input
-                            value={row().key}
-                            placeholder="default"
-                            onChange={(val) => {
-                              const next = caseRows().map((r) =>
-                                r.rowId === row().rowId ? { ...r, key: val } : r,
-                              );
-                              caseRows.set(next);
-                              props.onUpdateStep((s) => ({
-                                ...s,
-                                cases: rowsToCases(next),
-                              }));
-                            }}
-                          />
-                        </View>
-                        <Text style={{ fontSize: 13, color: colors.faint }}>⇒</Text>
-                        <View style={{ flex: 1, minWidth: 120 }}>
-                          <SelectField
-                            value={row().target || null}
-                            items={toolOptions()}
-                            searchable={toolOptions().length > 5}
-                            placeholder={L("Select tool", "选择工具")}
-                            onChange={(val) => {
-                              if (!val) return;
-                              const next = caseRows().map((r) =>
-                                r.rowId === row().rowId ? { ...r, target: val } : r,
-                              );
-                              caseRows.set(next);
-                              props.onUpdateStep((s) => ({
-                                ...s,
-                                cases: rowsToCases(next),
-                              }));
-                            }}
-                          />
-                        </View>
-                        <IconButton
-                          icon="trash"
-                          size="sm"
-                          label={L("Remove route", "删除映射")}
-                          onPress={() => {
-                            const next = caseRows().filter((r) => r.rowId !== row().rowId);
-                            caseRows.set(next);
-                            props.onUpdateStep((s) => ({
-                              ...s,
-                              cases: rowsToCases(next),
-                            }));
-                          }}
-                        />
-                      </View>
-                    )}
-                  </Each>
-                </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Badge size="sm" variant="info" label="Case Map" />
+                <Text style={{ fontSize: 12.5, color: colors.muted, flex: 1 }}>
+                  {L(
+                    `Dynamic tool dispatch on ${props.step.on || "..."} (configure routes in Advanced).`,
+                    `按 ${props.step.on || "..."} 动态映射工具（在「高级」中配置映射规则）。`,
+                  )}
+                </Text>
               </View>
             }
           >
@@ -1344,155 +802,20 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
         </View>
       </If>
 
-      {/* Sub-workflow Step Inspector Body */}
+      {/* Sub-workflow Step Inspector Basic Tier */}
       <If when={props.step.type === "workflow"}>
         <View style={{ gap: 14 }}>
-          <Field label={L("Dispatch mode", "调度模式")}>
-            <Segmented
-              size="small"
-              fill
-              value={
-                props.step.on || Object.keys(props.step.cases ?? {}).length > 0
-                  ? "dynamic"
-                  : "static"
-              }
-              options={[
-                { value: "static", label: L("Single target", "指定单个子工作流") },
-                { value: "dynamic", label: L("Case Map (on/cases)", "按表达式动态路由") },
-              ]}
-              onChange={(mode) => {
-                if (mode === "static") {
-                  caseRows.set([]);
-                  props.onUpdateStep((s) => ({
-                    ...s,
-                    workflow: s.workflow ?? workspaceWorkflowOptions()[0]?.value ?? "sub_workflow",
-                    on: undefined,
-                    cases: undefined,
-                  }));
-                } else {
-                  const fallbackWf = workspaceWorkflowOptions()[0]?.value ?? "sub_workflow";
-                  const nextCases =
-                    caseRows().length > 0
-                      ? caseRows()
-                      : [
-                          {
-                            rowId: createCaseRowId(),
-                            key: "default",
-                            target: fallbackWf,
-                          },
-                        ];
-                  caseRows.set(nextCases);
-                  props.onUpdateStep((s) => ({
-                    ...s,
-                    workflow: undefined,
-                    on: s.on || "{{input.intent}}",
-                    cases: rowsToCases(nextCases),
-                  }));
-                }
-              }}
-            />
-          </Field>
-
           <If
             when={!(props.step.on || Object.keys(props.step.cases ?? {}).length > 0)}
             else={
-              <View style={{ gap: 10 }}>
-                <Field label={L("Dispatch expression (on)", "路由表达式 (on)")}>
-                  <Input
-                    value={props.step.on ?? ""}
-                    placeholder="{{steps.classify_intent.output.intent}}"
-                    onChange={(val) => props.onUpdateStep((s) => ({ ...s, on: val }))}
-                  />
-                </Field>
-                <View style={{ gap: 8 }}>
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                    }}
-                  >
-                    <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
-                      {L(
-                        "Workflow routes (value → workflow)",
-                        "子工作流映射 (匹配值 → 工作流名称)",
-                      )}
-                    </Text>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      icon="plus"
-                      label={L("Add route", "添加映射")}
-                      onPress={() => {
-                        const next = [
-                          ...caseRows(),
-                          {
-                            rowId: createCaseRowId(),
-                            key: `intent_${caseRows().length + 1}`,
-                            target: workspaceWorkflowOptions()[0]?.value ?? "",
-                          },
-                        ];
-                        caseRows.set(next);
-                        props.onUpdateStep((s) => ({
-                          ...s,
-                          cases: rowsToCases(next),
-                        }));
-                      }}
-                    />
-                  </View>
-                  <Each of={caseRows()} key={(r) => String(r.rowId)}>
-                    {(row) => (
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                        <View style={{ flex: 1, minWidth: 90 }}>
-                          <Input
-                            value={row().key}
-                            placeholder="default"
-                            onChange={(val) => {
-                              const next = caseRows().map((r) =>
-                                r.rowId === row().rowId ? { ...r, key: val } : r,
-                              );
-                              caseRows.set(next);
-                              props.onUpdateStep((s) => ({
-                                ...s,
-                                cases: rowsToCases(next),
-                              }));
-                            }}
-                          />
-                        </View>
-                        <Text style={{ fontSize: 13, color: colors.faint }}>⇒</Text>
-                        <View style={{ flex: 1, minWidth: 120 }}>
-                          <Input
-                            value={row().target}
-                            placeholder="target_workflow"
-                            onChange={(val) => {
-                              const next = caseRows().map((r) =>
-                                r.rowId === row().rowId ? { ...r, target: val } : r,
-                              );
-                              caseRows.set(next);
-                              props.onUpdateStep((s) => ({
-                                ...s,
-                                cases: rowsToCases(next),
-                              }));
-                            }}
-                          />
-                        </View>
-                        <IconButton
-                          icon="trash"
-                          size="sm"
-                          label={L("Remove route", "删除映射")}
-                          onPress={() => {
-                            const next = caseRows().filter((r) => r.rowId !== row().rowId);
-                            caseRows.set(next);
-                            props.onUpdateStep((s) => ({
-                              ...s,
-                              cases: rowsToCases(next),
-                            }));
-                          }}
-                        />
-                      </View>
-                    )}
-                  </Each>
-                </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Badge size="sm" variant="info" label="Case Map" />
+                <Text style={{ fontSize: 12.5, color: colors.muted, flex: 1 }}>
+                  {L(
+                    `Dynamic sub-workflow routing on ${props.step.on || "..."} (configure routes in Advanced).`,
+                    `按 ${props.step.on || "..."} 动态路由子工作流（在「高级」中配置映射规则）。`,
+                  )}
+                </Text>
               </View>
             }
           >
@@ -1533,40 +856,6 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
               </View>
             </If>
           </If>
-
-          {/* Fan-out & Checkpoint */}
-          <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
-            <View style={{ flex: 1, minWidth: 160 }}>
-              <Field label={L("Fan-out array (foreach)", "批量遍历列表 (foreach)")}>
-                <Input
-                  testID="wf-step-foreach-input"
-                  value={props.step.foreach ?? ""}
-                  placeholder="{{steps.extract.output.items}}"
-                  onChange={(val) =>
-                    props.onUpdateStep((s) => ({
-                      ...s,
-                      foreach: val.trim() ? val : undefined,
-                    }))
-                  }
-                />
-              </Field>
-            </View>
-            <View style={{ flex: 1, minWidth: 160 }}>
-              <Field label={L("Checkpoint key (dedup)", "去重键 (checkpoint_key)")}>
-                <Input
-                  testID="wf-step-checkpoint-input"
-                  value={props.step.checkpoint_key ?? ""}
-                  placeholder="{{item.dedup_key}}"
-                  onChange={(val) =>
-                    props.onUpdateStep((s) => ({
-                      ...s,
-                      checkpoint_key: val.trim() ? val : undefined,
-                    }))
-                  }
-                />
-              </Field>
-            </View>
-          </View>
 
           {/* Sub-workflow Arguments */}
           <View style={{ gap: 8 }}>
@@ -1911,57 +1200,976 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
             </Text>
 
             <Each of={caseRows()} key={(r) => String(r.rowId)}>
-              {(row) => (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <View style={{ flex: 1, minWidth: 100 }}>
-                    <Input
-                      value={row().key}
-                      placeholder={L(
-                        "Match value (e.g. __empty__, default)",
-                        "匹配值（如 __empty__、default）",
+              {(row, rowIdx) => {
+                const tail = () => resolveBranchCaseTail(props.doc.steps, row().target);
+                const sharedCounts = () =>
+                  computeSharedBranchTailCounts(
+                    props.doc.steps,
+                    caseRows().map((r) => r.target),
+                  );
+                const branchThenOptions = () => {
+                  const t = tail();
+                  const opts = [
+                    { value: "__end__", title: L("End run", "结束运行") },
+                  ];
+                  for (const s of props.doc.steps) {
+                    if (s.id === props.step.id || s.id === t.tailStepId) continue;
+                    opts.push({
+                      value: s.id,
+                      title: L(`Continue to ${s.id}`, `继续执行 ${s.id}`),
+                    });
+                  }
+                  if (!t.editable && t.value !== "__end__" && t.value !== "__fallthrough__" && !opts.some((o) => o.value === t.value)) {
+                    opts.push({
+                      value: t.value,
+                      title: L(`Branch via ${t.value}`, `由 ${t.value} 继续分支`),
+                    });
+                  }
+                  return opts;
+                };
+                return (
+                  <View style={{ gap: 4 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <View style={{ flex: 1, minWidth: 96 }}>
+                        <Input
+                          value={row().key}
+                          placeholder={L(
+                            "Match value (e.g. __empty__, default)",
+                            "匹配值（如 __empty__、default）",
+                          )}
+                          onChange={(val) => {
+                            const next = caseRows().map((r) =>
+                              r.rowId === row().rowId ? { ...r, key: val } : r,
+                            );
+                            caseRows.set(next);
+                            props.onUpdateStep((s) => ({ ...s, cases: rowsToCases(next, true) }));
+                          }}
+                        />
+                      </View>
+                      <Text style={{ fontSize: 13, color: colors.faint }}>→</Text>
+                      <View style={{ flex: 1, minWidth: 112 }}>
+                        <SelectField
+                          size="sm"
+                          value={row().target || null}
+                          items={branchTargetOptions()}
+                          searchable={branchTargetOptions().length > 5}
+                          placeholder={L("Target step", "选择目标步骤")}
+                          onChange={(val) => {
+                            if (!val) return;
+                            const next = caseRows().map((r) =>
+                              r.rowId === row().rowId ? { ...r, target: val } : r,
+                            );
+                            caseRows.set(next);
+                            props.onUpdateStep((s) => ({ ...s, cases: rowsToCases(next, true) }));
+                          }}
+                        />
+                      </View>
+                      <Text style={{ fontSize: 12, color: colors.faint }}>
+                        {L("Then", "然后")}
+                      </Text>
+                      <View style={{ flex: 1, minWidth: 126 }}>
+                        <SelectField
+                          size="sm"
+                          testID={`wf-branch-then-${rowIdx()}`}
+                          value={tail().value === "__fallthrough__" ? null : tail().value}
+                          items={branchThenOptions()}
+                          disabled={!tail().editable}
+                          placeholder={L("Then… (required)", "后续动作（必选）")}
+                          onChange={(choice) => {
+                            const tid = tail().tailStepId;
+                            if (!choice || !tid) return;
+                            props.onUpdateDoc((prev) => ({
+                              ...prev,
+                              steps: applyBranchThen(prev.steps, tid, choice),
+                            }));
+                          }}
+                        />
+                      </View>
+                      <IconButton
+                        icon="trash"
+                        size="sm"
+                        label={L("Remove case", "删除分支")}
+                        onPress={() => {
+                          const next = caseRows().filter((r) => r.rowId !== row().rowId);
+                          caseRows.set(next);
+                          props.onUpdateStep((s) => ({ ...s, cases: rowsToCases(next, true) }));
+                        }}
+                      />
+                    </View>
+                    <If
+                      when={Boolean(
+                        tail().tailStepId && (sharedCounts()[tail().tailStepId!] ?? 0) >= 2,
                       )}
-                      onChange={(val) => {
-                        const next = caseRows().map((r) =>
-                          r.rowId === row().rowId ? { ...r, key: val } : r,
-                        );
-                        caseRows.set(next);
-                        props.onUpdateStep((s) => ({ ...s, cases: rowsToCases(next, true) }));
-                      }}
-                    />
+                    >
+                      <Text style={{ fontSize: 11.5, color: colors.muted, paddingLeft: 4 }}>
+                        {L(
+                          `Shared tail \`${tail().tailStepId}\`: changing "Then" updates every case ending at this step.`,
+                          `多个分支共用尾节点 \`${tail().tailStepId}\`：修改「然后」会同步更新所有到达该步骤的分支。`,
+                        )}
+                      </Text>
+                    </If>
                   </View>
-                  <Text style={{ fontSize: 13, color: colors.faint }}>→</Text>
-                  <View style={{ flex: 1, minWidth: 120 }}>
-                    <SelectField
-                      size="sm"
-                      value={row().target || null}
-                      items={branchTargetOptions()}
-                      searchable={branchTargetOptions().length > 5}
-                      placeholder={L("Target step", "选择目标步骤")}
-                      onChange={(val) => {
-                        if (!val) return;
-                        const next = caseRows().map((r) =>
-                          r.rowId === row().rowId ? { ...r, target: val } : r,
-                        );
-                        caseRows.set(next);
-                        props.onUpdateStep((s) => ({ ...s, cases: rowsToCases(next, true) }));
-                      }}
-                    />
-                  </View>
-                  <IconButton
-                    icon="trash"
-                    size="sm"
-                    label={L("Remove case", "删除分支")}
-                    onPress={() => {
-                      const next = caseRows().filter((r) => r.rowId !== row().rowId);
-                      caseRows.set(next);
-                      props.onUpdateStep((s) => ({ ...s, cases: rowsToCases(next, true) }));
-                    }}
-                  />
-                </View>
-              )}
+                );
+              }}
             </Each>
           </View>
         </View>
+      </If>
+
+      {/* Action Steps Advanced Tier */}
+      <If when={props.step.type !== "branch" && props.step.type !== "end"}>
+        <AdvancedSection
+          testID="wf-step-advanced"
+          configuredCount={countStepAdvancedConfig(props.step)}
+          resetKey={`${props.doc.name}:${props.step.id}`}
+        >
+          <View style={{ gap: 14 }}>
+            {/* LLM-specific Advanced */}
+            <If when={props.step.type === "llm"}>
+              <View style={{ gap: 14 }}>
+                <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
+                  <View style={{ flex: 2, minWidth: 200 }}>
+                    <Field label={L("Model override", "步骤模型覆盖")}>
+                      <SelectField
+                        testID="wf-step-model-select"
+                        value={props.step.model || "__default__"}
+                        items={stepModelOptions()}
+                        onChange={(val) =>
+                          props.onUpdateStep((s) => ({
+                            ...s,
+                            model: !val || val === "__default__" ? undefined : val,
+                          }))
+                        }
+                      />
+                    </Field>
+                  </View>
+                  <View style={{ flex: 1, minWidth: 110 }}>
+                    <Field label={L("Temperature", "温度（可选）")}>
+                      <Input
+                        value={tempDraft()}
+                        placeholder={L("Default", "默认")}
+                        onChange={(val) => {
+                          tempDraft.set(val);
+                          const trimmed = val.trim();
+                          if (!trimmed) {
+                            props.onUpdateStep((s) => ({ ...s, temperature: undefined }));
+                            return;
+                          }
+                          const num = Number(trimmed);
+                          if (Number.isFinite(num) && num >= 0 && num <= 2) {
+                            props.onUpdateStep((s) => ({ ...s, temperature: num }));
+                          }
+                        }}
+                      />
+                    </Field>
+                  </View>
+                </View>
+
+                <Field
+                  label={L("Allowed tools (whitelist)", "允许调用的工具（白名单）")}
+                  description={L(
+                    "Click pills to allow this LLM step to invoke specific tools, or toggle `<mcp>.*` for an entire MCP server.",
+                    "点击切换工具白名单；支持对整个 MCP 服务一键开启 `<mcp>.*` 通配权限。",
+                  )}
+                >
+                  <If
+                    when={props.tools.length > 0}
+                    else={
+                      <Text style={{ fontSize: 12.5, color: colors.faint }}>
+                        {L("No tools registered in this workspace.", "当前工作区尚未配置工具。")}
+                      </Text>
+                    }
+                  >
+                    <View style={{ gap: 10 }}>
+                      <If when={(props.step.tools ?? []).includes("*")}>
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                          <View
+                            role="button"
+                            testID="wf-tool-wildcard-all"
+                            accessibilityLabel="*"
+                            accessibilityState={{ checked: true }}
+                            onPress={() =>
+                              props.onUpdateStep((s) => ({
+                                ...s,
+                                tools: (s.tools ?? []).filter((t) => t !== "*"),
+                              }))
+                            }
+                            hoverStyle={{ backgroundColor: tints.info }}
+                            activeStyle={{ transform: [{ scale: press.control }] }}
+                            style={{
+                              height: 28,
+                              paddingHorizontal: 10,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 5,
+                              borderRadius: corner.control,
+                              borderCurve: "continuous",
+                              borderWidth: 1,
+                              borderColor: alpha(colors.info, 0.5),
+                              backgroundColor: tints.info,
+                            }}
+                          >
+                            <Icon name="check" size={12} tint={colors.info} />
+                            <Text
+                              style={{
+                                fontFamily: mono,
+                                fontSize: 12,
+                                fontWeight: "600",
+                                color: colors.info,
+                              }}
+                            >
+                              {L("All tools (*)", "全部工具 (*)")}
+                            </Text>
+                          </View>
+                        </View>
+                      </If>
+
+                      <If when={localAllowedTools().length > 0}>
+                        <View style={{ gap: 6 }}>
+                          <If when={mcpAllowedToolGroups().length > 0}>
+                            <Text style={{ fontSize: 11.5, fontWeight: "500", color: colors.muted }}>
+                              {L("Local tools", "本地工具")}
+                            </Text>
+                          </If>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                            <Each of={localAllowedTools()} key={(t) => t.name}>
+                              {(tool) => renderAllowedToolPill(tool, null, () => [], () => tool().name)}
+                            </Each>
+                          </View>
+                        </View>
+                      </If>
+
+                      <Each of={mcpAllowedToolGroups()} key={(g) => g.server}>
+                        {(group) => {
+                          const serverNames = () => group().tools.map((t) => t.name);
+                          const hasWildcard = () =>
+                            (props.step.tools ?? []).includes(`${group().server}.*`);
+                          const selectedCount = () =>
+                            group().tools.filter((t) =>
+                              isToolAllowedByWhitelist(props.step.tools, t.name, group().server),
+                            ).length;
+                          return (
+                            <View
+                              style={{
+                                padding: 8,
+                                gap: 8,
+                                borderRadius: corner.control,
+                                borderCurve: "continuous",
+                                borderWidth: 1,
+                                borderColor: hasWildcard() ? alpha(colors.info, 0.4) : cardEdge(),
+                                backgroundColor: alpha(colors.text, 0.02),
+                              }}
+                            >
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                  <Badge size="sm" variant="neutral" label="MCP" />
+                                  <Text
+                                    style={{
+                                      fontFamily: mono,
+                                      fontSize: 12.5,
+                                      fontWeight: "600",
+                                      color: colors.text,
+                                    }}
+                                  >
+                                    {group().server}
+                                  </Text>
+                                  <Text
+                                    style={{
+                                      fontSize: 11.5,
+                                      fontVariant: ["tabular-nums"],
+                                      color: colors.faint,
+                                    }}
+                                  >
+                                    {`${selectedCount()}/${group().tools.length}`}
+                                  </Text>
+                                </View>
+                                <View
+                                  role="button"
+                                  testID={`wf-mcp-wildcard-${group().server}`}
+                                  accessibilityLabel={`${group().server}.*`}
+                                  accessibilityState={{ checked: hasWildcard() }}
+                                  onPress={() => toggleMcpWildcard(group().server, serverNames())}
+                                  hoverStyle={{
+                                    backgroundColor: hasWildcard()
+                                      ? tints.info
+                                      : alpha(colors.text, fill.ghostHover),
+                                  }}
+                                  activeStyle={{ transform: [{ scale: press.control }] }}
+                                  style={{
+                                    height: 24,
+                                    paddingHorizontal: 9,
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    borderRadius: corner.badge,
+                                    borderCurve: "continuous",
+                                    borderWidth: 1,
+                                    borderColor: hasWildcard()
+                                      ? alpha(colors.info, 0.55)
+                                      : colors.border,
+                                    backgroundColor: hasWildcard() ? tints.info : colors.surface,
+                                    transitionProperty: "background-color, border-color, transform",
+                                    transitionDuration: duration.quick,
+                                  }}
+                                >
+                                  <If when={hasWildcard()}>
+                                    <Icon name="check" size={11} tint={colors.info} />
+                                  </If>
+                                  <Text
+                                    style={{
+                                      fontFamily: mono,
+                                      fontSize: 11.5,
+                                      fontWeight: hasWildcard() ? "600" : "500",
+                                      color: hasWildcard() ? colors.info : colors.muted,
+                                    }}
+                                  >
+                                    {hasWildcard()
+                                      ? L(`${group().server}.* (All)`, `${group().server}.*（全部）`)
+                                      : L(`Allow all (${group().server}.*)`, `允许全部 (${group().server}.*)`)}
+                                  </Text>
+                                </View>
+                              </View>
+
+                              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                                <Each of={group().tools} key={(t) => t.name}>
+                                  {(tool) =>
+                                    renderAllowedToolPill(tool, group().server, serverNames, () => {
+                                      const prefix = `${group().server}.`;
+                                      const fullName = tool().name;
+                                      return fullName.startsWith(prefix)
+                                        ? fullName.slice(prefix.length)
+                                        : fullName;
+                                    })
+                                  }
+                                </Each>
+                              </View>
+                            </View>
+                          );
+                        }}
+                      </Each>
+                    </View>
+                  </If>
+                </Field>
+              </View>
+            </If>
+
+            {/* Tool-specific Advanced: Case Map dispatch */}
+            <If when={props.step.type === "tool"}>
+              <View style={{ gap: 10 }}>
+                <Field label={L("Dispatch mode", "调度模式")}>
+                  <Segmented
+                    size="small"
+                    fill
+                    value={
+                      props.step.on || Object.keys(props.step.cases ?? {}).length > 0
+                        ? "dynamic"
+                        : "static"
+                    }
+                    options={[
+                      { value: "static", label: L("Single tool", "指定单个工具") },
+                      { value: "dynamic", label: L("Case Map (on/cases)", "按表达式动态映射") },
+                    ]}
+                    onChange={(mode) => {
+                      if (mode === "static") {
+                        caseRows.set([]);
+                        props.onUpdateStep((s) => ({
+                          ...s,
+                          tool: s.tool ?? toolOptions()[0]?.value ?? "",
+                          on: undefined,
+                          cases: undefined,
+                        }));
+                      } else {
+                        const fallbackTool = props.step.tool || toolOptions()[0]?.value || "";
+                        const nextCases =
+                          caseRows().length > 0
+                            ? caseRows()
+                            : [
+                                {
+                                  rowId: createCaseRowId(),
+                                  key: "default",
+                                  target: fallbackTool,
+                                },
+                              ];
+                        caseRows.set(nextCases);
+                        props.onUpdateStep((s) => ({
+                          ...s,
+                          tool: undefined,
+                          on: s.on || "{{input.channel}}",
+                          cases: rowsToCases(nextCases),
+                        }));
+                      }
+                    }}
+                  />
+                </Field>
+
+                <If when={Boolean(props.step.on || Object.keys(props.step.cases ?? {}).length > 0)}>
+                  <View style={{ gap: 10 }}>
+                    <Field label={L("Dispatch expression (on)", "映射表达式 (on)")}>
+                      <Input
+                        testID="wf-tool-case-on-input"
+                        value={props.step.on ?? ""}
+                        placeholder="{{input.channel}}"
+                        onChange={(val) => props.onUpdateStep((s) => ({ ...s, on: val }))}
+                      />
+                    </Field>
+                    <View style={{ gap: 8 }}>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                        }}
+                      >
+                        <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
+                          {L("Tool routes (value → tool)", "工具映射 (匹配值 → 工具名称)")}
+                        </Text>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          icon="plus"
+                          label={L("Add route", "添加映射")}
+                          onPress={() => {
+                            const next = [
+                              ...caseRows(),
+                              {
+                                rowId: createCaseRowId(),
+                                key: `case_${caseRows().length + 1}`,
+                                target: toolOptions()[0]?.value ?? "",
+                              },
+                            ];
+                            caseRows.set(next);
+                            props.onUpdateStep((s) => ({
+                              ...s,
+                              cases: rowsToCases(next),
+                            }));
+                          }}
+                        />
+                      </View>
+                      <Each of={caseRows()} key={(r) => String(r.rowId)}>
+                        {(row) => (
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                            <View style={{ flex: 1, minWidth: 90 }}>
+                              <Input
+                                value={row().key}
+                                placeholder="default"
+                                onChange={(val) => {
+                                  const next = caseRows().map((r) =>
+                                    r.rowId === row().rowId ? { ...r, key: val } : r,
+                                  );
+                                  caseRows.set(next);
+                                  props.onUpdateStep((s) => ({
+                                    ...s,
+                                    cases: rowsToCases(next),
+                                  }));
+                                }}
+                              />
+                            </View>
+                            <Text style={{ fontSize: 13, color: colors.faint }}>⇒</Text>
+                            <View style={{ flex: 1, minWidth: 120 }}>
+                              <SelectField
+                                value={row().target || null}
+                                items={toolOptions()}
+                                searchable={toolOptions().length > 5}
+                                placeholder={L("Select tool", "选择工具")}
+                                onChange={(val) => {
+                                  if (!val) return;
+                                  const next = caseRows().map((r) =>
+                                    r.rowId === row().rowId ? { ...r, target: val } : r,
+                                  );
+                                  caseRows.set(next);
+                                  props.onUpdateStep((s) => ({
+                                    ...s,
+                                    cases: rowsToCases(next),
+                                  }));
+                                }}
+                              />
+                            </View>
+                            <IconButton
+                              icon="trash"
+                              size="sm"
+                              label={L("Remove route", "删除映射")}
+                              onPress={() => {
+                                const next = caseRows().filter((r) => r.rowId !== row().rowId);
+                                caseRows.set(next);
+                                props.onUpdateStep((s) => ({
+                                  ...s,
+                                  cases: rowsToCases(next),
+                                }));
+                              }}
+                            />
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  </View>
+                </If>
+              </View>
+            </If>
+
+            {/* Sub-workflow-specific Advanced: Case Map dispatch */}
+            <If when={props.step.type === "workflow"}>
+              <View style={{ gap: 10 }}>
+                <Field label={L("Dispatch mode", "调度模式")}>
+                  <Segmented
+                    size="small"
+                    fill
+                    value={
+                      props.step.on || Object.keys(props.step.cases ?? {}).length > 0
+                        ? "dynamic"
+                        : "static"
+                    }
+                    options={[
+                      { value: "static", label: L("Single target", "指定单个子工作流") },
+                      { value: "dynamic", label: L("Case Map (on/cases)", "按表达式动态路由") },
+                    ]}
+                    onChange={(mode) => {
+                      if (mode === "static") {
+                        caseRows.set([]);
+                        props.onUpdateStep((s) => ({
+                          ...s,
+                          workflow:
+                            s.workflow ?? workspaceWorkflowOptions()[0]?.value ?? "sub_workflow",
+                          on: undefined,
+                          cases: undefined,
+                        }));
+                      } else {
+                        const fallbackWf = workspaceWorkflowOptions()[0]?.value ?? "sub_workflow";
+                        const nextCases =
+                          caseRows().length > 0
+                            ? caseRows()
+                            : [
+                                {
+                                  rowId: createCaseRowId(),
+                                  key: "default",
+                                  target: fallbackWf,
+                                },
+                              ];
+                        caseRows.set(nextCases);
+                        props.onUpdateStep((s) => ({
+                          ...s,
+                          workflow: undefined,
+                          on: s.on || "{{input.intent}}",
+                          cases: rowsToCases(nextCases),
+                        }));
+                      }
+                    }}
+                  />
+                </Field>
+
+                <If when={Boolean(props.step.on || Object.keys(props.step.cases ?? {}).length > 0)}>
+                  <View style={{ gap: 10 }}>
+                    <Field label={L("Dispatch expression (on)", "路由表达式 (on)")}>
+                      <Input
+                        value={props.step.on ?? ""}
+                        placeholder="{{steps.classify_intent.output.intent}}"
+                        onChange={(val) => props.onUpdateStep((s) => ({ ...s, on: val }))}
+                      />
+                    </Field>
+                    <View style={{ gap: 8 }}>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                        }}
+                      >
+                        <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
+                          {L(
+                            "Workflow routes (value → workflow)",
+                            "子工作流映射 (匹配值 → 工作流名称)",
+                          )}
+                        </Text>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          icon="plus"
+                          label={L("Add route", "添加映射")}
+                          onPress={() => {
+                            const next = [
+                              ...caseRows(),
+                              {
+                                rowId: createCaseRowId(),
+                                key: `intent_${caseRows().length + 1}`,
+                                target: workspaceWorkflowOptions()[0]?.value ?? "",
+                              },
+                            ];
+                            caseRows.set(next);
+                            props.onUpdateStep((s) => ({
+                              ...s,
+                              cases: rowsToCases(next),
+                            }));
+                          }}
+                        />
+                      </View>
+                      <Each of={caseRows()} key={(r) => String(r.rowId)}>
+                        {(row) => (
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                            <View style={{ flex: 1, minWidth: 90 }}>
+                              <Input
+                                value={row().key}
+                                placeholder="default"
+                                onChange={(val) => {
+                                  const next = caseRows().map((r) =>
+                                    r.rowId === row().rowId ? { ...r, key: val } : r,
+                                  );
+                                  caseRows.set(next);
+                                  props.onUpdateStep((s) => ({
+                                    ...s,
+                                    cases: rowsToCases(next),
+                                  }));
+                                }}
+                              />
+                            </View>
+                            <Text style={{ fontSize: 13, color: colors.faint }}>⇒</Text>
+                            <View style={{ flex: 1, minWidth: 120 }}>
+                              <Input
+                                value={row().target}
+                                placeholder="target_workflow"
+                                onChange={(val) => {
+                                  const next = caseRows().map((r) =>
+                                    r.rowId === row().rowId ? { ...r, target: val } : r,
+                                  );
+                                  caseRows.set(next);
+                                  props.onUpdateStep((s) => ({
+                                    ...s,
+                                    cases: rowsToCases(next),
+                                  }));
+                                }}
+                              />
+                            </View>
+                            <IconButton
+                              icon="trash"
+                              size="sm"
+                              label={L("Remove route", "删除映射")}
+                              onPress={() => {
+                                const next = caseRows().filter((r) => r.rowId !== row().rowId);
+                                caseRows.set(next);
+                                props.onUpdateStep((s) => ({
+                                  ...s,
+                                  cases: rowsToCases(next),
+                                }));
+                              }}
+                            />
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  </View>
+                </If>
+              </View>
+            </If>
+
+            {/* Action Modifiers: Fan-out, item_var, Checkpoint */}
+            <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
+              <View style={{ flex: 1, minWidth: 160 }}>
+                <Field label={L("Fan-out array (foreach)", "批量遍历列表 (foreach)")}>
+                  <Input
+                    testID="wf-step-foreach-input"
+                    value={props.step.foreach ?? ""}
+                    placeholder="{{steps.extract.output.items}}"
+                    onChange={(val) =>
+                      props.onUpdateStep((s) => ({
+                        ...s,
+                        foreach: val.trim() ? val : undefined,
+                      }))
+                    }
+                  />
+                </Field>
+              </View>
+              <View style={{ flex: 1, minWidth: 110 }}>
+                <Field label={L("Item variable (item_var)", "迭代变量名")}>
+                  <Input
+                    testID="wf-step-item-var-input"
+                    value={props.step.item_var ?? ""}
+                    placeholder="item"
+                    onChange={(val) =>
+                      props.onUpdateStep((s) => ({
+                        ...s,
+                        item_var: val.trim() && val.trim() !== "item" ? val.trim() : undefined,
+                      }))
+                    }
+                  />
+                </Field>
+              </View>
+              <View style={{ flex: 1, minWidth: 160 }}>
+                <Field label={L("Checkpoint key (dedup)", "去重键 (checkpoint_key)")}>
+                  <Input
+                    testID="wf-step-checkpoint-input"
+                    value={props.step.checkpoint_key ?? ""}
+                    placeholder="{{item.dedup_key}}"
+                    onChange={(val) =>
+                      props.onUpdateStep((s) => ({
+                        ...s,
+                        checkpoint_key: val.trim() ? val : undefined,
+                      }))
+                    }
+                  />
+                </Field>
+              </View>
+            </View>
+
+            {/* Resilience: timeout, retry, on_error */}
+            <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
+              <View style={{ flex: 1, minWidth: 130 }}>
+                <Field label={L("Attempt timeout", "单次超时 (timeout)")}>
+                  <Input
+                    testID="wf-step-timeout-input"
+                    value={props.step.timeout ?? ""}
+                    placeholder="e.g. 500ms, 15s"
+                    onChange={(val) =>
+                      props.onUpdateStep((s) => ({
+                        ...s,
+                        timeout: val.trim() ? val : undefined,
+                      }))
+                    }
+                  />
+                </Field>
+              </View>
+              <View style={{ flex: 1, minWidth: 110 }}>
+                <Field label={L("Retry attempts", "重试总次数 (1..10)")}>
+                  <Input
+                    testID="wf-step-retry-attempts-input"
+                    value={retryMaxDraft()}
+                    placeholder="1 (none)"
+                    onChange={(val) => {
+                      retryMaxDraft.set(val);
+                      const trimmed = val.trim();
+                      if (!trimmed) {
+                        props.onUpdateStep((s) => ({ ...s, retry: undefined }));
+                        return;
+                      }
+                      const n = Number.parseInt(trimmed, 10);
+                      if (Number.isFinite(n) && n >= 1 && n <= 10) {
+                        const backoff = retryBackoffDraft().trim() || "1s";
+                        props.onUpdateStep((s) => ({
+                          ...s,
+                          retry: backoff === "1s" ? n : { max_attempts: n, backoff },
+                        }));
+                      }
+                    }}
+                  />
+                </Field>
+              </View>
+              <If when={Boolean(retryMaxDraft().trim())}>
+                <View style={{ flex: 1, minWidth: 110 }}>
+                  <Field label={L("Retry backoff", "重试退避 (backoff)")}>
+                    <Input
+                      testID="wf-step-retry-backoff-input"
+                      value={retryBackoffDraft()}
+                      placeholder="1s"
+                      onChange={(val) => {
+                        retryBackoffDraft.set(val);
+                        const n = Number.parseInt(retryMaxDraft().trim(), 10);
+                        if (!Number.isFinite(n) || n < 1 || n > 10) return;
+                        const backoff = val.trim() || "1s";
+                        props.onUpdateStep((s) => ({
+                          ...s,
+                          retry: backoff === "1s" ? n : { max_attempts: n, backoff },
+                        }));
+                      }}
+                    />
+                  </Field>
+                </View>
+              </If>
+              <View style={{ flex: 1, minWidth: 160 }}>
+                <Field label={L("On error fallback (on_error)", "异常跳转 (on_error)")}>
+                  <SelectField
+                    testID="wf-step-on-error-select"
+                    value={props.step.on_error ?? "__none__"}
+                    items={onLimitOptions()}
+                    searchable={onLimitOptions().length > 5}
+                    onChange={(val) =>
+                      props.onUpdateStep((s) => ({
+                        ...s,
+                        on_error: !val || val === "__none__" ? undefined : val,
+                      }))
+                    }
+                  />
+                </Field>
+              </View>
+            </View>
+
+            {/* Shared Flow Controls: next, append_context, terminal, max_visits */}
+            <Field label={L("Next step", "下一步跳转 (next)")}>
+              <SelectField
+                value={props.step.next ?? "__auto__"}
+                items={nextStepOptions()}
+                searchable={nextStepOptions().length > 5}
+                onChange={(val) =>
+                  props.onUpdateStep((s) => ({
+                    ...s,
+                    next: !val || val === "__auto__" ? undefined : val,
+                  }))
+                }
+              />
+            </Field>
+
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 20, flexWrap: "wrap" }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Switch
+                  testID="wf-step-append-context-switch"
+                  checked={Boolean(props.step.append_context)}
+                  label={L("Append to {{context}}", "追加到 {{context}}")}
+                  onChange={(checked) => props.onUpdateStep((s) => ({ ...s, append_context: checked }))}
+                />
+                <Text style={{ fontSize: 13, color: colors.text }}>
+                  {L("Append output to Evidence Log", "输出追加到 {{context}}")}
+                </Text>
+              </View>
+
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Switch
+                  testID="wf-step-terminal-switch"
+                  checked={Boolean(props.step.terminal)}
+                  label={L("Terminal step", "终止步骤")}
+                  onChange={(checked) => props.onUpdateStep((s) => ({ ...s, terminal: checked }))}
+                />
+                <Text style={{ fontSize: 13, color: colors.text }}>
+                  {L("Terminal step (end workflow)", "终止步骤（结束工作流）")}
+                </Text>
+              </View>
+            </View>
+
+            <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
+              <View style={{ flex: 1, minWidth: 160 }}>
+                <Field
+                  label={L("Loop Budget (max_visits)", "循环上限 (max_visits)")}
+                  description={L("Leave blank for unlimited", "留空则受全局 max_workflow_steps 限制")}
+                >
+                  <Input
+                    testID="wf-step-max-visits-input"
+                    value={maxVisitsDraft()}
+                    placeholder={L("e.g. 3", "例如 3")}
+                    onChange={(val) => {
+                      maxVisitsDraft.set(val);
+                      const trimmed = val.trim();
+                      if (!trimmed) {
+                        props.onUpdateStep((s) => ({
+                          ...s,
+                          max_visits: undefined,
+                          on_limit: undefined,
+                        }));
+                        return;
+                      }
+                      const n = Number.parseInt(trimmed, 10);
+                      if (Number.isFinite(n) && n >= 1) {
+                        props.onUpdateStep((s) => ({ ...s, max_visits: n }));
+                      }
+                    }}
+                  />
+                </Field>
+              </View>
+              <If when={typeof props.step.max_visits === "number"}>
+                <View style={{ flex: 1, minWidth: 180 }}>
+                  <Field
+                    label={L("On limit fallback (on_limit)", "超限兜底跳转 (on_limit)")}
+                    description={L("Step jumped to when budget exhausted", "达到轮次上限后优雅跳转的目标步骤")}
+                  >
+                    <SelectField
+                      testID="wf-step-on-limit-select"
+                      value={props.step.on_limit ?? "__none__"}
+                      items={onLimitOptions()}
+                      searchable={onLimitOptions().length > 5}
+                      onChange={(val) =>
+                        props.onUpdateStep((s) => ({
+                          ...s,
+                          on_limit: !val || val === "__none__" ? undefined : val,
+                        }))
+                      }
+                    />
+                  </Field>
+                </View>
+              </If>
+            </View>
+
+            {/* Shared State Writes (set_state) */}
+            <View style={{ gap: 8 }}>
+              <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
+                {L("State updates (set_state)", "写入共享状态 (set_state)")}
+              </Text>
+              <Each of={Object.entries(props.step.set_state ?? {})} key={([k]) => k}>
+                {(pair) => (
+                  <Field label={pair()[0]}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Input
+                          value={(() => {
+                            const raw = pair()[1];
+                            return typeof raw === "string" ? raw : JSON.stringify(raw ?? "");
+                          })()}
+                          onChange={(val) =>
+                            props.onUpdateStep((s) => ({
+                              ...s,
+                              set_state: { ...(s.set_state ?? {}), [pair()[0]]: val },
+                            }))
+                          }
+                        />
+                      </View>
+                      <IconButton
+                        icon="trash"
+                        size="sm"
+                        label={L("Remove state key", "删除状态字段")}
+                        onPress={() =>
+                          props.onUpdateStep((s) => {
+                            const nextState = { ...(s.set_state ?? {}) };
+                            delete nextState[pair()[0]];
+                            return {
+                              ...s,
+                              set_state: Object.keys(nextState).length > 0 ? nextState : undefined,
+                            };
+                          })
+                        }
+                      />
+                    </View>
+                  </Field>
+                )}
+              </Each>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Input
+                    value={newSetStateKey()}
+                    placeholder={L("Add state key (e.g. summary)…", "添加状态键名（如 summary）…")}
+                    onChange={(val) => newSetStateKey.set(val)}
+                    onSubmit={() => {
+                      const k = newSetStateKey().trim();
+                      if (!k) return;
+                      const sid = props.step.id;
+                      props.onUpdateStep((s) => ({
+                        ...s,
+                        set_state: { ...(s.set_state ?? {}), [k]: `{{steps.${sid}.output}}` },
+                      }));
+                      newSetStateKey.set("");
+                    }}
+                  />
+                </View>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  icon="plus"
+                  label={L("Add state", "添加")}
+                  onPress={() => {
+                    const k = newSetStateKey().trim();
+                    if (!k) return;
+                    const sid = props.step.id;
+                    props.onUpdateStep((s) => ({
+                      ...s,
+                      set_state: { ...(s.set_state ?? {}), [k]: `{{steps.${sid}.output}}` },
+                    }));
+                    newSetStateKey.set("");
+                  }}
+                />
+              </View>
+            </View>
+          </View>
+        </AdvancedSection>
       </If>
     </View>
   );

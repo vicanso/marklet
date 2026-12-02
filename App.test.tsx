@@ -11,6 +11,12 @@ import {
   toggleMcpWildcardInWhitelist,
   toggleToolInWhitelist,
 } from "./src/components/WorkflowVisualBuilder";
+import {
+  applyBranchThen,
+  countStepAdvancedConfig,
+  inferClientToolParameters,
+  resolveBranchCaseTail,
+} from "./src/components/workflow-builder/helpers";
 import { createDefaultStep } from "./src/lib/workflowTemplates";
 import {
   convertToMultiStep,
@@ -726,7 +732,8 @@ test(
     await app.type("id:tool-name-input", "check_trigger_ts");
     await app.press("id:tool-ts-source-code");
 
-    await app.press("id:tool-editor-tab-params");
+    await app.waitFor("id:tool-advanced-section", { timeout: 10_000 });
+    await app.press("id:tool-advanced-section");
     await app.waitFor("id:tool-param-mode-json", { timeout: 10_000 });
     await app.press("id:tool-param-mode-json");
     await app.waitFor("id:tool-schema-json-input", { timeout: 10_000 });
@@ -767,8 +774,7 @@ test(
     await app.waitFor("id:edit-tool-check_trigger_ts", { timeout: 10_000 });
 
     await app.press("id:edit-tool-check_trigger_ts");
-    await app.waitFor("id:tool-editor-tab-params", { timeout: 10_000 });
-    await app.press("id:tool-editor-tab-params");
+    await app.waitFor("id:tool-advanced-section", { timeout: 10_000 });
     await app.waitFor("id:tool-param-name-0", { timeout: 10_000 });
     await app.waitFor("id:tool-param-item-type-1", { timeout: 10_000 });
 
@@ -1323,6 +1329,156 @@ test(
     await app.waitFor("id:wf-step-node-main", { timeout: 10_000 });
     await app.waitUntil(
       () => app.texts().some((t) => t === "valid" || t === "通过"),
+      { timeout: 10_000 },
+    );
+  },
+  45_000,
+);
+
+test("progressive disclosure helpers count advanced fields, infer params, and resolve branch tails", () => {
+  expect(
+    countStepAdvancedConfig({
+      id: "draft",
+      type: "llm",
+      retry: 2,
+    }),
+  ).toBe(1);
+  expect(
+    countStepAdvancedConfig({
+      id: "clean",
+      type: "llm",
+    }),
+  ).toBe(0);
+
+  const steps = [
+    { id: "classify", type: "branch" as const, on: "{{input.kind}}", cases: { a: "handle_a", b: "handle_b" } },
+    { id: "handle_a", type: "llm" as const },
+    { id: "handle_b", type: "llm" as const, terminal: true },
+    { id: "done", type: "llm" as const, terminal: true },
+  ];
+  expect(resolveBranchCaseTail(steps, "handle_a")).toEqual({
+    tailStepId: "handle_a",
+    value: "__fallthrough__",
+    editable: true,
+  });
+
+  const ended = applyBranchThen(steps, "handle_a", "__end__");
+  expect(ended.find((s) => s.id === "handle_a")?.terminal).toBe(true);
+  expect(ended.find((s) => s.id === "handle_a")?.next).toBeUndefined();
+
+  const continued = applyBranchThen(steps, "handle_a", "done");
+  expect(continued.find((s) => s.id === "handle_a")?.terminal).toBe(false);
+  expect(continued.find((s) => s.id === "handle_a")?.next).toBe("done");
+
+  const inferred = inferClientToolParameters({
+    toolType: "bash",
+    argsLines: ["--id", "{{id}}", "{{tag?}}"],
+    url: "",
+    headersText: "",
+    bodyText: "",
+  });
+  expect(inferred).toEqual({
+    type: "object",
+    properties: { id: { type: "string" }, tag: { type: "string" } },
+    required: ["id"],
+    additionalProperties: false,
+  });
+});
+
+test(
+  "discloses step advanced settings progressively, edits branch Then tail, and quick-fixes fallthrough",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+    await app.press("id:workflow-item-after_sale_qa");
+    await app.waitFor("id:wf-view-editor", { timeout: 10_000 });
+    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+
+    const yamlWithBranchAndRetry = [
+      "---",
+      "name: after_sale_qa",
+      "description: Branch Then and Progressive Disclosure test",
+      "model: mock-smart",
+      'steps: [{"id":"prep","type":"llm"},{"id":"classify","type":"branch","on":"{{input.kind}}","cases":{"a":"handle_a","b":"handle_b"}},{"id":"handle_a","type":"llm","retry":2},{"id":"handle_b","type":"llm","terminal":true},{"id":"done","type":"llm","terminal":true}]',
+      "---",
+      "",
+      "## prep",
+      "Prepare {{input.kind}}.",
+      "",
+      "## handle_a",
+      "Handle A.",
+      "",
+      "## handle_b",
+      "Handle B.",
+      "",
+      "## done",
+      "Finalize.",
+      "",
+    ].join("\n");
+
+    await app.clear("id:wf-markdown-editor");
+    await app.type("id:wf-markdown-editor", yamlWithBranchAndRetry);
+
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-diag-set-terminal-btn", { timeout: 10_000 });
+
+    // 1. All-default step (`prep`) starts with Advanced collapsed
+    await app.waitFor("id:wf-step-node-prep", { timeout: 10_000 });
+    await app.press("id:wf-step-node-prep");
+    await app.waitFor("id:wf-step-advanced", { timeout: 10_000 });
+    expect(app.shows("id:wf-step-model-select")).toBe(false);
+
+    // 2. Step with non-default `retry: 2` (`handle_a`) auto-expands Advanced showing `1 configured`
+    await app.press("id:wf-step-node-handle_a");
+    await app.waitFor("id:wf-step-retry-attempts-input", { timeout: 10_000 });
+    expect(
+      app.texts().some((t) => t.includes("1 configured") || t.includes("已配置 1 项")),
+    ).toBe(true);
+
+    // Manual collapse persists while staying on `handle_a`
+    await app.press("id:wf-step-advanced");
+    await app.waitUntil(() => !app.shows("id:wf-step-retry-attempts-input"), { timeout: 10_000 });
+
+    // 3. Diagnostic quick fix sets terminal on `handle_a` and clears fallthrough banner
+    await app.press("id:wf-diag-set-terminal-btn");
+    await app.waitUntil(() => !app.shows("id:wf-diag-set-terminal-btn"), { timeout: 10_000 });
+
+    // 4. Branch `"Then"` selector reads `End run` on `handle_a`, then switches to `Continue to done` and back to `End run`
+    await app.press("id:wf-step-node-classify");
+    await app.waitFor("id:wf-branch-then-0", { timeout: 10_000 });
+    await app.press("id:wf-branch-then-0");
+    await app.waitFor("id:wf-branch-then-0-opt-done", { timeout: 10_000 });
+    await app.press("id:wf-branch-then-0-opt-done");
+
+    // Verify Markdown reflects `next: done` on `handle_a`
+    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    await app.waitUntil(
+      () => (app.value("id:wf-markdown-editor") ?? "").includes("next: done"),
+      { timeout: 10_000 },
+    );
+
+    // Now switch `"Then"` on `handle_a` back to `"End run"`
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-step-node-classify", { timeout: 10_000 });
+    await app.press("id:wf-step-node-classify");
+    await app.waitFor("id:wf-branch-then-0", { timeout: 10_000 });
+    await app.press("id:wf-branch-then-0");
+    await app.waitFor("id:wf-branch-then-0-opt-__end__", { timeout: 10_000 });
+    await app.press("id:wf-branch-then-0-opt-__end__");
+
+    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    await app.waitUntil(
+      () => (app.value("id:wf-markdown-editor") ?? "").includes("terminal: true"),
       { timeout: 10_000 },
     );
   },

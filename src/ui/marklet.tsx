@@ -1,4 +1,4 @@
-import { cleanup, createMotion, effect, keymap, Overlay, signal, Text, token, View, type JSX, type ViewRef, type ViewStyle } from "nsh";
+import { cleanup, createMotion, effect, keymap, Overlay, signal, Text, token, untracked, View, type JSX, type ViewRef, type ViewStyle } from "nsh";
 import {
   AlertDialog,
   Button as BaseButton,
@@ -26,6 +26,7 @@ import { Icon, type IconName } from "./icons";
 import { handleThumb } from "./index";
 import { MenuPanel, menuBox, menuEnter } from "./menu";
 import { popIn, popupSurface } from "./popup";
+import { cardEdge } from "./settings";
 import { alpha, colors, finish, focusRing, hovered, mono, motion, tints } from "./theme";
 import { corner, duration, fill, font, leading, menuGlass, size, space, touch } from "./tokens";
 
@@ -220,6 +221,111 @@ export function DisclosureButton(props: {
   );
 }
 
+/**
+ * Two-tier Progressive Disclosure container (`DESIGN.md §6`):
+ * Starts expanded when `configuredCount > 0` (on initial mount / `resetKey` change) and preserves
+ * manual toggle state while the same `resetKey` remains active.
+ */
+export function AdvancedSection(props: {
+  title?: string;
+  configuredCount: number;
+  defaultExpanded?: boolean;
+  resetKey?: string | number;
+  testID?: string;
+  children: JSX.Element;
+}) {
+  const expanded = signal<boolean>(props.defaultExpanded ?? props.configuredCount > 0);
+  let lastResetKey = props.resetKey;
+
+  effect(() => {
+    const nextKey = props.resetKey;
+    if (nextKey !== lastResetKey) {
+      lastResetKey = nextKey;
+      const count = untracked(() => props.configuredCount);
+      expanded.set(props.defaultExpanded ?? count > 0);
+    }
+  });
+
+  const headerText = () => {
+    const count = props.configuredCount;
+    if (props.title) {
+      return count > 0
+        ? `${props.title} · ${L(`${count} configured`, `已配置 ${count} 项`)}`
+        : props.title;
+    }
+    return count > 0
+      ? L(`Advanced · ${count} configured`, `高级 · 已配置 ${count} 项`)
+      : L("Advanced", "高级");
+  };
+
+  return (
+    <View
+      style={{
+        borderRadius: corner.field,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: cardEdge(),
+        backgroundColor: alpha(colors.text, 0.015),
+        overflow: "hidden",
+      }}
+    >
+      <DisclosureButton
+        expanded={expanded()}
+        testID={props.testID}
+        accessibilityLabel={headerText()}
+        onPress={() => expanded.update((v) => !v)}
+        hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingHorizontal: 12,
+          paddingVertical: 9,
+        }}
+      >
+        <>
+          <View
+            style={{
+              transform: [{ rotate: expanded() ? "90deg" : "0deg" }],
+              transitionProperty: "transform",
+              transitionDuration: duration.settle,
+            }}
+          >
+            <Icon name="chevron" size={13} tint={colors.faint} />
+          </View>
+          <Text
+            style={{
+              flex: 1,
+              fontSize: 12.5,
+              fontWeight: "600",
+              color: props.configuredCount > 0 ? colors.text : colors.muted,
+            }}
+          >
+            {headerText()}
+          </Text>
+        </>
+      </DisclosureButton>
+      <Collapsible
+        open={expanded()}
+        content={
+          <View
+            style={{
+              paddingHorizontal: 12,
+              paddingBottom: 12,
+              paddingTop: 10,
+              borderTopWidth: 1,
+              borderTopColor: cardEdge(),
+              gap: 12,
+            }}
+          >
+            {props.children}
+          </View>
+        }
+      />
+    </View>
+  );
+}
+
 /** Label + control + optional helper / error slot (wires `accessibilityDescribedBy` when child uses render fn). */
 export function Field(props: {
   label: string;
@@ -360,6 +466,7 @@ export function SelectField(props: {
       itemStyle={{ paddingVertical: 1 }}
       renderItem={(entry) => (
         <View
+          testID={props.testID ? `${props.testID}-opt-${entry.value}` : undefined}
           hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
           style={{
             minHeight: touch ? 40 : 30,
