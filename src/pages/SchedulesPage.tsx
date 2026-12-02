@@ -1,6 +1,7 @@
 import { Scroll, signal, Text, View } from "nsh";
 import { ScheduleEditorDialog } from "../components/ScheduleEditorDialog";
 import { ServiceEditorDialog } from "../components/ServiceEditorDialog";
+import { TokenBudgetAlertBanner, TokenBudgetBadge } from "../components/TokenBudgetView";
 import { L } from "../lib/i18n";
 import { getEditorFontSize } from "../lib/preferences";
 import { formatUpcoming, since } from "../lib/time";
@@ -40,7 +41,6 @@ import type {
   ScheduleStatusItem,
   ServiceRestartPolicy,
   ServiceRunState,
-  TokenBudgetStatus,
 } from "../store/types";
 import {
   alpha,
@@ -221,44 +221,6 @@ function formatJobScheduleSummary(spec: ScheduleInputSpec, statusExpr?: string):
   }
   if (spec.every) return `every ${spec.every.replace(/^every\s+/i, "")}`;
   return spec.cron ?? "";
-}
-
-function formatBudgetTokens(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return "0";
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 10_000) return `${(n / 1000).toFixed(1)}K`;
-  return n.toLocaleString("en-US");
-}
-
-function budgetBadgeLabel(st: TokenBudgetStatus): string {
-  if (st.exceeded) {
-    return st.max_tokens
-      ? L(
-          `Budget tripped · ${formatBudgetTokens(st.used_tokens)}/${formatBudgetTokens(st.max_tokens)}`,
-          `预算已熔断 · ${formatBudgetTokens(st.used_tokens)}/${formatBudgetTokens(st.max_tokens)}`,
-        )
-      : L("Budget tripped", "预算已熔断");
-  }
-  if (st.max_tokens) {
-    const pct = st.utilization_pct ?? Math.min(100, Math.round((st.used_tokens / st.max_tokens) * 100));
-    return L(
-      `Budget ${formatBudgetTokens(st.used_tokens)}/${formatBudgetTokens(st.max_tokens)} (${pct}%)`,
-      `预算 ${formatBudgetTokens(st.used_tokens)}/${formatBudgetTokens(st.max_tokens)} (${pct}%)`,
-    );
-  }
-  if (st.max_run_tokens) {
-    return L(
-      `Run cap ${formatBudgetTokens(st.max_run_tokens)}`,
-      `单次上限 ${formatBudgetTokens(st.max_run_tokens)}`,
-    );
-  }
-  return L(`Window ${st.window}`, `窗口 ${st.window}`);
-}
-
-function budgetBadgeVariant(st: TokenBudgetStatus): BadgeVariant {
-  if (st.exceeded) return "danger";
-  if ((st.utilization_pct ?? 0) >= 80) return "warn";
-  return "neutral";
 }
 
 export function SchedulesPage() {
@@ -1069,32 +1031,14 @@ export function SchedulesPage() {
                                     label={statusLabel(sched().last_run_status)}
                                   />
                                 </If>
-                                <If when={Boolean(budget()?.enabled)}>
-                                  <Badge
-                                    size="sm"
-                                    variant={budgetBadgeVariant(budget()!)}
-                                    label={budgetBadgeLabel(budget()!)}
-                                  />
-                                </If>
+                                <TokenBudgetBadge status={budget()} size="sm" />
                               </View>
-                              <If when={tripped() || Boolean(sched().last_skip_reason)}>
-                                <Text
-                                  testID={`schedule-budget-alert-${sched().workflow_name}`}
-                                  style={{ fontSize: 12, color: colors.danger, numberOfLines: 2 }}
-                                >
-                                  {sched().last_skip_reason
-                                    ? sched().last_skip_reason!
-                                    : budget()?.resets_at
-                                      ? L(
-                                          `Circuit breaker tripped — resets ${formatUpcoming(budget()!.resets_at, true)}`,
-                                          `已触发 Token 熔断 — 预计恢复：${formatUpcoming(budget()!.resets_at, true)}`,
-                                        )
-                                      : L(
-                                          "Circuit breaker tripped — rolling token window limit reached.",
-                                          "已触发 Token 熔断 — 滚动窗口额度已耗尽。",
-                                        )}
-                                </Text>
-                              </If>
+                              <TokenBudgetAlertBanner
+                                status={budget()}
+                                skipReason={sched().last_skip_reason}
+                                compact
+                                testID={`schedule-budget-alert-${sched().workflow_name}`}
+                              />
                               <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
                                 {[
                                   sched().last_run_at

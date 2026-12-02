@@ -1,12 +1,7 @@
 import { batch, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import {
-  budgetBadgeVariant,
-  budgetUtilizationPct,
-  formatBudgetBadgeLabel,
-  formatBudgetResetHint,
   formatScheduleBadgeLabel,
-  formatTokenCount,
   modelReadinessSuffix,
   stepTypeLabel,
 } from "../lib/workflowI18n";
@@ -40,6 +35,11 @@ import type {
 } from "../store/types";
 import { ScheduleEditor } from "./ScheduleEditor";
 import {
+  TokenBudgetAlertBanner,
+  TokenBudgetBadge,
+  TokenBudgetMeter,
+} from "./TokenBudgetView";
+import {
   alpha,
   Badge,
   Button,
@@ -52,7 +52,6 @@ import {
   Icon,
   IconButton,
   Input,
-  Meter,
   mono,
   NumberField,
   press,
@@ -1215,52 +1214,10 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
         >
           <>
             {/* Live Token Budget Tripped-Breaker Alert (visible even when Settings card is collapsed) */}
-            <If when={Boolean(props.budgetStatus?.enabled && props.budgetStatus?.exceeded)}>
-              <View
-                testID="wf-builder-budget-tripped"
-                style={{
-                  paddingHorizontal: 14,
-                  paddingVertical: 10,
-                  borderRadius: corner.field + 2,
-                  borderCurve: "continuous",
-                  borderWidth: 1,
-                  borderColor: alpha(colors.danger, 0.35),
-                  backgroundColor: tints.danger,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 10,
-                }}
-              >
-                <Icon name="shield" size={16} tint={colors.danger} />
-                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                  <Text style={{ fontSize: 13, fontWeight: "600", color: colors.danger }}>
-                    {L(
-                      "Token budget tripped — scheduled triggers paused",
-                      "Token 熔断已触发 — 定时触发已自动跳过",
-                    )}
-                  </Text>
-                  <Text style={{ fontSize: 12, color: colors.text, fontVariant: ["tabular-nums"] }}>
-                    {(() => {
-                      const bs = props.budgetStatus;
-                      if (!bs) return "";
-                      const cap = bs.max_tokens ? formatTokenCount(bs.max_tokens) : "—";
-                      const reset = formatBudgetResetHint(bs.resets_at);
-                      const base = L(
-                        `Used ${formatTokenCount(bs.used_tokens)} / ${cap} tokens in ${bs.window}`,
-                        `当前 ${bs.window} 窗口已消耗 ${formatTokenCount(bs.used_tokens)} / ${cap} tokens`,
-                      );
-                      return reset ? `${base} · ${reset}` : base;
-                    })()}
-                  </Text>
-                </View>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  label={L("Configure", "调整预算")}
-                  onPress={() => settingsOpen.set(true)}
-                />
-              </View>
-            </If>
+            <TokenBudgetAlertBanner
+              status={props.budgetStatus}
+              testID="wf-builder-budget-tripped"
+            />
 
             {/* 1. Workflow Settings & Schedule Card */}
             <View
@@ -1309,13 +1266,10 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                     </If>
                   }
                 >
-                  <View testID="wf-builder-budget-badge">
-                    <Badge
-                      size="sm"
-                      variant={budgetBadgeVariant(props.budgetStatus!)}
-                      label={formatBudgetBadgeLabel(props.budgetStatus!)}
-                    />
-                  </View>
+                  <TokenBudgetBadge
+                    status={props.budgetStatus}
+                    testID="wf-builder-budget-badge"
+                  />
                 </If>
                 <View style={{ flex: 1 }} />
                 <View
@@ -1571,73 +1525,10 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                       </View>
                     </View>
 
-                    <If when={Boolean(props.budgetStatus?.enabled)}>
-                      <View
-                        testID="wf-builder-budget-live"
-                        style={{
-                          padding: 10,
-                          borderRadius: corner.item,
-                          borderCurve: "continuous",
-                          borderWidth: 1,
-                          borderColor: props.budgetStatus!.exceeded
-                            ? alpha(colors.danger, 0.35)
-                            : cardEdge(),
-                          backgroundColor: props.budgetStatus!.exceeded
-                            ? tints.danger
-                            : colors.inset,
-                          gap: 8,
-                        }}
-                      >
-                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                          <Text
-                            style={{
-                              fontSize: 12.5,
-                              fontWeight: "600",
-                              color: props.budgetStatus!.exceeded ? colors.danger : colors.text,
-                            }}
-                          >
-                            {props.budgetStatus!.exceeded
-                              ? L("Circuit breaker tripped", "当前窗口已触发熔断")
-                              : L("Live rolling window usage", "当前滚动窗口消耗")}
-                          </Text>
-                          <Badge
-                            size="sm"
-                            variant={budgetBadgeVariant(props.budgetStatus!)}
-                            label={formatBudgetBadgeLabel(props.budgetStatus!)}
-                          />
-                        </View>
-                        <If when={budgetUtilizationPct(props.budgetStatus!) !== null}>
-                          <Meter
-                            value={(budgetUtilizationPct(props.budgetStatus!) ?? 0) / 100}
-                            tone={
-                              props.budgetStatus!.exceeded
-                                ? "danger"
-                                : (budgetUtilizationPct(props.budgetStatus!) ?? 0) >= 80
-                                  ? "warn"
-                                  : "accent"
-                            }
-                          />
-                        </If>
-                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                          <Text style={{ fontSize: 11.5, color: colors.muted, fontVariant: ["tabular-nums"] }}>
-                            {typeof props.budgetStatus!.remaining_tokens === "number"
-                              ? L(
-                                  `Remaining: ${formatTokenCount(props.budgetStatus!.remaining_tokens)} tokens`,
-                                  `剩余额度：${formatTokenCount(props.budgetStatus!.remaining_tokens)} tokens`,
-                                )
-                              : L(
-                                  `Window (${props.budgetStatus!.window}): ${formatTokenCount(props.budgetStatus!.used_tokens)} tokens`,
-                                  `窗口 (${props.budgetStatus!.window}) 已用：${formatTokenCount(props.budgetStatus!.used_tokens)} tokens`,
-                                )}
-                          </Text>
-                          <If when={Boolean(formatBudgetResetHint(props.budgetStatus!.resets_at))}>
-                            <Text style={{ fontSize: 11.5, color: props.budgetStatus!.exceeded ? colors.danger : colors.faint }}>
-                              {formatBudgetResetHint(props.budgetStatus!.resets_at)}
-                            </Text>
-                          </If>
-                        </View>
-                      </View>
-                    </If>
+                    <TokenBudgetMeter
+                      status={props.budgetStatus}
+                      testID="wf-builder-budget-live"
+                    />
 
                     <If when={Boolean(doc()!.token_budget)}>
                       <View

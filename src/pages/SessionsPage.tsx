@@ -1,8 +1,13 @@
 import { Clipboard, Scroll, signal, Text, View } from "nsh";
-import { ApprovalCard } from "../components/ApprovalCard";
 import { OnboardingBanner } from "../components/OnboardingBanner";
-import { StepTimeline } from "../components/StepTimeline";
-import { L, localizeActor, localizeRunSource } from "../lib/i18n";
+import {
+  computeEffectiveRunMetrics,
+  RunExecutionView,
+  runStatusBadgeVariant,
+  runStatusIndicator,
+  runStatusLabel,
+} from "../components/RunExecutionView";
+import { L, localizeRunSource } from "../lib/i18n";
 import { getOnboardingDismissed, getUiDensity } from "../lib/preferences";
 import { dayLabel, formatDuration, since } from "../lib/time";
 import {
@@ -26,25 +31,20 @@ import {
   startWorkflowRun,
   triggerScheduledJob,
 } from "../store/appStore";
-import type { ApprovalRequestRecord, RunRecord, RunStatus, SessionSummary } from "../store/types";
+import type { RunRecord, SessionSummary } from "../store/types";
 import {
   alpha,
   Badge,
-  type BadgeVariant,
   Button,
   cardEdge,
-  CodeBlock,
   Column,
   colors,
   corner,
   duration,
   Empty,
   fill,
-  Icon,
   IconButton,
   Indicator,
-  type IndicatorStatus,
-  MarkdownView,
   mono,
   PageBar,
   pageContent,
@@ -57,56 +57,6 @@ import {
   Separator,
   Switch,
 } from "../ui";
-
-function statusToIndicator(status: RunStatus): IndicatorStatus {
-  switch (status) {
-    case "running":
-      return "running";
-    case "waiting_approval":
-      return "waiting";
-    case "completed":
-      return "done";
-    case "failed":
-    case "rejected":
-      return "error";
-    case "cancelled":
-    default:
-      return "idle";
-  }
-}
-
-function statusBadgeVariant(status: RunStatus): BadgeVariant {
-  switch (status) {
-    case "waiting_approval":
-      return "warn";
-    case "running":
-      return "info";
-    case "failed":
-    case "rejected":
-      return "danger";
-    default:
-      return "neutral";
-  }
-}
-
-function statusLabel(status: RunStatus): string {
-  switch (status) {
-    case "waiting_approval":
-      return L("Waiting for approval", "等待审批");
-    case "running":
-      return L("Running", "运行中");
-    case "completed":
-      return L("Completed", "已完成");
-    case "failed":
-      return L("Failed", "已失败");
-    case "rejected":
-      return L("Rejected", "已拒绝");
-    case "cancelled":
-      return L("Cancelled", "已取消");
-    default:
-      return status;
-  }
-}
 
 function formatClock(iso?: string | null): string {
   if (!iso) return "";
@@ -178,84 +128,6 @@ function inputEntries(inputJson: unknown): [string, string][] {
   ]);
 }
 
-function formatApprovalArgs(args: unknown): string {
-  try {
-    return JSON.stringify(args, null, 2);
-  } catch {
-    return String(args);
-  }
-}
-
-function ResolvedApprovalSummary(props: { approval: ApprovalRequestRecord }) {
-  const expanded = signal(false);
-
-  const badgeLabel = () => {
-    switch (props.approval.status) {
-      case "approved":
-        return L("Approved", "已批准");
-      case "rejected":
-        return L("Rejected", "已拒绝");
-      case "expired":
-        return L("Expired", "已过期");
-      default:
-        return props.approval.status;
-    }
-  };
-
-  const badgeVariant = (): BadgeVariant =>
-    props.approval.status === "approved" ? "neutral" : "danger";
-
-  return (
-    <View
-      testID={`resolved-approval-${props.approval.approval_id}`}
-      style={{
-        borderRadius: corner.field,
-        borderCurve: "continuous",
-        borderWidth: 1,
-        borderColor: cardEdge(),
-        backgroundColor: colors.background,
-        overflow: "hidden",
-      }}
-    >
-      <View
-        role="button"
-        accessibilityLabel={`${props.approval.tool_name} ${badgeLabel()}`}
-        onPress={() => expanded.set(!expanded())}
-        hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
-        style={{
-          minHeight: 40,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 8,
-          paddingHorizontal: 12,
-          paddingVertical: 8,
-          transitionProperty: "background-color",
-          transitionDuration: duration.quick,
-        }}
-      >
-        <Icon name="shield" size={14} tint={colors.muted} />
-        <Badge size="sm" label={props.approval.tool_name} variant="neutral" />
-        <Badge size="sm" label={badgeLabel()} variant={badgeVariant()} />
-        <Text style={{ flex: 1, fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>
-          {L(
-            `Decided by ${localizeActor(props.approval.decided_by)}${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
-            `由 ${localizeActor(props.approval.decided_by)} 处理${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
-          )}
-        </Text>
-        <Icon name={expanded() ? "chevron-down" : "chevron"} size={14} tint={colors.faint} />
-      </View>
-      <If when={expanded()}>
-        <View style={{ paddingHorizontal: 12, paddingBottom: 12, paddingTop: 4, gap: 8 }}>
-          <Text style={{ fontSize: 12.5, color: colors.faint }}>
-            {`${props.approval.workflow_name} · ${L(`step ${props.approval.step_id}`, `步骤 ${props.approval.step_id}`)}`}
-          </Text>
-          <CodeBlock text={formatApprovalArgs(props.approval.arguments)} />
-        </View>
-      </If>
-    </View>
-  );
-}
-
 export function SessionsPage() {
   const rerunning = signal(false);
   const cancelling = signal(false);
@@ -279,51 +151,9 @@ export function SessionsPage() {
   };
 
   const detail = () => getSelectedDetail();
-
-  const effectiveLatencyMs = () => {
+  const detailMetrics = () => {
     const d = detail();
-    if (!d) return 0;
-    if (d.run.latency_ms > 0) return d.run.latency_ms;
-    return d.steps.reduce((acc, s) => acc + (s.latency_ms || 0), 0);
-  };
-
-  const effectiveTotalTokens = () => {
-    const d = detail();
-    if (!d) return 0;
-    if (d.run.total_tokens.total_tokens > 0) return d.run.total_tokens.total_tokens;
-    return d.steps.reduce((acc, s) => acc + (s.token_usage?.total_tokens || 0), 0);
-  };
-
-  const pendingRunApprovals = () =>
-    (detail()?.approvals ?? []).filter((a) => a.status === "pending");
-
-  const resolvedRunApprovals = () =>
-    (detail()?.approvals ?? []).filter((a) => a.status !== "pending");
-
-  const effectiveOutput = () => {
-    const d = detail();
-    if (!d) return "";
-    const live = getStreamingText(d.run.trace_id);
-    if (d.run.status === "running" && live) return live;
-    if (d.run.final_output) return d.run.final_output;
-    if (live) return live;
-    if (d.run.error) return `> **${L("Error", "错误")}:** ${d.run.error}`;
-    return d.run.status === "waiting_approval"
-      ? L("_Execution paused waiting for human approval above._", "_执行已暂停，等待上方的人工审批。_")
-      : L("_Waiting for workflow step output…_", "_等待工作流步骤输出…_");
-  };
-
-  const showOutputBeforeSteps = () => {
-    const d = detail();
-    if (!d) return false;
-    return (
-      d.run.status === "completed" ||
-      d.run.status === "failed" ||
-      d.run.status === "rejected" ||
-      d.run.status === "cancelled" ||
-      Boolean(d.run.final_output) ||
-      Boolean(d.run.error)
-    );
+    return d ? computeEffectiveRunMetrics(d) : { latencyMs: 0, totalTokens: 0 };
   };
 
   const handleCancelRun = async () => {
@@ -496,7 +326,7 @@ export function SessionsPage() {
                               <View
                                 role="button"
                                 testID={`session-row-${sess().session_id}`}
-                                accessibilityLabel={`${sess().workflow_name} ${statusLabel(sess().status)} ${sess().input_preview}`}
+                                accessibilityLabel={`${sess().workflow_name} ${runStatusLabel(sess().status)} ${sess().input_preview}`}
                                 onPress={() => void openRunDetail(sess().latest_trace_id)}
                                 hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
                                 activeStyle={{ transform: [{ scale: press.row }] }}
@@ -514,7 +344,7 @@ export function SessionsPage() {
                                   transitionTimingFunction: "ease-out",
                                 }}
                               >
-                                <Indicator status={statusToIndicator(sess().status)} />
+                                <Indicator status={runStatusIndicator(sess().status)} />
                                 <View style={{ flex: 1, minWidth: 0, gap: compact() ? 1 : 2 }}>
                                   <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                                     <Text
@@ -529,8 +359,8 @@ export function SessionsPage() {
                                     </Text>
                                     <Badge
                                       size="sm"
-                                      variant={statusBadgeVariant(sess().status)}
-                                      label={statusLabel(sess().status)}
+                                      variant={runStatusBadgeVariant(sess().status)}
+                                      label={runStatusLabel(sess().status)}
                                     />
                                   </View>
                                   <Text style={{ fontSize: compact() ? 12.5 : 13, color: colors.muted, numberOfLines: 1 }}>
@@ -637,8 +467,8 @@ export function SessionsPage() {
                   <>
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
                       <Badge
-                        label={statusLabel(detail()!.run.status)}
-                        variant={statusBadgeVariant(detail()!.run.status)}
+                        label={runStatusLabel(detail()!.run.status)}
+                        variant={runStatusBadgeVariant(detail()!.run.status)}
                       />
                       <Text style={{ fontFamily: mono, fontSize: 12.5, color: colors.faint }}>
                         {detail()!.run.trace_id}
@@ -655,8 +485,8 @@ export function SessionsPage() {
                         localizeRunSource(detail()!.run.source),
                         L(`session ${detail()!.run.session_id}`, `会话 ${detail()!.run.session_id}`),
                         L(`started ${formatClock(detail()!.run.started_at)}`, `开始于 ${formatClock(detail()!.run.started_at)}`),
-                        L(`took ${formatDuration(effectiveLatencyMs())}`, `耗时 ${formatDuration(effectiveLatencyMs())}`),
-                        `${detail()!.run.total_tokens.estimated ? "~" : ""}${String(effectiveTotalTokens())} tokens`,
+                        L(`took ${formatDuration(detailMetrics().latencyMs)}`, `耗时 ${formatDuration(detailMetrics().latencyMs)}`),
+                        `${detail()!.run.total_tokens.estimated ? "~" : ""}${String(detailMetrics().totalTokens)} tokens`,
                         ...((detail()!.run.total_tokens.cached_prompt_tokens ?? 0) > 0
                           ? [L(`cached ${detail()!.run.total_tokens.cached_prompt_tokens}`, `缓存 ${detail()!.run.total_tokens.cached_prompt_tokens}`)]
                           : []),
@@ -668,81 +498,44 @@ export function SessionsPage() {
                   </>
                 </PageHeader>
 
-                {/* Pending Approvals (always expanded at top) */}
-                <If when={pendingRunApprovals().length > 0}>
-                  <View style={{ gap: 12 }}>
-                    <Each of={pendingRunApprovals()} key={(a) => a.approval_id}>
-                      {(apr) => <ApprovalCard approval={apr()} />}
-                    </Each>
-                  </View>
-                </If>
-
-                {/* Resolved Approvals (collapsed 1-line summary by default) */}
-                <If when={resolvedRunApprovals().length > 0}>
-                  <View style={{ gap: 8 }}>
-                    <Each of={resolvedRunApprovals()} key={(a) => a.approval_id}>
-                      {(apr) => <ResolvedApprovalSummary approval={apr()} />}
-                    </Each>
-                  </View>
-                </If>
-
-                {/* Final Output ABOVE steps when completed or output/error exists */}
-                <If when={showOutputBeforeSteps()}>
-                  <View testID="run-final-output-section">
-                    <SectionLabel title={L("Final Output", "最终输出")} />
-                    <MarkdownView
-                      markdown={effectiveOutput()}
-                      streaming={detail()!.run.status === "running"}
-                    />
-                  </View>
-                </If>
-
-                {/* Input */}
-                <If when={inputEntries(detail()!.run.input_json).length > 0}>
-                  <View>
-                    <SectionLabel title={L("Input", "输入参数")} />
-                    <View style={{ gap: compact() ? 4 : 6 }}>
-                      <Each of={inputEntries(detail()!.run.input_json)} key={(entry) => entry[0]}>
-                        {(entry) => (
-                          <View
-                            style={{
-                              flexDirection: "row",
-                              alignItems: "flex-start",
-                              gap: 12,
-                              paddingVertical: compact() ? 2 : 4,
-                            }}
-                          >
-                            <Text style={{ width: 120, fontSize: 13, fontFamily: mono, color: colors.muted }}>
-                              {entry()[0]}
-                            </Text>
-                            <View selectable style={{ flex: 1 }}>
-                              <Text style={{ fontSize: 14, lineHeight: 20, color: colors.text }}>
-                                {entry()[1]}
-                              </Text>
-                            </View>
-                          </View>
-                        )}
-                      </Each>
-                    </View>
-                  </View>
-                </If>
-
-                {/* Steps */}
-                <View>
-                  <SectionLabel title={L("Steps", "执行步骤")} />
-                  <StepTimeline steps={detail()!.steps} />
-                </View>
-
-                {/* Live/Waiting Output below steps only while still waiting without final output */}
-                <If when={!showOutputBeforeSteps()}>
-                  <View>
-                    <SectionLabel title={L("Output", "输出")} />
-                    <MarkdownView
-                      markdown={effectiveOutput()}
-                      streaming={detail()!.run.status === "running"}
-                    />
-                  </View>
-                </If>
+                {/* Shared RunExecutionView (Approvals + Final Output + Input middleSlot + Steps) */}
+                <RunExecutionView
+                  detail={detail()!}
+                  streamingText={getStreamingText(detail()!.run.trace_id)}
+                  compact={compact()}
+                  showHeader={false}
+                  outputSectionTestID="run-final-output-section"
+                  middleSlot={
+                    <If when={inputEntries(detail()!.run.input_json).length > 0}>
+                      <View>
+                        <SectionLabel title={L("Input", "输入参数")} />
+                        <View style={{ gap: compact() ? 4 : 6 }}>
+                          <Each of={inputEntries(detail()!.run.input_json)} key={(entry) => entry[0]}>
+                            {(entry) => (
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "flex-start",
+                                  gap: 12,
+                                  paddingVertical: compact() ? 2 : 4,
+                                }}
+                              >
+                                <Text style={{ width: 120, fontSize: 13, fontFamily: mono, color: colors.muted }}>
+                                  {entry()[0]}
+                                </Text>
+                                <View selectable style={{ flex: 1 }}>
+                                  <Text style={{ fontSize: 14, lineHeight: 20, color: colors.text }}>
+                                    {entry()[1]}
+                                  </Text>
+                                </View>
+                              </View>
+                            )}
+                          </Each>
+                        </View>
+                      </View>
+                    </If>
+                  }
+                />
 
                 {/* Sibling runs in same session */}
                 <If when={detail()!.sibling_runs.length > 1}>
@@ -775,7 +568,7 @@ export function SessionsPage() {
                             <If when={i() > 0}>
                               <Separator top inset={28} />
                             </If>
-                            <Indicator status={statusToIndicator(sib().status)} />
+                            <Indicator status={runStatusIndicator(sib().status)} />
                             <Text style={{ flex: 1, fontFamily: mono, fontSize: 13, color: colors.text, numberOfLines: 1 }}>
                               {sib().trace_id}
                             </Text>

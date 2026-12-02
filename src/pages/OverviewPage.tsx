@@ -1,5 +1,6 @@
 import { Scroll, signal, Text, View } from "nsh";
 import { OnboardingBanner } from "../components/OnboardingBanner";
+import { TokenBudgetAlertBanner, TokenBudgetBadge } from "../components/TokenBudgetView";
 import { L, localizeRunSource } from "../lib/i18n";
 import { formatProviderLabel } from "../lib/modelI18n";
 import { getOnboardingDismissed, getUiDensity } from "../lib/preferences";
@@ -165,31 +166,6 @@ function serviceStateLabel(state?: ServiceRunState, pid?: number | null): string
     default:
       return L("Stopped", "已停止");
   }
-}
-
-function budgetPillLabel(st: TokenBudgetStatus): string {
-  if (st.exceeded) {
-    return st.max_tokens
-      ? L(
-          `Tripped ${formatTokens(st.used_tokens)}/${formatTokens(st.max_tokens)}`,
-          `已熔断 ${formatTokens(st.used_tokens)}/${formatTokens(st.max_tokens)}`,
-        )
-      : L("Budget tripped", "预算已熔断");
-  }
-  if (st.max_tokens) {
-    const pct = st.utilization_pct ?? Math.min(100, Math.round((st.used_tokens / st.max_tokens) * 100));
-    return L(
-      `${formatTokens(st.used_tokens)}/${formatTokens(st.max_tokens)} (${pct}%)`,
-      `预算 ${formatTokens(st.used_tokens)}/${formatTokens(st.max_tokens)} (${pct}%)`,
-    );
-  }
-  return L(`Window ${st.window}`, `窗口 ${st.window}`);
-}
-
-function budgetPillVariant(st: TokenBudgetStatus): BadgeVariant {
-  if (st.exceeded) return "danger";
-  if ((st.utilization_pct ?? 0) >= 80) return "warn";
-  return "neutral";
 }
 
 function MetricCard(props: {
@@ -989,13 +965,7 @@ export function OverviewPage() {
                                 <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
                                   {wf().workflow_name}
                                 </Text>
-                                <If when={Boolean(wfBudget()?.enabled)}>
-                                  <Badge
-                                    size="sm"
-                                    variant={budgetPillVariant(wfBudget()!)}
-                                    label={budgetPillLabel(wfBudget()!)}
-                                  />
-                                </If>
+                                <TokenBudgetBadge status={wfBudget()} size="sm" />
                               </View>
                               <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
                                 {L(
@@ -1106,26 +1076,13 @@ export function OverviewPage() {
                                     label={L(`Active: ${sched().active_rule_label!}`, `命中：${sched().active_rule_label!}`)}
                                   />
                                 </If>
-                                <If when={Boolean(budget()?.enabled)}>
-                                  <Badge
-                                    size="sm"
-                                    variant={budgetPillVariant(budget()!)}
-                                    label={budgetPillLabel(budget()!)}
-                                  />
-                                </If>
+                                <TokenBudgetBadge status={budget()} size="sm" />
                               </View>
-                              <If when={tripped() || Boolean(sched().last_skip_reason)}>
-                                <Text style={{ fontSize: 12, color: colors.danger, numberOfLines: 1 }}>
-                                  {sched().last_skip_reason
-                                    ? sched().last_skip_reason!
-                                    : budget()?.resets_at
-                                      ? L(
-                                          `Breaker tripped · resets ${formatUpcoming(budget()!.resets_at, true)}`,
-                                          `已触发熔断 · 恢复：${formatUpcoming(budget()!.resets_at, true)}`,
-                                        )
-                                      : L("Breaker tripped · window token limit reached", "已触发熔断 · 窗口 Token 已耗尽")}
-                                </Text>
-                              </If>
+                              <TokenBudgetAlertBanner
+                                status={budget()}
+                                skipReason={sched().last_skip_reason}
+                                compact
+                              />
                               <Text style={{ fontSize: 12, color: colors.faint }}>
                                 {sched().last_run_at
                                   ? L(

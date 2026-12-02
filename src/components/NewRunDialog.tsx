@@ -27,50 +27,11 @@ import {
   Switch,
   Textarea,
 } from "../ui";
-
-function coerceFormPayload(
-  fields: InferredInputField[],
-  values: Record<string, string>,
-): Record<string, unknown> {
-  const byName = new Map(fields.map((f) => [f.name, f]));
-  const payload: Record<string, unknown> = {};
-  for (const [k, raw] of Object.entries(values)) {
-    const def = byName.get(k);
-    if (def?.field_type === "boolean") {
-      payload[k] = raw === "true";
-    } else if (def?.field_type === "integer" || def?.field_type === "number") {
-      const n = Number(raw);
-      payload[k] = raw.trim() !== "" && Number.isFinite(n) ? n : raw;
-    } else {
-      payload[k] = raw;
-    }
-  }
-  return payload;
-}
-
-function defaultsFromInputs(
-  fields: InferredInputField[],
-  override?: Record<string, unknown>,
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const f of fields) {
-    if (override && override[f.name] !== undefined && override[f.name] !== null) {
-      out[f.name] =
-        typeof override[f.name] === "string"
-          ? (override[f.name] as string)
-          : JSON.stringify(override[f.name]);
-    } else if (f.default_value !== undefined && f.default_value !== null) {
-      out[f.name] = String(f.default_value);
-    } else if (f.field_type === "boolean") {
-      out[f.name] = "false";
-    } else if (f.enum_values.length > 0) {
-      out[f.name] = f.enum_values[0];
-    } else {
-      out[f.name] = "";
-    }
-  }
-  return out;
-}
+import {
+  buildPayloadFromSchemaValues,
+  initSchemaFormValues,
+  SchemaInputForm,
+} from "./SchemaInputForm";
 
 export function NewRunDialog() {
   const chosenWorkflow = signal<string | null>(null);
@@ -80,7 +41,6 @@ export function NewRunDialog() {
   const rawJson = signal("{}");
   const sessionId = signal("");
   const advancedOpen = signal(false);
-  const defaultsOpen = signal(false);
   const savingPresetOpen = signal(false);
   const presetTitle = signal("");
   const presetPinned = signal(true);
@@ -93,7 +53,6 @@ export function NewRunDialog() {
     if (!isNewRunModalOpen()) {
       savingPresetOpen.set(false);
       advancedOpen.set(false);
-      defaultsOpen.set(false);
       selectedPresetId.set(null);
       pendingPresetInput.set(null);
       return;
@@ -112,29 +71,13 @@ export function NewRunDialog() {
     return getWorkflows().find((w) => w.name === chosenWorkflow())?.inputs ?? [];
   };
 
-  const isDefaultedOptional = (f: InferredInputField) =>
-    !f.required &&
-    f.default_value !== undefined &&
-    f.default_value !== null &&
-    String(f.default_value).trim() !== "";
-
-  const collapsedDefaultInputs = () => {
-    const opts = inputs().filter(isDefaultedOptional);
-    return opts.length > 2 ? opts : [];
-  };
-
-  const primaryInputs = () => {
-    if (collapsedDefaultInputs().length === 0) return inputs();
-    return inputs().filter((f) => !isDefaultedOptional(f));
-  };
-
   effect(() => {
     const det = getWorkflowDetail();
     if (!det || det.name !== chosenWorkflow()) return;
     const override = pendingPresetInput();
-    const defaults = defaultsFromInputs(det.inputs, override ?? undefined);
+    const defaults = initSchemaFormValues(det.inputs, override ?? undefined);
     fieldValues.set(defaults);
-    rawJson.set(JSON.stringify(override ?? coerceFormPayload(det.inputs, defaults), null, 2));
+    rawJson.set(JSON.stringify(override ?? buildPayloadFromSchemaValues(det.inputs, defaults), null, 2));
     if (override) {
       pendingPresetInput.set(null);
     }
@@ -143,7 +86,6 @@ export function NewRunDialog() {
   const handleWorkflowChange = (wfName: string | null) => {
     selectedPresetId.set(null);
     pendingPresetInput.set(null);
-    defaultsOpen.set(false);
     chosenWorkflow.set(wfName);
     if (wfName) {
       void openWorkflow(wfName);
@@ -161,7 +103,7 @@ export function NewRunDialog() {
       getWorkflowDetail()?.name === preset.workflow
         ? getWorkflowDetail()!.inputs
         : getWorkflows().find((w) => w.name === preset.workflow)?.inputs ?? [];
-    const filled = defaultsFromInputs(wfInputs, preset.input);
+    const filled = initSchemaFormValues(wfInputs, preset.input);
     fieldValues.set(filled);
     rawJson.set(JSON.stringify(preset.input ?? {}, null, 2));
     void openWorkflow(preset.workflow);
@@ -189,7 +131,7 @@ export function NewRunDialog() {
         return null;
       }
     }
-    return coerceFormPayload(inputs(), fieldValues());
+    return buildPayloadFromSchemaValues(inputs(), fieldValues());
   };
 
   const handleOpenSavePreset = () => {
@@ -317,12 +259,12 @@ export function NewRunDialog() {
             ]}
             onChange={(id) => {
               if (id === "json") {
-                rawJson.set(JSON.stringify(coerceFormPayload(inputs(), fieldValues()), null, 2));
+                rawJson.set(JSON.stringify(buildPayloadFromSchemaValues(inputs(), fieldValues()), null, 2));
               } else {
                 try {
                   const parsed = JSON.parse(rawJson()) as Record<string, unknown>;
                   if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                    fieldValues.set(defaultsFromInputs(inputs(), parsed));
+                    fieldValues.set(initSchemaFormValues(inputs(), parsed));
                   }
                 } catch {
                   // preserve current form values if JSON is incomplete
@@ -345,200 +287,13 @@ export function NewRunDialog() {
           }
         >
           <Scroll style={{ maxHeight: 230 }}>
-            <View style={{ gap: 12 }}>
-              <If when={inputs().length === 0}>
-                <Text style={{ fontSize: 13, color: colors.muted }}>
-                  {L(
-                    "No input variables declared or scanned; switch to Raw JSON if passing custom fields.",
-                    "未声明或扫描到输入变量；如需传入自定义字段请切换到原始 JSON。",
-                  )}
-                </Text>
-              </If>
-              <Each of={primaryInputs()} key={(f) => f.name}>
-                {(field) => (
-                  <If
-                    when={field().field_type === "boolean"}
-                    else={
-                      <Field
-                        label={field().title || field().name}
-                        required={field().required}
-                        description={field().description ?? undefined}
-                      >
-                        <If
-                          when={field().enum_values.length > 0}
-                          else={
-                            <Input
-                              value={fieldValues()[field().name] ?? ""}
-                              placeholder={field().name}
-                              onChange={(val) =>
-                                fieldValues.update((prev) => ({
-                                  ...prev,
-                                  [field().name]: val,
-                                }))
-                              }
-                            />
-                          }
-                        >
-                          <SelectField
-                            value={fieldValues()[field().name] || null}
-                            items={field().enum_values.map((v) => ({ value: v, title: v }))}
-                            placeholder={L("Select option…", "请选择…")}
-                            onChange={(val) =>
-                              fieldValues.update((prev) => ({
-                                ...prev,
-                                [field().name]: val ?? "",
-                              }))
-                            }
-                          />
-                        </If>
-                      </Field>
-                    }
-                  >
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        paddingVertical: 4,
-                        gap: 12,
-                      }}
-                    >
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
-                          {field().title || field().name}
-                        </Text>
-                        <If when={Boolean(field().description)}>
-                          <Text style={{ fontSize: 12, color: colors.faint }}>
-                            {field().description!}
-                          </Text>
-                        </If>
-                      </View>
-                      <Switch
-                        checked={fieldValues()[field().name] === "true"}
-                        onChange={(checked) =>
-                          fieldValues.update((prev) => ({
-                            ...prev,
-                            [field().name]: checked ? "true" : "false",
-                          }))
-                        }
-                      />
-                    </View>
-                  </If>
-                )}
-              </Each>
-              <If when={collapsedDefaultInputs().length > 0}>
-                <View style={{ gap: 10, paddingTop: 2 }}>
-                  <View
-                    role="button"
-                    testID="new-run-defaults-toggle"
-                    accessibilityLabel={L("Default config parameters", "默认配置参数")}
-                    onPress={() => defaultsOpen.set(!defaultsOpen())}
-                    hoverStyle={{ opacity: 0.8 }}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 6,
-                      alignSelf: "flex-start",
-                      paddingVertical: 2,
-                    }}
-                  >
-                    <Icon name={defaultsOpen() ? "chevron-down" : "chevron"} size={13} tint={colors.faint} />
-                    <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.muted }}>
-                      {L(
-                        `Default config parameters (${collapsedDefaultInputs().length})`,
-                        `默认配置参数 (${collapsedDefaultInputs().length})`,
-                      )}
-                    </Text>
-                  </View>
-                  <If when={defaultsOpen()}>
-                    <View
-                      style={{
-                        gap: 10,
-                        padding: 10,
-                        borderRadius: corner.field,
-                        borderCurve: "continuous",
-                        borderWidth: 1,
-                        borderColor: cardEdge(),
-                        backgroundColor: alpha(colors.text, 0.02),
-                      }}
-                    >
-                      <Each of={collapsedDefaultInputs()} key={(f) => f.name}>
-                        {(field) => (
-                          <If
-                            when={field().field_type === "boolean"}
-                            else={
-                              <Field
-                                label={field().title || field().name}
-                                required={field().required}
-                                description={field().description ?? undefined}
-                              >
-                                <If
-                                  when={field().enum_values.length > 0}
-                                  else={
-                                    <Input
-                                      value={fieldValues()[field().name] ?? ""}
-                                      placeholder={field().name}
-                                      onChange={(val) =>
-                                        fieldValues.update((prev) => ({
-                                          ...prev,
-                                          [field().name]: val,
-                                        }))
-                                      }
-                                    />
-                                  }
-                                >
-                                  <SelectField
-                                    value={fieldValues()[field().name] || null}
-                                    items={field().enum_values.map((v) => ({ value: v, title: v }))}
-                                    placeholder={L("Select option…", "请选择…")}
-                                    onChange={(val) =>
-                                      fieldValues.update((prev) => ({
-                                        ...prev,
-                                        [field().name]: val ?? "",
-                                      }))
-                                    }
-                                  />
-                                </If>
-                              </Field>
-                            }
-                          >
-                            <View
-                              style={{
-                                flexDirection: "row",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                paddingVertical: 4,
-                                gap: 12,
-                              }}
-                            >
-                              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                                <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
-                                  {field().title || field().name}
-                                </Text>
-                                <If when={Boolean(field().description)}>
-                                  <Text style={{ fontSize: 12, color: colors.faint }}>
-                                    {field().description!}
-                                  </Text>
-                                </If>
-                              </View>
-                              <Switch
-                                checked={fieldValues()[field().name] === "true"}
-                                onChange={(checked) =>
-                                  fieldValues.update((prev) => ({
-                                    ...prev,
-                                    [field().name]: checked ? "true" : "false",
-                                  }))
-                                }
-                              />
-                            </View>
-                          </If>
-                        )}
-                      </Each>
-                    </View>
-                  </If>
-                </View>
-              </If>
-            </View>
+            <SchemaInputForm
+              fields={inputs()}
+              values={fieldValues()}
+              onChange={(next) => fieldValues.set(next)}
+              defaultsToggleTestID="new-run-defaults-toggle"
+              resetKey={isNewRunModalOpen() ? chosenWorkflow() : null}
+            />
           </Scroll>
         </If>
 
