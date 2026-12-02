@@ -1,0 +1,303 @@
+import { L } from "../lib/i18n";
+import { pushToast } from "../ui";
+import {
+  apiJson,
+  getActiveWorkspaceId,
+  getSelectedWorkflowName,
+  getStatsRange,
+  getStatsScope,
+  storeSignals,
+} from "./state";
+import type {
+  DaemonHealth,
+  ManagedServiceConfig,
+  ManagedServicesOverview,
+  ManagedServiceStatus,
+  SchedulePreviewResult,
+  ScheduleStatusItem,
+  SecretInfo,
+  StatsOverview,
+  StatsRange,
+  StatsScope,
+  WorkflowDetail,
+} from "./types";
+import { refreshWorkflows } from "./workflowsAndTestsSlice";
+
+export async function refreshHealth() {
+  try {
+    const h = await apiJson<DaemonHealth>("GET", "/api/v1/health");
+    storeSignals.daemonHealth.set(h);
+  } catch {
+    // ignore transient poll failure
+  }
+}
+
+export async function refreshStats() {
+  storeSignals.statsLoading.set(true);
+  try {
+    const r = getStatsRange();
+    const s = getStatsScope();
+    const ws = s === "workspace" ? getActiveWorkspaceId() : "all";
+    const res = await apiJson<{ stats: StatsOverview }>(
+      "GET",
+      `/api/v1/stats?range=${encodeURIComponent(r)}&workspace_id=${encodeURIComponent(ws)}`,
+    );
+    storeSignals.statsOverview.set(res.stats);
+  } catch {
+    // ignore transient poll error
+  } finally {
+    storeSignals.statsLoading.set(false);
+  }
+}
+
+export async function refreshSchedules(workspaceId?: string) {
+  try {
+    const s = getStatsScope();
+    const targetWs = workspaceId ?? (s === "workspace" ? getActiveWorkspaceId() : "all");
+    const res = await apiJson<{ schedules: ScheduleStatusItem[] }>(
+      "GET",
+      `/api/v1/schedules?workspace_id=${encodeURIComponent(targetWs)}`,
+    );
+    storeSignals.scheduleStatuses.set(res.schedules ?? []);
+  } catch {
+    // ignore
+  }
+}
+
+export async function previewSchedule(
+  schedule: unknown,
+  count = 5,
+): Promise<SchedulePreviewResult | null> {
+  try {
+    return await apiJson<SchedulePreviewResult>("POST", "/api/v1/schedules/preview", {
+      schedule,
+      count,
+    });
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    let message = raw;
+    const jsonStart = raw.indexOf("{");
+    if (jsonStart !== -1) {
+      try {
+        const parsed = JSON.parse(raw.slice(jsonStart)) as { error?: unknown };
+        if (typeof parsed.error === "string" && parsed.error.trim()) {
+          message = parsed.error.trim();
+        }
+      } catch {
+        // fall back to raw message
+      }
+    }
+    return {
+      ok: false,
+      in_silent_window: false,
+      upcoming_runs: [],
+      error: message,
+    };
+  }
+}
+
+export async function setStatsRange(next: StatsRange) {
+  storeSignals.statsRange.set(next);
+  await refreshStats();
+}
+
+export async function setStatsScope(next: StatsScope) {
+  storeSignals.statsScope.set(next);
+  await Promise.all([refreshStats(), refreshSchedules()]);
+}
+
+function applyServicesOverview(res: ManagedServicesOverview) {
+  storeSignals.managedServices.set(res.services ?? []);
+  if (res.service_statuses) {
+    storeSignals.serviceStatuses.set(res.service_statuses);
+  }
+  storeSignals.schedulesYamlDraft.set(res.raw_yaml ?? "");
+}
+
+function patchServiceStatus(status: ManagedServiceStatus) {
+  storeSignals.serviceStatuses.update((prev) => {
+    const idx = prev.findIndex((s) => s.id === status.id && s.workspace_id === status.workspace_id);
+    if (idx === -1) return [...prev, status];
+    return prev.map((s, i) => (i === idx ? status : s));
+  });
+}
+
+export async function refreshServices(workspaceId: string = getActiveWorkspaceId()) {
+  try {
+    const res = await apiJson<{
+      services: ManagedServiceStatus[];
+      configs?: ManagedServiceConfig[];
+      raw_yaml?: string;
+    }>("GET", `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services`);
+    storeSignals.serviceStatuses.set(res.services ?? []);
+    if (Array.isArray(res.configs)) {
+      storeSignals.managedServices.set(res.configs);
+    }
+    if (typeof res.raw_yaml === "string") {
+      storeSignals.schedulesYamlDraft.set(res.raw_yaml);
+    }
+  } catch {
+    // ignore transient poll failure
+  }
+}
+
+export async function refreshSecrets(workspaceId: string = getActiveWorkspaceId()) {
+  const res = await apiJson<{ secrets: SecretInfo[] }>(
+    "GET",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/secrets`,
+  );
+  storeSignals.secrets.set(res.secrets);
+}
+
+export async function saveSecret(key: string, value: string): Promise<void> {
+  await apiJson("PUT", `/api/v1/secrets/${encodeURIComponent(key)}`, { value });
+  await refreshSecrets(getActiveWorkspaceId());
+  pushToast({
+    title: L(`Stored ${key} in secure store`, `已将 ${key} 存入安全凭据库`),
+    tone: "success",
+  });
+}
+
+export async function removeSecret(key: string): Promise<void> {
+  await apiJson("DELETE", `/api/v1/secrets/${encodeURIComponent(key)}`);
+  await refreshSecrets(getActiveWorkspaceId());
+  pushToast({ title: L(`Cleared ${key}`, `已清除 ${key}`), tone: "info" });
+}
+
+export async function upsertManagedService(
+  service: ManagedServiceConfig,
+  originalId?: string | null,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ManagedServicesOverview>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services/item`,
+    { original_id: originalId || undefined, service },
+  );
+  applyServicesOverview(res);
+  await refreshSecrets(workspaceId);
+  pushToast({
+    title: originalId
+      ? L(`Updated service ${service.id}`, `已更新随启服务 ${service.id}`)
+      : L(`Created service ${service.id}`, `已创建随启服务 ${service.id}`),
+    tone: "success",
+  });
+}
+
+export async function deleteManagedService(
+  serviceId: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ManagedServicesOverview>(
+    "DELETE",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services/item/${encodeURIComponent(serviceId)}`,
+  );
+  applyServicesOverview(res);
+  await refreshSecrets(workspaceId);
+  pushToast({
+    title: L(`Deleted service ${serviceId}`, `已删除随启服务 ${serviceId}`),
+    tone: "info",
+  });
+}
+
+export async function toggleManagedService(
+  serviceId: string,
+  enabled: boolean,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ManagedServicesOverview>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services/item/${encodeURIComponent(serviceId)}/toggle`,
+    { enabled },
+  );
+  applyServicesOverview(res);
+  pushToast({
+    title: enabled
+      ? L(`Enabled auto-start for ${serviceId}`, `已开启 ${serviceId} 随应用启动`)
+      : L(`Disabled auto-start for ${serviceId}`, `已关闭 ${serviceId} 随应用启动`),
+    tone: enabled ? "success" : "info",
+  });
+}
+
+async function runServiceLifecycleAction(
+  serviceId: string,
+  action: "start" | "stop" | "restart",
+  workspaceId: string,
+): Promise<ManagedServiceStatus> {
+  const res = await apiJson<{ status: ManagedServiceStatus }>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services/item/${encodeURIComponent(serviceId)}/${action}`,
+  );
+  patchServiceStatus(res.status);
+  return res.status;
+}
+
+export function startManagedService(
+  serviceId: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<ManagedServiceStatus> {
+  return runServiceLifecycleAction(serviceId, "start", workspaceId);
+}
+
+export function stopManagedService(
+  serviceId: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<ManagedServiceStatus> {
+  return runServiceLifecycleAction(serviceId, "stop", workspaceId);
+}
+
+export function restartManagedService(
+  serviceId: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<ManagedServiceStatus> {
+  return runServiceLifecycleAction(serviceId, "restart", workspaceId);
+}
+
+export async function saveSchedulesYaml(
+  rawYaml: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ManagedServicesOverview>(
+    "PUT",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/services`,
+    { raw_yaml: rawYaml },
+  );
+  applyServicesOverview(res);
+  await Promise.all([
+    refreshSchedules(workspaceId),
+    refreshSecrets(workspaceId),
+    refreshServices(workspaceId),
+  ]);
+  pushToast({
+    title: L("Saved config/schedules.yaml", "已保存服务配置 schedules.yaml"),
+    tone: "success",
+  });
+}
+
+export async function toggleWorkflowSchedule(
+  workspaceId: string,
+  workflowName: string,
+  enabled: boolean,
+): Promise<void> {
+  const res = await apiJson<{ workflow: WorkflowDetail; schedules: ScheduleStatusItem[] }>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/workflows/${encodeURIComponent(workflowName)}/schedule/toggle`,
+    { enabled },
+  );
+  if (res.schedules) {
+    storeSignals.scheduleStatuses.set(res.schedules);
+  } else {
+    await refreshSchedules(workspaceId);
+  }
+  if (getSelectedWorkflowName() === workflowName && getActiveWorkspaceId() === workspaceId) {
+    storeSignals.workflowDetail.set(res.workflow);
+    storeSignals.workflowDraft.set(res.workflow.raw_markdown);
+  }
+  await refreshWorkflows(workspaceId);
+  pushToast({
+    title: enabled
+      ? L(`Enabled schedule for ${workflowName}`, `已启用定时工作流 ${workflowName}`)
+      : L(`Paused schedule for ${workflowName}`, `已暂停定时工作流 ${workflowName}`),
+    tone: enabled ? "success" : "info",
+  });
+}

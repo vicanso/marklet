@@ -1,0 +1,242 @@
+import { Notifications, signal } from "nsh";
+import { isAvailable as desktopAvailable } from "nsh/desktop";
+import { MarkletNative } from "marklet-native";
+import type {
+  AppSection,
+  ApprovalRequestRecord,
+  DaemonHealth,
+  HumanInputRequestRecord,
+  ManagedServiceConfig,
+  ManagedServiceStatus,
+  McpServerConfig,
+  McpServerStatus,
+  ModelConfig,
+  RunDetail,
+  RunRecord,
+  RunTestsSummary,
+  ScheduleStatusItem,
+  SecretInfo,
+  SessionSummary,
+  StatsOverview,
+  StatsRange,
+  StatsScope,
+  TestCaseResult,
+  TestFileDiagnostic,
+  ToolConfig,
+  UnifiedToolInfo,
+  WorkflowDetail,
+  WorkflowSummary,
+  WorkflowTestSuiteSummary,
+  WorkspaceRecord,
+} from "./types";
+
+export type SettingsTab = "general" | "workspaces" | "models" | "secrets" | "engine" | "gallery";
+
+export const storeSignals = {
+  section: signal<AppSection>("overview"),
+  booted: signal(false),
+  bootError: signal<string | null>(null),
+  daemonUrl: signal("in-process"),
+  daemonMode: signal<"in_process" | "external">("in_process"),
+  daemonHealth: signal<DaemonHealth | null>(null),
+
+  workspaces: signal<WorkspaceRecord[]>([]),
+  activeWorkspaceId: signal<string>("starter"),
+  sessionWorkspaceFilter: signal<string>("all"),
+  sessionStatusFilter: signal<string>("all"),
+  sessionSourceFilter: signal<string>("all"),
+  sessionHideEmpty: signal<boolean>(false),
+  sessionSearchQuery: signal<string>(""),
+  groupBySession: signal<boolean>(true),
+
+  sessions: signal<SessionSummary[]>([]),
+  runs: signal<RunRecord[]>([]),
+  selectedTraceId: signal<string | null>(null),
+  selectedDetail: signal<RunDetail | null>(null),
+  streamingOutputs: signal<Record<string, string>>({}),
+  pendingApprovals: signal<ApprovalRequestRecord[]>([]),
+  pendingHumanInputs: signal<HumanInputRequestRecord[]>([]),
+
+  workflows: signal<WorkflowSummary[]>([]),
+  selectedWorkflowName: signal<string | null>(null),
+  workflowDetail: signal<WorkflowDetail | null>(null),
+  workflowDraft: signal<string>(""),
+  workflowLiveTraceId: signal<string | null>(null),
+  workflowLiveDetail: signal<RunDetail | null>(null),
+  workflowPaneTab: signal<"run" | "tests">("run"),
+  workspaceTestSuites: signal<WorkflowTestSuiteSummary[]>([]),
+  workspaceTestDiagnostics: signal<TestFileDiagnostic[]>([]),
+  lastTestRunSummary: signal<RunTestsSummary | null>(null),
+  testResultsByKey: signal<Record<string, TestCaseResult>>({}),
+  testsRunning: signal<boolean>(false),
+
+  tools: signal<UnifiedToolInfo[]>([]),
+  mcpServers: signal<McpServerStatus[]>([]),
+  toolConfigs: signal<ToolConfig[]>([]),
+  mcpServerConfigs: signal<McpServerConfig[]>([]),
+  toolConfigFiles: signal<string[]>(["config/tools.yaml"]),
+  selectedToolsFile: signal<string>("config/tools.yaml"),
+  toolsYamlDraft: signal<string>(""),
+
+  models: signal<ModelConfig[]>([]),
+  defaultModel: signal<string | null>(null),
+  modelsYamlDraft: signal<string>(""),
+  secrets: signal<SecretInfo[]>([]),
+
+  statsOverview: signal<StatsOverview | null>(null),
+  statsRange: signal<StatsRange>("7d"),
+  statsScope: signal<StatsScope>("workspace"),
+  scheduleStatuses: signal<ScheduleStatusItem[]>([]),
+  managedServices: signal<ManagedServiceConfig[]>([]),
+  serviceStatuses: signal<ManagedServiceStatus[]>([]),
+  schedulesYamlDraft: signal<string>(""),
+  statsLoading: signal(false),
+
+  newRunModalOpen: signal(false),
+  commandPaletteOpen: signal(false),
+  windowVisible: signal(true),
+  sidebarOpen: signal(true),
+  runDetailOpen: signal(false),
+  workflowEditorOpen: signal(false),
+  settingsTab: signal<SettingsTab>("general"),
+};
+
+let workflowDraftRevision = 0;
+
+export function getWorkflowDraftRevision(): number {
+  return workflowDraftRevision;
+}
+
+export const activeSection = () => storeSignals.section();
+export const isBooted = () => storeSignals.booted();
+export const getBootError = () => storeSignals.bootError();
+export const getDaemonUrl = () => storeSignals.daemonUrl();
+export const getDaemonMode = () => storeSignals.daemonMode();
+export const getDaemonHealth = () => storeSignals.daemonHealth();
+
+export const getWorkspaces = () => storeSignals.workspaces();
+export const getActiveWorkspaceId = () => storeSignals.activeWorkspaceId();
+export const getSessionWorkspaceFilter = () => storeSignals.sessionWorkspaceFilter();
+export const getSessionStatusFilter = () => storeSignals.sessionStatusFilter();
+export const getSessionSourceFilter = () => storeSignals.sessionSourceFilter();
+export const getSessionHideEmpty = () => storeSignals.sessionHideEmpty();
+export const getSessionSearchQuery = () => storeSignals.sessionSearchQuery();
+export const isGroupBySession = () => storeSignals.groupBySession();
+
+export const getSessions = () => storeSignals.sessions();
+export const getRuns = () => storeSignals.runs();
+export const getSelectedTraceId = () => storeSignals.selectedTraceId();
+export const getSelectedDetail = () => storeSignals.selectedDetail();
+export const getStreamingText = (traceId: string) =>
+  storeSignals.streamingOutputs()[traceId] ?? "";
+export const getPendingApprovals = () => storeSignals.pendingApprovals();
+export const getPendingHumanInputs = () => storeSignals.pendingHumanInputs();
+export const getPendingAttentionCount = () =>
+  storeSignals.pendingApprovals().length + storeSignals.pendingHumanInputs().length;
+export const getPendingApprovalCount = getPendingAttentionCount;
+
+export const getWorkflows = () => storeSignals.workflows();
+export const getSelectedWorkflowName = () => storeSignals.selectedWorkflowName();
+export const getWorkflowDetail = () => storeSignals.workflowDetail();
+export const getWorkflowDraft = () => storeSignals.workflowDraft();
+export const getWorkflowLiveTraceId = () => storeSignals.workflowLiveTraceId();
+export const getWorkflowLiveDetail = () => storeSignals.workflowLiveDetail();
+export const getWorkflowPaneTab = () => storeSignals.workflowPaneTab();
+export const setWorkflowPaneTab = (tab: "run" | "tests") => {
+  storeSignals.workflowPaneTab.set(tab);
+};
+export const getWorkspaceTestSuites = () => storeSignals.workspaceTestSuites();
+export const getWorkspaceTestDiagnostics = () => storeSignals.workspaceTestDiagnostics();
+export const getLastTestRunSummary = () => storeSignals.lastTestRunSummary();
+export const getTestResultsByKey = () => storeSignals.testResultsByKey();
+export const isTestsRunning = () => storeSignals.testsRunning();
+
+export const getTools = () => storeSignals.tools();
+export const getMcpServers = () => storeSignals.mcpServers();
+export const getToolConfigs = () => storeSignals.toolConfigs();
+export const getMcpServerConfigs = () => storeSignals.mcpServerConfigs();
+export const getToolConfigFiles = () => storeSignals.toolConfigFiles();
+export const getSelectedToolsFile = () => storeSignals.selectedToolsFile();
+export const getToolsYamlDraft = () => storeSignals.toolsYamlDraft();
+
+export const getModels = () => storeSignals.models();
+export const getDefaultModel = () => storeSignals.defaultModel();
+export const getModelsYamlDraft = () => storeSignals.modelsYamlDraft();
+export const getSecrets = () => storeSignals.secrets();
+
+export const getStatsOverview = () => storeSignals.statsOverview();
+export const getStatsRange = () => storeSignals.statsRange();
+export const getStatsScope = () => storeSignals.statsScope();
+export const getScheduleStatuses = () => storeSignals.scheduleStatuses();
+export const getManagedServices = () => storeSignals.managedServices();
+export const getServiceStatuses = () => storeSignals.serviceStatuses();
+export const getSchedulesYamlDraft = () => storeSignals.schedulesYamlDraft();
+export const isStatsLoading = () => storeSignals.statsLoading();
+
+export const isNewRunModalOpen = () => storeSignals.newRunModalOpen();
+export const isCommandPaletteOpen = () => storeSignals.commandPaletteOpen();
+export const isWindowVisible = () => storeSignals.windowVisible();
+export const isSidebarOpen = () => storeSignals.sidebarOpen();
+export const isRunDetailOpen = () => storeSignals.runDetailOpen();
+export const isWorkflowEditorOpen = () => storeSignals.workflowEditorOpen();
+export const getSettingsTab = () => storeSignals.settingsTab();
+
+export function setWindowVisible(next: boolean) {
+  storeSignals.windowVisible.set(next);
+}
+
+export function setSidebarOpen(next: boolean) {
+  storeSignals.sidebarOpen.set(next);
+}
+
+export function closeRunDetail() {
+  storeSignals.runDetailOpen.set(false);
+}
+
+export function closeWorkflowEditor() {
+  storeSignals.workflowEditorOpen.set(false);
+}
+
+export function setNewRunModalOpen(next: boolean) {
+  storeSignals.newRunModalOpen.set(next);
+}
+
+export function setCommandPaletteOpen(next: boolean) {
+  storeSignals.commandPaletteOpen.set(next);
+}
+
+export function setSchedulesYamlDraft(content: string) {
+  storeSignals.schedulesYamlDraft.set(content);
+}
+
+export function setGroupBySession(next: boolean) {
+  storeSignals.groupBySession.set(next);
+}
+
+export function setWorkflowDraft(content: string) {
+  workflowDraftRevision += 1;
+  storeSignals.workflowDraft.set(content);
+}
+
+export function setToolsYamlDraft(content: string) {
+  storeSignals.toolsYamlDraft.set(content);
+}
+
+export function setModelsYamlDraft(content: string) {
+  storeSignals.modelsYamlDraft.set(content);
+}
+
+export async function apiJson<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const payload = body !== undefined ? JSON.stringify(body) : null;
+  const raw = await MarkletNative.request(method, path, payload);
+  return JSON.parse(raw) as T;
+}
+
+export function updateDockBadge(count: number) {
+  if (!desktopAvailable) return;
+  try {
+    Notifications.setBadge(count > 0 ? count : 0);
+  } catch {
+    // ignore if unavailable
+  }
+}

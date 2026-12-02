@@ -1,0 +1,407 @@
+import { Notifications } from "nsh";
+import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
+import { L } from "../lib/i18n";
+import { dismissToast, pushToast } from "../ui";
+import { refreshTools } from "./registrySlice";
+import {
+  refreshHealth,
+  refreshSchedules,
+  refreshServices,
+  refreshStats,
+} from "./schedulesAndSystemSlice";
+import {
+  apiJson,
+  getActiveWorkspaceId,
+  getPendingAttentionCount,
+  getScheduleStatuses,
+  getSelectedTraceId,
+  getSessionHideEmpty,
+  getSessionSearchQuery,
+  getSessionSourceFilter,
+  getSessionStatusFilter,
+  getSessionWorkspaceFilter,
+  getWorkflowLiveTraceId,
+  storeSignals,
+  updateDockBadge,
+} from "./state";
+import type {
+  ApprovalRequestRecord,
+  HumanInputRequestRecord,
+  RunDetail,
+  RunEvent,
+  RunRecord,
+  SessionSummary,
+} from "./types";
+import {
+  refreshActiveWorkflowDiagnostics,
+  refreshWorkflows,
+  refreshWorkspaceTests,
+} from "./workflowsAndTestsSlice";
+
+let notificationPermissionAsked = false;
+
+export async function setSessionFilters(opts: {
+  workspaceId?: string;
+  status?: string;
+  source?: string;
+  hideEmpty?: boolean;
+  q?: string;
+}) {
+  if (opts.workspaceId !== undefined) storeSignals.sessionWorkspaceFilter.set(opts.workspaceId);
+  if (opts.status !== undefined) storeSignals.sessionStatusFilter.set(opts.status);
+  if (opts.source !== undefined) storeSignals.sessionSourceFilter.set(opts.source);
+  if (opts.hideEmpty !== undefined) storeSignals.sessionHideEmpty.set(opts.hideEmpty);
+  if (opts.q !== undefined) storeSignals.sessionSearchQuery.set(opts.q);
+  await refreshSessions();
+}
+
+export async function refreshSessions() {
+  const params: string[] = [];
+  const ws = getSessionWorkspaceFilter();
+  const st = getSessionStatusFilter();
+  const src = getSessionSourceFilter();
+  const hideEmpty = getSessionHideEmpty();
+  const q = getSessionSearchQuery().trim();
+  if (ws && ws !== "all") params.push(`workspace_id=${encodeURIComponent(ws)}`);
+  if (st && st !== "all") params.push(`status=${encodeURIComponent(st)}`);
+  if (src && src !== "all") params.push(`source=${encodeURIComponent(src)}`);
+  if (hideEmpty) params.push("hide_empty=true");
+  if (q) params.push(`q=${encodeURIComponent(q)}`);
+  const qs = params.length > 0 ? `?${params.join("&")}` : "";
+
+  const res = await apiJson<{ sessions: SessionSummary[]; runs: RunRecord[] }>(
+    "GET",
+    `/api/v1/sessions${qs}`,
+  );
+  storeSignals.sessions.set(res.sessions);
+  storeSignals.runs.set(res.runs);
+
+  if (!getSelectedTraceId() && res.runs.length > 0) {
+    await selectTrace(res.runs[0].trace_id);
+  }
+}
+
+export async function selectTrace(traceId: string) {
+  storeSignals.selectedTraceId.set(traceId);
+  try {
+    const res = await apiJson<{ detail: RunDetail }>(
+      "GET",
+      `/api/v1/runs/${encodeURIComponent(traceId)}`,
+    );
+    storeSignals.selectedDetail.set(res.detail);
+  } catch {
+    storeSignals.selectedDetail.set(null);
+  }
+}
+
+export async function refreshWorkflowLiveDetail(traceId: string) {
+  try {
+    const res = await apiJson<{ detail: RunDetail }>(
+      "GET",
+      `/api/v1/runs/${encodeURIComponent(traceId)}`,
+    );
+    storeSignals.workflowLiveDetail.set(res.detail);
+  } catch {
+    // ignore
+  }
+}
+
+export async function startWorkflowRun(opts: {
+  workspaceId?: string;
+  workflowName: string;
+  input: Record<string, unknown>;
+  sessionId?: string;
+  source?: string;
+  switchToSessions?: boolean;
+}): Promise<RunRecord> {
+  const wsId = opts.workspaceId ?? getActiveWorkspaceId();
+  const res = await apiJson<{ run: RunRecord }>("POST", "/api/v1/runs", {
+    workspace_id: wsId,
+    workflow_name: opts.workflowName,
+    input: opts.input,
+    session_id: opts.sessionId || undefined,
+    source: opts.source ?? "studio",
+  });
+  storeSignals.workflowLiveTraceId.set(res.run.trace_id);
+  storeSignals.selectedTraceId.set(res.run.trace_id);
+  if (opts.switchToSessions) {
+    storeSignals.section.set("sessions");
+    storeSignals.runDetailOpen.set(true);
+  }
+  await refreshSessions();
+  await selectTrace(res.run.trace_id);
+  return res.run;
+}
+
+export async function cancelRun(traceId: string): Promise<void> {
+  await apiJson<{ run: RunRecord }>(
+    "POST",
+    `/api/v1/runs/${encodeURIComponent(traceId)}/cancel`,
+  );
+  await Promise.all([refreshSessions(), refreshApprovals(), refreshHealth(), refreshStats()]);
+  if (getSelectedTraceId() === traceId) {
+    await selectTrace(traceId);
+  }
+  if (getWorkflowLiveTraceId() === traceId) {
+    await refreshWorkflowLiveDetail(traceId);
+  }
+  pushToast({
+    title: L("Run cancelled", "已中止运行"),
+    tone: "info",
+    timeoutMs: 2500,
+  });
+}
+
+export async function refreshApprovals() {
+  const res = await apiJson<{ approvals: ApprovalRequestRecord[] }>("GET", "/api/v1/approvals");
+  storeSignals.pendingApprovals.set(res.approvals);
+  updateDockBadge(getPendingAttentionCount());
+}
+
+export async function decideApproval(
+  approvalId: string,
+  approved: boolean,
+  reason?: string,
+  editedArgs?: Record<string, unknown>,
+): Promise<void> {
+  await apiJson("POST", `/api/v1/approvals/${encodeURIComponent(approvalId)}/decide`, {
+    approved,
+    reason: reason || undefined,
+    decided_by: "studio-user",
+    ...(editedArgs !== undefined ? { edited_args: editedArgs } : {}),
+  });
+  await refreshApprovals();
+  const tid = getSelectedTraceId();
+  if (tid) await selectTrace(tid);
+  const liveTid = getWorkflowLiveTraceId();
+  if (liveTid && liveTid !== tid) {
+    await refreshWorkflowLiveDetail(liveTid);
+  }
+  dismissToast(`apr_${approvalId}`);
+  pushToast({
+    title: approved
+      ? L("Tool execution approved", "已批准执行工具")
+      : L("Tool execution rejected", "已拒绝执行工具"),
+    tone: approved ? "success" : "warning",
+    timeoutMs: 2500,
+  });
+}
+
+export async function refreshHumanInputs() {
+  try {
+    const res = await apiJson<{ human_inputs: HumanInputRequestRecord[] }>(
+      "GET",
+      "/api/v1/human-inputs",
+    );
+    storeSignals.pendingHumanInputs.set(res.human_inputs ?? []);
+    updateDockBadge(getPendingAttentionCount());
+  } catch {
+    // older daemons/mocks may not serve /api/v1/human-inputs
+  }
+}
+
+export async function submitHumanInput(
+  requestId: string,
+  values: Record<string, unknown>,
+): Promise<void> {
+  await apiJson("POST", `/api/v1/human-inputs/${encodeURIComponent(requestId)}/submit`, {
+    values,
+  });
+  storeSignals.pendingHumanInputs.update((list) =>
+    list.filter((item) => item.request_id !== requestId),
+  );
+  updateDockBadge(getPendingAttentionCount());
+  await refreshHumanInputs();
+  const tid = getSelectedTraceId();
+  if (tid) await selectTrace(tid);
+  const liveTid = getWorkflowLiveTraceId();
+  if (liveTid && liveTid !== tid) {
+    await refreshWorkflowLiveDetail(liveTid);
+  }
+  pushToast({
+    title: L("Human input submitted", "已提交人工输入"),
+    tone: "success",
+    timeoutMs: 2500,
+  });
+}
+
+async function notifyPendingApproval(apr: ApprovalRequestRecord) {
+  pushToast({
+    id: `apr_${apr.approval_id}`,
+    title: L(`Approval needed: ${apr.tool_name}`, `等待审批：${apr.tool_name}`),
+    description: `${apr.workflow_name} (${apr.session_id})`,
+    tone: "warning",
+    timeoutMs: 8000,
+  });
+
+  if (!desktopAvailable) return;
+  try {
+    const win = Window.get("main");
+    if (win && !win.state()?.focused) {
+      win.requestAttention({ critical: false });
+    }
+    if (!notificationPermissionAsked) {
+      notificationPermissionAsked = true;
+      await Notifications.requestPermission();
+    }
+    await Notifications.show({
+      id: `trace:${apr.trace_id}`,
+      title: L("Marklet Approval Required", "Marklet 需要审批"),
+      body: L(
+        `${apr.workflow_name} wants to run ${apr.tool_name}`,
+        `${apr.workflow_name} 请求运行 ${apr.tool_name}`,
+      ),
+    });
+  } catch {
+    // Notifications return "unavailable" inside unbundled `nsh run` hosts
+  }
+}
+
+function refreshIfWatchingTrace(traceId: string) {
+  if (traceId === getSelectedTraceId()) {
+    void selectTrace(traceId);
+  }
+  if (traceId === getWorkflowLiveTraceId()) {
+    void refreshWorkflowLiveDetail(traceId);
+  }
+}
+
+export function handleIncomingEvent(evt: RunEvent) {
+  switch (evt.event) {
+    case "run_started": {
+      const r = evt.data.run;
+      storeSignals.streamingOutputs.update((prev) => ({ ...prev, [r.trace_id]: "" }));
+      void refreshSessions();
+      void refreshHealth();
+      void refreshStats();
+      if (getSelectedTraceId() === r.trace_id || !getSelectedTraceId()) {
+        void selectTrace(r.trace_id);
+      }
+      if (r.source === "cli" || r.source === "http" || r.source === "schedule") {
+        pushToast({
+          title:
+            r.source === "schedule"
+              ? r.workflow_name.startsWith("job:")
+                ? L("Scheduled task triggered", "定时任务已触发")
+                : L("Scheduled workflow triggered", "定时工作流已触发")
+              : L(
+                  `External ${r.source.toUpperCase()} run started`,
+                  `外部 ${r.source.toUpperCase()} 运行已启动`,
+                ),
+          description: `${r.workflow_name} (${r.session_id})`,
+          tone: "info",
+        });
+      }
+      break;
+    }
+    case "step_started": {
+      refreshIfWatchingTrace(evt.data.trace_id);
+      break;
+    }
+    case "step_stream_delta": {
+      const tid = evt.data.trace_id;
+      storeSignals.streamingOutputs.update((prev) => ({
+        ...prev,
+        [tid]: (prev[tid] ?? "") + evt.data.delta,
+      }));
+      break;
+    }
+    case "step_finished": {
+      void refreshStats();
+      refreshIfWatchingTrace(evt.data.trace_id);
+      break;
+    }
+    case "approval_requested": {
+      const apr = evt.data.approval;
+      void refreshApprovals();
+      void refreshSessions();
+      void refreshStats();
+      refreshIfWatchingTrace(apr.trace_id);
+      void notifyPendingApproval(apr);
+      break;
+    }
+    case "approval_resolved": {
+      const apr = evt.data.approval;
+      dismissToast(`apr_${apr.approval_id}`);
+      void refreshApprovals();
+      void refreshStats();
+      refreshIfWatchingTrace(apr.trace_id);
+      break;
+    }
+    case "human_input_requested": {
+      const req = evt.data;
+      storeSignals.pendingHumanInputs.update((list) => {
+        const filtered = list.filter((item) => item.request_id !== req.request_id);
+        return [{ ...req, created_at: new Date().toISOString() }, ...filtered];
+      });
+      updateDockBadge(getPendingAttentionCount());
+      void refreshHumanInputs();
+      void refreshSessions();
+      refreshIfWatchingTrace(req.trace_id);
+      break;
+    }
+    case "human_input_resolved": {
+      const ev = evt.data;
+      storeSignals.pendingHumanInputs.update((list) =>
+        list.filter((item) => item.request_id !== ev.request_id),
+      );
+      updateDockBadge(getPendingAttentionCount());
+      void refreshHumanInputs();
+      void refreshSessions();
+      refreshIfWatchingTrace(ev.trace_id);
+      break;
+    }
+    case "run_finished": {
+      const r = evt.data.run;
+      void refreshSessions();
+      void refreshHealth();
+      void refreshStats();
+      if (
+        r.source === "schedule" ||
+        getScheduleStatuses().some((s) => s.workflow_name === r.workflow_name) ||
+        (r.total_tokens?.total_tokens ?? 0) > 0
+      ) {
+        void refreshSchedules();
+      }
+      if ((r.total_tokens?.total_tokens ?? 0) > 0 && r.workspace_id === getActiveWorkspaceId()) {
+        void refreshWorkflows(r.workspace_id);
+      }
+      refreshIfWatchingTrace(r.trace_id);
+      if (r.status === "failed") {
+        pushToast({
+          title: L(`Run failed: ${r.workflow_name}`, `运行失败：${r.workflow_name}`),
+          description: r.error ?? L("Check step trace for details", "请查看步骤追踪详情"),
+          tone: "danger",
+        });
+      }
+      break;
+    }
+    case "mcp_status_changed": {
+      if (evt.data.workspace_id === getActiveWorkspaceId()) {
+        storeSignals.mcpServers.set(evt.data.servers);
+        void refreshTools(evt.data.workspace_id);
+        void refreshWorkflows(evt.data.workspace_id);
+        void refreshActiveWorkflowDiagnostics(evt.data.workspace_id);
+      }
+      void refreshHealth();
+      break;
+    }
+    case "workspace_changed": {
+      if (evt.data.workspace_id === getActiveWorkspaceId()) {
+        void refreshWorkflows(evt.data.workspace_id);
+        void refreshWorkspaceTests(evt.data.workspace_id);
+        void refreshActiveWorkflowDiagnostics(evt.data.workspace_id);
+        void refreshSchedules(evt.data.workspace_id);
+        void refreshServices(evt.data.workspace_id);
+      }
+      void refreshStats();
+      break;
+    }
+    case "service_status_changed": {
+      if (evt.data.workspace_id === getActiveWorkspaceId()) {
+        void refreshServices(evt.data.workspace_id);
+      }
+      break;
+    }
+  }
+}
