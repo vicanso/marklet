@@ -660,6 +660,7 @@ pub struct WorkflowValidationOptions<'a> {
     pub available_workflows: Option<&'a HashSet<String>>,
     pub configured_mcp_servers: Option<&'a HashSet<String>>,
     pub workflow_contracts: Option<&'a HashMap<String, ParsedWorkflow>>,
+    pub tool_output_schemas: Option<&'a HashMap<String, Value>>,
 }
 
 /// Shared Case Map matcher (`branch`, `workflow`, `tool`) preserving `__empty__` / `__non_empty__` / `default` priority.
@@ -729,6 +730,7 @@ pub fn validate_workflow_with_context(
             available_workflows,
             configured_mcp_servers,
             workflow_contracts: None,
+            tool_output_schemas: None,
         },
     )
 }
@@ -745,6 +747,7 @@ pub fn validate_workflow_with_options(
     let available_workflows = opts.available_workflows;
     let configured_mcp_servers = opts.configured_mcp_servers;
     let workflow_contracts = opts.workflow_contracts;
+    let tool_output_schemas = opts.tool_output_schemas;
     let mut diags = Vec::new();
 
     if wf.name.trim().is_empty() {
@@ -1679,6 +1682,29 @@ pub fn validate_workflow_with_options(
                 continue;
             };
             let target_step = &wf.steps[idx];
+            if target_step.step_type == StepType::Tool && target_step.foreach.is_none() {
+                if let Some(tool_schemas) = tool_output_schemas {
+                    for tool_name in collect_tool_step_targets(target_step) {
+                        if let Some(props) = tool_schemas
+                            .get(tool_name)
+                            .and_then(|s| s.get("properties"))
+                            .and_then(|p| p.as_object())
+                        {
+                            if !props.contains_key(ref_field) {
+                                diags.push(diag(
+                                    *line,
+                                    DiagnosticSeverity::Warning,
+                                    "UNKNOWN_TOOL_OUTPUT_FIELD",
+                                    format!(
+                                        "Referenced field `{ref_field}` is not declared in tool `{tool_name}` output_schema"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if target_step.step_type != StepType::Workflow {
                 continue;
             }
@@ -1816,7 +1842,46 @@ pub fn validate_workflow_with_options(
                             ));
                         }
                     }
-                    StepType::Tool | StepType::End => {
+                    StepType::Tool => {
+                        let candidates = collect_tool_step_targets(step);
+                        let mut verified_any = false;
+                        if let Some(tool_schemas) = tool_output_schemas {
+                            for tool_name in &candidates {
+                                if let Some(props) = tool_schemas
+                                    .get(*tool_name)
+                                    .and_then(|s| s.get("properties"))
+                                    .and_then(|p| p.as_object())
+                                {
+                                    verified_any = true;
+                                    for req in &wf_required {
+                                        if !props.contains_key(*req) {
+                                            diags.push(diag(
+                                                line,
+                                                DiagnosticSeverity::Error,
+                                                "OUTPUT_SCHEMA_MISSING_REQUIRED",
+                                                format!(
+                                                    "Terminal step `{}` output schema misses required workflow output field `{req}`",
+                                                    step.id
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !verified_any {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Warning,
+                                "OUTPUT_SCHEMA_UNVERIFIED",
+                                format!(
+                                    "Terminal step `{}` has no declared output schema to verify workflow `output_schema`",
+                                    step.id
+                                ),
+                            ));
+                        }
+                    }
+                    StepType::End => {
                         diags.push(diag(
                             line,
                             DiagnosticSeverity::Warning,
@@ -1834,6 +1899,22 @@ pub fn validate_workflow_with_options(
     }
 
     diags
+}
+
+fn collect_tool_step_targets(step: &StepDefinition) -> Vec<&str> {
+    if let Some(static_tool) = step
+        .tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("{{"))
+    {
+        return vec![static_tool];
+    }
+    step.cases
+        .values()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.contains("{{"))
+        .collect()
 }
 
 fn collect_workflow_step_targets(step: &StepDefinition) -> Vec<&str> {

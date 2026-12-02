@@ -27,8 +27,8 @@ use marklet_core::config::schedules::{
 };
 use marklet_core::config::secrets::{extract_env_var_names, SecretRedactor, SecretResolver};
 use marklet_core::config::tools::{
-    load_tools_file, parse_tools_yaml, serialize_tools_yaml, McpServerConfig, ToolConfig,
-    ToolType, ToolsYamlFile, TsRuntime,
+    load_tools_file, parse_tools_yaml, serialize_tools_yaml, validate_tools_diagnostics,
+    McpServerConfig, ToolConfig, ToolType, ToolsYamlFile, TsRuntime,
 };
 use marklet_core::config::workflow::{
     collect_workspace_workflow_names, collect_workspace_workflows, infer_input_fields,
@@ -450,6 +450,7 @@ impl DaemonState {
             if wf_dir.exists() {
                 let reg_tools = rt.registry.registered_names().await;
                 let approval_tools = rt.registry.approval_gated_names().await;
+                let tool_output_schemas = rt.registry.tool_output_schemas().await;
                 let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
                 let avail_wfs = collect_workspace_workflow_names(&wf_dir);
                 let wf_contracts = collect_workspace_workflows(&wf_dir);
@@ -481,6 +482,7 @@ impl DaemonState {
                                 available_workflows: Some(&avail_wfs),
                                 configured_mcp_servers: Some(&configured_mcp),
                                 workflow_contracts: Some(&wf_contracts),
+                                tool_output_schemas: Some(&tool_output_schemas),
                             },
                         );
                         if diags.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
@@ -957,6 +959,7 @@ impl DaemonState {
         }
         let reg_tools = rt.registry.registered_names().await;
         let approval_tools = rt.registry.approval_gated_names().await;
+        let tool_output_schemas = rt.registry.tool_output_schemas().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
         let avail_wfs = collect_workspace_workflow_names(&wf_dir);
         let wf_contracts = collect_workspace_workflows(&wf_dir);
@@ -986,6 +989,7 @@ impl DaemonState {
                             available_workflows: Some(&avail_wfs),
                             configured_mcp_servers: Some(&configured_mcp),
                             workflow_contracts: Some(&wf_contracts),
+                            tool_output_schemas: Some(&tool_output_schemas),
                         },
                     );
                     let error_count = diags
@@ -1062,6 +1066,7 @@ impl DaemonState {
     ) -> WorkflowDetail {
         let reg_tools = rt.registry.registered_names().await;
         let approval_tools = rt.registry.approval_gated_names().await;
+        let tool_output_schemas = rt.registry.tool_output_schemas().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
         let wf_dir = Path::new(&rt.workspace.path).join("workflows");
         let avail_wfs = collect_workspace_workflow_names(&wf_dir);
@@ -1079,6 +1084,7 @@ impl DaemonState {
                         available_workflows: Some(&avail_wfs),
                         configured_mcp_servers: Some(&configured_mcp),
                         workflow_contracts: Some(&wf_contracts),
+                        tool_output_schemas: Some(&tool_output_schemas),
                     },
                 );
                 let inputs = infer_input_fields(&parsed);
@@ -1200,7 +1206,13 @@ impl DaemonState {
         raw_yaml: &str,
     ) -> Result<ToolsOverview, String> {
         let rt = self.ensure_runtime(workspace_id).await?;
-        parse_tools_yaml(raw_yaml, "config/tools.yaml").map_err(|e| e.to_string())?;
+        let parsed = parse_tools_yaml(raw_yaml, "config/tools.yaml").map_err(|e| e.to_string())?;
+        if let Some(err_diag) = validate_tools_diagnostics(&parsed)
+            .into_iter()
+            .find(|d| d.severity == DiagnosticSeverity::Error)
+        {
+            return Err(err_diag.message);
+        }
         let cfg_dir = Path::new(&rt.workspace.path).join("config");
         std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
         std::fs::write(cfg_dir.join("tools.yaml"), raw_yaml).map_err(|e| e.to_string())?;
@@ -2297,10 +2309,11 @@ impl DaemonState {
                         timeout_ms: job.timeout_ms,
                         max_output_chars: job.max_output_chars,
                         require_approval: false,
-                        parameters: json!({
+                        parameters: Some(json!({
                             "type": "object",
                             "additionalProperties": true
-                        }),
+                        })),
+                        output_schema: None,
                     };
                     tokio::select! {
                         _ = cancel_token.cancelled() => {

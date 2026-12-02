@@ -262,9 +262,11 @@ export function ToolEditorDialog(props: {
   const tsEnvText = signal("");
 
   const paramMode = signal<"form" | "json">("form");
+  const hasExplicitParams = signal(false);
   const baseSchema = signal<Record<string, unknown> | null>(null);
   const params = signal<ParamRow[]>([]);
   const schemaText = signal('{\n  "type": "object",\n  "properties": {},\n  "additionalProperties": false\n}');
+  const outputSchemaText = signal("");
 
   const timeoutMs = signal("10000");
   const maxOutputChars = signal("8000");
@@ -301,7 +303,10 @@ export function ToolEditorDialog(props: {
           "export default async function (input: Record<string, unknown>, ctx) {\n  return { ok: true, input };\n}\n",
       );
       tsEnvText.set(formatKeyValueLines(init.env, "="));
-      const schemaObj = (init.parameters ?? { type: "object", properties: {}, additionalProperties: false }) as Record<
+      const explicitSchema =
+        init.parameters && typeof init.parameters === "object" ? init.parameters : null;
+      hasExplicitParams.set(Boolean(explicitSchema));
+      const schemaObj = (explicitSchema ?? { type: "object", properties: {}, additionalProperties: false }) as Record<
         string,
         unknown
       >;
@@ -309,6 +314,11 @@ export function ToolEditorDialog(props: {
       paramMode.set(schemaRequiresJsonMode(schemaObj) ? "json" : "form");
       params.set(rowsFromSchema(schemaObj));
       schemaText.set(JSON.stringify(schemaObj, null, 2));
+      outputSchemaText.set(
+        init.output_schema && typeof init.output_schema === "object"
+          ? JSON.stringify(init.output_schema, null, 2)
+          : "",
+      );
       timeoutMs.set(String(init.timeout_ms ?? 10000));
       maxOutputChars.set(String(init.max_output_chars ?? 8000));
       requireApproval.set(Boolean(init.require_approval));
@@ -331,10 +341,12 @@ export function ToolEditorDialog(props: {
         "export default async function (input: Record<string, unknown>, ctx) {\n  return { ok: true, input };\n}\n",
       );
       tsEnvText.set("");
+      hasExplicitParams.set(false);
       baseSchema.set(null);
       paramMode.set("form");
       params.set([]);
       schemaText.set('{\n  "type": "object",\n  "properties": {},\n  "additionalProperties": false\n}');
+      outputSchemaText.set("");
       timeoutMs.set("10000");
       maxOutputChars.set("8000");
       requireApproval.set(false);
@@ -388,12 +400,14 @@ export function ToolEditorDialog(props: {
     if (nextMode === paramMode()) return;
     errorMsg.set(null);
     if (nextMode === "json") {
+      hasExplicitParams.set(true);
       schemaText.set(JSON.stringify(rowsToSchema(params(), baseSchema()), null, 2));
       paramMode.set("json");
       return;
     }
     try {
       const parsed = JSON.parse(schemaText()) as Record<string, unknown>;
+      hasExplicitParams.set(true);
       baseSchema.set(parsed);
       params.set(rowsFromSchema(parsed));
       paramMode.set("form");
@@ -408,6 +422,7 @@ export function ToolEditorDialog(props: {
   };
 
   const updateParamRow = (id: number, patch: Partial<ParamRow>) => {
+    hasExplicitParams.set(true);
     params.update((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
   };
 
@@ -427,7 +442,7 @@ export function ToolEditorDialog(props: {
       return;
     }
 
-    let parameters: Record<string, unknown>;
+    let parameters: Record<string, unknown> | undefined;
     if (paramMode() === "json") {
       try {
         parameters = JSON.parse(schemaText()) as Record<string, unknown>;
@@ -441,8 +456,29 @@ export function ToolEditorDialog(props: {
         sectionTab.set("params");
         return;
       }
-    } else {
+    } else if (params().length > 0 || hasExplicitParams()) {
       parameters = rowsToSchema(params(), baseSchema());
+    }
+
+    let outputSchema: Record<string, unknown> | undefined;
+    const rawOutSchema = outputSchemaText().trim();
+    if (rawOutSchema) {
+      try {
+        const parsedOut = JSON.parse(rawOutSchema) as unknown;
+        if (!parsedOut || typeof parsedOut !== "object" || Array.isArray(parsedOut)) {
+          throw new Error("must be a JSON object");
+        }
+        outputSchema = parsedOut as Record<string, unknown>;
+      } catch (err) {
+        errorMsg.set(
+          L(
+            `Invalid output_schema JSON: ${err instanceof Error ? err.message : String(err)}`,
+            `output_schema JSON 格式无效：${err instanceof Error ? err.message : String(err)}`,
+          ),
+        );
+        sectionTab.set("params");
+        return;
+      }
     }
 
     let parsedBody: unknown = undefined;
@@ -491,6 +527,7 @@ export function ToolEditorDialog(props: {
       max_output_chars: Number.isFinite(parsedMaxChars) && parsedMaxChars > 0 ? parsedMaxChars : 8000,
       require_approval: requireApproval(),
       parameters,
+      output_schema: outputSchema,
     };
 
     if (payload.type === "bash" && !payload.command) {
@@ -729,7 +766,8 @@ export function ToolEditorDialog(props: {
                           icon="plus"
                           label={L("Add parameter", "添加参数")}
                           testID="tool-add-param-btn"
-                          onPress={() =>
+                          onPress={() => {
+                            hasExplicitParams.set(true);
                             params.update((prev) => [
                               ...prev,
                               {
@@ -740,13 +778,31 @@ export function ToolEditorDialog(props: {
                                 description: "",
                                 required: true,
                               },
-                            ])
-                          }
+                            ]);
+                          }}
                         />
                       </View>
                     </View>
                   </If>
                 </View>
+
+                {/* Output schema */}
+                <Field
+                  label={L("Output Schema (optional JSON Schema)", "输出 Schema（可选 JSON Schema）")}
+                  description={L(
+                    "When set, tool JSON outputs are validated at runtime and in static template checks.",
+                    "填写后将在运行时校验工具返回的 JSON 结构，并在工作流静态检查中校验引用字段。",
+                  )}
+                >
+                  <Textarea
+                    testID="tool-output-schema-input"
+                    value={outputSchemaText()}
+                    monospace
+                    minHeight={84}
+                    placeholder={'{\n  "type": "object",\n  "properties": { "ok": { "type": "boolean" } },\n  "required": ["ok"]\n}'}
+                    onChange={(val) => outputSchemaText.set(val)}
+                  />
+                </Field>
 
                 {/* Execution limits */}
                 <View style={{ flexDirection: "row", gap: 12 }}>

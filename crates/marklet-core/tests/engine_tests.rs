@@ -122,11 +122,12 @@ async fn bash_tool_prevents_shell_injection_and_validates_schema() {
         timeout_ms: 2000,
         max_output_chars: 100,
         require_approval: false,
-        parameters: json!({
+        parameters: Some(json!({
             "type": "object",
             "properties": { "val": { "type": "string" } },
             "required": ["val"]
-        }),
+        })),
+        output_schema: None,
     };
 
     let resolver = SecretResolver::new(dir.path().to_path_buf(), Some(dir.path()));
@@ -1592,14 +1593,15 @@ export default async function (input: Payload, ctx: { hash: (a: "sha1" | "sha256
         timeout_ms: 3000,
         max_output_chars: 4000,
         require_approval: false,
-        parameters: json!({
+        parameters: Some(json!({
             "type": "object",
             "properties": {
                 "text": { "type": "string" },
                 "tags": { "type": "array" }
             },
             "required": ["text"]
-        }),
+        })),
+        output_schema: None,
     };
 
     let outcome = execute_ts_tool(
@@ -1695,11 +1697,12 @@ export default async function (
         timeout_ms: 8000,
         max_output_chars: 4000,
         require_approval: false,
-        parameters: json!({
+        parameters: Some(json!({
             "type": "object",
             "properties": { "echo": { "type": "string" } },
             "required": ["echo"]
-        }),
+        })),
+        output_schema: None,
     };
 
     let mut tested_runtimes = 0usize;
@@ -4364,6 +4367,7 @@ Should not allow prompt section on tool step
             available_workflows: None,
             configured_mcp_servers: None,
             workflow_contracts: None,
+            tool_output_schemas: None,
         },
     );
 
@@ -4826,6 +4830,7 @@ steps:
             available_workflows: Some(&avail_wfs),
             configured_mcp_servers: None,
             workflow_contracts: Some(&contracts),
+            tool_output_schemas: None,
         },
     );
 
@@ -5151,4 +5156,420 @@ Explain {{input.topic}} in three bullet points.
     assert_eq!(detail.steps.len(), 1);
     assert_eq!(detail.steps[0].step_id, "main");
     assert_eq!(detail.steps[0].model.as_deref(), Some("mock-smart"));
+}
+
+#[tokio::test]
+async fn tool_parameter_inference_optional_and_placeholder_warnings() {
+    use marklet_core::config::tools::{
+        parse_tools_yaml, validate_tools_diagnostics, ToolsYamlFile,
+    };
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+
+    // 1. Bash tool omitting `parameters`: infer required `limit` and optional `repo?`
+    let tools_yaml = r#"
+tools:
+  - name: git_log_sim
+    type: bash
+    description: "Simulate log flags"
+    command: "/bin/echo"
+    args: ["--limit", "{{limit}}", "{{repo?}}"]
+  - name: http_hook
+    type: http
+    description: "HTTP placeholders"
+    url: "https://example.com/{{tenant}}/items/{{item?}}"
+    headers:
+      X-Trace: "{{trace_id?}}"
+    body:
+      nested:
+        tags: ["{{item}}", "{{opt?}}"]
+  - name: ts_any
+    type: ts
+    description: "TS without explicit params"
+    code: "export default async function(input) { return input; }"
+  - name: mismatch_tool
+    type: bash
+    description: "Explicit params missing extra placeholder"
+    command: "/bin/echo"
+    args: ["--known", "{{known}}", "--extra", "{{extra}}"]
+    parameters:
+      type: object
+      properties:
+        known: { type: integer }
+      required: ["known"]
+      additionalProperties: false
+"#;
+    let parsed: ToolsYamlFile = parse_tools_yaml(tools_yaml, "tools.yaml").unwrap();
+
+    let git_tool = parsed.tools.iter().find(|t| t.name == "git_log_sim").unwrap();
+    assert!(git_tool.parameters.is_none());
+    assert_eq!(
+        git_tool.effective_parameters(),
+        json!({
+            "type": "object",
+            "properties": {
+                "limit": { "type": "string" },
+                "repo": { "type": "string" }
+            },
+            "required": ["limit"],
+            "additionalProperties": false
+        })
+    );
+
+    // `item` appeared with `?` in url and without `?` in body -> required!
+    let http_tool = parsed.tools.iter().find(|t| t.name == "http_hook").unwrap();
+    let http_eff = http_tool.effective_parameters();
+    let http_req: Vec<&str> = http_eff["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(http_req.contains(&"tenant"));
+    assert!(http_req.contains(&"item"));
+    assert!(!http_req.contains(&"trace_id"));
+    assert!(!http_req.contains(&"opt"));
+
+    // TypeScript tool without explicit `parameters` defaults to `{ type: "object" }`
+    let ts_tool = parsed.tools.iter().find(|t| t.name == "ts_any").unwrap();
+    assert_eq!(ts_tool.effective_parameters(), json!({ "type": "object" }));
+
+    // Explicit `parameters` NOT merged, and missing `{{extra}}` emits PLACEHOLDER_NOT_IN_PARAMETERS
+    let mismatch = parsed.tools.iter().find(|t| t.name == "mismatch_tool").unwrap();
+    assert!(mismatch.effective_parameters()["properties"]
+        .get("extra")
+        .is_none());
+
+    let diags = validate_tools_diagnostics(&parsed);
+    assert!(
+        diags.iter().any(|d| {
+            d.tool_name == "mismatch_tool"
+                && d.code == "PLACEHOLDER_NOT_IN_PARAMETERS"
+                && d.severity == DiagnosticSeverity::Warning
+                && d.message.contains("extra")
+        }),
+        "{diags:?}"
+    );
+
+    // Runtime execution with omitted optional `repo?` vs provided `repo`
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = ToolRegistry::new(ws_dir.clone());
+    registry
+        .reload(&ws_dir, &parsed, &resolver, &redactor)
+        .await;
+
+    let info = registry.get_tool_info("git_log_sim").await.unwrap();
+    assert_eq!(info.parameters, git_tool.effective_parameters());
+
+    let out_omitted = registry
+        .execute("git_log_sim", &json!({ "limit": "5" }), &resolver, &redactor)
+        .await;
+    assert_eq!(out_omitted.into_tool_content(), "--limit 5");
+
+    let out_with_opt = registry
+        .execute(
+            "git_log_sim",
+            &json!({ "limit": "5", "repo": "marklet" }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert_eq!(out_with_opt.into_tool_content(), "--limit 5 marklet");
+
+    let missing_req = registry
+        .execute("git_log_sim", &json!({ "repo": "marklet" }), &resolver, &redactor)
+        .await;
+    assert!(!missing_req.is_ok());
+}
+
+#[tokio::test]
+async fn tool_output_schema_in_step_vs_llm_loop_and_static_checks() {
+    use marklet_core::config::models::builtin_mock_model;
+    use marklet_core::config::tools::{
+        parse_tools_yaml, validate_tools_diagnostics, ToolsYamlFile,
+    };
+    use marklet_core::config::workflow::{
+        validate_workflow_with_options, WorkflowValidationOptions,
+    };
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+
+    // Invalid output_schema static diagnostic
+    let bad_tools: ToolsYamlFile = parse_tools_yaml(
+        r#"
+tools:
+  - name: bad_out_tool
+    type: bash
+    description: "Invalid output_schema"
+    command: "/bin/echo"
+    args: ["{}"]
+    output_schema:
+      type: 12345
+"#,
+        "tools.yaml",
+    )
+    .unwrap();
+    assert!(
+        validate_tools_diagnostics(&bad_tools)
+            .iter()
+            .any(|d| d.code == "INVALID_TOOL_OUTPUT_SCHEMA" && d.severity == DiagnosticSeverity::Error),
+    );
+
+    // Valid output_schema failing at runtime (`{bad: 1}` vs `required: ["ok"]`)
+    let tools_file: ToolsYamlFile = parse_tools_yaml(
+        r#"
+tools:
+  - name: return_bad_json
+    type: bash
+    description: "Returns JSON missing required field ok"
+    command: "/bin/echo"
+    args: ['{"bad":1}']
+    output_schema:
+      type: object
+      properties:
+        ok: { type: boolean }
+      required: ["ok"]
+"#,
+        "tools.yaml",
+    )
+    .unwrap();
+
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+
+    let reg_tools = registry.registered_names().await;
+    let tool_output_schemas = registry.tool_output_schemas().await;
+    let mut reg_models = HashSet::new();
+    reg_models.insert("mock-smart".to_string());
+
+    // Static check: referencing missing output field warns UNKNOWN_TOOL_OUTPUT_FIELD
+    let wf_warn = parse_workflow_markdown(
+        r#"---
+name: check_tool_out
+model: mock-smart
+steps:
+  - id: run_tool
+    type: tool
+    tool: return_bad_json
+    args: {}
+  - id: done
+    type: end
+---
+
+## done
+Missing {{steps.run_tool.output.nonexistent}}
+"#,
+    )
+    .unwrap();
+    let diags = validate_workflow_with_options(
+        &wf_warn,
+        &WorkflowValidationOptions {
+            registered_tools: Some(&reg_tools),
+            registered_models: Some(&reg_models),
+            tool_output_schemas: Some(&tool_output_schemas),
+            ..Default::default()
+        },
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "UNKNOWN_TOOL_OUTPUT_FIELD" && d.severity == DiagnosticSeverity::Warning),
+        "{diags:?}"
+    );
+
+    let db_path = home.path().join("tool_out_schema.db");
+    let store = Arc::new(TursoStore::open(&db_path).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_tool_schema".to_string(),
+        name: "ws_tool_schema".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let mut models = BTreeMap::new();
+    models.insert("mock-smart".to_string(), builtin_mock_model());
+
+    // (A) In a `tool` step: fails with `tool_output_schema_violation:`, retried twice, and routes to `on_error`
+    let step_wf = parse_workflow_markdown(
+        r#"---
+name: tool_step_violation
+model: mock-smart
+steps:
+  - id: call_bad
+    type: tool
+    tool: return_bad_json
+    args: {}
+    retry:
+      max_attempts: 2
+      backoff: "1ms"
+    on_error: fallback
+    terminal: true
+  - id: fallback
+    type: end
+---
+
+## fallback
+Captured {{steps.call_bad.error}}
+"#,
+    )
+    .unwrap();
+    let run_step = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_tool_out_step".to_string(),
+        session_id: "sess_tool_out_step".to_string(),
+        workspace: ws.clone(),
+        workflow: step_wf,
+        input: json!({}),
+        source: "test".to_string(),
+        models: models.clone(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run_step.status, RunStatus::Completed);
+    let final_out = run_step.final_output.as_deref().unwrap_or("");
+    assert!(
+        final_out.contains("tool_output_schema_violation:"),
+        "expected tool_output_schema_violation in fallback, got: {final_out}"
+    );
+    let det_step = store.get_run_detail("trc_tool_out_step").await.unwrap().unwrap();
+    assert_eq!(det_step.steps[0].attempts, 2);
+
+    // (B) Inside an `llm` tool-calling loop: model receives `ERROR: tool_output_schema_violation`
+    let llm_wf = parse_workflow_markdown(
+        r#"---
+name: llm_loop_violation
+model: mock-smart
+steps:
+  - id: agent
+    type: llm
+    tools: ["return_bad_json"]
+    terminal: true
+---
+
+## agent
+Call the tool to verify.
+"#,
+    )
+    .unwrap();
+    let run_llm = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_tool_out_llm".to_string(),
+        session_id: "sess_tool_out_llm".to_string(),
+        workspace: ws,
+        workflow: llm_wf,
+        input: json!({}),
+        source: "test".to_string(),
+        models,
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run_llm.status, RunStatus::Completed);
+    let det_llm = store.get_run_detail("trc_tool_out_llm").await.unwrap().unwrap();
+    assert_eq!(det_llm.steps[0].tool_calls.len(), 1);
+    assert_eq!(det_llm.steps[0].tool_calls[0].status, "error");
+    assert!(
+        det_llm.steps[0].tool_calls[0]
+            .output_summary
+            .starts_with("ERROR: tool_output_schema_violation:"),
+        "{:?}",
+        det_llm.steps[0].tool_calls[0]
+    );
+}
+
+#[tokio::test]
+async fn mcp_output_schema_import_and_explicit_override() {
+    use marklet_core::config::tools::{parse_tools_yaml, ToolsYamlFile};
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    // 1. Default built-in `marklet mcp-demo` imports `outputSchema` on `crm.get_refund_policy`
+    let base_tools: ToolsYamlFile = parse_tools_yaml(
+        r#"
+mcp_servers:
+  - name: crm
+    transport: stdio
+    command: "marklet"
+    args: ["mcp-demo"]
+"#,
+        "tools.yaml",
+    )
+    .unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = ToolRegistry::new(ws_dir.clone());
+    registry
+        .reload(&ws_dir, &base_tools, &resolver, &redactor)
+        .await;
+
+    let policy_info = registry
+        .get_tool_info("crm.get_refund_policy")
+        .await
+        .expect("crm.get_refund_policy loaded");
+    let imported = policy_info
+        .output_schema
+        .expect("MCP outputSchema imported");
+    assert!(imported["properties"]["policy_summary"].is_object());
+
+    // 2. Explicit `tool_output_schemas` override wins over MCP discovered `outputSchema`
+    let override_tools: ToolsYamlFile = parse_tools_yaml(
+        r#"
+mcp_servers:
+  - name: crm
+    transport: stdio
+    command: "marklet"
+    args: ["mcp-demo"]
+    tool_output_schemas:
+      get_refund_policy:
+        type: object
+        properties:
+          custom_flag: { type: string }
+        required: ["custom_flag"]
+"#,
+        "tools.yaml",
+    )
+    .unwrap();
+    registry
+        .reload(&ws_dir, &override_tools, &resolver, &redactor)
+        .await;
+    let overridden = registry
+        .get_tool_info("crm.get_refund_policy")
+        .await
+        .unwrap()
+        .output_schema
+        .unwrap();
+    assert!(overridden["properties"]["custom_flag"].is_object());
+    assert!(overridden["properties"].get("policy_summary").is_none());
 }

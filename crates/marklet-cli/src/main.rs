@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use futures::StreamExt;
 use marklet_core::config::models::{load_default_model_for_workspace, load_models_for_workspace};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-use marklet_core::config::tools::{load_tools_file, ToolType, TsRuntime};
+use marklet_core::config::tools::{load_tools_file, validate_tools_diagnostics, ToolType, TsRuntime};
 use marklet_core::config::workflow::{
     collect_workspace_workflow_names, collect_workspace_workflows, parse_workflow_markdown,
     validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
@@ -641,6 +641,7 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
 
     let reg_tools = registry.registered_names().await;
     let approval_tools = registry.approval_gated_names().await;
+    let tool_output_schemas = registry.tool_output_schemas().await;
     let reg_models: HashSet<String> = models.keys().cloned().collect();
     let configured_mcp: HashSet<String> = tools_file
         .mcp_servers
@@ -649,6 +650,17 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
         .collect();
 
     let mut total_errors = 0usize;
+    for d in validate_tools_diagnostics(&tools_file) {
+        let tag = match d.severity {
+            DiagnosticSeverity::Error => {
+                total_errors += 1;
+                "ERR"
+            }
+            DiagnosticSeverity::Warning => "WRN",
+            DiagnosticSeverity::Info => "INF",
+        };
+        println!("{tag} tools.yaml [{}] {}", d.code, d.message);
+    }
     if let Some(dm) = default_model.as_deref().filter(|s| !s.is_empty()) {
         if !reg_models.contains(dm) {
             total_errors += 1;
@@ -714,6 +726,7 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
                         available_workflows: Some(&avail_wfs),
                         configured_mcp_servers: Some(&configured_mcp),
                         workflow_contracts: Some(&wf_contracts),
+                        tool_output_schemas: Some(&tool_output_schemas),
                     },
                 );
                 if diags.is_empty() {

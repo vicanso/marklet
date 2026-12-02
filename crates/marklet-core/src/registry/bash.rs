@@ -55,25 +55,35 @@ pub fn validate_tool_args(schema: &Value, args: &Value) -> Result<(), String> {
 }
 
 pub fn render_tool_param_template(template: &str, args: &Value) -> Result<String, String> {
-    let re = Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}").expect("valid regex");
+    let re = Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)(\?)?\s*\}\}").expect("valid regex");
     let mut missing: Option<String> = None;
     let out = re.replace_all(template, |caps: &regex::Captures| {
         let key = &caps[1];
+        let is_optional = caps.get(2).is_some();
         let trimmed = key.strip_prefix("input.").unwrap_or(key);
         match lookup_arg_path(args, trimmed) {
-            Some(val) => value_to_display_string(&val),
-            None => {
-                if missing.is_none() {
+            Some(Value::Null) | None => {
+                if !is_optional && missing.is_none() {
                     missing = Some(key.to_string());
                 }
                 String::new()
             }
+            Some(val) => value_to_display_string(&val),
         }
     });
     if let Some(m) = missing {
         return Err(format!("missing argument `{m}`"));
     }
     Ok(out.into_owned())
+}
+
+fn standalone_optional_placeholder_missing(template: &str, args: &Value) -> bool {
+    let re = Regex::new(r"^\s*\{\{\s*([a-zA-Z0-9_.-]+)\?\s*\}\}\s*$").expect("valid regex");
+    let Some(caps) = re.captures(template) else {
+        return false;
+    };
+    let trimmed = caps[1].strip_prefix("input.").unwrap_or(&caps[1]);
+    matches!(lookup_arg_path(args, trimmed), None | Some(Value::Null))
 }
 
 fn lookup_arg_path(args: &Value, path: &str) -> Option<Value> {
@@ -116,7 +126,8 @@ pub async fn execute_bash_tool(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> ToolExecOutcome {
-    if let Err(err) = validate_tool_args(&config.parameters, args) {
+    let effective_params = config.effective_parameters();
+    if let Err(err) = validate_tool_args(&effective_params, args) {
         return ToolExecOutcome::ValidationError(err);
     }
 
@@ -136,6 +147,9 @@ pub async fn execute_bash_tool(
 
     let mut rendered_args = Vec::with_capacity(config.args.len());
     for arg_tpl in &config.args {
+        if standalone_optional_placeholder_missing(arg_tpl, args) {
+            continue;
+        }
         let with_params = match render_tool_param_template(arg_tpl, args) {
             Ok(s) => s,
             Err(e) => return ToolExecOutcome::ValidationError(e),

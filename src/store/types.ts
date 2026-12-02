@@ -319,6 +319,7 @@ export interface UnifiedToolInfo {
   source: UnifiedToolSource;
   description: string;
   parameters: unknown;
+  output_schema?: Record<string, unknown> | null;
   require_approval: boolean;
   timeout_ms: number;
   max_output_chars: number;
@@ -352,7 +353,8 @@ export interface ToolConfig {
   timeout_ms: number;
   max_output_chars: number;
   require_approval: boolean;
-  parameters: Record<string, unknown>;
+  parameters?: Record<string, unknown> | null;
+  output_schema?: Record<string, unknown> | null;
 }
 
 export interface McpServerConfig {
@@ -365,6 +367,7 @@ export interface McpServerConfig {
   url?: string | null;
   headers?: Record<string, string>;
   require_approval_tools?: string[];
+  tool_output_schemas?: Record<string, Record<string, unknown>>;
   timeout_ms: number;
 }
 

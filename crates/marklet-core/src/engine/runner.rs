@@ -52,6 +52,31 @@ pub struct ExecuteRunParams {
     pub parent_trace_id: Option<String>,
 }
 
+fn validate_tool_output_against_schema(
+    tool_name: &str,
+    schema: &Value,
+    raw_text: &str,
+) -> Result<Value, String> {
+    let validator = jsonschema::validator_for(schema).map_err(|e| {
+        format!("tool_output_schema_violation: invalid output_schema on tool `{tool_name}`: {e}")
+    })?;
+    let parsed: Value = serde_json::from_str(raw_text).map_err(|e| {
+        format!("tool_output_schema_violation: tool `{tool_name}` output is not valid JSON: {e}")
+    })?;
+    let errors: Vec<String> = validator
+        .iter_errors(&parsed)
+        .map(|err| format!("{} ({})", err, err.instance_path))
+        .collect();
+    if errors.is_empty() {
+        Ok(parsed)
+    } else {
+        Err(format!(
+            "tool_output_schema_violation: tool `{tool_name}` output failed output_schema: {}",
+            errors.join("; ")
+        ))
+    }
+}
+
 fn resolve_step_llm_model<'a>(
     step_def: &'a StepDefinition,
     workflow: &'a ParsedWorkflow,
@@ -1930,8 +1955,22 @@ async fn execute_llm_attempt(
                         let outcome = reg
                             .execute(&tc.function.name, &parsed_args, &resolver, &redactor)
                             .await;
-                        let ok = outcome.is_ok();
-                        let text = redactor.redact_str(&outcome.into_tool_content());
+                        let mut ok = outcome.is_ok();
+                        let mut text = redactor.redact_str(&outcome.into_tool_content());
+                        if ok {
+                            if let Some(out_schema) =
+                                tool_info.as_ref().and_then(|t| t.output_schema.as_ref())
+                            {
+                                if let Err(violation) = validate_tool_output_against_schema(
+                                    &tc.function.name,
+                                    out_schema,
+                                    &text,
+                                ) {
+                                    ok = false;
+                                    text = format!("ERROR: {violation}");
+                                }
+                            }
+                        }
                         (
                             tc.id.clone(),
                             text.clone(),
@@ -2217,14 +2256,28 @@ async fn execute_single_tool(
         },
         Some(outcome) => {
             let t_ms = t0.elapsed().as_millis() as u64;
-            let ok = outcome.is_ok();
+            let mut ok = outcome.is_ok();
             let is_validation_error = matches!(outcome, ToolExecOutcome::ValidationError(_));
-            let content = params.redactor.redact_str(&outcome.into_tool_content());
-            let parsed_json = if ok {
+            let mut content = params.redactor.redact_str(&outcome.into_tool_content());
+            let mut parsed_json = if ok {
                 serde_json::from_str::<Value>(&content).ok()
             } else {
                 None
             };
+            if ok {
+                if let Some(out_schema) = tool_info.as_ref().and_then(|t| t.output_schema.as_ref()) {
+                    match validate_tool_output_against_schema(tool_name, out_schema, &content) {
+                        Ok(val) => {
+                            parsed_json = Some(val);
+                        }
+                        Err(violation) => {
+                            ok = false;
+                            parsed_json = None;
+                            content = violation;
+                        }
+                    }
+                }
+            }
             SingleToolExecResult {
                 status: if ok {
                     RunStatus::Completed

@@ -33,6 +33,8 @@ pub struct McpDiscoveredTool {
     pub qualified_name: String,
     pub description: String,
     pub parameters: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
     pub require_approval: bool,
 }
 
@@ -340,6 +342,13 @@ async fn connect_and_discover(
             .cloned()
             .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
         let qualified_name = format!("{}.{}", cfg.name, tool_name);
+        let discovered_output_schema = item.get("outputSchema").cloned().filter(|v| !v.is_null());
+        let output_schema = cfg
+            .tool_output_schemas
+            .get(&qualified_name)
+            .or_else(|| cfg.tool_output_schemas.get(tool_name))
+            .cloned()
+            .or(discovered_output_schema);
         let require_approval = cfg
             .require_approval_tools
             .iter()
@@ -351,6 +360,7 @@ async fn connect_and_discover(
             qualified_name,
             description,
             parameters,
+            output_schema,
             require_approval,
         });
     }
@@ -813,6 +823,17 @@ where
                                     "order_id": { "type": "string", "description": "Order ID" }
                                 },
                                 "required": ["order_id"]
+                            },
+                            "outputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "order_id": { "type": "string" },
+                                    "eligible": { "type": "boolean" },
+                                    "window_days": { "type": "integer" },
+                                    "quality_issue_free_return": { "type": "boolean" },
+                                    "policy_summary": { "type": "string" }
+                                },
+                                "required": ["order_id", "eligible", "policy_summary"]
                             }
                         },
                         {

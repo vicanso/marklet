@@ -37,6 +37,8 @@ pub struct UnifiedToolInfo {
     pub source: UnifiedToolSource,
     pub description: String,
     pub parameters: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
     pub require_approval: bool,
     pub timeout_ms: u64,
     pub max_output_chars: usize,
@@ -71,7 +73,8 @@ fn tool_config_to_registered(tool: &ToolConfig) -> RegisteredTool {
             display_name: tool.display_name.clone(),
             source,
             description: tool.description.clone(),
-            parameters: tool.parameters.clone(),
+            parameters: tool.effective_parameters(),
+            output_schema: tool.output_schema.clone(),
             require_approval: tool.require_approval,
             timeout_ms: tool.timeout_ms,
             max_output_chars: tool.max_output_chars,
@@ -137,6 +140,7 @@ impl ToolRegistry {
                 },
                 description: mcp_tool.description,
                 parameters: mcp_tool.parameters.clone(),
+                output_schema: mcp_tool.output_schema.clone(),
                 require_approval: mcp_tool.require_approval,
                 timeout_ms: 15_000,
                 max_output_chars: 8_000,
@@ -177,6 +181,14 @@ impl ToolRegistry {
         guard.get(name).map(|t| t.info.clone())
     }
 
+    pub async fn tool_output_schemas(&self) -> std::collections::HashMap<String, Value> {
+        let guard = self.tools.read().await;
+        guard
+            .iter()
+            .filter_map(|(name, reg)| reg.info.output_schema.clone().map(|s| (name.clone(), s)))
+            .collect()
+    }
+
     pub async fn mcp_statuses(&self) -> Vec<McpServerStatus> {
         self.mcp_pool.statuses().await
     }
@@ -210,6 +222,7 @@ impl ToolRegistry {
                         },
                         description: mcp_tool.description,
                         parameters: mcp_tool.parameters.clone(),
+                        output_schema: mcp_tool.output_schema.clone(),
                         require_approval: mcp_tool.require_approval,
                         timeout_ms: 15_000,
                         max_output_chars: 8_000,

@@ -705,6 +705,7 @@ mod tests {
             source: UnifiedToolSource::Bash,
             description: format!("Tool {name}"),
             parameters: json!({"type": "object", "properties": {}}),
+            output_schema: None,
             require_approval: false,
             timeout_ms: 5_000,
             max_output_chars: 4_000,

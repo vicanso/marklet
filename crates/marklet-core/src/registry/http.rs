@@ -17,7 +17,8 @@ pub async fn execute_http_tool(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> ToolExecOutcome {
-    if let Err(err) = validate_tool_args(&config.parameters, args) {
+    let effective_params = config.effective_parameters();
+    if let Err(err) = validate_tool_args(&effective_params, args) {
         return ToolExecOutcome::ValidationError(err);
     }
 
