@@ -1,0 +1,505 @@
+import { effect, signal, Text, untracked, View, type JSX, type ViewRef, type ViewStyle } from "nsh";
+import {
+  Button as BaseButton,
+  Collapsible as BaseCollapsible,
+  Input as BaseInput,
+  Select as BaseSelect,
+  type SelectItem,
+  Toggle as BaseToggle,
+  ToggleGroup as BaseToggleGroup,
+} from "nsh/base";
+import { L } from "../lib/i18n";
+import { Icon, type IconName } from "./icons";
+import { popupSurface } from "./popup";
+import { cardEdge } from "./settings";
+import { alpha, colors, focusRing, mono, motion, tints } from "./theme";
+import { corner, duration, fill, font, press, size, space, touch } from "./tokens";
+
+export type SelectOption = SelectItem;
+
+/** Animated disclosure region backed by `nsh/base`'s `Collapsible`. */
+export function Collapsible(props: {
+  open: boolean;
+  reveal?: boolean;
+  content: JSX.Element;
+  style?: ViewStyle;
+  children?: JSX.Element;
+}) {
+  return (
+    <BaseCollapsible
+      open={props.open}
+      reveal={props.reveal ?? true}
+      revealSpring={motion.control}
+      content={props.content}
+      style={props.style}
+    >
+      {props.children}
+    </BaseCollapsible>
+  );
+}
+
+/** Semantic disclosure trigger wrapping `nsh/base`'s `Button` with `expanded` state. */
+export function DisclosureButton(props: {
+  expanded: boolean;
+  onPress: () => void;
+  accessibilityLabel?: string;
+  testID?: string;
+  hoverStyle?: ViewStyle;
+  style?: ViewStyle;
+  children: JSX.Element;
+}) {
+  return (
+    <BaseButton
+      testID={props.testID}
+      expanded={props.expanded}
+      accessibilityLabel={props.accessibilityLabel}
+      onPress={() => props.onPress()}
+      hoverStyle={props.hoverStyle}
+      focusStyle={focusRing()}
+      style={props.style}
+    >
+      {props.children}
+    </BaseButton>
+  );
+}
+
+/**
+ * Two-tier Progressive Disclosure container (`DESIGN.md §6`):
+ * Starts expanded when `configuredCount > 0` (on initial mount / `resetKey` change) and preserves
+ * manual toggle state while the same `resetKey` remains active.
+ */
+export function AdvancedSection(props: {
+  title?: string;
+  configuredCount: number;
+  defaultExpanded?: boolean;
+  resetKey?: string | number;
+  testID?: string;
+  children: JSX.Element;
+}) {
+  const expanded = signal<boolean>(props.defaultExpanded ?? props.configuredCount > 0);
+  let lastResetKey = props.resetKey;
+
+  effect(() => {
+    const nextKey = props.resetKey;
+    if (nextKey !== lastResetKey) {
+      lastResetKey = nextKey;
+      const count = untracked(() => props.configuredCount);
+      expanded.set(props.defaultExpanded ?? count > 0);
+    }
+  });
+
+  const headerText = () => {
+    const count = props.configuredCount;
+    if (props.title) {
+      return count > 0
+        ? `${props.title} · ${L(`${count} configured`, `已配置 ${count} 项`)}`
+        : props.title;
+    }
+    return count > 0
+      ? L(`Advanced · ${count} configured`, `高级 · 已配置 ${count} 项`)
+      : L("Advanced", "高级");
+  };
+
+  return (
+    <View
+      style={{
+        borderRadius: corner.field,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: cardEdge(),
+        backgroundColor: alpha(colors.text, 0.015),
+        overflow: "hidden",
+      }}
+    >
+      <DisclosureButton
+        expanded={expanded()}
+        testID={props.testID}
+        accessibilityLabel={headerText()}
+        onPress={() => expanded.update((v) => !v)}
+        hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingHorizontal: 12,
+          paddingVertical: 9,
+        }}
+      >
+        <>
+          <View
+            style={{
+              transform: [{ rotate: expanded() ? "90deg" : "0deg" }],
+              transitionProperty: "transform",
+              transitionDuration: duration.settle,
+            }}
+          >
+            <Icon name="chevron" size={13} tint={colors.faint} />
+          </View>
+          <Text
+            style={{
+              flex: 1,
+              fontSize: 12.5,
+              fontWeight: "600",
+              color: props.configuredCount > 0 ? colors.text : colors.muted,
+            }}
+          >
+            {headerText()}
+          </Text>
+        </>
+      </DisclosureButton>
+      <Collapsible
+        open={expanded()}
+        content={
+          <View
+            style={{
+              paddingHorizontal: 12,
+              paddingBottom: 12,
+              paddingTop: 10,
+              borderTopWidth: 1,
+              borderTopColor: cardEdge(),
+              gap: 12,
+            }}
+          >
+            {props.children}
+          </View>
+        }
+      />
+    </View>
+  );
+}
+
+/** Label + control + optional helper / error slot (wires `accessibilityDescribedBy` when child uses render fn). */
+export function Field(props: {
+  label: string;
+  required?: boolean;
+  description?: string;
+  error?: string;
+  children: JSX.Element | ((describedBy: () => ViewRef | null) => JSX.Element);
+}) {
+  const descRef = signal<ViewRef | null>(null);
+  return (
+    <View style={{ gap: 6 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+        <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "500", color: colors.text }}>{props.label}</Text>
+        <If when={props.required}>
+          <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "500", color: colors.danger }}>*</Text>
+        </If>
+      </View>
+      {typeof props.children === "function" ? props.children(descRef) : props.children}
+      <If when={props.error} else={
+        <If when={props.description}>
+          <Text ref={(r) => descRef.set(r)} style={{ fontSize: 12.5, lineHeight: 17, color: colors.faint }}>{props.description}</Text>
+        </If>
+      }>
+        <Text ref={(r) => descRef.set(r)} style={{ fontSize: 12.5, lineHeight: 17, color: colors.danger }}>{props.error}</Text>
+      </If>
+    </View>
+  );
+}
+
+/** Multi-line text input in the field look. */
+export function Textarea(props: {
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  monospace?: boolean;
+  minHeight?: number;
+  readonly?: boolean;
+  testID?: string;
+  accessibilityLabel?: string;
+  accessibilityDescribedBy?: ViewRef | null;
+  style?: ViewStyle;
+}) {
+  return (
+    <BaseInput
+      multiline
+      testID={props.testID}
+      value={props.value}
+      placeholder={props.placeholder}
+      readonly={props.readonly}
+      accessibilityLabel={props.accessibilityLabel ?? props.placeholder}
+      accessibilityDescribedBy={props.accessibilityDescribedBy}
+      class="placeholder:text-faint"
+      onChange={({ value }) => props.onChange(value)}
+      hoverStyle={{ borderColor: alpha(colors.text, 0.28) }}
+      focusStyle={focusRing()}
+      style={{
+        minHeight: props.minHeight ?? 96,
+        paddingHorizontal: space.lg,
+        paddingVertical: space.md,
+        borderRadius: corner.field,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: colors.fieldBorder,
+        backgroundColor: colors.field,
+        color: colors.text,
+        fontFamily: props.monospace ? mono : undefined,
+        fontSize: props.monospace ? 13 : font.md,
+        transitionProperty: "border-color",
+        transitionDuration: duration.quick,
+        ...props.style,
+      }}
+    />
+  );
+}
+
+/** Single-value selector styled as a field with a popover menu list. */
+export function SelectField(props: {
+  value: string | null;
+  items: SelectItem[];
+  onChange: (value: string | null) => void;
+  placeholder?: string;
+  searchable?: boolean;
+  searchPlaceholder?: string;
+  query?: string;
+  onQueryChange?: (query: string) => void;
+  disabled?: boolean;
+  size?: "sm" | "md";
+  accessibilityLabel?: string;
+  accessibilityDescribedBy?: ViewRef | null;
+  testID?: string;
+  style?: ViewStyle;
+}) {
+  const sm = () => props.size === "sm";
+  const selectedTitle = () => {
+    const found = props.items.find((item) => item.value === props.value);
+    return found?.title ?? null;
+  };
+
+  return (
+    <BaseSelect
+      testID={props.testID}
+      value={props.value}
+      items={props.items}
+      placeholder={props.placeholder}
+      searchable={props.searchable}
+      searchPlaceholder={props.searchPlaceholder ?? L("Search…", "搜索…")}
+      searchAccessibilityLabel={props.searchPlaceholder ?? L("Search options", "搜索选项")}
+      query={props.query}
+      onQueryChange={props.onQueryChange ? ({ query }) => props.onQueryChange?.(query) : undefined}
+      disabled={props.disabled}
+      accessibilityLabel={props.accessibilityLabel ?? props.placeholder ?? "Select option"}
+      accessibilityDescribedBy={props.accessibilityDescribedBy}
+      onChange={({ value }) => props.onChange(value)}
+      popupStyle={{
+        ...popupSurface(),
+        minWidth: 180,
+        transitionProperty: "opacity, transform",
+        transitionDuration: 150,
+        transitionTimingFunction: "ease-out",
+      }}
+      popupStartingStyle={{ opacity: 0, transform: [{ scale: 0.96 }, { translateY: -4 }] }}
+      searchStyle={{
+        color: colors.text,
+        fontSize: 13.5,
+        paddingHorizontal: space.md,
+        height: 34,
+        borderBottomWidth: 0.5,
+        borderBottomColor: colors.line,
+        backgroundColor: "transparent",
+      }}
+      empty={
+        <View style={{ padding: 14, alignItems: "center" }}>
+          <Text style={{ fontSize: 12.5, color: colors.faint }}>
+            {L("No matching options", "无匹配选项")}
+          </Text>
+        </View>
+      }
+      itemStyle={{ paddingVertical: 1 }}
+      renderItem={(entry) => (
+        <View
+          testID={props.testID ? `${props.testID}-opt-${entry.value}` : undefined}
+          hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
+          style={{
+            minHeight: touch ? 40 : 30,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: space.md,
+            paddingHorizontal: space.md,
+            borderRadius: corner.icon,
+            borderCurve: "continuous",
+            backgroundColor: entry.value === props.value ? alpha(colors.text, fill.rest) : "transparent",
+          }}
+        >
+          <Text style={{ flex: 1, fontSize: 13.5, color: colors.text, numberOfLines: 1 }}>{entry.title}</Text>
+          <If when={entry.value === props.value}>
+            <Icon name="check" size={14} tint={colors.info} />
+          </If>
+        </View>
+      )}
+      trigger={
+        <View
+          hoverStyle={props.disabled ? undefined : { borderColor: alpha(colors.text, 0.28) }}
+          focusStyle={focusRing()}
+          style={{
+            minHeight: sm() ? size.controlSm : size.field,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: space.md,
+            paddingHorizontal: sm() ? space.md : space.lg,
+            borderRadius: corner.field,
+            borderCurve: "continuous",
+            borderWidth: 1,
+            borderColor: colors.fieldBorder,
+            backgroundColor: colors.field,
+            opacity: props.disabled ? 0.45 : 1,
+            transitionProperty: "border-color, opacity",
+            transitionDuration: duration.quick,
+            ...props.style,
+          }}
+        >
+          <Text
+            style={{
+              flex: 1,
+              minWidth: 0,
+              numberOfLines: 1,
+              fontSize: sm() ? font.xs : font.sm,
+              color: selectedTitle() ? colors.text : colors.faint,
+            }}
+          >
+            {selectedTitle() ?? props.placeholder ?? "Select…"}
+          </Text>
+          <Icon name="chevron-down" size={14} tint={colors.faint} />
+        </View>
+      }
+    />
+  );
+}
+
+/** Accessible keyboard-navigable group of `ToggleChip` controls backed by `nsh/base`'s `ToggleGroup`. */
+export function ToggleChipGroup(props: {
+  axis?: "horizontal" | "vertical";
+  disabled?: boolean;
+  style?: ViewStyle;
+  testID?: string;
+  children: JSX.Element;
+}) {
+  return (
+    <BaseToggleGroup
+      axis={props.axis}
+      disabled={props.disabled}
+      testID={props.testID}
+      style={{
+        flexDirection: "row",
+        flexWrap: "wrap",
+        alignItems: "center",
+        gap: 6,
+        ...props.style,
+      }}
+    >
+      {props.children}
+    </BaseToggleGroup>
+  );
+}
+
+/** Pill toggle chip backed by `nsh/base`'s `Toggle` with consistent pressed/hover/focus styling. */
+export function ToggleChip(props: {
+  pressed: boolean;
+  onChange: (pressed: boolean) => void;
+  label: string;
+  icon?: IconName;
+  trailingIcon?: IconName;
+  trailingTint?: string;
+  showCheck?: boolean;
+  tone?: "info" | "accent" | "neutral";
+  size?: "xs" | "sm";
+  monospace?: boolean;
+  disabled?: boolean;
+  testID?: string;
+  accessibilityLabel?: string;
+}) {
+  const tone = () => props.tone ?? "info";
+  const xs = () => props.size === "xs";
+  const activeBg = () => {
+    switch (tone()) {
+      case "accent":
+        return tints.accent;
+      case "neutral":
+        return alpha(colors.text, fill.selected);
+      default:
+        return tints.info;
+    }
+  };
+  const activeFg = () => {
+    switch (tone()) {
+      case "accent":
+        return colors.accent;
+      case "neutral":
+        return colors.text;
+      default:
+        return colors.info;
+    }
+  };
+  const activeBorder = () => {
+    switch (tone()) {
+      case "accent":
+        return alpha(colors.accent, 0.45);
+      case "neutral":
+        return alpha(colors.text, 0.22);
+      default:
+        return alpha(colors.info, 0.5);
+    }
+  };
+
+  return (
+    <BaseToggle
+      testID={props.testID}
+      pressed={props.pressed}
+      disabled={props.disabled}
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      onChange={({ pressed }) => props.onChange(pressed)}
+      focusStyle={focusRing()}
+      hoverStyle={
+        props.disabled
+          ? undefined
+          : {
+              backgroundColor: props.pressed
+                ? activeBg()
+                : alpha(colors.text, xs() ? fill.hover : fill.ghostHover),
+            }
+      }
+      activeStyle={props.disabled ? undefined : { transform: [{ scale: press.control }] }}
+      style={{
+        height: xs() ? 22 : 28,
+        paddingHorizontal: xs() ? 8 : 10,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: xs() ? 4 : 5,
+        borderRadius: xs() ? corner.badge : corner.control,
+        borderCurve: "continuous",
+        borderWidth: xs() && !props.pressed ? 0 : 1,
+        borderColor: props.pressed ? activeBorder() : colors.border,
+        backgroundColor: props.pressed
+          ? activeBg()
+          : xs()
+            ? alpha(colors.text, fill.rest)
+            : colors.inset,
+        opacity: props.disabled ? 0.45 : 1,
+        transitionProperty: "background-color, border-color, transform",
+        transitionDuration: duration.quick,
+      }}
+    >
+      <If when={Boolean(props.showCheck && props.pressed)}>
+        <Icon name="check" size={xs() ? 10 : 12} tint={activeFg()} />
+      </If>
+      <If when={Boolean(props.icon && !(props.showCheck && props.pressed))}>
+        <Icon name={props.icon!} size={xs() ? 10 : 12} tint={props.pressed ? activeFg() : colors.muted} />
+      </If>
+      <Text
+        style={{
+          fontFamily: props.monospace ? mono : undefined,
+          fontSize: xs() ? 11 : 12,
+          fontWeight: props.pressed ? "600" : "400",
+          color: props.pressed ? activeFg() : xs() ? colors.muted : colors.text,
+        }}
+      >
+        {props.label}
+      </Text>
+      <If when={Boolean(props.trailingIcon)}>
+        <Icon name={props.trailingIcon!} size={xs() ? 10 : 11} tint={props.trailingTint ?? colors.muted} />
+      </If>
+    </BaseToggle>
+  );
+}

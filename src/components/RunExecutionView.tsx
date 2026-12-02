@@ -1,8 +1,9 @@
 import { type JSX, signal, Text, View } from "nsh";
 import { L, localizeActor } from "../lib/i18n";
+import { runStatusBadgeVariant, runStatusIndicator, runStatusLabel } from "../lib/statusFormat";
 import { formatDuration } from "../lib/time";
 import { formatTokenCount } from "../lib/workflowI18n";
-import type { ApprovalRequestRecord, RunDetail, RunStatus } from "../store/types";
+import type { ApprovalRequestRecord, RunDetail } from "../store/types";
 import {
   alpha,
   Badge,
@@ -18,7 +19,6 @@ import {
   fill,
   Icon,
   Indicator,
-  type IndicatorStatus,
   MarkdownView,
   SectionLabel,
 } from "../ui";
@@ -27,61 +27,7 @@ import { ApprovalCard } from "./ApprovalCard";
 import { HumanInputCard } from "./HumanInputCard";
 import { StepTimeline } from "./StepTimeline";
 
-export function runStatusIndicator(status: RunStatus): IndicatorStatus {
-  switch (status) {
-    case "running":
-      return "running";
-    case "waiting_approval":
-    case "waiting_input":
-      return "waiting";
-    case "completed":
-      return "done";
-    case "failed":
-    case "rejected":
-      return "error";
-    case "cancelled":
-    default:
-      return "idle";
-  }
-}
-
-export function runStatusBadgeVariant(status: RunStatus): BadgeVariant {
-  switch (status) {
-    case "waiting_approval":
-    case "waiting_input":
-      return "warn";
-    case "running":
-      return "info";
-    case "failed":
-    case "rejected":
-      return "danger";
-    case "cancelled":
-    case "completed":
-    default:
-      return "neutral";
-  }
-}
-
-export function runStatusLabel(status: RunStatus): string {
-  switch (status) {
-    case "running":
-      return L("Running", "运行中");
-    case "waiting_approval":
-      return L("Waiting for approval", "等待审批");
-    case "waiting_input":
-      return L("Waiting for input", "等待输入");
-    case "completed":
-      return L("Completed", "已完成");
-    case "failed":
-      return L("Failed", "已失败");
-    case "rejected":
-      return L("Rejected", "已拒绝");
-    case "cancelled":
-      return L("Cancelled", "已取消");
-    default:
-      return status;
-  }
-}
+export { runStatusBadgeVariant, runStatusIndicator, runStatusLabel };
 
 /** Aggregate latency and total tokens from completed steps when run-level totals are not finalized yet. */
 export function computeEffectiveRunMetrics(detail: RunDetail): {

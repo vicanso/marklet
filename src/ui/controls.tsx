@@ -12,8 +12,6 @@ import {
   Button as BaseButton,
   Input as BaseInput,
   NumberInput as BaseNumberInput,
-  OtpInput,
-  type OtpInputRef,
   Switch as BaseSwitch,
 } from "nsh/base";
 import { Icon, type IconName } from "./icons";
@@ -583,27 +581,54 @@ export function SearchField(props: {
   );
 }
 
-/**
- * A number typed or stepped (`nsh/base`'s `NumberInput`) in the field's frame: the value in the middle, a minus and a
- * plus at the ends, each set off by a hairline and taking the ghost fills, as gpui-component's `NumberInput`.
- */
-export function NumberField(props: {
-  value: number;
-  onChange: (value: number) => void;
+type NumberFieldCommonProps = {
   min?: number;
   max?: number;
   step?: number;
+  placeholder?: string;
+  suffix?: string;
+  width?: number;
   disabled?: boolean;
   testID?: string;
   accessibilityLabel?: string;
   accessibilityDescribedBy?: ViewRef | null;
-}) {
+};
+
+/**
+ * A number typed or stepped (`nsh/base`'s `NumberInput`) in the field's frame: the value in the middle, a minus and a
+ * plus at the ends, each set off by a hairline and taking the ghost fills, as gpui-component's `NumberInput`.
+ */
+export function NumberField(
+  props: NumberFieldCommonProps & {
+    allowEmpty?: false;
+    value: number;
+    onChange: (value: number) => void;
+  },
+): JSX.Element;
+export function NumberField(
+  props: NumberFieldCommonProps & {
+    allowEmpty: true;
+    value: number | null | undefined;
+    onChange: (value: number | null) => void;
+  },
+): JSX.Element;
+export function NumberField(
+  props: NumberFieldCommonProps & {
+    allowEmpty?: boolean;
+    value: number | null | undefined;
+    onChange: ((value: number) => void) | ((value: number | null) => void);
+  },
+) {
   const h = size.field;
   const stepStyle = (left: boolean): ViewStyle => ({
-    width: touch ? 44 : 30, alignItems: "center", justifyContent: "center",
+    width: touch ? 44 : 30,
+    alignItems: "center",
+    justifyContent: "center",
     // the dividers only part the segments: a fainter hairline than the frame around them
-    [left ? "borderRightWidth" : "borderLeftWidth"]: 1, borderColor: alpha(colors.text, fill.rest),
-    transitionProperty: "background-color", transitionDuration: duration.quick,
+    [left ? "borderRightWidth" : "borderLeftWidth"]: 1,
+    borderColor: alpha(colors.text, fill.rest),
+    transitionProperty: "background-color",
+    transitionDuration: duration.quick,
   });
   const steps = "hover:bg-foreground/8 active:bg-foreground/14 disabled:opacity-35";
   return (
@@ -611,73 +636,55 @@ export function NumberField(props: {
       testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
       accessibilityDescribedBy={props.accessibilityDescribedBy}
-      value={props.value}
+      value={props.value ?? null}
+      placeholder={props.placeholder}
       min={props.min}
       max={props.max}
       step={props.step}
       disabled={props.disabled}
-      onChange={({ value }) => value != null && props.onChange(value)}
+      onChange={({ value }) => {
+        if (props.allowEmpty) {
+          (props.onChange as (v: number | null) => void)(value);
+        } else if (value != null) {
+          (props.onChange as (v: number) => void)(value);
+        }
+      }}
       hoverStyle={{ borderColor: alpha(colors.text, edge.hover) }}
       focusStyle={focusRing()}
       style={{
-        flexDirection: "row", alignItems: "stretch", height: h, overflow: "hidden",
-        borderRadius: corner.field, borderCurve: "continuous", borderWidth: 1, borderColor: alpha(colors.text, edge.rest),
+        flexDirection: "row",
+        alignItems: "stretch",
+        height: h,
+        overflow: "hidden",
+        borderRadius: corner.field,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: alpha(colors.text, edge.rest),
         backgroundColor: colors.field,
         opacity: props.disabled ? DISABLED : 1,
-        transitionProperty: "border-color", transitionDuration: duration.quick,
+        transitionProperty: "border-color",
+        transitionDuration: duration.quick,
       }}
-      inputStyle={{ width: 44, textAlign: "center", fontSize: font.md, color: colors.text, fontVariant: ["tabular-nums"] }}
+      inputStyle={{
+        width: props.width ?? (props.allowEmpty ? 68 : 44),
+        textAlign: "center",
+        fontSize: font.md,
+        color: colors.text,
+        fontVariant: ["tabular-nums"],
+      }}
+      suffix={
+        props.suffix ? (
+          <View style={{ justifyContent: "center", paddingRight: 6 }}>
+            <Text style={{ fontSize: font.xs, color: colors.faint }}>{props.suffix}</Text>
+          </View>
+        ) : undefined
+      }
       decrementButtonClass={steps}
       incrementButtonClass={steps}
       decrementButtonStyle={stepStyle(true)}
       incrementButtonStyle={stepStyle(false)}
       decrementButton={<View testID={props.testID && `${props.testID}-dec`}><Icon name="minus" size={14} tint={colors.muted} /></View>}
       incrementButton={<View testID={props.testID && `${props.testID}-inc`}><Icon name="plus" size={14} tint={colors.muted} /></View>}
-    />
-  );
-}
-
-/**
- * A one-time code (`nsh/base`'s `OtpInput`): a cell per character in the field's fill and hairline, the cell taking
- * the next one edged in the focus ring while the code has the keys. One native field over the cells brings paste, the
- * keyboard for the code (the number pad for digits, the full one with capitals for `alphanumeric`) and the system's
- * code autofill; `onChange` gets the code typed so far, letters upper-cased.
- */
-export function CodeField(props: {
-  length: number;
-  value: string;
-  onChange: (value: string) => void;
-  accessibilityLabel: string;
-  validationType?: "numeric" | "alphanumeric";
-  groups?: number;
-  autoFocus?: boolean;
-  disabled?: boolean;
-  testID?: string;
-  accessibilityDescribedBy?: ViewRef | null;
-}) {
-  let input: OtpInputRef | undefined;
-  if (props.autoFocus) setTimeout(() => input?.focus(), 0); // after mount, as `Input`'s autoFocus
-  return (
-    <OtpInput
-      ref={(r) => (input = r)}
-      testID={props.testID}
-      length={props.length}
-      validationType={props.validationType}
-      groups={props.groups ?? 1}
-      value={props.value}
-      disabled={props.disabled}
-      accessibilityLabel={props.accessibilityLabel}
-      accessibilityDescribedBy={props.accessibilityDescribedBy}
-      onChange={({ value }) => props.onChange(value)}
-      class="w-full flex-row gap-3"
-      groupClass="flex-1 flex-row gap-2"
-      cellClass="flex-1 items-center justify-center border border-input focus:border-ring disabled:opacity-45"
-      cellStyle={{
-        height: 56, borderRadius: corner.field, borderCurve: "continuous", backgroundColor: colors.field,
-        color: colors.text, fontSize: 24, fontWeight: "600", fontVariant: ["tabular-nums"],
-        transitionProperty: "border-color", transitionDuration: duration.quick,
-      }}
-      caretClass="w-0.5 h-6 rounded-full bg-foreground"
     />
   );
 }

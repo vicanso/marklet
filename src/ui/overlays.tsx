@@ -1,0 +1,382 @@
+import {
+  cleanup,
+  createMotion,
+  effect,
+  Overlay,
+  signal,
+  Text,
+  token,
+  View,
+  type JSX,
+} from "nsh";
+import {
+  AlertDialog,
+  Command,
+  type CommandItem,
+  Dialog as BaseDialog,
+  Menu as BaseMenu,
+  Toast,
+  ToastManager,
+  ToastStack,
+} from "nsh/base";
+import { L } from "../lib/i18n";
+import { IconButton, Indicator, Kbd } from "./controls";
+import { Icon } from "./icons";
+import { MenuPanel, menuBox, menuEnter } from "./menu";
+import { popIn } from "./popup";
+import { alpha, colors, finish } from "./theme";
+import { corner, fill, menuGlass } from "./tokens";
+
+export type ToastTone = "info" | "success" | "warning" | "danger";
+
+export interface AppToastPayload {
+  id?: string;
+  title: string;
+  description?: string;
+  tone?: ToastTone;
+  timeoutMs?: number;
+}
+
+interface StoredToast {
+  id: string;
+  title: string;
+  description?: string;
+  tone: ToastTone;
+}
+
+const toastManager = new ToastManager();
+const visibleToasts = signal(toastManager.visible(4));
+const toastsPaused = signal(false);
+let toastCounter = 0;
+let toastPoll: ReturnType<typeof setInterval> | null = null;
+
+function syncToasts() {
+  visibleToasts.set(toastManager.visible(4));
+  if (toastManager.len() > 0 && !toastPoll) {
+    toastPoll = setInterval(() => {
+      const adv = toastManager.advance(toastsPaused());
+      if (adv.changed || toastManager.len() !== visibleToasts().length) {
+        visibleToasts.set(toastManager.visible(4));
+      }
+      if (toastManager.len() === 0 && toastPoll) {
+        clearInterval(toastPoll);
+        toastPoll = null;
+      }
+    }, 250);
+  } else if (toastManager.len() === 0 && toastPoll) {
+    clearInterval(toastPoll);
+    toastPoll = null;
+  }
+}
+
+export function pushToast(payload: AppToastPayload): string {
+  const id = payload.id ?? `toast_${++toastCounter}`;
+  const stored: StoredToast = {
+    id,
+    title: payload.title,
+    description: payload.description,
+    tone: payload.tone ?? "info",
+  };
+  toastManager.push(id, stored, { timeout: payload.timeoutMs ?? 4500 });
+  syncToasts();
+  return id;
+}
+
+export function dismissToast(id: string) {
+  toastManager.dismiss(id);
+  syncToasts();
+}
+
+export function AppToastStack() {
+  cleanup(() => {
+    if (toastPoll) {
+      clearInterval(toastPoll);
+      toastPoll = null;
+    }
+  });
+
+  const toneDotStatus = (tone: ToastTone) => {
+    switch (tone) {
+      case "success":
+        return "done" as const;
+      case "warning":
+        return "waiting" as const;
+      case "danger":
+        return "error" as const;
+      default:
+        return "running" as const;
+    }
+  };
+
+  return (
+    <If when={visibleToasts().length > 0}>
+      <Overlay
+        style={{
+          position: "absolute",
+          right: 16,
+          bottom: 16,
+          width: 340,
+          alignItems: "flex-end",
+          pointerEvents: "box-none",
+        }}
+      >
+        <ToastStack
+          placement="bottomRight"
+          onExpandedChange={(e) => toastsPaused.set(e.expanded)}
+          onCancel={() => {
+            const list = visibleToasts();
+            const last = list[list.length - 1];
+            if (last) dismissToast(last.id);
+          }}
+          style={{ width: 340, pointerEvents: "box-none" }}
+        >
+          <Each of={visibleToasts()} key={(entry) => entry.id}>
+            {(entry) => {
+              const data = () => entry().value as StoredToast;
+              return (
+                <Toast
+                  transitionStatus={entry().status}
+                  swipeDirection="right"
+                  accessibilityLabel={data().title}
+                  onDismissRequest={() => dismissToast(entry().id)}
+                  style={{
+                    width: "100%",
+                    paddingHorizontal: 14,
+                    paddingVertical: 11,
+                    ...menuGlass(colors.popover, 12),
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
+                    <View style={{ paddingTop: 6 }}>
+                      <Indicator status={toneDotStatus(data().tone)} />
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text style={{ fontSize: 13.5, lineHeight: 19, fontWeight: "500", color: colors.popoverText }}>
+                        {data().title}
+                      </Text>
+                      <If when={data().description}>
+                        <Text style={{ fontSize: 12.5, lineHeight: 18, color: colors.muted, numberOfLines: 2 }}>
+                          {data().description}
+                        </Text>
+                      </If>
+                    </View>
+                    <IconButton icon="close" label={L("Dismiss", "关闭")} size="sm" onPress={() => dismissToast(entry().id)} />
+                  </View>
+                </Toast>
+              );
+            }}
+          </Each>
+        </ToastStack>
+      </Overlay>
+    </If>
+  );
+}
+
+/** Centered modal dialog using Noop's dialog tokens and popIn entrance. */
+export function ModalDialog(props: {
+  open: boolean;
+  title: string;
+  description?: string;
+  onOpenChange: (open: boolean) => void;
+  testID?: string;
+  width?: number;
+  children: JSX.Element;
+}) {
+  const m = createMotion({ enter: popIn("bottom", 8) });
+  effect(() => {
+    if (props.open) void m.play(popIn("bottom", 8));
+  });
+
+  return (
+    <BaseDialog
+      open={props.open}
+      testID={props.testID}
+      animation="fade"
+      accessibilityLabel={props.title}
+      accessibilityDescription={props.description}
+      onOpenChange={({ open }) => props.onOpenChange(open)}
+      backdropStyle={{ backgroundColor: token("scrim") }}
+      style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 16, pointerEvents: "box-none" }}
+    >
+      <View
+        style={{
+          width: "100%",
+          maxWidth: props.width ?? 480,
+          maxHeight: "100%",
+          borderRadius: corner.dialog,
+          borderCurve: "continuous",
+          padding: 20,
+          gap: 16,
+          backgroundColor: colors.popover,
+          ...finish.menu,
+          ...m.style,
+        }}
+      >
+        <View style={{ gap: 4 }}>
+          <Text style={{ fontSize: 16, lineHeight: 22, fontWeight: "600", color: colors.text }}>
+            {props.title}
+          </Text>
+          <If when={props.description}>
+            <Text style={{ fontSize: 13.5, lineHeight: 19, color: colors.muted }}>
+              {props.description}
+            </Text>
+          </If>
+        </View>
+        {props.children}
+      </View>
+    </BaseDialog>
+  );
+}
+
+/** Native destructive confirmation alert dialog. */
+export async function confirmDestructiveAction(opts: {
+  title: string;
+  description: string;
+  confirmLabel: string;
+}): Promise<boolean> {
+  const res = await AlertDialog.show({
+    title: opts.title,
+    description: opts.description,
+    actions: [
+      { id: "cancel", label: L("Cancel", "取消"), role: "cancel" },
+      { id: "confirm", label: opts.confirmLabel, role: "destructive" },
+    ],
+  });
+  return res.action === "confirm";
+}
+
+/** Centered command palette modal for quick workspace jumps & actions. */
+export function CommandPalette(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSelect?: (id: string) => void;
+  items: CommandItem[];
+  placeholder?: string;
+  emptyText?: string;
+  accessibilityLabel?: string;
+  searchAccessibilityLabel?: string;
+}) {
+  const query = signal("");
+
+  return (
+    <BaseDialog
+      open={props.open}
+      animation="fade"
+      accessibilityLabel={props.accessibilityLabel ?? L("Command Palette", "命令面板")}
+      onOpenChange={({ open }) => {
+        if (!open) query.set("");
+        props.onOpenChange(open);
+      }}
+      backdropStyle={{ backgroundColor: token("scrim") }}
+      style={{ flex: 1, alignItems: "center", paddingTop: 88, paddingHorizontal: 16, pointerEvents: "box-none" }}
+    >
+      <View
+        style={{
+          width: "100%",
+          maxWidth: 560,
+          borderRadius: corner.dialog,
+          borderCurve: "continuous",
+          overflow: "hidden",
+          ...menuGlass(colors.popover, corner.dialog),
+        }}
+      >
+        <Command
+          items={props.items}
+          query={query()}
+          autoFocus
+          placeholder={props.placeholder ?? L("Search commands, workflows, sessions…", "搜索命令、工作流、运行记录…")}
+          accessibilityLabel={props.accessibilityLabel ?? L("Command Palette", "命令面板")}
+          searchAccessibilityLabel={props.searchAccessibilityLabel ?? L("Filter commands", "筛选命令")}
+          onQueryChange={(e) => query.set(e.query)}
+          onSelect={(e) => {
+            query.set("");
+            props.onOpenChange(false);
+            props.onSelect?.(e.id);
+          }}
+          onCancel={() => {
+            query.set("");
+            props.onOpenChange(false);
+          }}
+          searchPrefix={<Icon name="search" size={15} tint={colors.faint} />}
+          searchBarStyle={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 10,
+            paddingHorizontal: 14,
+            height: 46,
+            borderBottomWidth: 0.5,
+            borderBottomColor: colors.line,
+          }}
+          searchStyle={{
+            flex: 1,
+            color: colors.text,
+            fontSize: 14.5,
+            backgroundColor: "transparent",
+          }}
+          listStyle={{ maxHeight: 340, padding: 6 }}
+          groupStyle={{
+            paddingHorizontal: 10,
+            paddingTop: 10,
+            paddingBottom: 4,
+            fontSize: 11.5,
+            fontWeight: "600",
+            color: colors.faint,
+          }}
+          separatorStyle={{ height: 0.5, marginVertical: 4, marginHorizontal: 8, backgroundColor: colors.line }}
+          renderItem={(entry) => (
+            <View
+              hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
+              style={{
+                height: 34,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                paddingHorizontal: 10,
+                borderRadius: corner.item,
+                borderCurve: "continuous",
+              }}
+            >
+              <Text style={{ flex: 1, fontSize: 13.5, color: colors.text, numberOfLines: 1 }}>{entry.label}</Text>
+              <If when={entry.shortcutLabel}>
+                <Kbd keys={entry.shortcutLabel!} />
+              </If>
+            </View>
+          )}
+          empty={
+            <View style={{ padding: 24, alignItems: "center" }}>
+              <Text style={{ fontSize: 13.5, color: colors.faint }}>
+                {props.emptyText ?? L("No matching commands", "没有匹配的命令")}
+              </Text>
+            </View>
+          }
+        />
+      </View>
+    </BaseDialog>
+  );
+}
+
+/** Anchored dropdown menu matching Noop's MenuPanel surface. */
+export function DropdownMenu(props: {
+  trigger: JSX.Element;
+  placement?: "top" | "bottom" | "left" | "right";
+  align?: "start" | "center" | "end";
+  children: JSX.Element;
+}) {
+  const side = () => props.placement ?? "bottom";
+  return (
+    <BaseMenu
+      trigger={props.trigger}
+      placement={side()}
+      align={props.align ?? "start"}
+      offset={6}
+      margin={8}
+      popupStyle={menuBox()}
+      popupStartingStyle={menuEnter(side())}
+    >
+      <MenuPanel>{props.children}</MenuPanel>
+    </BaseMenu>
+  );
+}
+
+export type { CommandItem };

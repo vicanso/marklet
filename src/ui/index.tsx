@@ -1,53 +1,24 @@
 import type { JSX, ViewStyle } from "nsh";
-import { effect, Text, token, View } from "nsh";
+import { effect, Text, View } from "nsh";
 import { reduceMotion } from "nsh";
 import { type AnimatedValue, createAnimatedValue } from "nsh";
 import { platform } from "nsh";
-import { keymap } from "nsh";
-import { Progress, Sheet as BaseSheet } from "nsh/base";
-import { safeArea } from "nsh";
-import { Icon, type IconName } from "./icons";
-import { createPresence, type PopupSide } from "./popup";
-import { alpha, colors, finish, focusRing, hovered, isDark, mono, motion, radius, tints, toneColor, toneTint, type Tone } from "./theme";
+import { Progress } from "nsh/base";
+import { alpha, colors, finish, motion, toneColor, type Tone } from "./theme";
 
 export * from "./theme";
 export { Segmented } from "./segmented";
 export * from "./popup";
-export * from "./data-table";
-export * from "./slider";
-export * from "./scrollbar-theme";
-export * from "./avatar";
 export * from "./menu";
 export * from "./sidebar";
 export * from "./settings";
 
 /**
- * The thumb of a resize handle (`handleThumbClass`), as gpui-component
- * draws it: none at rest, so the hairlines stay quiet; a faint pill
- * grows in under the pointer, and a long solid one while pressed or
- * dragged.
- */
-export const handleThumb =
-  "h-11 w-[3px] rounded-full bg-muted-foreground opacity-0 scale-y-0 transition duration-150 ease-out group-hover:opacity-40 group-hover:scale-y-[0.45] group-active:opacity-90 group-active:scale-y-100";
-
-/**
  * Instructions for the device's input: `touch` on phones and tablets,
  * `pointer` on desktops (a mouse, a touchpad, a keyboard).
  */
-export const hint = (touch: string, pointer: string) => ((platform.idiom === "desktop" || platform.idiom === "mac") ? pointer : touch);
-
-/**
- * Desktops' way to refresh what phones pull down (the mouse does not drag
- * scroll views): Ctrl+R / Cmd+R calls `refresh` while the calling component
- * shows, next to the refresh button the demo shows. Browsers keep the key to
- * reload the page, and the development hosts to reload the app. Returns the
- * key's label for the hint, or null where it is not bound.
- */
-export function bindRefresh(refresh: () => void): string | null {
-  if (!(platform.idiom === "desktop" || platform.idiom === "mac") || platform.os === "web") return null;
-  keymap.bind("mod+r", refresh);
-  return keymap.label("mod+r");
-}
+export const hint = (touch: string, pointer: string) =>
+  platform.idiom === "desktop" || platform.idiom === "mac" ? pointer : touch;
 
 /**
  * A pressable that sinks a little under the finger and springs back (the
@@ -90,18 +61,6 @@ export function Press(props: {
 }
 
 /**
- * `Press`'s feedback for a `Tab` of `nsh/base`, which reports no press down
- * to spring with: it sinks a little while pressed and eases back, and takes
- * presses 4 pt around it without taking more room (a hit slop). Spread
- * `hitSlop`, `style` and `activeStyle` into the tab's.
- */
-export const tabPress = {
-  hitSlop: 4,
-  style: { transitionProperty: "transform", transitionDuration: 150, transitionTimingFunction: "ease-out" },
-  activeStyle: { transform: [{ scale: 0.97 }] },
-} satisfies { hitSlop: number; style: ViewStyle; activeStyle: ViewStyle };
-
-/**
  * Fades and lifts its content in once mounted; `index` staggers siblings
  * (40 ms apart). `flex` lets it wrap a page that fills its parent.
  */
@@ -109,7 +68,13 @@ export function Appear(props: { index?: number; flex?: boolean; children: JSX.El
   const t = createAnimatedValue(0);
   t.timing(1, { ...motion.enter, delay: Math.min(8, props.index ?? 0) * 40 });
   return (
-    <View style={{ flex: props.flex ? 1 : undefined, opacity: t, transform: [{ translateY: t.interpolate({ inputRange: [0, 1], outputRange: [14, 0] }) }] }}>
+    <View
+      style={{
+        flex: props.flex ? 1 : undefined,
+        opacity: t,
+        transform: [{ translateY: t.interpolate({ inputRange: [0, 1], outputRange: [14, 0] }) }],
+      }}
+    >
       {props.children}
     </View>
   );
@@ -123,7 +88,10 @@ export function Appear(props: { index?: number; flex?: boolean; children: JSX.El
  * the pointer drives (a dragged thumb, a hover's place) is set in the same
  * frame, never sprung toward the pointer.
  */
-export function follow(target: () => number, spring: { stiffness: number; damping: number } = motion.control): AnimatedValue {
+export function follow(
+  target: () => number,
+  spring: { stiffness: number; damping: number } = motion.control,
+): AnimatedValue {
   const v = createAnimatedValue(target());
   let shown = target();
   effect(() => {
@@ -136,31 +104,8 @@ export function follow(target: () => number, spring: { stiffness: number; dampin
   return v;
 }
 
-/** A rounded icon tile. */
-export function IconTile(props: { name: IconName; tint?: string; size?: number }) {
-  const size = props.size ?? 40;
-  return (
-    <View
-      style={{
-        width: size,
-        height: size,
-        borderRadius: size * 0.3,
-        borderCurve: "continuous",
-        borderWidth: 1,
-        borderColor: colors.border,
-        backgroundColor: colors.raised,
-        ...finish.raised,
-        alignItems: "center",
-        justifyContent: "center",
-      }}
-    >
-      <Icon name={props.name} size={size * 0.5} tint={props.tint ?? colors.text} />
-    </View>
-  );
-}
-
 /** A pointer and a keyboard: the compact sizes of desktops. */
-const pointer = (platform.idiom === "desktop" || platform.idiom === "mac");
+const pointer = platform.idiom === "desktop" || platform.idiom === "mac";
 
 /**
  * The page's density: compact with a pointer (desktops), roomier on a touch
@@ -211,11 +156,9 @@ const surface = (): ViewStyle => ({
 /**
  * A section of a demo: its title and subtitle above, then one flat surface
  * holding the content, padded (or bare with `flush`, for rows and stages that
- * reach its edges). `icon` names what it shows for callers that list it; the
- * section itself draws none.
+ * reach its edges).
  */
 export function Card(props: {
-  icon?: IconName;
   title?: string;
   subtitle?: JSX.Element;
   right?: JSX.Element;
@@ -245,59 +188,6 @@ export function Inset(props: { gap?: number; padding?: number; children: JSX.Ele
   return <View style={{ padding: props.padding ?? density.pad, gap: props.gap ?? density.gap }}>{props.children}</View>;
 }
 
-/** A caption row: a label on the left, a quieter note on the right. */
-export function Caption(props: { label: JSX.Element; note?: JSX.Element }) {
-  return (
-    <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
-      <Text style={{ flex: 1, fontSize: density.body, color: colors.muted }}>{props.label}</Text>
-      <If when={props.note}>
-        <Text style={{ fontSize: density.note, color: colors.faint, fontVariant: ["tabular-nums"] }}>{props.note}</Text>
-      </If>
-    </View>
-  );
-}
-
-/** A large figure with a tinted note after it ("38 / 1k  would pass"). */
-export function Figure(props: { value: string; unit?: string; note?: string; tone?: Tone }) {
-  return (
-    <Text style={{ fontSize: 32, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"], letterSpacing: -0.5 }}>
-      {props.value}
-      <If when={props.unit}>
-        <Text style={{ fontSize: 17, fontWeight: "400", color: colors.muted }}> {props.unit}</Text>
-      </If>
-      <If when={props.note}>
-        <Text style={{ fontSize: 15, fontWeight: "500", color: toneColor(props.tone ?? "accent") }}> {props.note}</Text>
-      </If>
-    </Text>
-  );
-}
-
-export function Stat(props: { label: string; value: string; tone?: Tone; width?: `${number}%` }) {
-  return (
-    <View style={{ width: props.width, gap: 3, paddingVertical: 4 }}>
-      <Text style={{ fontSize: 12, color: colors.muted }}>{props.label}</Text>
-      <Text style={{ fontSize: 15, color: props.tone ? toneColor(props.tone) : colors.text, fontVariant: ["tabular-nums"] }}>
-        {props.value}
-      </Text>
-    </View>
-  );
-}
-
-/** A colored square and a label, for chart legends. */
-export function Legend(props: { color: string; label: string; value?: string }) {
-  return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-      <View style={{ width: 9, height: 9, borderRadius: 2.5, backgroundColor: props.color }} />
-      <Text style={{ fontSize: 13, color: colors.muted }}>
-        {props.label}
-        <If when={props.value}>
-          <Text style={{ color: colors.text, fontVariant: ["tabular-nums"] }}> {props.value}</Text>
-        </If>
-      </Text>
-    </View>
-  );
-}
-
 /** A row inside an inset, with a hairline above all but the first. */
 export function Row(props: { first?: boolean; onPress?: () => void; children: JSX.Element }) {
   return (
@@ -306,8 +196,6 @@ export function Row(props: { first?: boolean; onPress?: () => void; children: JS
       activeStyle={props.onPress ? { backgroundColor: colors.raised } : undefined}
       style={{
         minHeight: density.row,
-        // Room above and below for two-line rows (a title and a note) and
-        // their icon tiles, so nothing touches the lines between rows.
         paddingVertical: 8,
         flexDirection: "row",
         alignItems: "center",
@@ -320,7 +208,6 @@ export function Row(props: { first?: boolean; onPress?: () => void; children: JS
     </View>
   );
 }
-
 
 /** A ring turning with its top arc in `tint`: work going on. */
 export function Spinner(props: { size: number; tint: string }) {
@@ -348,7 +235,11 @@ export function Section(props: { title: string; note?: string; style?: ViewStyle
     <Card
       title={props.title}
       right={
-        props.note ? <Text style={{ fontSize: density.note, color: colors.faint, fontVariant: ["tabular-nums"] }}>{props.note}</Text> : undefined
+        props.note ? (
+          <Text style={{ fontSize: density.note, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+            {props.note}
+          </Text>
+        ) : undefined
       }
       style={props.style}
     >
@@ -381,41 +272,23 @@ export function Meter(props: { value: number; tone?: Tone; marker?: number; acce
         }}
       />
       <If when={props.marker !== undefined}>
-        <View style={{ position: "absolute", left: `${(props.marker ?? 0) * 100}%`, top: -3, width: 2, height: 12, borderRadius: 1, backgroundColor: colors.text }} />
+        <View
+          style={{
+            position: "absolute",
+            left: `${(props.marker ?? 0) * 100}%`,
+            top: -3,
+            width: 2,
+            height: 12,
+            borderRadius: 1,
+            backgroundColor: colors.text,
+          }}
+        />
       </If>
     </View>
   );
 }
 
-/**
- * A panel at the bottom over a dimmed backdrop while `open` (`nsh/base`'s
- * `Sheet`, in the gallery's look); a press on the backdrop, Escape or the
- * back button closes it (`onClose`: set `open` to false).
- */
-export function Sheet(props: { open: boolean; onClose: () => void; children: JSX.Element }) {
-  return (
-    <BaseSheet
-      open={props.open}
-      onOpenChange={({ open }) => !open && props.onClose()}
-      backdropStyle={{ backgroundColor: "rgba(0,0,0,0.4)" }}
-      popupStyle={{
-        gap: 12,
-        paddingTop: 8,
-        paddingHorizontal: 16,
-        paddingBottom: safeArea().bottom + 16,
-        borderTopLeftRadius: 16,
-        borderTopRightRadius: 16,
-        backgroundColor: colors.surface,
-      }}
-    >
-      <View style={{ width: 36, height: 5, borderRadius: 3, alignSelf: "center", backgroundColor: colors.raised }} />
-      {props.children}
-    </BaseSheet>
-  );
-}
-
 export { Icon, type IconName } from "./icons";
-
 export { Tooltip, TooltipContent } from "./tooltip";
 export * from "./tokens";
 export * from "./controls";
