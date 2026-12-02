@@ -12,8 +12,9 @@ use axum::body::Body;
 use axum::http::{Method, Request};
 use chrono::{Duration as ChronoDuration, Local, TimeZone, Utc};
 use marklet_core::config::models::{
-    config_to_entry, load_models_for_workspace, load_workspace_models_file, parse_models_yaml,
-    serialize_models_yaml, validate_model_entry, ModelConfig, ModelProviderKind, PricingCurrency,
+    config_to_entry, load_default_model_for_workspace, load_models_for_workspace,
+    load_workspace_models_file, parse_models_yaml, serialize_models_yaml, validate_model_entry,
+    ModelConfig, ModelProviderKind, PricingCurrency,
 };
 use marklet_core::config::schedule::{
     cron_matches, effective_rule_input, evaluate_schedule_at, parse_schedule,
@@ -119,7 +120,7 @@ pub struct WorkflowSummary {
     pub name: String,
     pub file_name: String,
     pub description: Option<String>,
-    pub model: String,
+    pub model: Option<String>,
     pub step_count: usize,
     pub error_count: usize,
     pub warning_count: usize,
@@ -153,6 +154,7 @@ pub struct ToolsOverview {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelsOverview {
+    pub default: Option<String>,
     pub models: Vec<ModelConfig>,
     pub raw_yaml: String,
 }
@@ -267,6 +269,7 @@ pub struct WorkspaceRuntime {
     pub schedules_file: SchedulesYamlFile,
     pub registry: Arc<ToolRegistry>,
     pub models: BTreeMap<String, ModelConfig>,
+    pub default_model: Option<String>,
     pub resolver: Arc<SecretResolver>,
     pub redactor: Arc<SecretRedactor>,
     pub mcp_reconnect_active: AtomicBool,
@@ -474,6 +477,7 @@ impl DaemonState {
                                 registered_tools: Some(&reg_tools),
                                 approval_gated_tools: Some(&approval_tools),
                                 registered_models: Some(&reg_models),
+                                default_model: rt.default_model.as_deref(),
                                 available_workflows: Some(&avail_wfs),
                                 configured_mcp_servers: Some(&configured_mcp),
                                 workflow_contracts: Some(&wf_contracts),
@@ -708,6 +712,8 @@ impl DaemonState {
         let schedules_file = load_schedules_file(&ws_dir).map_err(|e| e.to_string())?;
         let models =
             load_models_for_workspace(&self.marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
+        let default_model = load_default_model_for_workspace(&self.marklet_home, Some(&ws_dir))
+            .map_err(|e| e.to_string())?;
         let allow_autostart =
             std::env::var("MARKLET_DISABLE_SERVICES").ok().as_deref() != Some("1");
         self.services
@@ -733,6 +739,7 @@ impl DaemonState {
             schedules_file,
             registry,
             models,
+            default_model,
             resolver,
             redactor,
             mcp_reconnect_active: AtomicBool::new(false),
@@ -975,6 +982,7 @@ impl DaemonState {
                             registered_tools: Some(&reg_tools),
                             approval_gated_tools: Some(&approval_tools),
                             registered_models: Some(&reg_models),
+                            default_model: rt.default_model.as_deref(),
                             available_workflows: Some(&avail_wfs),
                             configured_mcp_servers: Some(&configured_mcp),
                             workflow_contracts: Some(&wf_contracts),
@@ -1014,7 +1022,7 @@ impl DaemonState {
                         name: fallback_name,
                         file_name,
                         description: Some("Syntax error in Markdown frontmatter".to_string()),
-                        model: String::new(),
+                        model: None,
                         step_count: 0,
                         error_count: diags.len(),
                         warning_count: 0,
@@ -1067,6 +1075,7 @@ impl DaemonState {
                         registered_tools: Some(&reg_tools),
                         approval_gated_tools: Some(&approval_tools),
                         registered_models: Some(&reg_models),
+                        default_model: rt.default_model.as_deref(),
                         available_workflows: Some(&avail_wfs),
                         configured_mcp_servers: Some(&configured_mcp),
                         workflow_contracts: Some(&wf_contracts),
@@ -1307,10 +1316,34 @@ impl DaemonState {
         std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
         std::fs::write(cfg_dir.join("models.yaml"), raw_yaml).map_err(|e| e.to_string())?;
         let next_rt = self.reload_workspace(workspace_id).await?;
+        let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+            workspace_id: workspace_id.to_string(),
+        });
         Ok(ModelsOverview {
+            default: next_rt.default_model.clone(),
             models: next_rt.models.values().cloned().collect(),
             raw_yaml: raw_yaml.to_string(),
         })
+    }
+
+    pub async fn set_default_model(
+        &self,
+        workspace_id: &str,
+        model_name: Option<&str>,
+    ) -> Result<ModelsOverview, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_path = Path::new(&rt.workspace.path);
+        let mut next_file = load_workspace_models_file(ws_path).map_err(|e| e.to_string())?;
+        if let Some(target) = model_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if !rt.models.contains_key(target) {
+                return Err(format!("model `{target}` not found"));
+            }
+            next_file.default = Some(target.to_string());
+        } else {
+            next_file.default = None;
+        }
+        let yaml = serialize_models_yaml(&next_file).map_err(|e| e.to_string())?;
+        self.save_models_yaml(workspace_id, &yaml).await
     }
 
     pub async fn upsert_model(
@@ -1362,6 +1395,9 @@ impl DaemonState {
                 if !existed_in_ws && !rt.models.contains_key(orig) {
                     return Err(format!("model `{orig}` not found"));
                 }
+                if next_file.default.as_deref() == Some(orig) {
+                    next_file.default = Some(config.name.clone());
+                }
                 next_file.models.insert(config.name.clone(), entry);
             }
             None => {
@@ -1390,6 +1426,9 @@ impl DaemonState {
         let mut next_file = load_workspace_models_file(ws_path).map_err(|e| e.to_string())?;
         if next_file.models.remove(target).is_none() {
             return Err(format!("model `{target}` not found"));
+        }
+        if next_file.default.as_deref() == Some(target) {
+            next_file.default = None;
         }
         let yaml = serialize_models_yaml(&next_file).map_err(|e| e.to_string())?;
         self.save_models_yaml(workspace_id, &yaml).await
@@ -1606,6 +1645,7 @@ impl DaemonState {
             input,
             source: req.source,
             models: rt.models.clone(),
+            default_model: rt.default_model.clone(),
             registry: rt.registry.clone(),
             resolver: rt.resolver.clone(),
             redactor: rt.redactor.clone(),

@@ -1,6 +1,7 @@
 import { batch, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import {
+  convertToMultiStep,
   type EditableWorkflowDoc,
   type InputFieldSchemaRow,
   inputSchemaToRows,
@@ -19,7 +20,7 @@ import type {
   WorkflowDetail,
   WorkflowSummary,
 } from "../store/types";
-import { alpha, Button, colors, corner, Icon, mono, tints } from "../ui";
+import { alpha, Badge, Button, cardEdge, CodeEditor, colors, corner, Icon, mono, tints } from "../ui";
 import { TokenBudgetAlertBanner } from "./TokenBudgetView";
 import {
   buildModelOptions,
@@ -44,6 +45,7 @@ export interface WorkflowVisualBuilderProps {
   detail: WorkflowDetail | null;
   rawMarkdown: string;
   models: ModelConfig[];
+  defaultModel?: string | null;
   secrets: SecretInfo[];
   tools: UnifiedToolInfo[];
   workflows?: WorkflowSummary[];
@@ -68,6 +70,7 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
 
   let lastEmittedMarkdown: string | null = null;
   let lastWorkflowName: string | null = null;
+  let lastWasStaleParsed = false;
 
   const hydrateInputRows = (schema: Record<string, unknown> | null) => {
     const rows = inputSchemaToRows(schema);
@@ -86,13 +89,26 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
     const wfName = det?.name ?? null;
     const parsed = det?.parsed ?? null;
 
+    const normRaw = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const parsedRaw =
+      typeof parsed?.raw_markdown === "string"
+        ? parsed.raw_markdown.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+        : null;
+    const isStaleParsed = parsedRaw !== null && parsedRaw !== normRaw;
+
     const workflowSwitched = wfName !== lastWorkflowName;
-    if (!workflowSwitched && raw === lastEmittedMarkdown && untracked(() => doc() !== null)) {
+    if (
+      !workflowSwitched &&
+      raw === lastEmittedMarkdown &&
+      !lastWasStaleParsed &&
+      untracked(() => doc() !== null)
+    ) {
       return;
     }
 
     lastWorkflowName = wfName;
     if (!parsed) {
+      lastWasStaleParsed = false;
       batch(() => {
         doc.set(null);
         selectedStepId.set(null);
@@ -102,6 +118,7 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
 
     const hydrated = parsedToEditableDoc(parsed, raw);
     lastEmittedMarkdown = raw;
+    lastWasStaleParsed = isStaleParsed;
     const curSelected = untracked(() => selectedStepId());
     const stillValid = curSelected && hydrated.steps.some((s) => s.id === curSelected);
     const nextSelected = stillValid ? curSelected : (hydrated.steps[0]?.id ?? null);
@@ -125,6 +142,7 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
     doc.set(next);
     const md = serializeWorkflowMarkdown(next);
     lastEmittedMarkdown = md;
+    lastWasStaleParsed = false;
     props.onChangeMarkdown(md);
   };
 
@@ -157,6 +175,7 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
   ) => {
     const md = serializeWorkflowMarkdown(nextDoc);
     lastEmittedMarkdown = md;
+    lastWasStaleParsed = false;
     batch(() => {
       selectedStepId.set(nextStepId);
       if (expandInspector) {
@@ -191,7 +210,12 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
     const nextSteps = [...curDoc.steps];
     nextSteps.splice(insertAt, 0, ...created.steps);
     applyDocAndSelection(
-      { ...curDoc, steps: nextSteps, prompts: { ...curDoc.prompts, ...created.prompts } },
+      {
+        ...curDoc,
+        is_single_prompt: false,
+        steps: nextSteps,
+        prompts: { ...curDoc.prompts, ...created.prompts },
+      },
       created.selectId,
       true,
     );
@@ -300,7 +324,17 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
     }
   };
 
-  const modelOptions = () => buildModelOptions(props.models, props.secrets, doc()?.model);
+  const modelOptions = () =>
+    buildModelOptions(props.models, props.secrets, doc()?.model, {
+      includeWorkspaceDefault: true,
+      defaultModel: props.defaultModel,
+    });
+
+  const handleConvertToMultiStep = () => {
+    const curDoc = doc();
+    if (!curDoc) return;
+    applyDocAndSelection(convertToMultiStep(curDoc), "main", true);
+  };
 
   const parseErrors = () =>
     (props.detail?.diagnostics ?? []).filter((d) => d.severity === "error");
@@ -405,27 +439,91 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
               onAddInputRow={handleAddInputRow}
             />
 
-            {/* 3. Interactive Step Pipeline & Inline Step Inspector */}
-            <WorkflowStepList
-              doc={doc()!}
-              selectedStepId={selectedStepId()}
-              inspectorExpanded={inspectorExpanded()}
-              hydrateVersion={hydrateVersion()}
-              inputRows={inputRows()}
-              models={props.models}
-              secrets={props.secrets}
-              tools={props.tools}
-              workflows={props.workflows}
-              onSelectStepToggle={handleSelectStepToggle}
-              onCollapseInspector={() => inspectorExpanded.set(false)}
-              onAddStep={handleAddStep}
-              onMoveStep={handleMoveStep}
-              onDuplicateStep={handleDuplicateStep}
-              onDeleteStep={handleDeleteStep}
-              onRenameStep={handleRenameStep}
-              onUpdateDoc={updateDoc}
-              onUpdateSelectedStep={updateSelectedStep}
-            />
+            {/* 3. Single-Prompt Prompt Editor OR Interactive Step Pipeline */}
+            <If
+              when={Boolean(doc()?.is_single_prompt)}
+              else={
+                <WorkflowStepList
+                  doc={doc()!}
+                  selectedStepId={selectedStepId()}
+                  inspectorExpanded={inspectorExpanded()}
+                  hydrateVersion={hydrateVersion()}
+                  inputRows={inputRows()}
+                  models={props.models}
+                  secrets={props.secrets}
+                  tools={props.tools}
+                  workflows={props.workflows}
+                  onSelectStepToggle={handleSelectStepToggle}
+                  onCollapseInspector={() => inspectorExpanded.set(false)}
+                  onAddStep={handleAddStep}
+                  onMoveStep={handleMoveStep}
+                  onDuplicateStep={handleDuplicateStep}
+                  onDeleteStep={handleDeleteStep}
+                  onRenameStep={handleRenameStep}
+                  onUpdateDoc={updateDoc}
+                  onUpdateSelectedStep={updateSelectedStep}
+                />
+              }
+            >
+              <View
+                testID="wf-single-prompt-card"
+                style={{
+                  borderRadius: corner.field + 2,
+                  borderCurve: "continuous",
+                  borderWidth: 1,
+                  borderColor: cardEdge(),
+                  backgroundColor: colors.surface,
+                  overflow: "hidden",
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    paddingHorizontal: 14,
+                    paddingVertical: 11,
+                    borderBottomWidth: 1,
+                    borderBottomColor: cardEdge(),
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <Icon name="document" size={15} tint={colors.muted} />
+                    <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
+                      {L("Prompt", "提示词正文")}
+                    </Text>
+                    <Badge
+                      size="sm"
+                      variant="info"
+                      label={L("Single prompt", "单步模式")}
+                    />
+                  </View>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    icon="layers"
+                    label={L("Convert to multi-step", "转为多步工作流")}
+                    testID="wf-convert-multistep-btn"
+                    onPress={handleConvertToMultiStep}
+                  />
+                </View>
+                <View style={{ padding: 12 }}>
+                  <CodeEditor
+                    testID="wf-single-prompt-editor"
+                    value={doc()?.prompts.main ?? ""}
+                    language="markdown"
+                    minHeight={220}
+                    onChange={(val) =>
+                      updateDoc((prev) => ({
+                        ...prev,
+                        prompts: { ...prev.prompts, main: val },
+                      }))
+                    }
+                  />
+                </View>
+              </View>
+            </If>
           </>
         </If>
       </View>

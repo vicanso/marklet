@@ -70,6 +70,7 @@ const mcpServerConfigs = signal<McpServerConfig[]>([]);
 const toolsYamlDraft = signal<string>("");
 
 const models = signal<ModelConfig[]>([]);
+const defaultModel = signal<string | null>(null);
 const modelsYamlDraft = signal<string>("");
 const secrets = signal<SecretInfo[]>([]);
 
@@ -134,6 +135,7 @@ export const getMcpServerConfigs = () => mcpServerConfigs();
 export const getToolsYamlDraft = () => toolsYamlDraft();
 
 export const getModels = () => models();
+export const getDefaultModel = () => defaultModel();
 export const getModelsYamlDraft = () => modelsYamlDraft();
 export const getSecrets = () => secrets();
 
@@ -1105,28 +1107,61 @@ export async function testToolExecution(
   );
 }
 
+interface ModelsOverviewResponse {
+  default?: string | null;
+  models: ModelConfig[];
+  raw_yaml: string;
+}
+
+function applyModelsOverview(res: ModelsOverviewResponse) {
+  defaultModel.set(res.default ?? null);
+  models.set(res.models);
+  modelsYamlDraft.set(res.raw_yaml);
+}
+
 export async function refreshModels(workspaceId: string = activeWorkspaceId()) {
-  const res = await apiJson<{ models: ModelConfig[]; raw_yaml: string }>(
+  const res = await apiJson<ModelsOverviewResponse>(
     "GET",
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/models`,
   );
-  models.set(res.models);
-  modelsYamlDraft.set(res.raw_yaml);
+  applyModelsOverview(res);
 }
 
 export async function saveModelsYaml(
   rawYaml: string,
   workspaceId: string = activeWorkspaceId(),
 ): Promise<void> {
-  const res = await apiJson<{ models: ModelConfig[]; raw_yaml: string }>(
+  const res = await apiJson<ModelsOverviewResponse>(
     "PUT",
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/models`,
     { raw_yaml: rawYaml },
   );
-  models.set(res.models);
-  modelsYamlDraft.set(res.raw_yaml);
+  applyModelsOverview(res);
   await Promise.all([refreshWorkflows(workspaceId), refreshSecrets(workspaceId), refreshHealth()]);
   pushToast({ title: L("Saved models.yaml", "已保存 models.yaml"), tone: "success" });
+}
+
+export async function setDefaultModel(
+  modelName: string | null,
+  workspaceId: string = activeWorkspaceId(),
+): Promise<void> {
+  const res = modelName
+    ? await apiJson<ModelsOverviewResponse>(
+        "POST",
+        `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/models/${encodeURIComponent(modelName)}/default`,
+      )
+    : await apiJson<ModelsOverviewResponse>(
+        "DELETE",
+        `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/models/default`,
+      );
+  applyModelsOverview(res);
+  await Promise.all([refreshWorkflows(workspaceId), refreshHealth()]);
+  pushToast({
+    title: modelName
+      ? L(`Default model set to ${modelName}`, `已将 ${modelName} 设为默认模型`)
+      : L("Cleared workspace default model", "已清除工作区默认模型"),
+    tone: "success",
+  });
 }
 
 export async function upsertModel(
@@ -1134,13 +1169,12 @@ export async function upsertModel(
   originalName?: string,
   workspaceId: string = activeWorkspaceId(),
 ): Promise<void> {
-  const res = await apiJson<{ models: ModelConfig[]; raw_yaml: string }>(
+  const res = await apiJson<ModelsOverviewResponse>(
     "POST",
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/models/item`,
     { original_name: originalName || undefined, model },
   );
-  models.set(res.models);
-  modelsYamlDraft.set(res.raw_yaml);
+  applyModelsOverview(res);
   await Promise.all([refreshWorkflows(workspaceId), refreshSecrets(workspaceId), refreshHealth()]);
   pushToast({
     title: originalName
@@ -1154,12 +1188,11 @@ export async function deleteModel(
   modelName: string,
   workspaceId: string = activeWorkspaceId(),
 ): Promise<void> {
-  const res = await apiJson<{ models: ModelConfig[]; raw_yaml: string }>(
+  const res = await apiJson<ModelsOverviewResponse>(
     "DELETE",
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/models/item/${encodeURIComponent(modelName)}`,
   );
-  models.set(res.models);
-  modelsYamlDraft.set(res.raw_yaml);
+  applyModelsOverview(res);
   await Promise.all([refreshWorkflows(workspaceId), refreshSecrets(workspaceId), refreshHealth()]);
   pushToast({
     title: L(`Removed model ${modelName}`, `已删除模型 ${modelName}`),

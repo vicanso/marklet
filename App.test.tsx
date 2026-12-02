@@ -12,7 +12,11 @@ import {
   toggleToolInWhitelist,
 } from "./src/components/WorkflowVisualBuilder";
 import { createDefaultStep } from "./src/lib/workflowTemplates";
-import { parsedToEditableDoc, serializeWorkflowMarkdown } from "./src/lib/workflowSerializer";
+import {
+  convertToMultiStep,
+  parsedToEditableDoc,
+  serializeWorkflowMarkdown,
+} from "./src/lib/workflowSerializer";
 import type { ParsedWorkflow, UnifiedToolInfo } from "./src/store/types";
 
 test(
@@ -1232,3 +1236,95 @@ test("round-trips output_schema, retry, timeout, on_error, and tool/workflow Cas
   expect(md.includes("on_error: recover")).toBe(true);
   expect(md.includes("- id: recover\n    type: end\n---")).toBe(true);
 });
+
+test("serializes single-prompt workflows without model/steps and converts to multi-step", () => {
+  const parsed: ParsedWorkflow = {
+    name: "quick_note",
+    description: "Quick summary",
+    model: null,
+    is_single_prompt: true,
+    max_tool_steps: 5,
+    max_workflow_steps: 50,
+    steps: [
+      {
+        id: "main",
+        type: "llm",
+        terminal: true,
+      },
+    ],
+    prompts: {
+      main: { step_id: "main", line: 5, template: "Summarize {{input.notes}}" },
+    },
+  };
+
+  const doc = parsedToEditableDoc(parsed);
+  expect(doc.model).toBe("");
+  expect(doc.is_single_prompt).toBe(true);
+
+  const singleMd = serializeWorkflowMarkdown(doc);
+  expect(singleMd.includes("model:")).toBe(false);
+  expect(singleMd.includes("steps:")).toBe(false);
+  expect(singleMd.includes("## main")).toBe(false);
+  expect(singleMd.endsWith("---\n\nSummarize {{input.notes}}\n")).toBe(true);
+
+  const converted = convertToMultiStep(doc);
+  expect(converted.is_single_prompt).toBe(false);
+  const multiMd = serializeWorkflowMarkdown(converted);
+  expect(multiMd.includes("steps:")).toBe(true);
+  expect(multiMd.includes("- id: main")).toBe(true);
+  expect(multiMd.includes("## main\nSummarize {{input.notes}}")).toBe(true);
+});
+
+test(
+  "sets workspace default model and converts a single-prompt workflow visually",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-settings", { timeout: 15_000 });
+    await app.press("id:nav-settings");
+    await app.waitFor("id:settings-tab-models", { timeout: 10_000 });
+    await app.press("id:settings-tab-models");
+    await app.waitFor("id:set-default-model-mock-smart", { timeout: 10_000 });
+    await app.press("id:set-default-model-mock-smart");
+    await app.waitFor("id:default-model-badge-mock-smart", { timeout: 10_000 });
+
+    await app.press("id:models-view-yaml");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("default: mock-smart")),
+      { timeout: 10_000 },
+    );
+
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+    await app.press("id:workflow-item-after_sale_qa");
+    await app.waitFor("id:wf-view-editor", { timeout: 10_000 });
+    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+
+    await app.clear("id:wf-markdown-editor");
+    await app.type(
+      "id:wf-markdown-editor",
+      "---\nname: after_sale_qa\ndescription: Single prompt check\n---\n\nAnswer {{input.topic}} concisely.\n",
+    );
+
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-single-prompt-card", { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("topic")),
+      { timeout: 10_000 },
+    );
+
+    await app.waitFor("id:wf-convert-multistep-btn", { timeout: 10_000 });
+    await app.press("id:wf-convert-multistep-btn");
+    await app.waitFor("id:wf-step-node-main", { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "valid" || t === "通过"),
+      { timeout: 10_000 },
+    );
+  },
+  45_000,
+);

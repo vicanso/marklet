@@ -137,7 +137,7 @@ function WorkbenchShell() {
         id: `wf:${wf.name}`,
         label: L(`Edit workflow: ${wf.name}`, `编辑工作流：${wf.name}`),
         group: wfGroup,
-        keywords: [wf.description ?? "", wf.model],
+        keywords: [wf.description ?? "", wf.model ?? ""],
       });
     }
     for (const sess of getSessions().slice(0, 15)) {

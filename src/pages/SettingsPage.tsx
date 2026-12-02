@@ -53,6 +53,7 @@ import {
   getDaemonHealth,
   getDaemonMode,
   getDaemonUrl,
+  getDefaultModel,
   getModels,
   getModelsYamlDraft,
   getSecrets,
@@ -66,6 +67,7 @@ import {
   saveModelsYaml,
   saveSecret,
   selectWorkspace,
+  setDefaultModel,
   setModelsYamlDraft,
   setSettingsTab,
   setSidebarOpen,
@@ -940,6 +942,7 @@ export function SettingsPage() {
                     <>
                       <SettingsItem first style={{ paddingHorizontal: 0, paddingVertical: 0 }}>
                         <CodeEditor
+                          testID="models-yaml-editor"
                           value={getModelsYamlDraft()}
                           language="yaml"
                           fontSize={getEditorFontSize()}
@@ -990,6 +993,15 @@ export function SettingsPage() {
                                 <Text style={{ fontFamily: mono, fontSize: 14, fontWeight: "500", color: colors.text }}>
                                   {model().name}
                                 </Text>
+                                <If when={getDefaultModel() === model().name}>
+                                  <View testID={`default-model-badge-${model().name}`}>
+                                    <Badge
+                                      size="sm"
+                                      variant="info"
+                                      label={L("Default", "默认")}
+                                    />
+                                  </View>
+                                </If>
                                 <Badge
                                   size="sm"
                                   variant={readiness().ready ? "neutral" : "warn"}
@@ -1015,6 +1027,15 @@ export function SettingsPage() {
                                     size="sm"
                                     variant={probe()!.ok ? "info" : "danger"}
                                     label={probe()!.ok ? L("Connected", "连通") : L("Failed", "失败")}
+                                  />
+                                </If>
+                                <If when={getDefaultModel() !== model().name}>
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    label={L("Set as default", "设为默认")}
+                                    testID={`set-default-model-${model().name}`}
+                                    onPress={() => void setDefaultModel(model().name)}
                                   />
                                 </If>
                                 <Button

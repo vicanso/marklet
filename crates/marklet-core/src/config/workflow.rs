@@ -12,9 +12,10 @@ pub const END_TARGET_ID: &str = "__end__";
 pub const BRANCH_EMPTY_CASE: &str = "__empty__";
 pub const BRANCH_NON_EMPTY_CASE: &str = "__non_empty__";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepType {
+    #[default]
     Tool,
     Llm,
     Branch,
@@ -83,7 +84,7 @@ impl<'de> Deserialize<'de> for RetryPolicy {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StepDefinition {
     pub id: String,
     #[serde(rename = "type")]
@@ -145,7 +146,8 @@ pub struct WorkflowFrontmatter {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default = "default_max_tool_steps")]
     pub max_tool_steps: usize,
     #[serde(default = "default_max_workflow_steps")]
@@ -354,7 +356,9 @@ pub struct PromptSection {
 pub struct ParsedWorkflow {
     pub name: String,
     pub description: Option<String>,
-    pub model: String,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub is_single_prompt: bool,
     pub max_tool_steps: usize,
     pub max_workflow_steps: usize,
     #[serde(default = "default_max_depth")]
@@ -484,10 +488,15 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
 
     let mut prompts = BTreeMap::new();
     let heading_re = Regex::new(r"^##\s+([A-Za-z0-9_.-]+)\s*$").expect("regex");
+    let h2_any_re = Regex::new(r"^\s*##\s+").expect("regex");
+    let mut has_h2_heading = false;
     let mut current_heading: Option<(String, u32, Vec<String>)> = None;
 
     for (offset, line) in lines[(fm_end_idx + 1)..].iter().enumerate() {
         let abs_line = (fm_end_idx + 1 + offset) as u32;
+        if h2_any_re.is_match(line) {
+            has_h2_heading = true;
+        }
         if let Some(cap) = heading_re.captures(line) {
             if let Some((prev_id, prev_line, prev_lines)) = current_heading.take() {
                 prompts.insert(
@@ -514,6 +523,47 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
             },
         );
     }
+
+    let mut steps = fm.steps;
+    let mut is_single_prompt = false;
+    if steps.is_empty() && !has_h2_heading {
+        let body_slice = &lines[(fm_end_idx + 1)..];
+        let trimmed_body = body_slice.join("\n");
+        let trimmed_body = trimmed_body.trim();
+        if !trimmed_body.is_empty() {
+            let first_body_line = body_slice
+                .iter()
+                .enumerate()
+                .find(|(_, l)| !l.trim().is_empty())
+                .map(|(offset, _)| (fm_end_idx + 1 + offset) as u32)
+                .unwrap_or((fm_end_idx + 1) as u32);
+            steps.push(StepDefinition {
+                id: "main".to_string(),
+                step_type: StepType::Llm,
+                terminal: true,
+                ..Default::default()
+            });
+            step_lines.insert("main".to_string(), first_body_line);
+            prompts.insert(
+                "main".to_string(),
+                PromptSection {
+                    step_id: "main".to_string(),
+                    line: first_body_line,
+                    template: trimmed_body.to_string(),
+                },
+            );
+            is_single_prompt = true;
+        }
+    }
+
+    let model = fm.model.and_then(|s| {
+        let trimmed = s.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    });
 
     let (timeout, timeout_secs, timeout_error) = match fm
         .timeout
@@ -547,7 +597,8 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
     Ok(ParsedWorkflow {
         name: fm.name,
         description: fm.description,
-        model: fm.model,
+        model,
+        is_single_prompt,
         max_tool_steps: fm.max_tool_steps,
         max_workflow_steps: fm.max_workflow_steps,
         max_depth: fm.max_depth,
@@ -561,7 +612,7 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         token_budget_error,
         input_schema: fm.input_schema,
         output_schema: fm.output_schema,
-        steps: fm.steps,
+        steps,
         prompts,
         raw_markdown: normalized,
         frontmatter_end_line: fm_end_idx as u32,
@@ -605,6 +656,7 @@ pub struct WorkflowValidationOptions<'a> {
     pub registered_tools: Option<&'a HashSet<String>>,
     pub approval_gated_tools: Option<&'a HashSet<String>>,
     pub registered_models: Option<&'a HashSet<String>>,
+    pub default_model: Option<&'a str>,
     pub available_workflows: Option<&'a HashSet<String>>,
     pub configured_mcp_servers: Option<&'a HashSet<String>>,
     pub workflow_contracts: Option<&'a HashMap<String, ParsedWorkflow>>,
@@ -673,6 +725,7 @@ pub fn validate_workflow_with_context(
             registered_tools,
             approval_gated_tools: None,
             registered_models,
+            default_model: None,
             available_workflows,
             configured_mcp_servers,
             workflow_contracts: None,
@@ -687,6 +740,8 @@ pub fn validate_workflow_with_options(
     let registered_tools = opts.registered_tools;
     let approval_gated_tools = opts.approval_gated_tools;
     let registered_models = opts.registered_models;
+    let default_model = opts.default_model.map(str::trim).filter(|s| !s.is_empty());
+    let wf_model = wf.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let available_workflows = opts.available_workflows;
     let configured_mcp_servers = opts.configured_mcp_servers;
     let workflow_contracts = opts.workflow_contracts;
@@ -732,13 +787,24 @@ pub fn validate_workflow_with_options(
         ));
     }
 
-    if let Some(models) = registered_models {
-        if !models.contains(&wf.model) {
+    if let (Some(dm), Some(models)) = (default_model, registered_models) {
+        if !models.contains(dm) {
+            diags.push(diag(
+                2,
+                DiagnosticSeverity::Error,
+                "UNKNOWN_DEFAULT_MODEL",
+                format!("Workspace default model `{dm}` is not registered in models.yaml"),
+            ));
+        }
+    }
+
+    if let (Some(wm), Some(models)) = (wf_model, registered_models) {
+        if !models.contains(wm) {
             diags.push(diag(
                 2,
                 DiagnosticSeverity::Error,
                 "UNKNOWN_MODEL",
-                format!("Default model `{}` is not registered in models.yaml", wf.model),
+                format!("Default model `{wm}` is not registered in models.yaml"),
             ));
         }
     }
@@ -1033,7 +1099,7 @@ pub fn validate_workflow_with_options(
             }
         }
 
-        if let Some(model_name) = &step.model {
+        if let Some(model_name) = step.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(models) = registered_models {
                 if !models.contains(model_name) {
                     diags.push(diag(
@@ -1043,6 +1109,27 @@ pub fn validate_workflow_with_options(
                         format!("Step `{}` references unregistered model `{model_name}`", step.id),
                     ));
                 }
+            }
+        }
+
+        if step.step_type == StepType::Llm {
+            let effective_model = step
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(wf_model)
+                .or(default_model);
+            if effective_model.is_none() {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Error,
+                    "NO_MODEL_RESOLVED",
+                    format!(
+                        "Step `{}` requires a model; set step/workflow `model` or workspace default in models.yaml",
+                        step.id
+                    ),
+                ));
             }
         }
 

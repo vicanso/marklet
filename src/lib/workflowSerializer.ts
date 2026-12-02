@@ -52,6 +52,7 @@ export interface EditableWorkflowDoc {
   name: string;
   description: string;
   model: string;
+  is_single_prompt?: boolean;
   max_tool_steps: number;
   max_workflow_steps: number;
   max_depth?: number;
@@ -518,7 +519,8 @@ export function parsedToEditableDoc(
   return {
     name: parsed.name ?? "",
     description: parsed.description ?? "",
-    model: parsed.model ?? "mock-smart",
+    model: parsed.model ?? "",
+    is_single_prompt: Boolean(parsed.is_single_prompt),
     max_tool_steps: typeof parsed.max_tool_steps === "number" ? parsed.max_tool_steps : 5,
     max_workflow_steps:
       typeof parsed.max_workflow_steps === "number" ? parsed.max_workflow_steps : 50,
@@ -566,10 +568,14 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
     fm.push(`description: ${formatYamlScalar(doc.description.trim())}`);
   }
 
-  fm.push(`model: ${formatYamlScalar(doc.model.trim() || "mock-smart")}`);
+  if (doc.model.trim()) {
+    fm.push(`model: ${formatYamlScalar(doc.model.trim())}`);
+  }
 
   const maxToolSteps = Math.max(1, Math.round(doc.max_tool_steps || 5));
-  fm.push(`max_tool_steps: ${maxToolSteps}`);
+  if (!doc.is_single_prompt || maxToolSteps !== 5) {
+    fm.push(`max_tool_steps: ${maxToolSteps}`);
+  }
 
   const maxWorkflowSteps = Math.max(1, Math.round(doc.max_workflow_steps || 50));
   if (maxWorkflowSteps !== 50) {
@@ -671,127 +677,137 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
     fm.push(...serializeYamlKeyValue("", 0, "output_schema", doc.output_schema));
   }
 
-  if (doc.steps.length === 0) {
-    fm.push("steps: []");
-  } else {
-    fm.push("steps:");
-    doc.steps.forEach((step, idx) => {
-      if (idx > 0) fm.push("");
-      fm.push(`  - id: ${formatYamlScalar(step.id)}`);
-      fm.push(`    type: ${step.type}`);
-      const isAction = step.type !== "branch" && step.type !== "end";
+  if (!doc.is_single_prompt) {
+    if (doc.steps.length === 0) {
+      fm.push("steps: []");
+    } else {
+      fm.push("steps:");
+      doc.steps.forEach((step, idx) => {
+        if (idx > 0) fm.push("");
+        fm.push(`  - id: ${formatYamlScalar(step.id)}`);
+        fm.push(`    type: ${step.type}`);
+        const isAction = step.type !== "branch" && step.type !== "end";
 
-      if (step.type === "tool") {
-        if (step.tool && step.tool.trim()) {
-          fm.push(`    tool: ${formatYamlScalar(step.tool.trim())}`);
-        } else {
-          if (step.on !== undefined && step.on !== null && step.on.trim()) {
-            fm.push(`    on: ${JSON.stringify(step.on)}`);
-          }
-          if (step.cases && Object.keys(step.cases).length > 0) {
-            fm.push(...serializeStringMapYaml("cases", step.cases));
-          }
-        }
-        const args = step.args ?? {};
-        if (Object.keys(args).length === 0) {
-          fm.push("    args: {}");
-        } else {
-          fm.push(...serializeYamlKeyValue("    ", 4, "args", args));
-        }
-      } else if (step.type === "llm") {
-        if (step.model && step.model.trim()) {
-          fm.push(`    model: ${formatYamlScalar(step.model.trim())}`);
-        }
-        if (typeof step.temperature === "number" && Number.isFinite(step.temperature)) {
-          fm.push(`    temperature: ${step.temperature}`);
-        }
-        if (Array.isArray(step.tools) && step.tools.length > 0) {
-          const inline = `[${step.tools.map((t) => JSON.stringify(t)).join(", ")}]`;
-          if (inline.length <= 72) {
-            fm.push(`    tools: ${inline}`);
+        if (step.type === "tool") {
+          if (step.tool && step.tool.trim()) {
+            fm.push(`    tool: ${formatYamlScalar(step.tool.trim())}`);
           } else {
-            fm.push("    tools:");
-            for (const t of step.tools) {
-              fm.push(`      - ${formatYamlScalar(t)}`);
+            if (step.on !== undefined && step.on !== null && step.on.trim()) {
+              fm.push(`    on: ${JSON.stringify(step.on)}`);
+            }
+            if (step.cases && Object.keys(step.cases).length > 0) {
+              fm.push(...serializeStringMapYaml("cases", step.cases));
             }
           }
-        }
-        if (step.output_schema && typeof step.output_schema === "object") {
-          fm.push(...serializeYamlKeyValue("    ", 4, "output_schema", step.output_schema));
-        }
-      } else if (step.type === "branch") {
-        if (step.on !== undefined && step.on !== null) {
-          fm.push(`    on: ${JSON.stringify(step.on)}`);
-        }
-        fm.push(...serializeStringMapYaml("cases", step.cases));
-      } else if (step.type === "workflow") {
-        if (step.workflow && step.workflow.trim()) {
-          fm.push(`    workflow: ${formatYamlScalar(step.workflow.trim())}`);
-        } else {
-          if (step.on !== undefined && step.on !== null && step.on.trim()) {
+          const args = step.args ?? {};
+          if (Object.keys(args).length === 0) {
+            fm.push("    args: {}");
+          } else {
+            fm.push(...serializeYamlKeyValue("    ", 4, "args", args));
+          }
+        } else if (step.type === "llm") {
+          if (step.model && step.model.trim()) {
+            fm.push(`    model: ${formatYamlScalar(step.model.trim())}`);
+          }
+          if (typeof step.temperature === "number" && Number.isFinite(step.temperature)) {
+            fm.push(`    temperature: ${step.temperature}`);
+          }
+          if (Array.isArray(step.tools) && step.tools.length > 0) {
+            const inline = `[${step.tools.map((t) => JSON.stringify(t)).join(", ")}]`;
+            if (inline.length <= 72) {
+              fm.push(`    tools: ${inline}`);
+            } else {
+              fm.push("    tools:");
+              for (const t of step.tools) {
+                fm.push(`      - ${formatYamlScalar(t)}`);
+              }
+            }
+          }
+          if (step.output_schema && typeof step.output_schema === "object") {
+            fm.push(...serializeYamlKeyValue("    ", 4, "output_schema", step.output_schema));
+          }
+        } else if (step.type === "branch") {
+          if (step.on !== undefined && step.on !== null) {
             fm.push(`    on: ${JSON.stringify(step.on)}`);
           }
-          if (step.cases && Object.keys(step.cases).length > 0) {
-            fm.push(...serializeStringMapYaml("cases", step.cases));
+          fm.push(...serializeStringMapYaml("cases", step.cases));
+        } else if (step.type === "workflow") {
+          if (step.workflow && step.workflow.trim()) {
+            fm.push(`    workflow: ${formatYamlScalar(step.workflow.trim())}`);
+          } else {
+            if (step.on !== undefined && step.on !== null && step.on.trim()) {
+              fm.push(`    on: ${JSON.stringify(step.on)}`);
+            }
+            if (step.cases && Object.keys(step.cases).length > 0) {
+              fm.push(...serializeStringMapYaml("cases", step.cases));
+            }
+          }
+          const args = step.args ?? {};
+          if (Object.keys(args).length > 0) {
+            fm.push(...serializeYamlKeyValue("    ", 4, "args", args));
           }
         }
-        const args = step.args ?? {};
-        if (Object.keys(args).length > 0) {
-          fm.push(...serializeYamlKeyValue("    ", 4, "args", args));
-        }
-      }
 
-      if (isAction) {
-        if (step.foreach && step.foreach.trim()) {
-          fm.push(`    foreach: ${JSON.stringify(step.foreach.trim())}`);
-        }
-        if (step.item_var && step.item_var.trim() && step.item_var.trim() !== "item") {
-          fm.push(`    item_var: ${formatYamlScalar(step.item_var.trim())}`);
-        }
-        if (step.checkpoint_key && step.checkpoint_key.trim()) {
-          fm.push(`    checkpoint_key: ${JSON.stringify(step.checkpoint_key.trim())}`);
-        }
-        if (typeof step.retry === "number") {
-          fm.push(`    retry: ${Math.round(step.retry)}`);
-        } else if (step.retry && typeof step.retry === "object") {
-          fm.push("    retry:");
-          fm.push(`      max_attempts: ${Math.round(step.retry.max_attempts)}`);
-          if (step.retry.backoff && step.retry.backoff.trim() && step.retry.backoff.trim() !== "1s") {
-            fm.push(`      backoff: ${formatYamlScalar(step.retry.backoff.trim())}`);
+        if (isAction) {
+          if (step.foreach && step.foreach.trim()) {
+            fm.push(`    foreach: ${JSON.stringify(step.foreach.trim())}`);
+          }
+          if (step.item_var && step.item_var.trim() && step.item_var.trim() !== "item") {
+            fm.push(`    item_var: ${formatYamlScalar(step.item_var.trim())}`);
+          }
+          if (step.checkpoint_key && step.checkpoint_key.trim()) {
+            fm.push(`    checkpoint_key: ${JSON.stringify(step.checkpoint_key.trim())}`);
+          }
+          if (typeof step.retry === "number") {
+            fm.push(`    retry: ${Math.round(step.retry)}`);
+          } else if (step.retry && typeof step.retry === "object") {
+            fm.push("    retry:");
+            fm.push(`      max_attempts: ${Math.round(step.retry.max_attempts)}`);
+            if (step.retry.backoff && step.retry.backoff.trim() && step.retry.backoff.trim() !== "1s") {
+              fm.push(`      backoff: ${formatYamlScalar(step.retry.backoff.trim())}`);
+            }
+          }
+          if (step.timeout && step.timeout.trim()) {
+            fm.push(`    timeout: ${formatYamlScalar(step.timeout.trim())}`);
+          }
+          if (step.on_error && step.on_error.trim()) {
+            fm.push(`    on_error: ${formatYamlScalar(step.on_error.trim())}`);
           }
         }
-        if (step.timeout && step.timeout.trim()) {
-          fm.push(`    timeout: ${formatYamlScalar(step.timeout.trim())}`);
+        if (typeof step.max_visits === "number" && step.max_visits >= 1) {
+          fm.push(`    max_visits: ${Math.round(step.max_visits)}`);
         }
-        if (step.on_error && step.on_error.trim()) {
-          fm.push(`    on_error: ${formatYamlScalar(step.on_error.trim())}`);
+        if (step.on_limit && step.on_limit.trim()) {
+          fm.push(`    on_limit: ${formatYamlScalar(step.on_limit.trim())}`);
         }
-      }
-      if (typeof step.max_visits === "number" && step.max_visits >= 1) {
-        fm.push(`    max_visits: ${Math.round(step.max_visits)}`);
-      }
-      if (step.on_limit && step.on_limit.trim()) {
-        fm.push(`    on_limit: ${formatYamlScalar(step.on_limit.trim())}`);
-      }
-      if (step.set_state && Object.keys(step.set_state).length > 0) {
-        fm.push(...serializeYamlKeyValue("    ", 4, "set_state", step.set_state));
-      }
+        if (step.set_state && Object.keys(step.set_state).length > 0) {
+          fm.push(...serializeYamlKeyValue("    ", 4, "set_state", step.set_state));
+        }
 
-      if (isAction) {
-        if (step.append_context) {
-          fm.push("    append_context: true");
+        if (isAction) {
+          if (step.append_context) {
+            fm.push("    append_context: true");
+          }
+          if (step.terminal) {
+            fm.push("    terminal: true");
+          }
+          if (step.next && step.next.trim()) {
+            fm.push(`    next: ${formatYamlScalar(step.next.trim())}`);
+          }
         }
-        if (step.terminal) {
-          fm.push("    terminal: true");
-        }
-        if (step.next && step.next.trim()) {
-          fm.push(`    next: ${formatYamlScalar(step.next.trim())}`);
-        }
-      }
-    });
+      });
+    }
   }
 
   fm.push("---");
+
+  if (doc.is_single_prompt) {
+    const rawBody = (doc.prompts.main ?? Object.values(doc.prompts)[0] ?? "").trim();
+    if (!rawBody) {
+      return `${fm.join("\n")}\n`;
+    }
+    return `${fm.join("\n")}\n\n${rawBody}\n`;
+  }
 
   // Emit `## <step_id>` prompt sections in step order for all LLM steps,
   // plus preserve any remaining non-empty prompt sections to keep serialization lossless.
@@ -817,6 +833,23 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
     return `${fm.join("\n")}\n`;
   }
   return `${fm.join("\n")}\n\n${bodyBlocks.join("\n\n")}\n`;
+}
+
+/** Materialize a single-prompt Workflow into standard multi-step `steps: [main]` + `## main` form. */
+export function convertToMultiStep(doc: EditableWorkflowDoc): EditableWorkflowDoc {
+  const promptBody = doc.prompts.main ?? Object.values(doc.prompts)[0] ?? "";
+  return {
+    ...doc,
+    is_single_prompt: false,
+    steps:
+      doc.steps.length > 0
+        ? doc.steps
+        : [{ id: "main", type: "llm", terminal: true }],
+    prompts: {
+      ...doc.prompts,
+      main: promptBody,
+    },
+  };
 }
 
 /** Convert JSON Schema `input_schema` into flat editable rows for the Visual Input Schema editor. */

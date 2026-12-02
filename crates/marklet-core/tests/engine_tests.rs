@@ -224,6 +224,7 @@ async fn end_to_end_workflow_with_mcp_approval_and_jsonl() {
         }),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -327,6 +328,7 @@ async fn approval_rejected_in_llm_loop_returns_graceful_reply() {
         }),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -429,6 +431,7 @@ steps:
         input: json!({ "service": "checkout-api" }),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -653,6 +656,7 @@ visits={{loop.visits.classify}} steps={{loop.step_count}}
         input: json!({}),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -1273,6 +1277,7 @@ steps:
         }),
         source: "test".to_string(),
         models: models.clone(),
+        default_model: None,
         registry: registry.clone(),
         resolver: resolver.clone(),
         redactor: redactor.clone(),
@@ -1313,6 +1318,7 @@ steps:
         }),
         source: "test".to_string(),
         models: models.clone(),
+        default_model: None,
         registry: registry.clone(),
         resolver: resolver.clone(),
         redactor: redactor.clone(),
@@ -1382,6 +1388,7 @@ steps:
         }),
         source: "test".to_string(),
         models: BTreeMap::from_iter(models.into_iter()),
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -1485,6 +1492,7 @@ steps:
         input: json!({ "question": "为什么一直查不完？" }),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -1868,6 +1876,7 @@ Skipped.
         input: json!({}),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -2032,6 +2041,7 @@ hello
         }),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -2144,6 +2154,7 @@ Handled.
         input: json!({}),
         source: "test".to_string(),
         models: models.clone(),
+        default_model: None,
         registry: registry.clone(),
         resolver: resolver.clone(),
         redactor: redactor.clone(),
@@ -2204,6 +2215,7 @@ Handled.
         input: json!({}),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -2509,6 +2521,7 @@ steps:
         input: json!({}),
         source: "test".to_string(),
         models: models.clone(),
+        default_model: None,
         registry: registry.clone(),
         resolver: resolver.clone(),
         redactor: redactor.clone(),
@@ -2548,6 +2561,7 @@ steps:
         input: json!({ "question": "查询风险测评流程", "max_age_minutes": "" }),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -2672,6 +2686,7 @@ steps:
         input: json!({}),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -2837,6 +2852,7 @@ Reply briefly with ok.
         input: json!({}),
         source: "test".to_string(),
         models: models.clone(),
+        default_model: None,
         registry: registry.clone(),
         resolver: resolver.clone(),
         redactor: redactor.clone(),
@@ -2889,6 +2905,7 @@ Reply briefly with ok.
         input: json!({}),
         source: "test".to_string(),
         models: models.clone(),
+        default_model: None,
         registry: registry.clone(),
         resolver: resolver.clone(),
         redactor: redactor.clone(),
@@ -2947,6 +2964,7 @@ Say bye.
         input: json!({}),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -3157,6 +3175,7 @@ HAD_CONTENT
             input: json!({ "payload": payload }),
             source: "test".to_string(),
             models: models.clone(),
+            default_model: None,
             registry: registry.clone(),
             resolver: resolver.clone(),
             redactor: redactor.clone(),
@@ -3239,6 +3258,7 @@ NON_EMPTY_FALLBACK
             input: json!({ "tag": tag }),
             source: "test".to_string(),
             models: models.clone(),
+            default_model: None,
             registry: registry.clone(),
             resolver: resolver.clone(),
             redactor: redactor.clone(),
@@ -3582,6 +3602,7 @@ steps:
         input: json!({}),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -3727,6 +3748,7 @@ attempts={{steps.call_flaky.meta.attempts}};err=[{{steps.call_flaky.error}}];ok=
         input: json!({}),
         source: "test".to_string(),
         models: models.clone(),
+        default_model: None,
         registry: registry.clone(),
         resolver: resolver.clone(),
         redactor: redactor.clone(),
@@ -3790,6 +3812,7 @@ failed_status={{steps.always_bad.meta.status}};attempts={{steps.always_bad.meta.
         input: json!({}),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -3907,6 +3930,7 @@ steps:
         input: json!({}),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -4025,6 +4049,7 @@ RECOVERED
         input: json!({}),
         source: "test".to_string(),
         models: models.clone(),
+        default_model: None,
         registry: registry.clone(),
         resolver: resolver.clone(),
         redactor: redactor.clone(),
@@ -4081,6 +4106,7 @@ RECOVERED
         input: json!({}),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -4197,6 +4223,7 @@ SHOULD_NOT_RUN
         input: json!({ "items": ["good", "bad"] }),
         source: "test".to_string(),
         models: models.clone(),
+        default_model: None,
         registry: registry.clone(),
         resolver: resolver.clone(),
         redactor: redactor.clone(),
@@ -4246,6 +4273,7 @@ err={{steps.bad_fan.error}}
         input: json!({ "scalar": "abc" }),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -4332,6 +4360,7 @@ Should not allow prompt section on tool step
             registered_tools: Some(&reg_tools),
             approval_gated_tools: Some(&approval_tools),
             registered_models: Some(&reg_models),
+            default_model: None,
             available_workflows: None,
             configured_mcp_servers: None,
             workflow_contracts: None,
@@ -4457,6 +4486,7 @@ steps:
         input: json!({ "payload": r#"{"answer":"ok"}"# }),
         source: "test".to_string(),
         models: models.clone(),
+        default_model: None,
         registry: registry.clone(),
         resolver: resolver.clone(),
         redactor: redactor.clone(),
@@ -4486,6 +4516,7 @@ steps:
         input: json!({ "payload": "not valid json" }),
         source: "test".to_string(),
         models: models.clone(),
+        default_model: None,
         registry: registry.clone(),
         resolver: resolver.clone(),
         redactor: redactor.clone(),
@@ -4523,6 +4554,7 @@ steps:
         input: json!({ "payload": r#"{"wrong":123}"# }),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -4651,6 +4683,7 @@ steps:
         input: json!({ "ch": "a" }),
         source: "test".to_string(),
         models,
+        default_model: None,
         registry,
         resolver,
         redactor,
@@ -4789,6 +4822,7 @@ steps:
             registered_tools: Some(&reg_tools),
             approval_gated_tools: None,
             registered_models: Some(&reg_models),
+            default_model: None,
             available_workflows: Some(&avail_wfs),
             configured_mcp_servers: None,
             workflow_contracts: Some(&contracts),
@@ -4847,4 +4881,274 @@ steps:
             .any(|d| d.code == "OUTPUT_SCHEMA_UNVERIFIED" && d.severity == DiagnosticSeverity::Warning),
         "{d_unv:?}"
     );
+}
+
+#[tokio::test]
+async fn workspace_default_model_resolution_and_static_checks() {
+    use marklet_core::config::models::{builtin_mock_model, load_default_model_for_workspace};
+    use marklet_core::config::workflow::{
+        validate_workflow_with_options, WorkflowValidationOptions,
+    };
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/models.yaml"),
+        "default: mock-smart\nmodels: {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        "tools:\n  - name: echo_ok\n    type: bash\n    description: \"Echo ok\"\n    command: echo\n    args: [\"ok\"]\n",
+    )
+    .unwrap();
+
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let default_model = load_default_model_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    assert_eq!(default_model.as_deref(), Some("mock-smart"));
+
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
+
+    let reg_tools = registry.registered_names().await;
+    let reg_models: HashSet<String> = models.keys().cloned().collect();
+
+    // (1) Workflow omitting `model` resolves workspace default (`mock-smart`) and records `step.model`
+    let llm_no_model = parse_workflow_markdown(
+        r#"---
+name: inherit_default
+steps:
+  - id: ask
+    type: llm
+    terminal: true
+---
+
+## ask
+Hello {{input.name}}
+"#,
+    )
+    .unwrap();
+    let d1 = validate_workflow_with_options(
+        &llm_no_model,
+        &WorkflowValidationOptions {
+            registered_tools: Some(&reg_tools),
+            registered_models: Some(&reg_models),
+            default_model: default_model.as_deref(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        d1.iter().all(|d| d.severity != DiagnosticSeverity::Error),
+        "unexpected errors: {d1:?}"
+    );
+
+    let db_path = home.path().join("default_model.db");
+    let store = Arc::new(TursoStore::open(&db_path).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_def".to_string(),
+        name: "ws_def".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let mut run_models = models.clone();
+    run_models.insert("mock-smart".to_string(), builtin_mock_model());
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_default_model".to_string(),
+        session_id: "sess_default_model".to_string(),
+        workspace: ws.clone(),
+        workflow: llm_no_model.clone(),
+        input: json!({ "name": "world" }),
+        source: "test".to_string(),
+        models: run_models,
+        default_model: default_model.clone(),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run.status, RunStatus::Completed);
+    let det = store.get_run_detail(&run.trace_id).await.unwrap().unwrap();
+    assert_eq!(det.steps[0].model.as_deref(), Some("mock-smart"));
+
+    // (2) Workspace default pointing to missing model -> UNKNOWN_DEFAULT_MODEL
+    let d2 = validate_workflow_with_options(
+        &llm_no_model,
+        &WorkflowValidationOptions {
+            registered_tools: Some(&reg_tools),
+            registered_models: Some(&reg_models),
+            default_model: Some("missing"),
+            ..Default::default()
+        },
+    );
+    assert!(
+        d2.iter().any(|d| d.code == "UNKNOWN_DEFAULT_MODEL" && d.severity == DiagnosticSeverity::Error),
+        "{d2:?}"
+    );
+
+    // (3) No default + no workflow model -> NO_MODEL_RESOLVED on llm, tool-only workflow passes cleanly
+    let d3 = validate_workflow_with_options(
+        &llm_no_model,
+        &WorkflowValidationOptions {
+            registered_tools: Some(&reg_tools),
+            registered_models: Some(&reg_models),
+            default_model: None,
+            ..Default::default()
+        },
+    );
+    assert!(
+        d3.iter().any(|d| d.code == "NO_MODEL_RESOLVED" && d.severity == DiagnosticSeverity::Error),
+        "{d3:?}"
+    );
+
+    let tool_only = parse_workflow_markdown(
+        r#"---
+name: tool_only
+steps:
+  - id: ping
+    type: tool
+    tool: echo_ok
+    args: {}
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let d4 = validate_workflow_with_options(
+        &tool_only,
+        &WorkflowValidationOptions {
+            registered_tools: Some(&reg_tools),
+            registered_models: Some(&reg_models),
+            default_model: None,
+            ..Default::default()
+        },
+    );
+    assert!(
+        d4.iter().all(|d| d.severity != DiagnosticSeverity::Error),
+        "tool-only workflow should not require a model: {d4:?}"
+    );
+}
+
+#[tokio::test]
+async fn single_prompt_workflow_parsing_and_execution() {
+    use marklet_core::config::models::builtin_mock_model;
+    use marklet_core::config::workflow::{
+        validate_workflow_with_options, StepType, WorkflowValidationOptions,
+    };
+
+    let raw = r#"---
+name: quick_topic
+description: Minimal single prompt workflow
+---
+
+Explain {{input.topic}} in three bullet points.
+"#;
+    let parsed = parse_workflow_markdown(raw).expect("single-prompt workflow parses");
+    assert!(parsed.is_single_prompt);
+    assert!(parsed.model.is_none());
+    assert_eq!(parsed.steps.len(), 1);
+    assert_eq!(parsed.steps[0].id, "main");
+    assert_eq!(parsed.steps[0].step_type, StepType::Llm);
+    assert!(parsed.steps[0].terminal);
+    assert_eq!(
+        parsed.prompts.get("main").map(|p| p.template.as_str()),
+        Some("Explain {{input.topic}} in three bullet points.")
+    );
+
+    let inferred = infer_input_fields(&parsed);
+    assert_eq!(inferred.len(), 1);
+    assert_eq!(inferred[0].name, "topic");
+
+    let mut reg_models = HashSet::new();
+    reg_models.insert("mock-smart".to_string());
+    let diags = validate_workflow_with_options(
+        &parsed,
+        &WorkflowValidationOptions {
+            registered_models: Some(&reg_models),
+            default_model: Some("mock-smart"),
+            ..Default::default()
+        },
+    );
+    assert!(
+        diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
+        "unexpected diagnostics: {diags:?}"
+    );
+
+    // Invalid empty/heading combinations keep EMPTY_STEPS
+    let with_heading = parse_workflow_markdown("---\nname: bad_sp\n---\n\n## main\nHello\n").unwrap();
+    assert!(!with_heading.is_single_prompt);
+    assert!(validate_workflow(&with_heading, None, None)
+        .iter()
+        .any(|d| d.code == "EMPTY_STEPS"));
+
+    let blank_body = parse_workflow_markdown("---\nname: blank_sp\n---\n\n   \n").unwrap();
+    assert!(!blank_body.is_single_prompt);
+    assert!(validate_workflow(&blank_body, None, None)
+        .iter()
+        .any(|d| d.code == "EMPTY_STEPS"));
+
+    // Execute synthesized single-prompt workflow
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    let db_path = home.path().join("sp.db");
+    let store = Arc::new(TursoStore::open(&db_path).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_sp".to_string(),
+        name: "ws_sp".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let mut models = BTreeMap::new();
+    models.insert("mock-smart".to_string(), builtin_mock_model());
+
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_sp_1".to_string(),
+        session_id: "sess_sp_1".to_string(),
+        workspace: ws,
+        workflow: parsed,
+        input: json!({ "topic": "Ownership in Rust" }),
+        source: "test".to_string(),
+        models,
+        default_model: Some("mock-smart".to_string()),
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run.status, RunStatus::Completed);
+    let detail = store.get_run_detail(&run.trace_id).await.unwrap().unwrap();
+    assert_eq!(detail.steps.len(), 1);
+    assert_eq!(detail.steps[0].step_id, "main");
+    assert_eq!(detail.steps[0].model.as_deref(), Some("mock-smart"));
 }

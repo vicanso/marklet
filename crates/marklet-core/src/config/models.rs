@@ -85,6 +85,8 @@ pub struct ModelConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelsYamlFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
     #[serde(default)]
     pub models: BTreeMap<String, ModelConfigEntry>,
 }
@@ -103,8 +105,16 @@ pub fn parse_models_yaml(raw: &str, source_name: &str) -> Result<ModelsYamlFile,
     if raw.trim().is_empty() {
         return Ok(ModelsYamlFile::default());
     }
-    let parsed = serde_yaml::from_str::<ModelsYamlFile>(raw)
+    let mut parsed = serde_yaml::from_str::<ModelsYamlFile>(raw)
         .map_err(|e| ModelConfigError::Yaml(source_name.to_string(), e.to_string()))?;
+    parsed.default = parsed.default.and_then(|s| {
+        let trimmed = s.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    });
     validate_models_file(&parsed)?;
     Ok(parsed)
 }
@@ -261,6 +271,38 @@ pub fn load_models_for_workspace(
     }
 
     Ok(merged)
+}
+
+/// Resolve the effective workspace default model name (`workspace config/models.yaml` overrides global).
+pub fn load_default_model_for_workspace(
+    marklet_home: &Path,
+    workspace_dir: Option<&Path>,
+) -> Result<Option<String>, ModelConfigError> {
+    let mut resolved: Option<String> = None;
+
+    let global_path = marklet_home.join("config").join("models.yaml");
+    if global_path.exists() {
+        let raw = std::fs::read_to_string(&global_path)
+            .map_err(|e| ModelConfigError::Io(global_path.display().to_string(), e.to_string()))?;
+        let parsed = parse_models_yaml(&raw, &global_path.display().to_string())?;
+        if let Some(d) = parsed.default {
+            resolved = Some(d);
+        }
+    }
+
+    if let Some(ws) = workspace_dir {
+        let ws_path = ws.join("config").join("models.yaml");
+        if ws_path.exists() {
+            let raw = std::fs::read_to_string(&ws_path)
+                .map_err(|e| ModelConfigError::Io(ws_path.display().to_string(), e.to_string()))?;
+            let parsed = parse_models_yaml(&raw, &ws_path.display().to_string())?;
+            if let Some(d) = parsed.default {
+                resolved = Some(d);
+            }
+        }
+    }
+
+    Ok(resolved)
 }
 
 fn entry_to_config(name: String, entry: ModelConfigEntry) -> ModelConfig {

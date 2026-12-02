@@ -41,6 +41,7 @@ import {
   createWorkflow,
   deleteWorkflow,
   getActiveWorkspaceId,
+  getDefaultModel,
   getModels,
   getSecrets,
   getSelectedWorkflowName,
@@ -304,7 +305,7 @@ export function WorkflowsPage() {
 
   const openNewWorkflowModal = () => {
     newWorkflowName.set("");
-    newWorkflowModel.set(pickDefaultReadyModel(getModels(), getSecrets()));
+    newWorkflowModel.set(getDefaultModel() || pickDefaultReadyModel(getModels(), getSecrets()));
     newWorkflowTemplate.set("simple");
     selectedCustomTemplateId.set(null);
     createModalOpen.set(true);
@@ -1157,6 +1158,7 @@ export function WorkflowsPage() {
                     detail={getWorkflowDetail()}
                     rawMarkdown={getWorkflowDraft()}
                     models={getModels()}
+                    defaultModel={getDefaultModel()}
                     secrets={getSecrets()}
                     tools={getTools()}
                     workflows={getWorkflows()}
@@ -1184,6 +1186,7 @@ export function WorkflowsPage() {
                         detail={getWorkflowDetail()}
                         rawMarkdown={getWorkflowDraft()}
                         models={getModels()}
+                        defaultModel={getDefaultModel()}
                         secrets={getSecrets()}
                         tools={getTools()}
                         workflows={getWorkflows()}
@@ -1197,6 +1200,7 @@ export function WorkflowsPage() {
 
                 <If when={viewMode() === "editor"}>
                   <CodeEditor
+                    testID="wf-markdown-editor"
                     flex
                     language="markdown"
                     fontSize={getEditorFontSize()}

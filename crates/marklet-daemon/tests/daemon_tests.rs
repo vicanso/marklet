@@ -2214,3 +2214,77 @@ Tiered body untouched.
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn daemon_default_model_and_single_prompt_workflow_roundtrip() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon init");
+
+    // 1. Set workspace default model to `mock-smart` via POST .../default
+    let (st, raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/models/mock-smart/default",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "set default failed: {raw}");
+    let ov: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(ov["default"], "mock-smart");
+    assert!(ov["raw_yaml"].as_str().unwrap().contains("default: mock-smart"));
+
+    // 2. Create a single-prompt workflow without `model` in frontmatter
+    let create_req = json!({
+        "name": "sp_note",
+        "content": "---\nname: sp_note\ndescription: Summarize input\n---\n\nSummarize {{input.notes}} briefly.\n"
+    })
+    .to_string();
+    let (st, wf_raw) = state
+        .in_process_request("POST", "/api/v1/workspaces/starter/workflows", Some(create_req))
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "create single prompt failed: {wf_raw}");
+    let det_env: Value = serde_json::from_str(&wf_raw).unwrap();
+    let det = &det_env["workflow"];
+    assert_eq!(det["parsed"]["is_single_prompt"], true);
+    assert!(det["parsed"]["model"].is_null());
+    assert_eq!(det["parsed"]["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(det["parsed"]["steps"][0]["id"], "main");
+    assert!(det["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|d| d["severity"] != "error"), "unexpected diagnostics: {det}");
+
+    // 3. Clear default model via DELETE .../models/default and confirm NO_MODEL_RESOLVED appears on re-validate
+    let (st, raw) = state
+        .in_process_request("DELETE", "/api/v1/workspaces/starter/models/default", None)
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "clear default failed: {raw}");
+    let ov2: Value = serde_json::from_str(&raw).unwrap();
+    assert!(ov2["default"].is_null());
+
+    let (st, det2_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/workflows/sp_note", None)
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let det2_env: Value = serde_json::from_str(&det2_raw).unwrap();
+    let det2 = &det2_env["workflow"];
+    assert!(det2["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["code"] == "NO_MODEL_RESOLVED"), "expected NO_MODEL_RESOLVED: {det2}");
+
+    state.shutdown().await;
+}

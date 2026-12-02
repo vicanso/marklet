@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use futures::StreamExt;
-use marklet_core::config::models::load_models_for_workspace;
+use marklet_core::config::models::{load_default_model_for_workspace, load_models_for_workspace};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::tools::{load_tools_file, ToolType, TsRuntime};
 use marklet_core::config::workflow::{
@@ -480,6 +480,8 @@ async fn run_offline_direct(
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
     let models = load_models_for_workspace(marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
+    let default_model =
+        load_default_model_for_workspace(marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
 
     let wf_path = ws_dir.join("workflows").join(format!("{workflow_name}.md"));
     let raw = std::fs::read_to_string(&wf_path)
@@ -570,6 +572,7 @@ async fn run_offline_direct(
         input,
         source: "cli-direct".to_string(),
         models,
+        default_model,
         registry,
         resolver,
         redactor,
@@ -627,6 +630,8 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
 
     let tools_file = load_tools_file(&ws_dir).map_err(|e| e.to_string())?;
     let models = load_models_for_workspace(&marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
+    let default_model = load_default_model_for_workspace(&marklet_home, Some(&ws_dir))
+        .map_err(|e| e.to_string())?;
     let resolver = SecretResolver::new(marklet_home, Some(&ws_dir));
     let redactor = SecretRedactor::new();
     let registry = ToolRegistry::new(ws_dir.clone());
@@ -644,6 +649,14 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
         .collect();
 
     let mut total_errors = 0usize;
+    if let Some(dm) = default_model.as_deref().filter(|s| !s.is_empty()) {
+        if !reg_models.contains(dm) {
+            total_errors += 1;
+            println!(
+                "ERR models.yaml [UNKNOWN_DEFAULT_MODEL] Workspace default model `{dm}` is not registered in models.yaml"
+            );
+        }
+    }
     let mut warned_missing_host_rt = false;
     for tool in &tools_file.tools {
         if tool.tool_type != ToolType::Ts {
@@ -697,6 +710,7 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
                         registered_tools: Some(&reg_tools),
                         approval_gated_tools: Some(&approval_tools),
                         registered_models: Some(&reg_models),
+                        default_model: default_model.as_deref(),
                         available_workflows: Some(&avail_wfs),
                         configured_mcp_servers: Some(&configured_mcp),
                         workflow_contracts: Some(&wf_contracts),

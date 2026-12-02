@@ -105,12 +105,15 @@ export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
               <Field label={L("Default model", "默认模型")}>
                 <SelectField
                   testID="wf-setting-model"
-                  value={props.doc.model}
+                  value={props.doc.model || "__workspace_default__"}
                   items={props.modelOptions}
                   placeholder={L("Select model", "选择模型")}
                   onChange={(val) => {
                     if (!val) return;
-                    props.onUpdateDoc((prev) => ({ ...prev, model: val }));
+                    props.onUpdateDoc((prev) => ({
+                      ...prev,
+                      model: val === "__workspace_default__" ? "" : val,
+                    }));
                   }}
                 />
               </Field>
@@ -573,7 +576,7 @@ export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
           <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
             {L("Workflow settings & schedule", "工作流配置与定时调度")}
           </Text>
-          <Badge size="sm" variant="neutral" label={props.doc.model || "mock-smart"} />
+          <Badge size="sm" variant="neutral" label={props.doc.model || L("default", "默认模型")} />
           <If when={Boolean(props.doc.schedule?.enabled)}>
             <Badge size="sm" variant="info" label={formatScheduleBadgeLabel(props.doc.schedule!)} />
           </If>

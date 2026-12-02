@@ -86,6 +86,14 @@ pub fn router(state: Arc<DaemonState>) -> Router {
             get(get_models).put(save_models),
         )
         .route(
+            "/api/v1/workspaces/{id}/models/default",
+            delete(clear_default_model_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/models/{name}/default",
+            post(set_default_model_route),
+        )
+        .route(
             "/api/v1/workspaces/{id}/models/item",
             post(upsert_model_route),
         )
@@ -580,6 +588,7 @@ async fn get_models(
     let path = StdPath::new(&rt.workspace.path).join("config/models.yaml");
     let raw_yaml = std::fs::read_to_string(path).unwrap_or_default();
     Ok(Json(ModelsOverview {
+        default: rt.default_model.clone(),
         models: rt.models.values().cloned().collect(),
         raw_yaml,
     }))
@@ -588,10 +597,55 @@ async fn get_models(
 async fn save_models(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
-    Json(body): Json<SaveYamlBody>,
+    Json(body): Json<Value>,
+) -> Result<Json<ModelsOverview>, (StatusCode, Json<Value>)> {
+    if let Some(raw_yaml) = body.get("raw_yaml").and_then(|v| v.as_str()) {
+        let overview = state
+            .save_models_yaml(&id, raw_yaml)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        return Ok(Json(overview));
+    }
+    if let Some(def_val) = body.get("default") {
+        let name = if def_val.is_null() {
+            None
+        } else {
+            def_val.as_str()
+        };
+        let overview = state
+            .set_default_model(&id, name)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        return Ok(Json(overview));
+    }
+    Err(api_err(
+        StatusCode::BAD_REQUEST,
+        "Request body must contain `raw_yaml` or `default`",
+    ))
+}
+
+async fn set_default_model_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<ModelsOverview>, (StatusCode, Json<Value>)> {
+    let target = if name == "__none__" {
+        None
+    } else {
+        Some(name.as_str())
+    };
+    let overview = state
+        .set_default_model(&id, target)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+async fn clear_default_model_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
 ) -> Result<Json<ModelsOverview>, (StatusCode, Json<Value>)> {
     let overview = state
-        .save_models_yaml(&id, &body.raw_yaml)
+        .set_default_model(&id, None)
         .await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(overview))

@@ -387,16 +387,27 @@ export function buildModelOptions(
   models: ModelConfig[],
   secrets: SecretInfo[],
   currentModel?: string | null,
+  opts?: { includeWorkspaceDefault?: boolean; defaultModel?: string | null },
 ): SelectOption[] {
-  const items = models.map((m) => {
+  const items: SelectOption[] = [];
+  if (opts?.includeWorkspaceDefault) {
+    const defLabel = opts.defaultModel?.trim();
+    items.push({
+      value: "__workspace_default__",
+      title: defLabel
+        ? L(`Workspace default (${defLabel})`, `跟随工作区默认 (${defLabel})`)
+        : L("Workspace default (unset)", "跟随工作区默认（未设置）"),
+    });
+  }
+  for (const m of models) {
     const ready = isModelReady(m, secrets);
     const suffix = modelReadinessSuffix(ready, m.provider === "mock");
-    return {
+    items.push({
       value: m.name,
       title: `${m.name} · ${suffix}`,
-    };
-  });
-  if (currentModel && !items.some((i) => i.value === currentModel)) {
+    });
+  }
+  if (currentModel && currentModel.trim() && !items.some((i) => i.value === currentModel)) {
     items.unshift({ value: currentModel, title: currentModel });
   }
   return items;
@@ -406,13 +417,15 @@ export function buildStepModelOptions(
   models: ModelConfig[],
   secrets: SecretInfo[],
   workflowModel?: string | null,
+  defaultModel?: string | null,
 ): SelectOption[] {
+  const inherited = workflowModel?.trim() || defaultModel?.trim() || L("workspace default", "工作区默认");
   return [
     {
       value: "__default__",
       title: L(
-        `Use workflow default (${workflowModel ?? "default"})`,
-        `继承工作流默认 (${workflowModel ?? "默认"})`,
+        `Use workflow default (${inherited})`,
+        `继承工作流默认 (${inherited})`,
       ),
     },
     ...buildModelOptions(models, secrets, workflowModel),

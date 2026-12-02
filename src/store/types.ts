@@ -255,7 +255,8 @@ export interface ScheduleSummary {
 export interface ParsedWorkflow {
   name: string;
   description?: string | null;
-  model: string;
+  model?: string | null;
+  is_single_prompt?: boolean;
   max_tool_steps: number;
   max_workflow_steps: number;
   max_depth?: number;
@@ -268,6 +269,7 @@ export interface ParsedWorkflow {
   output_schema?: unknown;
   steps: StepDefinition[];
   prompts?: Record<string, PromptSection>;
+  raw_markdown?: string;
 }
 
 export interface WorkflowDiagnostic {
@@ -284,7 +286,7 @@ export interface WorkflowSummary {
   name: string;
   file_name: string;
   description?: string | null;
-  model: string;
+  model?: string | null;
   step_count: number;
   error_count: number;
   warning_count: number;

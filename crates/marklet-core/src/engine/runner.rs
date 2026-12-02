@@ -39,6 +39,7 @@ pub struct ExecuteRunParams {
     pub input: Value,
     pub source: String,
     pub models: BTreeMap<String, ModelConfig>,
+    pub default_model: Option<String>,
     pub registry: Arc<ToolRegistry>,
     pub resolver: Arc<SecretResolver>,
     pub redactor: Arc<SecretRedactor>,
@@ -49,6 +50,26 @@ pub struct ExecuteRunParams {
     pub cancel_token: Option<CancellationToken>,
     pub depth: usize,
     pub parent_trace_id: Option<String>,
+}
+
+fn resolve_step_llm_model<'a>(
+    step_def: &'a StepDefinition,
+    workflow: &'a ParsedWorkflow,
+    default_model: Option<&'a str>,
+) -> Option<&'a str> {
+    step_def
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            workflow
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| default_model.map(str::trim).filter(|s| !s.is_empty()))
 }
 
 fn is_cancelled(token: &Option<CancellationToken>) -> bool {
@@ -342,13 +363,8 @@ pub async fn execute_workflow_run(mut params: ExecuteRunParams) -> Result<RunRec
         let step_timer = Instant::now();
         let step_started_at = Utc::now().to_rfc3339();
         let model_name = if step_def.step_type == StepType::Llm {
-            Some(
-                step_def
-                    .model
-                    .as_deref()
-                    .unwrap_or(&params.workflow.model)
-                    .to_string(),
-            )
+            resolve_step_llm_model(step_def, &params.workflow, params.default_model.as_deref())
+                .map(str::to_string)
         } else {
             None
         };
@@ -1584,9 +1600,27 @@ async fn execute_llm_attempt(
     model_name: Option<&str>,
     attempt_cancel: &Option<CancellationToken>,
 ) -> AttemptResult {
-    let m_name = model_name
-        .or(step_def.model.as_deref())
-        .unwrap_or(&params.workflow.model);
+    let Some(m_name) = model_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            resolve_step_llm_model(step_def, &params.workflow, params.default_model.as_deref())
+        })
+    else {
+        return AttemptResult {
+            outcome: AttemptOutcome::FatalFailure {
+                error: format!("Step `{}` has no resolved model", step_def.id),
+                input_summary: None,
+                output_text: String::new(),
+                output_json: None,
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+            },
+            tool_calls: Vec::new(),
+            token_usage: TokenUsage::default(),
+        };
+    };
     let model_cfg = params.models.get(m_name).cloned();
     let prompt_tpl = params
         .workflow
@@ -2236,6 +2270,7 @@ async fn execute_single_subworkflow(
         input: child_input,
         source: format!("subworkflow:{}", parent_run.workflow_name),
         models: params.models.clone(),
+        default_model: params.default_model.clone(),
         registry: params.registry.clone(),
         resolver: params.resolver.clone(),
         redactor: params.redactor.clone(),
