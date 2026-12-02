@@ -98,6 +98,8 @@ pub struct RunContext {
     pub step_visits: BTreeMap<String, usize>,
     #[serde(default)]
     pub executed_steps: usize,
+    #[serde(skip)]
+    pub extra_scope: serde_json::Map<String, Value>,
 }
 
 impl RunContext {
@@ -371,6 +373,14 @@ pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
                 let parsed = step_out.parsed.as_ref().or_else(|| None)?;
                 navigate_json(parsed, sub_path)
             }
+        }
+    } else if !ctx.extra_scope.is_empty() {
+        let mut parts = trimmed.splitn(2, '.');
+        let root = parts.next()?;
+        let val = ctx.extra_scope.get(root)?;
+        match parts.next() {
+            None => Some(val.clone()),
+            Some(sub) => navigate_json(val, sub),
         }
     } else {
         None

@@ -375,7 +375,11 @@ export function SessionsPage() {
                                       label={`${formatCompactTokens(sess().total_tokens.total_tokens)} tok`}
                                     />
                                   </If>
-                                  <Badge size="sm" variant="neutral" label={localizeRunSource(sess().source)} />
+                                  <Badge
+                                    size="sm"
+                                    variant="neutral"
+                                    label={sess().origin?.kind || localizeRunSource(sess().source)}
+                                  />
                                   <If when={sess().run_count > 1}>
                                     <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
                                       {L(`${sess().run_count} runs`, `${sess().run_count} 次`)}
@@ -476,6 +480,15 @@ export function SessionsPage() {
                         label={runStatusLabel(detail()!.run.status)}
                         variant={runStatusBadgeVariant(detail()!.run.status)}
                       />
+                      <Badge
+                        size="sm"
+                        variant="neutral"
+                        label={
+                          detail()!.run.origin?.trigger_id
+                            ? `${detail()!.run.origin!.kind}:${detail()!.run.origin!.trigger_id}`
+                            : detail()!.run.origin?.kind || localizeRunSource(detail()!.run.source)
+                        }
+                      />
                       <Text style={{ fontFamily: mono, fontSize: 12.5, color: colors.faint }}>
                         {detail()!.run.trace_id}
                       </Text>
@@ -488,7 +501,7 @@ export function SessionsPage() {
                     <Text style={{ fontSize: 13.5, color: colors.muted }}>
                       {[
                         detail()!.run.workflow_name,
-                        localizeRunSource(detail()!.run.source),
+                        detail()!.run.origin?.kind || localizeRunSource(detail()!.run.source),
                         L(`session ${detail()!.run.session_id}`, `会话 ${detail()!.run.session_id}`),
                         L(`started ${formatClock(detail()!.run.started_at)}`, `开始于 ${formatClock(detail()!.run.started_at)}`),
                         L(`took ${formatDuration(detailMetrics().latencyMs)}`, `耗时 ${formatDuration(detailMetrics().latencyMs)}`),

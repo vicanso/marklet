@@ -1318,6 +1318,7 @@ Reply ok.
             workspace_name: "starter".to_string(),
             workflow_name: "budget_guard".to_string(),
             source: "schedule".to_string(),
+            origin: marklet_core::engine::events::RunOrigin::from_source("schedule"),
             parent_trace_id: None,
             status: RunStatus::Completed,
             input_json: json!({}),
@@ -1345,6 +1346,7 @@ Reply ok.
             input: json!({}),
             session_id: None,
             source: "http".to_string(),
+            origin: None,
         })
         .await
         .expect_err("expected start_run to block over-budget workflow");
@@ -1442,6 +1444,7 @@ Shorthand body untouched.
         workspace_name: "Starter Workspace".to_string(),
         workflow_name: "polled_support".to_string(),
         source: source.to_string(),
+        origin: marklet_core::engine::events::RunOrigin::from_source(source),
         parent_trace_id: None,
         status,
         input_json: json!({ "channel": "support-vip" }),
@@ -2614,4 +2617,295 @@ env={{steps.ask_env.output.env}} credit={{steps.apply_credit.output.applied}}
     }
     state.shutdown().await;
     panic!("hitl_http_wf did not complete in time: {last_det}");
+}
+
+#[tokio::test]
+async fn phase3_webhook_trigger_status_codes_mapping_and_failed_record() {
+    let home = TempDir::new().unwrap();
+    let config = DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    };
+    let state = DaemonState::initialize(config).await.unwrap();
+    let ws = state.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_path = std::path::PathBuf::from(&ws.path);
+
+    std::fs::write(
+        ws_path.join("workflows/wh_demo.md"),
+        r#"---
+name: wh_demo
+model: mock-smart
+triggers:
+  - type: webhook
+    id: jira
+    secret: "my-hook-secret"
+    enabled: true
+    input:
+      q: "{{body.issue.summary}}"
+      hdr: "{{headers.x-event-kind}}"
+  - type: webhook
+    id: disabled_hook
+    secret: "s2"
+    enabled: false
+input_schema:
+  type: object
+  properties:
+    q:
+      type: string
+      minLength: 1
+    hdr:
+      type: string
+  required: ["q"]
+steps:
+  - id: s1
+    type: llm
+    terminal: true
+---
+## s1
+Answer {{input.q}} ({{input.hdr}}).
+"#,
+    )
+    .unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    // 1. 404 on unknown trigger and disabled trigger
+    let (st_missing, _) = state
+        .in_process_request_with_headers(
+            "POST",
+            "/hooks/starter/wh_demo/nope",
+            &[("X-Marklet-Secret", "my-hook-secret")],
+            Some(r#"{"issue":{"summary":"ok"}}"#.to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_missing, 404);
+
+    let (st_dis, _) = state
+        .in_process_request_with_headers(
+            "POST",
+            "/hooks/starter/wh_demo/disabled_hook",
+            &[("X-Marklet-Secret", "s2")],
+            Some(r#"{"q":"ok"}"#.to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_dis, 404);
+
+    // 2. 401 on missing / wrong secret
+    let (st_no_sec, _) = state
+        .in_process_request_with_headers(
+            "POST",
+            "/hooks/starter/wh_demo/jira",
+            &[],
+            Some(r#"{"issue":{"summary":"ok"}}"#.to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_no_sec, 401);
+
+    let (st_bad_sec, _) = state
+        .in_process_request_with_headers(
+            "POST",
+            "/hooks/starter/wh_demo/jira",
+            &[("Authorization", "Bearer wrong")],
+            Some(r#"{"issue":{"summary":"ok"}}"#.to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_bad_sec, 401);
+
+    // 3. 413 on payload > 1 MiB
+    let huge_body = format!("{{\"pad\":\"{}\"}}", "x".repeat(1_048_600));
+    let (st_huge, _) = state
+        .in_process_request_with_headers(
+            "POST",
+            "/hooks/starter/wh_demo/jira",
+            &[("X-Marklet-Secret", "my-hook-secret")],
+            Some(huge_body),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_huge, 413);
+
+    // 4. 422 on invalid input + Failed RunRecord recorded
+    let (st_422, txt_422) = state
+        .in_process_request_with_headers(
+            "POST",
+            "/hooks/starter/wh_demo/jira",
+            &[("X-Marklet-Secret", "my-hook-secret")],
+            Some(r#"{"issue":{"summary":""}}"#.to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_422, 422, "{txt_422}");
+
+    let (st_sess, sess_txt) = state
+        .in_process_request("GET", "/api/v1/sessions?workspace_id=starter&limit=20", None)
+        .await
+        .unwrap();
+    assert_eq!(st_sess, 200);
+    let sess_json: Value = serde_json::from_str(&sess_txt).unwrap();
+    let failed_sess = sess_json["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["workflow_name"] == "wh_demo" && s["status"] == "failed")
+        .expect("expected failed RunRecord recorded on 422 webhook input");
+    assert_eq!(failed_sess["origin"]["kind"], "webhook");
+    assert_eq!(failed_sess["origin"]["trigger_id"], "jira");
+
+    let failed_trace = failed_sess["latest_trace_id"].as_str().unwrap();
+    let (st_fdet, fdet_txt) = state
+        .in_process_request("GET", &format!("/api/v1/runs/{failed_trace}"), None)
+        .await
+        .unwrap();
+    assert_eq!(st_fdet, 200);
+    let fdet: Value = serde_json::from_str(&fdet_txt).unwrap();
+    assert!(
+        fdet["detail"]["run"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("invalid_trigger_input:"),
+        "{fdet}"
+    );
+
+    // 5. 202 on valid Bearer secret + body/headers template mapping -> completes with origin
+    let (st_ok, ok_txt) = state
+        .in_process_request_with_headers(
+            "POST",
+            "/hooks/starter/wh_demo/jira",
+            &[
+                ("Authorization", "Bearer my-hook-secret"),
+                ("X-Event-Kind", "issue_created"),
+            ],
+            Some(r#"{"issue":{"summary":"login broken"}}"#.to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_ok, 202, "{ok_txt}");
+    let ok_json: Value = serde_json::from_str(&ok_txt).unwrap();
+    let trace_id = ok_json["trace_id"].as_str().unwrap().to_string();
+
+    let mut finished = false;
+    for _ in 0..40 {
+        let (_, d_txt) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+            .await
+            .unwrap();
+        let d: Value = serde_json::from_str(&d_txt).unwrap();
+        if d["detail"]["run"]["status"] == "completed" {
+            assert_eq!(d["detail"]["run"]["origin"]["kind"], "webhook");
+            assert_eq!(d["detail"]["run"]["origin"]["trigger_id"], "jira");
+            assert_eq!(d["detail"]["run"]["input_json"]["q"], "login broken");
+            assert_eq!(d["detail"]["run"]["input_json"]["hdr"], "issue_created");
+            finished = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(finished, "webhook run did not complete in time");
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase3_file_watch_trigger_debounce_coalesces_writes() {
+    let home = TempDir::new().unwrap();
+    let config = DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    };
+    let state = DaemonState::initialize(config).await.unwrap();
+    let ws = state.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_path = std::path::PathBuf::from(&ws.path);
+    let inbox_dir = ws_path.join("inbox");
+    std::fs::create_dir_all(&inbox_dir).unwrap();
+
+    std::fs::write(
+        ws_path.join("workflows/watch_inbox.md"),
+        r#"---
+name: watch_inbox
+model: mock-smart
+triggers:
+  - type: file_watch
+    id: inbox_md
+    paths: ["inbox/*.md"]
+    events: [create, modify]
+    debounce: "200ms"
+input_schema:
+  type: object
+  properties:
+    path:
+      type: string
+    event:
+      type: string
+  required: ["path", "event"]
+steps:
+  - id: handle
+    type: llm
+    terminal: true
+---
+## handle
+Process {{input.path}} on {{input.event}}.
+"#,
+    )
+    .unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    let target = inbox_dir.join("note.md");
+    std::fs::write(&target, "v1").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    std::fs::write(&target, "v2").unwrap();
+
+    for _ in 0..40 {
+        let (_, sess_txt) = state
+            .in_process_request("GET", "/api/v1/sessions?workspace_id=starter&limit=20", None)
+            .await
+            .unwrap();
+        let sess_json: Value = serde_json::from_str(&sess_txt).unwrap();
+        let completed_count = sess_json["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["workflow_name"] == "watch_inbox" && s["status"] == "completed")
+            .count();
+        if completed_count > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Give a brief window to confirm two rapid writes didn't trigger two runs
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    let (_, sess_txt) = state
+        .in_process_request("GET", "/api/v1/sessions?workspace_id=starter&limit=20", None)
+        .await
+        .unwrap();
+    let sess_json: Value = serde_json::from_str(&sess_txt).unwrap();
+    let all_watch: Vec<Value> = sess_json["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["workflow_name"] == "watch_inbox")
+        .cloned()
+        .collect();
+    assert_eq!(all_watch.len(), 1, "expected 1 coalesced run, got: {all_watch:?}");
+    let trc = all_watch[0]["latest_trace_id"].as_str().unwrap();
+    let (_, d_txt) = state
+        .in_process_request("GET", &format!("/api/v1/runs/{trc}"), None)
+        .await
+        .unwrap();
+    let d: Value = serde_json::from_str(&d_txt).unwrap();
+    assert_eq!(d["detail"]["run"]["status"], "completed", "{d}");
+    assert_eq!(d["detail"]["run"]["origin"]["kind"], "file_watch");
+    assert_eq!(d["detail"]["run"]["origin"]["trigger_id"], "inbox_md");
+    assert_eq!(d["detail"]["run"]["input_json"]["path"], "inbox/note.md");
+    let ev_kind = d["detail"]["run"]["input_json"]["event"].as_str().unwrap();
+    assert!(ev_kind == "create" || ev_kind == "modify", "{d}");
+
+    state.shutdown().await;
 }

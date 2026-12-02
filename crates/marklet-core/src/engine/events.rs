@@ -161,6 +161,43 @@ pub struct StepExecutionRecord {
     pub parallel_group: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOrigin {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_id: Option<String>,
+}
+
+impl Default for RunOrigin {
+    fn default() -> Self {
+        Self {
+            kind: "manual".to_string(),
+            trigger_id: None,
+        }
+    }
+}
+
+impl RunOrigin {
+    pub fn from_source(source: &str) -> Self {
+        let s = source.trim().to_ascii_lowercase();
+        let kind = if s == "schedule" || s.starts_with("schedule") {
+            "schedule"
+        } else if s == "webhook" {
+            "webhook"
+        } else if s == "file_watch" {
+            "file_watch"
+        } else if s == "api" || s == "http" {
+            "api"
+        } else {
+            "manual"
+        };
+        Self {
+            kind: kind.to_string(),
+            trigger_id: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRecord {
     pub trace_id: String,
@@ -169,6 +206,8 @@ pub struct RunRecord {
     pub workspace_name: String,
     pub workflow_name: String,
     pub source: String,
+    #[serde(default)]
+    pub origin: RunOrigin,
     #[serde(default)]
     pub parent_trace_id: Option<String>,
     pub status: RunStatus,
@@ -189,6 +228,8 @@ pub struct SessionSummary {
     pub workspace_name: String,
     pub workflow_name: String,
     pub source: String,
+    #[serde(default)]
+    pub origin: RunOrigin,
     pub status: RunStatus,
     pub run_count: usize,
     pub pending_approvals: usize,

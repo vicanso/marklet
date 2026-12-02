@@ -3,6 +3,7 @@ import type {
   ParsedWorkflow,
   SecretInfo,
   StepDefinition,
+  TriggerConfig,
   WorkflowTokenBudget,
 } from "../store/types";
 
@@ -60,6 +61,7 @@ export interface EditableWorkflowDoc {
   timeout?: string;
   schedule: WorkflowScheduleModel | null;
   token_budget: WorkflowTokenBudget | null;
+  triggers?: TriggerConfig[];
   input_schema: Record<string, unknown> | null;
   output_schema?: Record<string, unknown> | null;
   steps: StepDefinition[];
@@ -538,6 +540,9 @@ export function parsedToEditableDoc(
     timeout: parsed.timeout ?? undefined,
     schedule,
     token_budget: tokenBudget,
+    triggers: Array.isArray(parsed.triggers)
+      ? (JSON.parse(JSON.stringify(parsed.triggers)) as TriggerConfig[])
+      : [],
     input_schema: inputSchema,
     output_schema: outputSchema,
     steps,
@@ -676,6 +681,35 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
         fm.push(`  max_run_tokens: ${maxRun}`);
       }
     }
+  }
+
+  if (Array.isArray(doc.triggers) && doc.triggers.length > 0) {
+    const cleanedTriggers = doc.triggers.map((trig) => {
+      const obj: Record<string, unknown> = {
+        type: trig.type,
+      };
+      if (trig.id && trig.id.trim()) obj.id = trig.id.trim();
+      if (trig.enabled === false) obj.enabled = false;
+      if (trig.type === "webhook" && trig.secret && trig.secret.trim()) {
+        obj.secret = trig.secret.trim();
+      }
+      if (trig.type === "file_watch") {
+        obj.paths = Array.isArray(trig.paths)
+          ? trig.paths.map((p) => p.trim()).filter(Boolean)
+          : [];
+        if (Array.isArray(trig.events) && trig.events.length > 0) {
+          obj.events = trig.events.map((e) => e.trim()).filter(Boolean);
+        }
+        if (trig.debounce && trig.debounce.trim()) {
+          obj.debounce = trig.debounce.trim();
+        }
+      }
+      if (trig.input && typeof trig.input === "object" && Object.keys(trig.input).length > 0) {
+        obj.input = trig.input;
+      }
+      return obj;
+    });
+    fm.push(...serializeYamlKeyValue("", 0, "triggers", cleanedTriggers));
   }
 
   if (doc.input_schema && Object.keys(doc.input_schema).length > 0) {

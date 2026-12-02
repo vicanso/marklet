@@ -8,12 +8,12 @@ use tokio::sync::Mutex;
 use turso::{params, Builder, Connection, Database, Row, Value};
 
 use crate::engine::events::{
-    ApprovalRequestRecord, ApprovalStatus, RunDetail, RunRecord, RunStatus,
+    ApprovalRequestRecord, ApprovalStatus, RunDetail, RunOrigin, RunRecord, RunStatus,
     SessionSummary, StepExecutionRecord, ToolCallTrace,
 };
 use crate::llm::TokenUsage;
 
-const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, parent_trace_id";
+const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, parent_trace_id, origin_json";
 const STEP_SELECT_COLS: &str = "id, trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, latency_ms, error, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts, parallel_group";
 const APPROVAL_SELECT_COLS: &str = "approval_id, trace_id, session_id, workspace_id, workflow_name, step_id, tool_name, arguments_json, status, reason, decided_by, created_at, decided_at, expires_at, edited_args_json";
 
@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS runs (
     usage_estimated INTEGER NOT NULL DEFAULT 0,
     latency_ms INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
-    finished_at TEXT
+    finished_at TEXT,
+    origin_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at DESC);
@@ -219,6 +220,7 @@ impl TursoStore {
         ensure_column(&conn, "runs", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "runs", "usage_estimated", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "runs", "parent_trace_id", "TEXT").await?;
+        ensure_column(&conn, "runs", "origin_json", "TEXT").await?;
         ensure_column(&conn, "run_steps", "cached_prompt_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "usage_estimated", "INTEGER NOT NULL DEFAULT 0").await?;
@@ -318,6 +320,7 @@ impl TursoStore {
     pub async fn insert_run(&self, run: &RunRecord) -> Result<(), String> {
         let conn = self.conn.lock().await;
         let input_str = serde_json::to_string(&run.input_json).unwrap_or_else(|_| "{}".into());
+        let origin_str = serde_json::to_string(&run.origin).ok();
         let p = vec![
             Value::from(run.trace_id.as_str()),
             Value::from(run.session_id.as_str()),
@@ -339,10 +342,11 @@ impl TursoStore {
             Value::from(run.started_at.as_str()),
             Value::from(run.finished_at.as_deref()),
             Value::from(run.parent_trace_id.as_deref()),
+            Value::from(origin_str),
         ];
         conn.execute(
-            "INSERT INTO runs (trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, latency_ms, started_at, finished_at, parent_trace_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            "INSERT INTO runs (trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, latency_ms, started_at, finished_at, parent_trace_id, origin_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             p,
         )
         .await
@@ -797,6 +801,7 @@ impl TursoStore {
                 workspace_name: latest.workspace_name.clone(),
                 workflow_name: latest.workflow_name.clone(),
                 source: latest.source.clone(),
+                origin: latest.origin.clone(),
                 status: latest.status,
                 run_count: group.len(),
                 pending_approvals: pending_count,
@@ -1447,15 +1452,20 @@ fn row_to_workspace(row: &Row) -> Result<WorkspaceRecord, String> {
 }
 
 fn row_to_run(row: &Row) -> Result<RunRecord, String> {
+    let source = row_str(row, 5)?;
     let status_str = row_str(row, 6)?;
     let input_str = row_str(row, 7)?;
+    let origin = row_opt_str(row, 20)?
+        .and_then(|s| serde_json::from_str::<RunOrigin>(&s).ok())
+        .unwrap_or_else(|| RunOrigin::from_source(&source));
     Ok(RunRecord {
         trace_id: row_str(row, 0)?,
         session_id: row_str(row, 1)?,
         workspace_id: row_str(row, 2)?,
         workspace_name: row_str(row, 3)?,
         workflow_name: row_str(row, 4)?,
-        source: row_str(row, 5)?,
+        source,
+        origin,
         parent_trace_id: row_opt_str(row, 19)?,
         status: RunStatus::from_str(&status_str),
         input_json: serde_json::from_str(&input_str).unwrap_or(JsonValue::Null),
@@ -1658,6 +1668,7 @@ mod tests {
             workspace_name: "Legacy WS".to_string(),
             workflow_name: "wf_new".to_string(),
             source: "studio".to_string(),
+            origin: RunOrigin::from_source("studio"),
             parent_trace_id: Some("trc_legacy".to_string()),
             status: RunStatus::Running,
             input_json: serde_json::json!({"q": "hi"}),

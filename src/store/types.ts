@@ -114,6 +114,11 @@ export interface StepExecutionRecord {
   parallel_group?: string | null;
 }
 
+export interface RunOrigin {
+  kind: "manual" | "schedule" | "webhook" | "file_watch" | "api" | string;
+  trigger_id?: string | null;
+}
+
 export interface RunRecord {
   trace_id: string;
   session_id: string;
@@ -121,6 +126,7 @@ export interface RunRecord {
   workspace_name: string;
   workflow_name: string;
   source: string;
+  origin?: RunOrigin | null;
   parent_trace_id?: string | null;
   status: RunStatus;
   input_json: unknown;
@@ -139,6 +145,7 @@ export interface SessionSummary {
   workspace_name: string;
   workflow_name: string;
   source: string;
+  origin?: RunOrigin | null;
   status: RunStatus;
   run_count: number;
   pending_approvals: number;
@@ -281,6 +288,17 @@ export interface ScheduleSummary {
   enabled: boolean;
 }
 
+export interface TriggerConfig {
+  type: "webhook" | "file_watch" | string;
+  id?: string | null;
+  enabled?: boolean;
+  secret?: string | null;
+  paths?: string[];
+  events?: string[];
+  debounce?: string | null;
+  input?: Record<string, unknown>;
+}
+
 export interface ParsedWorkflow {
   name: string;
   description?: string | null;
@@ -294,6 +312,7 @@ export interface ParsedWorkflow {
   timeout_secs?: number | null;
   schedule?: WorkflowSchedule | null;
   token_budget?: WorkflowTokenBudget | null;
+  triggers?: TriggerConfig[];
   input_schema?: unknown;
   output_schema?: unknown;
   steps: StepDefinition[];

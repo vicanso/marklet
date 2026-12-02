@@ -782,6 +782,7 @@ export function countWorkflowAdvancedConfig(doc: EditableWorkflowDoc): number {
   if (typeof doc.max_context_chars === "number" && doc.max_context_chars !== 32000) count += 1;
   if (doc.token_budget) count += 1;
   if (doc.schedule) count += 1;
+  if (Array.isArray(doc.triggers) && doc.triggers.length > 0) count += 1;
   return count;
 }
 

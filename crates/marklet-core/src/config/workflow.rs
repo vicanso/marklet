@@ -149,6 +149,180 @@ pub struct StepDefinition {
     pub temperature: Option<f32>,
 }
 
+fn default_trigger_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriggerConfig {
+    #[serde(rename = "type")]
+    pub trigger_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default = "default_trigger_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debounce: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input: BTreeMap<String, Value>,
+}
+
+impl TriggerConfig {
+    pub fn effective_id(&self) -> &str {
+        self.id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+    }
+
+    pub fn effective_events(&self) -> Vec<String> {
+        if self.events.is_empty() {
+            vec!["create".to_string(), "modify".to_string()]
+        } else {
+            self.events
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
+    }
+
+    pub fn debounce_ms(&self) -> Result<u64, String> {
+        let raw = self
+            .debounce
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("1s");
+        let (_, ms) = parse_step_timeout(raw)?;
+        if ms < 100 {
+            return Err(format!(
+                "`debounce` must be at least 100ms (got `{raw}`)"
+            ));
+        }
+        Ok(ms)
+    }
+}
+
+pub fn expand_tilde_path(raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") {
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        if trimmed == "~" {
+            return home;
+        }
+        return home.join(trimmed.trim_start_matches("~/"));
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
+pub type TriggerGlobRegex = Regex;
+
+pub fn compile_trigger_glob(raw_pattern: &str) -> Result<Regex, String> {
+    let normalized = raw_pattern
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    if normalized.is_empty() {
+        return Err("glob pattern cannot be empty".to_string());
+    }
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut re = String::from("^");
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    i += 2;
+                    if i < chars.len() && chars[i] == '/' {
+                        i += 1;
+                        re.push_str("(?:.*/)?");
+                    } else {
+                        re.push_str(".*");
+                    }
+                } else {
+                    i += 1;
+                    re.push_str("[^/]*");
+                }
+            }
+            '?' => {
+                i += 1;
+                re.push_str("[^/]");
+            }
+            '[' => {
+                i += 1;
+                let mut cls = String::new();
+                if i < chars.len() && (chars[i] == '!' || chars[i] == '^') {
+                    cls.push('^');
+                    i += 1;
+                }
+                let mut closed = false;
+                while i < chars.len() {
+                    if chars[i] == ']' {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    cls.push(chars[i]);
+                    i += 1;
+                }
+                if !closed || cls.is_empty() || cls == "^" {
+                    return Err(format!("unclosed or empty character class in `{raw_pattern}`"));
+                }
+                re.push('[');
+                re.push_str(&cls);
+                re.push(']');
+            }
+            '{' => {
+                i += 1;
+                let start = i;
+                let mut closed = false;
+                while i < chars.len() {
+                    if chars[i] == '}' {
+                        closed = true;
+                        break;
+                    }
+                    if chars[i] == '{' {
+                        return Err(format!("nested brace group not supported in `{raw_pattern}`"));
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err(format!("unclosed `{{` in `{raw_pattern}`"));
+                }
+                let inner: String = chars[start..i].iter().collect();
+                i += 1;
+                let parts: Vec<String> = inner
+                    .split(',')
+                    .map(|p| regex::escape(p.trim()))
+                    .collect();
+                re.push_str("(?:");
+                re.push_str(&parts.join("|"));
+                re.push(')');
+            }
+            '}' => {
+                return Err(format!("unmatched `}}` in `{raw_pattern}`"));
+            }
+            ch => {
+                i += 1;
+                re.push_str(&regex::escape(&ch.to_string()));
+            }
+        }
+    }
+    re.push('$');
+    Regex::new(&re).map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowFrontmatter {
     pub name: String,
@@ -170,6 +344,8 @@ pub struct WorkflowFrontmatter {
     pub schedule: Option<WorkflowScheduleInput>,
     #[serde(default)]
     pub token_budget: Option<WorkflowTokenBudgetInput>,
+    #[serde(default)]
+    pub triggers: Vec<TriggerConfig>,
     #[serde(default)]
     pub input_schema: Option<Value>,
     #[serde(default)]
@@ -387,6 +563,8 @@ pub struct ParsedWorkflow {
     pub token_budget: Option<NormalizedTokenBudget>,
     #[serde(default)]
     pub token_budget_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<TriggerConfig>,
     pub input_schema: Option<Value>,
     #[serde(default)]
     pub output_schema: Option<Value>,
@@ -618,6 +796,7 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         schedule_error,
         token_budget,
         token_budget_error,
+        triggers: fm.triggers,
         input_schema: fm.input_schema,
         output_schema: fm.output_schema,
         steps,
@@ -845,6 +1024,103 @@ pub fn validate_workflow_with_options(
                     "INVALID_OUTPUT_SCHEMA",
                     format!("Invalid workflow `output_schema`: {err}"),
                 ));
+            }
+        }
+    }
+
+    if !wf.triggers.is_empty() {
+        let mut seen_trigger_ids: HashSet<String> = HashSet::new();
+        for trig in &wf.triggers {
+            let tid = trig.effective_id().to_string();
+            if !seen_trigger_ids.insert(tid.clone()) {
+                diags.push(diag(
+                    3,
+                    DiagnosticSeverity::Error,
+                    "DUPLICATE_TRIGGER_ID",
+                    format!("Duplicate trigger id `{tid}`"),
+                ));
+            }
+            for v in trig.input.values() {
+                let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                if has_partial_syntax(&s) {
+                    diags.push(diag(
+                        3,
+                        DiagnosticSeverity::Error,
+                        "PARTIAL_NOT_ALLOWED_HERE",
+                        "Prompt partial syntax `{{> ...}}` is only allowed in prompt sections",
+                    ));
+                }
+            }
+            match trig.trigger_type.trim() {
+                "webhook" => {
+                    if trig
+                        .secret
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(|s| s.is_empty())
+                    {
+                        diags.push(diag(
+                            3,
+                            DiagnosticSeverity::Error,
+                            "MISSING_WEBHOOK_SECRET",
+                            format!("Webhook trigger `{tid}` must specify a `secret`"),
+                        ));
+                    }
+                }
+                "file_watch" => {
+                    for ev in &trig.events {
+                        let norm = ev.trim().to_ascii_lowercase();
+                        if !matches!(norm.as_str(), "create" | "modify" | "delete") {
+                            diags.push(diag(
+                                3,
+                                DiagnosticSeverity::Error,
+                                "INVALID_TRIGGER",
+                                format!(
+                                    "Trigger `{tid}` is invalid: unsupported event `{ev}` (expected create, modify, delete)"
+                                ),
+                            ));
+                        }
+                    }
+                    if let Err(reason) = trig.debounce_ms() {
+                        diags.push(diag(
+                            3,
+                            DiagnosticSeverity::Error,
+                            "INVALID_TRIGGER",
+                            format!("Trigger `{tid}` is invalid: {reason}"),
+                        ));
+                    }
+                    if trig.paths.is_empty() {
+                        diags.push(diag(
+                            3,
+                            DiagnosticSeverity::Error,
+                            "INVALID_TRIGGER_GLOB",
+                            format!(
+                                "File watch trigger `{tid}` has invalid path glob ``: paths cannot be empty"
+                            ),
+                        ));
+                    } else {
+                        for raw_glob in &trig.paths {
+                            if let Err(err) = compile_trigger_glob(raw_glob) {
+                                diags.push(diag(
+                                    3,
+                                    DiagnosticSeverity::Error,
+                                    "INVALID_TRIGGER_GLOB",
+                                    format!(
+                                        "File watch trigger `{tid}` has invalid path glob `{raw_glob}`: {err}"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    diags.push(diag(
+                        3,
+                        DiagnosticSeverity::Error,
+                        "INVALID_TRIGGER",
+                        format!("Trigger `{tid}` is invalid: unknown trigger type `{other}`"),
+                    ));
+                }
             }
         }
     }

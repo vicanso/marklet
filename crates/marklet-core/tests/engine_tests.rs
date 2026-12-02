@@ -2835,6 +2835,7 @@ Reply briefly with ok.
             workspace_name: ws.name.clone(),
             workflow_name: "window_guarded_wf".to_string(),
             source: "test".to_string(),
+            origin: Default::default(),
             parent_trace_id: None,
             status: RunStatus::Completed,
             input_json: json!({}),
@@ -2888,6 +2889,7 @@ Reply briefly with ok.
             workspace_name: ws.name.clone(),
             workflow_name: "window_guarded_wf".to_string(),
             source: "test".to_string(),
+            origin: Default::default(),
             parent_trace_id: None,
             status: RunStatus::Completed,
             input_json: json!({}),
@@ -3047,6 +3049,7 @@ async fn evaluate_workflow_token_budget_reports_usage_remaining_exceeded_and_res
         workspace_name: ws.name.clone(),
         workflow_name: "wf_eval".to_string(),
         source: "schedule".to_string(),
+        origin: marklet_core::engine::events::RunOrigin::from_source("schedule"),
         parent_trace_id: None,
         status: RunStatus::Completed,
         input_json: json!({}),
@@ -7359,4 +7362,92 @@ timedout={{steps.wait_user.error}}
         "{:?}",
         run2.final_output
     );
+}
+
+#[test]
+fn phase3_triggers_static_validation_and_secret_resolution() {
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::config::workflow::{
+        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
+        WorkflowValidationOptions,
+    };
+
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let raw = r#"---
+name: bad_triggers
+model: mock-smart
+triggers:
+  - type: webhook
+  - type: webhook
+    id: hook1
+    secret: ""
+    input:
+      x: "{{> shared }}"
+  - type: webhook
+    id: hook1
+    secret: "env:MY_SECRET"
+  - type: file_watch
+    id: fw1
+    paths: []
+    events: ["touch"]
+    debounce: "50ms"
+  - type: file_watch
+    id: fw2
+    paths: ["inbox/[unclosed*.md"]
+  - type: unknown_trigger
+    id: bad_type
+steps:
+  - id: s1
+    type: llm
+---
+## s1
+ok
+"#;
+
+    let parsed = parse_workflow_markdown(raw).unwrap();
+    let mut models = HashSet::new();
+    models.insert("mock-smart".to_string());
+    let diags = validate_workflow_with_options(
+        &parsed,
+        &WorkflowValidationOptions {
+            registered_tools: None,
+            approval_gated_tools: None,
+            registered_models: Some(&models),
+            default_model: Some("mock-smart"),
+            available_workflows: None,
+            configured_mcp_servers: None,
+            workflow_contracts: None,
+            tool_output_schemas: None,
+            workspace_dir: Some(ws.path()),
+        },
+    );
+    let codes: Vec<&str> = diags
+        .iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Error)
+        .map(|d| d.code.as_str())
+        .collect();
+    assert!(codes.contains(&"DUPLICATE_TRIGGER_ID"), "{codes:?}");
+    assert!(codes.contains(&"MISSING_WEBHOOK_SECRET"), "{codes:?}");
+    assert!(codes.contains(&"INVALID_TRIGGER"), "{codes:?}");
+    assert!(codes.contains(&"INVALID_TRIGGER_GLOB"), "{codes:?}");
+    assert!(codes.contains(&"PARTIAL_NOT_ALLOWED_HERE"), "{codes:?}");
+
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::write(
+        home.path().join("secrets.json"),
+        r#"{ "HOOK_ENV_SEC": "s3cr3t-v1" }"#,
+    )
+    .unwrap();
+    let resolver = SecretResolver::new(home.path().to_path_buf(), Some(ws.path()));
+    let redactor = SecretRedactor::new();
+    assert_eq!(
+        resolver.resolve_secret_ref("env:HOOK_ENV_SEC", &redactor).unwrap(),
+        "s3cr3t-v1"
+    );
+    assert_eq!(
+        resolver.resolve_secret_ref("literal-secret", &redactor).unwrap(),
+        "literal-secret"
+    );
+    assert_eq!(redactor.redact_str("token=s3cr3t-v1"), "token=[REDACTED]");
 }

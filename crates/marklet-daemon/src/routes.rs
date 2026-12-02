@@ -117,6 +117,10 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/sessions", get(list_sessions))
         .route("/api/v1/sessions/{session_id}", get(get_session_detail))
         .route("/api/v1/runs", post(start_run))
+        .route(
+            "/hooks/{workspace_id}/{workflow}/{trigger_id}",
+            post(webhook_trigger_route),
+        )
         .route("/api/v1/runs/{trace_id}", get(get_run_detail))
         .route("/api/v1/runs/{trace_id}/cancel", post(cancel_run_route))
         .route("/api/v1/stats", get(get_stats_route))
@@ -299,6 +303,7 @@ async fn delete_workspace(
         let mut guard = state.runtimes.write().await;
         guard.remove(&id);
     }
+    state.refresh_trigger_watchers().await;
     Ok(Json(json!({ "deleted": id })))
 }
 
@@ -1133,6 +1138,36 @@ async fn restart_service_route(
 struct RunQuery {
     #[serde(default)]
     stream: bool,
+}
+
+async fn webhook_trigger_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((workspace_id, workflow, trigger_id)): Path<(String, String, String)>,
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
+    req: axum::extract::Request,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    const MAX_WEBHOOK_BYTES: usize = 1_048_576;
+    let (parts, body) = req.into_parts();
+    let body_bytes = axum::body::to_bytes(body, MAX_WEBHOOK_BYTES)
+        .await
+        .map_err(|_| {
+            api_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "webhook payload exceeds 1 MiB limit",
+            )
+        })?;
+    let trace_id = state
+        .dispatch_webhook_trigger(
+            &workspace_id,
+            &workflow,
+            &trigger_id,
+            &parts.headers,
+            query,
+            &body_bytes,
+        )
+        .await
+        .map_err(|(status, msg)| api_err(status, msg))?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "trace_id": trace_id }))))
 }
 
 async fn start_run(

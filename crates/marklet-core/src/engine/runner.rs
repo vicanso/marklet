@@ -29,7 +29,7 @@ use crate::store::trace_jsonl::append_step_trace;
 
 use super::approval::{ApprovalBroker, HumanInputOutcome};
 use super::events::{
-    BranchDecision, RunEvent, RunRecord, RunStatus, StepExecutionRecord, ToolCallTrace,
+    BranchDecision, RunEvent, RunOrigin, RunRecord, RunStatus, StepExecutionRecord, ToolCallTrace,
 };
 
 #[derive(Clone)]
@@ -261,7 +261,14 @@ pub async fn check_workflow_token_budget(
     Ok(())
 }
 
-pub async fn execute_workflow_run(mut params: ExecuteRunParams) -> Result<RunRecord, String> {
+pub async fn execute_workflow_run(params: ExecuteRunParams) -> Result<RunRecord, String> {
+    execute_workflow_run_with_origin(params, None).await
+}
+
+pub async fn execute_workflow_run_with_origin(
+    mut params: ExecuteRunParams,
+    origin: Option<RunOrigin>,
+) -> Result<RunRecord, String> {
     let resolved_input = apply_input_defaults(&params.workflow, &params.input);
     validate_run_input(&params.workflow, &resolved_input)?;
 
@@ -305,6 +312,7 @@ pub async fn execute_workflow_run(mut params: ExecuteRunParams) -> Result<RunRec
         workspace_name: params.workspace.name.clone(),
         workflow_name: params.workflow.name.clone(),
         source: params.source.clone(),
+        origin: origin.unwrap_or_else(|| RunOrigin::from_source(&params.source)),
         parent_trace_id: params.parent_trace_id.clone(),
         status: RunStatus::Running,
         input_json: params.redactor.redact_json(&resolved_input),

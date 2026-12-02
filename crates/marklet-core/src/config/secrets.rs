@@ -340,6 +340,31 @@ impl SecretResolver {
         Ok(out.into_owned())
     }
 
+    pub fn resolve_secret_ref(
+        &self,
+        raw: &str,
+        redactor: &SecretRedactor,
+    ) -> Result<String, SecretError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(SecretError::MissingSecret("empty secret".to_string()));
+        }
+        if let Some(key) = trimmed.strip_prefix("env:") {
+            let var_name = key.trim();
+            if var_name.is_empty() {
+                return Err(SecretError::MissingSecret("env:".to_string()));
+            }
+            return match self.resolve_var(var_name).0 {
+                Some(val) => {
+                    redactor.register(&val);
+                    Ok(val)
+                }
+                None => Err(SecretError::MissingSecret(var_name.to_string())),
+            };
+        }
+        self.resolve_template(trimmed, redactor)
+    }
+
     pub fn inspect_key(&self, key: &str, referenced_by: Vec<String>) -> SecretInfo {
         let (val, source) = self.resolve_var(key);
         SecretInfo {
