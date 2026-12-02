@@ -121,6 +121,8 @@ pub struct StepDefinition {
     pub model: Option<String>,
     #[serde(default)]
     pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<String>,
     #[serde(default)]
     pub output_schema: Option<Value>,
     #[serde(default)]
@@ -983,6 +985,9 @@ pub fn validate_workflow_with_options(
         if !step.tools.is_empty() && step.step_type != StepType::Llm {
             diags.push(disallow_diag("tools"));
         }
+        if !step.workflows.is_empty() && step.step_type != StepType::Llm {
+            diags.push(disallow_diag("workflows"));
+        }
         if step.output_schema.is_some() && step.step_type != StepType::Llm {
             diags.push(disallow_diag("output_schema"));
         }
@@ -1356,6 +1361,55 @@ pub fn validate_workflow_with_options(
                                     format!("Step `{}` whitelists unregistered tool `{t}`", step.id),
                                 ));
                             }
+                        }
+                    }
+                }
+                for wf_ref in &step.workflows {
+                    let trimmed = wf_ref.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(avail) = available_workflows {
+                        if !avail.contains(trimmed) {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Error,
+                                "UNKNOWN_WORKFLOW",
+                                format!(
+                                    "Step `{}` references unregistered sub-workflow `{trimmed}`",
+                                    step.id
+                                ),
+                            ));
+                            continue;
+                        }
+                    }
+                    if let Some(contracts) = workflow_contracts {
+                        if let Some(callee) = contracts.get(trimmed) {
+                            let has_desc = callee
+                                .description
+                                .as_deref()
+                                .is_some_and(|d| !d.trim().is_empty());
+                            if !has_desc || callee.input_schema.is_none() || callee.output_schema.is_none() {
+                                diags.push(diag(
+                                    line,
+                                    DiagnosticSeverity::Error,
+                                    "NOT_CALLABLE_WORKFLOW",
+                                    format!(
+                                        "Workflow `{trimmed}` in `workflows` of step `{}` must declare `description`, `input_schema`, and `output_schema`",
+                                        step.id
+                                    ),
+                                ));
+                            }
+                        } else if available_workflows.is_none() {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Error,
+                                "UNKNOWN_WORKFLOW",
+                                format!(
+                                    "Step `{}` references unregistered sub-workflow `{trimmed}`",
+                                    step.id
+                                ),
+                            ));
                         }
                     }
                 }

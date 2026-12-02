@@ -49,6 +49,7 @@ pub fn append_step_trace(
             status: tc.status.clone(),
             latency_ms: tc.latency_ms,
             require_approval: tc.require_approval,
+            child_trace_id: tc.child_trace_id.clone(),
         })
         .collect();
 

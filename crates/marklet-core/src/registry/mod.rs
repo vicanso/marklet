@@ -27,6 +27,7 @@ pub enum UnifiedToolSource {
     Http,
     Ts { runtime: TsRuntime },
     Mcp { server: String },
+    Workflow { workflow: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

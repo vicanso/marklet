@@ -23,7 +23,7 @@ use crate::config::workflow::{
 };
 use crate::llm::{build_provider, complete_with_structured_fallback, ChatMessage, TokenUsage};
 use crate::registry::bash::{truncate_chars, ToolExecOutcome};
-use crate::registry::ToolRegistry;
+use crate::registry::{ToolRegistry, UnifiedToolInfo, UnifiedToolSource};
 use crate::store::turso::{TursoStore, WorkspaceRecord};
 use crate::store::trace_jsonl::append_step_trace;
 
@@ -1718,7 +1718,7 @@ async fn execute_llm_attempt(
         }
     };
 
-    let allowed_tools: Vec<_> = if step_def.tools.is_empty() {
+    let mut allowed_tools: Vec<UnifiedToolInfo> = if step_def.tools.is_empty() {
         Vec::new()
     } else {
         params
@@ -1729,6 +1729,74 @@ async fn execute_llm_attempt(
             .filter(|info| is_allowed_tool(&step_def.tools, &info.name))
             .collect()
     };
+
+    let mut wf_tool_map: BTreeMap<String, ParsedWorkflow> = BTreeMap::new();
+    if !step_def.workflows.is_empty() {
+        let ws_path = Path::new(&params.workspace.path);
+        for wf_ref in &step_def.workflows {
+            let wf_name = wf_ref.trim();
+            if wf_name.is_empty() || wf_tool_map.contains_key(wf_name) {
+                continue;
+            }
+            let callee_wf = match load_workspace_workflow(ws_path, wf_name) {
+                Ok(wf) => wf,
+                Err(err) => {
+                    return AttemptResult {
+                        outcome: AttemptOutcome::FatalFailure {
+                            error: err,
+                            input_summary: Some(input_summary),
+                            output_text: String::new(),
+                            output_json: None,
+                            branch_decision: None,
+                            reasoning_text: None,
+                            child_meta: None,
+                        },
+                        tool_calls: Vec::new(),
+                        token_usage: TokenUsage::default(),
+                    };
+                }
+            };
+            let has_desc = callee_wf
+                .description
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty());
+            if !has_desc || callee_wf.input_schema.is_none() || callee_wf.output_schema.is_none() {
+                return AttemptResult {
+                    outcome: AttemptOutcome::FatalFailure {
+                        error: format!(
+                            "Workflow `{wf_name}` in `workflows` of step `{}` must declare `description`, `input_schema`, and `output_schema`",
+                            step_def.id
+                        ),
+                        input_summary: Some(input_summary),
+                        output_text: String::new(),
+                        output_json: None,
+                        branch_decision: None,
+                        reasoning_text: None,
+                        child_meta: None,
+                    },
+                    tool_calls: Vec::new(),
+                    token_usage: TokenUsage::default(),
+                };
+            }
+            allowed_tools.push(UnifiedToolInfo {
+                name: format!("wf.{wf_name}"),
+                display_name: None,
+                source: UnifiedToolSource::Workflow {
+                    workflow: wf_name.to_string(),
+                },
+                description: callee_wf.description.clone().unwrap_or_default(),
+                parameters: callee_wf
+                    .input_schema
+                    .clone()
+                    .unwrap_or_else(|| serde_json::json!({"type": "object"})),
+                output_schema: callee_wf.output_schema.clone(),
+                require_approval: false,
+                timeout_ms: 60_000,
+                max_output_chars: 32_000,
+            });
+            wf_tool_map.insert(wf_name.to_string(), callee_wf);
+        }
+    }
 
     let temp = step_def.temperature.or(m_cfg.temperature).unwrap_or_else(|| {
         if step_def.output_schema.is_some() {
@@ -1741,6 +1809,7 @@ async fn execute_llm_attempt(
     let mut final_text = String::new();
     let mut step_failed: Option<String> = None;
     let mut step_cancelled = false;
+    let mut aborted_outcome: Option<(RunStatus, Option<String>)> = None;
     let mut reasoning_parts: Vec<String> = Vec::new();
     let mut attempt_tool_calls: Vec<ToolCallTrace> = Vec::new();
     let mut attempt_usage = TokenUsage::default();
@@ -1861,7 +1930,15 @@ async fn execute_llm_attempt(
                     let redactor = params.redactor.clone();
                     let broker = params.approval_broker.clone();
                     let store = params.store.clone();
+                    let events_tx = params.events_tx.clone();
+                    let ws_rec = params.workspace.clone();
+                    let models = params.models.clone();
+                    let default_model = params.default_model.clone();
+                    let parent_depth = params.depth;
+                    let parent_max_depth = params.workflow.max_depth;
+                    let child_cancel = attempt_cancel.clone();
                     let allowed_set = step_def.tools.clone();
+                    let wf_map = wf_tool_map.clone();
                     let trace_id = run.trace_id.clone();
                     let session_id = run.session_id.clone();
                     let ws_id = run.workspace_id.clone();
@@ -1872,7 +1949,15 @@ async fn execute_llm_attempt(
 
                     async move {
                         let t0 = Instant::now();
-                        if !is_allowed_tool(&allowed_set, &tc.function.name) {
+                        let matched_wf_name = tc
+                            .function
+                            .name
+                            .strip_prefix("wf.")
+                            .or_else(|| tc.function.name.strip_prefix("wf__"))
+                            .map(str::to_string)
+                            .filter(|n| wf_map.contains_key(n));
+
+                        if matched_wf_name.is_none() && !is_allowed_tool(&allowed_set, &tc.function.name) {
                             let msg = format!(
                                 "ERROR: tool `{}` is not permitted on step `{}`",
                                 tc.function.name, step_id
@@ -1888,7 +1973,10 @@ async fn execute_llm_attempt(
                                     status: "error".to_string(),
                                     latency_ms: 0,
                                     require_approval: false,
+                                    child_trace_id: None,
                                 },
+                                TokenUsage::default(),
+                                None,
                             );
                         }
 
@@ -1908,10 +1996,156 @@ async fn execute_llm_attempt(
                                         status: "error".to_string(),
                                         latency_ms: 0,
                                         require_approval: false,
+                                        child_trace_id: None,
                                     },
+                                    TokenUsage::default(),
+                                    None,
                                 );
                             }
                         };
+
+                        if let Some(callee_name) = matched_wf_name {
+                            let canonical_name = format!("wf.{callee_name}");
+                            if parent_depth >= parent_max_depth {
+                                let msg = format!(
+                                    "ERROR: Exceeded max_depth ({parent_max_depth}) calling sub-workflow `{callee_name}` from `{step_id}`"
+                                );
+                                return (
+                                    tc.id.clone(),
+                                    msg.clone(),
+                                    ToolCallTrace {
+                                        call_id: tc.id,
+                                        tool_name: canonical_name,
+                                        arguments: redactor.redact_json(&parsed_args),
+                                        output_summary: msg,
+                                        status: "error".to_string(),
+                                        latency_ms: t0.elapsed().as_millis() as u64,
+                                        require_approval: false,
+                                        child_trace_id: None,
+                                    },
+                                    TokenUsage::default(),
+                                    None,
+                                );
+                            }
+                            let callee_wf = wf_map.get(&callee_name).cloned().expect("checked");
+                            let child_trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+                            let child_params = ExecuteRunParams {
+                                trace_id: child_trace_id.clone(),
+                                session_id: session_id.clone(),
+                                workspace: ws_rec,
+                                workflow: callee_wf,
+                                input: parsed_args.clone(),
+                                source: format!("workflow_tool:{wf_name}"),
+                                models,
+                                default_model,
+                                registry: reg,
+                                resolver,
+                                redactor: redactor.clone(),
+                                store,
+                                approval_broker: broker,
+                                events_tx,
+                                approval_timeout_ms: timeout_ms,
+                                cancel_token: child_cancel,
+                                depth: parent_depth + 1,
+                                parent_trace_id: Some(trace_id.clone()),
+                            };
+                            match Box::pin(execute_workflow_run(child_params)).await {
+                                Err(err) => {
+                                    let msg = format!("ERROR: {err}");
+                                    return (
+                                        tc.id.clone(),
+                                        msg.clone(),
+                                        ToolCallTrace {
+                                            call_id: tc.id,
+                                            tool_name: canonical_name,
+                                            arguments: redactor.redact_json(&parsed_args),
+                                            output_summary: truncate_chars(&msg, 500),
+                                            status: "error".to_string(),
+                                            latency_ms: t0.elapsed().as_millis() as u64,
+                                            require_approval: false,
+                                            child_trace_id: None,
+                                        },
+                                        TokenUsage::default(),
+                                        None,
+                                    );
+                                }
+                                Ok(child_run) => {
+                                    let wf_tokens = child_run.total_tokens.clone();
+                                    let cid = child_run.trace_id.clone();
+                                    match child_run.status {
+                                        RunStatus::Completed => {
+                                            let text = redactor.redact_str(
+                                                child_run.final_output.as_deref().unwrap_or_default(),
+                                            );
+                                            return (
+                                                tc.id.clone(),
+                                                text.clone(),
+                                                ToolCallTrace {
+                                                    call_id: tc.id,
+                                                    tool_name: canonical_name,
+                                                    arguments: redactor.redact_json(&parsed_args),
+                                                    output_summary: truncate_chars(&text, 500),
+                                                    status: "ok".to_string(),
+                                                    latency_ms: t0.elapsed().as_millis() as u64,
+                                                    require_approval: false,
+                                                    child_trace_id: Some(cid),
+                                                },
+                                                wf_tokens,
+                                                None,
+                                            );
+                                        }
+                                        RunStatus::Rejected | RunStatus::Cancelled => {
+                                            let err_msg = child_run.error.clone();
+                                            let content = format!(
+                                                "ABORTED: {}",
+                                                err_msg
+                                                    .as_deref()
+                                                    .unwrap_or(child_run.status.as_str())
+                                            );
+                                            return (
+                                                tc.id.clone(),
+                                                content.clone(),
+                                                ToolCallTrace {
+                                                    call_id: tc.id,
+                                                    tool_name: canonical_name,
+                                                    arguments: redactor.redact_json(&parsed_args),
+                                                    output_summary: truncate_chars(&content, 500),
+                                                    status: child_run.status.as_str().to_string(),
+                                                    latency_ms: t0.elapsed().as_millis() as u64,
+                                                    require_approval: false,
+                                                    child_trace_id: Some(cid),
+                                                },
+                                                wf_tokens,
+                                                Some((child_run.status, err_msg)),
+                                            );
+                                        }
+                                        _ => {
+                                            let err_txt = child_run
+                                                .error
+                                                .as_deref()
+                                                .unwrap_or("Sub-workflow failed");
+                                            let msg = format!("ERROR: {err_txt}");
+                                            return (
+                                                tc.id.clone(),
+                                                msg.clone(),
+                                                ToolCallTrace {
+                                                    call_id: tc.id,
+                                                    tool_name: canonical_name,
+                                                    arguments: redactor.redact_json(&parsed_args),
+                                                    output_summary: truncate_chars(&msg, 500),
+                                                    status: "error".to_string(),
+                                                    latency_ms: t0.elapsed().as_millis() as u64,
+                                                    require_approval: false,
+                                                    child_trace_id: Some(cid),
+                                                },
+                                                wf_tokens,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         let tool_info = reg.get_tool_info(&tc.function.name).await;
                         let req_approval = tool_info
@@ -1954,7 +2188,10 @@ async fn execute_llm_attempt(
                                         status: "rejected".to_string(),
                                         latency_ms: t0.elapsed().as_millis() as u64,
                                         require_approval: true,
+                                        child_trace_id: None,
                                     },
+                                    TokenUsage::default(),
+                                    None,
                                 );
                             }
                         }
@@ -1989,7 +2226,10 @@ async fn execute_llm_attempt(
                                 status: if ok { "ok" } else { "error" }.to_string(),
                                 latency_ms: t0.elapsed().as_millis() as u64,
                                 require_approval: req_approval,
+                                child_trace_id: None,
                             },
+                            TokenUsage::default(),
+                            None,
                         )
                     }
                 });
@@ -2007,9 +2247,16 @@ async fn execute_llm_attempt(
                     step_cancelled = true;
                     break;
                 };
-                for (call_id, content, trace_entry) in results {
+                for (call_id, content, trace_entry, wf_tokens, aborted) in results {
+                    run.total_tokens.add(&wf_tokens);
                     attempt_tool_calls.push(trace_entry);
                     messages.push(ChatMessage::tool(call_id, content));
+                    if aborted_outcome.is_none() && aborted.is_some() {
+                        aborted_outcome = aborted;
+                    }
+                }
+                if aborted_outcome.is_some() {
+                    break;
                 }
                 if round + 1 == max_rounds && !allowed_tools.is_empty() {
                     messages.push(ChatMessage::user(format!(
@@ -2026,7 +2273,18 @@ async fn execute_llm_attempt(
         Some(params.redactor.redact_str(&reasoning_parts.join("\n\n")))
     };
 
-    let outcome = if step_cancelled {
+    let outcome = if let Some((st, err)) = aborted_outcome {
+        AttemptOutcome::Aborted {
+            status: st,
+            error: err,
+            input_summary: Some(input_summary),
+            branch_decision: None,
+            reasoning_text,
+            child_meta: None,
+            output_text: String::new(),
+            output_json: None,
+        }
+    } else if step_cancelled {
         AttemptOutcome::Aborted {
             status: RunStatus::Cancelled,
             error: Some("Cancelled by user".to_string()),
@@ -2234,6 +2492,7 @@ async fn execute_single_tool(
                             status: "rejected".to_string(),
                             latency_ms: t_start.elapsed().as_millis() as u64,
                             require_approval: true,
+                            child_trace_id: None,
                         }),
                         is_validation_error: false,
                     };
@@ -2300,6 +2559,7 @@ async fn execute_single_tool(
                     status: if ok { "ok" } else { "error" }.to_string(),
                     latency_ms: t_ms,
                     require_approval: requires_approval,
+                    child_trace_id: None,
                 }),
                 content,
                 parsed_json,

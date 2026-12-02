@@ -78,6 +78,7 @@ function sourceLabel(src: UnifiedToolSource): string {
   if (src === "bash") return "bash";
   if (src === "http") return "http";
   if (typeof src === "object" && src && "ts" in src) return `ts:${src.ts.runtime}`;
+  if (typeof src === "object" && src && "workflow" in src) return `workflow:${src.workflow}`;
   return `mcp:${src.mcp.server}`;
 }
 

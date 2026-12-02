@@ -801,6 +801,7 @@ export function countStepAdvancedConfig(step: StepDefinition): number {
     if (step.model && step.model.trim()) count += 1;
     if (typeof step.temperature === "number") count += 1;
     if (Array.isArray(step.tools) && step.tools.length > 0) count += 1;
+    if (Array.isArray(step.workflows) && step.workflows.length > 0) count += 1;
   } else if (step.type === "tool" || step.type === "workflow") {
     if (
       (step.on && step.on.trim()) ||

@@ -1558,6 +1558,104 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                     </View>
                   </If>
                 </Field>
+
+                {/* Callable Workflows as Tools (Phase 2 workflows:) */}
+                <Field
+                  label={L("Callable workflows (workflows)", "可作为工具调用的工作流 (workflows)")}
+                  description={L(
+                    "Only workflows declaring description, input_schema, and output_schema can be called by an LLM.",
+                    "仅显示同时声明了 description、input_schema 和 output_schema 的可复用工作流。",
+                  )}
+                >
+                  <If
+                    when={(() => {
+                      const avail = (props.workflows ?? [])
+                        .filter((w) => w.callable_as_tool && w.name !== props.doc.name)
+                        .map((w) => w.name);
+                      const selected = props.step.workflows ?? [];
+                      return avail.length > 0 || selected.length > 0;
+                    })()}
+                    else={
+                      <Text style={{ fontSize: 12.5, color: colors.faint }}>
+                        {L(
+                          "No callable workflows in this workspace yet.",
+                          "当前工作区暂无满足契约（描述+输入/输出 Schema）的工作流。",
+                        )}
+                      </Text>
+                    }
+                  >
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                      <Each
+                        of={(() => {
+                          const set = new Set<string>(props.step.workflows ?? []);
+                          for (const w of props.workflows ?? []) {
+                            if (w.callable_as_tool && w.name !== props.doc.name) {
+                              set.add(w.name);
+                            }
+                          }
+                          return Array.from(set).sort();
+                        })()}
+                        key={(name) => name}
+                      >
+                        {(wfName) => {
+                          const active = () => (props.step.workflows ?? []).includes(wfName());
+                          return (
+                            <View
+                              role="button"
+                              testID={`wf-step-callable-wf-${wfName()}`}
+                              accessibilityLabel={wfName()}
+                              accessibilityState={{ checked: active() }}
+                              onPress={() =>
+                                props.onUpdateStep((s) => {
+                                  const prev = s.workflows ?? [];
+                                  const next = prev.includes(wfName())
+                                    ? prev.filter((x) => x !== wfName())
+                                    : [...prev, wfName()];
+                                  return {
+                                    ...s,
+                                    workflows: next.length > 0 ? next : undefined,
+                                  };
+                                })
+                              }
+                              hoverStyle={{
+                                backgroundColor: active()
+                                  ? tints.info
+                                  : alpha(colors.text, fill.ghostHover),
+                              }}
+                              activeStyle={{ transform: [{ scale: press.control }] }}
+                              style={{
+                                height: 28,
+                                paddingHorizontal: 10,
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 5,
+                                borderRadius: corner.control,
+                                borderCurve: "continuous",
+                                borderWidth: 1,
+                                borderColor: active() ? alpha(colors.info, 0.5) : colors.border,
+                                backgroundColor: active() ? tints.info : colors.inset,
+                              }}
+                            >
+                              <If when={active()}>
+                                <Icon name="check" size={12} tint={colors.info} />
+                              </If>
+                              <Text
+                                style={{
+                                  fontFamily: mono,
+                                  fontSize: 12,
+                                  fontWeight: active() ? "600" : "400",
+                                  color: active() ? colors.info : colors.text,
+                                }}
+                              >
+                                {`wf.${wfName()}`}
+                              </Text>
+                            </View>
+                          );
+                        }}
+                      </Each>
+                    </View>
+                  </If>
+                </Field>
               </View>
             </If>
 

@@ -117,12 +117,41 @@ impl LlmProvider for MockSmartProvider {
                     ));
                 }
                 let first_tool = &req.tools[0];
+                let mut args_obj = serde_json::Map::new();
+                if first_tool.name.starts_with("wf.") || first_tool.name.starts_with("wf__") {
+                    if let Some(req_keys) = first_tool
+                        .parameters
+                        .get("required")
+                        .and_then(|v| v.as_array())
+                    {
+                        let props = first_tool
+                            .parameters
+                            .get("properties")
+                            .and_then(|v| v.as_object());
+                        for key_val in req_keys {
+                            let Some(k) = key_val.as_str() else { continue };
+                            let typ = props
+                                .and_then(|p| p.get(k))
+                                .and_then(|s| s.get("type"))
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("string");
+                            let v = match typ {
+                                "number" | "integer" => json!(1),
+                                "boolean" => json!(true),
+                                "array" => json!([]),
+                                "object" => json!({}),
+                                _ => json!("ok"),
+                            };
+                            args_obj.insert(k.to_string(), v);
+                        }
+                    }
+                }
                 return Ok(tool_call_resp(
                     &self.model.model_id,
                     prompt_tokens,
                     "call_generic_1",
                     &first_tool.name,
-                    json!({}),
+                    Value::Object(args_obj),
                 ));
             } else if tool_messages.len() == 1
                 && has_tool("crm.issue_refund")

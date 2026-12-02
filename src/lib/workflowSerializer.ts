@@ -499,6 +499,7 @@ export function parsedToEditableDoc(
       model: st.model ?? undefined,
       temperature: typeof st.temperature === "number" ? st.temperature : undefined,
       tools: Array.isArray(st.tools) ? [...st.tools] : undefined,
+      workflows: Array.isArray(st.workflows) && st.workflows.length > 0 ? [...st.workflows] : undefined,
       output_schema:
         st.output_schema !== undefined && st.output_schema !== null
           ? JSON.parse(JSON.stringify(st.output_schema))
@@ -720,6 +721,17 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
               fm.push("    tools:");
               for (const t of step.tools) {
                 fm.push(`      - ${formatYamlScalar(t)}`);
+              }
+            }
+          }
+          if (Array.isArray(step.workflows) && step.workflows.length > 0) {
+            const inline = `[${step.workflows.map((w) => JSON.stringify(w)).join(", ")}]`;
+            if (inline.length <= 72) {
+              fm.push(`    workflows: ${inline}`);
+            } else {
+              fm.push("    workflows:");
+              for (const w of step.workflows) {
+                fm.push(`      - ${formatYamlScalar(w)}`);
               }
             }
           }

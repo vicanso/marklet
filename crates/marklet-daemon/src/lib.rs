@@ -131,6 +131,8 @@ pub struct WorkflowSummary {
     pub schedule: Option<ScheduleSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget_status: Option<TokenBudgetStatus>,
+    #[serde(default)]
+    pub callable_as_tool: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1015,6 +1017,12 @@ impl DaemonState {
                     let token_budget_status = self
                         .compute_token_budget_status(workspace_id, &parsed)
                         .await;
+                    let callable_as_tool = parsed
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| !d.trim().is_empty())
+                        && parsed.input_schema.is_some()
+                        && parsed.output_schema.is_some();
                     list.push(WorkflowSummary {
                         name: parsed.name,
                         file_name,
@@ -1026,6 +1034,7 @@ impl DaemonState {
                         inputs,
                         schedule,
                         token_budget_status,
+                        callable_as_tool,
                     });
                 }
                 Err(diags) => {
@@ -1040,6 +1049,7 @@ impl DaemonState {
                         inputs: Vec::new(),
                         schedule: None,
                         token_budget_status: None,
+                        callable_as_tool: false,
                     });
                 }
             }

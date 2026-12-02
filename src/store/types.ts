@@ -42,6 +42,7 @@ export interface ToolCallTrace {
   status: string;
   latency_ms: number;
   require_approval: boolean;
+  child_trace_id?: string | null;
 }
 
 export interface BranchDecision {
@@ -235,6 +236,7 @@ export interface StepDefinition {
   args?: Record<string, unknown>;
   model?: string | null;
   tools?: string[];
+  workflows?: string[];
   output_schema?: unknown;
   on?: string | null;
   cases?: Record<string, string>;
@@ -293,6 +295,7 @@ export interface WorkflowSummary {
   inputs: InferredInputField[];
   schedule?: ScheduleSummary | null;
   token_budget_status?: TokenBudgetStatus | null;
+  callable_as_tool?: boolean;
 }
 
 export interface WorkflowDetail {
@@ -311,7 +314,8 @@ export type UnifiedToolSource =
   | "bash"
   | "http"
   | { ts: { runtime: TsRuntime } }
-  | { mcp: { server: string } };
+  | { mcp: { server: string } }
+  | { workflow: string };
 
 export interface UnifiedToolInfo {
   name: string;

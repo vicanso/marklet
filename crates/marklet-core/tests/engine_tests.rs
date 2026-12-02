@@ -5999,3 +5999,410 @@ tools:
         "{diags:?}"
     );
 }
+
+#[tokio::test]
+async fn llm_workflows_callable_tool_execution_trace_and_token_rollup() {
+    use marklet_core::config::models::builtin_mock_model;
+    use marklet_core::config::workflow::{
+        collect_workspace_workflow_names, collect_workspace_workflows, parse_workflow_markdown,
+        validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
+    };
+
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let ws_dir = ws.path().to_path_buf();
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(ws_dir.join("config/tools.yaml"), "tools: []\n").unwrap();
+    std::fs::write(
+        ws_dir.join("config/models.yaml"),
+        "default: mock-smart\nmodels:\n  mock-smart:\n    provider: mock\n    model_id: mock-smart\n",
+    )
+    .unwrap();
+
+    let helper_md = r#"---
+name: helper
+description: Answer structured helper lookup
+input_schema:
+  type: object
+  properties:
+    topic: { type: string }
+  required: ["topic"]
+output_schema:
+  type: object
+  properties:
+    summary: { type: string }
+  required: ["summary"]
+steps:
+  - id: solve
+    type: llm
+    output_schema:
+      type: object
+      properties:
+        summary: { type: string }
+      required: ["summary"]
+    terminal: true
+---
+
+## solve
+Research topic: {{input.topic}}
+"#;
+    std::fs::write(ws_dir.join("workflows/helper.md"), helper_md).unwrap();
+
+    let caller_md = r#"---
+name: caller
+description: Caller workflow invoking helper as tool
+token_budget:
+  max_tokens: 50000
+  window: "1h"
+steps:
+  - id: ask
+    type: llm
+    workflows: ["helper"]
+    terminal: true
+---
+
+## ask
+Look up topic {{input.topic}} using the helper workflow.
+"#;
+    std::fs::write(ws_dir.join("workflows/caller.md"), caller_md).unwrap();
+
+    let wf_dir = ws_dir.join("workflows");
+    let avail_wfs = collect_workspace_workflow_names(&wf_dir);
+    let contracts = collect_workspace_workflows(&wf_dir);
+    let caller_wf = parse_workflow_markdown(caller_md).unwrap();
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let reg_models: HashSet<String> = models.keys().cloned().collect();
+    let diags = validate_workflow_with_options(
+        &caller_wf,
+        &WorkflowValidationOptions {
+            registered_models: Some(&reg_models),
+            default_model: Some("mock-smart"),
+            available_workflows: Some(&avail_wfs),
+            workflow_contracts: Some(&contracts),
+            workspace_dir: Some(&ws_dir),
+            ..Default::default()
+        },
+    );
+    assert!(
+        diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
+        "{diags:?}"
+    );
+
+    let store = Arc::new(TursoStore::open(&home.path().join("db.sqlite")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "wf_tool_ws".to_string(),
+        name: "wf_tool_ws".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let (tx, _rx) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+
+    let mut run_models = models;
+    run_models.insert("mock-smart".to_string(), builtin_mock_model());
+
+    let parent_run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_wf_caller".to_string(),
+        session_id: "sess_wf_caller".to_string(),
+        workspace: ws_rec,
+        workflow: caller_wf,
+        input: json!({ "topic": "architecture" }),
+        source: "test".to_string(),
+        models: run_models,
+        default_model: Some("mock-smart".to_string()),
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx: tx,
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(parent_run.status, RunStatus::Completed, "{parent_run:?}");
+    let detail = store.get_run_detail(&parent_run.trace_id).await.unwrap().unwrap();
+    assert_eq!(detail.steps.len(), 1);
+    let tool_calls = &detail.steps[0].tool_calls;
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(tool_calls[0].tool_name, "wf.helper");
+    assert_eq!(tool_calls[0].status, "ok", "{tool_calls:?}");
+    let child_tid = tool_calls[0]
+        .child_trace_id
+        .clone()
+        .expect("ToolCallTrace.child_trace_id must be set");
+
+    let child_detail = store.get_run_detail(&child_tid).await.unwrap().unwrap();
+    assert_eq!(
+        child_detail.run.parent_trace_id.as_deref(),
+        Some(parent_run.trace_id.as_str())
+    );
+    assert_eq!(child_detail.run.workflow_name, "helper");
+    assert!(child_detail.run.total_tokens.total_tokens > 0);
+    assert!(
+        parent_run.total_tokens.total_tokens
+            >= detail.steps[0].token_usage.total_tokens + child_detail.run.total_tokens.total_tokens,
+        "parent run tokens {} must include step {} + child {}",
+        parent_run.total_tokens.total_tokens,
+        detail.steps[0].token_usage.total_tokens,
+        child_detail.run.total_tokens.total_tokens
+    );
+}
+
+#[tokio::test]
+async fn llm_workflows_child_failure_recovery_and_rejection_abort() {
+    use marklet_core::config::models::builtin_mock_model;
+    use marklet_core::config::workflow::parse_workflow_markdown;
+
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let ws_dir = ws.path().to_path_buf();
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"
+tools:
+  - name: fail_tool
+    type: ts
+    description: Always fails
+    code: |
+      export default async function() { throw new Error("downstream boom"); }
+  - name: gated_ok
+    type: ts
+    description: Approval gated
+    require_approval: true
+    code: |
+      export default async function() { return { ok: true }; }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("config/models.yaml"),
+        "default: mock-smart\nmodels:\n  mock-smart:\n    provider: mock\n    model_id: mock-smart\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/failing_helper.md"),
+        r#"---
+name: failing_helper
+description: Fails during execution
+input_schema: { type: object, properties: {}, additionalProperties: true }
+output_schema: { type: object, properties: { ok: { type: boolean } }, required: ["ok"] }
+steps:
+  - id: boom
+    type: tool
+    tool: fail_tool
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/gated_helper.md"),
+        r#"---
+name: gated_helper
+description: Approval gated helper
+input_schema: { type: object, properties: {}, additionalProperties: true }
+output_schema: { type: object, properties: { ok: { type: boolean } }, required: ["ok"] }
+steps:
+  - id: gate
+    type: tool
+    tool: gated_ok
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let caller_fail_md = r#"---
+name: caller_fail
+steps:
+  - id: ask
+    type: llm
+    workflows: ["failing_helper"]
+    terminal: true
+---
+
+## ask
+Try failing_helper and recover cleanly.
+"#;
+    let caller_fail_wf = parse_workflow_markdown(caller_fail_md).unwrap();
+
+    let caller_gate_wf = parse_workflow_markdown(
+        r#"---
+name: caller_gate
+steps:
+  - id: ask
+    type: llm
+    workflows: ["gated_helper"]
+    terminal: true
+---
+
+## ask
+Run gated_helper.
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("db.sqlite")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "wf_tool_fail_ws".to_string(),
+        name: "wf_tool_fail_ws".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let mut run_models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    run_models.insert("mock-smart".to_string(), builtin_mock_model());
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let (tx, mut rx) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+
+    // 1. Failing helper feeds ERROR: back to LLM and parent completes
+    let res1 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_wf_fail_recover".to_string(),
+        session_id: "sess_wf_fail_recover".to_string(),
+        workspace: ws_rec.clone(),
+        workflow: caller_fail_wf,
+        input: json!({}),
+        source: "test".to_string(),
+        models: run_models.clone(),
+        default_model: Some("mock-smart".to_string()),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: tx.clone(),
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(res1.status, RunStatus::Completed, "{res1:?}");
+    let out1 = res1.final_output.unwrap_or_default();
+    assert!(out1.contains("ERROR:"), "expected recovery output with ERROR:, got: {out1}");
+
+    // 2. Rejected child approval aborts parent LLM step as Rejected
+    let broker_c = broker.clone();
+    tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            if let RunEvent::ApprovalRequested { approval } = ev {
+                let _ = broker_c
+                    .decide(
+                        &approval.approval_id,
+                        ApprovalDecision {
+                            approved: false,
+                            reason: Some("denied inside child".to_string()),
+                            decided_by: "tester".to_string(),
+                        },
+                    )
+                    .await;
+                break;
+            }
+        }
+    });
+
+    let res2 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_wf_gate_reject".to_string(),
+        session_id: "sess_wf_gate_reject".to_string(),
+        workspace: ws_rec,
+        workflow: caller_gate_wf,
+        input: json!({}),
+        source: "test".to_string(),
+        models: run_models,
+        default_model: Some("mock-smart".to_string()),
+        registry,
+        resolver,
+        redactor,
+        store,
+        approval_broker: broker,
+        events_tx: tx,
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(res2.status, RunStatus::Rejected, "{res2:?}");
+}
+
+#[test]
+fn llm_workflows_static_validation_diagnostics() {
+    use std::collections::HashMap;
+    use marklet_core::config::workflow::{
+        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
+        WorkflowValidationOptions,
+    };
+
+    let uncallable = parse_workflow_markdown(
+        "---\nname: uncallable\ndescription: Missing schemas\n---\n\nhi\n",
+    )
+    .unwrap();
+    let mut contracts = HashMap::new();
+    contracts.insert("uncallable".to_string(), uncallable);
+    let avail: HashSet<String> = ["uncallable".to_string()].into_iter().collect();
+    let models: HashSet<String> = ["mock-smart".to_string()].into_iter().collect();
+
+    let caller = parse_workflow_markdown(
+        r#"---
+name: caller
+model: mock-smart
+steps:
+  - id: ask
+    type: llm
+    workflows: ["uncallable", "missing_wf"]
+  - id: bad_ctrl
+    type: end
+    workflows: ["uncallable"]
+---
+
+## ask
+Use tools.
+"#,
+    )
+    .unwrap();
+
+    let diags = validate_workflow_with_options(
+        &caller,
+        &WorkflowValidationOptions {
+            registered_models: Some(&models),
+            available_workflows: Some(&avail),
+            workflow_contracts: Some(&contracts),
+            ..Default::default()
+        },
+    );
+    let has = |code: &str| {
+        diags
+            .iter()
+            .any(|d| d.code == code && d.severity == DiagnosticSeverity::Error)
+    };
+    assert!(has("NOT_CALLABLE_WORKFLOW"), "{diags:?}");
+    assert!(has("UNKNOWN_WORKFLOW"), "{diags:?}");
+    assert!(has("STEP_FIELD_NOT_ALLOWED"), "{diags:?}");
+}
