@@ -1,6 +1,6 @@
 import { type JSX, signal, Text, View } from "nsh";
 import { L, localizeActor } from "../lib/i18n";
-import { runStatusBadgeVariant, runStatusIndicator, runStatusLabel } from "../lib/statusFormat";
+import { formatJsonPretty, hasEditedArgsDiff, runStatusBadgeVariant, runStatusIndicator, runStatusLabel } from "../lib/statusFormat";
 import { formatDuration } from "../lib/time";
 import { formatTokenCount } from "../lib/workflowI18n";
 import type { ApprovalRequestRecord, RunDetail } from "../store/types";
@@ -19,6 +19,7 @@ import {
   fill,
   Icon,
   Indicator,
+  JsonDiffBlock,
   MarkdownView,
   SectionLabel,
 } from "../ui";
@@ -57,14 +58,6 @@ export function computeEffectiveRunMetrics(detail: RunDetail): {
   }
 
   return { latencyMs, totalTokens };
-}
-
-function formatApprovalArgs(args: unknown): string {
-  try {
-    return JSON.stringify(args, null, 2);
-  } catch {
-    return String(args);
-  }
 }
 
 /** Compact 1-line expandable summary for already-resolved tool approval requests. */
@@ -106,7 +99,16 @@ export function ResolvedApprovalSummary(props: { approval: ApprovalRequestRecord
             <Text style={{ fontSize: 12.5, color: colors.faint }}>
               {`${props.approval.workflow_name} · ${L(`step ${props.approval.step_id}`, `步骤 ${props.approval.step_id}`)}`}
             </Text>
-            <CodeBlock text={formatApprovalArgs(props.approval.arguments)} />
+            <If
+              when={hasEditedArgsDiff(props.approval.arguments, props.approval.edited_args)}
+              else={<CodeBlock text={formatJsonPretty(props.approval.arguments)} />}
+            >
+              <JsonDiffBlock
+                oldValue={formatJsonPretty(props.approval.arguments)}
+                newValue={formatJsonPretty(props.approval.edited_args)}
+                language="json"
+              />
+            </If>
           </View>
         }
       >

@@ -1,6 +1,7 @@
 import { colorScheme, keymap, Scroll, signal, Text, View, type JSX, type Signal } from "nsh";
 import { isAvailable as hasWindow, titleBar } from "nsh/desktop";
 import { getLangPref, L, setLangPref, toggleTheme } from "../lib/i18n";
+import { runStatusIndicator } from "../lib/statusFormat";
 import {
   getQuickRunPresets,
   getRecentRunsLimit,
@@ -39,7 +40,7 @@ import {
   setSidebarOpen,
   startWorkflowRun,
 } from "../store/appStore";
-import type { RunStatus, SessionSummary } from "../store/types";
+import type { SessionSummary } from "../store/types";
 import {
   alpha,
   cardEdge,
@@ -53,7 +54,6 @@ import {
   Icon,
   IconButton,
   Indicator,
-  type IndicatorStatus,
   Kbd,
   MenuRow,
   MenuSep,
@@ -66,24 +66,6 @@ import {
 import { QuickRunPresetDialog } from "./QuickRunPresetDialog";
 
 const SIDEBAR_INSET = 8;
-
-function statusToIndicator(status: RunStatus): IndicatorStatus {
-  switch (status) {
-    case "running":
-      return "running";
-    case "waiting_approval":
-    case "waiting_input":
-      return "waiting";
-    case "completed":
-      return "done";
-    case "failed":
-    case "rejected":
-      return "error";
-    case "cancelled":
-    default:
-      return "idle";
-  }
-}
 
 function SideHeading(props: {
   title: string;
@@ -704,7 +686,7 @@ export function Sidebar() {
                     title={`${sess().workflow_name} · ${sess().input_preview || sess().session_id}`}
                   >
                     <>
-                      <Indicator status={statusToIndicator(sess().status)} />
+                      <Indicator status={runStatusIndicator(sess().status)} />
                       <Text style={rowText(true)}>
                         {sess().input_preview
                           ? `${sess().workflow_name} · ${sess().input_preview}`

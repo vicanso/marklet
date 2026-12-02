@@ -1,5 +1,6 @@
 import { effect, signal, Text, View } from "nsh";
 import { L } from "../lib/i18n";
+import { formatJsonPretty, hasEditedArgsDiff } from "../lib/statusFormat";
 import { decideApproval, getTools } from "../store/appStore";
 import type { ApprovalRequestRecord } from "../store/types";
 import {
@@ -13,6 +14,7 @@ import {
   corner,
   Icon,
   Input,
+  JsonDiffBlock,
   pushToast,
   Textarea,
 } from "../ui";
@@ -113,11 +115,19 @@ export function ApprovalCard(props: ApprovalCardProps) {
     }
   };
 
-  const argsJson = () => {
+  const argsJson = () => formatJsonPretty(props.approval.arguments);
+
+  const liveDraftJson = (): string | null => {
+    const fields = schemaFields();
+    if (fields.length > 0) {
+      return formatJsonPretty(buildPayloadFromSchemaValues(fields, editFormValues()));
+    }
     try {
-      return JSON.stringify(props.approval.arguments, null, 2);
+      const parsed = JSON.parse(editRawJson());
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      return formatJsonPretty(parsed);
     } catch {
-      return String(props.approval.arguments);
+      return null;
     }
   };
 
@@ -178,7 +188,19 @@ export function ApprovalCard(props: ApprovalCardProps) {
 
         <If
           when={isPending() && editingArgs()}
-          else={<CodeBlock text={argsJson()} />}
+          else={
+            <If
+              when={!isPending() && hasEditedArgsDiff(props.approval.arguments, props.approval.edited_args)}
+              else={<CodeBlock text={argsJson()} />}
+            >
+              <JsonDiffBlock
+                testID="approval-edited-diff"
+                oldValue={argsJson()}
+                newValue={formatJsonPretty(props.approval.edited_args)}
+                language="json"
+              />
+            </If>
+          }
         >
           <View style={{ gap: 8 }}>
             <If
@@ -202,6 +224,14 @@ export function ApprovalCard(props: ApprovalCardProps) {
                 onChange={(next) => editFormValues.set(next)}
                 testIdPrefix={`approval-arg-${props.approval.approval_id}`}
                 resetKey={props.approval.approval_id}
+              />
+            </If>
+            <If when={Boolean(liveDraftJson() && liveDraftJson() !== argsJson())}>
+              <JsonDiffBlock
+                testID="approval-edit-preview-diff"
+                oldValue={argsJson()}
+                newValue={liveDraftJson()!}
+                maxHeight={150}
               />
             </If>
             <If when={Boolean(editError())}>

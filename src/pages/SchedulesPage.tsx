@@ -1,9 +1,17 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { List, Scroll, signal, Text, View } from "nsh";
 import { ScheduleEditorDialog } from "../components/ScheduleEditorDialog";
 import { ServiceEditorDialog } from "../components/ServiceEditorDialog";
 import { TokenBudgetAlertBanner, TokenBudgetBadge } from "../components/TokenBudgetView";
 import { L } from "../lib/i18n";
 import { getEditorFontSize } from "../lib/preferences";
+import {
+  runStatusBadgeVariant,
+  runStatusIndicator,
+  runStatusLabel,
+  serviceBadgeVariant,
+  serviceIndicatorStatus,
+  serviceStateLabel,
+} from "../lib/statusFormat";
 import { formatUpcoming, since } from "../lib/time";
 import {
   deleteManagedService,
@@ -30,24 +38,21 @@ import {
 import type {
   ManagedServiceConfig,
   ManagedServiceStatus,
-  RunStatus,
   ScheduleStatusItem,
   ServiceRestartPolicy,
-  ServiceRunState,
 } from "../store/types";
 import {
   alpha,
   Badge,
-  type BadgeVariant,
   Button,
   CodeBlock,
   CodeEditor,
   Column,
   colors,
   confirmDestructiveAction,
+  corner,
   IconButton,
   Indicator,
-  type IndicatorStatus,
   mono,
   PageBar,
   pushToast,
@@ -56,105 +61,6 @@ import {
   SettingsItem,
   Switch,
 } from "../ui";
-
-function statusToIndicator(status?: RunStatus | null): IndicatorStatus {
-  switch (status) {
-    case "running":
-      return "running";
-    case "waiting_approval":
-    case "waiting_input":
-      return "waiting";
-    case "completed":
-      return "done";
-    case "failed":
-    case "rejected":
-      return "error";
-    case "cancelled":
-    default:
-      return "idle";
-  }
-}
-
-function statusBadgeVariant(status?: RunStatus | null): BadgeVariant {
-  switch (status) {
-    case "completed":
-      return "info";
-    case "waiting_approval":
-    case "waiting_input":
-      return "warn";
-    case "failed":
-    case "rejected":
-      return "danger";
-    default:
-      return "neutral";
-  }
-}
-
-function statusLabel(status?: RunStatus | null): string {
-  switch (status) {
-    case "running":
-      return L("Running", "运行中");
-    case "waiting_approval":
-      return L("Waiting approval", "待审批");
-    case "waiting_input":
-      return L("Waiting input", "等待输入");
-    case "completed":
-      return L("Completed", "已完成");
-    case "failed":
-      return L("Failed", "已失败");
-    case "rejected":
-      return L("Rejected", "已拒绝");
-    case "cancelled":
-      return L("Cancelled", "已取消");
-    default:
-      return L("Pending", "未运行");
-  }
-}
-
-function serviceIndicatorStatus(state?: ServiceRunState): IndicatorStatus {
-  switch (state) {
-    case "running":
-      return "done";
-    case "starting":
-    case "stopping":
-      return "running";
-    case "crashed":
-      return "error";
-    case "stopped":
-    default:
-      return "idle";
-  }
-}
-
-function serviceBadgeVariant(state?: ServiceRunState): BadgeVariant {
-  switch (state) {
-    case "running":
-      return "info";
-    case "starting":
-    case "stopping":
-      return "warn";
-    case "crashed":
-      return "danger";
-    default:
-      return "neutral";
-  }
-}
-
-function serviceStateLabel(state?: ServiceRunState, pid?: number | null): string {
-  switch (state) {
-    case "running":
-      return pid ? L(`Running · PID ${pid}`, `运行中 · PID ${pid}`) : L("Running", "运行中");
-    case "starting":
-      return L("Starting", "启动中");
-    case "stopping":
-      return L("Stopping", "停止中");
-    case "crashed":
-      return L("Crashed", "异常退出");
-    case "stopped":
-    default:
-      return L("Stopped", "已停止");
-  }
-}
 
 function restartPolicyLabel(policy?: ServiceRestartPolicy): string {
   switch (policy) {
@@ -491,7 +397,7 @@ export function SchedulesPage() {
                       const isActive = () =>
                         curState() === "running" || curState() === "starting" || curState() === "stopping";
                       const logsOpen = () => Boolean(expandedServiceLogs()[svc().id]);
-                      const logsText = () => (st()?.recent_logs ?? []).join("\n");
+                      const recentLogs = () => st()?.recent_logs ?? [];
                       return (
                         <SettingsItem first={idx() === 0} testID={`service-row-${svc().id}`}>
                           <View style={{ gap: 10 }}>
@@ -656,9 +562,35 @@ export function SchedulesPage() {
                                     onPress={() => void refreshServices()}
                                   />
                                 </View>
-                                <CodeBlock
-                                  text={logsText() || L("No output captured yet.", "暂无输出日志。")}
-                                />
+                                <If
+                                  when={recentLogs().length > 0}
+                                  else={<CodeBlock text={L("No output captured yet.", "暂无输出日志。")} />}
+                                >
+                                  <View
+                                    style={{
+                                      borderRadius: corner.field,
+                                      borderCurve: "continuous",
+                                      backgroundColor: colors.inset,
+                                      paddingHorizontal: 12,
+                                      paddingVertical: 6,
+                                    }}
+                                  >
+                                    <List
+                                      each={recentLogs()}
+                                      keyExtractor={(_line, i) => String(i)}
+                                      initialScrollAtEnd
+                                      style={{
+                                        height: Math.min(200, Math.max(48, recentLogs().length * 20 + 12)),
+                                      }}
+                                    >
+                                      {(line) => (
+                                        <Text style={{ fontFamily: mono, fontSize: 12.5, lineHeight: 20, color: colors.code }}>
+                                          {line()}
+                                        </Text>
+                                      )}
+                                    </List>
+                                  </View>
+                                </If>
                               </View>
                             </If>
                           </View>
@@ -703,7 +635,7 @@ export function SchedulesPage() {
                                   ? "error"
                                   : sched().enabled
                                     ? sched().last_run_status
-                                      ? statusToIndicator(sched().last_run_status)
+                                      ? runStatusIndicator(sched().last_run_status)
                                       : "online"
                                     : "idle"
                               }
@@ -732,8 +664,8 @@ export function SchedulesPage() {
                                 <If when={Boolean(sched().last_run_status)}>
                                   <Badge
                                     size="sm"
-                                    variant={statusBadgeVariant(sched().last_run_status)}
-                                    label={statusLabel(sched().last_run_status)}
+                                    variant={runStatusBadgeVariant(sched().last_run_status, { completedAsInfo: true })}
+                                    label={runStatusLabel(sched().last_run_status, { en: "Pending", zh: "未运行" })}
                                   />
                                 </If>
                                 <TokenBudgetBadge status={budget()} size="sm" />

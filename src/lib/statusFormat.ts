@@ -134,3 +134,19 @@ export function formatMoney(amount: number, currency: PricingCurrency): string {
   if (amount < 0.01) return `${sym}${amount.toFixed(4)}`;
   return `${sym}${amount.toFixed(2)}`;
 }
+
+export function formatJsonPretty(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+export function hasEditedArgsDiff(
+  original: unknown,
+  edited: unknown | null | undefined,
+): boolean {
+  if (edited == null) return false;
+  return formatJsonPretty(original) !== formatJsonPretty(edited);
+}

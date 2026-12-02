@@ -17,9 +17,12 @@ import {
   Input,
   ModalDialog,
   mono,
+  NumberField,
   Segmented,
   SelectField,
   Textarea,
+  ToggleChip,
+  ToggleChipGroup,
 } from "../ui";
 
 interface ModelPreset {
@@ -176,12 +179,12 @@ export function ModelEditorDialog(props: {
   const apiKeyRef = signal("");
   const secretValue = signal("");
   const structuredOutput = signal<string | null>("auto");
-  const temperature = signal("");
+  const temperature = signal<number | null>(null);
   const headersText = signal("");
   const pricingCurrency = signal<PricingCurrency>("USD");
-  const inputPrice = signal("");
-  const outputPrice = signal("");
-  const cachedInputPrice = signal("");
+  const inputPrice = signal<number | null>(null);
+  const outputPrice = signal<number | null>(null);
+  const cachedInputPrice = signal<number | null>(null);
   const showPricing = signal(false);
   const showAdvanced = signal(false);
 
@@ -203,26 +206,26 @@ export function ModelEditorDialog(props: {
       apiKeyRef.set(init.api_key ?? "");
       structuredOutput.set(init.structured_output || "auto");
       temperature.set(
-        init.temperature !== undefined && init.temperature !== null ? String(init.temperature) : "",
+        typeof init.temperature === "number" && Number.isFinite(init.temperature) ? init.temperature : null,
       );
       const formattedHeaders = formatKeyValueLines(init.headers, ":");
       headersText.set(formattedHeaders);
       showAdvanced.set(formattedHeaders.length > 0);
       if (init.pricing) {
         pricingCurrency.set(init.pricing.currency ?? "USD");
-        inputPrice.set(String(init.pricing.input_per_1m ?? ""));
-        outputPrice.set(String(init.pricing.output_per_1m ?? ""));
+        inputPrice.set(init.pricing.input_per_1m ?? null);
+        outputPrice.set(init.pricing.output_per_1m ?? null);
         cachedInputPrice.set(
           init.pricing.cached_input_per_1m !== undefined && init.pricing.cached_input_per_1m !== null
-            ? String(init.pricing.cached_input_per_1m)
-            : "",
+            ? init.pricing.cached_input_per_1m
+            : null,
         );
         showPricing.set(true);
       } else {
         pricingCurrency.set("USD");
-        inputPrice.set("");
-        outputPrice.set("");
-        cachedInputPrice.set("");
+        inputPrice.set(null);
+        outputPrice.set(null);
+        cachedInputPrice.set(null);
         showPricing.set(false);
       }
     } else {
@@ -234,12 +237,12 @@ export function ModelEditorDialog(props: {
       modelId.set("gpt-4o-mini");
       apiKeyRef.set("${OPENAI_API_KEY}");
       structuredOutput.set("auto");
-      temperature.set("");
+      temperature.set(null);
       headersText.set("");
       pricingCurrency.set("USD");
-      inputPrice.set("0.15");
-      outputPrice.set("0.6");
-      cachedInputPrice.set("0.075");
+      inputPrice.set(0.15);
+      outputPrice.set(0.6);
+      cachedInputPrice.set(0.075);
       showPricing.set(false);
       showAdvanced.set(false);
     }
@@ -271,17 +274,17 @@ export function ModelEditorDialog(props: {
     structuredOutput.set(preset.structured_output);
     if (preset.pricing) {
       pricingCurrency.set(preset.pricing.currency);
-      inputPrice.set(String(preset.pricing.input_per_1m));
-      outputPrice.set(String(preset.pricing.output_per_1m));
+      inputPrice.set(preset.pricing.input_per_1m);
+      outputPrice.set(preset.pricing.output_per_1m);
       cachedInputPrice.set(
         preset.pricing.cached_input_per_1m !== undefined && preset.pricing.cached_input_per_1m !== null
-          ? String(preset.pricing.cached_input_per_1m)
-          : "",
+          ? preset.pricing.cached_input_per_1m
+          : null,
       );
     } else {
-      inputPrice.set("");
-      outputPrice.set("");
-      cachedInputPrice.set("");
+      inputPrice.set(null);
+      outputPrice.set(null);
+      cachedInputPrice.set(null);
     }
     if (!props.initial) {
       const existing = new Set(getModels().map((m) => m.name));
@@ -335,27 +338,22 @@ export function ModelEditorDialog(props: {
       return;
     }
 
-    let parsedTemp: number | null = null;
-    const rawTemp = temperature().trim();
-    if (rawTemp) {
-      const n = Number.parseFloat(rawTemp);
-      if (!Number.isFinite(n) || n < 0 || n > 2) {
-        errorMsg.set(
-          mL("Temperature must be a number between 0.0 and 2.0.", "温度参数必须在 0.0 到 2.0 之间。"),
-        );
-        return;
-      }
-      parsedTemp = n;
+    const parsedTemp = temperature();
+    if (parsedTemp !== null && (!Number.isFinite(parsedTemp) || parsedTemp < 0 || parsedTemp > 2)) {
+      errorMsg.set(
+        mL("Temperature must be a number between 0.0 and 2.0.", "温度参数必须在 0.0 到 2.0 之间。"),
+      );
+      return;
     }
 
     let parsedPricing: ModelPricing | null = null;
-    const rawIn = inputPrice().trim();
-    const rawOut = outputPrice().trim();
-    const rawCached = cachedInputPrice().trim();
-    if (rawIn || rawOut || rawCached) {
-      const pin = rawIn ? Number.parseFloat(rawIn) : 0;
-      const pout = rawOut ? Number.parseFloat(rawOut) : 0;
-      const pcached = rawCached ? Number.parseFloat(rawCached) : null;
+    const rawIn = inputPrice();
+    const rawOut = outputPrice();
+    const rawCached = cachedInputPrice();
+    if (rawIn !== null || rawOut !== null || rawCached !== null) {
+      const pin = rawIn ?? 0;
+      const pout = rawOut ?? 0;
+      const pcached = rawCached ?? null;
       if (
         !Number.isFinite(pin) ||
         pin < 0 ||
@@ -446,20 +444,20 @@ export function ModelEditorDialog(props: {
                 <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.muted }}>
                   {mL("Quick Presets", "快捷预设")}
                 </Text>
-                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <ToggleChipGroup>
                   <Each of={MODEL_PRESETS} key={(p) => p.id}>
                     {(preset) => (
-                      <Button
-                        size="sm"
-                        variant={activePreset() === preset().id ? "secondary" : "outline"}
-                        checked={activePreset() === preset().id}
+                      <ToggleChip
+                        showCheck
+                        tone="accent"
+                        pressed={activePreset() === preset().id}
                         label={presetButtonLabel(preset())}
                         testID={`model-preset-${preset().id}`}
-                        onPress={() => applyPreset(preset())}
+                        onChange={() => applyPreset(preset())}
                       />
                     )}
                   </Each>
-                </View>
+                </ToggleChipGroup>
               </View>
             </If>
 
@@ -684,9 +682,13 @@ export function ModelEditorDialog(props: {
                   label={mL("Default Temperature (optional)", "默认温度（可选）")}
                   description={mL("0.0 – 2.0, blank for provider default", "0.0 – 2.0，留空使用提供方默认值")}
                 >
-                  <Input
+                  <NumberField
+                    allowEmpty
                     testID="model-temperature-input"
                     value={temperature()}
+                    min={0}
+                    max={2}
+                    step={0.1}
                     placeholder={mL("Provider default", "提供方默认")}
                     onChange={(val) => temperature.set(val)}
                   />
@@ -749,9 +751,12 @@ export function ModelEditorDialog(props: {
                       <View style={{ flexDirection: "row", gap: 10 }}>
                         <View style={{ flex: 1 }}>
                           <Field label={mL("Input / 1M", "输入 / 1M")}>
-                            <Input
+                            <NumberField
+                              allowEmpty
                               testID="model-price-in-input"
                               value={inputPrice()}
+                              min={0}
+                              step={0.01}
                               placeholder="0.15"
                               onChange={(val) => inputPrice.set(val)}
                             />
@@ -759,9 +764,12 @@ export function ModelEditorDialog(props: {
                         </View>
                         <View style={{ flex: 1 }}>
                           <Field label={mL("Output / 1M", "输出 / 1M")}>
-                            <Input
+                            <NumberField
+                              allowEmpty
                               testID="model-price-out-input"
                               value={outputPrice()}
+                              min={0}
+                              step={0.01}
                               placeholder="0.60"
                               onChange={(val) => outputPrice.set(val)}
                             />
@@ -769,9 +777,12 @@ export function ModelEditorDialog(props: {
                         </View>
                         <View style={{ flex: 1 }}>
                           <Field label={mL("Cached In / 1M", "缓存命中 / 1M")}>
-                            <Input
+                            <NumberField
+                              allowEmpty
                               testID="model-price-cached-input"
                               value={cachedInputPrice()}
+                              min={0}
+                              step={0.01}
                               placeholder="0.075"
                               onChange={(val) => cachedInputPrice.set(val)}
                             />

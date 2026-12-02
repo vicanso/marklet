@@ -1,14 +1,15 @@
-import { Clipboard, Scroll, signal, Text, View } from "nsh";
+import { Clipboard, List, Scroll, signal, Text, View } from "nsh";
 import { OnboardingBanner } from "../components/OnboardingBanner";
+import { computeEffectiveRunMetrics, RunExecutionView } from "../components/RunExecutionView";
+import { L, localizeRunSource } from "../lib/i18n";
+import { getOnboardingDismissed, getUiDensity } from "../lib/preferences";
 import {
-  computeEffectiveRunMetrics,
-  RunExecutionView,
+  formatCompactTokens,
+  isTerminalRunStatus,
   runStatusBadgeVariant,
   runStatusIndicator,
   runStatusLabel,
-} from "../components/RunExecutionView";
-import { L, localizeRunSource } from "../lib/i18n";
-import { getOnboardingDismissed, getUiDensity } from "../lib/preferences";
+} from "../lib/statusFormat";
 import { dayLabel, formatDuration, since } from "../lib/time";
 import {
   cancelRun,
@@ -32,7 +33,7 @@ import {
   setWorkflowPaneTab,
   startWorkflowRun,
 } from "../store/appStore";
-import type { RunRecord, RunStatus, SaveTestCaseResult, SessionSummary } from "../store/types";
+import type { RunRecord, SaveTestCaseResult, SessionSummary } from "../store/types";
 import {
   alpha,
   Badge,
@@ -56,6 +57,7 @@ import {
   SectionLabel,
   Segmented,
   Separator,
+  size,
   Switch,
   tints,
 } from "../ui";
@@ -83,13 +85,6 @@ const IGNORED_HEADLINE_KEYS = new Set([
   "timeout_ms",
   "cwd",
 ]);
-
-function formatCompactTokens(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return "0";
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 10_000) return `${(n / 1000).toFixed(1)}K`;
-  return n.toLocaleString("en-US");
-}
 
 function runHeadline(run: RunRecord): string {
   const input = run.input_json;
@@ -130,14 +125,9 @@ function inputEntries(inputJson: unknown): [string, string][] {
   ]);
 }
 
-function isTerminalRunStatus(status: RunStatus): boolean {
-  return (
-    status === "completed" ||
-    status === "failed" ||
-    status === "rejected" ||
-    status === "cancelled"
-  );
-}
+type SessionListEntry =
+  | { key: string; kind: "day"; day: string; firstGroup: boolean }
+  | { key: string; kind: "session"; session: SessionSummary };
 
 export function SessionsPage() {
   const rerunning = signal(false);
@@ -147,7 +137,7 @@ export function SessionsPage() {
 
   const compact = () => getUiDensity() === "compact";
 
-  const groupedByDay = () => {
+  const sessionEntries = (): SessionListEntry[] => {
     const groups: { day: string; items: SessionSummary[] }[] = [];
     const byDay = new Map<string, SessionSummary[]>();
     for (const s of getSessions()) {
@@ -160,7 +150,14 @@ export function SessionsPage() {
       }
       bucket.push(s);
     }
-    return groups;
+    const flat: SessionListEntry[] = [];
+    groups.forEach((g, idx) => {
+      flat.push({ key: `day:${g.day}`, kind: "day", day: g.day, firstGroup: idx === 0 });
+      for (const s of g.items) {
+        flat.push({ key: `sess:${s.session_id}`, kind: "session", session: s });
+      }
+    });
+    return flat;
   };
 
   const detail = () => getSelectedDetail();
@@ -283,152 +280,194 @@ export function SessionsPage() {
               </>
             </PageBar>
 
-            <Scroll style={{ flex: 1 }}>
-              <Column gap={compact() ? 16 : 24}>
+            <List
+              each={sessionEntries()}
+              keyExtractor={(entry) => entry.key}
+              style={{ flex: 1 }}
+              header={
                 <View
-                  testID="sessions-secondary-filters"
                   style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    flexWrap: "wrap",
-                    gap: 12,
+                    width: "100%",
+                    maxWidth: size.column,
+                    alignSelf: "center",
+                    paddingHorizontal: 32,
+                    paddingTop: 24,
+                    paddingBottom: compact() ? 16 : 24,
                   }}
                 >
-                  <Segmented
-                    size="small"
-                    value={getSessionSourceFilter() as "all" | "manual" | "schedule"}
-                    options={[
-                      { value: "all", label: L("All sources", "全部来源"), testID: "sessions-source-all" },
-                      { value: "manual", label: L("Manual", "手动"), testID: "sessions-source-manual" },
-                      { value: "schedule", label: L("Scheduled", "定时"), testID: "sessions-source-schedule" },
-                    ]}
-                    onChange={(src) => void setSessionFilters({ source: src })}
-                  />
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    <Text style={{ fontSize: 12.5, color: colors.muted }}>
-                      {L("Hide empty ticks", "过滤空巡检")}
-                    </Text>
-                    <Switch
-                      testID="sessions-hide-empty-switch"
-                      label={L("Hide empty scheduled runs", "过滤 0 Token 空巡检记录")}
-                      checked={getSessionHideEmpty()}
-                      onChange={(checked) => void setSessionFilters({ hideEmpty: checked })}
+                  <View
+                    testID="sessions-secondary-filters"
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: 12,
+                    }}
+                  >
+                    <Segmented
+                      size="small"
+                      value={getSessionSourceFilter() as "all" | "manual" | "schedule"}
+                      options={[
+                        { value: "all", label: L("All sources", "全部来源"), testID: "sessions-source-all" },
+                        { value: "manual", label: L("Manual", "手动"), testID: "sessions-source-manual" },
+                        { value: "schedule", label: L("Scheduled", "定时"), testID: "sessions-source-schedule" },
+                      ]}
+                      onChange={(src) => void setSessionFilters({ source: src })}
                     />
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                      <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                        {L("Hide empty ticks", "过滤空巡检")}
+                      </Text>
+                      <Switch
+                        testID="sessions-hide-empty-switch"
+                        label={L("Hide empty scheduled runs", "过滤 0 Token 空巡检记录")}
+                        checked={getSessionHideEmpty()}
+                        onChange={(checked) => void setSessionFilters({ hideEmpty: checked })}
+                      />
+                    </View>
                   </View>
                 </View>
-
-                <If
-                  when={getSessions().length > 0}
-                  else={
-                    <If
-                      when={showOnboarding()}
-                      else={
-                        <Empty
-                          icon="activity"
-                          title={L("No runs yet", "暂无运行记录")}
-                          description={L(
-                            "Runs started from Marklet, the CLI or the HTTP API show up here.",
-                            "从 Marklet 界面、CLI 或 HTTP API 发起的运行都会显示在这里。",
-                          )}
-                          action={
-                            <Button
-                              variant="secondary"
-                              icon="plus"
-                              label={L("Run a workflow", "运行工作流")}
-                              onPress={() => setNewRunModalOpen(true)}
-                            />
-                          }
-                        />
-                      }
-                    >
-                      <OnboardingBanner />
-                    </If>
-                  }
+              }
+              footer={<View style={{ height: 48 }} />}
+              empty={
+                <View
+                  style={{
+                    width: "100%",
+                    maxWidth: size.column,
+                    alignSelf: "center",
+                    paddingHorizontal: 32,
+                    paddingBottom: 48,
+                  }}
                 >
-                  <View style={{ gap: compact() ? 16 : 24 }}>
-                    <Each of={groupedByDay()} key={(g) => g.day}>
-                      {(group) => (
-                        <View style={{ gap: 2 }}>
-                          <SectionLabel title={group().day} />
-                          <Each of={group().items} key={(s) => s.session_id}>
-                            {(sess) => (
-                              <View
-                                role="button"
-                                testID={`session-row-${sess().session_id}`}
-                                accessibilityLabel={`${sess().workflow_name} ${runStatusLabel(sess().status)} ${sess().input_preview}`}
-                                onPress={() => void openRunDetail(sess().latest_trace_id)}
-                                hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-                                activeStyle={{ transform: [{ scale: press.row }] }}
+                  <If
+                    when={showOnboarding()}
+                    else={
+                      <Empty
+                        icon="activity"
+                        title={L("No runs yet", "暂无运行记录")}
+                        description={L(
+                          "Runs started from Marklet, the CLI or the HTTP API show up here.",
+                          "从 Marklet 界面、CLI 或 HTTP API 发起的运行都会显示在这里。",
+                        )}
+                        action={
+                          <Button
+                            variant="secondary"
+                            icon="plus"
+                            label={L("Run a workflow", "运行工作流")}
+                            onPress={() => setNewRunModalOpen(true)}
+                          />
+                        }
+                      />
+                    }
+                  >
+                    <OnboardingBanner />
+                  </If>
+                </View>
+              }
+            >
+              {(entry) => {
+                const dayItem = () => (entry().kind === "day" ? (entry() as Extract<SessionListEntry, { kind: "day" }>) : null);
+                const sess = () =>
+                  entry().kind === "session"
+                    ? (entry() as Extract<SessionListEntry, { kind: "session" }>).session
+                    : null;
+                return (
+                  <View
+                    style={{
+                      width: "100%",
+                      maxWidth: size.column,
+                      alignSelf: "center",
+                      paddingHorizontal: 32,
+                    }}
+                  >
+                    <If
+                      when={Boolean(dayItem())}
+                      else={
+                        <View
+                          role="button"
+                          testID={sess() ? `session-row-${sess()!.session_id}` : undefined}
+                          accessibilityLabel={
+                            sess()
+                              ? `${sess()!.workflow_name} ${runStatusLabel(sess()!.status)} ${sess()!.input_preview}`
+                              : undefined
+                          }
+                          onPress={() => {
+                            const s = sess();
+                            if (s) void openRunDetail(s.latest_trace_id);
+                          }}
+                          hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
+                          activeStyle={{ transform: [{ scale: press.row }] }}
+                          style={{
+                            minHeight: compact() ? 40 : 52,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: compact() ? 10 : 12,
+                            paddingHorizontal: 12,
+                            paddingVertical: compact() ? 6 : 10,
+                            borderRadius: corner.item,
+                            borderCurve: "continuous",
+                            transitionProperty: "background-color, transform",
+                            transitionDuration: duration.settle,
+                            transitionTimingFunction: "ease-out",
+                          }}
+                        >
+                          <Indicator status={runStatusIndicator(sess()?.status)} />
+                          <View style={{ flex: 1, minWidth: 0, gap: compact() ? 1 : 2 }}>
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                              <Text
                                 style={{
-                                  minHeight: compact() ? 40 : 52,
-                                  flexDirection: "row",
-                                  alignItems: "center",
-                                  gap: compact() ? 10 : 12,
-                                  paddingHorizontal: 12,
-                                  paddingVertical: compact() ? 6 : 10,
-                                  borderRadius: corner.item,
-                                  borderCurve: "continuous",
-                                  transitionProperty: "background-color, transform",
-                                  transitionDuration: duration.settle,
-                                  transitionTimingFunction: "ease-out",
+                                  fontSize: compact() ? 13.5 : 14.5,
+                                  fontWeight: "500",
+                                  color: colors.text,
+                                  numberOfLines: 1,
                                 }}
                               >
-                                <Indicator status={runStatusIndicator(sess().status)} />
-                                <View style={{ flex: 1, minWidth: 0, gap: compact() ? 1 : 2 }}>
-                                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                                    <Text
-                                      style={{
-                                        fontSize: compact() ? 13.5 : 14.5,
-                                        fontWeight: "500",
-                                        color: colors.text,
-                                        numberOfLines: 1,
-                                      }}
-                                    >
-                                      {sess().workflow_name}
-                                    </Text>
-                                    <Badge
-                                      size="sm"
-                                      variant={runStatusBadgeVariant(sess().status)}
-                                      label={runStatusLabel(sess().status)}
-                                    />
-                                  </View>
-                                  <Text style={{ fontSize: compact() ? 12.5 : 13, color: colors.muted, numberOfLines: 1 }}>
-                                    {sess().input_preview || sess().output_preview || sess().session_id}
-                                  </Text>
-                                </View>
-                                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                                  <If when={(sess().total_tokens?.total_tokens ?? 0) > 0}>
-                                    <Badge
-                                      size="sm"
-                                      variant="neutral"
-                                      label={`${formatCompactTokens(sess().total_tokens.total_tokens)} tok`}
-                                    />
-                                  </If>
-                                  <Badge
-                                    size="sm"
-                                    variant="neutral"
-                                    label={sess().origin?.kind || localizeRunSource(sess().source)}
-                                  />
-                                  <If when={sess().run_count > 1}>
-                                    <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                                      {L(`${sess().run_count} runs`, `${sess().run_count} 次`)}
-                                    </Text>
-                                  </If>
-                                  <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                                    {since(sess().updated_at)}
-                                  </Text>
-                                </View>
-                              </View>
-                            )}
-                          </Each>
+                                {sess()?.workflow_name ?? ""}
+                              </Text>
+                              <Badge
+                                size="sm"
+                                variant={runStatusBadgeVariant(sess()?.status)}
+                                label={runStatusLabel(sess()?.status)}
+                              />
+                            </View>
+                            <Text style={{ fontSize: compact() ? 12.5 : 13, color: colors.muted, numberOfLines: 1 }}>
+                              {sess()?.input_preview || sess()?.output_preview || sess()?.session_id || ""}
+                            </Text>
+                          </View>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                            <If when={(sess()?.total_tokens?.total_tokens ?? 0) > 0}>
+                              <Badge
+                                size="sm"
+                                variant="neutral"
+                                label={`${formatCompactTokens(sess()?.total_tokens?.total_tokens ?? 0)} tok`}
+                              />
+                            </If>
+                            <Badge
+                              size="sm"
+                              variant="neutral"
+                              label={sess() ? sess()!.origin?.kind || localizeRunSource(sess()!.source) : ""}
+                            />
+                            <If when={(sess()?.run_count ?? 0) > 1}>
+                              <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                                {L(`${sess()?.run_count ?? 0} runs`, `${sess()?.run_count ?? 0} 次`)}
+                              </Text>
+                            </If>
+                            <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                              {sess() ? since(sess()!.updated_at) : ""}
+                            </Text>
+                          </View>
                         </View>
-                      )}
-                    </Each>
+                      }
+                    >
+                      <View style={{ paddingTop: dayItem()?.firstGroup ? 0 : compact() ? 14 : 22 }}>
+                        <SectionLabel title={dayItem()?.day ?? ""} />
+                      </View>
+                    </If>
                   </View>
-                </If>
-              </Column>
-            </Scroll>
+                );
+              }}
+            </List>
           </>
         }
       >
