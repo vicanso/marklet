@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::schedule::{parse_schedule, NormalizedSchedule, WorkflowScheduleInput};
-use super::template::extract_input_fields_from_str;
+use super::template::{
+    expand_prompt_partials, extract_input_fields_from_str, has_partial_syntax,
+};
 
 pub const END_TARGET_ID: &str = "__end__";
 pub const BRANCH_EMPTY_CASE: &str = "__empty__";
@@ -661,6 +663,7 @@ pub struct WorkflowValidationOptions<'a> {
     pub configured_mcp_servers: Option<&'a HashSet<String>>,
     pub workflow_contracts: Option<&'a HashMap<String, ParsedWorkflow>>,
     pub tool_output_schemas: Option<&'a HashMap<String, Value>>,
+    pub workspace_dir: Option<&'a Path>,
 }
 
 /// Shared Case Map matcher (`branch`, `workflow`, `tool`) preserving `__empty__` / `__non_empty__` / `default` priority.
@@ -731,6 +734,7 @@ pub fn validate_workflow_with_context(
             configured_mcp_servers,
             workflow_contracts: None,
             tool_output_schemas: None,
+            workspace_dir: None,
         },
     )
 }
@@ -748,6 +752,7 @@ pub fn validate_workflow_with_options(
     let configured_mcp_servers = opts.configured_mcp_servers;
     let workflow_contracts = opts.workflow_contracts;
     let tool_output_schemas = opts.tool_output_schemas;
+    let workspace_dir = opts.workspace_dir;
     let mut diags = Vec::new();
 
     if wf.name.trim().is_empty() {
@@ -1648,15 +1653,16 @@ pub fn validate_workflow_with_options(
         }
     }
 
-    // Legacy sub-workflow output path & cross-workflow output field validation
+    // Legacy sub-workflow output path, cross-workflow/tool output field, partial includes, & context selectors
     let wf_out_field_re =
         Regex::new(r"\{\{\s*steps\.([A-Za-z0-9_.-]+)\.output\.([A-Za-z0-9_-]+)").expect("regex");
-    let mut scan_texts: Vec<(u32, String)> = Vec::new();
+    let ctx_sel_re = Regex::new(r"\{\{\s*context\.([A-Za-z0-9_.-]+)(\?)?\s*\}\}").expect("regex");
+    let mut yaml_scan_texts: Vec<(u32, String)> = Vec::new();
     for step in &wf.steps {
         let line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
         for v in step.args.values().chain(step.set_state.values()) {
             let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
-            scan_texts.push((line, s));
+            yaml_scan_texts.push((line, s));
         }
         for expr in [
             step.on.as_deref(),
@@ -1667,14 +1673,66 @@ pub fn validate_workflow_with_options(
         .into_iter()
         .flatten()
         {
-            scan_texts.push((line, expr.to_string()));
+            yaml_scan_texts.push((line, expr.to_string()));
         }
     }
+    let mut scan_texts: Vec<(u32, String)> = Vec::new();
+    for (line, text) in yaml_scan_texts {
+        if has_partial_syntax(&text) {
+            diags.push(diag(
+                line,
+                DiagnosticSeverity::Error,
+                "PARTIAL_NOT_ALLOWED_HERE",
+                "Prompt partial syntax `{{> ...}}` is only allowed in prompt sections",
+            ));
+        }
+        scan_texts.push((line, text));
+    }
     for section in wf.prompts.values() {
-        scan_texts.push((section.line, section.template.clone()));
+        if let Some(ws_dir) = workspace_dir {
+            match expand_prompt_partials(&section.template, ws_dir) {
+                Ok(expanded) => scan_texts.push((section.line, expanded)),
+                Err(err) => {
+                    diags.push(diag(
+                        section.line,
+                        DiagnosticSeverity::Error,
+                        err.code(),
+                        err.to_string(),
+                    ));
+                    scan_texts.push((section.line, section.template.clone()));
+                }
+            }
+        } else {
+            scan_texts.push((section.line, section.template.clone()));
+        }
     }
 
     for (line, text) in &scan_texts {
+        for caps in ctx_sel_re.captures_iter(text) {
+            let raw = &caps[1];
+            if step_index.contains_key(raw) {
+                continue;
+            }
+            if let Some(base) = raw.strip_suffix(".last") {
+                if !base.is_empty() && step_index.contains_key(base) {
+                    continue;
+                }
+                let missing_id = if base.is_empty() { raw } else { base };
+                diags.push(diag(
+                    *line,
+                    DiagnosticSeverity::Error,
+                    "UNKNOWN_CONTEXT_STEP",
+                    format!("Context selector references unknown step `{missing_id}`"),
+                ));
+            } else {
+                diags.push(diag(
+                    *line,
+                    DiagnosticSeverity::Error,
+                    "UNKNOWN_CONTEXT_STEP",
+                    format!("Context selector references unknown step `{raw}`"),
+                ));
+            }
+        }
         for caps in wf_out_field_re.captures_iter(text) {
             let ref_step_id = &caps[1];
             let ref_field = &caps[2];
@@ -1934,6 +1992,13 @@ fn collect_workflow_step_targets(step: &StepDefinition) -> Vec<&str> {
 }
 
 pub fn infer_input_fields(wf: &ParsedWorkflow) -> Vec<InferredInputField> {
+    infer_input_fields_with_workspace(wf, None)
+}
+
+pub fn infer_input_fields_with_workspace(
+    wf: &ParsedWorkflow,
+    workspace_dir: Option<&Path>,
+) -> Vec<InferredInputField> {
     if let Some(Value::Object(schema_obj)) = &wf.input_schema {
         let required_set: HashSet<String> = schema_obj
             .get("required")
@@ -2010,7 +2075,13 @@ pub fn infer_input_fields(wf: &ParsedWorkflow) -> Vec<InferredInputField> {
         }
     }
     for section in wf.prompts.values() {
-        names.extend(extract_input_fields_from_str(&section.template));
+        let text = if let Some(ws_dir) = workspace_dir {
+            expand_prompt_partials(&section.template, ws_dir)
+                .unwrap_or_else(|_| section.template.clone())
+        } else {
+            section.template.clone()
+        };
+        names.extend(extract_input_fields_from_str(&text));
     }
 
     let mut sorted: Vec<String> = names.into_iter().collect();

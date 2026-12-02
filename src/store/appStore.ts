@@ -67,6 +67,8 @@ const tools = signal<UnifiedToolInfo[]>([]);
 const mcpServers = signal<McpServerStatus[]>([]);
 const toolConfigs = signal<ToolConfig[]>([]);
 const mcpServerConfigs = signal<McpServerConfig[]>([]);
+const toolConfigFiles = signal<string[]>(["config/tools.yaml"]);
+const selectedToolsFile = signal<string>("config/tools.yaml");
 const toolsYamlDraft = signal<string>("");
 
 const models = signal<ModelConfig[]>([]);
@@ -132,6 +134,8 @@ export const getTools = () => tools();
 export const getMcpServers = () => mcpServers();
 export const getToolConfigs = () => toolConfigs();
 export const getMcpServerConfigs = () => mcpServerConfigs();
+export const getToolConfigFiles = () => toolConfigFiles();
+export const getSelectedToolsFile = () => selectedToolsFile();
 export const getToolsYamlDraft = () => toolsYamlDraft();
 
 export const getModels = () => models();
@@ -970,6 +974,7 @@ interface ToolsOverviewResponse {
   tool_configs?: ToolConfig[];
   mcp_server_configs?: McpServerConfig[];
   raw_yaml: string;
+  files?: string[];
 }
 
 function applyToolsOverview(res: ToolsOverviewResponse) {
@@ -977,7 +982,14 @@ function applyToolsOverview(res: ToolsOverviewResponse) {
   mcpServers.set(res.mcp_servers);
   if (res.tool_configs) toolConfigs.set(res.tool_configs);
   if (res.mcp_server_configs) mcpServerConfigs.set(res.mcp_server_configs);
-  toolsYamlDraft.set(res.raw_yaml);
+  const nextFiles = res.files && res.files.length > 0 ? res.files : ["config/tools.yaml"];
+  toolConfigFiles.set(nextFiles);
+  if (!nextFiles.includes(selectedToolsFile())) {
+    selectedToolsFile.set(nextFiles[0] ?? "config/tools.yaml");
+  }
+  if (selectedToolsFile() === "config/tools.yaml") {
+    toolsYamlDraft.set(res.raw_yaml);
+  }
 }
 
 export async function refreshTools(workspaceId: string = activeWorkspaceId()) {
@@ -986,18 +998,39 @@ export async function refreshTools(workspaceId: string = activeWorkspaceId()) {
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tools`,
   );
   applyToolsOverview(res);
+  if (selectedToolsFile() !== "config/tools.yaml") {
+    await loadToolsRawFile(selectedToolsFile(), workspaceId);
+  }
+}
+
+export async function loadToolsRawFile(
+  file: string,
+  workspaceId: string = activeWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<{ file: string; raw_yaml: string }>(
+    "GET",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tools/raw?file=${encodeURIComponent(file)}`,
+  );
+  selectedToolsFile.set(res.file);
+  toolsYamlDraft.set(res.raw_yaml);
 }
 
 export async function saveToolsYaml(
   rawYaml: string,
   workspaceId: string = activeWorkspaceId(),
+  file: string = selectedToolsFile(),
 ): Promise<void> {
-  const res = await apiJson<ToolsOverviewResponse>(
-    "PUT",
-    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tools`,
-    { raw_yaml: rawYaml },
-  );
+  const targetFile = file || "config/tools.yaml";
+  const url =
+    targetFile === "config/tools.yaml"
+      ? `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tools`
+      : `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tools/raw?file=${encodeURIComponent(targetFile)}`;
+  const res = await apiJson<ToolsOverviewResponse>("PUT", url, { raw_yaml: rawYaml });
+  selectedToolsFile.set(targetFile);
   applyToolsOverview(res);
+  if (targetFile !== "config/tools.yaml") {
+    toolsYamlDraft.set(rawYaml);
+  }
   await Promise.all([refreshWorkflows(workspaceId), refreshHealth()]);
   pushToast({ title: L("Reloaded tools & MCP pool", "已重载工具与 MCP 服务池"), tone: "success" });
 }

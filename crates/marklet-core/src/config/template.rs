@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -9,6 +10,69 @@ pub struct StepOutputValue {
     pub raw: String,
     #[serde(default)]
     pub parsed: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EvidenceEntry {
+    pub step_id: String,
+    pub visit: usize,
+    pub text: String,
+}
+
+impl EvidenceEntry {
+    pub fn formatted(&self) -> String {
+        format!("[{} #{}]\n{}", self.step_id, self.visit, self.text)
+    }
+}
+
+impl<'de> Deserialize<'de> for EvidenceEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Structured {
+                step_id: String,
+                visit: usize,
+                text: String,
+            },
+            LegacyString(String),
+        }
+
+        match Repr::deserialize(deserializer)? {
+            Repr::Structured {
+                step_id,
+                visit,
+                text,
+            } => Ok(Self {
+                step_id,
+                visit,
+                text,
+            }),
+            Repr::LegacyString(raw) => {
+                if let Some((header, body)) = raw.split_once("]\n") {
+                    if let Some(inner) = header.strip_prefix('[') {
+                        if let Some((step_id, visit_str)) = inner.rsplit_once(" #") {
+                            if let Ok(visit) = visit_str.trim().parse::<usize>() {
+                                return Ok(Self {
+                                    step_id: step_id.to_string(),
+                                    visit,
+                                    text: body.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(Self {
+                    step_id: String::new(),
+                    visit: 1,
+                    text: raw,
+                })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -23,7 +87,7 @@ pub struct RunContext {
     #[serde(default)]
     pub last_output_step_id: Option<String>,
     #[serde(default)]
-    pub context_entries: Vec<String>,
+    pub context_entries: Vec<EvidenceEntry>,
     #[serde(default)]
     pub state: serde_json::Map<String, Value>,
     #[serde(default)]
@@ -58,10 +122,161 @@ pub enum TemplateError {
     MissingVariable(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PartialExpandError {
+    #[error("Prompt partial `{name}` not found in prompts/")]
+    UnknownPartial { name: String },
+    #[error("Circular prompt partial include detected: {cycle}")]
+    Cycle { cycle: String },
+    #[error("Prompt partial include depth exceeded maximum (5) at `{name}`")]
+    DepthExceeded { name: String },
+}
+
+impl PartialExpandError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            PartialExpandError::UnknownPartial { .. } => "UNKNOWN_PARTIAL",
+            PartialExpandError::Cycle { .. } => "PARTIAL_CYCLE",
+            PartialExpandError::DepthExceeded { .. } => "PARTIAL_DEPTH_EXCEEDED",
+        }
+    }
+}
+
+pub const MAX_PARTIAL_DEPTH: usize = 5;
+
+pub fn has_partial_syntax(text: &str) -> bool {
+    let re = Regex::new(r"\{\{\s*>[^}]*\}\}").expect("valid partial regex");
+    re.is_match(text)
+}
+
+fn resolve_partial_file(workspace_dir: &Path, raw_name: &str) -> Result<std::path::PathBuf, PartialExpandError> {
+    let name = raw_name.trim();
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.starts_with('\\')
+        || name.contains(':')
+        || name.contains('\\')
+    {
+        return Err(PartialExpandError::UnknownPartial {
+            name: name.to_string(),
+        });
+    }
+    let rel_clean = name.strip_suffix(".md").unwrap_or(name);
+    let mut path = workspace_dir.join("prompts");
+    let mut parts = rel_clean.split('/').peekable();
+    while let Some(seg) = parts.next() {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(PartialExpandError::UnknownPartial {
+                name: name.to_string(),
+            });
+        }
+        if parts.peek().is_none() {
+            path.push(format!("{seg}.md"));
+        } else {
+            path.push(seg);
+        }
+    }
+    if !path.is_file() {
+        return Err(PartialExpandError::UnknownPartial {
+            name: name.to_string(),
+        });
+    }
+    Ok(path)
+}
+
+pub fn expand_prompt_partials(
+    template: &str,
+    workspace_dir: &Path,
+) -> Result<String, PartialExpandError> {
+    let mut stack = Vec::new();
+    expand_prompt_partials_inner(template, workspace_dir, &mut stack)
+}
+
+fn expand_prompt_partials_inner(
+    template: &str,
+    workspace_dir: &Path,
+    stack: &mut Vec<String>,
+) -> Result<String, PartialExpandError> {
+    if !template.contains("{{") {
+        return Ok(template.to_string());
+    }
+    let re = Regex::new(r"\{\{\s*>\s*([^\}]*?)\s*\}\}").expect("valid partial include regex");
+    if !re.is_match(template) {
+        return Ok(template.to_string());
+    }
+
+    let mut out = String::with_capacity(template.len());
+    let mut last_end = 0;
+    for cap in re.captures_iter(template) {
+        let full = cap.get(0).expect("full match");
+        out.push_str(&template[last_end..full.start()]);
+        last_end = full.end();
+
+        let raw_name = cap[1].trim();
+        let norm_name = raw_name.strip_suffix(".md").unwrap_or(raw_name).to_string();
+        if let Some(pos) = stack.iter().position(|x| x == &norm_name) {
+            let cycle = format!("{} -> {}", stack[pos..].join(" -> "), norm_name);
+            return Err(PartialExpandError::Cycle { cycle });
+        }
+        if stack.len() >= MAX_PARTIAL_DEPTH {
+            return Err(PartialExpandError::DepthExceeded {
+                name: raw_name.to_string(),
+            });
+        }
+
+        let partial_path = resolve_partial_file(workspace_dir, raw_name)?;
+        let content = std::fs::read_to_string(&partial_path).map_err(|_| {
+            PartialExpandError::UnknownPartial {
+                name: raw_name.to_string(),
+            }
+        })?;
+        let trimmed_content = content
+            .strip_suffix("\r\n")
+            .or_else(|| content.strip_suffix('\n'))
+            .unwrap_or(&content);
+
+        stack.push(norm_name);
+        let expanded = expand_prompt_partials_inner(trimmed_content, workspace_dir, stack);
+        stack.pop();
+        out.push_str(&expanded?);
+    }
+    out.push_str(&template[last_end..]);
+    Ok(out)
+}
+
 pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
     let trimmed = path.trim();
     if trimmed == "context" {
-        return Some(Value::String(ctx.context_entries.join("\n\n")));
+        let joined = ctx
+            .context_entries
+            .iter()
+            .map(EvidenceEntry::formatted)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        return Some(Value::String(joined));
+    }
+    if let Some(rest) = trimmed.strip_prefix("context.") {
+        if let Some(step_id) = rest.strip_suffix(".last") {
+            if !step_id.is_empty() {
+                let latest = ctx
+                    .context_entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.step_id == step_id)
+                    .map(|e| e.text.clone())
+                    .unwrap_or_default();
+                return Some(Value::String(latest));
+            }
+        } else if !rest.is_empty() {
+            let joined = ctx
+                .context_entries
+                .iter()
+                .filter(|e| e.step_id == rest)
+                .map(EvidenceEntry::formatted)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            return Some(Value::String(joined));
+        }
     }
     if trimmed == "state" {
         return Some(Value::Object(ctx.state.clone()));

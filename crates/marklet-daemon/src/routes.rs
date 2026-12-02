@@ -58,6 +58,10 @@ pub fn router(state: Arc<DaemonState>) -> Router {
             get(get_tools).put(save_tools),
         )
         .route(
+            "/api/v1/workspaces/{id}/tools/raw",
+            get(get_tools_raw).put(save_tools_raw),
+        )
+        .route(
             "/api/v1/workspaces/{id}/tools/item",
             post(upsert_tool_route),
         )
@@ -425,15 +429,38 @@ async fn get_tools(
         .ensure_runtime(&id)
         .await
         .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
-    let tools_path = StdPath::new(&rt.workspace.path).join("config/tools.yaml");
-    let raw_yaml = std::fs::read_to_string(tools_path).unwrap_or_default();
-    Ok(Json(ToolsOverview {
-        tools: rt.registry.list_tools().await,
-        mcp_servers: rt.registry.mcp_statuses().await,
-        tool_configs: rt.tools_file.tools.clone(),
-        mcp_server_configs: rt.tools_file.mcp_servers.clone(),
-        raw_yaml,
-    }))
+    Ok(Json(state.build_tools_overview(&rt).await))
+}
+
+#[derive(Deserialize)]
+struct ToolsRawQuery {
+    #[serde(default)]
+    file: Option<String>,
+}
+
+async fn get_tools_raw(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Query(query): Query<ToolsRawQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (file, raw_yaml) = state
+        .get_tools_raw_file(&id, query.file.as_deref())
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "file": file, "raw_yaml": raw_yaml })))
+}
+
+async fn save_tools_raw(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Query(query): Query<ToolsRawQuery>,
+    Json(body): Json<SaveYamlBody>,
+) -> Result<Json<ToolsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .save_tools_yaml_for_file(&id, query.file.as_deref(), &body.raw_yaml)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
 }
 
 #[derive(Deserialize)]

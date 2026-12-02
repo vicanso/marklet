@@ -128,6 +128,7 @@ async fn bash_tool_prevents_shell_injection_and_validates_schema() {
             "required": ["val"]
         })),
         output_schema: None,
+        source_file: None,
     };
 
     let resolver = SecretResolver::new(dir.path().to_path_buf(), Some(dir.path()));
@@ -1602,6 +1603,7 @@ export default async function (input: Payload, ctx: { hash: (a: "sha1" | "sha256
             "required": ["text"]
         })),
         output_schema: None,
+        source_file: None,
     };
 
     let outcome = execute_ts_tool(
@@ -1703,6 +1705,7 @@ export default async function (
             "required": ["echo"]
         })),
         output_schema: None,
+        source_file: None,
     };
 
     let mut tested_runtimes = 0usize;
@@ -4368,6 +4371,7 @@ Should not allow prompt section on tool step
             configured_mcp_servers: None,
             workflow_contracts: None,
             tool_output_schemas: None,
+            workspace_dir: None,
         },
     );
 
@@ -4831,6 +4835,7 @@ steps:
             configured_mcp_servers: None,
             workflow_contracts: Some(&contracts),
             tool_output_schemas: None,
+            workspace_dir: None,
         },
     );
 
@@ -5572,4 +5577,425 @@ mcp_servers:
         .unwrap();
     assert!(overridden["properties"]["custom_flag"].is_object());
     assert!(overridden["properties"].get("policy_summary").is_none());
+}
+
+#[tokio::test]
+async fn evidence_selectors_per_step_last_and_eviction() {
+    use marklet_core::config::template::{lookup_path, render_string, EvidenceEntry, RunContext};
+    use marklet_core::config::workflow::{
+        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
+        WorkflowValidationOptions,
+    };
+
+    // 1. Unit behavior of EvidenceEntry + lookup_path + eviction
+    let mut ctx = RunContext::default();
+    ctx.context_entries.push(EvidenceEntry {
+        step_id: "a".to_string(),
+        visit: 1,
+        text: "first".to_string(),
+    });
+    ctx.context_entries.push(EvidenceEntry {
+        step_id: "b".to_string(),
+        visit: 1,
+        text: "only_b".to_string(),
+    });
+    ctx.context_entries.push(EvidenceEntry {
+        step_id: "a".to_string(),
+        visit: 2,
+        text: "second".to_string(),
+    });
+
+    assert_eq!(
+        render_string("{{context.a}}", &ctx).unwrap(),
+        "[a #1]\nfirst\n\n[a #2]\nsecond"
+    );
+    assert_eq!(render_string("{{context.a.last}}", &ctx).unwrap(), "second");
+    assert_eq!(
+        render_string("{{context.b}}", &ctx).unwrap(),
+        "[b #1]\nonly_b"
+    );
+    assert_eq!(render_string("{{context.never_ran}}", &ctx).unwrap(), "");
+    assert_eq!(render_string("{{context.never_ran.last}}", &ctx).unwrap(), "");
+    assert!(lookup_path("context", &ctx)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("[a #1]\nfirst\n\n[b #1]\nonly_b\n\n[a #2]\nsecond"));
+
+    // 2. Eviction via small `max_context_chars` in real workflow execution
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let ws_dir = ws.path().to_path_buf();
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"
+tools:
+  - name: emit_val
+    type: ts
+    description: Emit input value
+    code: |
+      export default async function(input) {
+        return String(input.val || "");
+      }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("config/models.yaml"),
+        r#"
+models:
+  mock-smart:
+    provider: mock
+    model_id: mock-smart
+"#,
+    )
+    .unwrap();
+
+    // `[a #1]\nALPHA_EVICT_ME` = 22 chars; `[b #1]\nBETA_KEEP_ME` = 19 chars -> max_context_chars: 25 evicts `a` and keeps `b`!
+    let wf_md = r#"---
+name: evict_evidence
+model: mock-smart
+max_context_chars: 25
+steps:
+  - id: a
+    type: tool
+    tool: emit_val
+    append_context: true
+    args: { val: "ALPHA_EVICT_ME" }
+  - id: b
+    type: tool
+    tool: emit_val
+    append_context: true
+    args: { val: "BETA_KEEP_ME" }
+  - id: finish
+    type: end
+---
+
+## finish
+A=[{{context.a}}|{{context.a.last}}] B=[{{context.b.last}}]
+"#;
+    let wf = parse_workflow_markdown(wf_md).unwrap();
+    let diags = validate_workflow_with_options(
+        &wf,
+        &WorkflowValidationOptions {
+            workspace_dir: Some(&ws_dir),
+            ..Default::default()
+        },
+    );
+    assert!(
+        diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
+        "{diags:?}"
+    );
+
+    let store = Arc::new(TursoStore::open(&home.path().join("db.sqlite")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ev".to_string(),
+        name: "Ev".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let (tx, _rx) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "tr_evict".to_string(),
+        session_id: "sess_evict".to_string(),
+        workspace: ws_rec,
+        workflow: wf,
+        input: json!({}),
+        source: "test".to_string(),
+        models,
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        store,
+        approval_broker: broker,
+        events_tx: tx,
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(
+        run.final_output.as_deref(),
+        Some("A=[|] B=[BETA_KEEP_ME]")
+    );
+
+    // 3. UNKNOWN_CONTEXT_STEP fires for unknown step id in `{{context.missing}}`
+    let bad_wf = parse_workflow_markdown(
+        r#"---
+name: bad_ctx_ref
+model: mock-smart
+steps:
+  - id: only
+    type: end
+---
+
+## only
+{{context.ghost.last}}
+"#,
+    )
+    .unwrap();
+    let bad_diags = validate_workflow_with_options(&bad_wf, &WorkflowValidationOptions::default());
+    assert!(bad_diags
+        .iter()
+        .any(|d| d.code == "UNKNOWN_CONTEXT_STEP" && d.severity == DiagnosticSeverity::Error));
+}
+
+#[tokio::test]
+async fn prompt_partials_expand_cycle_depth_missing_and_not_allowed_here() {
+    use marklet_core::config::template::expand_prompt_partials;
+    use marklet_core::config::tools::{parse_tools_yaml, validate_tools_diagnostics};
+    use marklet_core::config::workflow::{
+        infer_input_fields_with_workspace, parse_workflow_markdown, validate_workflow_with_options,
+        DiagnosticSeverity, WorkflowValidationOptions,
+    };
+
+    let ws = TempDir::new().unwrap();
+    let ws_dir = ws.path().to_path_buf();
+    std::fs::create_dir_all(ws_dir.join("prompts/ops")).unwrap();
+    std::fs::write(
+        ws_dir.join("prompts/style.md"),
+        "Follow strict guidelines:\n{{> ops/rules}}",
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("prompts/ops/rules.md"),
+        "Rule 1 for {{input.topic}}",
+    )
+    .unwrap();
+
+    // Cycle: a -> b -> a
+    std::fs::write(ws_dir.join("prompts/cyc_a.md"), "A {{> cyc_b}}").unwrap();
+    std::fs::write(ws_dir.join("prompts/cyc_b.md"), "B {{> cyc_a}}").unwrap();
+
+    // 6-deep chain: p1 -> p2 -> p3 -> p4 -> p5 -> p6
+    std::fs::write(ws_dir.join("prompts/p1.md"), "{{> p2}}").unwrap();
+    std::fs::write(ws_dir.join("prompts/p2.md"), "{{> p3}}").unwrap();
+    std::fs::write(ws_dir.join("prompts/p3.md"), "{{> p4}}").unwrap();
+    std::fs::write(ws_dir.join("prompts/p4.md"), "{{> p5}}").unwrap();
+    std::fs::write(ws_dir.join("prompts/p5.md"), "{{> p6}}").unwrap();
+    std::fs::write(ws_dir.join("prompts/p6.md"), "leaf").unwrap();
+
+    let expanded = expand_prompt_partials("Header\n{{> style}}\nFooter", &ws_dir).unwrap();
+    assert_eq!(
+        expanded,
+        "Header\nFollow strict guidelines:\nRule 1 for {{input.topic}}\nFooter"
+    );
+
+    let wf_valid = parse_workflow_markdown(
+        r#"---
+name: partial_ok
+model: mock-smart
+steps:
+  - id: ask
+    type: end
+---
+
+## ask
+{{> style}}
+"#,
+    )
+    .unwrap();
+    let models: HashSet<String> = ["mock-smart".to_string()].into_iter().collect();
+    let ok_diags = validate_workflow_with_options(
+        &wf_valid,
+        &WorkflowValidationOptions {
+            registered_models: Some(&models),
+            workspace_dir: Some(&ws_dir),
+            ..Default::default()
+        },
+    );
+    assert!(
+        ok_diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
+        "{ok_diags:?}"
+    );
+    let inferred = infer_input_fields_with_workspace(&wf_valid, Some(&ws_dir));
+    assert_eq!(inferred.len(), 1);
+    assert_eq!(inferred[0].name, "topic");
+
+    // Cycle check -> PARTIAL_CYCLE
+    let wf_cycle = parse_workflow_markdown("---\nname: c\nmodel: mock-smart\n---\n\n{{> cyc_a}}\n").unwrap();
+    let d_cycle = validate_workflow_with_options(
+        &wf_cycle,
+        &WorkflowValidationOptions {
+            registered_models: Some(&models),
+            workspace_dir: Some(&ws_dir),
+            ..Default::default()
+        },
+    );
+    assert!(d_cycle.iter().any(|d| d.code == "PARTIAL_CYCLE"), "{d_cycle:?}");
+
+    // Depth check -> PARTIAL_DEPTH_EXCEEDED
+    let wf_depth = parse_workflow_markdown("---\nname: d\nmodel: mock-smart\n---\n\n{{> p1}}\n").unwrap();
+    let d_depth = validate_workflow_with_options(
+        &wf_depth,
+        &WorkflowValidationOptions {
+            registered_models: Some(&models),
+            workspace_dir: Some(&ws_dir),
+            ..Default::default()
+        },
+    );
+    assert!(
+        d_depth.iter().any(|d| d.code == "PARTIAL_DEPTH_EXCEEDED"),
+        "{d_depth:?}"
+    );
+
+    // Missing / traversal -> UNKNOWN_PARTIAL
+    let wf_missing = parse_workflow_markdown(
+        "---\nname: m\nmodel: mock-smart\n---\n\n{{> missing_one}} {{> ../escape}}\n",
+    )
+    .unwrap();
+    let d_missing = validate_workflow_with_options(
+        &wf_missing,
+        &WorkflowValidationOptions {
+            registered_models: Some(&models),
+            workspace_dir: Some(&ws_dir),
+            ..Default::default()
+        },
+    );
+    assert!(d_missing.iter().any(|d| d.code == "UNKNOWN_PARTIAL"), "{d_missing:?}");
+
+    // Disallowed outside prompts -> PARTIAL_NOT_ALLOWED_HERE
+    let wf_yaml_partial = parse_workflow_markdown(
+        r#"---
+name: y
+model: mock-smart
+steps:
+  - id: fin
+    type: end
+    set_state:
+      bad: "{{> style}}"
+---
+
+## fin
+ok
+"#,
+    )
+    .unwrap();
+    let d_yaml = validate_workflow_with_options(
+        &wf_yaml_partial,
+        &WorkflowValidationOptions {
+            registered_models: Some(&models),
+            workspace_dir: Some(&ws_dir),
+            ..Default::default()
+        },
+    );
+    assert!(
+        d_yaml.iter().any(|d| d.code == "PARTIAL_NOT_ALLOWED_HERE"),
+        "{d_yaml:?}"
+    );
+
+    let bad_tools = parse_tools_yaml(
+        r#"
+tools:
+  - name: bad_bash
+    type: bash
+    description: bad
+    command: echo
+    args: ["{{> style}}"]
+"#,
+        "config/tools.yaml",
+    )
+    .unwrap();
+    let td = validate_tools_diagnostics(&bad_tools);
+    assert!(td.iter().any(|d| d.code == "PARTIAL_NOT_ALLOWED_HERE"), "{td:?}");
+}
+
+#[test]
+fn split_tool_config_files_load_and_duplicate_diagnostic() {
+    use marklet_core::config::tools::validate_tools_diagnostics;
+    use marklet_core::config::workflow::DiagnosticSeverity;
+
+    let ws = TempDir::new().unwrap();
+    let ws_dir = ws.path();
+    std::fs::create_dir_all(ws_dir.join("config/tools")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"
+tools:
+  - name: base_tool
+    type: bash
+    description: base
+    command: echo
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools/a.yaml"),
+        r#"
+tools:
+  - name: alpha
+    type: bash
+    description: alpha
+    command: echo
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools/b.yaml"),
+        r#"
+tools:
+  - name: beta
+    type: bash
+    description: beta
+    command: echo
+"#,
+    )
+    .unwrap();
+
+    let loaded = load_tools_file(ws_dir).unwrap();
+    let names: Vec<(&str, Option<&str>)> = loaded
+        .tools
+        .iter()
+        .map(|t| (t.name.as_str(), t.source_file.as_deref()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("base_tool", Some("config/tools.yaml")),
+            ("alpha", Some("config/tools/a.yaml")),
+            ("beta", Some("config/tools/b.yaml")),
+        ]
+    );
+    assert!(validate_tools_diagnostics(&loaded).is_empty());
+
+    // Now duplicate `foo` in a.yaml and b.yaml
+    std::fs::write(
+        ws_dir.join("config/tools/a.yaml"),
+        "tools:\n  - name: foo\n    type: bash\n    description: a\n    command: echo\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools/b.yaml"),
+        "tools:\n  - name: foo\n    type: bash\n    description: b\n    command: echo\n",
+    )
+    .unwrap();
+
+    let dup_loaded = load_tools_file(ws_dir).unwrap();
+    let diags = validate_tools_diagnostics(&dup_loaded);
+    assert!(
+        diags.iter().any(|d| {
+            d.code == "DUPLICATE_TOOL_NAME"
+                && d.severity == DiagnosticSeverity::Error
+                && d.message.contains("config/tools/a.yaml")
+                && d.message.contains("config/tools/b.yaml")
+        }),
+        "{diags:?}"
+    );
 }

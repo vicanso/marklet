@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 use crate::config::models::ModelConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::template::{
-    render_json_value, render_string, render_tool_args, RunContext, StepOutputValue,
+    expand_prompt_partials, render_json_value, render_string, render_tool_args, EvidenceEntry,
+    RunContext, StepOutputValue,
 };
 use crate::config::workflow::{
     is_allowed_tool, parse_step_timeout, parse_workflow_markdown, resolve_case_map,
@@ -1267,10 +1268,13 @@ fn execute_control_step(
                         *should_terminate = true;
                     }
                 }
-                Some(tpl) => match render_string(tpl, ctx) {
+                Some(tpl) => match expand_prompt_partials(tpl, Path::new(&params.workspace.path))
+                    .map_err(|e| e.to_string())
+                    .and_then(|expanded| render_string(&expanded, ctx).map_err(|e| e.to_string()))
+                {
                     Err(e) => {
                         step_record.status = RunStatus::Failed;
-                        step_record.error = Some(e.to_string());
+                        step_record.error = Some(e);
                     }
                     Ok(rendered) => {
                         let redacted = params.redactor.redact_str(&rendered);
@@ -1654,7 +1658,10 @@ async fn execute_llm_attempt(
         .map(|p| p.template.as_str())
         .unwrap_or("");
 
-    let (m_cfg, rendered_prompt) = match (model_cfg, render_string(prompt_tpl, ctx)) {
+    let rendered_prompt_res = expand_prompt_partials(prompt_tpl, Path::new(&params.workspace.path))
+        .map_err(|e| e.to_string())
+        .and_then(|expanded| render_string(&expanded, ctx).map_err(|e| e.to_string()));
+    let (m_cfg, rendered_prompt) = match (model_cfg, rendered_prompt_res) {
         (None, _) => {
             return AttemptResult {
                 outcome: AttemptOutcome::FatalFailure {
@@ -2488,21 +2495,35 @@ fn append_evidence_entry(
     text: &str,
     max_chars: usize,
 ) {
-    let entry = format!("[{step_id} #{visit_count}]\n{}", text.trim());
-    ctx.context_entries.push(entry);
+    ctx.context_entries.push(EvidenceEntry {
+        step_id: step_id.to_string(),
+        visit: visit_count,
+        text: text.trim().to_string(),
+    });
     if max_chars == 0 {
         return;
     }
     while ctx.context_entries.len() > 1 {
-        let total: usize = ctx.context_entries.iter().map(|s| s.chars().count() + 2).sum();
+        let total: usize = ctx
+            .context_entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| e.formatted().chars().count() + if i > 0 { 2 } else { 0 })
+            .sum();
         if total <= max_chars {
             break;
         }
         ctx.context_entries.remove(0);
     }
-    if let Some(only) = ctx.context_entries.first_mut() {
-        if only.chars().count() > max_chars {
-            *only = format!("{}...[truncated]", truncate_chars(only, max_chars.saturating_sub(14)));
+    if ctx.context_entries.len() == 1 {
+        if let Some(only) = ctx.context_entries.first_mut() {
+            if only.formatted().chars().count() > max_chars {
+                let header_len = format!("[{} #{}]\n", only.step_id, only.visit)
+                    .chars()
+                    .count();
+                let avail = max_chars.saturating_sub(header_len + 14);
+                only.text = format!("{}...[truncated]", truncate_chars(&only.text, avail));
+            }
         }
     }
 }

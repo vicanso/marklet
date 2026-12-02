@@ -2288,3 +2288,113 @@ async fn daemon_default_model_and_single_prompt_workflow_roundtrip() {
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn daemon_split_tool_configs_writeback_and_raw_routes() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon init");
+
+    let starter_path = home.path().join("workspaces/starter");
+    std::fs::create_dir_all(starter_path.join("config/tools")).unwrap();
+    std::fs::write(
+        starter_path.join("config/tools/a.yaml"),
+        "tools:\n  - name: tool_a\n    type: bash\n    description: from a\n    command: echo\n",
+    )
+    .unwrap();
+    std::fs::write(
+        starter_path.join("config/tools/b.yaml"),
+        "tools:\n  - name: tool_b\n    type: bash\n    description: from b\n    command: echo\n",
+    )
+    .unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    // 1. GET /tools lists files and tags source_file
+    let (st, raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/tools", None)
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "get tools failed: {raw}");
+    let ov: Value = serde_json::from_str(&raw).unwrap();
+    let files = ov["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        files,
+        vec!["config/tools.yaml", "config/tools/a.yaml", "config/tools/b.yaml"]
+    );
+    let b_cfg = ov["tool_configs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "tool_b")
+        .unwrap();
+    assert_eq!(b_cfg["source_file"], "config/tools/b.yaml");
+
+    // 2. Editing `tool_b` via POST .../tools/item writes back strictly to `config/tools/b.yaml`
+    let mut updated_b = b_cfg.clone();
+    updated_b["description"] = json!("updated inside b.yaml");
+    let upsert_body = json!({
+        "original_name": "tool_b",
+        "tool": updated_b
+    })
+    .to_string();
+    let (st, raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/tools/item",
+            Some(upsert_body),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "upsert tool_b failed: {raw}");
+
+    let b_disk = std::fs::read_to_string(starter_path.join("config/tools/b.yaml")).unwrap();
+    let main_disk = std::fs::read_to_string(starter_path.join("config/tools.yaml")).unwrap();
+    assert!(b_disk.contains("updated inside b.yaml"), "{b_disk}");
+    assert!(!b_disk.contains("source_file"), "{b_disk}");
+    assert!(!main_disk.contains("tool_b"), "{main_disk}");
+
+    // 3. GET /tools/raw?file=... returns `b.yaml`; PUT introducing duplicate rejects 400
+    let (st, raw_b) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/workspaces/starter/tools/raw?file=config/tools/b.yaml",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "get raw b failed: {raw_b}");
+    let raw_b_json: Value = serde_json::from_str(&raw_b).unwrap();
+    assert_eq!(raw_b_json["file"], "config/tools/b.yaml");
+    assert!(raw_b_json["raw_yaml"]
+        .as_str()
+        .unwrap()
+        .contains("updated inside b.yaml"));
+
+    let dup_put = json!({
+        "raw_yaml": "tools:\n  - name: tool_a\n    type: bash\n    description: dup\n    command: echo\n"
+    })
+    .to_string();
+    let (st, dup_err) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/tools/raw?file=config/tools/b.yaml",
+            Some(dup_put),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 400, "expected duplicate error: {dup_err}");
+    assert!(dup_err.contains("Duplicate tool `tool_a`"), "{dup_err}");
+
+    state.shutdown().await;
+}

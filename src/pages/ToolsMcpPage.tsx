@@ -9,10 +9,13 @@ import {
   deleteTool,
   getMcpServerConfigs,
   getMcpServers,
+  getSelectedToolsFile,
+  getToolConfigFiles,
   getToolConfigs,
   getTools,
   getToolsYamlDraft,
   isSidebarOpen,
+  loadToolsRawFile,
   reconnectMcpServer,
   saveToolsYaml,
   setSidebarOpen,
@@ -506,14 +509,27 @@ export function ToolsMcpPage() {
               </View>
             }
           >
-            <Button
-              size="sm"
-              variant="primary"
-              icon="save"
-              label={L("Save", "保存")}
-              loading={savingYaml()}
-              onPress={() => void handleSaveYaml()}
-            />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <View style={{ width: 210 }}>
+                <SelectField
+                  size="sm"
+                  testID="tools-yaml-file-select"
+                  value={getSelectedToolsFile()}
+                  items={getToolConfigFiles().map((f) => ({ value: f, title: f }))}
+                  onChange={(val) => {
+                    if (val) void loadToolsRawFile(val);
+                  }}
+                />
+              </View>
+              <Button
+                size="sm"
+                variant="primary"
+                icon="save"
+                label={L("Save", "保存")}
+                loading={savingYaml()}
+                onPress={() => void handleSaveYaml()}
+              />
+            </View>
           </If>
         </>
       </PageBar>

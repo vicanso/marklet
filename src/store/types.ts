@@ -355,6 +355,7 @@ export interface ToolConfig {
   require_approval: boolean;
   parameters?: Record<string, unknown> | null;
   output_schema?: Record<string, unknown> | null;
+  source_file?: string | null;
 }
 
 export interface McpServerConfig {
@@ -369,6 +370,7 @@ export interface McpServerConfig {
   require_approval_tools?: string[];
   tool_output_schemas?: Record<string, Record<string, unknown>>;
   timeout_ms: number;
+  source_file?: string | null;
 }
 
 export type ModelProviderKind =

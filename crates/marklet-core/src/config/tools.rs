@@ -5,6 +5,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::template::has_partial_syntax;
 use super::workflow::DiagnosticSeverity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +73,8 @@ pub struct ToolConfig {
     pub parameters: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +114,8 @@ pub struct McpServerConfig {
     pub tool_output_schemas: BTreeMap<String, Value>,
     #[serde(default = "default_mcp_timeout_ms")]
     pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -250,9 +255,63 @@ impl ToolConfig {
 }
 
 /// Static validation diagnostics for `config/tools.yaml` (placeholder mismatches and invalid `output_schema`).
+fn json_contains_partial(val: &Value) -> bool {
+    match val {
+        Value::String(s) => has_partial_syntax(s),
+        Value::Array(arr) => arr.iter().any(json_contains_partial),
+        Value::Object(map) => map.values().any(json_contains_partial),
+        _ => false,
+    }
+}
+
 pub fn validate_tools_diagnostics(file: &ToolsYamlFile) -> Vec<ToolConfigDiagnostic> {
     let mut diags = Vec::new();
+    let mut seen_tools: HashMap<String, String> = HashMap::new();
+    let mut seen_servers: HashMap<String, String> = HashMap::new();
+
     for tool in &file.tools {
+        let cur_file = tool
+            .source_file
+            .as_deref()
+            .unwrap_or("config/tools.yaml")
+            .to_string();
+        if let Some(prev_file) = seen_tools.get(&tool.name) {
+            diags.push(ToolConfigDiagnostic {
+                tool_name: tool.name.clone(),
+                severity: DiagnosticSeverity::Error,
+                code: "DUPLICATE_TOOL_NAME".to_string(),
+                message: format!(
+                    "Duplicate tool `{}` defined in `{prev_file}` and `{cur_file}`",
+                    tool.name
+                ),
+            });
+        } else {
+            seen_tools.insert(tool.name.clone(), cur_file);
+        }
+
+        let has_partial = match tool.tool_type {
+            ToolType::Bash => {
+                tool.command.as_deref().is_some_and(has_partial_syntax)
+                    || tool.cwd.as_deref().is_some_and(has_partial_syntax)
+                    || tool.args.iter().any(|a| has_partial_syntax(a))
+            }
+            ToolType::Http => {
+                tool.url.as_deref().is_some_and(has_partial_syntax)
+                    || tool.headers.values().any(|v| has_partial_syntax(v))
+                    || tool.body.as_ref().is_some_and(json_contains_partial)
+            }
+            ToolType::Ts => false,
+        };
+        if has_partial {
+            diags.push(ToolConfigDiagnostic {
+                tool_name: tool.name.clone(),
+                severity: DiagnosticSeverity::Error,
+                code: "PARTIAL_NOT_ALLOWED_HERE".to_string(),
+                message: "Prompt partial syntax `{{> ...}}` is only allowed in prompt sections"
+                    .to_string(),
+            });
+        }
+
         if let Some(explicit_params) = &tool.parameters {
             if matches!(tool.tool_type, ToolType::Bash | ToolType::Http) {
                 let declared = explicit_params
@@ -286,6 +345,25 @@ pub fn validate_tools_diagnostics(file: &ToolsYamlFile) -> Vec<ToolConfigDiagnos
         }
     }
     for server in &file.mcp_servers {
+        let cur_file = server
+            .source_file
+            .as_deref()
+            .unwrap_or("config/tools.yaml")
+            .to_string();
+        if let Some(prev_file) = seen_servers.get(&server.name) {
+            diags.push(ToolConfigDiagnostic {
+                tool_name: server.name.clone(),
+                severity: DiagnosticSeverity::Error,
+                code: "DUPLICATE_MCP_SERVER".to_string(),
+                message: format!(
+                    "Duplicate MCP server `{}` defined in `{prev_file}` and `{cur_file}`",
+                    server.name
+                ),
+            });
+        } else {
+            seen_servers.insert(server.name.clone(), cur_file);
+        }
+
         for (tool_key, out_schema) in &server.tool_output_schemas {
             if let Err(err) = jsonschema::validator_for(out_schema) {
                 let qualified = if tool_key.contains('.') {
@@ -316,19 +394,136 @@ pub fn parse_tools_yaml(raw: &str, source_name: &str) -> Result<ToolsYamlFile, T
 }
 
 pub fn serialize_tools_yaml(file: &ToolsYamlFile) -> Result<String, ToolsConfigError> {
-    validate_tools_file(file)?;
-    serde_yaml::to_string(file)
+    let mut clean = file.clone();
+    for t in &mut clean.tools {
+        t.source_file = None;
+    }
+    for s in &mut clean.mcp_servers {
+        s.source_file = None;
+    }
+    validate_tools_file(&clean)?;
+    serde_yaml::to_string(&clean)
         .map_err(|e| ToolsConfigError::Yaml("config/tools.yaml".to_string(), e.to_string()))
 }
 
-pub fn load_tools_file(workspace_dir: &Path) -> Result<ToolsYamlFile, ToolsConfigError> {
-    let path = workspace_dir.join("config").join("tools.yaml");
-    if !path.exists() {
+pub fn validate_rel_tool_config_path(rel_path: &str) -> Result<String, ToolsConfigError> {
+    let trimmed = rel_path.trim().replace('\\', "/");
+    if trimmed == "config/tools.yaml" {
+        return Ok(trimmed);
+    }
+    if let Some(rest) = trimmed.strip_prefix("config/tools/") {
+        if !rest.is_empty()
+            && !rest.contains('/')
+            && !rest.contains("..")
+            && !rest.contains('\0')
+            && rest.ends_with(".yaml")
+            && rest != ".yaml"
+        {
+            return Ok(trimmed);
+        }
+    }
+    Err(ToolsConfigError::Validation(format!(
+        "invalid tools config path `{rel_path}`; expected `config/tools.yaml` or `config/tools/<name>.yaml`"
+    )))
+}
+
+pub fn list_tool_config_files(workspace_dir: &Path) -> Result<Vec<String>, ToolsConfigError> {
+    let mut files = vec!["config/tools.yaml".to_string()];
+    let sub_dir = workspace_dir.join("config").join("tools");
+    if sub_dir.is_dir() {
+        let mut extras = Vec::new();
+        let entries = std::fs::read_dir(&sub_dir)
+            .map_err(|e| ToolsConfigError::Io(sub_dir.display().to_string(), e.to_string()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("yaml") {
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    extras.push(format!("config/tools/{name}"));
+                }
+            }
+        }
+        extras.sort();
+        files.extend(extras);
+    }
+    Ok(files)
+}
+
+pub fn read_single_tools_file(workspace_dir: &Path, rel_path: &str) -> Result<String, ToolsConfigError> {
+    let rel = validate_rel_tool_config_path(rel_path)?;
+    let full = workspace_dir.join(&rel);
+    if !full.exists() {
+        return Ok(String::new());
+    }
+    std::fs::read_to_string(&full)
+        .map_err(|e| ToolsConfigError::Io(full.display().to_string(), e.to_string()))
+}
+
+pub fn load_single_tools_file(
+    workspace_dir: &Path,
+    rel_path: &str,
+) -> Result<ToolsYamlFile, ToolsConfigError> {
+    let rel = validate_rel_tool_config_path(rel_path)?;
+    let full = workspace_dir.join(&rel);
+    if !full.exists() {
         return Ok(ToolsYamlFile::default());
     }
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| ToolsConfigError::Io(path.display().to_string(), e.to_string()))?;
-    parse_tools_yaml(&raw, &path.display().to_string())
+    let raw = std::fs::read_to_string(&full)
+        .map_err(|e| ToolsConfigError::Io(full.display().to_string(), e.to_string()))?;
+    let mut parsed = parse_tools_yaml(&raw, &rel)?;
+    for t in &mut parsed.tools {
+        t.source_file = Some(rel.clone());
+    }
+    for s in &mut parsed.mcp_servers {
+        s.source_file = Some(rel.clone());
+    }
+    Ok(parsed)
+}
+
+pub fn write_single_tools_file(
+    workspace_dir: &Path,
+    rel_path: &str,
+    raw_yaml: &str,
+) -> Result<(), ToolsConfigError> {
+    let rel = validate_rel_tool_config_path(rel_path)?;
+    let full = workspace_dir.join(&rel);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ToolsConfigError::Io(parent.display().to_string(), e.to_string()))?;
+    }
+    std::fs::write(&full, raw_yaml)
+        .map_err(|e| ToolsConfigError::Io(full.display().to_string(), e.to_string()))
+}
+
+pub fn load_tools_file(workspace_dir: &Path) -> Result<ToolsYamlFile, ToolsConfigError> {
+    let mut candidate_files = Vec::new();
+    let main_path = workspace_dir.join("config").join("tools.yaml");
+    if main_path.exists() {
+        candidate_files.push("config/tools.yaml".to_string());
+    }
+    let sub_dir = workspace_dir.join("config").join("tools");
+    if sub_dir.is_dir() {
+        let mut extras = Vec::new();
+        let entries = std::fs::read_dir(&sub_dir)
+            .map_err(|e| ToolsConfigError::Io(sub_dir.display().to_string(), e.to_string()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("yaml") {
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    extras.push(format!("config/tools/{name}"));
+                }
+            }
+        }
+        extras.sort();
+        candidate_files.extend(extras);
+    }
+
+    let mut merged = ToolsYamlFile::default();
+    for rel in candidate_files {
+        let part = load_single_tools_file(workspace_dir, &rel)?;
+        merged.tools.extend(part.tools);
+        merged.mcp_servers.extend(part.mcp_servers);
+    }
+    Ok(merged)
 }
 
 pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError> {

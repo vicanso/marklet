@@ -727,6 +727,7 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
                         configured_mcp_servers: Some(&configured_mcp),
                         workflow_contracts: Some(&wf_contracts),
                         tool_output_schemas: Some(&tool_output_schemas),
+                        workspace_dir: Some(&ws_dir),
                     },
                 );
                 if diags.is_empty() {
