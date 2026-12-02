@@ -26,7 +26,7 @@ export function Segmented<T extends string>(props: {
         height,
         flexDirection: "row",
         alignItems: "center",
-        alignSelf: spread ? "stretch" : "flex-start",
+        ...(spread ? { alignSelf: "stretch" as const } : {}),
         padding: inset,
         gap: 2,
         borderRadius: pointer ? 9 : 10,

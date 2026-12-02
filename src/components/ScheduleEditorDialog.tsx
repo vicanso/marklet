@@ -441,6 +441,7 @@ export function ScheduleEditorDialog(props: {
 
             <Field label={L("Execution Target", "执行类型")} required>
               <Segmented
+                fill
                 value={target()}
                 options={[
                   { value: "bash", label: L("Bash / Shell", "Shell 脚本"), testID: "sched-target-bash" },
@@ -456,6 +457,7 @@ export function ScheduleEditorDialog(props: {
                 <Field label={L("Script Source", "脚本来源")}>
                   <Segmented
                     size="small"
+                    fill
                     value={bashSourceMode()}
                     options={[
                       { value: "code", label: L("Inline script", "内联脚本"), testID: "sched-bash-mode-code" },
@@ -507,6 +509,7 @@ export function ScheduleEditorDialog(props: {
                     <Field label={L("Runtime", "运行环境")}>
                       <Segmented
                         size="small"
+                        fill
                         value={tsRuntime()}
                         options={[
                           { value: "sandbox", label: L("Sandbox (QuickJS)", "沙箱 (QuickJS)"), testID: "sched-ts-runtime-sandbox" },
@@ -520,6 +523,7 @@ export function ScheduleEditorDialog(props: {
                     <Field label={L("Code Source", "代码来源")}>
                       <Segmented
                         size="small"
+                        fill
                         value={tsSourceMode()}
                         options={[
                           { value: "code", label: L("Inline code", "内联代码"), testID: "sched-ts-mode-code" },

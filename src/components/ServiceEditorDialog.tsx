@@ -237,6 +237,7 @@ export function ServiceEditorDialog(props: {
             <Field label={L("Script Source", "启动脚本来源")} required>
               <Segmented
                 size="small"
+                fill
                 value={sourceMode()}
                 options={[
                   { value: "code", label: L("Inline script", "内联脚本"), testID: "service-mode-code" },
@@ -305,6 +306,7 @@ export function ServiceEditorDialog(props: {
             <Field label={L("Crash Restart Policy", "异常退出重启策略")}>
               <Segmented
                 size="small"
+                fill
                 value={restartPolicy()}
                 options={[
                   { value: "never", label: L("Never", "不自动重启"), testID: "service-restart-never" },
