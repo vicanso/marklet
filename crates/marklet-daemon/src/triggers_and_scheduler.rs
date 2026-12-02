@@ -1,0 +1,810 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::http::{HeaderMap, StatusCode};
+use chrono::{Local, Utc};
+use marklet_core::config::schedule::{
+    cron_matches, effective_rule_input, evaluate_schedule_at, NormalizedSchedule, ScheduleKind,
+};
+use marklet_core::config::template::{render_tool_args, RunContext};
+use marklet_core::config::workflow::{
+    collect_workspace_workflow_names, collect_workspace_workflows, parse_workflow_markdown,
+    validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
+};
+use marklet_core::engine::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
+use marklet_core::engine::runner::{
+    apply_input_defaults, check_workflow_token_budget, validate_run_input,
+};
+use marklet_core::llm::TokenUsage;
+use serde_json::Value;
+
+use crate::file_watch_matcher::{
+    build_trigger_notify_watcher, canonicalize_event_path, compile_watch_pattern, constant_time_eq,
+    map_notify_event_kind, CompiledFileWatch, PendingFileWatchEvent,
+};
+use crate::types::StartRunRequest;
+use crate::DaemonState;
+
+impl DaemonState {
+    /// Starts the periodic cron and interval schedule evaluator loop.
+    pub async fn start_scheduler(self: &Arc<Self>) {
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut guard = self._scheduler_stop.write().await;
+            *guard = Some(stop_tx);
+        }
+
+        let state_weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
+            // Skip immediate first tick so startup settles cleanly before interval triggers.
+            ticker.tick().await;
+            let mut last_interval_fire: HashMap<(String, String), Instant> = HashMap::new();
+            let mut last_cron_minute: HashMap<(String, String), i64> = HashMap::new();
+
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = ticker.tick() => {
+                        let Some(state) = state_weak.upgrade() else {
+                            break;
+                        };
+                        state
+                            .run_scheduler_tick(&mut last_interval_fire, &mut last_cron_minute)
+                            .await;
+                    }
+                }
+            }
+        });
+    }
+
+    async fn run_scheduler_tick(
+        self: &Arc<Self>,
+        last_interval_fire: &mut HashMap<(String, String), Instant>,
+        last_cron_minute: &mut HashMap<(String, String), i64>,
+    ) {
+        let Ok(workspaces) = self.store.list_workspaces().await else {
+            return;
+        };
+        let now_local = Local::now();
+        let minute_key = now_local.timestamp().div_euclid(60);
+        let now_inst = Instant::now();
+
+        for ws in workspaces {
+            let Ok(rt) = self.ensure_runtime(&ws.id).await else {
+                continue;
+            };
+
+            let wf_dir = Path::new(&ws.path).join("workflows");
+            if wf_dir.exists() {
+                let reg_tools = rt.registry.registered_names().await;
+                let approval_tools = rt.registry.approval_gated_names().await;
+                let tool_output_schemas = rt.registry.tool_output_schemas().await;
+                let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
+                let avail_wfs = collect_workspace_workflow_names(&wf_dir);
+                let wf_contracts = collect_workspace_workflows(&wf_dir);
+                let configured_mcp = rt.configured_mcp_servers();
+                if let Ok(entries) = std::fs::read_dir(&wf_dir) {
+                    for entry in entries.flatten() {
+                        if entry.path().extension().and_then(|x| x.to_str()) != Some("md") {
+                            continue;
+                        }
+                        let Ok(raw) = std::fs::read_to_string(entry.path()) else {
+                            continue;
+                        };
+                        let Ok(parsed) = parse_workflow_markdown(&raw) else {
+                            continue;
+                        };
+                        let Some(sched) = &parsed.schedule else {
+                            continue;
+                        };
+                        if !sched.enabled {
+                            continue;
+                        }
+                        let diags = validate_workflow_with_options(
+                            &parsed,
+                            &WorkflowValidationOptions {
+                                registered_tools: Some(&reg_tools),
+                                approval_gated_tools: Some(&approval_tools),
+                                registered_models: Some(&reg_models),
+                                default_model: rt.default_model.as_deref(),
+                                available_workflows: Some(&avail_wfs),
+                                configured_mcp_servers: Some(&configured_mcp),
+                                workflow_contracts: Some(&wf_contracts),
+                                tool_output_schemas: Some(&tool_output_schemas),
+                                workspace_dir: Some(Path::new(&ws.path)),
+                            },
+                        );
+                        if diags.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
+                            continue;
+                        }
+
+                        let key = (ws.id.clone(), format!("wf:{}", parsed.name));
+                        let Some(active_rule_idx) = check_multi_rule_schedule_due(
+                            sched,
+                            &key,
+                            now_inst,
+                            &now_local,
+                            minute_key,
+                            last_interval_fire,
+                            last_cron_minute,
+                        ) else {
+                            continue;
+                        };
+
+                        // Prevent overlapping scheduled runs when already active or waiting approval.
+                        if self.has_inflight_run(&ws.id, &parsed.name).await {
+                            continue;
+                        }
+
+                        if let Some(budget) = &parsed.token_budget {
+                            if let Err(reason) = check_workflow_token_budget(
+                                &self.store,
+                                &ws.id,
+                                &parsed.name,
+                                budget,
+                                None,
+                                0,
+                            )
+                            .await
+                            {
+                                {
+                                    let mut guard = self.scheduler_last_fire.write().await;
+                                    guard.insert(key.clone(), Utc::now().to_rfc3339());
+                                }
+                                {
+                                    let mut skip_guard = self.scheduler_last_skip.write().await;
+                                    skip_guard.insert(key.clone(), reason);
+                                }
+                                continue;
+                            }
+                        }
+
+                        {
+                            let mut skip_guard = self.scheduler_last_skip.write().await;
+                            skip_guard.remove(&key);
+                        }
+                        {
+                            let mut guard = self.scheduler_last_fire.write().await;
+                            guard.insert(key.clone(), Utc::now().to_rfc3339());
+                        }
+
+                        let state_c = Arc::clone(self);
+                        let req = StartRunRequest {
+                            workspace_id: ws.id.clone(),
+                            workflow_name: parsed.name.clone(),
+                            input: effective_rule_input(sched, active_rule_idx),
+                            session_id: None,
+                            source: "schedule".to_string(),
+                            origin: None,
+                        };
+                        tokio::spawn(async move {
+                            let _ = state_c.start_run(req).await;
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    async fn has_inflight_run(&self, workspace_id: &str, workflow_name: &str) -> bool {
+        self.store
+            .list_runs(Some(workspace_id), None, None, 50)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .any(|r| {
+                r.workflow_name == workflow_name
+                    && matches!(
+                        r.status,
+                        RunStatus::Running | RunStatus::WaitingApproval | RunStatus::WaitingInput
+                    )
+            })
+    }
+
+    /// Persists a failed run record when a webhook or file-watch trigger receives invalid input.
+    pub async fn record_trigger_failure(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        workflow_name: &str,
+        trigger_id: &str,
+        source: &str,
+        raw_input: Value,
+        error_message: String,
+    ) -> Result<RunRecord, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+        let session_id = format!("sess_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let now = Utc::now().to_rfc3339();
+        let rec = RunRecord {
+            trace_id,
+            session_id,
+            workspace_id: rt.workspace.id.clone(),
+            workspace_name: rt.workspace.name.clone(),
+            workflow_name: workflow_name.to_string(),
+            source: source.to_string(),
+            origin: RunOrigin {
+                kind: source.to_string(),
+                trigger_id: Some(trigger_id.to_string()),
+            },
+            parent_trace_id: None,
+            status: RunStatus::Failed,
+            input_json: rt.redactor.redact_json(&raw_input),
+            final_output: None,
+            error: Some(error_message),
+            total_tokens: TokenUsage::default(),
+            latency_ms: 0,
+            started_at: now.clone(),
+            finished_at: Some(now),
+        };
+        self.store.insert_run(&rec).await?;
+        let _ = self.events_tx.send(RunEvent::RunFinished { run: rec.clone() });
+        Ok(rec)
+    }
+
+    /// Authenticates an incoming webhook trigger request and launches a workflow run.
+    pub async fn dispatch_webhook_trigger(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        workflow_name: &str,
+        trigger_id: &str,
+        headers: &HeaderMap,
+        query: BTreeMap<String, String>,
+        raw_body: &[u8],
+    ) -> Result<String, (StatusCode, String)> {
+        let rt = self
+            .ensure_runtime(workspace_id)
+            .await
+            .map_err(|_| (StatusCode::NOT_FOUND, format!("trigger `{trigger_id}` not found")))?;
+        let detail = self
+            .get_workflow_detail(workspace_id, workflow_name)
+            .await
+            .map_err(|_| (StatusCode::NOT_FOUND, format!("trigger `{trigger_id}` not found")))?;
+        let workflow = detail
+            .parsed
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("trigger `{trigger_id}` not found")))?;
+        let trigger = workflow
+            .triggers
+            .iter()
+            .find(|t| {
+                t.enabled
+                    && t.trigger_type.trim().eq_ignore_ascii_case("webhook")
+                    && t.effective_id() == trigger_id
+            })
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("trigger `{trigger_id}` not found")))?;
+
+        let secret_ref = trigger
+            .secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    "webhook secret is not configured".to_string(),
+                )
+            })?;
+        let expected_secret = rt
+            .resolver
+            .resolve_secret_ref(secret_ref, &rt.redactor)
+            .map_err(|e| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    format!("webhook secret is unavailable: {e}"),
+                )
+            })?;
+        let presented_secret = headers
+            .get("x-marklet-secret")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .or_else(|| {
+                headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .and_then(|s| {
+                        if s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer ") {
+                            Some(s[7..].trim())
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .unwrap_or("");
+        if presented_secret.is_empty()
+            || !constant_time_eq(presented_secret.as_bytes(), expected_secret.as_bytes())
+        {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "invalid or missing webhook secret".to_string(),
+            ));
+        }
+
+        let content_type_is_json = headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_ascii_lowercase().contains("json"))
+            .unwrap_or(false);
+        let body_val = if raw_body.iter().all(|b| b.is_ascii_whitespace()) {
+            Value::Object(serde_json::Map::new())
+        } else {
+            match serde_json::from_slice::<Value>(raw_body) {
+                Ok(v) => v,
+                Err(e) => {
+                    if trigger.input.is_empty() || content_type_is_json {
+                        let msg = format!("invalid_trigger_input: invalid JSON body: {e}");
+                        let _ = self
+                            .record_trigger_failure(
+                                workspace_id,
+                                &workflow.name,
+                                trigger_id,
+                                "webhook",
+                                Value::String(String::from_utf8_lossy(raw_body).to_string()),
+                                msg.clone(),
+                            )
+                            .await;
+                        return Err((StatusCode::UNPROCESSABLE_ENTITY, msg));
+                    }
+                    Value::String(String::from_utf8_lossy(raw_body).to_string())
+                }
+            }
+        };
+
+        let mut headers_map = serde_json::Map::new();
+        for (k, v) in headers {
+            let lower = k.as_str().to_ascii_lowercase();
+            if lower == "x-marklet-secret" || lower == "authorization" {
+                continue;
+            }
+            if let Ok(val_str) = v.to_str() {
+                headers_map.insert(lower, Value::String(val_str.to_string()));
+            }
+        }
+        let mut query_map = serde_json::Map::new();
+        for (k, v) in query {
+            query_map.insert(k, Value::String(v));
+        }
+
+        let candidate = if !trigger.input.is_empty() {
+            let mut extra_scope = serde_json::Map::new();
+            extra_scope.insert("body".to_string(), body_val.clone());
+            extra_scope.insert("headers".to_string(), Value::Object(headers_map));
+            extra_scope.insert("query".to_string(), Value::Object(query_map));
+            let ctx = RunContext {
+                extra_scope,
+                ..RunContext::default()
+            };
+            match render_tool_args(&trigger.input, &ctx) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("invalid_trigger_input: failed to render trigger input: {e}");
+                    let _ = self
+                        .record_trigger_failure(
+                            workspace_id,
+                            &workflow.name,
+                            trigger_id,
+                            "webhook",
+                            body_val,
+                            msg.clone(),
+                        )
+                        .await;
+                    return Err((StatusCode::UNPROCESSABLE_ENTITY, msg));
+                }
+            }
+        } else {
+            match &body_val {
+                Value::Object(_) => body_val.clone(),
+                _ => {
+                    let msg = "invalid_trigger_input: webhook JSON body must be an object when `trigger.input` is omitted".to_string();
+                    let _ = self
+                        .record_trigger_failure(
+                            workspace_id,
+                            &workflow.name,
+                            trigger_id,
+                            "webhook",
+                            body_val,
+                            msg.clone(),
+                        )
+                        .await;
+                    return Err((StatusCode::UNPROCESSABLE_ENTITY, msg));
+                }
+            }
+        };
+
+        let input = apply_input_defaults(&workflow, &candidate);
+        if let Err(e) = validate_run_input(&workflow, &input) {
+            let msg = format!("invalid_trigger_input: {e}");
+            let _ = self
+                .record_trigger_failure(
+                    workspace_id,
+                    &workflow.name,
+                    trigger_id,
+                    "webhook",
+                    input,
+                    msg.clone(),
+                )
+                .await;
+            return Err((StatusCode::UNPROCESSABLE_ENTITY, msg));
+        }
+
+        let run = self
+            .start_run(StartRunRequest {
+                workspace_id: workspace_id.to_string(),
+                workflow_name: workflow.name.clone(),
+                input,
+                session_id: None,
+                source: "webhook".to_string(),
+                origin: Some(RunOrigin {
+                    kind: "webhook".to_string(),
+                    trigger_id: Some(trigger_id.to_string()),
+                }),
+            })
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        Ok(run.trace_id)
+    }
+
+    /// Rebuilds active `file_watch` watchers when workflows change.
+    pub async fn refresh_trigger_watchers(&self) {
+        if !self.trigger_watcher_started.load(Ordering::SeqCst)
+            || self.shutdown_done.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if self.trigger_watcher_tx.send(ack_tx).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), ack_rx).await;
+        }
+    }
+
+    async fn collect_file_watch_triggers(&self) -> (Vec<PathBuf>, Vec<CompiledFileWatch>) {
+        let Ok(workspaces) = self.store.list_workspaces().await else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut watch_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut compiled = Vec::new();
+
+        for ws in workspaces {
+            let ws_dir = PathBuf::from(&ws.path);
+            let wf_dir = ws_dir.join("workflows");
+            if !wf_dir.exists() {
+                continue;
+            }
+            let ws_canon = canonicalize_event_path(&ws_dir);
+            let Ok(entries) = std::fs::read_dir(&wf_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|x| x.to_str()) != Some("md") {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(parsed) = parse_workflow_markdown(&raw) else {
+                    continue;
+                };
+                for trig in parsed.triggers {
+                    if !trig.enabled
+                        || !trig.trigger_type.trim().eq_ignore_ascii_case("file_watch")
+                        || trig.paths.is_empty()
+                    {
+                        continue;
+                    }
+                    let Ok(debounce_ms) = trig.debounce_ms() else {
+                        continue;
+                    };
+                    let events: HashSet<String> = trig.effective_events().into_iter().collect();
+                    let mut matchers = Vec::new();
+                    for raw_pat in &trig.paths {
+                        if let Some((watch_dir, matcher)) =
+                            compile_watch_pattern(&ws_dir, &ws_canon, raw_pat)
+                        {
+                            watch_dirs.insert(watch_dir);
+                            matchers.push(matcher);
+                        }
+                    }
+                    if !matchers.is_empty() {
+                        compiled.push(CompiledFileWatch {
+                            workspace_id: ws.id.clone(),
+                            ws_canon: ws_canon.clone(),
+                            workflow_name: parsed.name.clone(),
+                            trigger_id: trig.effective_id().to_string(),
+                            events,
+                            debounce_ms,
+                            matchers,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut dirs_vec: Vec<PathBuf> = watch_dirs.into_iter().collect();
+        dirs_vec.sort();
+        (dirs_vec, compiled)
+    }
+
+    /// Starts the debounced `file_watch` workflow trigger loop.
+    pub async fn start_trigger_watcher(self: &Arc<Self>) {
+        let Some(mut reload_rx) = self
+            .trigger_watcher_rx
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        else {
+            return;
+        };
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut guard = self._trigger_watcher_stop.write().await;
+            *guard = Some(stop_tx);
+        }
+
+        let (fs_tx, mut fs_rx) =
+            tokio::sync::mpsc::unbounded_channel::<notify::Result<notify::Event>>();
+        let (init_dirs, mut compiled) = self.collect_file_watch_triggers().await;
+        let mut active_watcher = build_trigger_notify_watcher(&init_dirs, &fs_tx);
+        self.trigger_watcher_started.store(true, Ordering::SeqCst);
+
+        let state_weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut pending: HashMap<(String, String, String, String), PendingFileWatchEvent> =
+                HashMap::new();
+
+            loop {
+                let next_deadline = pending.values().map(|v| v.deadline).min();
+                let sleep_fut = async {
+                    match next_deadline {
+                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+
+                tokio::select! {
+                    _ = &mut stop_rx => {
+                        drop(active_watcher);
+                        break;
+                    }
+                    msg = reload_rx.recv() => {
+                        match msg {
+                            Some(ack_tx) => {
+                                let Some(state) = state_weak.upgrade() else {
+                                    let _ = ack_tx.send(());
+                                    break;
+                                };
+                                let (dirs, next_compiled) = state.collect_file_watch_triggers().await;
+                                active_watcher = build_trigger_notify_watcher(&dirs, &fs_tx);
+                                compiled = next_compiled;
+                                let _ = ack_tx.send(());
+                            }
+                            None => break,
+                        }
+                    }
+                    maybe_fs = fs_rx.recv() => {
+                        let Some(res) = maybe_fs else {
+                            break;
+                        };
+                        let Ok(ev) = res else {
+                            continue;
+                        };
+                        let Some(kind) = map_notify_event_kind(&ev.kind) else {
+                            continue;
+                        };
+                        for path in &ev.paths {
+                            let canon = canonicalize_event_path(path);
+                            if kind != "delete" && canon.is_dir() {
+                                continue;
+                            }
+                            let canon_str = canon.to_string_lossy().to_string();
+                            for sub in &compiled {
+                                if !sub.events.contains(kind) {
+                                    continue;
+                                }
+                                if let Ok(ws_rel) = canon.strip_prefix(&sub.ws_canon) {
+                                    let ws_rel_s = ws_rel.to_string_lossy().replace('\\', "/");
+                                    if (ws_rel_s == ".marklet"
+                                        || ws_rel_s.starts_with(".marklet/")
+                                        || ws_rel_s == ".git"
+                                        || ws_rel_s.starts_with(".git/"))
+                                        && !sub.matchers.iter().any(|m| m.allows_hidden_internal)
+                                    {
+                                        continue;
+                                    }
+                                }
+                                let mut matched_rel: Option<String> = None;
+                                for m in &sub.matchers {
+                                    if let Ok(rel) = canon.strip_prefix(&m.base_canon) {
+                                        let rel_s = rel.to_string_lossy().replace('\\', "/");
+                                        if m.regex.is_match(&rel_s) {
+                                            let eff_path = canon
+                                                .strip_prefix(&sub.ws_canon)
+                                                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                                                .unwrap_or_else(|_| canon_str.clone());
+                                            matched_rel = Some(eff_path);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(effective_path) = matched_rel {
+                                    let key = (
+                                        sub.workspace_id.clone(),
+                                        sub.workflow_name.clone(),
+                                        sub.trigger_id.clone(),
+                                        canon_str.clone(),
+                                    );
+                                    let deadline = tokio::time::Instant::now()
+                                        + Duration::from_millis(sub.debounce_ms);
+                                    pending.insert(
+                                        key,
+                                        PendingFileWatchEvent {
+                                            deadline,
+                                            workspace_id: sub.workspace_id.clone(),
+                                            workflow_name: sub.workflow_name.clone(),
+                                            trigger_id: sub.trigger_id.clone(),
+                                            event_kind: kind.to_string(),
+                                            path: canon_str.clone(),
+                                            effective_path,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ = sleep_fut => {
+                        let now = tokio::time::Instant::now();
+                        let due_keys: Vec<_> = pending
+                            .iter()
+                            .filter(|(_, v)| v.deadline <= now)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        let Some(state) = state_weak.upgrade() else {
+                            break;
+                        };
+                        for k in due_keys {
+                            if let Some(item) = pending.remove(&k) {
+                                let state_c = state.clone();
+                                tokio::spawn(async move {
+                                    state_c.dispatch_file_watch_trigger(item).await;
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    async fn dispatch_file_watch_trigger(self: &Arc<Self>, evt: PendingFileWatchEvent) {
+        let Ok(detail) = self
+            .get_workflow_detail(&evt.workspace_id, &evt.workflow_name)
+            .await
+        else {
+            return;
+        };
+        let Some(workflow) = detail.parsed else {
+            return;
+        };
+        let Some(trigger) = workflow.triggers.iter().find(|t| {
+            t.enabled
+                && t.trigger_type.trim().eq_ignore_ascii_case("file_watch")
+                && t.effective_id() == evt.trigger_id
+        }) else {
+            return;
+        };
+
+        let mut event_obj = serde_json::Map::new();
+        event_obj.insert("path".to_string(), Value::String(evt.effective_path.clone()));
+        event_obj.insert("abs_path".to_string(), Value::String(evt.path.clone()));
+        event_obj.insert("kind".to_string(), Value::String(evt.event_kind.clone()));
+
+        let candidate = if !trigger.input.is_empty() {
+            let mut extra_scope = serde_json::Map::new();
+            extra_scope.insert("event".to_string(), Value::Object(event_obj.clone()));
+            extra_scope.insert("path".to_string(), Value::String(evt.effective_path.clone()));
+            extra_scope.insert("kind".to_string(), Value::String(evt.event_kind.clone()));
+            let ctx = RunContext {
+                extra_scope,
+                ..RunContext::default()
+            };
+            match render_tool_args(&trigger.input, &ctx) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!(
+                        "invalid_trigger_input: failed to render file_watch trigger input: {e}"
+                    );
+                    let _ = self
+                        .record_trigger_failure(
+                            &evt.workspace_id,
+                            &workflow.name,
+                            &evt.trigger_id,
+                            "file_watch",
+                            Value::Object(event_obj),
+                            msg,
+                        )
+                        .await;
+                    return;
+                }
+            }
+        } else {
+            let mut default_input = serde_json::Map::new();
+            default_input.insert("path".to_string(), Value::String(evt.effective_path.clone()));
+            default_input.insert("event".to_string(), Value::String(evt.event_kind.clone()));
+            Value::Object(default_input)
+        };
+
+        let input = apply_input_defaults(&workflow, &candidate);
+        if let Err(e) = validate_run_input(&workflow, &input) {
+            let msg = format!("invalid_trigger_input: {e}");
+            let _ = self
+                .record_trigger_failure(
+                    &evt.workspace_id,
+                    &workflow.name,
+                    &evt.trigger_id,
+                    "file_watch",
+                    input,
+                    msg,
+                )
+                .await;
+            return;
+        }
+
+        let _ = self
+            .start_run(StartRunRequest {
+                workspace_id: evt.workspace_id,
+                workflow_name: workflow.name,
+                input,
+                session_id: None,
+                source: "file_watch".to_string(),
+                origin: Some(RunOrigin {
+                    kind: "file_watch".to_string(),
+                    trigger_id: Some(evt.trigger_id),
+                }),
+            })
+            .await;
+    }
+}
+
+/// Evaluates an ordered multi-rule `NormalizedSchedule` against the shared `last_interval_fire`
+/// and `last_cron_minute` clocks, returning `Some(rule_idx)` when the active rule is due to fire.
+pub fn check_multi_rule_schedule_due(
+    sched: &NormalizedSchedule,
+    key: &(String, String),
+    now_inst: Instant,
+    now_local: &chrono::DateTime<Local>,
+    minute_key: i64,
+    last_interval_fire: &mut HashMap<(String, String), Instant>,
+    last_cron_minute: &mut HashMap<(String, String), i64>,
+) -> Option<usize> {
+    let eval = evaluate_schedule_at(sched, now_local);
+    let rule_idx = eval.rule_index?;
+    let rule = sched.rules.get(rule_idx)?;
+    match &rule.kind {
+        ScheduleKind::IntervalSecs(secs) => match last_interval_fire.get(key) {
+            None => {
+                last_interval_fire.insert(key.clone(), now_inst);
+                None
+            }
+            Some(prev) => {
+                if now_inst.duration_since(*prev) >= Duration::from_secs(*secs) {
+                    last_interval_fire.insert(key.clone(), now_inst);
+                    Some(rule_idx)
+                } else {
+                    None
+                }
+            }
+        },
+        ScheduleKind::Cron(expr) => {
+            if cron_matches(expr, now_local) && last_cron_minute.get(key) != Some(&minute_key) {
+                last_cron_minute.insert(key.clone(), minute_key);
+                last_interval_fire.insert(key.clone(), now_inst);
+                Some(rule_idx)
+            } else {
+                None
+            }
+        }
+    }
+}

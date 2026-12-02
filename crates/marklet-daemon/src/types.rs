@@ -1,0 +1,235 @@
+use std::path::PathBuf;
+
+use marklet_core::config::models::{ModelConfig, ModelProviderKind, PricingCurrency};
+use marklet_core::config::schedule::{NormalizedScheduleRule, ScheduleFirePreview};
+use marklet_core::config::schedules::ManagedServiceConfig;
+use marklet_core::config::tools::{McpServerConfig, ToolConfig};
+use marklet_core::config::workflow::{
+    InferredInputField, ParsedWorkflow, TokenBudgetStatus, WorkflowDiagnostic,
+};
+use marklet_core::engine::events::{ApprovalRequestRecord, RunOrigin, RunStatus};
+use marklet_core::llm::TokenUsage;
+use marklet_core::registry::mcp::McpServerStatus;
+use marklet_core::registry::UnifiedToolInfo;
+use marklet_core::store::turso::{ActiveRunSummary, DailyStatsPoint, WorkflowUsageStats};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::services::ManagedServiceStatus;
+
+pub const DEFAULT_DAEMON_PORT: u16 = 17890;
+pub const DEFAULT_DEV_DAEMON_PORT: u16 = 17891;
+
+/// Returns the default daemon port, keeping dev/test separated from production `17890`.
+pub fn default_daemon_port() -> u16 {
+    if let Some(port) = std::env::var("MARKLET_PORT")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+    {
+        return port;
+    }
+    if marklet_core::store::starter::is_dev_or_test_env() {
+        DEFAULT_DEV_DAEMON_PORT
+    } else {
+        DEFAULT_DAEMON_PORT
+    }
+}
+
+/// Startup configuration for initializing `DaemonState`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    pub marklet_home: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub approval_timeout_ms: u64,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            marklet_home: marklet_core::store::starter::default_marklet_home(),
+            host: "127.0.0.1".to_string(),
+            port: default_daemon_port(),
+            approval_timeout_ms: 300_000,
+        }
+    }
+}
+
+/// Metadata written to `daemon.json` for CLI and UI discovery of a running daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonDiscovery {
+    pub pid: u32,
+    pub url: String,
+    pub port: u16,
+    pub started_at: String,
+}
+
+/// Compact summary of a workflow's schedule configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleSummary {
+    pub expression: String,
+    pub enabled: bool,
+}
+
+/// Directory listing entry for a workspace workflow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowSummary {
+    pub name: String,
+    pub file_name: String,
+    pub description: Option<String>,
+    pub model: Option<String>,
+    pub step_count: usize,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub inputs: Vec<InferredInputField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ScheduleSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget_status: Option<TokenBudgetStatus>,
+    #[serde(default)]
+    pub callable_as_tool: bool,
+}
+
+/// Full parsed markdown, diagnostics, inferred inputs, and budget state for one workflow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowDetail {
+    pub name: String,
+    pub file_name: String,
+    pub raw_markdown: String,
+    pub parsed: Option<ParsedWorkflow>,
+    pub inputs: Vec<InferredInputField>,
+    pub diagnostics: Vec<WorkflowDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget_status: Option<TokenBudgetStatus>,
+}
+
+/// Combined registry tools, MCP statuses, config items, and raw YAML for a workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolsOverview {
+    pub tools: Vec<UnifiedToolInfo>,
+    pub mcp_servers: Vec<McpServerStatus>,
+    pub tool_configs: Vec<ToolConfig>,
+    pub mcp_server_configs: Vec<McpServerConfig>,
+    pub raw_yaml: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+/// Effective default model, configured models, and raw `models.yaml` for a workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelsOverview {
+    pub default: Option<String>,
+    pub models: Vec<ModelConfig>,
+    pub raw_yaml: String,
+}
+
+/// Per-model token usage and estimated cost rollup for `StatsOverview`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelUsageStats {
+    pub model: String,
+    pub provider: Option<ModelProviderKind>,
+    pub calls: usize,
+    pub tokens: TokenUsage,
+    pub estimated_cost: Option<f64>,
+    pub currency: Option<PricingCurrency>,
+}
+
+/// Aggregated dashboard metrics across runs, tokens, costs, approvals, and daily history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatsOverview {
+    pub range: String,
+    pub scope: String,
+    pub total_runs: usize,
+    pub completed_runs: usize,
+    pub failed_runs: usize,
+    pub rejected_runs: usize,
+    pub cancelled_runs: usize,
+    pub running_runs: usize,
+    pub waiting_approval_runs: usize,
+    pub avg_latency_ms: u64,
+    pub tokens: TokenUsage,
+    pub estimated_cost_usd: f64,
+    pub estimated_cost_cny: f64,
+    pub active_runs: Vec<ActiveRunSummary>,
+    pub pending_approvals: Vec<ApprovalRequestRecord>,
+    pub daily: Vec<DailyStatsPoint>,
+    pub by_model: Vec<ModelUsageStats>,
+    pub by_workflow: Vec<WorkflowUsageStats>,
+}
+
+/// Kind discriminant for scheduled items returned by `/api/v1/schedules`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleItemKind {
+    Workflow,
+}
+
+/// Configured background services, live statuses, and raw `schedules.yaml` for a workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedServicesOverview {
+    pub services: Vec<ManagedServiceConfig>,
+    pub service_statuses: Vec<ManagedServiceStatus>,
+    pub raw_yaml: String,
+}
+
+/// Live schedule status, active rule preview, and budget state for a scheduled workflow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleStatusItem {
+    pub kind: ScheduleItemKind,
+    pub item_id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub target_label: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub workflow_name: String,
+    pub expression: String,
+    pub enabled: bool,
+    pub last_run_at: Option<String>,
+    pub last_run_status: Option<RunStatus>,
+    pub last_trace_id: Option<String>,
+    pub next_run_at: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<NormalizedScheduleRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_rule_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_rule_label: Option<String>,
+    #[serde(default)]
+    pub in_silent_window: bool,
+    #[serde(default)]
+    pub upcoming_runs: Vec<ScheduleFirePreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget_status: Option<TokenBudgetStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_skip_reason: Option<String>,
+}
+
+/// Request payload to start a workflow run via HTTP or daemon triggers.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StartRunRequest {
+    pub workspace_id: String,
+    pub workflow_name: String,
+    #[serde(default)]
+    pub input: Value,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default = "default_source")]
+    pub source: String,
+    #[serde(default)]
+    pub origin: Option<RunOrigin>,
+}
+
+fn default_source() -> String {
+    "http".to_string()
+}
+
+pub(crate) fn normalize_opt_string(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}

@@ -1,0 +1,378 @@
+use std::path::Path as StdPath;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use marklet_core::config::models::ModelConfig;
+use marklet_core::config::tools::{McpServerConfig, ToolConfig};
+use marklet_core::engine::events::RunEvent;
+use marklet_core::llm::build_provider;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::{DaemonState, ModelsOverview, ToolsOverview};
+
+use super::api_err;
+
+pub(super) async fn get_tools(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<ToolsOverview>, (StatusCode, Json<Value>)> {
+    let rt = state
+        .ensure_runtime(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(state.build_tools_overview(&rt).await))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ToolsRawQuery {
+    #[serde(default)]
+    file: Option<String>,
+}
+
+pub(super) async fn get_tools_raw(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Query(query): Query<ToolsRawQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (file, raw_yaml) = state
+        .get_tools_raw_file(&id, query.file.as_deref())
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "file": file, "raw_yaml": raw_yaml })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct SaveYamlBody {
+    raw_yaml: String,
+}
+
+pub(super) async fn save_tools_raw(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Query(query): Query<ToolsRawQuery>,
+    Json(body): Json<SaveYamlBody>,
+) -> Result<Json<ToolsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .save_tools_yaml_for_file(&id, query.file.as_deref(), &body.raw_yaml)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+pub(super) async fn save_tools(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SaveYamlBody>,
+) -> Result<Json<ToolsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .save_tools_yaml(&id, &body.raw_yaml)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpsertToolBody {
+    #[serde(default)]
+    original_name: Option<String>,
+    tool: ToolConfig,
+}
+
+pub(super) async fn upsert_tool_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertToolBody>,
+) -> Result<Json<ToolsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .upsert_tool(&id, body.original_name.as_deref(), body.tool)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+pub(super) async fn delete_tool_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, tool_name)): Path<(String, String)>,
+) -> Result<Json<ToolsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .delete_tool(&id, &tool_name)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpsertMcpBody {
+    #[serde(default)]
+    original_name: Option<String>,
+    server: McpServerConfig,
+}
+
+pub(super) async fn upsert_mcp_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertMcpBody>,
+) -> Result<Json<ToolsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .upsert_mcp_server(&id, body.original_name.as_deref(), body.server)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+pub(super) async fn delete_mcp_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, server)): Path<(String, String)>,
+) -> Result<Json<ToolsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .delete_mcp_server(&id, &server)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+pub(super) async fn reconnect_mcp(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, server)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let rt = state
+        .ensure_runtime(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    let ws_path = StdPath::new(&rt.workspace.path);
+    let status = rt
+        .registry
+        .reconnect_mcp(&server, &rt.tools_file, ws_path, &rt.resolver, &rt.redactor)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    let servers = rt.registry.mcp_statuses().await;
+    let _ = state.events_tx.send(RunEvent::McpStatusChanged {
+        workspace_id: id.clone(),
+        servers: servers.clone(),
+    });
+    let _ = state.events_tx.send(RunEvent::WorkspaceChanged {
+        workspace_id: id.clone(),
+    });
+    state.maybe_spawn_mcp_reconnect(&id, rt.clone()).await;
+    Ok(Json(json!({
+        "server": status,
+        "mcp_servers": servers,
+        "tools": rt.registry.list_tools().await
+    })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct TestToolBody {
+    #[serde(default)]
+    args: Value,
+}
+
+pub(super) async fn test_tool(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, tool_name)): Path<(String, String)>,
+    Json(body): Json<TestToolBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let rt = state
+        .ensure_runtime(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    let args = if body.args.is_null() {
+        json!({})
+    } else {
+        body.args
+    };
+    let t0 = Instant::now();
+    let outcome = rt
+        .registry
+        .execute(&tool_name, &args, &rt.resolver, &rt.redactor)
+        .await;
+    let ok = outcome.is_ok();
+    let output = rt.redactor.redact_str(&outcome.into_tool_content());
+    Ok(Json(json!({
+        "ok": ok,
+        "output": output,
+        "latency_ms": t0.elapsed().as_millis() as u64
+    })))
+}
+
+pub(super) async fn get_models(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<ModelsOverview>, (StatusCode, Json<Value>)> {
+    let rt = state
+        .ensure_runtime(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    let path = StdPath::new(&rt.workspace.path).join("config/models.yaml");
+    let raw_yaml = std::fs::read_to_string(path).unwrap_or_default();
+    Ok(Json(ModelsOverview {
+        default: rt.default_model.clone(),
+        models: rt.models.values().cloned().collect(),
+        raw_yaml,
+    }))
+}
+
+pub(super) async fn save_models(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<ModelsOverview>, (StatusCode, Json<Value>)> {
+    if let Some(raw_yaml) = body.get("raw_yaml").and_then(|v| v.as_str()) {
+        let overview = state
+            .save_models_yaml(&id, raw_yaml)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        return Ok(Json(overview));
+    }
+    if let Some(def_val) = body.get("default") {
+        let name = if def_val.is_null() {
+            None
+        } else {
+            def_val.as_str()
+        };
+        let overview = state
+            .set_default_model(&id, name)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+        return Ok(Json(overview));
+    }
+    Err(api_err(
+        StatusCode::BAD_REQUEST,
+        "Request body must contain `raw_yaml` or `default`",
+    ))
+}
+
+pub(super) async fn set_default_model_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<ModelsOverview>, (StatusCode, Json<Value>)> {
+    let target = if name == "__none__" {
+        None
+    } else {
+        Some(name.as_str())
+    };
+    let overview = state
+        .set_default_model(&id, target)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+pub(super) async fn clear_default_model_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<ModelsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .set_default_model(&id, None)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpsertModelBody {
+    #[serde(default)]
+    original_name: Option<String>,
+    model: ModelConfig,
+}
+
+pub(super) async fn upsert_model_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertModelBody>,
+) -> Result<Json<ModelsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .upsert_model(&id, body.original_name.as_deref(), body.model)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+pub(super) async fn delete_model_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<ModelsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .delete_model(&id, &name)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+pub(super) async fn test_model(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let rt = state
+        .ensure_runtime(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    let model = rt
+        .models
+        .get(&name)
+        .cloned()
+        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("model `{name}` not found")))?;
+
+    match build_provider(&model, &rt.resolver, &rt.redactor) {
+        Err(e) => Ok(Json(json!({ "ok": false, "message": e.to_string() }))),
+        Ok(provider) => match provider.test_connection().await {
+            Ok(msg) => Ok(Json(json!({ "ok": true, "message": msg }))),
+            Err(e) => Ok(Json(json!({ "ok": false, "message": e.to_string() }))),
+        },
+    }
+}
+
+pub(super) async fn list_secrets(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let secrets = state
+        .list_workspace_secrets(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(json!({ "secrets": secrets })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct SetSecretBody {
+    value: String,
+}
+
+pub(super) async fn set_secret(
+    State(state): State<Arc<DaemonState>>,
+    Path(key): Path<String>,
+    Json(body): Json<SetSecretBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let store = marklet_core::config::secrets::SecretStore::new(state.marklet_home.clone());
+    store
+        .set(&key, &body.value)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    // Refresh workspace runtimes so resolver/redactor pick up new secret
+    let ws_ids: Vec<String> = state
+        .store
+        .list_workspaces()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| w.id)
+        .collect();
+    for wid in ws_ids {
+        let _ = state.reload_workspace(&wid).await;
+    }
+    Ok(Json(json!({ "key": key, "saved": true })))
+}
+
+pub(super) async fn delete_secret(
+    State(state): State<Arc<DaemonState>>,
+    Path(key): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let store = marklet_core::config::secrets::SecretStore::new(state.marklet_home.clone());
+    store
+        .delete(&key)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "key": key, "deleted": true })))
+}

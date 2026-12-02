@@ -1,0 +1,546 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use marklet_core::config::models::{
+    load_default_model_for_workspace, load_models_for_workspace, ModelConfig,
+};
+use marklet_core::config::schedules::{
+    load_schedules_file, migrate_scheduled_jobs, SchedulesYamlFile,
+};
+use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+use marklet_core::config::tools::{load_tools_file, ToolsYamlFile};
+use marklet_core::config::workflow::ParsedWorkflow;
+use marklet_core::engine::approval::ApprovalBroker;
+use marklet_core::engine::events::RunEvent;
+use marklet_core::registry::mcp::McpServerState;
+use marklet_core::registry::ToolRegistry;
+use marklet_core::store::starter::{ensure_starter_workspace, seed_workspace_files};
+use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
+use notify::{EventKind, RecursiveMode, Watcher};
+use tokio::sync::{broadcast, RwLock};
+
+use crate::services::ServiceManager;
+use crate::types::{DaemonConfig, DaemonDiscovery};
+use crate::DaemonState;
+
+/// Loaded runtime resources (tools registry, models, secrets, services) for one workspace.
+pub struct WorkspaceRuntime {
+    pub workspace: WorkspaceRecord,
+    pub tools_file: ToolsYamlFile,
+    pub schedules_file: SchedulesYamlFile,
+    pub registry: Arc<ToolRegistry>,
+    pub models: BTreeMap<String, ModelConfig>,
+    pub default_model: Option<String>,
+    pub resolver: Arc<SecretResolver>,
+    pub redactor: Arc<SecretRedactor>,
+    pub mcp_reconnect_active: AtomicBool,
+}
+
+struct RuntimeReconnectGuard(Arc<WorkspaceRuntime>);
+
+impl Drop for RuntimeReconnectGuard {
+    fn drop(&mut self) {
+        self.0.mcp_reconnect_active.store(false, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn default_mcp_reconnect_interval() -> Duration {
+    if let Ok(raw) = std::env::var("MARKLET_MCP_RECONNECT_SECS") {
+        if let Ok(secs) = raw.trim().parse::<f64>() {
+            if secs.is_finite() && secs > 0.0 {
+                return Duration::from_secs_f64(secs.clamp(0.05, 3600.0));
+            }
+        }
+    }
+    Duration::from_secs(30)
+}
+
+impl WorkspaceRuntime {
+    /// Returns the names of all MCP servers configured in this workspace's tool configs.
+    pub fn configured_mcp_servers(&self) -> HashSet<String> {
+        self.tools_file
+            .mcp_servers
+            .iter()
+            .map(|s| s.name.clone())
+            .collect()
+    }
+}
+
+impl DaemonState {
+    /// Opens SQLite state, seeds the starter workspace, loads runtimes, and starts background watchers.
+    pub async fn initialize(config: DaemonConfig) -> Result<Arc<Self>, String> {
+        std::fs::create_dir_all(&config.marklet_home).map_err(|e| e.to_string())?;
+        let db_path = config.marklet_home.join("state.db");
+        let store = Arc::new(TursoStore::open(&db_path).await?);
+        store.recover_orphaned_runs().await?;
+        ensure_starter_workspace(&config.marklet_home, &store).await?;
+
+        let (events_tx, _) = broadcast::channel(512);
+        let approval_broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+        let services = Arc::new(ServiceManager::new(events_tx.clone()));
+
+        let (trigger_watcher_tx, trigger_watcher_rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(Self {
+            marklet_home: config.marklet_home.clone(),
+            store,
+            events_tx,
+            approval_broker,
+            services,
+            runtimes: Arc::new(RwLock::new(HashMap::new())),
+            active_runs: AtomicUsize::new(0),
+            running_cancels: RwLock::new(HashMap::new()),
+            scheduler_last_fire: RwLock::new(HashMap::new()),
+            scheduler_last_skip: RwLock::new(HashMap::new()),
+            started_at: Instant::now(),
+            approval_timeout_ms: config.approval_timeout_ms,
+            listen_url: RwLock::new(None),
+            mcp_reconnect_interval: Arc::new(RwLock::new(default_mcp_reconnect_interval())),
+            shutdown_done: Arc::new(AtomicBool::new(false)),
+            _watcher_stop: RwLock::new(None),
+            _trigger_watcher_stop: RwLock::new(None),
+            trigger_watcher_tx,
+            trigger_watcher_rx: std::sync::Mutex::new(Some(trigger_watcher_rx)),
+            trigger_watcher_started: AtomicBool::new(false),
+            _scheduler_stop: RwLock::new(None),
+        });
+
+        let workspaces = state.store.list_workspaces().await?;
+        for ws in workspaces {
+            if Path::new(&ws.path).exists() {
+                let _ = state.reload_workspace(&ws.id).await;
+            }
+        }
+
+        state.start_file_watcher().await;
+        state.start_trigger_watcher().await;
+        if std::env::var("MARKLET_DISABLE_SCHEDULER").ok().as_deref() != Some("1") {
+            state.start_scheduler().await;
+        }
+        Ok(state)
+    }
+
+    /// Stops scheduler/watchers, shuts down managed services, and removes the PID discovery file.
+    pub async fn shutdown(&self) {
+        if self.shutdown_done.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        {
+            let mut sched_stop = self._scheduler_stop.write().await;
+            if let Some(tx) = sched_stop.take() {
+                let _ = tx.send(());
+            }
+        }
+        {
+            let mut watch_stop = self._watcher_stop.write().await;
+            if let Some(tx) = watch_stop.take() {
+                let _ = tx.send(());
+            }
+        }
+        self.trigger_watcher_started.store(false, Ordering::SeqCst);
+        {
+            let mut trig_stop = self._trigger_watcher_stop.write().await;
+            if let Some(tx) = trig_stop.take() {
+                let _ = tx.send(());
+            }
+        }
+        self.services.shutdown_all().await;
+
+        let discovery_path = self.marklet_home.join("daemon.json");
+        if let Ok(raw) = std::fs::read_to_string(&discovery_path) {
+            if let Ok(info) = serde_json::from_str::<DaemonDiscovery>(&raw) {
+                if info.pid == std::process::id() {
+                    let _ = std::fs::remove_file(&discovery_path);
+                }
+            }
+        }
+    }
+
+    /// Starts the workspace `workflows/` and `config/` filesystem watcher.
+    pub async fn start_file_watcher(self: &Arc<Self>) {
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut guard = self._watcher_stop.write().await;
+            *guard = Some(stop_tx);
+        }
+
+        let (fs_tx, mut fs_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+        let watcher_res = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(evt) = res {
+                match evt.kind {
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {
+                        for p in evt.paths {
+                            let _ = fs_tx.send(p);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let Ok(mut watcher) = watcher_res else {
+            return;
+        };
+
+        if let Ok(workspaces) = self.store.list_workspaces().await {
+            for ws in workspaces {
+                let p = PathBuf::from(&ws.path);
+                if p.join("workflows").exists() {
+                    let _ = watcher.watch(&p.join("workflows"), RecursiveMode::NonRecursive);
+                }
+                if p.join("config").exists() {
+                    let _ = watcher.watch(&p.join("config"), RecursiveMode::NonRecursive);
+                }
+            }
+        }
+
+        let state_weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let _kept_watcher = watcher;
+            let mut pending_paths: Vec<PathBuf> = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    maybe_path = fs_rx.recv() => {
+                        match maybe_path {
+                            None => break,
+                            Some(p) => {
+                                pending_paths.push(p);
+                                // Coalesce burst editor writes
+                                tokio::time::sleep(Duration::from_millis(220)).await;
+                                while let Ok(extra) = fs_rx.try_recv() {
+                                    pending_paths.push(extra);
+                                }
+                                let Some(state) = state_weak.upgrade() else {
+                                    break;
+                                };
+                                let paths = std::mem::take(&mut pending_paths);
+                                state.handle_fs_changes(paths).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    async fn handle_fs_changes(&self, paths: Vec<PathBuf>) {
+        let Ok(workspaces) = self.store.list_workspaces().await else {
+            return;
+        };
+        let mut reloaded = HashSet::new();
+        for ws in workspaces {
+            let ws_path = PathBuf::from(&ws.path);
+            let touches_ws = paths.iter().any(|p| p.starts_with(&ws_path));
+            if touches_ws && reloaded.insert(ws.id.clone()) {
+                let touches_config = paths.iter().any(|p| p.starts_with(ws_path.join("config")));
+                if touches_config {
+                    let _ = self.reload_workspace(&ws.id).await;
+                }
+                let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+                    workspace_id: ws.id,
+                });
+            }
+        }
+        if paths
+            .iter()
+            .any(|p| p.extension().and_then(|x| x.to_str()) == Some("md"))
+        {
+            self.refresh_trigger_watchers().await;
+        }
+    }
+
+    /// Reloads tools, MCP connections, schedules/services, and models for `workspace_id`.
+    pub async fn reload_workspace(&self, workspace_id: &str) -> Result<Arc<WorkspaceRuntime>, String> {
+        let ws = self
+            .store
+            .get_workspace(workspace_id)
+            .await?
+            .ok_or_else(|| format!("workspace `{workspace_id}` not found"))?;
+        let ws_dir = PathBuf::from(&ws.path);
+        migrate_scheduled_jobs(&ws_dir)?;
+        let resolver = Arc::new(SecretResolver::new(self.marklet_home.clone(), Some(&ws_dir)));
+        let redactor = Arc::new(SecretRedactor::new());
+        let tools_file = load_tools_file(&ws_dir).map_err(|e| e.to_string())?;
+        let schedules_file = load_schedules_file(&ws_dir).map_err(|e| e.to_string())?;
+        let models =
+            load_models_for_workspace(&self.marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
+        let default_model = load_default_model_for_workspace(&self.marklet_home, Some(&ws_dir))
+            .map_err(|e| e.to_string())?;
+        let allow_autostart =
+            std::env::var("MARKLET_DISABLE_SERVICES").ok().as_deref() != Some("1");
+        self.services
+            .sync_workspace_services(
+                workspace_id,
+                &ws.name,
+                &ws_dir,
+                &schedules_file.services,
+                &resolver,
+                &redactor,
+                allow_autostart,
+            )
+            .await;
+
+        let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+        registry
+            .reload(&ws_dir, &tools_file, &resolver, &redactor)
+            .await;
+
+        let rt = Arc::new(WorkspaceRuntime {
+            workspace: ws,
+            tools_file,
+            schedules_file,
+            registry,
+            models,
+            default_model,
+            resolver,
+            redactor,
+            mcp_reconnect_active: AtomicBool::new(false),
+        });
+
+        let servers = rt.registry.mcp_statuses().await;
+        let has_disconnected_mcp = servers.iter().any(|s| s.state != McpServerState::Connected);
+        {
+            let mut guard = self.runtimes.write().await;
+            guard.insert(workspace_id.to_string(), rt.clone());
+        }
+        let _ = self.events_tx.send(RunEvent::McpStatusChanged {
+            workspace_id: workspace_id.to_string(),
+            servers,
+        });
+
+        if has_disconnected_mcp {
+            self.spawn_mcp_reconnect_if_needed(workspace_id.to_string(), rt.clone());
+        }
+
+        self.refresh_trigger_watchers().await;
+        Ok(rt)
+    }
+
+    /// Configures the steady-state retry interval for background MCP reconnect attempts.
+    pub async fn set_mcp_reconnect_interval(&self, interval: Duration) {
+        let mut guard = self.mcp_reconnect_interval.write().await;
+        *guard = interval.max(Duration::from_millis(50));
+    }
+
+    pub(crate) fn spawn_mcp_reconnect_if_needed(
+        &self,
+        workspace_id: String,
+        rt: Arc<WorkspaceRuntime>,
+    ) {
+        if self.shutdown_done.load(Ordering::SeqCst) {
+            return;
+        }
+        if rt.mcp_reconnect_active.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let runtimes = self.runtimes.clone();
+        let events_tx = self.events_tx.clone();
+        let shutdown_done = self.shutdown_done.clone();
+        let reconnect_interval = self.mcp_reconnect_interval.clone();
+        tokio::spawn(async move {
+            let _guard = RuntimeReconnectGuard(rt.clone());
+            let initial_delays = [
+                Duration::from_millis(500),
+                Duration::from_millis(1500),
+                Duration::from_millis(3000),
+                Duration::from_millis(5000),
+                Duration::from_millis(5000),
+            ];
+            let mut attempt: usize = 0;
+
+            loop {
+                let steady = *reconnect_interval.read().await;
+                let delay = if attempt < initial_delays.len() {
+                    initial_delays[attempt].min(steady)
+                } else {
+                    steady
+                };
+                attempt = attempt.saturating_add(1);
+
+                tokio::time::sleep(delay).await;
+                if shutdown_done.load(Ordering::SeqCst) {
+                    return;
+                }
+                let still_current = {
+                    let guard = runtimes.read().await;
+                    guard
+                        .get(&workspace_id)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+                };
+                if !still_current {
+                    return;
+                }
+
+                let failed_servers: Vec<String> = rt
+                    .registry
+                    .mcp_statuses()
+                    .await
+                    .into_iter()
+                    .filter(|s| s.state != McpServerState::Connected)
+                    .map(|s| s.name)
+                    .collect();
+                if failed_servers.is_empty() {
+                    return;
+                }
+
+                let ws_path = Path::new(&rt.workspace.path);
+                let mut reconnected_any = false;
+                for name in failed_servers {
+                    if shutdown_done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Ok(status) = rt
+                        .registry
+                        .reconnect_mcp(&name, &rt.tools_file, ws_path, &rt.resolver, &rt.redactor)
+                        .await
+                    {
+                        if status.state == McpServerState::Connected {
+                            reconnected_any = true;
+                        }
+                    }
+                }
+
+                if reconnected_any {
+                    let servers = rt.registry.mcp_statuses().await;
+                    let all_connected = servers.iter().all(|s| s.state == McpServerState::Connected);
+                    let _ = events_tx.send(RunEvent::McpStatusChanged {
+                        workspace_id: workspace_id.clone(),
+                        servers,
+                    });
+                    let _ = events_tx.send(RunEvent::WorkspaceChanged {
+                        workspace_id: workspace_id.clone(),
+                    });
+                    if all_connected {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    pub(crate) async fn maybe_spawn_mcp_reconnect(
+        &self,
+        workspace_id: &str,
+        rt: Arc<WorkspaceRuntime>,
+    ) {
+        if rt
+            .registry
+            .mcp_statuses()
+            .await
+            .iter()
+            .any(|s| s.state != McpServerState::Connected)
+        {
+            self.spawn_mcp_reconnect_if_needed(workspace_id.to_string(), rt);
+        }
+    }
+
+    /// Returns a cached runtime for `workspace_id` or loads it on demand.
+    pub async fn ensure_runtime(&self, workspace_id: &str) -> Result<Arc<WorkspaceRuntime>, String> {
+        {
+            let guard = self.runtimes.read().await;
+            if let Some(rt) = guard.get(workspace_id) {
+                return Ok(rt.clone());
+            }
+        }
+        self.reload_workspace(workspace_id).await
+    }
+
+    /// Registers a workspace path (seeding starter files if requested) and loads its runtime.
+    pub async fn register_workspace(
+        &self,
+        name: Option<String>,
+        path: &str,
+        seed_if_empty: bool,
+    ) -> Result<WorkspaceRecord, String> {
+        let ws_path = PathBuf::from(path);
+        if !ws_path.exists() {
+            if seed_if_empty {
+                seed_workspace_files(&ws_path)?;
+            } else {
+                return Err(format!("workspace path `{}` does not exist", ws_path.display()));
+            }
+        }
+        let canonical = ws_path
+            .canonicalize()
+            .unwrap_or_else(|_| ws_path.clone())
+            .to_string_lossy()
+            .to_string();
+
+        if let Some(existing) = self.store.get_workspace_by_path(&canonical).await? {
+            let _ = self.reload_workspace(&existing.id).await;
+            return Ok(existing);
+        }
+
+        if seed_if_empty
+            && !ws_path.join("workflows").exists()
+            && !ws_path.join("config").exists()
+        {
+            seed_workspace_files(&ws_path)?;
+        }
+
+        let dir_name = ws_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+        let slug: String = dir_name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let id = format!(
+            "{}-{}",
+            slug.trim_matches('-'),
+            &uuid::Uuid::new_v4().simple().to_string()[..6]
+        );
+        let rec = WorkspaceRecord {
+            id,
+            name: name.filter(|s| !s.trim().is_empty()).unwrap_or(dir_name),
+            path: canonical,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        self.store.upsert_workspace(&rec).await?;
+        self.reload_workspace(&rec.id).await?;
+        let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+            workspace_id: rec.id.clone(),
+        });
+        Ok(rec)
+    }
+}
+
+pub(crate) fn collect_referenced_mcp_servers(
+    workflow: &ParsedWorkflow,
+    configured_mcp: &HashSet<String>,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for step in &workflow.steps {
+        if let Some(tool_name) = step.tool.as_deref() {
+            if let Some((prefix, _)) = tool_name.trim().split_once('.') {
+                if configured_mcp.contains(prefix) {
+                    out.insert(prefix.to_string());
+                }
+            }
+        }
+        for allowed in &step.tools {
+            let trimmed = allowed.trim();
+            if trimmed == "*" {
+                out.extend(configured_mcp.iter().cloned());
+                return out;
+            }
+            if let Some(prefix) = trimmed.strip_suffix(".*") {
+                if configured_mcp.contains(prefix) {
+                    out.insert(prefix.to_string());
+                }
+            } else if let Some((prefix, _)) = trimmed.split_once('.') {
+                if configured_mcp.contains(prefix) {
+                    out.insert(prefix.to_string());
+                }
+            }
+        }
+    }
+    out
+}

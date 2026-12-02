@@ -1,0 +1,569 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use marklet_core::config::models::{
+    config_to_entry, load_workspace_models_file, parse_models_yaml, serialize_models_yaml,
+    validate_model_entry, ModelConfig, ModelProviderKind,
+};
+use marklet_core::config::secrets::extract_env_var_names;
+use marklet_core::config::tools::{
+    list_tool_config_files, load_single_tools_file, parse_tools_yaml, read_single_tools_file,
+    serialize_tools_yaml, validate_rel_tool_config_path, validate_tools_diagnostics,
+    write_single_tools_file, McpServerConfig, ToolConfig, ToolsYamlFile,
+};
+use marklet_core::config::workflow::{DiagnosticSeverity, ParsedWorkflow};
+use marklet_core::engine::events::RunEvent;
+use marklet_core::registry::mcp::McpServerState;
+
+use crate::types::{normalize_opt_string, ModelsOverview, ToolsOverview};
+use crate::workspace_runtime::{collect_referenced_mcp_servers, WorkspaceRuntime};
+use crate::DaemonState;
+
+impl DaemonState {
+    /// Builds the unified tools & MCP overview snapshot for `rt`.
+    pub async fn build_tools_overview(&self, rt: &WorkspaceRuntime) -> ToolsOverview {
+        let ws_path = Path::new(&rt.workspace.path);
+        let raw_yaml = read_single_tools_file(ws_path, "config/tools.yaml").unwrap_or_default();
+        let files = list_tool_config_files(ws_path)
+            .unwrap_or_else(|_| vec!["config/tools.yaml".to_string()]);
+        ToolsOverview {
+            tools: rt.registry.list_tools().await,
+            mcp_servers: rt.registry.mcp_statuses().await,
+            tool_configs: rt.tools_file.tools.clone(),
+            mcp_server_configs: rt.tools_file.mcp_servers.clone(),
+            raw_yaml,
+            files,
+        }
+    }
+
+    /// Reads the raw YAML contents of a workspace tool configuration file.
+    pub async fn get_tools_raw_file(
+        &self,
+        workspace_id: &str,
+        rel_file: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let target_rel = validate_rel_tool_config_path(rel_file.unwrap_or("config/tools.yaml"))
+            .map_err(|e| e.to_string())?;
+        let raw_yaml = read_single_tools_file(Path::new(&rt.workspace.path), &target_rel)
+            .map_err(|e| e.to_string())?;
+        Ok((target_rel, raw_yaml))
+    }
+
+    /// Validates and saves `config/tools.yaml`, reloading workspace tools and MCP servers.
+    pub async fn save_tools_yaml(
+        &self,
+        workspace_id: &str,
+        raw_yaml: &str,
+    ) -> Result<ToolsOverview, String> {
+        self.save_tools_yaml_for_file(workspace_id, Some("config/tools.yaml"), raw_yaml)
+            .await
+    }
+
+    /// Validates and saves a specific workspace tool config file (`config/tools.yaml` or `config/tools/*.yaml`).
+    pub async fn save_tools_yaml_for_file(
+        &self,
+        workspace_id: &str,
+        rel_file: Option<&str>,
+        raw_yaml: &str,
+    ) -> Result<ToolsOverview, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_dir = Path::new(&rt.workspace.path);
+        let target_rel = validate_rel_tool_config_path(rel_file.unwrap_or("config/tools.yaml"))
+            .map_err(|e| e.to_string())?;
+        let mut parsed_target =
+            parse_tools_yaml(raw_yaml, &target_rel).map_err(|e| e.to_string())?;
+        for t in &mut parsed_target.tools {
+            t.source_file = Some(target_rel.clone());
+        }
+        for s in &mut parsed_target.mcp_servers {
+            s.source_file = Some(target_rel.clone());
+        }
+
+        // Validate combined workspace tools across all split files before writing.
+        let mut merged = ToolsYamlFile::default();
+        for t in &rt.tools_file.tools {
+            if t.source_file.as_deref().unwrap_or("config/tools.yaml") != target_rel {
+                merged.tools.push(t.clone());
+            }
+        }
+        for s in &rt.tools_file.mcp_servers {
+            if s.source_file.as_deref().unwrap_or("config/tools.yaml") != target_rel {
+                merged.mcp_servers.push(s.clone());
+            }
+        }
+        merged.tools.extend(parsed_target.tools);
+        merged.mcp_servers.extend(parsed_target.mcp_servers);
+
+        if let Some(err_diag) = validate_tools_diagnostics(&merged)
+            .into_iter()
+            .find(|d| d.severity == DiagnosticSeverity::Error)
+        {
+            return Err(err_diag.message);
+        }
+
+        write_single_tools_file(ws_dir, &target_rel, raw_yaml).map_err(|e| e.to_string())?;
+        let next_rt = self.reload_workspace(workspace_id).await?;
+        let mcp_servers = next_rt.registry.mcp_statuses().await;
+        let _ = self.events_tx.send(RunEvent::McpStatusChanged {
+            workspace_id: workspace_id.to_string(),
+            servers: mcp_servers.clone(),
+        });
+        Ok(self.build_tools_overview(&next_rt).await)
+    }
+
+    /// Inserts or updates a structured tool config entry inside its target YAML file.
+    pub async fn upsert_tool(
+        &self,
+        workspace_id: &str,
+        original_name: Option<&str>,
+        mut config: ToolConfig,
+    ) -> Result<ToolsOverview, String> {
+        config.name = config.name.trim().to_string();
+        config.display_name = normalize_opt_string(config.display_name);
+        config.command = normalize_opt_string(config.command);
+        config.cwd = normalize_opt_string(config.cwd);
+        config.url = normalize_opt_string(config.url);
+        config.method = normalize_opt_string(config.method);
+
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_dir = Path::new(&rt.workspace.path);
+        let orig_opt = original_name.map(str::trim).filter(|s| !s.is_empty());
+
+        let (orig_file, requested_file) = match orig_opt {
+            Some(orig) => {
+                let existing = rt
+                    .tools_file
+                    .tools
+                    .iter()
+                    .find(|t| t.name == orig)
+                    .ok_or_else(|| format!("tool `{orig}` not found"))?;
+                let existing_file = existing
+                    .source_file
+                    .as_deref()
+                    .unwrap_or("config/tools.yaml")
+                    .to_string();
+                let req = config
+                    .source_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&existing_file);
+                let target_rel = validate_rel_tool_config_path(req).map_err(|e| e.to_string())?;
+                (Some((orig.to_string(), existing_file)), target_rel)
+            }
+            None => {
+                let req = config
+                    .source_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("config/tools.yaml");
+                let target_rel = validate_rel_tool_config_path(req).map_err(|e| e.to_string())?;
+                (None, target_rel)
+            }
+        };
+
+        config.source_file = Some(requested_file.clone());
+        let mut target_doc =
+            load_single_tools_file(ws_dir, &requested_file).map_err(|e| e.to_string())?;
+
+        match orig_opt {
+            Some(orig) if orig_file.as_ref().is_some_and(|(_, f)| f == &requested_file) => {
+                let Some(idx) = target_doc.tools.iter().position(|t| t.name == orig) else {
+                    return Err(format!("tool `{orig}` not found in `{requested_file}`"));
+                };
+                target_doc.tools[idx] = config;
+            }
+            _ => {
+                if let Some((orig, prev_file)) = &orig_file {
+                    let mut prev_doc =
+                        load_single_tools_file(ws_dir, prev_file).map_err(|e| e.to_string())?;
+                    prev_doc.tools.retain(|t| t.name != *orig);
+                    let prev_yaml = serialize_tools_yaml(&prev_doc).map_err(|e| e.to_string())?;
+                    write_single_tools_file(ws_dir, prev_file, &prev_yaml)
+                        .map_err(|e| e.to_string())?;
+                }
+                target_doc.tools.push(config);
+            }
+        }
+
+        let yaml = serialize_tools_yaml(&target_doc).map_err(|e| e.to_string())?;
+        self.save_tools_yaml_for_file(workspace_id, Some(&requested_file), &yaml)
+            .await
+    }
+
+    /// Removes a tool entry from its owning tool configuration file.
+    pub async fn delete_tool(
+        &self,
+        workspace_id: &str,
+        tool_name: &str,
+    ) -> Result<ToolsOverview, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_dir = Path::new(&rt.workspace.path);
+        let existing = rt
+            .tools_file
+            .tools
+            .iter()
+            .find(|t| t.name == tool_name)
+            .ok_or_else(|| format!("tool `{tool_name}` not found"))?;
+        let target_file = existing
+            .source_file
+            .as_deref()
+            .unwrap_or("config/tools.yaml")
+            .to_string();
+        let mut doc = load_single_tools_file(ws_dir, &target_file).map_err(|e| e.to_string())?;
+        let before = doc.tools.len();
+        doc.tools.retain(|t| t.name != tool_name);
+        if doc.tools.len() == before {
+            return Err(format!("tool `{tool_name}` not found"));
+        }
+        let yaml = serialize_tools_yaml(&doc).map_err(|e| e.to_string())?;
+        self.save_tools_yaml_for_file(workspace_id, Some(&target_file), &yaml)
+            .await
+    }
+
+    /// Inserts or updates an MCP server definition inside its target tool config file.
+    pub async fn upsert_mcp_server(
+        &self,
+        workspace_id: &str,
+        original_name: Option<&str>,
+        mut config: McpServerConfig,
+    ) -> Result<ToolsOverview, String> {
+        config.name = config.name.trim().to_string();
+        config.command = normalize_opt_string(config.command);
+        config.cwd = normalize_opt_string(config.cwd);
+        config.url = normalize_opt_string(config.url);
+
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_dir = Path::new(&rt.workspace.path);
+        let orig_opt = original_name.map(str::trim).filter(|s| !s.is_empty());
+
+        let target_file = match orig_opt {
+            Some(orig) => {
+                let existing = rt
+                    .tools_file
+                    .mcp_servers
+                    .iter()
+                    .find(|s| s.name == orig)
+                    .ok_or_else(|| format!("mcp server `{orig}` not found"))?;
+                let existing_file = existing
+                    .source_file
+                    .as_deref()
+                    .unwrap_or("config/tools.yaml")
+                    .to_string();
+                let req = config
+                    .source_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&existing_file);
+                validate_rel_tool_config_path(req).map_err(|e| e.to_string())?
+            }
+            None => {
+                let req = config
+                    .source_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("config/tools.yaml");
+                validate_rel_tool_config_path(req).map_err(|e| e.to_string())?
+            }
+        };
+
+        config.source_file = Some(target_file.clone());
+        let mut target_doc =
+            load_single_tools_file(ws_dir, &target_file).map_err(|e| e.to_string())?;
+        match orig_opt {
+            Some(orig) => {
+                let Some(idx) = target_doc.mcp_servers.iter().position(|s| s.name == orig) else {
+                    return Err(format!("mcp server `{orig}` not found"));
+                };
+                target_doc.mcp_servers[idx] = config;
+            }
+            None => target_doc.mcp_servers.push(config),
+        }
+        let yaml = serialize_tools_yaml(&target_doc).map_err(|e| e.to_string())?;
+        self.save_tools_yaml_for_file(workspace_id, Some(&target_file), &yaml)
+            .await
+    }
+
+    /// Removes an MCP server definition from its owning tool configuration file.
+    pub async fn delete_mcp_server(
+        &self,
+        workspace_id: &str,
+        server_name: &str,
+    ) -> Result<ToolsOverview, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_dir = Path::new(&rt.workspace.path);
+        let existing = rt
+            .tools_file
+            .mcp_servers
+            .iter()
+            .find(|s| s.name == server_name)
+            .ok_or_else(|| format!("mcp server `{server_name}` not found"))?;
+        let target_file = existing
+            .source_file
+            .as_deref()
+            .unwrap_or("config/tools.yaml")
+            .to_string();
+        let mut doc = load_single_tools_file(ws_dir, &target_file).map_err(|e| e.to_string())?;
+        let before = doc.mcp_servers.len();
+        doc.mcp_servers.retain(|s| s.name != server_name);
+        if doc.mcp_servers.len() == before {
+            return Err(format!("mcp server `{server_name}` not found"));
+        }
+        let yaml = serialize_tools_yaml(&doc).map_err(|e| e.to_string())?;
+        self.save_tools_yaml_for_file(workspace_id, Some(&target_file), &yaml)
+            .await
+    }
+
+    /// Validates and saves `config/models.yaml` for a workspace.
+    pub async fn save_models_yaml(
+        &self,
+        workspace_id: &str,
+        raw_yaml: &str,
+    ) -> Result<ModelsOverview, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        parse_models_yaml(raw_yaml, "config/models.yaml").map_err(|e| e.to_string())?;
+        let cfg_dir = Path::new(&rt.workspace.path).join("config");
+        std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
+        std::fs::write(cfg_dir.join("models.yaml"), raw_yaml).map_err(|e| e.to_string())?;
+        let next_rt = self.reload_workspace(workspace_id).await?;
+        let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+            workspace_id: workspace_id.to_string(),
+        });
+        Ok(ModelsOverview {
+            default: next_rt.default_model.clone(),
+            models: next_rt.models.values().cloned().collect(),
+            raw_yaml: raw_yaml.to_string(),
+        })
+    }
+
+    /// Sets or clears the workspace default model alias in `config/models.yaml`.
+    pub async fn set_default_model(
+        &self,
+        workspace_id: &str,
+        model_name: Option<&str>,
+    ) -> Result<ModelsOverview, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_path = Path::new(&rt.workspace.path);
+        let mut next_file = load_workspace_models_file(ws_path).map_err(|e| e.to_string())?;
+        if let Some(target) = model_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if !rt.models.contains_key(target) {
+                return Err(format!("model `{target}` not found"));
+            }
+            next_file.default = Some(target.to_string());
+        } else {
+            next_file.default = None;
+        }
+        let yaml = serialize_models_yaml(&next_file).map_err(|e| e.to_string())?;
+        self.save_models_yaml(workspace_id, &yaml).await
+    }
+
+    /// Inserts or updates a workspace model configuration entry.
+    pub async fn upsert_model(
+        &self,
+        workspace_id: &str,
+        original_name: Option<&str>,
+        mut config: ModelConfig,
+    ) -> Result<ModelsOverview, String> {
+        config.name = config.name.trim().to_string();
+        config.model_id = config.model_id.trim().to_string();
+        config.base_url = normalize_opt_string(config.base_url);
+        config.api_key = normalize_opt_string(config.api_key);
+        config.headers = config
+            .headers
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let key = k.trim().to_string();
+                if key.is_empty() {
+                    None
+                } else {
+                    Some((key, v.trim().to_string()))
+                }
+            })
+            .collect();
+        if config.provider == ModelProviderKind::Mock {
+            config.base_url = None;
+            config.api_key = None;
+        }
+
+        let entry = config_to_entry(&config);
+        validate_model_entry(&config.name, &entry).map_err(|e| e.to_string())?;
+
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_path = Path::new(&rt.workspace.path);
+        let mut next_file = load_workspace_models_file(ws_path).map_err(|e| e.to_string())?;
+
+        match original_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(orig) => {
+                if orig == "mock-smart" && config.name != "mock-smart" {
+                    return Err("Cannot rename the built-in `mock-smart` model".to_string());
+                }
+                if orig != config.name
+                    && (next_file.models.contains_key(&config.name)
+                        || config.name == "mock-smart")
+                {
+                    return Err(format!("model `{}` already exists", config.name));
+                }
+                let existed_in_ws = next_file.models.remove(orig).is_some();
+                if !existed_in_ws && !rt.models.contains_key(orig) {
+                    return Err(format!("model `{orig}` not found"));
+                }
+                if next_file.default.as_deref() == Some(orig) {
+                    next_file.default = Some(config.name.clone());
+                }
+                next_file.models.insert(config.name.clone(), entry);
+            }
+            None => {
+                if next_file.models.contains_key(&config.name) || config.name == "mock-smart" {
+                    return Err(format!("model `{}` already exists", config.name));
+                }
+                next_file.models.insert(config.name.clone(), entry);
+            }
+        }
+
+        let yaml = serialize_models_yaml(&next_file).map_err(|e| e.to_string())?;
+        self.save_models_yaml(workspace_id, &yaml).await
+    }
+
+    /// Removes a user-configured workspace model alias.
+    pub async fn delete_model(
+        &self,
+        workspace_id: &str,
+        model_name: &str,
+    ) -> Result<ModelsOverview, String> {
+        let target = model_name.trim();
+        if target == "mock-smart" {
+            return Err("Cannot delete the built-in `mock-smart` model".to_string());
+        }
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_path = Path::new(&rt.workspace.path);
+        let mut next_file = load_workspace_models_file(ws_path).map_err(|e| e.to_string())?;
+        if next_file.models.remove(target).is_none() {
+            return Err(format!("model `{target}` not found"));
+        }
+        if next_file.default.as_deref() == Some(target) {
+            next_file.default = None;
+        }
+        let yaml = serialize_models_yaml(&next_file).map_err(|e| e.to_string())?;
+        self.save_models_yaml(workspace_id, &yaml).await
+    }
+
+    /// Returns masked secret availability and referencing files for `workspace_id`.
+    pub async fn list_workspace_secrets(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<marklet_core::config::secrets::SecretInfo>, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_path = Path::new(&rt.workspace.path);
+        let mut refs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+        for (label, path) in [
+            ("config/models.yaml", ws_path.join("config/models.yaml")),
+            (
+                "global models.yaml",
+                self.marklet_home.join("config/models.yaml"),
+            ),
+            ("config/tools.yaml", ws_path.join("config/tools.yaml")),
+            (
+                "config/schedules.yaml",
+                ws_path.join("config/schedules.yaml"),
+            ),
+        ] {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                for key in extract_env_var_names(&raw) {
+                    refs.entry(key).or_default().push(label.to_string());
+                }
+            }
+        }
+        for key in rt.resolver.store().list_stored_keys() {
+            refs.entry(key).or_default();
+        }
+        let mut all_keys: BTreeSet<String> = refs.keys().cloned().collect();
+        for standard in [
+            "OPENAI_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "DASHSCOPE_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+        ] {
+            all_keys.insert(standard.to_string());
+        }
+
+        let mut out = Vec::new();
+        for key in all_keys {
+            let used_by = refs.remove(&key).unwrap_or_default();
+            out.push(rt.resolver.inspect_key(&key, used_by));
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn reconnect_offline_mcp_for_workflow(
+        &self,
+        workspace_id: &str,
+        rt: &Arc<WorkspaceRuntime>,
+        workflow: &ParsedWorkflow,
+    ) -> bool {
+        let configured_mcp = rt.configured_mcp_servers();
+        if configured_mcp.is_empty() {
+            return false;
+        }
+        let referenced = collect_referenced_mcp_servers(workflow, &configured_mcp);
+        if referenced.is_empty() {
+            return false;
+        }
+        let statuses = rt.registry.mcp_statuses().await;
+        let offline: Vec<String> = statuses
+            .into_iter()
+            .filter(|s| s.state != McpServerState::Connected && referenced.contains(&s.name))
+            .map(|s| s.name)
+            .collect();
+        if offline.is_empty() {
+            return false;
+        }
+
+        let ws_path = Path::new(&rt.workspace.path);
+        let mut reconnected_any = false;
+        let mut still_offline = false;
+        for srv_name in offline {
+            let attempt = tokio::time::timeout(
+                Duration::from_secs(5),
+                rt.registry.reconnect_mcp(
+                    &srv_name,
+                    &rt.tools_file,
+                    ws_path,
+                    &rt.resolver,
+                    &rt.redactor,
+                ),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(status)) if status.state == McpServerState::Connected => {
+                    reconnected_any = true;
+                }
+                _ => {
+                    still_offline = true;
+                }
+            }
+        }
+
+        if reconnected_any {
+            let servers = rt.registry.mcp_statuses().await;
+            let _ = self.events_tx.send(RunEvent::McpStatusChanged {
+                workspace_id: workspace_id.to_string(),
+                servers,
+            });
+            let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+                workspace_id: workspace_id.to_string(),
+            });
+        }
+        if still_offline {
+            self.maybe_spawn_mcp_reconnect(workspace_id, rt.clone()).await;
+        }
+        reconnected_any
+    }
+}
