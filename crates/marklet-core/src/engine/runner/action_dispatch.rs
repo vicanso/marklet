@@ -1,0 +1,694 @@
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::Utc;
+use futures::future::join_all;
+use serde_json::Value;
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::template::{RunContext, StepOutputValue};
+use crate::config::workflow::{StepDefinition, StepType};
+use crate::llm::TokenUsage;
+
+use super::super::events::{BranchDecision, RunRecord, RunStatus, ToolCallTrace};
+use super::budget_and_input::{is_cancelled, ExecuteRunParams};
+use super::control_and_state::{
+    eval_optional_checkpoint, eval_set_state_entries, resolve_foreach_items, step_type_label,
+    AttemptOutcome,
+};
+use super::input_and_retry::execute_action_with_retry;
+
+pub(super) struct ActionStepOutcome {
+    pub(super) status: RunStatus,
+    pub(super) error: Option<String>,
+    pub(super) input_summary: String,
+    pub(super) output_text: String,
+    pub(super) output_json: Option<Value>,
+    pub(super) ctx_parsed: Option<Value>,
+    pub(super) should_record_output: bool,
+    pub(super) append_evidence: Option<String>,
+    pub(super) resolved_state: Vec<(String, Value)>,
+    pub(super) last_output: Option<String>,
+    pub(super) branch_decision: Option<BranchDecision>,
+    pub(super) reasoning_text: Option<String>,
+    pub(super) child_meta: Option<(String, String)>,
+    pub(super) tool_calls: Vec<ToolCallTrace>,
+    pub(super) token_usage: TokenUsage,
+    pub(super) run_token_delta: TokenUsage,
+    pub(super) attempts: u32,
+    pub(super) latency_ms: u64,
+    pub(super) finished_at: String,
+    pub(super) aborted: Option<(RunStatus, Option<String>)>,
+}
+
+struct ForeachItemOutcome {
+    result_json: Value,
+    processed: bool,
+    skipped: bool,
+    failed: bool,
+    tool_calls: Vec<ToolCallTrace>,
+    token_usage: TokenUsage,
+    run_token_delta: TokenUsage,
+    aborted: Option<(RunStatus, Option<String>)>,
+}
+
+impl ForeachItemOutcome {
+    fn aborted(status: RunStatus, reason: impl Into<String>) -> Self {
+        Self {
+            result_json: Value::Null,
+            processed: false,
+            skipped: false,
+            failed: false,
+            tool_calls: Vec::new(),
+            token_usage: TokenUsage::default(),
+            run_token_delta: TokenUsage::default(),
+            aborted: Some((status, Some(reason.into()))),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_foreach_item(
+    params: &ExecuteRunParams,
+    run_seed: &RunRecord,
+    step_def: &StepDefinition,
+    ctx_snapshot: &RunContext,
+    model_name: Option<&str>,
+    step_idx: usize,
+    item_idx: usize,
+    item_var: &str,
+    item_val: &Value,
+) -> ForeachItemOutcome {
+    if is_cancelled(&params.cancel_token) {
+        return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Cancelled by user");
+    }
+
+    let mut item_ctx = ctx_snapshot.clone();
+    item_ctx.item = Some((item_var.to_string(), item_val.clone()));
+    item_ctx.item_index = Some(item_idx);
+
+    let ck = match eval_optional_checkpoint(step_def.checkpoint_key.as_deref(), &item_ctx) {
+        Ok(v) => v,
+        Err(e) => {
+            return ForeachItemOutcome {
+                result_json: serde_json::json!({
+                    "index": item_idx,
+                    "status": "failed",
+                    "error": e
+                }),
+                processed: false,
+                skipped: false,
+                failed: true,
+                tool_calls: Vec::new(),
+                token_usage: TokenUsage::default(),
+                run_token_delta: TokenUsage::default(),
+                aborted: None,
+            };
+        }
+    };
+
+    if let Some(ref key) = ck {
+        if params
+            .store
+            .has_checkpoint(&params.workspace.id, &run_seed.workflow_name, key)
+            .await
+            .unwrap_or(false)
+        {
+            return ForeachItemOutcome {
+                result_json: serde_json::json!({
+                    "index": item_idx,
+                    "checkpoint_key": key,
+                    "skipped": true,
+                    "status": "skipped"
+                }),
+                processed: false,
+                skipped: true,
+                failed: false,
+                tool_calls: Vec::new(),
+                token_usage: TokenUsage::default(),
+                run_token_delta: TokenUsage::default(),
+                aborted: None,
+            };
+        }
+    }
+
+    let item_timer = Instant::now();
+    let call_id = format!("step_{step_idx}_{item_idx}");
+    let (outcome, item_attempts, calls, usage, run_delta) = execute_action_with_retry(
+        params,
+        run_seed,
+        step_def,
+        &item_ctx,
+        model_name,
+        &call_id,
+    )
+    .await;
+    let item_duration_ms = item_timer.elapsed().as_millis() as u64;
+
+    match outcome {
+        AttemptOutcome::Aborted { status, error, .. } => ForeachItemOutcome {
+            result_json: Value::Null,
+            processed: false,
+            skipped: false,
+            failed: false,
+            tool_calls: calls,
+            token_usage: usage,
+            run_token_delta: run_delta,
+            aborted: Some((status, error)),
+        },
+        AttemptOutcome::Completed {
+            output_text,
+            output_json,
+            child_meta: item_child_meta,
+            ..
+        } => {
+            if let Some(ref key) = ck {
+                let commit_trace = item_child_meta
+                    .as_ref()
+                    .map(|(_, t)| t.as_str())
+                    .unwrap_or(&run_seed.trace_id);
+                let _ = params
+                    .store
+                    .commit_checkpoint(
+                        &params.workspace.id,
+                        &run_seed.workflow_name,
+                        key,
+                        commit_trace,
+                    )
+                    .await;
+            }
+            let result_json = if step_def.step_type == StepType::Workflow {
+                let (wf_name, trace_id) = item_child_meta.unwrap_or_default();
+                let child_val =
+                    serde_json::from_str::<Value>(&output_text).unwrap_or(Value::String(output_text));
+                serde_json::json!({
+                    "index": item_idx,
+                    "checkpoint_key": ck,
+                    "status": "completed",
+                    "meta": {
+                        "workflow": wf_name,
+                        "trace_id": trace_id,
+                        "status": "completed",
+                        "attempts": item_attempts,
+                        "duration_ms": item_duration_ms
+                    },
+                    "output": child_val
+                })
+            } else {
+                serde_json::json!({
+                    "index": item_idx,
+                    "checkpoint_key": ck,
+                    "status": "completed",
+                    "output": output_json.unwrap_or(Value::String(output_text))
+                })
+            };
+            ForeachItemOutcome {
+                result_json,
+                processed: true,
+                skipped: false,
+                failed: false,
+                tool_calls: calls,
+                token_usage: usage,
+                run_token_delta: run_delta,
+                aborted: None,
+            }
+        }
+        AttemptOutcome::RetryableFailure {
+            error,
+            child_meta: item_child_meta,
+            ..
+        }
+        | AttemptOutcome::FatalFailure {
+            error,
+            child_meta: item_child_meta,
+            ..
+        } => {
+            let result_json = if step_def.step_type == StepType::Workflow {
+                let (wf_name, trace_id) = item_child_meta.unwrap_or_default();
+                serde_json::json!({
+                    "index": item_idx,
+                    "checkpoint_key": ck,
+                    "status": "failed",
+                    "meta": {
+                        "workflow": wf_name,
+                        "trace_id": trace_id,
+                        "status": "failed",
+                        "attempts": item_attempts,
+                        "duration_ms": item_duration_ms
+                    },
+                    "error": error
+                })
+            } else {
+                serde_json::json!({
+                    "index": item_idx,
+                    "checkpoint_key": ck,
+                    "status": "failed",
+                    "error": error
+                })
+            };
+            ForeachItemOutcome {
+                result_json,
+                processed: false,
+                skipped: false,
+                failed: true,
+                tool_calls: calls,
+                token_usage: usage,
+                run_token_delta: run_delta,
+                aborted: None,
+            }
+        }
+    }
+}
+
+pub(super) async fn execute_action_step_core(
+    params: &ExecuteRunParams,
+    run_seed: &RunRecord,
+    step_def: &StepDefinition,
+    ctx_snapshot: &RunContext,
+    model_name: Option<&str>,
+    step_idx: usize,
+) -> ActionStepOutcome {
+    let step_timer = Instant::now();
+    let mut status = RunStatus::Running;
+    let mut error: Option<String> = None;
+    let mut input_summary = String::new();
+    let mut output_text = String::new();
+    let mut output_json: Option<Value> = None;
+    let mut ctx_parsed: Option<Value> = None;
+    let mut should_record_output = false;
+    let mut append_evidence: Option<String> = None;
+    let mut resolved_state: Vec<(String, Value)> = Vec::new();
+    let mut last_output: Option<String> = None;
+    let mut branch_decision: Option<BranchDecision> = None;
+    let mut reasoning_text: Option<String> = None;
+    let mut child_meta: Option<(String, String)> = None;
+    let mut tool_calls: Vec<ToolCallTrace> = Vec::new();
+    let mut token_usage = TokenUsage::default();
+    let mut run_token_delta = TokenUsage::default();
+    let mut attempts = 1u32;
+    let mut aborted_run_status: Option<(RunStatus, Option<String>)> = None;
+    let mut step_level_failure: Option<String> = None;
+
+    if step_def.foreach.is_some() {
+        if step_def.step_type == StepType::Workflow && params.depth >= params.workflow.max_depth {
+            step_level_failure = Some(format!(
+                "Exceeded max_depth ({}) calling sub-workflow from `{}`",
+                params.workflow.max_depth, step_def.id
+            ));
+        } else {
+            match resolve_foreach_items(step_def.foreach.as_deref(), ctx_snapshot) {
+                Err(e) => {
+                    step_level_failure = Some(e);
+                }
+                Ok(items) => {
+                    let item_var = step_def
+                        .item_var
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("item")
+                        .to_string();
+                    input_summary = format!(
+                        "fan-out {} `{}` over {} item(s)",
+                        step_type_label(step_def.step_type),
+                        step_def.id,
+                        items.len()
+                    );
+                    let concurrency = step_def.concurrency.unwrap_or(1).clamp(1, 16);
+                    let mut outcomes: Vec<ForeachItemOutcome> = Vec::with_capacity(items.len());
+
+                    if concurrency <= 1 || items.len() <= 1 {
+                        for (idx, item_val) in items.iter().enumerate() {
+                            let item_res = execute_foreach_item(
+                                params,
+                                run_seed,
+                                step_def,
+                                ctx_snapshot,
+                                model_name,
+                                step_idx,
+                                idx,
+                                &item_var,
+                                item_val,
+                            )
+                            .await;
+                            let was_aborted = item_res.aborted.clone();
+                            outcomes.push(item_res);
+                            if let Some(ab) = was_aborted {
+                                aborted_run_status = Some(ab);
+                                break;
+                            }
+                        }
+                    } else {
+                        let fanout_cancel = params
+                            .cancel_token
+                            .as_ref()
+                            .map(CancellationToken::child_token)
+                            .unwrap_or_default();
+                        let fanout_params = ExecuteRunParams {
+                            cancel_token: Some(fanout_cancel.clone()),
+                            ..params.clone()
+                        };
+                        let sem = Arc::new(Semaphore::new(concurrency));
+                        let futs = items.iter().enumerate().map(|(idx, item_val)| {
+                            let fp = fanout_params.clone();
+                            let rs = run_seed.clone();
+                            let ctx_c = ctx_snapshot.clone();
+                            let iv = item_var.clone();
+                            let item_owned = item_val.clone();
+                            let sem_c = sem.clone();
+                            let fc = fanout_cancel.clone();
+                            let outer_cancel = params.cancel_token.clone();
+                            async move {
+                                let _permit = tokio::select! {
+                                    _ = fc.cancelled() => {
+                                        return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Cancelled by sibling abort");
+                                    }
+                                    p = sem_c.acquire_owned() => match p {
+                                        Ok(p) => p,
+                                        Err(_) => {
+                                            return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Semaphore closed");
+                                        }
+                                    }
+                                };
+                                if is_cancelled(&outer_cancel) || fc.is_cancelled() {
+                                    return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Cancelled");
+                                }
+                                let res = execute_foreach_item(
+                                    &fp,
+                                    &rs,
+                                    step_def,
+                                    &ctx_c,
+                                    model_name,
+                                    step_idx,
+                                    idx,
+                                    &iv,
+                                    &item_owned,
+                                )
+                                .await;
+                                if res.aborted.is_some() {
+                                    fc.cancel();
+                                }
+                                res
+                            }
+                        });
+                        outcomes = join_all(futs).await;
+                    }
+
+                    let mut item_results = Vec::with_capacity(outcomes.len());
+                    let mut processed = 0usize;
+                    let mut skipped = 0usize;
+                    let mut failed = 0usize;
+
+                    for item_res in outcomes {
+                        tool_calls.extend(item_res.tool_calls);
+                        token_usage.add(&item_res.token_usage);
+                        run_token_delta.add(&item_res.run_token_delta);
+                        if let Some((st, err)) = item_res.aborted {
+                            let override_abort = match (&aborted_run_status, st) {
+                                (None, _) => true,
+                                (Some((RunStatus::Cancelled, _)), RunStatus::Rejected)
+                                    if !is_cancelled(&params.cancel_token) =>
+                                {
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if override_abort {
+                                aborted_run_status = Some((st, err));
+                            }
+                        } else {
+                            if item_res.processed {
+                                processed += 1;
+                            }
+                            if item_res.skipped {
+                                skipped += 1;
+                            }
+                            if item_res.failed {
+                                failed += 1;
+                            }
+                            item_results.push(item_res.result_json);
+                        }
+                    }
+
+                    if is_cancelled(&params.cancel_token) && aborted_run_status.is_some() {
+                        aborted_run_status =
+                            Some((RunStatus::Cancelled, Some("Cancelled by user".to_string())));
+                    }
+
+                    if aborted_run_status.is_none() {
+                        let agg = serde_json::json!({
+                            "items": item_results,
+                            "processed": processed,
+                            "skipped": skipped,
+                            "failed": failed
+                        });
+                        let agg_str = if items.is_empty() {
+                            "No items to process (0)".to_string()
+                        } else {
+                            serde_json::to_string_pretty(&agg)
+                                .unwrap_or_else(|_| agg.to_string())
+                        };
+                        let mut local_ctx = ctx_snapshot.clone();
+                        local_ctx.record_step_output(
+                            step_def.id.clone(),
+                            StepOutputValue {
+                                raw: agg_str.clone(),
+                                parsed: Some(agg.clone()),
+                            },
+                        );
+                        should_record_output = true;
+                        ctx_parsed = Some(agg.clone());
+                        if step_def.append_context && !items.is_empty() {
+                            append_evidence = Some(agg_str.clone());
+                        }
+                        match eval_set_state_entries(&step_def.set_state, &local_ctx) {
+                            Err(e) => {
+                                output_text = agg_str;
+                                output_json = Some(agg);
+                                step_level_failure = Some(e);
+                            }
+                            Ok(entries) => {
+                                resolved_state = entries;
+                                status = RunStatus::Completed;
+                                output_text = agg_str.clone();
+                                output_json = Some(agg);
+                                last_output = Some(agg_str);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if step_def.step_type == StepType::Workflow && params.depth >= params.workflow.max_depth
+    {
+        step_level_failure = Some(format!(
+            "Exceeded max_depth ({}) calling sub-workflow from `{}`",
+            params.workflow.max_depth, step_def.id
+        ));
+    } else {
+        match eval_optional_checkpoint(step_def.checkpoint_key.as_deref(), ctx_snapshot) {
+            Err(e) => {
+                step_level_failure = Some(e);
+            }
+            Ok(Some(ck))
+                if params
+                    .store
+                    .has_checkpoint(&params.workspace.id, &run_seed.workflow_name, &ck)
+                    .await
+                    .unwrap_or(false) =>
+            {
+                let skip_val = serde_json::json!({
+                    "skipped": true,
+                    "reason": "checkpoint_exists",
+                    "checkpoint_key": ck
+                });
+                let skip_str = skip_val.to_string();
+                input_summary = format!("{} (skipped checkpoint={ck})", step_def.id);
+                let mut local_ctx = ctx_snapshot.clone();
+                local_ctx.record_step_output(
+                    step_def.id.clone(),
+                    StepOutputValue {
+                        raw: skip_str.clone(),
+                        parsed: Some(skip_val.clone()),
+                    },
+                );
+                should_record_output = true;
+                ctx_parsed = Some(skip_val.clone());
+                match eval_set_state_entries(&step_def.set_state, &local_ctx) {
+                    Err(e) => {
+                        output_text = skip_str;
+                        output_json = Some(skip_val);
+                        step_level_failure = Some(e);
+                    }
+                    Ok(entries) => {
+                        resolved_state = entries;
+                        status = RunStatus::Completed;
+                        output_text = skip_str.clone();
+                        output_json = Some(skip_val);
+                        last_output = Some(skip_str);
+                    }
+                }
+            }
+            Ok(ck) => {
+                let call_id = format!("step_{step_idx}");
+                let (outcome, attempts_used, calls, usage, run_delta) = execute_action_with_retry(
+                    params,
+                    run_seed,
+                    step_def,
+                    ctx_snapshot,
+                    model_name,
+                    &call_id,
+                )
+                .await;
+                attempts = attempts_used;
+                tool_calls = calls;
+                token_usage.add(&usage);
+                run_token_delta.add(&run_delta);
+
+                match outcome {
+                    AttemptOutcome::Aborted {
+                        status: abort_st,
+                        error: abort_err,
+                        input_summary: s,
+                        branch_decision: bd,
+                        reasoning_text: rt,
+                        child_meta: cm,
+                        output_text: ot,
+                        output_json: oj,
+                    } => {
+                        if let Some(sv) = s {
+                            input_summary = sv;
+                        }
+                        branch_decision = bd;
+                        reasoning_text = rt;
+                        output_text = ot;
+                        output_json = oj;
+                        child_meta = cm;
+                        aborted_run_status = Some((abort_st, abort_err));
+                    }
+                    AttemptOutcome::RetryableFailure {
+                        error: err,
+                        input_summary: s,
+                        output_text: ot,
+                        output_json: oj,
+                        branch_decision: bd,
+                        reasoning_text: rt,
+                        child_meta: cm,
+                    }
+                    | AttemptOutcome::FatalFailure {
+                        error: err,
+                        input_summary: s,
+                        output_text: ot,
+                        output_json: oj,
+                        branch_decision: bd,
+                        reasoning_text: rt,
+                        child_meta: cm,
+                    } => {
+                        if let Some(sv) = s {
+                            input_summary = sv;
+                        }
+                        branch_decision = bd;
+                        reasoning_text = rt;
+                        output_text = ot;
+                        output_json = oj;
+                        child_meta = cm;
+                        step_level_failure = Some(err);
+                    }
+                    AttemptOutcome::Completed {
+                        output_text: ot,
+                        output_json: oj,
+                        ctx_parsed: cp,
+                        input_summary: s,
+                        branch_decision: bd,
+                        reasoning_text: rt,
+                        child_meta: cm,
+                    } => {
+                        if let Some(sv) = s {
+                            input_summary = sv;
+                        }
+                        branch_decision = bd;
+                        reasoning_text = rt;
+                        child_meta = cm.clone();
+
+                        if let Some(ref key) = ck {
+                            let commit_trace = cm
+                                .as_ref()
+                                .map(|(_, t)| t.as_str())
+                                .unwrap_or(&run_seed.trace_id);
+                            let _ = params
+                                .store
+                                .commit_checkpoint(
+                                    &params.workspace.id,
+                                    &run_seed.workflow_name,
+                                    key,
+                                    commit_trace,
+                                )
+                                .await;
+                        }
+
+                        let parsed_val = cp.clone().or_else(|| oj.clone());
+                        let mut local_ctx = ctx_snapshot.clone();
+                        local_ctx.record_step_output(
+                            step_def.id.clone(),
+                            StepOutputValue {
+                                raw: ot.clone(),
+                                parsed: parsed_val.clone(),
+                            },
+                        );
+                        should_record_output = true;
+                        ctx_parsed = parsed_val;
+                        if step_def.append_context && !ot.trim().is_empty() {
+                            append_evidence = Some(ot.clone());
+                        }
+                        match eval_set_state_entries(&step_def.set_state, &local_ctx) {
+                            Err(e) => {
+                                output_text = ot;
+                                output_json = oj;
+                                step_level_failure = Some(e);
+                            }
+                            Ok(entries) => {
+                                resolved_state = entries;
+                                status = RunStatus::Completed;
+                                output_text = ot.clone();
+                                output_json = oj;
+                                last_output = Some(ot);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((abort_st, abort_err)) = aborted_run_status.clone() {
+        status = abort_st;
+        error = abort_err;
+    } else if let Some(err_msg) = step_level_failure {
+        status = RunStatus::Failed;
+        error = Some(err_msg);
+    }
+
+    ActionStepOutcome {
+        status,
+        error,
+        input_summary,
+        output_text,
+        output_json,
+        ctx_parsed,
+        should_record_output,
+        append_evidence,
+        resolved_state,
+        last_output,
+        branch_decision,
+        reasoning_text,
+        child_meta,
+        tool_calls,
+        token_usage,
+        run_token_delta,
+        attempts,
+        latency_ms: step_timer.elapsed().as_millis() as u64,
+        finished_at: Utc::now().to_rfc3339(),
+        aborted: aborted_run_status,
+    }
+}

@@ -1,0 +1,498 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::template::RunContext;
+use crate::config::workflow::{StepType, END_TARGET_ID};
+use crate::llm::TokenUsage;
+
+use super::super::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
+use super::action_dispatch::execute_action_step_core;
+use super::budget_and_input::{
+    apply_input_defaults, check_workflow_token_budget, current_test_sandbox, is_cancelled,
+    resolve_step_llm_model, validate_run_input, ExecuteRunParams,
+};
+use super::control_and_state::{
+    apply_action_outcome_to_record, build_initial_step_record, execute_control_step,
+    handle_loop_budget_exceeded, record_and_publish_step_finish, resolve_on_error_routing,
+    LoopBudgetDisposition, OnErrorDisposition,
+};
+use super::parallel_group::{execute_parallel_group_step, ParallelGroupDisposition};
+
+/// Executes a workflow run with default origin inferred from `params.source`.
+pub async fn execute_workflow_run(params: ExecuteRunParams) -> Result<RunRecord, String> {
+    execute_workflow_run_with_origin(params, None).await
+}
+
+/// Executes a workflow run end-to-end, persisting trace records and emitting live events.
+pub async fn execute_workflow_run_with_origin(
+    mut params: ExecuteRunParams,
+    origin: Option<RunOrigin>,
+) -> Result<RunRecord, String> {
+    let resolved_input = apply_input_defaults(&params.workflow, &params.input);
+    validate_run_input(&params.workflow, &resolved_input)?;
+
+    let run_start = Instant::now();
+    let started_at = Utc::now().to_rfc3339();
+
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timeout_label = params
+        .workflow
+        .timeout
+        .clone()
+        .or_else(|| params.workflow.timeout_secs.map(|s| format!("{s}s")));
+    let watchdog_handle = if let Some(timeout_secs) = params.workflow.timeout_secs {
+        let run_cancel = params
+            .cancel_token
+            .as_ref()
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
+        params.cancel_token = Some(run_cancel.clone());
+        let watchdog_cancel = run_cancel.clone();
+        let watchdog_flag = timed_out.clone();
+        Some(tokio::spawn(async move {
+            tokio::select! {
+                _ = watchdog_cancel.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
+                    watchdog_flag.store(true, Ordering::SeqCst);
+                    watchdog_cancel.cancel();
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let ws_path = Path::new(&params.workspace.path);
+
+    let mut run = RunRecord {
+        trace_id: params.trace_id.clone(),
+        session_id: params.session_id.clone(),
+        workspace_id: params.workspace.id.clone(),
+        workspace_name: params.workspace.name.clone(),
+        workflow_name: params.workflow.name.clone(),
+        source: params.source.clone(),
+        origin: origin.unwrap_or_else(|| RunOrigin::from_source(&params.source)),
+        parent_trace_id: params.parent_trace_id.clone(),
+        status: RunStatus::Running,
+        input_json: params.redactor.redact_json(&resolved_input),
+        final_output: None,
+        error: None,
+        total_tokens: TokenUsage::default(),
+        latency_ms: 0,
+        started_at,
+        finished_at: None,
+    };
+
+    params.store.insert_run(&run).await?;
+    let _ = params.events_tx.send(RunEvent::RunStarted { run: run.clone() });
+
+    let step_index_map: HashMap<String, usize> = params
+        .workflow
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.clone(), i))
+        .collect();
+
+    let mut ctx = RunContext {
+        input: resolved_input,
+        ..RunContext::default()
+    };
+
+    let mut cursor: usize = 0;
+    let mut executed_steps: usize = 0;
+    let mut last_output: Option<String> = None;
+    let mut run_error: Option<String> = None;
+    let mut terminal_status = RunStatus::Completed;
+
+    if let Some(budget) = &params.workflow.token_budget {
+        let sb_opt = current_test_sandbox();
+        let budget_store = match &sb_opt {
+            Some(sb) if sb.allow_real_llm => sb.persistent_store.as_ref(),
+            _ => params.store.as_ref(),
+        };
+        if let Err(msg) = check_workflow_token_budget(
+            budget_store,
+            &run.workspace_id,
+            &run.workflow_name,
+            budget,
+            Some(&run.trace_id),
+            run.total_tokens.total_tokens,
+        )
+        .await
+        {
+            terminal_status = RunStatus::Failed;
+            run_error = Some(msg);
+        }
+    }
+
+    while run_error.is_none() && cursor < params.workflow.steps.len() {
+        if is_cancelled(&params.cancel_token) {
+            terminal_status = RunStatus::Cancelled;
+            run_error = Some("Cancelled by user".to_string());
+            break;
+        }
+
+        let step_def = &params.workflow.steps[cursor];
+        let parallel_group_opt = if matches!(step_def.step_type, StepType::Branch | StepType::End) {
+            None
+        } else {
+            step_def
+                .parallel
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+
+        if let Some(group_name) = parallel_group_opt {
+            match execute_parallel_group_step(
+                &params,
+                &mut run,
+                ws_path,
+                &mut ctx,
+                &step_index_map,
+                cursor,
+                &mut executed_steps,
+                &mut last_output,
+                &timed_out,
+                timeout_label.as_deref(),
+                group_name,
+            )
+            .await?
+            {
+                ParallelGroupDisposition::ContinueTo(idx) => {
+                    terminal_status = RunStatus::Completed;
+                    run_error = None;
+                    cursor = idx;
+                    continue;
+                }
+                ParallelGroupDisposition::BreakSuccess => {
+                    terminal_status = RunStatus::Completed;
+                    run_error = None;
+                    break;
+                }
+                ParallelGroupDisposition::Terminate(st, err) => {
+                    terminal_status = st;
+                    run_error = err;
+                    break;
+                }
+            }
+        }
+
+        if executed_steps >= params.workflow.max_workflow_steps {
+            terminal_status = RunStatus::Failed;
+            run_error = Some(format!(
+                "Exceeded max_workflow_steps ({}) — possible cycle",
+                params.workflow.max_workflow_steps
+            ));
+            break;
+        }
+        let step_idx = executed_steps;
+        executed_steps += 1;
+        let visit_count = {
+            let entry = ctx.step_visits.entry(step_def.id.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        ctx.executed_steps = executed_steps;
+
+        let step_timer = Instant::now();
+        let model_name = if step_def.step_type == StepType::Llm {
+            resolve_step_llm_model(step_def, &params.workflow, params.default_model.as_deref())
+                .map(str::to_string)
+        } else {
+            None
+        };
+
+        let mut step_record = build_initial_step_record(
+            &run.trace_id,
+            step_idx,
+            step_def,
+            model_name.clone(),
+            None,
+        );
+        let _ = params.events_tx.send(RunEvent::StepStarted {
+            trace_id: run.trace_id.clone(),
+            session_id: run.session_id.clone(),
+            step_id: step_def.id.clone(),
+            step_type: step_record.step_type.clone(),
+            step_index: step_idx,
+        });
+        step_record.id = params.store.insert_step(&step_record).await?;
+
+        let mut next_cursor: Option<usize> = None;
+        let mut should_terminate = false;
+
+        if let Some(max_visits) = step_def.max_visits {
+            if visit_count > max_visits {
+                match handle_loop_budget_exceeded(
+                    &params,
+                    &run,
+                    ws_path,
+                    &mut ctx,
+                    step_def,
+                    &step_index_map,
+                    visit_count,
+                    max_visits,
+                    step_timer,
+                    &mut step_record,
+                )
+                .await?
+                {
+                    LoopBudgetDisposition::Jump(idx) => {
+                        cursor = idx;
+                        continue;
+                    }
+                    LoopBudgetDisposition::TerminateSuccess => break,
+                    LoopBudgetDisposition::Failed(err) => {
+                        terminal_status = RunStatus::Failed;
+                        run_error = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut child_meta: Option<(String, String)> = None;
+
+        if matches!(step_def.step_type, StepType::Branch | StepType::End) {
+            execute_control_step(
+                &params,
+                step_def,
+                &mut ctx,
+                &step_index_map,
+                visit_count,
+                &mut last_output,
+                &mut step_record,
+                &mut next_cursor,
+                &mut should_terminate,
+            );
+            if step_record.status != RunStatus::Completed {
+                terminal_status = step_record.status;
+                run_error = step_record.error.clone();
+            }
+        } else {
+            let out = execute_action_step_core(
+                &params,
+                &run,
+                step_def,
+                &ctx,
+                model_name.as_deref(),
+                step_idx,
+            )
+            .await;
+            let (cm, aborted_opt, _, _) = apply_action_outcome_to_record(
+                &mut run,
+                &mut step_record,
+                &mut ctx,
+                &mut last_output,
+                &step_def.id,
+                visit_count,
+                params.workflow.max_context_chars,
+                out,
+            );
+            child_meta = cm;
+            if let Some((abort_st, abort_err)) = aborted_opt {
+                terminal_status = abort_st;
+                run_error = abort_err;
+            }
+        }
+
+        if timed_out.load(Ordering::SeqCst) && step_record.status == RunStatus::Cancelled {
+            let label = timeout_label.as_deref().unwrap_or("configured limit");
+            let msg = format!("Workflow timed out after {label}");
+            step_record.status = RunStatus::Failed;
+            step_record.error = Some(msg.clone());
+            terminal_status = RunStatus::Failed;
+            run_error = Some(msg);
+        }
+
+        step_record.latency_ms = step_timer.elapsed().as_millis() as u64;
+        step_record.finished_at = Some(Utc::now().to_rfc3339());
+
+        record_and_publish_step_finish(
+            &params,
+            &run,
+            ws_path,
+            &mut ctx,
+            &step_def.id,
+            &step_record,
+            child_meta.as_ref(),
+        )
+        .await?;
+
+        // Aborted runs (Rejected / Cancelled / workflow timeout) never route `on_error`.
+        if matches!(step_record.status, RunStatus::Rejected | RunStatus::Cancelled)
+            || timed_out.load(Ordering::SeqCst)
+        {
+            break;
+        }
+
+        if step_record.status != RunStatus::Completed {
+            match resolve_on_error_routing(
+                step_def,
+                step_record.status,
+                step_record.error.clone(),
+                &step_index_map,
+            ) {
+                OnErrorDisposition::TerminateSuccess => {
+                    terminal_status = RunStatus::Completed;
+                    run_error = None;
+                    break;
+                }
+                OnErrorDisposition::ContinueTo(idx) => {
+                    terminal_status = RunStatus::Completed;
+                    run_error = None;
+                    cursor = idx;
+                    continue;
+                }
+                OnErrorDisposition::Fail(st, err) => {
+                    terminal_status = st;
+                    run_error = err;
+                    break;
+                }
+            }
+        }
+
+        if should_terminate {
+            break;
+        }
+        if let Some(target_idx) = next_cursor {
+            cursor = target_idx;
+            continue;
+        }
+        if step_def.terminal {
+            break;
+        }
+        if let Some(next_id) = &step_def.next {
+            if next_id == END_TARGET_ID {
+                break;
+            }
+            let Some(&idx) = step_index_map.get(next_id) else {
+                terminal_status = RunStatus::Failed;
+                run_error = Some(format!("Step `{}` next `{next_id}` missing", step_def.id));
+                break;
+            };
+            cursor = idx;
+            continue;
+        }
+        if cursor + 1 < params.workflow.steps.len() {
+            cursor += 1;
+        } else {
+            break;
+        }
+    }
+
+    if let Some(handle) = watchdog_handle {
+        handle.abort();
+    }
+    if timed_out.load(Ordering::SeqCst) {
+        params.approval_broker.cancel_for_trace(&run.trace_id).await;
+        let label = timeout_label.as_deref().unwrap_or("configured limit");
+        terminal_status = RunStatus::Failed;
+        run_error = Some(format!("Workflow timed out after {label}"));
+    }
+
+    let final_output = last_output.map(|o| params.redactor.redact_str(&o));
+    if terminal_status == RunStatus::Completed {
+        if let Some(schema) = &params.workflow.output_schema {
+            if let Some(err_msg) = validate_workflow_output_contract(schema, &final_output) {
+                terminal_status = RunStatus::Failed;
+                run_error = Some(err_msg);
+            }
+        }
+    }
+
+    run.status = terminal_status;
+    run.final_output = final_output;
+    run.error = run_error.map(|e| params.redactor.redact_str(&e));
+    run.latency_ms = run_start.elapsed().as_millis() as u64;
+    run.finished_at = Some(Utc::now().to_rfc3339());
+
+    if params.depth == 0 {
+        capture_sandbox_root_context(&run, &ctx);
+    }
+
+    params.store.finish_run(&run).await?;
+    let _ = params.events_tx.send(RunEvent::RunFinished { run: run.clone() });
+
+    Ok(run)
+}
+
+fn validate_workflow_output_contract(
+    schema: &Value,
+    final_output: &Option<String>,
+) -> Option<String> {
+    let candidate = final_output.as_deref().unwrap_or("");
+    let parsed = match serde_json::from_str::<Value>(candidate) {
+        Ok(val) => val,
+        Err(err) => {
+            return Some(format!(
+                "output_schema_violation: final output is not valid JSON ({err})"
+            ));
+        }
+    };
+    let validator = match jsonschema::validator_for(schema) {
+        Ok(v) => v,
+        Err(err) => {
+            return Some(format!(
+                "output_schema_violation: invalid workflow output_schema ({err})"
+            ));
+        }
+    };
+    let errors: Vec<String> = validator
+        .iter_errors(&parsed)
+        .map(|e| format!("{} ({})", e, e.instance_path))
+        .collect();
+    if errors.is_empty() {
+        None
+    } else {
+        Some(format!("output_schema_violation: {}", errors.join("; ")))
+    }
+}
+
+fn capture_sandbox_root_context(run: &RunRecord, ctx: &RunContext) {
+    let Some(sb) = current_test_sandbox() else {
+        return;
+    };
+    let mut steps_map = serde_json::Map::new();
+    for (step_id, step_val) in &ctx.steps {
+        let output_val = step_val
+            .parsed
+            .clone()
+            .or_else(|| serde_json::from_str::<Value>(&step_val.raw).ok())
+            .unwrap_or_else(|| Value::String(step_val.raw.clone()));
+        let mut entry = serde_json::Map::new();
+        entry.insert("output".to_string(), output_val);
+        entry.insert("raw".to_string(), Value::String(step_val.raw.clone()));
+        if let Some(p) = &step_val.parsed {
+            entry.insert("parsed".to_string(), p.clone());
+        }
+        if let Some(err) = ctx.step_errors.get(step_id) {
+            if !err.is_empty() {
+                entry.insert("error".to_string(), Value::String(err.clone()));
+            }
+        }
+        steps_map.insert(step_id.clone(), Value::Object(entry));
+    }
+    let output_val = match &run.final_output {
+        Some(raw) => {
+            serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.clone()))
+        }
+        None => Value::Null,
+    };
+    sb.set_captured_root_context(serde_json::json!({
+        "input": ctx.input.clone(),
+        "state": Value::Object(ctx.state.clone()),
+        "steps": Value::Object(steps_map),
+        "output": output_val,
+    }));
+}

@@ -1,0 +1,459 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+
+use crate::config::template::{expand_prompt_partials, render_string, RunContext};
+use crate::config::workflow::{parse_step_timeout, StepDefinition, StepType};
+use crate::llm::TokenUsage;
+use crate::testing::TestMockOutcome;
+
+use super::super::approval::HumanInputOutcome;
+use super::super::events::{RunRecord, RunStatus, ToolCallTrace};
+use super::budget_and_input::{
+    current_test_sandbox, is_cancelled, wait_cancelled, ExecuteRunParams,
+};
+use super::control_and_state::AttemptOutcome;
+use super::llm_exec::execute_llm_attempt;
+use super::tool_and_subworkflow::{execute_tool_attempt, execute_workflow_attempt};
+
+async fn execute_input_step(
+    params: &ExecuteRunParams,
+    run_seed: &RunRecord,
+    step_def: &StepDefinition,
+    ctx: &RunContext,
+) -> AttemptOutcome {
+    let Some(form_schema) = step_def.form_schema.clone() else {
+        return AttemptOutcome::FatalFailure {
+            error: format!("Human input step `{}` is missing form_schema", step_def.id),
+            input_summary: None,
+            output_text: String::new(),
+            output_json: None,
+            branch_decision: None,
+            reasoning_text: None,
+            child_meta: None,
+        };
+    };
+
+    let timeout_ms = match step_def
+        .timeout
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(t) => match parse_step_timeout(t) {
+            Ok((_, ms)) => ms,
+            Err(e) => {
+                return AttemptOutcome::FatalFailure {
+                    error: format!("Invalid timeout on input step `{}`: {e}", step_def.id),
+                    input_summary: None,
+                    output_text: String::new(),
+                    output_json: None,
+                    branch_decision: None,
+                    reasoning_text: None,
+                    child_meta: None,
+                };
+            }
+        },
+        None => params.approval_timeout_ms,
+    };
+
+    let rendered_prompt = match params
+        .workflow
+        .prompts
+        .get(&step_def.id)
+        .map(|s| s.template.trim())
+        .filter(|t| !t.is_empty())
+    {
+        None => None,
+        Some(tpl) => match expand_prompt_partials(tpl, Path::new(&params.workspace.path))
+            .map_err(|e| e.to_string())
+            .and_then(|expanded| render_string(&expanded, ctx).map_err(|e| e.to_string()))
+        {
+            Ok(rendered) => {
+                let redacted = params.redactor.redact_str(&rendered);
+                if redacted.trim().is_empty() {
+                    None
+                } else {
+                    Some(redacted)
+                }
+            }
+            Err(err) => {
+                return AttemptOutcome::FatalFailure {
+                    error: err,
+                    input_summary: None,
+                    output_text: String::new(),
+                    output_json: None,
+                    branch_decision: None,
+                    reasoning_text: None,
+                    child_meta: None,
+                };
+            }
+        },
+    };
+
+    let summary = format!("human_input `{}` (timeout={}ms)", step_def.id, timeout_ms);
+    if let Some(sb) = current_test_sandbox() {
+        let step_key = if params.depth == 0 {
+            step_def.id.clone()
+        } else {
+            format!("{}/{}", params.workflow.name, step_def.id)
+        };
+        return match sb.next_step_mock(&step_key) {
+            None => AttemptOutcome::FatalFailure {
+                error: format!(
+                    "unmocked_input_step: input step `{step_key}` is not mocked in case `{}`",
+                    sb.case_name
+                ),
+                input_summary: Some(summary),
+                output_text: String::new(),
+                output_json: None,
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+            },
+            Some(TestMockOutcome::Error(err)) => AttemptOutcome::RetryableFailure {
+                error: err,
+                input_summary: Some(summary),
+                output_text: String::new(),
+                output_json: None,
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+            },
+            Some(TestMockOutcome::Output(val)) => {
+                match jsonschema::validator_for(&form_schema) {
+                    Err(e) => AttemptOutcome::FatalFailure {
+                        error: format!("invalid form_schema: {e}"),
+                        input_summary: Some(summary),
+                        output_text: String::new(),
+                        output_json: None,
+                        branch_decision: None,
+                        reasoning_text: None,
+                        child_meta: None,
+                    },
+                    Ok(validator) => {
+                        let errs: Vec<String> = validator
+                            .iter_errors(&val)
+                            .map(|e| format!("{} ({})", e, e.instance_path))
+                            .collect();
+                        if !errs.is_empty() {
+                            AttemptOutcome::FatalFailure {
+                                error: format!(
+                                    "human_input form_schema violation: {}",
+                                    errs.join("; ")
+                                ),
+                                input_summary: Some(summary),
+                                output_text: String::new(),
+                                output_json: None,
+                                branch_decision: None,
+                                reasoning_text: None,
+                                child_meta: None,
+                            }
+                        } else {
+                            let json_str = params
+                                .redactor
+                                .redact_str(&serde_json::to_string(&val).unwrap_or_default());
+                            AttemptOutcome::Completed {
+                                output_text: json_str,
+                                output_json: Some(val.clone()),
+                                ctx_parsed: Some(val),
+                                input_summary: Some(summary),
+                                branch_decision: None,
+                                reasoning_text: None,
+                                child_meta: None,
+                            }
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    let _ = params
+        .store
+        .update_run_status(&run_seed.trace_id, RunStatus::WaitingInput)
+        .await;
+    let outcome = tokio::select! {
+        _ = wait_cancelled(&params.cancel_token) => HumanInputOutcome::Cancelled,
+        res = params.approval_broker.human_inputs.request_input(
+            &run_seed.trace_id,
+            &run_seed.session_id,
+            &run_seed.workspace_id,
+            &run_seed.workflow_name,
+            &step_def.id,
+            form_schema,
+            rendered_prompt,
+            timeout_ms,
+        ) => res,
+    };
+    let _ = params
+        .store
+        .update_run_status(&run_seed.trace_id, RunStatus::Running)
+        .await;
+
+    match outcome {
+        HumanInputOutcome::Cancelled => {
+            params
+                .approval_broker
+                .human_inputs
+                .cancel_for_trace(&run_seed.trace_id);
+            AttemptOutcome::Aborted {
+                status: RunStatus::Cancelled,
+                error: Some("Cancelled by user".to_string()),
+                input_summary: Some(summary),
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+                output_text: String::new(),
+                output_json: None,
+            }
+        }
+        HumanInputOutcome::TimedOut => AttemptOutcome::FatalFailure {
+            error: format!(
+                "human_input_timeout: Step `{}` timed out after {}ms waiting for input",
+                step_def.id, timeout_ms
+            ),
+            input_summary: Some(summary),
+            output_text: String::new(),
+            output_json: None,
+            branch_decision: None,
+            reasoning_text: None,
+            child_meta: None,
+        },
+        HumanInputOutcome::Submitted(values) => {
+            let output_text = serde_json::to_string(&values).unwrap_or_else(|_| "{}".to_string());
+            AttemptOutcome::Completed {
+                output_text,
+                output_json: Some(values.clone()),
+                ctx_parsed: Some(values),
+                input_summary: Some(summary),
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+            }
+        }
+    }
+}
+
+pub(super) async fn execute_action_with_retry(
+    params: &ExecuteRunParams,
+    run_seed: &RunRecord,
+    step_def: &StepDefinition,
+    ctx: &RunContext,
+    model_name: Option<&str>,
+    call_id_prefix: &str,
+) -> (AttemptOutcome, u32, Vec<ToolCallTrace>, TokenUsage, TokenUsage) {
+    if step_def.step_type == StepType::Input {
+        let outcome = execute_input_step(params, run_seed, step_def, ctx).await;
+        return (
+            outcome,
+            1,
+            Vec::new(),
+            TokenUsage::default(),
+            TokenUsage::default(),
+        );
+    }
+    let max_attempts = step_def
+        .retry
+        .as_ref()
+        .map(|r| r.max_attempts.clamp(1, 10) as u32)
+        .unwrap_or(1);
+    let backoff_ms = step_def
+        .retry
+        .as_ref()
+        .and_then(|r| r.backoff_ms().ok())
+        .unwrap_or(1_000);
+    let timeout_str_opt = step_def
+        .timeout
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let timeout_ms_opt = timeout_str_opt
+        .and_then(|t| parse_step_timeout(t).ok())
+        .map(|(_, ms)| ms);
+
+    let mut all_tool_calls = Vec::new();
+    let mut total_usage = TokenUsage::default();
+    let mut total_run_delta = TokenUsage::default();
+    let mut attempts_done = 0u32;
+
+    for attempt in 1..=max_attempts {
+        if is_cancelled(&params.cancel_token) {
+            return (
+                AttemptOutcome::Aborted {
+                    status: RunStatus::Cancelled,
+                    error: Some("Cancelled by user".to_string()),
+                    input_summary: None,
+                    branch_decision: None,
+                    reasoning_text: None,
+                    child_meta: None,
+                    output_text: String::new(),
+                    output_json: None,
+                },
+                attempts_done.max(1),
+                all_tool_calls,
+                total_usage,
+                total_run_delta,
+            );
+        }
+        attempts_done = attempt;
+
+        let attempt_cancel = params
+            .cancel_token
+            .as_ref()
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
+        let step_timed_out = Arc::new(AtomicBool::new(false));
+        let timeout_handle = if let Some(ms) = timeout_ms_opt {
+            let tc = attempt_cancel.clone();
+            let flag = step_timed_out.clone();
+            Some(tokio::spawn(async move {
+                tokio::select! {
+                    _ = tc.cancelled() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(ms)) => {
+                        flag.store(true, Ordering::SeqCst);
+                        tc.cancel();
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        let attempt_cancel_opt = Some(attempt_cancel.clone());
+        let attempt_call_id = if max_attempts > 1 {
+            format!("{call_id_prefix}_a{attempt}")
+        } else {
+            call_id_prefix.to_string()
+        };
+
+        let mut attempt_run_delta = TokenUsage::default();
+        let res = match step_def.step_type {
+            StepType::Tool => {
+                execute_tool_attempt(
+                    params,
+                    run_seed,
+                    step_def,
+                    ctx,
+                    attempt_call_id,
+                    &attempt_cancel_opt,
+                )
+                .await
+            }
+            StepType::Llm => {
+                execute_llm_attempt(
+                    params,
+                    run_seed,
+                    &mut attempt_run_delta,
+                    step_def,
+                    ctx,
+                    model_name,
+                    &attempt_cancel_opt,
+                )
+                .await
+            }
+            StepType::Workflow => {
+                execute_workflow_attempt(params, run_seed, step_def, ctx, &attempt_cancel_opt)
+                    .await
+            }
+            StepType::Input | StepType::Branch | StepType::End => {
+                unreachable!("non-retryable step types handled before retry loop")
+            }
+        };
+
+        if let Some(handle) = timeout_handle {
+            handle.abort();
+        }
+
+        all_tool_calls.extend(res.tool_calls);
+        total_usage.add(&res.token_usage);
+        total_run_delta.add(&attempt_run_delta);
+
+        // Normalize parent cancellation vs per-attempt timeout.
+        let outcome = if is_cancelled(&params.cancel_token) {
+            AttemptOutcome::Aborted {
+                status: RunStatus::Cancelled,
+                error: Some("Cancelled by user".to_string()),
+                input_summary: None,
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+                output_text: String::new(),
+                output_json: None,
+            }
+        } else if step_timed_out.load(Ordering::SeqCst)
+            && !matches!(res.outcome, AttemptOutcome::Completed { .. })
+        {
+            let msg = format!(
+                "step_timeout: Step `{}` timed out after {}",
+                step_def.id,
+                timeout_str_opt.unwrap_or("configured limit")
+            );
+            AttemptOutcome::RetryableFailure {
+                error: msg,
+                input_summary: None,
+                output_text: String::new(),
+                output_json: None,
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+            }
+        } else {
+            res.outcome
+        };
+
+        match outcome {
+            AttemptOutcome::Completed { .. }
+            | AttemptOutcome::Aborted { .. }
+            | AttemptOutcome::FatalFailure { .. } => {
+                return (
+                    outcome,
+                    attempts_done,
+                    all_tool_calls,
+                    total_usage,
+                    total_run_delta,
+                );
+            }
+            AttemptOutcome::RetryableFailure { .. } => {
+                if attempt >= max_attempts {
+                    return (
+                        outcome,
+                        attempts_done,
+                        all_tool_calls,
+                        total_usage,
+                        total_run_delta,
+                    );
+                }
+                if backoff_ms > 0 {
+                    let interrupted = tokio::select! {
+                        _ = wait_cancelled(&params.cancel_token) => true,
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => false,
+                    };
+                    if interrupted {
+                        return (
+                            AttemptOutcome::Aborted {
+                                status: RunStatus::Cancelled,
+                                error: Some("Cancelled by user".to_string()),
+                                input_summary: None,
+                                branch_decision: None,
+                                reasoning_text: None,
+                                child_meta: None,
+                                output_text: String::new(),
+                                output_json: None,
+                            },
+                            attempts_done,
+                            all_tool_calls,
+                            total_usage,
+                            total_run_delta,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    unreachable!("retry loop always returns")
+}

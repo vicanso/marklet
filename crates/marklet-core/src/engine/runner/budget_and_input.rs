@@ -1,0 +1,276 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use chrono::Utc;
+use serde_json::Value;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::models::ModelConfig;
+use crate::config::secrets::{SecretRedactor, SecretResolver};
+use crate::config::workflow::{NormalizedTokenBudget, ParsedWorkflow, StepDefinition, TokenBudgetStatus};
+use crate::registry::ToolRegistry;
+use crate::store::turso::{TursoStore, WorkspaceRecord};
+use crate::testing::TestSandbox;
+
+use super::super::events::{RunEvent, RunOrigin, RunRecord};
+use super::orchestrator::execute_workflow_run_with_origin;
+
+tokio::task_local! {
+    static ACTIVE_TEST_SANDBOX: Arc<TestSandbox>;
+}
+
+/// Returns the active workflow test sandbox for the current async task, if any.
+pub fn current_test_sandbox() -> Option<Arc<TestSandbox>> {
+    ACTIVE_TEST_SANDBOX.try_with(|sb| sb.clone()).ok()
+}
+
+/// Executes a workflow run inside the provided sealed test sandbox task-local scope.
+pub async fn execute_workflow_run_in_sandbox(
+    params: ExecuteRunParams,
+    origin: Option<RunOrigin>,
+    sandbox: Arc<TestSandbox>,
+) -> Result<RunRecord, String> {
+    ACTIVE_TEST_SANDBOX
+        .scope(sandbox, execute_workflow_run_with_origin(params, origin))
+        .await
+}
+
+pub(super) fn is_test_isolation_error(err: &str) -> bool {
+    err.starts_with("unmocked_tool:")
+        || err.starts_with("unmocked_side_effect_tool:")
+        || err.starts_with("unmocked_llm_step:")
+        || err.starts_with("unmocked_input_step:")
+}
+
+/// Runtime parameters required to execute a single workflow or sub-workflow run.
+#[derive(Clone)]
+pub struct ExecuteRunParams {
+    pub trace_id: String,
+    pub session_id: String,
+    pub workspace: WorkspaceRecord,
+    pub workflow: ParsedWorkflow,
+    pub input: Value,
+    pub source: String,
+    pub models: BTreeMap<String, ModelConfig>,
+    pub default_model: Option<String>,
+    pub registry: Arc<ToolRegistry>,
+    pub resolver: Arc<SecretResolver>,
+    pub redactor: Arc<SecretRedactor>,
+    pub store: Arc<TursoStore>,
+    pub approval_broker: Arc<super::super::approval::ApprovalBroker>,
+    pub events_tx: broadcast::Sender<RunEvent>,
+    pub approval_timeout_ms: u64,
+    pub cancel_token: Option<CancellationToken>,
+    pub depth: usize,
+    pub parent_trace_id: Option<String>,
+}
+
+pub(super) fn validate_tool_output_against_schema(
+    tool_name: &str,
+    schema: &Value,
+    raw_text: &str,
+) -> Result<Value, String> {
+    let validator = jsonschema::validator_for(schema).map_err(|e| {
+        format!("tool_output_schema_violation: invalid output_schema on tool `{tool_name}`: {e}")
+    })?;
+    let parsed: Value = serde_json::from_str(raw_text).map_err(|e| {
+        format!("tool_output_schema_violation: tool `{tool_name}` output is not valid JSON: {e}")
+    })?;
+    let errors: Vec<String> = validator
+        .iter_errors(&parsed)
+        .map(|err| format!("{} ({})", err, err.instance_path))
+        .collect();
+    if errors.is_empty() {
+        Ok(parsed)
+    } else {
+        Err(format!(
+            "tool_output_schema_violation: tool `{tool_name}` output failed output_schema: {}",
+            errors.join("; ")
+        ))
+    }
+}
+
+pub(super) fn resolve_step_llm_model<'a>(
+    step_def: &'a StepDefinition,
+    workflow: &'a ParsedWorkflow,
+    default_model: Option<&'a str>,
+) -> Option<&'a str> {
+    step_def
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            workflow
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| default_model.map(str::trim).filter(|s| !s.is_empty()))
+}
+
+pub(super) fn is_cancelled(token: &Option<CancellationToken>) -> bool {
+    token.as_ref().map(|t| t.is_cancelled()).unwrap_or(false)
+}
+
+pub(super) async fn wait_cancelled(token: &Option<CancellationToken>) {
+    if let Some(t) = token {
+        t.cancelled().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Fills missing or null object input fields from defaults declared in `workflow.input_schema`.
+pub fn apply_input_defaults(workflow: &ParsedWorkflow, input: &Value) -> Value {
+    let mut map = match input {
+        Value::Object(m) => m.clone(),
+        Value::Null => serde_json::Map::new(),
+        other => return other.clone(),
+    };
+
+    if let Some(props) = workflow
+        .input_schema
+        .as_ref()
+        .and_then(|s| s.get("properties"))
+        .and_then(|p| p.as_object())
+    {
+        for (prop_name, prop_def) in props {
+            let Some(default_val) = prop_def.get("default") else {
+                continue;
+            };
+            let is_numeric = matches!(
+                prop_def.get("type").and_then(|t| t.as_str()),
+                Some("number" | "integer")
+            );
+            let should_fill = match map.get(prop_name) {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) if is_numeric && s.trim().is_empty() => true,
+                _ => false,
+            };
+            if should_fill {
+                map.insert(prop_name.clone(), default_val.clone());
+            }
+        }
+    }
+
+    Value::Object(map)
+}
+
+/// Validates run input against `workflow.input_schema` when declared.
+pub fn validate_run_input(workflow: &ParsedWorkflow, input: &Value) -> Result<(), String> {
+    let Some(schema) = &workflow.input_schema else {
+        return Ok(());
+    };
+    let validator =
+        jsonschema::validator_for(schema).map_err(|e| format!("invalid input_schema: {e}"))?;
+    let errors: Vec<String> = validator
+        .iter_errors(input)
+        .map(|err| format!("{} ({})", err, err.instance_path))
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Input validation failed: {}", errors.join("; ")))
+    }
+}
+
+/// Evaluates live rolling-window and per-run token budget status for a workflow.
+pub async fn evaluate_workflow_token_budget(
+    store: &TursoStore,
+    workspace_id: &str,
+    workflow_name: &str,
+    budget: &NormalizedTokenBudget,
+    current_trace_id: Option<&str>,
+    current_run_tokens: u64,
+) -> Result<TokenBudgetStatus, String> {
+    let now = Utc::now();
+    let window_dur = chrono::Duration::seconds(budget.window_secs as i64);
+    let since = (now - window_dur).to_rfc3339();
+    let (prior, oldest_started_at) = store
+        .workflow_window_token_usage(workspace_id, workflow_name, &since, current_trace_id)
+        .await?;
+    let used_tokens = prior.saturating_add(current_run_tokens);
+    let remaining_tokens = budget.max_tokens.map(|cap| cap.saturating_sub(used_tokens));
+    let utilization_pct = budget.max_tokens.map(|cap| {
+        if cap == 0 {
+            100u8
+        } else {
+            (((used_tokens as f64 / cap as f64) * 100.0).round() as u64).min(100) as u8
+        }
+    });
+    let window_exceeded = budget.enabled && budget.max_tokens.is_some_and(|cap| used_tokens >= cap);
+    let run_exceeded =
+        budget.enabled && budget.max_run_tokens.is_some_and(|cap| current_run_tokens >= cap);
+    let resets_at = if budget.max_tokens.is_some() && used_tokens > 0 {
+        oldest_started_at
+            .as_deref()
+            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| (dt.with_timezone(&Utc) + window_dur).to_rfc3339())
+            .or_else(|| {
+                if current_run_tokens > 0 {
+                    Some((now + window_dur).to_rfc3339())
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+
+    Ok(TokenBudgetStatus {
+        enabled: budget.enabled,
+        window: budget.window.clone(),
+        window_secs: budget.window_secs,
+        used_tokens,
+        max_tokens: budget.max_tokens,
+        remaining_tokens,
+        max_run_tokens: budget.max_run_tokens,
+        utilization_pct,
+        exceeded: window_exceeded || run_exceeded,
+        resets_at,
+    })
+}
+
+/// Checks whether a workflow is within its configured rolling-window and per-run token budgets.
+pub async fn check_workflow_token_budget(
+    store: &TursoStore,
+    workspace_id: &str,
+    workflow_name: &str,
+    budget: &NormalizedTokenBudget,
+    current_trace_id: Option<&str>,
+    current_run_tokens: u64,
+) -> Result<(), String> {
+    if !budget.enabled {
+        return Ok(());
+    }
+    if let Some(run_cap) = budget.max_run_tokens {
+        if current_run_tokens >= run_cap {
+            return Err(format!(
+                "Token budget exceeded: current run used {current_run_tokens} / {run_cap} tokens (max_run_tokens)"
+            ));
+        }
+    }
+    if budget.max_tokens.is_some() {
+        let status = evaluate_workflow_token_budget(
+            store,
+            workspace_id,
+            workflow_name,
+            budget,
+            current_trace_id,
+            current_run_tokens,
+        )
+        .await?;
+        if let Some(win_cap) = status.max_tokens {
+            if status.used_tokens >= win_cap {
+                return Err(format!(
+                    "Token budget exceeded: workflow `{workflow_name}` used {} / {win_cap} tokens in the last {}",
+                    status.used_tokens, budget.window
+                ));
+            }
+        }
+    }
+    Ok(())
+}
