@@ -56,3 +56,25 @@ Every color in TSX comes strictly from `colors` / `tints` / `token()` (`theme.ts
 | `StepTimeline` chevron | `180ms` (`duration.settle`) `rotate` transition (`0deg` → `90deg`) | Instant toggle |
 | `Switch` & `Segmented` thumb | `follow()` spring (`motion.move`) and native `Tabs` thumb spring | Lands at target immediately (`reduceMotion()`) |
 | `MarkdownView` live streaming | Incremental block reuse (`options={{ streaming: true }}`), zero per-token animation | No motion |
+
+## 6. Progressive Disclosure
+
+Marklet follows an **easy to start, possible to grow** authoring model: the Basic tier of every editing surface must be fully self-sufficient for authoring and running a complete first Workflow without opening any Advanced section.
+
+- **Two-Tier Per-Section Disclosure**: Each editing surface (`WorkflowStepInspector`, `WorkflowSettingsCard`, `ToolEditorDialog`) keeps its Basic fields always visible and places Advanced fields behind a local `"Advanced"` (`"高级"`) disclosure toggle. There is no global expert/beginner mode switch.
+- **Auto-Expand on Non-Default Configuration**: Whenever any field inside an Advanced section differs from its default value, that section opens automatically and displays `"N configured"` (`"已配置 N 项"`) in its disclosure header so hidden behavior cannot go unnoticed when opening an existing Workflow or tool.
+- **Safety Options Stay Visible**: Safety-critical controls (such as `require_approval` on a tool) remain in the Basic tier and are never tucked under an Advanced disclosure.
+- **No Hidden Required Fixes**: The Basic tier must never depend on editing hidden Advanced fields to satisfy validation. On a `branch` step, each case provides a Basic `"Then: end run / continue to X"` control (persisted back as `terminal: true` or `next` on the last step of that branch chain), and any static diagnostic pointing at an Advanced field provides a one-click quick fix.
+- **Single-Prompt Workflows**: A `.md` Workflow declaring neither `steps` nor `##` prompt sections is treated as a single `llm` step whose prompt is the Markdown body; the editor provides a `"Convert to multi-step"` action when the author is ready to expand it.
+
+| Surface | Basic Tier (Always Visible) | Advanced Tier (`Advanced / 高级` Disclosure) |
+| --- | --- | --- |
+| **Workflow Settings** | `name`, `description`, `input_schema` | `model`, `output_schema`, `timeout`, `max_*` limits, `token_budget`, `schedule`, `triggers` |
+| **`tool` Step** | Target `tool`, `args` | Case Map (`on` / `cases`), `foreach` / `concurrency`, `checkpoint_key`, `retry`, `timeout`, `on_error`, `parallel` |
+| **`llm` Step** | Prompt body, `output_schema` | `model` override, `temperature`, `tools` allow-list, `workflows`, `foreach`, `retry`, `timeout`, `on_error`, `parallel` |
+| **`workflow` Step** | Target `workflow`, `args` | Case Map (`on` / `cases`), `foreach` / `concurrency`, `checkpoint_key`, `retry`, `timeout`, `on_error`, `parallel` |
+| **`branch` Step** | `on`, `cases`, per-case `"Then"` action | — |
+| **`input` Step** | `form_schema`, prompt body | `timeout`, `on_error` |
+| **All Steps (Shared)** | Step `id` | `next`, `terminal`, `set_state`, `append_context`, `max_visits` / `on_limit` |
+| **Tool Editor** | `type`, `name`, `description`, command / URL / script, `require_approval` | `timeout_ms`, `max_output_chars`, `cwd`, `env`, full `parameters` schema (overrides inferred `{{placeholders}}`), `output_schema` |
+

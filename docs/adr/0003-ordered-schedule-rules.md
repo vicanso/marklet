@@ -2,6 +2,7 @@
 
 ## Status
 Accepted (2026-12-02)
+Partially superseded by ADR-0007 (Scheduled Jobs removed; Schedules attach to Workflows only)
 
 ## Context
 Users run automated **Workflows** and **Scheduled Jobs** whose ideal polling cadence varies by time of day and day of week—for example, polling a team chat every `10s` during work hours (`08:00–18:00`), slowing down to every `5m` overnight or on weekends, or pausing completely outside business hours. A single static interval or 5-field cron expression cannot cleanly express multi-tier cadences, cross-midnight windows, or per-window input adjustments across both Markdown workflow frontmatter and `config/schedules.yaml`.
