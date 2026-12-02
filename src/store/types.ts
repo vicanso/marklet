@@ -88,6 +88,7 @@ export interface StepExecutionRecord {
   error?: string | null;
   started_at: string;
   finished_at?: string | null;
+  parallel_group?: string | null;
 }
 
 export interface RunRecord {
@@ -229,6 +230,8 @@ export interface StepDefinition {
   workflow?: string | null;
   foreach?: string | null;
   item_var?: string | null;
+  concurrency?: number | null;
+  parallel?: string | null;
   checkpoint_key?: string | null;
   retry?: number | StepRetryPolicy | null;
   timeout?: string | null;

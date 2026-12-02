@@ -786,10 +786,12 @@ export function countStepAdvancedConfig(step: StepDefinition): number {
   if (step.type !== "branch" && step.type !== "end") {
     if (
       (step.foreach && step.foreach.trim()) ||
-      (step.item_var && step.item_var.trim() && step.item_var.trim() !== "item")
+      (step.item_var && step.item_var.trim() && step.item_var.trim() !== "item") ||
+      (typeof step.concurrency === "number" && step.concurrency !== 1)
     ) {
       count += 1;
     }
+    if (step.parallel && step.parallel.trim()) count += 1;
     if (step.checkpoint_key && step.checkpoint_key.trim()) count += 1;
     if (step.retry !== undefined && step.retry !== null) count += 1;
     if (step.timeout && step.timeout.trim()) count += 1;

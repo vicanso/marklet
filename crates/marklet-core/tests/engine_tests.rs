@@ -4379,7 +4379,8 @@ Should not allow prompt section on tool step
         diags.iter().any(|d| d.code == code && d.severity == sev)
     };
     assert!(has("STEP_FIELD_NOT_ALLOWED", DiagnosticSeverity::Error), "{diags:?}");
-    assert!(has("NOT_YET_SUPPORTED", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(!has("NOT_YET_SUPPORTED", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("PARALLEL_GROUP_SINGLE_MEMBER", DiagnosticSeverity::Warning), "{diags:?}");
     assert!(has("INVALID_STEP_TIMEOUT", DiagnosticSeverity::Error), "{diags:?}");
     assert!(has("UNKNOWN_ON_ERROR_TARGET", DiagnosticSeverity::Error), "{diags:?}");
     assert!(has("FOREACH_NOT_LIST", DiagnosticSeverity::Error), "{diags:?}");
@@ -6405,4 +6406,618 @@ Use tools.
     assert!(has("NOT_CALLABLE_WORKFLOW"), "{diags:?}");
     assert!(has("UNKNOWN_WORKFLOW"), "{diags:?}");
     assert!(has("STEP_FIELD_NOT_ALLOWED"), "{diags:?}");
+}
+
+#[test]
+fn phase2_concurrency_and_parallel_static_validation_codes() {
+    use marklet_core::config::workflow::{
+        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
+        WorkflowValidationOptions,
+    };
+
+    let md = r#"---
+name: parallel_bad
+model: mock-smart
+steps:
+  - id: jump_bad
+    type: tool
+    tool: echo_tool
+    concurrency: 2
+    on_error: g2_b
+  - id: bad_range
+    type: tool
+    tool: echo_tool
+    foreach: "[1, 2]"
+    concurrency: 25
+  - id: g1_a
+    type: tool
+    tool: echo_tool
+    parallel: g1
+    next: after_all
+    set_state:
+      shared: "a"
+  - id: g1_b
+    type: llm
+    parallel: g1
+    max_visits: 2
+    terminal: true
+    set_state:
+      shared: "b"
+  - id: ctrl_in_g
+    type: branch
+    parallel: split_grp
+    on: "x"
+    cases:
+      default: g2_a
+  - id: g2_a
+    type: tool
+    tool: echo_tool
+    parallel: g2
+  - id: g2_b
+    type: tool
+    tool: echo_tool
+    parallel: g2
+    args:
+      prev: "{{steps.g2_a.output}}"
+  - id: g1_reappear
+    type: tool
+    tool: echo_tool
+    parallel: g1
+  - id: solo
+    type: tool
+    tool: echo_tool
+    parallel: solo_grp
+  - id: after_all
+    type: end
+---
+
+## g1_b
+Prompt {{steps.g1_a.output}}
+"#;
+
+    let wf = parse_workflow_markdown(md).unwrap();
+    let tools: HashSet<String> = ["echo_tool".to_string()].into_iter().collect();
+    let models: HashSet<String> = ["mock-smart".to_string()].into_iter().collect();
+    let diags = validate_workflow_with_options(
+        &wf,
+        &WorkflowValidationOptions {
+            registered_tools: Some(&tools),
+            registered_models: Some(&models),
+            ..Default::default()
+        },
+    );
+    let has = |code: &str, sev: DiagnosticSeverity| {
+        diags.iter().any(|d| d.code == code && d.severity == sev)
+    };
+    assert!(has("CONCURRENCY_WITHOUT_FOREACH", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("INVALID_CONCURRENCY", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("PARALLEL_GROUP_NOT_CONTIGUOUS", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("PARALLEL_GROUP_CONTROL_STEP", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("PARALLEL_GROUP_JUMP_INTO_MIDDLE", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("PARALLEL_MEMBER_FLOW_FIELD", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("PARALLEL_SIBLING_REFERENCE", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("PARALLEL_STATE_KEY_CONFLICT", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("PARALLEL_VISITS_ON_NON_FIRST", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("PARALLEL_GROUP_SINGLE_MEMBER", DiagnosticSeverity::Warning), "{diags:?}");
+
+    // Verify composable-qa-workspace/workflows/issue_triage_loop.md validates cleanly with parallel: gather
+    let example_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/composable-qa-workspace");
+    if example_path.exists() {
+        let triage_md =
+            std::fs::read_to_string(example_path.join("workflows/issue_triage_loop.md")).unwrap();
+        let triage_wf = parse_workflow_markdown(&triage_md).unwrap();
+        let loaded_tools = marklet_core::config::tools::load_tools_file(&example_path).unwrap();
+        let tool_names: HashSet<String> =
+            loaded_tools.tools.iter().map(|t| t.name.clone()).collect();
+        let wf_dir = example_path.join("workflows");
+        let avail_wfs: HashSet<String> =
+            marklet_core::config::workflow::collect_workspace_workflow_names(&wf_dir);
+        let contracts = marklet_core::config::workflow::collect_workspace_workflows(&wf_dir);
+        let ex_diags = validate_workflow_with_options(
+            &triage_wf,
+            &WorkflowValidationOptions {
+                registered_tools: Some(&tool_names),
+                available_workflows: Some(&avail_wfs),
+                workflow_contracts: Some(&contracts),
+                workspace_dir: Some(&example_path),
+                ..Default::default()
+            },
+        );
+        let errors: Vec<_> = ex_diags
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        assert!(errors.is_empty(), "issue_triage_loop errors: {errors:?}");
+    }
+}
+
+#[tokio::test]
+async fn phase2_foreach_concurrency_preserves_order_and_aborts_on_reject() {
+    use marklet_core::config::workflow::parse_workflow_markdown;
+
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let ws_dir = ws.path().to_path_buf();
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: delayed_echo
+    type: bash
+    description: Sleep according to item delay and print id
+    command: "/bin/sh"
+    args: ["-c", "python3 -c 'import time, sys; time.sleep(float(sys.argv[1]))' \"$1\" && printf '%s' \"$2\"", "--", "{{delay}}", "{{id}}"]
+    parameters:
+      type: object
+      properties:
+        delay: { type: string }
+        id: { type: string }
+      required: ["delay", "id"]
+  - name: gated_echo
+    type: bash
+    description: Gated echo
+    require_approval: true
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' \"$1\"", "--", "{{id}}"]
+    parameters:
+      type: object
+      properties:
+        id: { type: string }
+      required: ["id"]
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("db.sqlite")).await.unwrap());
+    let ws_rec = marklet_core::store::turso::WorkspaceRecord {
+        id: "conc-ws".to_string(),
+        name: "conc-ws".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+
+    let wf_order = parse_workflow_markdown(
+        r#"---
+name: conc_order
+steps:
+  - id: fan
+    type: tool
+    tool: delayed_echo
+    foreach: "{{input.items}}"
+    concurrency: 3
+    args:
+      delay: "{{item.delay}}"
+      id: "{{item.id}}"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let (tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+    let run1 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_conc_order".to_string(),
+        session_id: "sess_conc_order".to_string(),
+        workspace: ws_rec.clone(),
+        workflow: wf_order,
+        input: json!({
+            "items": [
+                { "delay": "0.12", "id": "zero" },
+                { "delay": "0.08", "id": "one" },
+                { "delay": "0.04", "id": "two" },
+                { "delay": "0.01", "id": "three" }
+            ]
+        }),
+        source: "test".to_string(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx: tx,
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run1.status, RunStatus::Completed, "{run1:?}");
+    let out_json: serde_json::Value =
+        serde_json::from_str(run1.final_output.as_deref().unwrap()).unwrap();
+    let outputs: Vec<&str> = out_json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["output"].as_str().unwrap())
+        .collect();
+    assert_eq!(outputs, vec!["zero", "one", "two", "three"]);
+    assert_eq!(out_json["processed"], 4);
+
+    // Rejection in concurrent foreach cancels siblings and aborts run as Rejected
+    let wf_reject = parse_workflow_markdown(
+        r#"---
+name: conc_reject
+steps:
+  - id: fan_gate
+    type: tool
+    tool: gated_echo
+    foreach: "{{input.items}}"
+    concurrency: 4
+    args:
+      id: "{{item.id}}"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let (tx2, mut rx2) = broadcast::channel(64);
+    let broker2 = Arc::new(ApprovalBroker::new(tx2.clone(), store.clone()));
+    let broker2_c = broker2.clone();
+    tokio::spawn(async move {
+        while let Ok(ev) = rx2.recv().await {
+            if let RunEvent::ApprovalRequested { approval } = ev {
+                if approval.arguments.get("id").and_then(|v| v.as_str()) == Some("b") {
+                    let _ = broker2_c
+                        .decide(
+                            &approval.approval_id,
+                            ApprovalDecision {
+                                approved: false,
+                                reason: Some("reject b".to_string()),
+                                decided_by: "tester".to_string(),
+                            },
+                        )
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let run2 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_conc_reject".to_string(),
+        session_id: "sess_conc_reject".to_string(),
+        workspace: ws_rec,
+        workflow: wf_reject,
+        input: json!({
+            "items": [
+                { "id": "a" },
+                { "id": "b" },
+                { "id": "c" },
+                { "id": "d" }
+            ]
+        }),
+        source: "test".to_string(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        store,
+        approval_broker: broker2,
+        events_tx: tx2,
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run2.status, RunStatus::Rejected, "{run2:?}");
+}
+
+#[tokio::test]
+async fn phase2_parallel_group_snapshot_state_order_failure_routing_and_loop_limit() {
+    use marklet_core::config::workflow::parse_workflow_markdown;
+
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let ws_dir = ws.path().to_path_buf();
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: emit_txt
+    type: bash
+    description: Print text with optional delay and exit code
+    command: "/bin/sh"
+    args: ["-c", "if [ -n \"$1\" ]; then python3 -c 'import time, sys; time.sleep(float(sys.argv[1]))' \"$1\"; fi; printf '%s' \"$2\"; exit $3", "--", "{{delay}}", "{{msg}}", "{{code}}"]
+    parameters:
+      type: object
+      properties:
+        delay: { type: string }
+        msg: { type: string }
+        code: { type: string }
+      required: ["delay", "msg", "code"]
+  - name: gated_ping
+    type: bash
+    description: Gated ping
+    require_approval: true
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' \"$1\"", "--", "{{msg}}"]
+    parameters:
+      type: object
+      properties:
+        msg: { type: string }
+      required: ["msg"]
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("db.sqlite")).await.unwrap());
+    let ws_rec = marklet_core::store::turso::WorkspaceRecord {
+        id: "par-ws".to_string(),
+        name: "par-ws".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+
+    let wf = parse_workflow_markdown(
+        r#"---
+name: par_route
+steps:
+  - id: pre
+    type: tool
+    tool: emit_txt
+    args:
+      delay: "0"
+      msg: "from_pre"
+      code: "0"
+  - id: m1
+    type: tool
+    tool: emit_txt
+    parallel: g
+    append_context: true
+    set_state:
+      k1: "v1"
+    args:
+      delay: "0.02"
+      msg: "m1:{{steps.pre.output}}"
+      code: "0"
+  - id: m2
+    type: tool
+    tool: emit_txt
+    parallel: g
+    append_context: true
+    on_error: recover
+    set_state:
+      k2: "should_not_commit"
+    args:
+      delay: "0.01"
+      msg: "m2_boom"
+      code: "1"
+  - id: m3
+    type: tool
+    tool: emit_txt
+    parallel: g
+    append_context: true
+    set_state:
+      k3: "v3"
+    args:
+      delay: "0.08"
+      msg: "m3:{{steps.pre.output}}"
+      code: "0"
+  - id: recover
+    type: end
+    set_state:
+      recovered: "yes"
+---
+
+## recover
+ctx=[{{context}}] m1={{steps.m1.output}} m3={{steps.m3.output}} k1={{state.k1}} k2={{state.k2?}} k3={{state.k3}}
+"#,
+    )
+    .unwrap();
+
+    let (tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+    let run1 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_par_route".to_string(),
+        session_id: "sess_par_route".to_string(),
+        workspace: ws_rec.clone(),
+        workflow: wf,
+        input: json!({}),
+        source: "test".to_string(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx: tx,
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run1.status, RunStatus::Completed, "{run1:?}");
+    let out = run1.final_output.as_deref().unwrap();
+    assert!(out.contains("m1=m1:from_pre"), "{out}");
+    assert!(out.contains("m3=m3:from_pre"), "{out}");
+    assert!(out.contains("k1=v1"), "{out}");
+    assert!(out.contains("k2= "), "{out}");
+    assert!(out.contains("k3=v3"), "{out}");
+    let idx_m1_ev = out.find("[m1 #1]").expect(out);
+    let idx_m3_ev = out.find("[m3 #1]").expect(out);
+    assert!(idx_m1_ev < idx_m3_ev, "{out}");
+    assert!(!out.contains("[m2 #1]"), "{out}");
+
+    let detail1 = store.get_run_detail("trc_par_route").await.unwrap().unwrap();
+    let par_groups: Vec<(&str, Option<&str>)> = detail1
+        .steps
+        .iter()
+        .map(|s| (s.step_id.as_str(), s.parallel_group.as_deref()))
+        .collect();
+    assert_eq!(
+        par_groups,
+        vec![
+            ("pre", None),
+            ("m1", Some("g")),
+            ("m2", Some("g")),
+            ("m3", Some("g")),
+            ("recover", None),
+        ]
+    );
+
+    // Group-level max_visits on first member jumps to on_limit BEFORE starting any member,
+    // and Approval Gate rejection cancels siblings immediately.
+    let wf_loop_and_gate = parse_workflow_markdown(
+        r#"---
+name: par_loop_limit
+steps:
+  - id: g1
+    type: tool
+    tool: emit_txt
+    parallel: g
+    max_visits: 1
+    on_limit: done
+    args:
+      delay: "0"
+      msg: "g1"
+      code: "0"
+  - id: g2
+    type: tool
+    tool: emit_txt
+    parallel: g
+    args:
+      delay: "0"
+      msg: "g2"
+      code: "0"
+  - id: loop_back
+    type: branch
+    on: "again"
+    cases:
+      again: g1
+  - id: done
+    type: end
+---
+
+## done
+g1={{steps.g1.output}} g2={{steps.g2.output}}
+"#,
+    )
+    .unwrap();
+
+    let (tx2, _) = broadcast::channel(64);
+    let broker2 = Arc::new(ApprovalBroker::new(tx2.clone(), store.clone()));
+    let run2 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_par_limit".to_string(),
+        session_id: "sess_par_limit".to_string(),
+        workspace: ws_rec.clone(),
+        workflow: wf_loop_and_gate,
+        input: json!({}),
+        source: "test".to_string(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker2,
+        events_tx: tx2,
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run2.status, RunStatus::Completed, "{run2:?}");
+    let detail2 = store.get_run_detail("trc_par_limit").await.unwrap().unwrap();
+    let step_ids2: Vec<&str> = detail2.steps.iter().map(|s| s.step_id.as_str()).collect();
+    // Visit 1 runs g1 + g2 -> loop_back -> Visit 2 triggers on_limit on g1 only -> done (never starts second g2)
+    assert_eq!(step_ids2, vec!["g1", "g2", "loop_back", "g1", "done"]);
+
+    // Rejection in parallel group cancels sibling waiting on approval
+    let wf_gate = parse_workflow_markdown(
+        r#"---
+name: par_gate_reject
+steps:
+  - id: p1
+    type: tool
+    tool: gated_ping
+    parallel: g
+    args:
+      msg: "one"
+  - id: p2
+    type: tool
+    tool: gated_ping
+    parallel: g
+    args:
+      msg: "two"
+---
+"#,
+    )
+    .unwrap();
+    let (tx3, mut rx3) = broadcast::channel(64);
+    let broker3 = Arc::new(ApprovalBroker::new(tx3.clone(), store.clone()));
+    let broker3_c = broker3.clone();
+    tokio::spawn(async move {
+        while let Ok(ev) = rx3.recv().await {
+            if let RunEvent::ApprovalRequested { approval } = ev {
+                if approval.arguments.get("msg").and_then(|v| v.as_str()) == Some("two") {
+                    let _ = broker3_c
+                        .decide(
+                            &approval.approval_id,
+                            ApprovalDecision {
+                                approved: false,
+                                reason: Some("reject p2".to_string()),
+                                decided_by: "tester".to_string(),
+                            },
+                        )
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+    let run3 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_par_reject".to_string(),
+        session_id: "sess_par_reject".to_string(),
+        workspace: ws_rec,
+        workflow: wf_gate,
+        input: json!({}),
+        source: "test".to_string(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        store,
+        approval_broker: broker3,
+        events_tx: tx3,
+        approval_timeout_ms: 5000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run3.status, RunStatus::Rejected, "{run3:?}");
 }

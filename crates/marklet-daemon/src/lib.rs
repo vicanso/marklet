@@ -2446,6 +2446,7 @@ impl DaemonState {
                 error: None,
                 started_at: step_started_at,
                 finished_at: None,
+                parallel_group: None,
             };
             if let Ok(row_id) = state_c.store.insert_step(&step).await {
                 step.id = row_id;

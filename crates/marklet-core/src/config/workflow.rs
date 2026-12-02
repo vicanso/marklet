@@ -933,31 +933,39 @@ pub fn validate_workflow_with_options(
             if step.concurrency.is_some() {
                 diags.push(disallow_diag("concurrency"));
             }
-            if step.parallel.is_some() {
-                diags.push(disallow_diag("parallel"));
+            if let Some(grp) = step.parallel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Error,
+                    "PARALLEL_GROUP_CONTROL_STEP",
+                    format!(
+                        "Control step `{}` (`type: {}`) cannot belong to parallel group `{grp}`",
+                        step.id,
+                        step.step_type.as_str()
+                    ),
+                ));
             }
         } else {
-            if step.concurrency.is_some() {
-                diags.push(diag(
-                    line,
-                    DiagnosticSeverity::Error,
-                    "NOT_YET_SUPPORTED",
-                    format!(
-                        "Field `concurrency` on step `{}` is reserved for Phase 2 and not yet supported",
-                        step.id
-                    ),
-                ));
-            }
-            if step.parallel.is_some() {
-                diags.push(diag(
-                    line,
-                    DiagnosticSeverity::Error,
-                    "NOT_YET_SUPPORTED",
-                    format!(
-                        "Field `parallel` on step `{}` is reserved for Phase 2 and not yet supported",
-                        step.id
-                    ),
-                ));
+            if let Some(c) = step.concurrency {
+                if step.foreach.is_none() {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "CONCURRENCY_WITHOUT_FOREACH",
+                        format!("Step `{}` specifies `concurrency` without `foreach`", step.id),
+                    ));
+                }
+                if c == 0 || c > 16 {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "INVALID_CONCURRENCY",
+                        format!(
+                            "Step `{}` `concurrency` must be between 1 and 16 (got {c})",
+                            step.id
+                        ),
+                    ));
+                }
             }
         }
 
@@ -1704,6 +1712,241 @@ pub fn validate_workflow_with_options(
                 break;
             }
             cursor += 1;
+        }
+    }
+
+    // Parallel group structural invariants & sibling reference checks
+    struct ParallelSpanInfo {
+        group: String,
+        start: usize,
+        end: usize,
+    }
+    let mut parallel_spans: Vec<ParallelSpanInfo> = Vec::new();
+    let mut step_parallel_span: Vec<Option<usize>> = vec![None; wf.steps.len()];
+    let mut seen_parallel_groups: HashSet<String> = HashSet::new();
+    let mut idx = 0usize;
+    while idx < wf.steps.len() {
+        let step = &wf.steps[idx];
+        let grp_opt = if matches!(step.step_type, StepType::Branch | StepType::End) {
+            None
+        } else {
+            step.parallel.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        };
+        let Some(grp) = grp_opt else {
+            idx += 1;
+            continue;
+        };
+        let start = idx;
+        while idx + 1 < wf.steps.len() {
+            let next_st = &wf.steps[idx + 1];
+            let next_grp = if matches!(next_st.step_type, StepType::Branch | StepType::End) {
+                None
+            } else {
+                next_st
+                    .parallel
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
+            if next_grp == Some(grp) {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        let end = idx;
+        let line = wf.step_lines.get(&wf.steps[start].id).copied().unwrap_or(1);
+        if !seen_parallel_groups.insert(grp.to_string()) {
+            diags.push(diag(
+                line,
+                DiagnosticSeverity::Error,
+                "PARALLEL_GROUP_NOT_CONTIGUOUS",
+                format!(
+                    "Parallel group `{grp}` is split across non-adjacent steps (reappears at `{}`)",
+                    wf.steps[start].id
+                ),
+            ));
+        }
+        let span_id = parallel_spans.len();
+        for s_idx in start..=end {
+            step_parallel_span[s_idx] = Some(span_id);
+        }
+        parallel_spans.push(ParallelSpanInfo {
+            group: grp.to_string(),
+            start,
+            end,
+        });
+        idx += 1;
+    }
+
+    let mut group_total_counts: HashMap<&str, usize> = HashMap::new();
+    for sp in &parallel_spans {
+        *group_total_counts.entry(sp.group.as_str()).or_insert(0) += sp.end - sp.start + 1;
+    }
+
+    let tmpl_block_re = Regex::new(r"\{\{([\s\S]*?)\}\}").expect("regex");
+    let step_ref_re = Regex::new(r"\bsteps\.([A-Za-z0-9_-]+)").expect("regex");
+    let ctx_ref_re = Regex::new(r"\bcontext\.([A-Za-z0-9_-]+)").expect("regex");
+
+    for sp in &parallel_spans {
+        let first_id = &wf.steps[sp.start].id;
+        if group_total_counts.get(sp.group.as_str()).copied().unwrap_or(0) == 1 {
+            let line = wf.step_lines.get(first_id).copied().unwrap_or(1);
+            diags.push(diag(
+                line,
+                DiagnosticSeverity::Warning,
+                "PARALLEL_GROUP_SINGLE_MEMBER",
+                format!(
+                    "Parallel group `{}` has only a single member (`{first_id}`)",
+                    sp.group
+                ),
+            ));
+        }
+
+        let group_member_ids: HashSet<&str> = (sp.start..=sp.end)
+            .map(|i| wf.steps[i].id.as_str())
+            .collect();
+        let mut written_state_keys: HashMap<&str, &str> = HashMap::new();
+
+        for i in sp.start..=sp.end {
+            let member = &wf.steps[i];
+            let m_line = wf.step_lines.get(&member.id).copied().unwrap_or(1);
+            if member.next.is_some() {
+                diags.push(diag(
+                    m_line,
+                    DiagnosticSeverity::Error,
+                    "PARALLEL_MEMBER_FLOW_FIELD",
+                    format!(
+                        "Parallel group member `{}` cannot set `next`",
+                        member.id
+                    ),
+                ));
+            }
+            if member.terminal {
+                diags.push(diag(
+                    m_line,
+                    DiagnosticSeverity::Error,
+                    "PARALLEL_MEMBER_FLOW_FIELD",
+                    format!(
+                        "Parallel group member `{}` cannot set `terminal`",
+                        member.id
+                    ),
+                ));
+            }
+            if i > sp.start && (member.max_visits.is_some() || member.on_limit.is_some()) {
+                diags.push(diag(
+                    m_line,
+                    DiagnosticSeverity::Error,
+                    "PARALLEL_VISITS_ON_NON_FIRST",
+                    format!(
+                        "Parallel group member `{}` cannot set `max_visits` or `on_limit`; set loop budget on first member `{first_id}`",
+                        member.id
+                    ),
+                ));
+            }
+            for key in member.set_state.keys() {
+                if let Some(prev_id) = written_state_keys.insert(key.as_str(), member.id.as_str()) {
+                    diags.push(diag(
+                        m_line,
+                        DiagnosticSeverity::Error,
+                        "PARALLEL_STATE_KEY_CONFLICT",
+                        format!(
+                            "Parallel group `{}` members `{prev_id}` and `{}` both write `set_state.{key}`",
+                            sp.group, member.id
+                        ),
+                    ));
+                }
+            }
+
+            let mut member_texts: Vec<(u32, String)> = Vec::new();
+            for v in member.args.values().chain(member.set_state.values()) {
+                let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                member_texts.push((m_line, s));
+            }
+            for expr in [
+                member.on.as_deref(),
+                member.workflow.as_deref(),
+                member.foreach.as_deref(),
+                member.checkpoint_key.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                member_texts.push((m_line, expr.to_string()));
+            }
+            if let Some(section) = wf.prompts.get(&member.id) {
+                let expanded = if let Some(ws_dir) = workspace_dir {
+                    expand_prompt_partials(&section.template, ws_dir)
+                        .unwrap_or_else(|_| section.template.clone())
+                } else {
+                    section.template.clone()
+                };
+                member_texts.push((section.line, expanded));
+            }
+            let mut reported_siblings: HashSet<String> = HashSet::new();
+            for (t_line, text) in &member_texts {
+                for block in tmpl_block_re.captures_iter(text) {
+                    let inner = &block[1];
+                    for cap in step_ref_re
+                        .captures_iter(inner)
+                        .chain(ctx_ref_re.captures_iter(inner))
+                    {
+                        let ref_id = &cap[1];
+                        if ref_id != member.id
+                            && group_member_ids.contains(ref_id)
+                            && reported_siblings.insert(ref_id.to_string())
+                        {
+                            diags.push(diag(
+                                *t_line,
+                                DiagnosticSeverity::Error,
+                                "PARALLEL_SIBLING_REFERENCE",
+                                format!(
+                                    "Parallel group member `{}` cannot reference sibling `{ref_id}` in the same group `{}`",
+                                    member.id, sp.group
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Reject jumps (`next`, `on_error`, `on_limit`, `branch.cases`) into non-first parallel members
+    for step in &wf.steps {
+        let s_line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
+        let mut jump_targets: Vec<&str> = Vec::new();
+        if let Some(t) = step.next.as_deref() {
+            jump_targets.push(t);
+        }
+        if let Some(t) = step.on_error.as_deref() {
+            jump_targets.push(t);
+        }
+        if let Some(t) = step.on_limit.as_deref() {
+            jump_targets.push(t);
+        }
+        if step.step_type == StepType::Branch {
+            for t in step.cases.values() {
+                jump_targets.push(t.as_str());
+            }
+        }
+        for target in jump_targets {
+            if let Some(&t_idx) = step_index.get(target) {
+                if let Some(span_idx) = step_parallel_span[t_idx] {
+                    let sp = &parallel_spans[span_idx];
+                    if t_idx > sp.start {
+                        diags.push(diag(
+                            s_line,
+                            DiagnosticSeverity::Error,
+                            "PARALLEL_GROUP_JUMP_INTO_MIDDLE",
+                            format!(
+                                "Step `{}` jumps into the middle of parallel group `{}` at `{target}`; jump to first member `{}` instead",
+                                step.id, sp.group, wf.steps[sp.start].id
+                            ),
+                        ));
+                    }
+                }
+            }
         }
     }
 

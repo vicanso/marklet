@@ -90,6 +90,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
   const newArgKey = signal("");
   const newSetStateKey = signal("");
   const maxVisitsDraft = signal("");
+  const concurrencyDraft = signal("");
   const retryMaxDraft = signal("");
   const retryBackoffDraft = signal("");
   const toolArgDrafts = signal<Record<string, string>>({});
@@ -117,6 +118,9 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
       outputSchemaError.set(null);
       caseRows.set(casesToRows(step.cases));
       maxVisitsDraft.set(typeof step.max_visits === "number" ? String(step.max_visits) : "");
+      concurrencyDraft.set(
+        typeof step.concurrency === "number" ? String(step.concurrency) : "",
+      );
       if (typeof step.retry === "number") {
         retryMaxDraft.set(String(step.retry));
         retryBackoffDraft.set("1s");
@@ -2007,6 +2011,46 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                       props.onUpdateStep((s) => ({
                         ...s,
                         checkpoint_key: val.trim() ? val : undefined,
+                      }))
+                    }
+                  />
+                </Field>
+              </View>
+            </View>
+
+            {/* Concurrency & Parallel group */}
+            <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
+              <View style={{ flex: 1, minWidth: 130 }}>
+                <Field label={L("Fan-out concurrency (1..16)", "并发数 concurrency (1..16)")}>
+                  <Input
+                    testID="wf-step-concurrency-input"
+                    value={concurrencyDraft()}
+                    placeholder="1"
+                    onChange={(val) => {
+                      concurrencyDraft.set(val);
+                      const t = val.trim();
+                      if (!t) {
+                        props.onUpdateStep((s) => ({ ...s, concurrency: undefined }));
+                        return;
+                      }
+                      const n = Number(t);
+                      if (Number.isInteger(n) && n >= 1) {
+                        props.onUpdateStep((s) => ({ ...s, concurrency: n }));
+                      }
+                    }}
+                  />
+                </Field>
+              </View>
+              <View style={{ flex: 1, minWidth: 160 }}>
+                <Field label={L("Parallel group (parallel)", "并行组名 (parallel)")}>
+                  <Input
+                    testID="wf-step-parallel-input"
+                    value={props.step.parallel ?? ""}
+                    placeholder="e.g. gather"
+                    onChange={(val) =>
+                      props.onUpdateStep((s) => ({
+                        ...s,
+                        parallel: val.trim() ? val : undefined,
                       }))
                     }
                   />

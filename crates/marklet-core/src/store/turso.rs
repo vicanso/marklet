@@ -14,7 +14,7 @@ use crate::engine::events::{
 use crate::llm::TokenUsage;
 
 const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, parent_trace_id";
-const STEP_SELECT_COLS: &str = "id, trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, latency_ms, error, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts";
+const STEP_SELECT_COLS: &str = "id, trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, latency_ms, error, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts, parallel_group";
 const APPROVAL_SELECT_COLS: &str = "approval_id, trace_id, session_id, workspace_id, workflow_name, step_id, tool_name, arguments_json, status, reason, decided_by, created_at, decided_at, expires_at";
 
 const SCHEMA_SQL: &str = "
@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS run_steps (
     latency_ms INTEGER NOT NULL DEFAULT 0,
     error TEXT,
     started_at TEXT NOT NULL,
-    finished_at TEXT
+    finished_at TEXT,
+    parallel_group TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_steps_trace ON run_steps(trace_id, step_index);
 
@@ -222,6 +223,7 @@ impl TursoStore {
         ensure_column(&conn, "run_steps", "usage_estimated", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "reasoning_text", "TEXT").await?;
         ensure_column(&conn, "run_steps", "attempts", "INTEGER NOT NULL DEFAULT 1").await?;
+        ensure_column(&conn, "run_steps", "parallel_group", "TEXT").await?;
 
         Ok(Self {
             _db: db,
@@ -418,10 +420,11 @@ impl TursoStore {
             Value::from(step.error.as_deref()),
             Value::from(step.started_at.as_str()),
             Value::from(step.finished_at.as_deref()),
+            Value::from(step.parallel_group.as_deref()),
         ];
         conn.execute(
-            "INSERT INTO run_steps (trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts, latency_ms, error, started_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            "INSERT INTO run_steps (trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts, latency_ms, error, started_at, finished_at, parallel_group)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             p,
         )
         .await
@@ -1478,6 +1481,7 @@ fn row_to_step(row: &Row) -> Result<StepExecutionRecord, String> {
         error: row_opt_str(row, 16)?,
         started_at: row_str(row, 17)?,
         finished_at: row_opt_str(row, 18)?,
+        parallel_group: row_opt_str(row, 24)?,
     })
 }
 
@@ -1656,6 +1660,7 @@ mod tests {
             error: None,
             started_at: chrono::Utc::now().to_rfc3339(),
             finished_at: None,
+            parallel_group: None,
         };
         step.id = store.insert_step(&step).await.unwrap();
         assert!(step.id > 0);

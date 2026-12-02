@@ -266,6 +266,9 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
                     <If when={Boolean(st().foreach && st().foreach!.trim())}>
                       <Badge size="sm" variant="neutral" label="foreach" />
                     </If>
+                    <If when={Boolean(st().parallel && st().parallel!.trim())}>
+                      <Badge size="sm" variant="info" label={`∥ ${st().parallel!.trim()}`} />
+                    </If>
                     <If when={Boolean(st().append_context)}>
                       <Badge size="sm" variant="neutral" label={L("+ctx", "+上下文")} />
                     </If>

@@ -133,6 +133,8 @@ pub struct StepExecutionRecord {
     pub error: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

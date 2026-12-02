@@ -491,6 +491,9 @@ export function parsedToEditableDoc(
       workflow: st.workflow ?? undefined,
       foreach: isAction ? (st.foreach ?? undefined) : undefined,
       item_var: isAction ? (st.item_var ?? undefined) : undefined,
+      concurrency:
+        isAction && typeof st.concurrency === "number" ? st.concurrency : undefined,
+      parallel: isAction ? (st.parallel ?? undefined) : undefined,
       checkpoint_key: isAction ? (st.checkpoint_key ?? undefined) : undefined,
       retry: isAction && st.retry ? JSON.parse(JSON.stringify(st.retry)) : undefined,
       timeout: isAction ? (st.timeout ?? undefined) : undefined,
@@ -766,6 +769,16 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
           }
           if (step.item_var && step.item_var.trim() && step.item_var.trim() !== "item") {
             fm.push(`    item_var: ${formatYamlScalar(step.item_var.trim())}`);
+          }
+          if (
+            typeof step.concurrency === "number" &&
+            Number.isFinite(step.concurrency) &&
+            step.concurrency !== 1
+          ) {
+            fm.push(`    concurrency: ${Math.round(step.concurrency)}`);
+          }
+          if (step.parallel && step.parallel.trim()) {
+            fm.push(`    parallel: ${formatYamlScalar(step.parallel.trim())}`);
           }
           if (step.checkpoint_key && step.checkpoint_key.trim()) {
             fm.push(`    checkpoint_key: ${JSON.stringify(step.checkpoint_key.trim())}`);
