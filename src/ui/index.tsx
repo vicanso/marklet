@@ -4,7 +4,7 @@ import { reduceMotion } from "nsh";
 import { type AnimatedValue, createAnimatedValue } from "nsh";
 import { platform } from "nsh";
 import { keymap } from "nsh";
-import { Button as BaseButton, Sheet as BaseSheet, Switch } from "nsh/base";
+import { Progress, Sheet as BaseSheet } from "nsh/base";
 import { safeArea } from "nsh";
 import { Icon, type IconName } from "./icons";
 import { createPresence, type PopupSide } from "./popup";
@@ -93,12 +93,13 @@ export function Press(props: {
  * `Press`'s feedback for a `Tab` of `nsh/base`, which reports no press down
  * to spring with: it sinks a little while pressed and eases back, and takes
  * presses 4 pt around it without taking more room (a hit slop). Spread
- * `style` and `activeStyle` into the tab's.
+ * `hitSlop`, `style` and `activeStyle` into the tab's.
  */
 export const tabPress = {
-  style: { margin: -4, padding: 4, transitionProperty: "transform", transitionDuration: 150, transitionTimingFunction: "ease-out" },
+  hitSlop: 4,
+  style: { transitionProperty: "transform", transitionDuration: 150, transitionTimingFunction: "ease-out" },
   activeStyle: { transform: [{ scale: 0.97 }] },
-} satisfies { style: ViewStyle; activeStyle: ViewStyle };
+} satisfies { hitSlop: number; style: ViewStyle; activeStyle: ViewStyle };
 
 /**
  * Fades and lifts its content in once mounted; `index` staggers siblings
@@ -356,20 +357,31 @@ export function Section(props: { title: string; note?: string; style?: ViewStyle
   );
 }
 
-/** A horizontal meter with an optional marker (a limit). */
-export function Meter(props: { value: number; tone?: Tone; marker?: number }) {
+/** A horizontal meter with an optional marker (a limit), backed by `nsh/base`'s `Progress`. */
+export function Meter(props: { value: number; tone?: Tone; marker?: number; accessibilityLabel?: string }) {
+  const pct = () => Math.max(0, Math.min(1, props.value)) * 100;
+  const fillColor = () => (props.tone && props.tone !== "accent" ? toneColor(props.tone) : colors.accentFill);
   return (
-    <View style={{ height: 6, borderRadius: 3, backgroundColor: colors.track, borderWidth: 1, ...finish.track }}>
-      <View
-        style={{
-          width: `${Math.max(0, Math.min(1, props.value)) * 100}%`,
+    <View style={{ position: "relative" }}>
+      <Progress
+        value={pct()}
+        accessibilityLabel={props.accessibilityLabel}
+        trackStyle={{
+          height: 6,
+          borderRadius: 3,
+          backgroundColor: colors.track,
+          borderWidth: 1,
+          overflow: "hidden",
+          ...finish.track,
+        }}
+        indicatorStyle={{
           height: 4,
           borderRadius: 2,
-          backgroundColor: props.tone && props.tone !== "accent" ? toneColor(props.tone) : colors.accentFill,
+          backgroundColor: fillColor(),
         }}
       />
       <If when={props.marker !== undefined}>
-        <View style={{ position: "absolute", left: `${(props.marker ?? 0) * 100}%`, top: -4, width: 2, height: 12, borderRadius: 1, backgroundColor: colors.text }} />
+        <View style={{ position: "absolute", left: `${(props.marker ?? 0) * 100}%`, top: -3, width: 2, height: 12, borderRadius: 1, backgroundColor: colors.text }} />
       </If>
     </View>
   );

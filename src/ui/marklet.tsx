@@ -1,6 +1,8 @@
-import { cleanup, createMotion, effect, keymap, Overlay, signal, Text, token, View, type JSX, type ViewStyle } from "nsh";
+import { cleanup, createMotion, effect, keymap, Overlay, signal, Text, token, View, type JSX, type ViewRef, type ViewStyle } from "nsh";
 import {
   AlertDialog,
+  Button as BaseButton,
+  Collapsible as BaseCollapsible,
   Command,
   type CommandItem,
   Dialog as BaseDialog,
@@ -24,7 +26,7 @@ import { Icon, type IconName } from "./icons";
 import { handleThumb } from "./index";
 import { MenuPanel, menuBox, menuEnter } from "./menu";
 import { popIn, popupSurface } from "./popup";
-import { alpha, colors, finish, focusRing, hovered, mono, tints } from "./theme";
+import { alpha, colors, finish, focusRing, hovered, mono, motion, tints } from "./theme";
 import { corner, duration, fill, font, leading, menuGlass, size, space, touch } from "./tokens";
 
 export type ToastTone = "info" | "success" | "warning" | "danger";
@@ -172,14 +174,61 @@ export function AppToastStack() {
   );
 }
 
-/** Label + control + optional helper / error slot. */
+/** Animated disclosure region backed by `nsh/base`'s `Collapsible`. */
+export function Collapsible(props: {
+  open: boolean;
+  reveal?: boolean;
+  content: JSX.Element;
+  style?: ViewStyle;
+  children?: JSX.Element;
+}) {
+  return (
+    <BaseCollapsible
+      open={props.open}
+      reveal={props.reveal ?? true}
+      revealSpring={motion.control}
+      content={props.content}
+      style={props.style}
+    >
+      {props.children}
+    </BaseCollapsible>
+  );
+}
+
+/** Semantic disclosure trigger wrapping `nsh/base`'s `Button` with `expanded` state. */
+export function DisclosureButton(props: {
+  expanded: boolean;
+  onPress: () => void;
+  accessibilityLabel?: string;
+  testID?: string;
+  hoverStyle?: ViewStyle;
+  style?: ViewStyle;
+  children: JSX.Element;
+}) {
+  return (
+    <BaseButton
+      testID={props.testID}
+      expanded={props.expanded}
+      accessibilityLabel={props.accessibilityLabel}
+      onPress={() => props.onPress()}
+      hoverStyle={props.hoverStyle}
+      focusStyle={focusRing()}
+      style={props.style}
+    >
+      {props.children}
+    </BaseButton>
+  );
+}
+
+/** Label + control + optional helper / error slot (wires `accessibilityDescribedBy` when child uses render fn). */
 export function Field(props: {
   label: string;
   required?: boolean;
   description?: string;
   error?: string;
-  children: JSX.Element;
+  children: JSX.Element | ((describedBy: () => ViewRef | null) => JSX.Element);
 }) {
+  const descRef = signal<ViewRef | null>(null);
   return (
     <View style={{ gap: 6 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
@@ -188,13 +237,13 @@ export function Field(props: {
           <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "500", color: colors.danger }}>*</Text>
         </If>
       </View>
-      {props.children}
+      {typeof props.children === "function" ? props.children(descRef) : props.children}
       <If when={props.error} else={
         <If when={props.description}>
-          <Text style={{ fontSize: 12.5, lineHeight: 17, color: colors.faint }}>{props.description}</Text>
+          <Text ref={(r) => descRef.set(r)} style={{ fontSize: 12.5, lineHeight: 17, color: colors.faint }}>{props.description}</Text>
         </If>
       }>
-        <Text style={{ fontSize: 12.5, lineHeight: 17, color: colors.danger }}>{props.error}</Text>
+        <Text ref={(r) => descRef.set(r)} style={{ fontSize: 12.5, lineHeight: 17, color: colors.danger }}>{props.error}</Text>
       </If>
     </View>
   );
@@ -210,6 +259,7 @@ export function Textarea(props: {
   readonly?: boolean;
   testID?: string;
   accessibilityLabel?: string;
+  accessibilityDescribedBy?: ViewRef | null;
   style?: ViewStyle;
 }) {
   return (
@@ -220,6 +270,7 @@ export function Textarea(props: {
       placeholder={props.placeholder}
       readonly={props.readonly}
       accessibilityLabel={props.accessibilityLabel ?? props.placeholder}
+      accessibilityDescribedBy={props.accessibilityDescribedBy}
       class="placeholder:text-faint"
       onChange={({ value }) => props.onChange(value)}
       hoverStyle={{ borderColor: alpha(colors.text, 0.28) }}
@@ -250,8 +301,14 @@ export function SelectField(props: {
   items: SelectItem[];
   onChange: (value: string | null) => void;
   placeholder?: string;
+  searchable?: boolean;
+  searchPlaceholder?: string;
+  query?: string;
+  onQueryChange?: (query: string) => void;
+  disabled?: boolean;
   size?: "sm" | "md";
   accessibilityLabel?: string;
+  accessibilityDescribedBy?: ViewRef | null;
   testID?: string;
   style?: ViewStyle;
 }) {
@@ -267,7 +324,14 @@ export function SelectField(props: {
       value={props.value}
       items={props.items}
       placeholder={props.placeholder}
+      searchable={props.searchable}
+      searchPlaceholder={props.searchPlaceholder ?? L("Search…", "搜索…")}
+      searchAccessibilityLabel={props.searchPlaceholder ?? L("Search options", "搜索选项")}
+      query={props.query}
+      onQueryChange={props.onQueryChange ? ({ query }) => props.onQueryChange?.(query) : undefined}
+      disabled={props.disabled}
       accessibilityLabel={props.accessibilityLabel ?? props.placeholder ?? "Select option"}
+      accessibilityDescribedBy={props.accessibilityDescribedBy}
       onChange={({ value }) => props.onChange(value)}
       popupStyle={{
         ...popupSurface(),
@@ -277,6 +341,22 @@ export function SelectField(props: {
         transitionTimingFunction: "ease-out",
       }}
       popupStartingStyle={{ opacity: 0, transform: [{ scale: 0.96 }, { translateY: -4 }] }}
+      searchStyle={{
+        color: colors.text,
+        fontSize: 13.5,
+        paddingHorizontal: space.md,
+        height: 34,
+        borderBottomWidth: 0.5,
+        borderBottomColor: colors.line,
+        backgroundColor: "transparent",
+      }}
+      empty={
+        <View style={{ padding: 14, alignItems: "center" }}>
+          <Text style={{ fontSize: 12.5, color: colors.faint }}>
+            {L("No matching options", "无匹配选项")}
+          </Text>
+        </View>
+      }
       itemStyle={{ paddingVertical: 1 }}
       renderItem={(entry) => (
         <View
@@ -301,7 +381,7 @@ export function SelectField(props: {
       )}
       trigger={
         <View
-          hoverStyle={{ borderColor: alpha(colors.text, 0.28) }}
+          hoverStyle={props.disabled ? undefined : { borderColor: alpha(colors.text, 0.28) }}
           focusStyle={focusRing()}
           style={{
             minHeight: sm() ? size.controlSm : size.field,
@@ -315,7 +395,8 @@ export function SelectField(props: {
             borderWidth: 1,
             borderColor: colors.fieldBorder,
             backgroundColor: colors.field,
-            transitionProperty: "border-color",
+            opacity: props.disabled ? 0.45 : 1,
+            transitionProperty: "border-color, opacity",
             transitionDuration: duration.quick,
             ...props.style,
           }}
@@ -388,6 +469,7 @@ export function MarkdownView(props: { markdown: string; streaming?: boolean }) {
       markdown={props.markdown}
       selectable
       links="open"
+      codeBlockActions={[{ id: "copy" }]}
       options={props.streaming ? { streaming: true } : undefined}
       styles={{
         root: { color: colors.text, fontSize: 14.5, lineHeight: 24 },

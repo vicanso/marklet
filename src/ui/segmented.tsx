@@ -1,11 +1,12 @@
-import { platform, Text, View } from "nsh";
-import { alpha, colors, finish } from "./theme";
+import { platform, Text } from "nsh";
+import { Tab, Tabs } from "nsh/base";
+import { alpha, colors, finish, focusRing } from "./theme";
 import { duration, fill } from "./tokens";
 
 /**
- * Segmented control with a raised active pill matching Noop's gallery look.
- * Uses View role="tablist" / role="tab" so pointer clicks and native AppKit
- * titlebar hit-testing stay responsive everywhere.
+ * Segmented control backed by `nsh/base`'s `Tabs` + `Tab` for native spring
+ * indicator transitions and arrow/Home/End keyboard navigation, matching Noop's
+ * pill look.
  */
 export function Segmented<T extends string>(props: {
   options: readonly { value: T; label: string; count?: number; testID?: string }[];
@@ -13,6 +14,7 @@ export function Segmented<T extends string>(props: {
   onChange: (value: T) => void;
   size?: "small" | "regular";
   fill?: boolean;
+  accessibilityLabel?: string;
 }) {
   const pointer = platform.idiom === "desktop" || platform.idiom === "mac";
   const spread = !pointer || !!props.fill;
@@ -20,8 +22,18 @@ export function Segmented<T extends string>(props: {
   const height = pointer ? (props.size === "small" ? 26 : 30) : props.size === "small" ? 32 : 36;
 
   return (
-    <View
-      role="tablist"
+    <Tabs
+      orientation="horizontal"
+      accessibilityLabel={props.accessibilityLabel}
+      indicatorStyle={{
+        top: inset,
+        bottom: inset,
+        borderRadius: pointer ? 7 : 8,
+        borderCurve: "continuous",
+        backgroundColor: colors.surface,
+        borderWidth: 0.5,
+        borderColor: alpha(colors.text, 0.08),
+      }}
       style={{
         height,
         flexDirection: "row",
@@ -40,15 +52,16 @@ export function Segmented<T extends string>(props: {
         {(option) => {
           const selected = () => props.value === option().value;
           return (
-            <View
-              role="tab"
+            <Tab
               testID={option().testID}
+              selected={selected()}
               accessibilityLabel={option().label}
-              accessibilityState={{ selected: selected() }}
+              hitSlop={2}
               onPress={() => {
                 if (!selected()) props.onChange(option().value);
               }}
               hoverStyle={!selected() ? { backgroundColor: alpha(colors.text, fill.ghostHover) } : undefined}
+              focusVisibleStyle={focusRing()}
               style={{
                 ...(spread ? { flex: 1, paddingHorizontal: 8 } : { paddingHorizontal: 10 }),
                 alignSelf: "stretch",
@@ -58,9 +71,7 @@ export function Segmented<T extends string>(props: {
                 gap: 5,
                 borderRadius: pointer ? 7 : 8,
                 borderCurve: "continuous",
-                backgroundColor: selected() ? colors.surface : "transparent",
-                borderWidth: selected() ? 0.5 : 0,
-                borderColor: alpha(colors.text, 0.08),
+                backgroundColor: "transparent",
                 transitionProperty: "background-color",
                 transitionDuration: duration.quick,
               }}
@@ -80,10 +91,10 @@ export function Segmented<T extends string>(props: {
                   {String(option().count)}
                 </Text>
               </If>
-            </View>
+            </Tab>
           );
         }}
       </Each>
-    </View>
+    </Tabs>
   );
 }

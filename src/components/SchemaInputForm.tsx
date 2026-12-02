@@ -4,8 +4,10 @@ import type { InferredInputField } from "../store/types";
 import {
   alpha,
   cardEdge,
+  Collapsible,
   colors,
   corner,
+  DisclosureButton,
   Field,
   Icon,
   Input,
@@ -216,10 +218,30 @@ export function SchemaInputForm(props: SchemaInputFormProps) {
       </Each>
 
       <If when={collapsedDefaultFields().length > 0}>
-        <View style={{ gap: 10, paddingTop: 2 }}>
-          <View
-            role="button"
+        <Collapsible
+          open={defaultsOpen()}
+          style={{ gap: 10, paddingTop: 2 }}
+          content={
+            <View
+              style={{
+                gap: 10,
+                padding: 10,
+                borderRadius: corner.field,
+                borderCurve: "continuous",
+                borderWidth: 1,
+                borderColor: cardEdge(),
+                backgroundColor: alpha(colors.text, 0.02),
+              }}
+            >
+              <Each of={collapsedDefaultFields()} key={(f) => f.name}>
+                {(field) => renderField(field)}
+              </Each>
+            </View>
+          }
+        >
+          <DisclosureButton
             testID={props.defaultsToggleTestID}
+            expanded={defaultsOpen()}
             accessibilityLabel={L("Default config parameters", "默认配置参数")}
             onPress={() => defaultsOpen.set(!defaultsOpen())}
             hoverStyle={{ opacity: 0.8 }}
@@ -238,25 +260,8 @@ export function SchemaInputForm(props: SchemaInputFormProps) {
                 `默认配置参数 (${collapsedDefaultFields().length})`,
               )}
             </Text>
-          </View>
-          <If when={defaultsOpen()}>
-            <View
-              style={{
-                gap: 10,
-                padding: 10,
-                borderRadius: corner.field,
-                borderCurve: "continuous",
-                borderWidth: 1,
-                borderColor: cardEdge(),
-                backgroundColor: alpha(colors.text, 0.02),
-              }}
-            >
-              <Each of={collapsedDefaultFields()} key={(f) => f.name}>
-                {(field) => renderField(field)}
-              </Each>
-            </View>
-          </If>
-        </View>
+          </DisclosureButton>
+        </Collapsible>
       </If>
     </View>
   );

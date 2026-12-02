@@ -6,9 +6,16 @@
  * States, the same on every control: hover is a whisper of the text color (`fill.hover`), a press a step more
  * (`fill.press`), keyboard focus the field's ring (`focusRing`), disabled half strength with no hover or press.
  */
-import type { JSX, ViewStyle } from "nsh";
+import type { JSX, ViewRef, ViewStyle } from "nsh";
 import { signal, Text, View } from "nsh";
-import { Input as BaseInput, NumberInput as BaseNumberInput, OtpInput, type OtpInputRef, Switch as BaseSwitch } from "nsh/base";
+import {
+  Button as BaseButton,
+  Input as BaseInput,
+  NumberInput as BaseNumberInput,
+  OtpInput,
+  type OtpInputRef,
+  Switch as BaseSwitch,
+} from "nsh/base";
 import { Icon, type IconName } from "./icons";
 import { alpha, colors, focusRing, motion, tints } from "./theme";
 import { controlMetrics, corner, duration, edge, fill, font, leading, press as give, size, space, touch } from "./tokens";
@@ -46,9 +53,14 @@ export function Button(props: {
   grow?: boolean;
   /** An outline button's color: the label and edge take the accent (the main action) or danger (a destructive one). */
   tone?: "accent" | "danger";
+  /** Expanded state for disclosure or popup triggers (ARIA `aria-expanded`). */
+  expanded?: boolean;
+  /** Whether the button opens a menu or popover (ARIA `aria-haspopup`). */
+  hasPopup?: boolean;
   onPress: () => void;
   testID?: string;
   accessibilityLabel?: string;
+  accessibilityDescribedBy?: ViewRef | null;
 }) {
   const variant = () => props.variant ?? "secondary";
   const m = () => metrics(props.size === "sm");
@@ -115,11 +127,15 @@ export function Button(props: {
     }
   };
   return (
-    <View
-      role="button"
+    <BaseButton
       testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
-      accessibilityState={{ disabled: !!props.disabled, ...(props.checked ? { checked: true } : {}) }}
+      accessibilityDescribedBy={props.accessibilityDescribedBy}
+      disabled={idle()}
+      busy={props.loading}
+      selected={props.checked}
+      expanded={props.expanded}
+      hasPopup={props.hasPopup}
       onPress={() => !idle() && props.onPress()}
       onMouseEnter={() => over.set(true)}
       onMouseLeave={() => over.set(false)}
@@ -171,7 +187,7 @@ export function Button(props: {
       <If when={props.checked}>
         <View style={{ marginTop: (m().line - m().icon) / 2 }}><Icon name="check" size={m().icon} tint={colors.info} /></View>
       </If>
-    </View>
+    </BaseButton>
   );
 }
 
@@ -188,6 +204,10 @@ export function IconButton(props: {
   /** Shows as on (an open panel, a toggled mode). */
   selected?: boolean;
   disabled?: boolean;
+  /** Expanded state for disclosure or popup triggers (ARIA `aria-expanded`). */
+  expanded?: boolean;
+  /** Whether the button opens a menu or popover (ARIA `aria-haspopup`). */
+  hasPopup?: boolean;
   /** Show `label` as a tooltip on hover (default on with a pointer). */
   tooltip?: boolean;
   onPress: () => void;
@@ -204,11 +224,13 @@ export function IconButton(props: {
   // The glyph comes up from muted to the text color under the pointer and while selected.
   const tint = () => (props.selected || (over() && !props.disabled) ? colors.text : colors.muted);
   return (
-    <View
-      role="button"
+    <BaseButton
       testID={props.testID}
       accessibilityLabel={props.label}
-      accessibilityState={props.disabled ? { disabled: true } : props.selected === undefined ? undefined : { selected: props.selected }}
+      disabled={props.disabled}
+      selected={props.selected}
+      expanded={props.expanded}
+      hasPopup={props.hasPopup}
       onPress={() => !props.disabled && props.onPress()}
       onMouseEnter={() => over.set(true)}
       onMouseLeave={() => over.set(false)}
@@ -239,7 +261,7 @@ export function IconButton(props: {
           <Icon name={props.icon} size={touch ? 18 : 16} tint={colors.onAccent} />
         </View>
       </If>
-    </View>
+    </BaseButton>
   );
 }
 
@@ -380,7 +402,14 @@ const SWITCH_SLOP = touch ? 9 : 8;
  * An on / off switch: a flat track whose color springs to green, and a round knob whose checked position comes from
  * layout (a leading margin), so it moves to the trailing end in place. 32 × 18 with a pointer, 44 × 26 on a touch screen.
  */
-export function Switch(props: { checked: boolean; onChange: (checked: boolean) => void; label?: string; disabled?: boolean; testID?: string }) {
+export function Switch(props: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  label?: string;
+  disabled?: boolean;
+  testID?: string;
+  accessibilityDescribedBy?: ViewRef | null;
+}) {
   const [width, height, inset] = touch ? [44, 26, 2] : [32, 18, 2];
   const knob = height - 2 * inset;
   const t = follow(() => (props.checked ? 1 : 0), motion.move);
@@ -391,12 +420,13 @@ export function Switch(props: { checked: boolean; onChange: (checked: boolean) =
       disabled={props.disabled}
       onChange={({ checked }) => props.onChange(checked)}
       accessibilityLabel={props.label}
+      accessibilityDescribedBy={props.accessibilityDescribedBy}
+      hitSlop={SWITCH_SLOP}
       hoverStyle={{ opacity: 0.88 }}
       activeStyle={{ opacity: 0.75 }}
       disabledStyle={{ opacity: DISABLED }}
-      // The ring lies around the track, inside the room to press.
-      focusStyle={focusRing(-SWITCH_SLOP)}
-      style={{ margin: -SWITCH_SLOP, padding: SWITCH_SLOP, borderRadius: height / 2 + SWITCH_SLOP, cursor: "default" }}
+      focusStyle={focusRing()}
+      style={{ borderRadius: height / 2, cursor: "default" }}
       trackStyle={{
         width,
         height,
@@ -428,6 +458,7 @@ export function Input(props: {
   onSubmit?: () => void;
   testID?: string;
   accessibilityLabel?: string;
+  accessibilityDescribedBy?: ViewRef | null;
   /** Layout only (`flex`, a width): the look is the field's. */
   style?: ViewStyle;
 }): JSX.Element {
@@ -439,6 +470,7 @@ export function Input(props: {
       masked={props.masked}
       readonly={props.readonly}
       accessibilityLabel={props.accessibilityLabel ?? props.placeholder}
+      accessibilityDescribedBy={props.accessibilityDescribedBy}
       class="placeholder:text-faint"
       onChange={({ value }) => props.onChange(value)}
       onSubmit={() => props.onSubmit?.()}
@@ -526,13 +558,13 @@ export function SearchField(props: {
         <>
           {!touch && props.hint && props.value.trim() ? <Kbd keys="↵" /> : null}
           {props.value ? (
-            <View
-              role="button"
+            <BaseButton
               accessibilityLabel={props.clearLabel ?? "Clear"}
               testID={props.testID ? `${props.testID}-clear` : undefined}
               onPress={() => props.onClear()}
               onMouseEnter={() => over.set(true)}
               onMouseLeave={() => over.set(false)}
+              focusStyle={focusRing()}
               style={{
                 width: touch ? 32 : 24,
                 height: touch ? 32 : 24,
@@ -543,7 +575,7 @@ export function SearchField(props: {
               }}
             >
               <Icon name="close" size={touch ? 16 : 13} tint={colors.muted} />
-            </View>
+            </BaseButton>
           ) : null}
         </>
       )}
@@ -564,6 +596,7 @@ export function NumberField(props: {
   disabled?: boolean;
   testID?: string;
   accessibilityLabel?: string;
+  accessibilityDescribedBy?: ViewRef | null;
 }) {
   const h = size.field;
   const stepStyle = (left: boolean): ViewStyle => ({
@@ -577,6 +610,7 @@ export function NumberField(props: {
     <BaseNumberInput
       testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
+      accessibilityDescribedBy={props.accessibilityDescribedBy}
       value={props.value}
       min={props.min}
       max={props.max}
@@ -619,6 +653,7 @@ export function CodeField(props: {
   autoFocus?: boolean;
   disabled?: boolean;
   testID?: string;
+  accessibilityDescribedBy?: ViewRef | null;
 }) {
   let input: OtpInputRef | undefined;
   if (props.autoFocus) setTimeout(() => input?.focus(), 0); // after mount, as `Input`'s autoFocus
@@ -627,13 +662,13 @@ export function CodeField(props: {
       ref={(r) => (input = r)}
       testID={props.testID}
       length={props.length}
+      validationType={props.validationType}
       groups={props.groups ?? 1}
       value={props.value}
       disabled={props.disabled}
       accessibilityLabel={props.accessibilityLabel}
-      onChange={({ value }) =>
-        props.onChange(props.validationType === "numeric" ? value.replace(/\D+/g, "") : value)
-      }
+      accessibilityDescribedBy={props.accessibilityDescribedBy}
+      onChange={({ value }) => props.onChange(value)}
       class="w-full flex-row gap-3"
       groupClass="flex-1 flex-row gap-2"
       cellClass="flex-1 items-center justify-center border border-input focus:border-ring disabled:opacity-45"

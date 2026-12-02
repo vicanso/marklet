@@ -379,6 +379,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
               <SelectField
                 value={props.step.next ?? "__auto__"}
                 items={nextStepOptions()}
+                searchable={nextStepOptions().length > 5}
                 onChange={(val) =>
                   props.onUpdateStep((s) => ({
                     ...s,
@@ -458,6 +459,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                   testID="wf-step-on-limit-select"
                   value={props.step.on_limit ?? "__none__"}
                   items={onLimitOptions()}
+                  searchable={onLimitOptions().length > 5}
                   onChange={(val) =>
                     props.onUpdateStep((s) => ({
                       ...s,
@@ -890,6 +892,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
               testID="wf-step-tool-select"
               value={props.step.tool ?? null}
               items={toolOptions()}
+              searchable={toolOptions().length > 5}
               placeholder={L("Select a registered tool", "选择已注册工具")}
               onChange={(val) => {
                 if (!val) return;
@@ -1696,6 +1699,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                       size="sm"
                       value={row().target || null}
                       items={branchTargetOptions()}
+                      searchable={branchTargetOptions().length > 5}
                       placeholder={L("Target step", "选择目标步骤")}
                       onChange={(val) => {
                         if (!val) return;

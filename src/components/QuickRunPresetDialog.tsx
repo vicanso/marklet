@@ -205,6 +205,7 @@ export function QuickRunPresetDialog(props: QuickRunPresetDialogProps) {
             testID="preset-workflow-select"
             value={chosenWorkflow()}
             items={workflowOptions()}
+            searchable={workflowOptions().length > 5}
             placeholder={L("Select workflow…", "选择工作流…")}
             onChange={(val) => handleWorkflowChange(val)}
           />

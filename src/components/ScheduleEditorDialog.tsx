@@ -570,6 +570,7 @@ export function ScheduleEditorDialog(props: {
                 <SelectField
                   testID="sched-tool-select"
                   value={toolName()}
+                  searchable={getTools().length > 5}
                   placeholder={L("Choose a tool…", "选择一个工具…")}
                   items={getTools().map((t) => ({
                     value: t.name,

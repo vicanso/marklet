@@ -9,8 +9,10 @@ import {
   Badge,
   Button,
   cardEdge,
+  Collapsible,
   colors,
   corner,
+  DisclosureButton,
   duration,
   Field,
   fill,
@@ -51,71 +53,19 @@ export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
         overflow: "hidden",
       }}
     >
-      <View
-        role="button"
-        testID="wf-settings-toggle"
-        onPress={() => props.onToggleOpen()}
-        hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 8,
-          paddingHorizontal: 14,
-          paddingVertical: 11,
-        }}
-      >
-        <Icon name="sliders" size={15} tint={colors.muted} />
-        <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
-          {L("Workflow settings & schedule", "工作流配置与定时调度")}
-        </Text>
-        <Badge size="sm" variant="neutral" label={props.doc.model || "mock-smart"} />
-        <If when={Boolean(props.doc.schedule?.enabled)}>
-          <Badge size="sm" variant="info" label={formatScheduleBadgeLabel(props.doc.schedule!)} />
-        </If>
-        <If when={Boolean(props.doc.timeout?.trim())}>
-          <Badge
-            size="sm"
-            variant="neutral"
-            label={L(`Timeout ${props.doc.timeout!.trim()}`, `超时 ${props.doc.timeout!.trim()}`)}
-          />
-        </If>
-        <If
-          when={Boolean(props.budgetStatus?.enabled)}
-          else={
-            <If when={Boolean(props.doc.token_budget?.enabled)}>
-              <Badge
-                size="sm"
-                variant="warn"
-                label={formatTokenBudgetLabel(props.doc.token_budget!)}
-              />
-            </If>
-          }
-        >
-          <TokenBudgetBadge status={props.budgetStatus} testID="wf-builder-budget-badge" />
-        </If>
-        <View style={{ flex: 1 }} />
-        <View
-          style={{
-            transform: [{ rotate: props.open ? "90deg" : "0deg" }],
-            transitionProperty: "transform",
-            transitionDuration: duration.settle,
-          }}
-        >
-          <Icon name="chevron" size={14} tint={colors.faint} />
-        </View>
-      </View>
-
-      <If when={props.open}>
-        <View
-          style={{
-            paddingHorizontal: 14,
-            paddingBottom: 14,
-            paddingTop: 12,
-            borderTopWidth: 1,
-            borderTopColor: cardEdge(),
-            gap: 12,
-          }}
-        >
+      <Collapsible
+        open={props.open}
+        content={
+          <View
+            style={{
+              paddingHorizontal: 14,
+              paddingBottom: 14,
+              paddingTop: 12,
+              borderTopWidth: 1,
+              borderTopColor: cardEdge(),
+              gap: 12,
+            }}
+          >
           <View style={{ flexDirection: "row", gap: 12 }}>
             <View style={{ flex: 1, minWidth: 0 }}>
               <Field label={L("Name", "工作流标识")}>
@@ -486,7 +436,63 @@ export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
             </If>
           </View>
         </View>
-      </If>
+        }
+      >
+        <DisclosureButton
+          testID="wf-settings-toggle"
+          expanded={props.open}
+          accessibilityLabel={L("Workflow settings & schedule", "工作流配置与定时调度")}
+          onPress={() => props.onToggleOpen()}
+          hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingHorizontal: 14,
+            paddingVertical: 11,
+          }}
+        >
+          <Icon name="sliders" size={15} tint={colors.muted} />
+          <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
+            {L("Workflow settings & schedule", "工作流配置与定时调度")}
+          </Text>
+          <Badge size="sm" variant="neutral" label={props.doc.model || "mock-smart"} />
+          <If when={Boolean(props.doc.schedule?.enabled)}>
+            <Badge size="sm" variant="info" label={formatScheduleBadgeLabel(props.doc.schedule!)} />
+          </If>
+          <If when={Boolean(props.doc.timeout?.trim())}>
+            <Badge
+              size="sm"
+              variant="neutral"
+              label={L(`Timeout ${props.doc.timeout!.trim()}`, `超时 ${props.doc.timeout!.trim()}`)}
+            />
+          </If>
+          <If
+            when={Boolean(props.budgetStatus?.enabled)}
+            else={
+              <If when={Boolean(props.doc.token_budget?.enabled)}>
+                <Badge
+                  size="sm"
+                  variant="warn"
+                  label={formatTokenBudgetLabel(props.doc.token_budget!)}
+                />
+              </If>
+            }
+          >
+            <TokenBudgetBadge status={props.budgetStatus} testID="wf-builder-budget-badge" />
+          </If>
+          <View style={{ flex: 1 }} />
+          <View
+            style={{
+              transform: [{ rotate: props.open ? "90deg" : "0deg" }],
+              transitionProperty: "transform",
+              transitionDuration: duration.settle,
+            }}
+          >
+            <Icon name="chevron" size={14} tint={colors.faint} />
+          </View>
+        </DisclosureButton>
+      </Collapsible>
     </View>
   );
 }

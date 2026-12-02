@@ -10,8 +10,10 @@ import {
   Button,
   cardEdge,
   CodeBlock,
+  Collapsible,
   colors,
   corner,
+  DisclosureButton,
   duration,
   fill,
   Icon,
@@ -141,41 +143,45 @@ export function ResolvedApprovalSummary(props: { approval: ApprovalRequestRecord
         overflow: "hidden",
       }}
     >
-      <View
-        role="button"
-        accessibilityLabel={`${props.approval.tool_name} ${badgeLabel()}`}
-        onPress={() => expanded.set(!expanded())}
-        hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
-        style={{
-          minHeight: 38,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 8,
-          paddingHorizontal: 12,
-          paddingVertical: 7,
-          transitionProperty: "background-color",
-          transitionDuration: duration.quick,
-        }}
+      <Collapsible
+        open={expanded()}
+        content={
+          <View style={{ paddingHorizontal: 12, paddingBottom: 12, paddingTop: 4, gap: 8 }}>
+            <Text style={{ fontSize: 12.5, color: colors.faint }}>
+              {`${props.approval.workflow_name} · ${L(`step ${props.approval.step_id}`, `步骤 ${props.approval.step_id}`)}`}
+            </Text>
+            <CodeBlock text={formatApprovalArgs(props.approval.arguments)} />
+          </View>
+        }
       >
-        <Icon name="shield" size={14} tint={colors.muted} />
-        <Badge size="sm" label={props.approval.tool_name} variant="neutral" />
-        <Badge size="sm" label={badgeLabel()} variant={badgeVariant()} />
-        <Text style={{ flex: 1, fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>
-          {L(
-            `Decided by ${localizeActor(props.approval.decided_by)}${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
-            `由 ${localizeActor(props.approval.decided_by)} 处理${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
-          )}
-        </Text>
-        <Icon name={expanded() ? "chevron-down" : "chevron"} size={14} tint={colors.faint} />
-      </View>
-      <If when={expanded()}>
-        <View style={{ paddingHorizontal: 12, paddingBottom: 12, paddingTop: 4, gap: 8 }}>
-          <Text style={{ fontSize: 12.5, color: colors.faint }}>
-            {`${props.approval.workflow_name} · ${L(`step ${props.approval.step_id}`, `步骤 ${props.approval.step_id}`)}`}
+        <DisclosureButton
+          expanded={expanded()}
+          accessibilityLabel={`${props.approval.tool_name} ${badgeLabel()}`}
+          onPress={() => expanded.set(!expanded())}
+          hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+          style={{
+            minHeight: 38,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingHorizontal: 12,
+            paddingVertical: 7,
+            transitionProperty: "background-color",
+            transitionDuration: duration.quick,
+          }}
+        >
+          <Icon name="shield" size={14} tint={colors.muted} />
+          <Badge size="sm" label={props.approval.tool_name} variant="neutral" />
+          <Badge size="sm" label={badgeLabel()} variant={badgeVariant()} />
+          <Text style={{ flex: 1, fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>
+            {L(
+              `Decided by ${localizeActor(props.approval.decided_by)}${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
+              `由 ${localizeActor(props.approval.decided_by)} 处理${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
+            )}
           </Text>
-          <CodeBlock text={formatApprovalArgs(props.approval.arguments)} />
-        </View>
-      </If>
+          <Icon name={expanded() ? "chevron-down" : "chevron"} size={14} tint={colors.faint} />
+        </DisclosureButton>
+      </Collapsible>
     </View>
   );
 }

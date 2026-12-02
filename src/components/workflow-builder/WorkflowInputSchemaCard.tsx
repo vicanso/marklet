@@ -6,8 +6,10 @@ import {
   Badge,
   Button,
   cardEdge,
+  Collapsible,
   colors,
   corner,
+  DisclosureButton,
   duration,
   fill,
   Icon,
@@ -42,75 +44,19 @@ export function WorkflowInputSchemaCard(props: WorkflowInputSchemaCardProps) {
         overflow: "hidden",
       }}
     >
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 8,
-          paddingHorizontal: 14,
-          paddingVertical: 10,
-        }}
-      >
-        <View
-          role="button"
-          testID="wf-inputs-toggle"
-          onPress={() => props.onToggleOpen()}
-          hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
-          style={{
-            flex: 1,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            paddingVertical: 2,
-            borderRadius: corner.icon,
-          }}
-        >
-          <Icon name="braces" size={15} tint={colors.muted} />
-          <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
-            {L("Input schema", "输入参数定义")}
-          </Text>
-          <Badge size="sm" variant="neutral" label={`${props.inputRows.length}`} />
+      <Collapsible
+        open={props.open}
+        content={
           <View
             style={{
-              transform: [{ rotate: props.open ? "90deg" : "0deg" }],
-              transitionProperty: "transform",
-              transitionDuration: duration.settle,
+              paddingHorizontal: 14,
+              paddingBottom: 14,
+              paddingTop: 10,
+              borderTopWidth: 1,
+              borderTopColor: cardEdge(),
+              gap: 10,
             }}
           >
-            <Icon name="chevron" size={14} tint={colors.faint} />
-          </View>
-        </View>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          <Button
-            size="sm"
-            variant="ghost"
-            icon="sparkles"
-            label={L("Scan {{input.*}}", "扫描 {{input.*}}")}
-            testID="wf-scan-inputs-btn"
-            onPress={() => props.onScanInputs()}
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            icon="plus"
-            label={L("Add field", "添加参数")}
-            testID="wf-add-input-field-btn"
-            onPress={() => props.onAddInputRow()}
-          />
-        </View>
-      </View>
-
-      <If when={props.open}>
-        <View
-          style={{
-            paddingHorizontal: 14,
-            paddingBottom: 14,
-            paddingTop: 10,
-            borderTopWidth: 1,
-            borderTopColor: cardEdge(),
-            gap: 10,
-          }}
-        >
           <If
             when={props.inputRows.length > 0}
             else={
@@ -237,7 +183,67 @@ export function WorkflowInputSchemaCard(props: WorkflowInputSchemaCardProps) {
             </Each>
           </If>
         </View>
-      </If>
+        }
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+          }}
+        >
+          <DisclosureButton
+            testID="wf-inputs-toggle"
+            expanded={props.open}
+            accessibilityLabel={L("Input schema", "输入参数定义")}
+            onPress={() => props.onToggleOpen()}
+            hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+            style={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              paddingVertical: 2,
+              borderRadius: corner.icon,
+            }}
+          >
+            <Icon name="braces" size={15} tint={colors.muted} />
+            <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
+              {L("Input schema", "输入参数定义")}
+            </Text>
+            <Badge size="sm" variant="neutral" label={`${props.inputRows.length}`} />
+            <View
+              style={{
+                transform: [{ rotate: props.open ? "90deg" : "0deg" }],
+                transitionProperty: "transform",
+                transitionDuration: duration.settle,
+              }}
+            >
+              <Icon name="chevron" size={14} tint={colors.faint} />
+            </View>
+          </DisclosureButton>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon="sparkles"
+              label={L("Scan {{input.*}}", "扫描 {{input.*}}")}
+              testID="wf-scan-inputs-btn"
+              onPress={() => props.onScanInputs()}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              icon="plus"
+              label={L("Add field", "添加参数")}
+              testID="wf-add-input-field-btn"
+              onPress={() => props.onAddInputRow()}
+            />
+          </View>
+        </View>
+      </Collapsible>
     </View>
   );
 }

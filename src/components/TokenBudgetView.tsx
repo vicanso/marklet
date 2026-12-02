@@ -107,7 +107,14 @@ export function TokenBudgetMeter(props: TokenBudgetMeterProps) {
         </View>
 
         <If when={typeof props.status!.max_tokens === "number" && props.status!.max_tokens > 0}>
-          <Meter value={ratio()} tone={meterTone()} />
+          <Meter
+            value={ratio()}
+            tone={meterTone()}
+            accessibilityLabel={L(
+              `Token budget usage ${pct() ?? 0}%`,
+              `Token 预算已用 ${pct() ?? 0}%`,
+            )}
+          />
         </If>
 
         <Text

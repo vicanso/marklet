@@ -15,8 +15,10 @@ import {
   alpha,
   Button,
   cardEdge,
+  Collapsible,
   colors,
   corner,
+  DisclosureButton,
   Field,
   Icon,
   Input,
@@ -230,6 +232,7 @@ export function NewRunDialog() {
               testID="new-run-preset-select"
               value={selectedPresetId()}
               items={presetOptions()}
+              searchable={presetOptions().length > 5}
               placeholder={L("Autofill from a saved preset…", "从已保存的预设快速填充…")}
               onChange={(val) => handlePickPreset(val)}
             />
@@ -241,6 +244,7 @@ export function NewRunDialog() {
             testID="new-run-workflow-select"
             value={chosenWorkflow()}
             items={workflowOptions()}
+            searchable={workflowOptions().length > 5}
             placeholder={L("Select workflow…", "选择工作流…")}
             onChange={(val) => handleWorkflowChange(val)}
           />
@@ -298,10 +302,25 @@ export function NewRunDialog() {
         </If>
 
         {/* Secondary collapsible Advanced options (session_id) */}
-        <View style={{ gap: 8 }}>
-          <View
-            role="button"
+        <Collapsible
+          open={advancedOpen()}
+          style={{ gap: 8 }}
+          content={
+            <Field
+              label={L("Session Group ID (optional)", "会话分组 ID（可选）")}
+              description={L("Leave empty to create a new session automatically.", "留空将自动新建会话分组。")}
+            >
+              <Input
+                value={sessionId()}
+                placeholder={L("e.g. ticket_8842", "例如 ticket_8842")}
+                onChange={(val) => sessionId.set(val)}
+              />
+            </Field>
+          }
+        >
+          <DisclosureButton
             testID="new-run-advanced-toggle"
+            expanded={advancedOpen()}
             accessibilityLabel={L("Advanced options", "高级选项")}
             onPress={() => advancedOpen.set(!advancedOpen())}
             hoverStyle={{ opacity: 0.8 }}
@@ -317,20 +336,8 @@ export function NewRunDialog() {
             <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.muted }}>
               {L("Advanced options", "高级选项")}
             </Text>
-          </View>
-          <If when={advancedOpen()}>
-            <Field
-              label={L("Session Group ID (optional)", "会话分组 ID（可选）")}
-              description={L("Leave empty to create a new session automatically.", "留空将自动新建会话分组。")}
-            >
-              <Input
-                value={sessionId()}
-                placeholder={L("e.g. ticket_8842", "例如 ticket_8842")}
-                onChange={(val) => sessionId.set(val)}
-              />
-            </Field>
-          </If>
-        </View>
+          </DisclosureButton>
+        </Collapsible>
 
         {/* Inline Save as Preset bar */}
         <If when={savingPresetOpen()}>

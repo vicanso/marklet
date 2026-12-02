@@ -69,10 +69,12 @@ import {
   Button,
   cardEdge,
   CodeEditor,
+  Collapsible,
   Column,
   colors,
   confirmDestructiveAction,
   corner,
+  DisclosureButton,
   DropdownMenu,
   duration,
   type EditorDiagnostic,
@@ -1274,12 +1276,24 @@ export function WorkflowsPage() {
                   </If>
 
                   {/* Collapsible Advanced Options (Session ID) */}
-                  <View style={{ gap: 8 }}>
-                    <View
-                      role="button"
+                  <Collapsible
+                    open={advancedOpen()}
+                    style={{ gap: 8 }}
+                    content={
+                      <Field label={L("Session ID (optional)", "会话 ID（可选）")}>
+                        <Input
+                          testID="wf-runner-session-id-input"
+                          value={sessionId()}
+                          placeholder={L("Auto-generated if empty", "留空将自动生成")}
+                          onChange={(val) => sessionId.set(val)}
+                        />
+                      </Field>
+                    }
+                  >
+                    <DisclosureButton
                       testID="wf-runner-advanced-toggle"
+                      expanded={advancedOpen()}
                       accessibilityLabel={L("Advanced options", "高级选项")}
-                      accessibilityState={{ expanded: advancedOpen() }}
                       onPress={() => advancedOpen.update((v) => !v)}
                       hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
                       style={{
@@ -1302,18 +1316,8 @@ export function WorkflowsPage() {
                       <If when={Boolean(sessionId().trim())}>
                         <Badge size="sm" variant="info" label={L("Session set", "已指定会话")} />
                       </If>
-                    </View>
-                    <If when={advancedOpen()}>
-                      <Field label={L("Session ID (optional)", "会话 ID（可选）")}>
-                        <Input
-                          testID="wf-runner-session-id-input"
-                          value={sessionId()}
-                          placeholder={L("Auto-generated if empty", "留空将自动生成")}
-                          onChange={(val) => sessionId.set(val)}
-                        />
-                      </Field>
-                    </If>
-                  </View>
+                    </DisclosureButton>
+                  </Collapsible>
 
                   <View style={{ gap: 8 }}>
                     <View style={{ flexDirection: "row", gap: 8 }}>

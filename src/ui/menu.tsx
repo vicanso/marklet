@@ -75,6 +75,7 @@ export function MenuRow(props: {
     <MenuItem
       testID={props.testID}
       disabled={props.disabled}
+      destructive={props.danger}
       onSelect={props.onSelect}
       hoverStyle={menuRowHover()}
       activeStyle={menuRowPress()}

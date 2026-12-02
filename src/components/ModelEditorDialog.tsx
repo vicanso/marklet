@@ -8,6 +8,7 @@ import {
   Badge,
   Button,
   cardEdge,
+  Collapsible,
   colors,
   corner,
   Field,
@@ -701,6 +702,7 @@ export function ModelEditorDialog(props: {
                     size="sm"
                     variant="ghost"
                     icon={showPricing() ? "chevron-down" : "chevron"}
+                    expanded={showPricing()}
                     label={mL("Token Pricing (optional)", "单价配置（用于估算费用，可选）")}
                     testID="model-toggle-pricing-btn"
                     onPress={() => showPricing.set(!showPricing())}
@@ -709,91 +711,98 @@ export function ModelEditorDialog(props: {
                     size="sm"
                     variant="ghost"
                     icon={showAdvanced() ? "chevron-down" : "chevron"}
+                    expanded={showAdvanced()}
                     label={mL("Custom HTTP Headers", "自定义请求头 (Headers)")}
                     testID="model-toggle-advanced-btn"
                     onPress={() => showAdvanced.set(!showAdvanced())}
                   />
                 </View>
 
-                <If when={showPricing()}>
-                  <View
-                    style={{
-                      borderRadius: corner.field,
-                      borderCurve: "continuous",
-                      borderWidth: 1,
-                      borderColor: cardEdge(),
-                      backgroundColor: alpha(colors.text, 0.025),
-                      padding: 12,
-                      gap: 10,
-                    }}
-                  >
-                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.text }}>
-                        {mL("Price per 1M tokens", "每百万 Token 单价")}
-                      </Text>
-                      <Segmented
-                        size="small"
-                        value={pricingCurrency()}
-                        options={[
-                          { value: "USD", label: "USD ($)" },
-                          { value: "CNY", label: "CNY (¥)" },
-                        ]}
-                        onChange={(v) => pricingCurrency.set(v)}
-                      />
+                <Collapsible
+                  open={showPricing()}
+                  content={
+                    <View
+                      style={{
+                        borderRadius: corner.field,
+                        borderCurve: "continuous",
+                        borderWidth: 1,
+                        borderColor: cardEdge(),
+                        backgroundColor: alpha(colors.text, 0.025),
+                        padding: 12,
+                        gap: 10,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.text }}>
+                          {mL("Price per 1M tokens", "每百万 Token 单价")}
+                        </Text>
+                        <Segmented
+                          size="small"
+                          value={pricingCurrency()}
+                          options={[
+                            { value: "USD", label: "USD ($)" },
+                            { value: "CNY", label: "CNY (¥)" },
+                          ]}
+                          onChange={(v) => pricingCurrency.set(v)}
+                        />
+                      </View>
+                      <View style={{ flexDirection: "row", gap: 10 }}>
+                        <View style={{ flex: 1 }}>
+                          <Field label={mL("Input / 1M", "输入 / 1M")}>
+                            <Input
+                              testID="model-price-in-input"
+                              value={inputPrice()}
+                              placeholder="0.15"
+                              onChange={(val) => inputPrice.set(val)}
+                            />
+                          </Field>
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <Field label={mL("Output / 1M", "输出 / 1M")}>
+                            <Input
+                              testID="model-price-out-input"
+                              value={outputPrice()}
+                              placeholder="0.60"
+                              onChange={(val) => outputPrice.set(val)}
+                            />
+                          </Field>
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <Field label={mL("Cached In / 1M", "缓存命中 / 1M")}>
+                            <Input
+                              testID="model-price-cached-input"
+                              value={cachedInputPrice()}
+                              placeholder="0.075"
+                              onChange={(val) => cachedInputPrice.set(val)}
+                            />
+                          </Field>
+                        </View>
+                      </View>
                     </View>
-                    <View style={{ flexDirection: "row", gap: 10 }}>
-                      <View style={{ flex: 1 }}>
-                        <Field label={mL("Input / 1M", "输入 / 1M")}>
-                          <Input
-                            testID="model-price-in-input"
-                            value={inputPrice()}
-                            placeholder="0.15"
-                            onChange={(val) => inputPrice.set(val)}
-                          />
-                        </Field>
-                      </View>
-                      <View style={{ flex: 1 }}>
-                        <Field label={mL("Output / 1M", "输出 / 1M")}>
-                          <Input
-                            testID="model-price-out-input"
-                            value={outputPrice()}
-                            placeholder="0.60"
-                            onChange={(val) => outputPrice.set(val)}
-                          />
-                        </Field>
-                      </View>
-                      <View style={{ flex: 1 }}>
-                        <Field label={mL("Cached In / 1M", "缓存命中 / 1M")}>
-                          <Input
-                            testID="model-price-cached-input"
-                            value={cachedInputPrice()}
-                            placeholder="0.075"
-                            onChange={(val) => cachedInputPrice.set(val)}
-                          />
-                        </Field>
-                      </View>
-                    </View>
-                  </View>
-                </If>
+                  }
+                />
 
-                <If when={showAdvanced()}>
-                  <Field
-                    label={mL("Headers (Header: Value per line)", "自定义请求头（每行一条 Header: Value）")}
-                    description={mL(
-                      "Supports `${ENV_VAR}` placeholders, e.g. HTTP-Referer or X-Title.",
-                      "支持 `${ENV_VAR}` 变量引用，如 HTTP-Referer 或 X-Title。",
-                    )}
-                  >
-                    <Textarea
-                      testID="model-headers-input"
-                      value={headersText()}
-                      monospace
-                      minHeight={76}
-                      placeholder={"HTTP-Referer: https://marklet.local\nX-Title: Marklet"}
-                      onChange={(val) => headersText.set(val)}
-                    />
-                  </Field>
-                </If>
+                <Collapsible
+                  open={showAdvanced()}
+                  content={
+                    <Field
+                      label={mL("Headers (Header: Value per line)", "自定义请求头（每行一条 Header: Value）")}
+                      description={mL(
+                        "Supports `${ENV_VAR}` placeholders, e.g. HTTP-Referer or X-Title.",
+                        "支持 `${ENV_VAR}` 变量引用，如 HTTP-Referer 或 X-Title。",
+                      )}
+                    >
+                      <Textarea
+                        testID="model-headers-input"
+                        value={headersText()}
+                        monospace
+                        minHeight={76}
+                        placeholder={"HTTP-Referer: https://marklet.local\nX-Title: Marklet"}
+                        onChange={(val) => headersText.set(val)}
+                      />
+                    </Field>
+                  }
+                />
               </View>
             </If>
           </View>
