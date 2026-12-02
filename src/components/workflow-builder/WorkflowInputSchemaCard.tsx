@@ -1,0 +1,243 @@
+import { Text, View } from "nsh";
+import { L } from "../../lib/i18n";
+import type { InputFieldSchemaRow } from "../../lib/workflowSerializer";
+import {
+  alpha,
+  Badge,
+  Button,
+  cardEdge,
+  colors,
+  corner,
+  duration,
+  fill,
+  Icon,
+  IconButton,
+  Input,
+  SelectField,
+  Switch,
+} from "../../ui";
+import { INPUT_TYPE_OPTIONS } from "./helpers";
+
+export interface WorkflowInputSchemaCardProps {
+  open: boolean;
+  onToggleOpen: () => void;
+  inputRows: InputFieldSchemaRow[];
+  enumDrafts: Record<number, string>;
+  onCommitInputRows: (nextRows: InputFieldSchemaRow[]) => void;
+  onSetEnumDrafts: (next: Record<number, string>) => void;
+  onUpdateEnumDraft: (idx: number, val: string) => void;
+  onScanInputs: () => void;
+  onAddInputRow: () => void;
+}
+
+export function WorkflowInputSchemaCard(props: WorkflowInputSchemaCardProps) {
+  return (
+    <View
+      style={{
+        borderRadius: corner.field + 2,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: cardEdge(),
+        backgroundColor: colors.surface,
+        overflow: "hidden",
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingHorizontal: 14,
+          paddingVertical: 10,
+        }}
+      >
+        <View
+          role="button"
+          testID="wf-inputs-toggle"
+          onPress={() => props.onToggleOpen()}
+          hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+          style={{
+            flex: 1,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingVertical: 2,
+            borderRadius: corner.icon,
+          }}
+        >
+          <Icon name="braces" size={15} tint={colors.muted} />
+          <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
+            {L("Input schema", "输入参数定义")}
+          </Text>
+          <Badge size="sm" variant="neutral" label={`${props.inputRows.length}`} />
+          <View
+            style={{
+              transform: [{ rotate: props.open ? "90deg" : "0deg" }],
+              transitionProperty: "transform",
+              transitionDuration: duration.settle,
+            }}
+          >
+            <Icon name="chevron" size={14} tint={colors.faint} />
+          </View>
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="sparkles"
+            label={L("Scan {{input.*}}", "扫描 {{input.*}}")}
+            testID="wf-scan-inputs-btn"
+            onPress={() => props.onScanInputs()}
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            icon="plus"
+            label={L("Add field", "添加参数")}
+            testID="wf-add-input-field-btn"
+            onPress={() => props.onAddInputRow()}
+          />
+        </View>
+      </View>
+
+      <If when={props.open}>
+        <View
+          style={{
+            paddingHorizontal: 14,
+            paddingBottom: 14,
+            paddingTop: 10,
+            borderTopWidth: 1,
+            borderTopColor: cardEdge(),
+            gap: 10,
+          }}
+        >
+          <If
+            when={props.inputRows.length > 0}
+            else={
+              <Text style={{ fontSize: 13, color: colors.muted }}>
+                {L(
+                  'No explicit input schema yet. Click "Scan {{input.*}}" to import variables from prompts, or add fields manually.',
+                  "暂未显式定义入参 Schema。点击「扫描 {{input.*}}」可自动提取提示词变量，或手动添加字段。",
+                )}
+              </Text>
+            }
+          >
+            <Each of={props.inputRows} key={(_, i) => String(i)}>
+              {(row, idx) => (
+                <View
+                  style={{
+                    padding: 10,
+                    borderRadius: corner.item,
+                    borderCurve: "continuous",
+                    backgroundColor: colors.inset,
+                    gap: 8,
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <View style={{ flex: 1, minWidth: 90 }}>
+                      <Input
+                        value={row().name}
+                        placeholder="field_key"
+                        onChange={(val) => {
+                          const next = props.inputRows.map((r, i) =>
+                            i === idx() ? { ...r, name: val } : r,
+                          );
+                          props.onCommitInputRows(next);
+                        }}
+                      />
+                    </View>
+                    <View style={{ flex: 1, minWidth: 90 }}>
+                      <Input
+                        value={row().title}
+                        placeholder={L("Display title", "显示名称")}
+                        onChange={(val) => {
+                          const next = props.inputRows.map((r, i) =>
+                            i === idx() ? { ...r, title: val } : r,
+                          );
+                          props.onCommitInputRows(next);
+                        }}
+                      />
+                    </View>
+                    <View style={{ width: 112 }}>
+                      <SelectField
+                        size="sm"
+                        value={row().type}
+                        items={INPUT_TYPE_OPTIONS}
+                        onChange={(val) => {
+                          if (!val) return;
+                          const next = props.inputRows.map((r, i) =>
+                            i === idx() ? { ...r, type: val as InputFieldSchemaRow["type"] } : r,
+                          );
+                          props.onCommitInputRows(next);
+                        }}
+                      />
+                    </View>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <Text style={{ fontSize: 12, color: colors.muted }}>{L("Req", "必填")}</Text>
+                      <Switch
+                        checked={row().required}
+                        label={L("Required", "必填")}
+                        onChange={(checked) => {
+                          const next = props.inputRows.map((r, i) =>
+                            i === idx() ? { ...r, required: checked } : r,
+                          );
+                          props.onCommitInputRows(next);
+                        }}
+                      />
+                    </View>
+                    <IconButton
+                      icon="trash"
+                      size="sm"
+                      label={L("Remove field", "删除参数")}
+                      onPress={() => {
+                        const next = props.inputRows.filter((_, i) => i !== idx());
+                        const nextDrafts: Record<number, string> = {};
+                        next.forEach((r, i) => {
+                          nextDrafts[i] = r.enumValues.join(", ");
+                        });
+                        props.onSetEnumDrafts(nextDrafts);
+                        props.onCommitInputRows(next);
+                      }}
+                    />
+                  </View>
+
+                  <View style={{ flexDirection: "row", gap: 8 }}>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Input
+                        value={row().defaultValue}
+                        placeholder={L("Default value", "默认值")}
+                        onChange={(val) => {
+                          const next = props.inputRows.map((r, i) =>
+                            i === idx() ? { ...r, defaultValue: val } : r,
+                          );
+                          props.onCommitInputRows(next);
+                        }}
+                      />
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Input
+                        value={props.enumDrafts[idx()] ?? row().enumValues.join(", ")}
+                        placeholder={L("Enum options (a, b, c)", "枚举选项（逗号分隔）")}
+                        onChange={(val) => {
+                          props.onUpdateEnumDraft(idx(), val);
+                          const parsedEnums = val
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          const next = props.inputRows.map((r, i) =>
+                            i === idx() ? { ...r, enumValues: parsedEnums } : r,
+                          );
+                          props.onCommitInputRows(next);
+                        }}
+                      />
+                    </View>
+                  </View>
+                </View>
+              )}
+            </Each>
+          </If>
+        </View>
+      </If>
+    </View>
+  );
+}

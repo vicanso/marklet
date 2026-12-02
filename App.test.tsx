@@ -456,9 +456,16 @@ test(
     await app.waitFor("id:pref-density-compact", { timeout: 10_000 });
     await app.press("id:pref-density-compact");
 
-    expect(app.shows("id:side-running")).toBe(true);
-    await app.press("id:pref-sidebar-running");
-    await app.waitUntil(() => !app.shows("id:side-running"), { timeout: 5_000 });
+    // Idle sidebar hides empty running/approval subsections in favor of sidebar-live-status
+    expect(app.shows("id:sidebar-live-status")).toBe(true);
+    expect(app.shows("id:side-running")).toBe(false);
+
+    // Toggling a visible sidebar section hides and restores it live
+    expect(app.shows("id:side-quick-runs")).toBe(true);
+    await app.press("id:pref-sidebar-quickRuns");
+    await app.waitUntil(() => !app.shows("id:side-quick-runs"), { timeout: 5_000 });
+    await app.press("id:pref-sidebar-quickRuns");
+    await app.waitFor("id:side-quick-runs", { timeout: 5_000 });
 
     await app.press("id:settings-add-preset-btn");
     await app.waitFor("id:quick-run-preset-dialog", { timeout: 10_000 });
