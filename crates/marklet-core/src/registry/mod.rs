@@ -163,6 +163,15 @@ impl ToolRegistry {
         guard.keys().cloned().collect()
     }
 
+    pub async fn approval_gated_names(&self) -> HashSet<String> {
+        let guard = self.tools.read().await;
+        guard
+            .values()
+            .filter(|t| t.info.require_approval)
+            .map(|t| t.info.name.clone())
+            .collect()
+    }
+
     pub async fn get_tool_info(&self, name: &str) -> Option<UnifiedToolInfo> {
         let guard = self.tools.read().await;
         guard.get(name).map(|t| t.info.clone())

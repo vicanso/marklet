@@ -17,6 +17,10 @@ pub struct RunContext {
     #[serde(default)]
     pub steps: BTreeMap<String, StepOutputValue>,
     #[serde(default)]
+    pub step_errors: BTreeMap<String, String>,
+    #[serde(default)]
+    pub step_meta: BTreeMap<String, Value>,
+    #[serde(default)]
     pub last_output_step_id: Option<String>,
     #[serde(default)]
     pub context_entries: Vec<String>,
@@ -37,6 +41,14 @@ impl RunContext {
         let id = step_id.into();
         self.steps.insert(id.clone(), output);
         self.last_output_step_id = Some(id);
+    }
+
+    pub fn record_step_error(&mut self, step_id: impl Into<String>, error: impl Into<String>) {
+        self.step_errors.insert(step_id.into(), error.into());
+    }
+
+    pub fn record_step_meta(&mut self, step_id: impl Into<String>, meta: Value) {
+        self.step_meta.insert(step_id.into(), meta);
     }
 }
 
@@ -107,18 +119,31 @@ pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
                 Some(_) => None,
             };
         }
+        let resolved_id = if step_id == "prev" {
+            ctx.last_output_step_id.as_deref()?
+        } else {
+            step_id
+        };
+        if field == "error" {
+            return match sub {
+                None => ctx
+                    .step_errors
+                    .get(resolved_id)
+                    .map(|e| Value::String(e.clone())),
+                Some(_) => None,
+            };
+        }
+        if field == "meta" {
+            let meta = ctx.step_meta.get(resolved_id)?;
+            return match sub {
+                None => Some(meta.clone()),
+                Some(sub_path) => navigate_json(meta, sub_path),
+            };
+        }
         if field != "output" {
             return None;
         }
-        let step_out = ctx.steps.get(step_id).or_else(|| {
-            if step_id == "prev" {
-                ctx.last_output_step_id
-                    .as_deref()
-                    .and_then(|id| ctx.steps.get(id))
-            } else {
-                None
-            }
-        })?;
+        let step_out = ctx.steps.get(resolved_id)?;
         match sub {
             None => {
                 if let Some(parsed) = &step_out.parsed {

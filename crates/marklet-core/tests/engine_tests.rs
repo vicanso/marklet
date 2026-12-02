@@ -2120,7 +2120,6 @@ steps:
     terminal: true
   - id: skip
     type: end
-    terminal: true
 ---
 
 ## reply
@@ -2476,7 +2475,6 @@ steps:
     next: answer
   - id: answer
     type: end
-    terminal: true
 ---
 
 ## answer
@@ -3616,4 +3614,737 @@ steps:
     assert_eq!(detail.run.status, RunStatus::Failed);
     assert_eq!(detail.steps.len(), 1);
     assert_eq!(detail.steps[0].status, RunStatus::Failed);
+}
+
+#[tokio::test]
+async fn phase0_step_modifier_retry_on_error_and_meta() {
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("retry_ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("scripts")).unwrap();
+
+    // Script succeeds only on 2nd attempt via counter file
+    std::fs::write(
+        ws_dir.join("scripts/flaky.sh"),
+        r#"#!/bin/sh
+mode="$1"
+count_file="$(dirname "$0")/count.txt"
+c=0
+if [ -f "$count_file" ]; then
+  c=$(cat "$count_file")
+fi
+c=$((c + 1))
+printf "%s" "$c" > "$count_file"
+if [ "$mode" = "always_fail" ]; then
+  echo "boom attempt $c" >&2
+  exit 2
+fi
+if [ "$c" -lt 2 ]; then
+  echo "transient $c" >&2
+  exit 1
+fi
+echo '{"ok":true,"attempt":2}'
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            ws_dir.join("scripts/flaky.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: flaky_tool
+    type: bash
+    description: Fails transiently then recovers
+    command: "/bin/sh"
+    args: ["./scripts/flaky.sh", "{{mode}}"]
+    parameters:
+      type: object
+      properties:
+        mode: { type: string }
+      required: ["mode"]
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "retry_ws".to_string(),
+        name: "Retry WS".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: "2026-12-03T00:00:00Z".to_string(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    // 1. Retry succeeds on attempt 2; steps.x.meta.attempts == 2 and steps.x.error == ""
+    let wf_pass = parse_workflow_markdown(
+        r#"---
+name: retry_recover_wf
+model: mock-smart
+steps:
+  - id: call_flaky
+    type: tool
+    tool: flaky_tool
+    args:
+      mode: recover_on_2
+    retry:
+      max_attempts: 3
+      backoff: "10ms"
+  - id: report
+    type: end
+---
+
+## report
+attempts={{steps.call_flaky.meta.attempts}};err=[{{steps.call_flaky.error}}];ok={{steps.call_flaky.output.ok}}
+"#,
+    )
+    .unwrap();
+
+    let run1 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_retry_pass".to_string(),
+        session_id: "sess_retry_pass".to_string(),
+        workspace: ws.clone(),
+        workflow: wf_pass,
+        input: json!({}),
+        source: "test".to_string(),
+        models: models.clone(),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run1.status, RunStatus::Completed);
+    assert_eq!(
+        run1.final_output.as_deref(),
+        Some("attempts=2;err=[];ok=true")
+    );
+    let detail1 = store.get_run_detail("trc_retry_pass").await.unwrap().unwrap();
+    assert_eq!(detail1.steps[0].attempts, 2);
+
+    // 2. Retry exhausted routes to `on_error`, skips `set_state` on failed step
+    let wf_fail = parse_workflow_markdown(
+        r#"---
+name: retry_on_error_wf
+model: mock-smart
+steps:
+  - id: always_bad
+    type: tool
+    tool: flaky_tool
+    args:
+      mode: always_fail
+    retry: 2
+    on_error: recover
+    set_state:
+      should_not_exist: "yes"
+    next: skipped_next
+  - id: skipped_next
+    type: end
+  - id: recover
+    type: end
+---
+
+## skipped_next
+UNREACHABLE
+
+## recover
+failed_status={{steps.always_bad.meta.status}};attempts={{steps.always_bad.meta.attempts}};state=[{{state.should_not_exist?}}];has_err={{steps.always_bad.error}}
+"#,
+    )
+    .unwrap();
+    // Use faster retry backoff via override
+    let mut wf_fail = wf_fail;
+    wf_fail.steps[0].retry.as_mut().unwrap().backoff = "5ms".to_string();
+
+    let run2 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_retry_err".to_string(),
+        session_id: "sess_retry_err".to_string(),
+        workspace: ws,
+        workflow: wf_fail,
+        input: json!({}),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run2.status, RunStatus::Completed);
+    assert!(run2.error.is_none());
+    let out2 = run2.final_output.unwrap_or_default();
+    assert!(out2.contains("failed_status=failed"), "got: {out2}");
+    assert!(out2.contains("attempts=2"), "got: {out2}");
+    assert!(out2.contains("state=[]"), "got: {out2}");
+    assert!(out2.contains("boom attempt"), "got: {out2}");
+
+    let detail2 = store.get_run_detail("trc_retry_err").await.unwrap().unwrap();
+    assert_eq!(detail2.steps.len(), 2);
+    assert_eq!(detail2.steps[0].step_id, "always_bad");
+    assert_eq!(detail2.steps[0].status, RunStatus::Failed);
+    assert_eq!(detail2.steps[0].attempts, 2);
+    assert_eq!(detail2.steps[1].step_id, "recover");
+    assert_eq!(detail2.steps[1].status, RunStatus::Completed);
+}
+
+#[tokio::test]
+async fn phase0_per_attempt_timeout_and_retry() {
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("step_timeout_ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("scripts")).unwrap();
+
+    std::fs::write(
+        ws_dir.join("scripts/slow_then_fast.sh"),
+        r#"#!/bin/sh
+count_file="$(dirname "$0")/count.txt"
+c=0
+if [ -f "$count_file" ]; then
+  c=$(cat "$count_file")
+fi
+c=$((c + 1))
+printf "%s" "$c" > "$count_file"
+if [ "$c" -eq 1 ]; then
+  sleep 0.5
+fi
+echo '{"recovered":true}'
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: slow_then_fast
+    type: bash
+    description: Times out on first attempt then succeeds
+    command: "/bin/sh"
+    args: ["./scripts/slow_then_fast.sh"]
+    timeout_ms: 5000
+    parameters:
+      type: object
+      properties: {}
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "step_timeout_ws".to_string(),
+        name: "Step Timeout WS".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: "2026-12-03T00:00:00Z".to_string(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let (events_tx, _) = broadcast::channel(32);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let wf = parse_workflow_markdown(
+        r#"---
+name: step_timeout_retry_wf
+model: mock-smart
+steps:
+  - id: run_fast
+    type: tool
+    tool: slow_then_fast
+    timeout: "120ms"
+    retry:
+      max_attempts: 2
+      backoff: "10ms"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_step_to".to_string(),
+        session_id: "sess_step_to".to_string(),
+        workspace: ws,
+        workflow: wf,
+        input: json!({}),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(run.status, RunStatus::Completed);
+    let detail = store.get_run_detail("trc_step_to").await.unwrap().unwrap();
+    assert_eq!(detail.steps[0].attempts, 2);
+}
+
+#[tokio::test]
+async fn phase0_rejected_and_cancelled_never_retried_or_on_error() {
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("abort_ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: gated_echo
+    type: bash
+    description: Requires approval
+    command: "/bin/echo"
+    args: ["ok"]
+    require_approval: true
+    parameters:
+      type: object
+      properties: {}
+  - name: long_sleep
+    type: bash
+    description: Sleeps
+    command: "/bin/sleep"
+    args: ["5"]
+    parameters:
+      type: object
+      properties: {}
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "abort_ws".to_string(),
+        name: "Abort WS".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: "2026-12-03T00:00:00Z".to_string(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let broker_bg = broker.clone();
+    let rejecter = tokio::spawn(async move {
+        while let Ok(ev) = events_rx.recv().await {
+            if let RunEvent::ApprovalRequested { approval } = ev {
+                let _ = broker_bg
+                    .decide(
+                        &approval.approval_id,
+                        ApprovalDecision {
+                            approved: false,
+                            reason: Some("no".to_string()),
+                            decided_by: "reviewer".to_string(),
+                        },
+                    )
+                    .await;
+                break;
+            }
+        }
+    });
+
+    let wf_reject = parse_workflow_markdown(
+        r#"---
+name: reject_no_retry
+model: mock-smart
+steps:
+  - id: dangerous
+    type: tool
+    tool: gated_echo
+    retry:
+      max_attempts: 3
+      backoff: "5ms"
+    on_error: recover
+  - id: recover
+    type: end
+---
+
+## recover
+RECOVERED
+"#,
+    )
+    .unwrap();
+
+    let run_rej = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_rej_abort".to_string(),
+        session_id: "sess_rej_abort".to_string(),
+        workspace: ws.clone(),
+        workflow: wf_reject,
+        input: json!({}),
+        source: "test".to_string(),
+        models: models.clone(),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    rejecter.await.unwrap();
+    assert_eq!(run_rej.status, RunStatus::Rejected);
+    let det_rej = store.get_run_detail("trc_rej_abort").await.unwrap().unwrap();
+    assert_eq!(det_rej.steps.len(), 1);
+    assert_eq!(det_rej.steps[0].attempts, 1);
+
+    // Cancel token while sleeping: never retried, never routed to on_error
+    let wf_cancel = parse_workflow_markdown(
+        r#"---
+name: cancel_no_retry
+model: mock-smart
+steps:
+  - id: nap
+    type: tool
+    tool: long_sleep
+    retry:
+      max_attempts: 3
+      backoff: "5ms"
+    on_error: recover
+  - id: recover
+    type: end
+---
+
+## recover
+RECOVERED
+"#,
+    )
+    .unwrap();
+    let cancel_token = tokio_util::sync::CancellationToken::new();
+    let cancel_clone = cancel_token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        cancel_clone.cancel();
+    });
+
+    let run_can = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_can_abort".to_string(),
+        session_id: "sess_can_abort".to_string(),
+        workspace: ws,
+        workflow: wf_cancel,
+        input: json!({}),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: Some(cancel_token),
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run_can.status, RunStatus::Cancelled);
+    let det_can = store.get_run_detail("trc_can_abort").await.unwrap().unwrap();
+    assert_eq!(det_can.steps.len(), 1);
+    assert_eq!(det_can.steps[0].attempts, 1);
+}
+
+#[tokio::test]
+async fn phase0_foreach_on_llm_and_item_vs_step_failure() {
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("fanout_p0_ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: fail_on_bad
+    type: bash
+    description: Succeeds unless val is bad
+    command: "/bin/sh"
+    args: ["-c", "if [ \"$1\" = \"bad\" ]; then echo bad_item >&2; exit 1; else echo \"ok:$1\"; fi", "--", "{{val}}"]
+    parameters:
+      type: object
+      properties:
+        val: { type: string }
+      required: ["val"]
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "fanout_p0_ws".to_string(),
+        name: "Fanout P0 WS".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: "2026-12-03T00:00:00Z".to_string(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    // 1. foreach on llm step + foreach on tool where 1 item fails (does not fail step / trigger on_error)
+    let wf = parse_workflow_markdown(
+        r#"---
+name: fanout_llm_and_item_fail
+model: mock-smart
+steps:
+  - id: summarize_items
+    type: llm
+    foreach: "{{input.items}}"
+    item_var: item
+  - id: check_items
+    type: tool
+    foreach: "{{input.items}}"
+    item_var: val
+    tool: fail_on_bad
+    args:
+      val: "{{val}}"
+    on_error: recover
+  - id: route
+    type: branch
+    on: "{{steps.check_items.output.failed}}"
+    cases:
+      "1": partial
+      default: all_ok
+  - id: partial
+    type: end
+  - id: all_ok
+    type: end
+  - id: recover
+    type: end
+---
+
+## summarize_items
+Summarize item #{{item_index}}: {{item}}
+
+## partial
+llm_processed={{steps.summarize_items.output.processed}};tool_failed={{steps.check_items.output.failed}}
+
+## all_ok
+ALL_OK
+
+## recover
+SHOULD_NOT_RUN
+"#,
+    )
+    .unwrap();
+
+    let run1 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_fan_p0".to_string(),
+        session_id: "sess_fan_p0".to_string(),
+        workspace: ws.clone(),
+        workflow: wf,
+        input: json!({ "items": ["good", "bad"] }),
+        source: "test".to_string(),
+        models: models.clone(),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run1.status, RunStatus::Completed);
+    assert_eq!(
+        run1.final_output.as_deref(),
+        Some("llm_processed=2;tool_failed=1")
+    );
+
+    // 2. Non-list foreach triggers step-level failure `foreach_not_list:` -> `on_error`
+    let wf_non_list = parse_workflow_markdown(
+        r#"---
+name: foreach_scalar_err
+model: mock-smart
+steps:
+  - id: bad_fan
+    type: llm
+    foreach: "{{input.scalar}}"
+    on_error: recover
+  - id: recover
+    type: end
+---
+
+## bad_fan
+{{item}}
+
+## recover
+err={{steps.bad_fan.error}}
+"#,
+    )
+    .unwrap();
+    let run2 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_nonlist".to_string(),
+        session_id: "sess_nonlist".to_string(),
+        workspace: ws,
+        workflow: wf_non_list,
+        input: json!({ "scalar": "abc" }),
+        source: "test".to_string(),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store,
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run2.status, RunStatus::Completed);
+    assert!(
+        run2.final_output
+            .as_deref()
+            .unwrap_or("")
+            .contains("foreach_not_list:"),
+        "got: {:?}",
+        run2.final_output
+    );
+}
+
+#[test]
+fn phase0_commit1_static_validation_codes() {
+    use marklet_core::config::workflow::{
+        validate_workflow_with_options, WorkflowValidationOptions,
+    };
+
+    let mut reg_tools = HashSet::new();
+    reg_tools.insert("safe_tool".to_string());
+    reg_tools.insert("gated_tool".to_string());
+    let mut approval_tools = HashSet::new();
+    approval_tools.insert("gated_tool".to_string());
+    let mut reg_models = HashSet::new();
+    reg_models.insert("mock-smart".to_string());
+
+    let wf = parse_workflow_markdown(
+        r#"---
+name: p0_invalid_matrix
+model: mock-smart
+steps:
+  - id: act_tool
+    type: tool
+    tool: gated_tool
+    retry: 2
+    concurrency: 2
+    parallel: grp
+    timeout: "10ms"
+    on_error: missing_step
+    foreach: "not_a_list"
+    model: mock-smart
+  - id: ctrl_branch
+    type: branch
+    on: "x"
+    cases:
+      default: ctrl_end
+    retry: 2
+    next: ctrl_end
+    terminal: true
+    args: { a: 1 }
+  - id: act_retry_bad
+    type: tool
+    tool: safe_tool
+    retry:
+      max_attempts: 99
+      backoff: "bad"
+  - id: ctrl_end
+    type: end
+    terminal: true
+    tools: ["safe_tool"]
+---
+
+## act_tool
+Should not allow prompt section on tool step
+"#,
+    )
+    .unwrap();
+
+    let diags = validate_workflow_with_options(
+        &wf,
+        &WorkflowValidationOptions {
+            registered_tools: Some(&reg_tools),
+            approval_gated_tools: Some(&approval_tools),
+            registered_models: Some(&reg_models),
+            available_workflows: None,
+            configured_mcp_servers: None,
+        },
+    );
+
+    let has = |code: &str, sev: DiagnosticSeverity| {
+        diags.iter().any(|d| d.code == code && d.severity == sev)
+    };
+    assert!(has("STEP_FIELD_NOT_ALLOWED", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("NOT_YET_SUPPORTED", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("INVALID_STEP_TIMEOUT", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("UNKNOWN_ON_ERROR_TARGET", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("FOREACH_NOT_LIST", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("INVALID_RETRY", DiagnosticSeverity::Error), "{diags:?}");
+    assert!(has("RETRY_REQUESTS_APPROVAL_AGAIN", DiagnosticSeverity::Warning), "{diags:?}");
 }

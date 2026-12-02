@@ -31,8 +31,8 @@ use marklet_core::config::tools::{
 };
 use marklet_core::config::workflow::{
     collect_workspace_workflow_names, infer_input_fields, parse_workflow_markdown,
-    validate_workflow_with_context, DiagnosticSeverity, InferredInputField, ParsedWorkflow,
-    TokenBudgetStatus, WorkflowDiagnostic,
+    validate_workflow_with_options, DiagnosticSeverity, InferredInputField, ParsedWorkflow,
+    TokenBudgetStatus, WorkflowDiagnostic, WorkflowValidationOptions,
 };
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::{
@@ -445,6 +445,7 @@ impl DaemonState {
             let wf_dir = Path::new(&ws.path).join("workflows");
             if wf_dir.exists() {
                 let reg_tools = rt.registry.registered_names().await;
+                let approval_tools = rt.registry.approval_gated_names().await;
                 let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
                 let avail_wfs = collect_workspace_workflow_names(&wf_dir);
                 let configured_mcp = rt.configured_mcp_servers();
@@ -465,12 +466,15 @@ impl DaemonState {
                         if !sched.enabled {
                             continue;
                         }
-                        let diags = validate_workflow_with_context(
+                        let diags = validate_workflow_with_options(
                             &parsed,
-                            Some(&reg_tools),
-                            Some(&reg_models),
-                            Some(&avail_wfs),
-                            Some(&configured_mcp),
+                            &WorkflowValidationOptions {
+                                registered_tools: Some(&reg_tools),
+                                approval_gated_tools: Some(&approval_tools),
+                                registered_models: Some(&reg_models),
+                                available_workflows: Some(&avail_wfs),
+                                configured_mcp_servers: Some(&configured_mcp),
+                            },
                         );
                         if diags.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
                             continue;
@@ -942,6 +946,7 @@ impl DaemonState {
             return Ok(Vec::new());
         }
         let reg_tools = rt.registry.registered_names().await;
+        let approval_tools = rt.registry.approval_gated_names().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
         let avail_wfs = collect_workspace_workflow_names(&wf_dir);
         let configured_mcp = rt.configured_mcp_servers();
@@ -960,12 +965,15 @@ impl DaemonState {
             let raw = std::fs::read_to_string(entry.path()).unwrap_or_default();
             match parse_workflow_markdown(&raw) {
                 Ok(parsed) => {
-                    let diags = validate_workflow_with_context(
+                    let diags = validate_workflow_with_options(
                         &parsed,
-                        Some(&reg_tools),
-                        Some(&reg_models),
-                        Some(&avail_wfs),
-                        Some(&configured_mcp),
+                        &WorkflowValidationOptions {
+                            registered_tools: Some(&reg_tools),
+                            approval_gated_tools: Some(&approval_tools),
+                            registered_models: Some(&reg_models),
+                            available_workflows: Some(&avail_wfs),
+                            configured_mcp_servers: Some(&configured_mcp),
+                        },
                     );
                     let error_count = diags
                         .iter()
@@ -1040,17 +1048,21 @@ impl DaemonState {
         raw: &str,
     ) -> WorkflowDetail {
         let reg_tools = rt.registry.registered_names().await;
+        let approval_tools = rt.registry.approval_gated_names().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
         let avail_wfs = collect_workspace_workflow_names(&Path::new(&rt.workspace.path).join("workflows"));
         let configured_mcp = rt.configured_mcp_servers();
         match parse_workflow_markdown(raw) {
             Ok(parsed) => {
-                let diagnostics = validate_workflow_with_context(
+                let diagnostics = validate_workflow_with_options(
                     &parsed,
-                    Some(&reg_tools),
-                    Some(&reg_models),
-                    Some(&avail_wfs),
-                    Some(&configured_mcp),
+                    &WorkflowValidationOptions {
+                        registered_tools: Some(&reg_tools),
+                        approval_gated_tools: Some(&approval_tools),
+                        registered_models: Some(&reg_models),
+                        available_workflows: Some(&avail_wfs),
+                        configured_mcp_servers: Some(&configured_mcp),
+                    },
                 );
                 let inputs = infer_input_fields(&parsed);
                 let token_budget_status = self
@@ -2177,6 +2189,7 @@ impl DaemonState {
                 branch_decision: None,
                 token_usage: TokenUsage::default(),
                 reasoning_text: None,
+                attempts: 1,
                 latency_ms: 0,
                 error: None,
                 started_at: step_started_at,

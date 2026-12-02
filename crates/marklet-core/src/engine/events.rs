@@ -104,6 +104,10 @@ pub struct ApprovalRequestRecord {
     pub expires_at: String,
 }
 
+fn default_attempts() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepExecutionRecord {
     pub id: i64,
@@ -121,6 +125,8 @@ pub struct StepExecutionRecord {
     pub token_usage: TokenUsage,
     #[serde(default)]
     pub reasoning_text: Option<String>,
+    #[serde(default = "default_attempts")]
+    pub attempts: u32,
     pub latency_ms: u64,
     pub error: Option<String>,
     pub started_at: String,

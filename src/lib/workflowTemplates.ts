@@ -338,7 +338,6 @@ export function buildWorkflowTemplate(opts: {
     "",
     "  - id: skip",
     "    type: end",
-    "    terminal: true",
     "---",
     "",
     ...fetchPromptBlock,
@@ -691,7 +690,6 @@ export function createDefaultStep(
         {
           id,
           type: "end",
-          terminal: true,
         },
       ],
       prompts: { [id]: "当前无需继续处理，流程结束。" },

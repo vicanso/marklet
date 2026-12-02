@@ -14,7 +14,7 @@ use crate::engine::events::{
 use crate::llm::TokenUsage;
 
 const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, parent_trace_id";
-const STEP_SELECT_COLS: &str = "id, trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, latency_ms, error, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text";
+const STEP_SELECT_COLS: &str = "id, trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, latency_ms, error, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts";
 const APPROVAL_SELECT_COLS: &str = "approval_id, trace_id, session_id, workspace_id, workflow_name, step_id, tool_name, arguments_json, status, reason, decided_by, created_at, decided_at, expires_at";
 
 const SCHEMA_SQL: &str = "
@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS run_steps (
     reasoning_tokens INTEGER NOT NULL DEFAULT 0,
     usage_estimated INTEGER NOT NULL DEFAULT 0,
     reasoning_text TEXT,
+    attempts INTEGER NOT NULL DEFAULT 1,
     latency_ms INTEGER NOT NULL DEFAULT 0,
     error TEXT,
     started_at TEXT NOT NULL,
@@ -220,6 +221,7 @@ impl TursoStore {
         ensure_column(&conn, "run_steps", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "usage_estimated", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "reasoning_text", "TEXT").await?;
+        ensure_column(&conn, "run_steps", "attempts", "INTEGER NOT NULL DEFAULT 1").await?;
 
         Ok(Self {
             _db: db,
@@ -411,14 +413,15 @@ impl TursoStore {
             Value::from(step.token_usage.reasoning_tokens as i64),
             Value::from(if step.token_usage.estimated { 1i64 } else { 0i64 }),
             Value::from(step.reasoning_text.as_deref()),
+            Value::from(step.attempts.max(1) as i64),
             Value::from(step.latency_ms as i64),
             Value::from(step.error.as_deref()),
             Value::from(step.started_at.as_str()),
             Value::from(step.finished_at.as_deref()),
         ];
         conn.execute(
-            "INSERT INTO run_steps (trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, latency_ms, error, started_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            "INSERT INTO run_steps (trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts, latency_ms, error, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             p,
         )
         .await
@@ -456,9 +459,10 @@ impl TursoStore {
             Value::from(step.token_usage.reasoning_tokens as i64),
             Value::from(if step.token_usage.estimated { 1i64 } else { 0i64 }),
             Value::from(step.reasoning_text.as_deref()),
+            Value::from(step.attempts.max(1) as i64),
         ];
         conn.execute(
-            "UPDATE run_steps SET status = ?2, input_summary = ?13, output_text = ?3, output_json = ?4, tool_calls_json = ?5, branch_decision_json = ?6, prompt_tokens = ?7, completion_tokens = ?8, total_tokens = ?9, cached_prompt_tokens = ?14, reasoning_tokens = ?15, usage_estimated = ?16, reasoning_text = ?17, latency_ms = ?10, error = ?11, finished_at = ?12 WHERE id = ?1",
+            "UPDATE run_steps SET status = ?2, input_summary = ?13, output_text = ?3, output_json = ?4, tool_calls_json = ?5, branch_decision_json = ?6, prompt_tokens = ?7, completion_tokens = ?8, total_tokens = ?9, cached_prompt_tokens = ?14, reasoning_tokens = ?15, usage_estimated = ?16, reasoning_text = ?17, attempts = ?18, latency_ms = ?10, error = ?11, finished_at = ?12 WHERE id = ?1",
             p,
         )
         .await
@@ -1469,6 +1473,7 @@ fn row_to_step(row: &Row) -> Result<StepExecutionRecord, String> {
             estimated: row_i64(row, 21)? != 0,
         },
         reasoning_text: row_opt_str(row, 22)?,
+        attempts: row_i64(row, 23).unwrap_or(1).max(1) as u32,
         latency_ms: row_i64(row, 15)? as u64,
         error: row_opt_str(row, 16)?,
         started_at: row_str(row, 17)?,
@@ -1646,6 +1651,7 @@ mod tests {
             branch_decision: None,
             token_usage: TokenUsage::default(),
             reasoning_text: None,
+            attempts: 1,
             latency_ms: 0,
             error: None,
             started_at: chrono::Utc::now().to_rfc3339(),

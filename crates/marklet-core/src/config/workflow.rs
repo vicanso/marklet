@@ -22,6 +22,67 @@ pub enum StepType {
     End,
 }
 
+impl StepType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StepType::Tool => "tool",
+            StepType::Llm => "llm",
+            StepType::Branch => "branch",
+            StepType::Workflow => "workflow",
+            StepType::End => "end",
+        }
+    }
+}
+
+fn default_retry_backoff() -> String {
+    "1s".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RetryPolicy {
+    pub max_attempts: i64,
+    pub backoff: String,
+}
+
+impl RetryPolicy {
+    pub fn backoff_ms(&self) -> Result<u64, String> {
+        parse_duration_ms(&self.backoff, 0, 3_600_000).map(|(_, ms)| ms)
+    }
+}
+
+impl<'de> Deserialize<'de> for RetryPolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RetryRepr {
+            Count(i64),
+            Full {
+                #[serde(default)]
+                max_attempts: Option<i64>,
+                #[serde(default)]
+                backoff: Option<String>,
+            },
+        }
+
+        match RetryRepr::deserialize(deserializer)? {
+            RetryRepr::Count(n) => Ok(RetryPolicy {
+                max_attempts: n,
+                backoff: default_retry_backoff(),
+            }),
+            RetryRepr::Full {
+                max_attempts,
+                backoff,
+            } => Ok(RetryPolicy {
+                max_attempts: max_attempts.unwrap_or(0),
+                backoff: backoff.unwrap_or_else(default_retry_backoff),
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepDefinition {
     pub id: String,
@@ -41,6 +102,16 @@ pub struct StepDefinition {
     pub item_var: Option<String>,
     #[serde(default)]
     pub checkpoint_key: Option<String>,
+    #[serde(default)]
+    pub retry: Option<RetryPolicy>,
+    #[serde(default)]
+    pub timeout: Option<String>,
+    #[serde(default)]
+    pub on_error: Option<String>,
+    #[serde(default)]
+    pub concurrency: Option<usize>,
+    #[serde(default)]
+    pub parallel: Option<String>,
     #[serde(default)]
     pub args: BTreeMap<String, Value>,
     #[serde(default)]
@@ -201,47 +272,57 @@ pub fn parse_token_budget(spec: &WorkflowTokenBudgetInput) -> Result<NormalizedT
     })
 }
 
-/// Parses and validates a workflow-level total run timeout (`<N>s`, `<N>m`, `<N>h`, min 10s, max 24h).
-pub fn parse_workflow_timeout(raw: &str) -> Result<(String, u64), String> {
+/// Parses a duration string (`<N>ms`, `<N>s`, `<N>m`, `<N>h`) and enforces `[min_ms, max_ms]`.
+pub fn parse_duration_ms(raw: &str, min_ms: u64, max_ms: u64) -> Result<(String, u64), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("workflow timeout cannot be empty".to_string());
+        return Err("duration cannot be empty".to_string());
     }
     let lower = trimmed.to_ascii_lowercase();
-    let (num_str, mult) = if let Some(s) = lower.strip_suffix('s') {
+    let (num_str, mult) = if let Some(s) = lower.strip_suffix("ms") {
         (s.trim(), 1u64)
+    } else if let Some(s) = lower.strip_suffix('s') {
+        (s.trim(), 1_000u64)
     } else if let Some(s) = lower.strip_suffix('m') {
-        (s.trim(), 60u64)
+        (s.trim(), 60_000u64)
     } else if let Some(s) = lower.strip_suffix('h') {
-        (s.trim(), 3600u64)
+        (s.trim(), 3_600_000u64)
     } else {
         return Err(format!(
-            "invalid workflow timeout `{trimmed}` (expected `<N>s`, `<N>m`, or `<N>h`)"
+            "invalid duration `{trimmed}` (expected `<N>ms`, `<N>s`, `<N>m`, or `<N>h`)"
         ));
     };
 
     let val = num_str.parse::<u64>().map_err(|_| {
-        format!("invalid workflow timeout `{trimmed}` (expected positive integer duration)")
+        format!("invalid duration `{trimmed}` (expected non-negative integer duration)")
     })?;
-    if val == 0 {
-        return Err(format!(
-            "workflow timeout `{trimmed}` must be greater than 0 (minimum is 10s)"
-        ));
-    }
-    let secs = val
+    let ms = val
         .checked_mul(mult)
-        .ok_or_else(|| format!("workflow timeout `{trimmed}` overflows"))?;
-    if secs < 10 {
+        .ok_or_else(|| format!("duration `{trimmed}` overflows"))?;
+    if ms < min_ms {
         return Err(format!(
-            "workflow timeout `{trimmed}` is too short (minimum is 10s)"
+            "duration `{trimmed}` is too short (minimum is {}ms)",
+            min_ms
         ));
     }
-    if secs > 86_400 {
+    if ms > max_ms {
         return Err(format!(
-            "workflow timeout `{trimmed}` exceeds maximum allowed 24h (86400s)"
+            "duration `{trimmed}` exceeds maximum allowed {}ms",
+            max_ms
         ));
     }
-    Ok((lower, secs))
+    Ok((lower, ms))
+}
+
+/// Parses and validates a step-level attempt timeout (`<N>ms`, `<N>s`, `<N>m`, `<N>h`, min 100ms, max 24h).
+pub fn parse_step_timeout(raw: &str) -> Result<(String, u64), String> {
+    parse_duration_ms(raw, 100, 86_400_000)
+}
+
+/// Parses and validates a workflow-level total run timeout (`<N>ms`, `<N>s`, `<N>m`, `<N>h`, min 10s, max 24h).
+pub fn parse_workflow_timeout(raw: &str) -> Result<(String, u64), String> {
+    let (norm, ms) = parse_duration_ms(raw, 10_000, 86_400_000)?;
+    Ok((norm, ms / 1000))
 }
 
 fn default_max_tool_steps() -> usize {
@@ -514,6 +595,15 @@ fn mcp_unavailable_diag(
     )
 }
 
+#[derive(Default)]
+pub struct WorkflowValidationOptions<'a> {
+    pub registered_tools: Option<&'a HashSet<String>>,
+    pub approval_gated_tools: Option<&'a HashSet<String>>,
+    pub registered_models: Option<&'a HashSet<String>>,
+    pub available_workflows: Option<&'a HashSet<String>>,
+    pub configured_mcp_servers: Option<&'a HashSet<String>>,
+}
+
 pub fn validate_workflow(
     wf: &ParsedWorkflow,
     registered_tools: Option<&HashSet<String>>,
@@ -544,6 +634,27 @@ pub fn validate_workflow_with_context(
     available_workflows: Option<&HashSet<String>>,
     configured_mcp_servers: Option<&HashSet<String>>,
 ) -> Vec<WorkflowDiagnostic> {
+    validate_workflow_with_options(
+        wf,
+        &WorkflowValidationOptions {
+            registered_tools,
+            approval_gated_tools: None,
+            registered_models,
+            available_workflows,
+            configured_mcp_servers,
+        },
+    )
+}
+
+pub fn validate_workflow_with_options(
+    wf: &ParsedWorkflow,
+    opts: &WorkflowValidationOptions<'_>,
+) -> Vec<WorkflowDiagnostic> {
+    let registered_tools = opts.registered_tools;
+    let approval_gated_tools = opts.approval_gated_tools;
+    let registered_models = opts.registered_models;
+    let available_workflows = opts.available_workflows;
+    let configured_mcp_servers = opts.configured_mcp_servers;
     let mut diags = Vec::new();
 
     if wf.name.trim().is_empty() {
@@ -652,6 +763,168 @@ pub fn validate_workflow_with_context(
     for step in &wf.steps {
         let line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
 
+        // Enforce Action vs. Control step field matrix (Section 4.1)
+        let disallow_diag = |field: &str| {
+            diag(
+                line,
+                DiagnosticSeverity::Error,
+                "STEP_FIELD_NOT_ALLOWED",
+                format!(
+                    "Field `{field}` is not allowed on `type: {}` steps",
+                    step.step_type.as_str()
+                ),
+            )
+        };
+
+        if matches!(step.step_type, StepType::Branch | StepType::End) {
+            if step.foreach.is_some() {
+                diags.push(disallow_diag("foreach"));
+            }
+            if step.item_var.is_some() {
+                diags.push(disallow_diag("item_var"));
+            }
+            if step.checkpoint_key.is_some() {
+                diags.push(disallow_diag("checkpoint_key"));
+            }
+            if step.retry.is_some() {
+                diags.push(disallow_diag("retry"));
+            }
+            if step.timeout.is_some() {
+                diags.push(disallow_diag("timeout"));
+            }
+            if step.on_error.is_some() {
+                diags.push(disallow_diag("on_error"));
+            }
+            if step.append_context {
+                diags.push(disallow_diag("append_context"));
+            }
+            if step.next.is_some() {
+                diags.push(disallow_diag("next"));
+            }
+            if step.terminal {
+                diags.push(disallow_diag("terminal"));
+            }
+            if step.concurrency.is_some() {
+                diags.push(disallow_diag("concurrency"));
+            }
+            if step.parallel.is_some() {
+                diags.push(disallow_diag("parallel"));
+            }
+        } else {
+            if step.concurrency.is_some() {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Error,
+                    "NOT_YET_SUPPORTED",
+                    format!(
+                        "Field `concurrency` on step `{}` is reserved for Phase 2 and not yet supported",
+                        step.id
+                    ),
+                ));
+            }
+            if step.parallel.is_some() {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Error,
+                    "NOT_YET_SUPPORTED",
+                    format!(
+                        "Field `parallel` on step `{}` is reserved for Phase 2 and not yet supported",
+                        step.id
+                    ),
+                ));
+            }
+        }
+
+        if step.tool.is_some() && step.step_type != StepType::Tool {
+            diags.push(disallow_diag("tool"));
+        }
+        if step.workflow.is_some() && step.step_type != StepType::Workflow {
+            diags.push(disallow_diag("workflow"));
+        }
+        if !step.args.is_empty() && !matches!(step.step_type, StepType::Tool | StepType::Workflow) {
+            diags.push(disallow_diag("args"));
+        }
+        if step.on.is_some() && matches!(step.step_type, StepType::Llm | StepType::End) {
+            diags.push(disallow_diag("on"));
+        }
+        if !step.cases.is_empty() && matches!(step.step_type, StepType::Llm | StepType::End) {
+            diags.push(disallow_diag("cases"));
+        }
+        if step.model.is_some() && step.step_type != StepType::Llm {
+            diags.push(disallow_diag("model"));
+        }
+        if step.temperature.is_some() && step.step_type != StepType::Llm {
+            diags.push(disallow_diag("temperature"));
+        }
+        if !step.tools.is_empty() && step.step_type != StepType::Llm {
+            diags.push(disallow_diag("tools"));
+        }
+        if step.output_schema.is_some() && step.step_type != StepType::Llm {
+            diags.push(disallow_diag("output_schema"));
+        }
+
+        if let Some(retry) = &step.retry {
+            if !(1..=10).contains(&retry.max_attempts) {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Error,
+                    "INVALID_RETRY",
+                    format!(
+                        "Step `{}` has invalid `retry`: `max_attempts` must be between 1 and 10",
+                        step.id
+                    ),
+                ));
+            } else if let Err(err) = retry.backoff_ms() {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Error,
+                    "INVALID_RETRY",
+                    format!("Step `{}` has invalid `retry`: {err}", step.id),
+                ));
+            }
+        }
+
+        if let Some(step_timeout) = step.timeout.as_deref() {
+            if let Err(err) = parse_step_timeout(step_timeout) {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Error,
+                    "INVALID_STEP_TIMEOUT",
+                    format!("Step `{}` has invalid `timeout`: {err}", step.id),
+                ));
+            }
+        }
+
+        if let Some(err_target) = step.on_error.as_deref() {
+            let trimmed = err_target.trim();
+            if trimmed.is_empty() || (trimmed != END_TARGET_ID && !step_index.contains_key(trimmed))
+            {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Error,
+                    "UNKNOWN_ON_ERROR_TARGET",
+                    format!(
+                        "Step `{}` `on_error` targets missing step `{err_target}`",
+                        step.id
+                    ),
+                ));
+            }
+        }
+
+        if let Some(fe) = step.foreach.as_deref() {
+            let trimmed = fe.trim();
+            if !trimmed.is_empty() && trimmed != "null" && !trimmed.contains("{{") {
+                if !matches!(serde_json::from_str::<Value>(trimmed), Ok(Value::Array(_))) {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "FOREACH_NOT_LIST",
+                        format!("Step `{}` `foreach` expression `{fe}` is not a list", step.id),
+                    ));
+                }
+            }
+        }
+
         if let Some(next_id) = &step.next {
             if next_id != END_TARGET_ID && !step_index.contains_key(next_id) {
                 diags.push(diag(
@@ -747,6 +1020,21 @@ pub fn validate_workflow_with_context(
                                         format!("Step `{}` references unregistered tool `{tool_name}`", step.id),
                                     ));
                                 }
+                            }
+                        }
+                        if let Some(gated) = approval_gated_tools {
+                            if step.retry.as_ref().is_some_and(|r| r.max_attempts > 1)
+                                && gated.contains(tool_name)
+                            {
+                                diags.push(diag(
+                                    line,
+                                    DiagnosticSeverity::Warning,
+                                    "RETRY_REQUESTS_APPROVAL_AGAIN",
+                                    format!(
+                                        "Step `{}` uses `retry` with approval-gated tool `{tool_name}`; each retry attempt will request approval again",
+                                        step.id
+                                    ),
+                                ));
                             }
                         }
                     }
@@ -994,9 +1282,21 @@ pub fn validate_workflow_with_context(
         }
     }
 
-    // Warn on orphaned ## sections
+    // Warn on orphaned ## sections or prompt sections attached to non-prompt steps
     for (section_id, section) in &wf.prompts {
-        if !prompt_step_ids.contains(section_id) {
+        if let Some(&idx) = step_index.get(section_id) {
+            if !matches!(wf.steps[idx].step_type, StepType::Llm | StepType::End) {
+                diags.push(diag(
+                    section.line,
+                    DiagnosticSeverity::Error,
+                    "STEP_FIELD_NOT_ALLOWED",
+                    format!(
+                        "Field `## {section_id}` is not allowed on `type: {}` steps",
+                        wf.steps[idx].step_type.as_str()
+                    ),
+                ));
+            }
+        } else if !prompt_step_ids.contains(section_id) {
             diags.push(diag(
                 section.line,
                 DiagnosticSeverity::Warning,

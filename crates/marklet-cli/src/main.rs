@@ -9,8 +9,8 @@ use marklet_core::config::models::load_models_for_workspace;
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::tools::{load_tools_file, ToolType, TsRuntime};
 use marklet_core::config::workflow::{
-    collect_workspace_workflow_names, parse_workflow_markdown, validate_workflow_with_context,
-    DiagnosticSeverity,
+    collect_workspace_workflow_names, parse_workflow_markdown, validate_workflow_with_options,
+    DiagnosticSeverity, WorkflowValidationOptions,
 };
 use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
 use marklet_core::engine::events::{RunEvent, RunStatus};
@@ -635,6 +635,7 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
         .await;
 
     let reg_tools = registry.registered_names().await;
+    let approval_tools = registry.approval_gated_names().await;
     let reg_models: HashSet<String> = models.keys().cloned().collect();
     let configured_mcp: HashSet<String> = tools_file
         .mcp_servers
@@ -689,12 +690,15 @@ async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> {
         let raw = std::fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
         match parse_workflow_markdown(&raw) {
             Ok(wf) => {
-                let diags = validate_workflow_with_context(
+                let diags = validate_workflow_with_options(
                     &wf,
-                    Some(&reg_tools),
-                    Some(&reg_models),
-                    Some(&avail_wfs),
-                    Some(&configured_mcp),
+                    &WorkflowValidationOptions {
+                        registered_tools: Some(&reg_tools),
+                        approval_gated_tools: Some(&approval_tools),
+                        registered_models: Some(&reg_models),
+                        available_workflows: Some(&avail_wfs),
+                        configured_mcp_servers: Some(&configured_mcp),
+                    },
                 );
                 if diags.is_empty() {
                     println!("OK  {name}");
