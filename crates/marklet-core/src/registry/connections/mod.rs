@@ -152,9 +152,14 @@ pub struct RunTaskState {
 
 tokio::task_local! {
     pub static ACTIVE_RUN_STATE: RunTaskState;
+    pub static ACTIVE_RUN_STORE: Arc<crate::store::turso::TursoStore>;
     pub static ACTIVE_CALL_SOURCES: Arc<Mutex<Vec<SourceRecord>>>;
     pub static ACTIVE_CONNECTION_CALLS: Arc<Mutex<Vec<ConnectionCallRecord>>>;
     pub static ACTIVE_STEP_EXEC_META: StepExecMeta;
+}
+
+pub fn current_run_store() -> Option<Arc<crate::store::turso::TursoStore>> {
+    ACTIVE_RUN_STORE.try_with(Clone::clone).ok()
 }
 
 #[derive(Debug, Clone, Default)]

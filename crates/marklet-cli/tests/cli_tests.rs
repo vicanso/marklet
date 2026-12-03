@@ -674,3 +674,230 @@ msg={{input.msg}};prev={{conversation.last.output.text?}};key={{conversation.key
         String::from_utf8_lossy(&t_out.stderr)
     );
 }
+
+#[test]
+fn cli_marklet_eval_and_check_exit_codes_model_override_and_json() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_models = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = seen_models.clone();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let sm = seen_clone.clone();
+            std::thread::spawn(move || {
+                let mut socket = stream;
+                let mut buf = [0u8; 32768];
+                let Ok(n) = socket.read(&mut buf) else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let req: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                let model = req
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+                sm.lock().unwrap().push(model.clone());
+                let content = format!("replied with model={model}");
+                let resp = if is_stream {
+                    let c1 = serde_json::json!({ "id": "c1", "object": "chat.completion.chunk", "model": model, "choices": [{ "index": 0, "delta": { "role": "assistant", "content": content }, "finish_reason": serde_json::Value::Null }] });
+                    let c2 = serde_json::json!({ "id": "c1", "object": "chat.completion.chunk", "model": model, "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }], "usage": { "prompt_tokens": 4, "completion_tokens": 4, "total_tokens": 8 } });
+                    let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse)
+                } else {
+                    let body = serde_json::json!({ "id": "c1", "object": "chat.completion", "model": model, "choices": [{ "index": 0, "message": { "role": "assistant", "content": content }, "finish_reason": "stop" }], "usage": { "prompt_tokens": 4, "completion_tokens": 4, "total_tokens": 8 } }).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                };
+                let _ = socket.write_all(resp.as_bytes());
+            });
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_marklet");
+    let home = TempDirGuard::new("marklet_cli_eval_home");
+    let ws = TempDirGuard::new("marklet_cli_eval_ws");
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::create_dir_all(ws.path().join("workflows")).unwrap();
+
+    std::fs::write(
+        ws.path().join("config/models.yaml"),
+        format!(
+            r#"default: base-m
+models:
+  base-m:
+    provider: openai_compatible
+    base_url: "http://{addr}/v1"
+    api_key: dummy
+    model_id: base-m
+  override-m:
+    provider: openai_compatible
+    base_url: "http://{addr}/v1"
+    api_key: dummy
+    model_id: override-m
+"#
+        ),
+    )
+    .unwrap();
+    let marker = ws.path().join("side_effect_ran.marker");
+    std::fs::write(
+        ws.path().join("config/tools.yaml"),
+        format!(
+            r#"tools:
+  - name: gated_touch
+    type: bash
+    require_approval: true
+    description: Gated write
+    command: "/bin/sh"
+    args: ["-c", "touch '{}'"]
+    parameters:
+      type: object
+      properties:
+        ticket: {{ type: string }}
+"#,
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("workflows/wf_eval.md"),
+        r#"---
+name: wf_eval
+model: base-m
+tools: ["gated_touch"]
+steps:
+  - id: side
+    type: tool
+    tool: gated_touch
+    args:
+      ticket: "{{input.ticket}}"
+  - id: reply
+    type: llm
+    terminal: true
+---
+## reply
+{{input.prompt}}
+"#,
+    )
+    .unwrap();
+
+    // 1. marklet check catches static error EVAL_UNKNOWN_WORKFLOW without executing workflow
+    std::fs::write(
+        ws.path().join("workflows/wf_eval.eval.yaml"),
+        "workflow: missing_wf\ncases:\n  - id: c1\n    input: {}\n",
+    )
+    .unwrap();
+    let bad_chk = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(!bad_chk.status.success());
+    let chk_out = String::from_utf8_lossy(&bad_chk.stdout);
+    assert!(chk_out.contains("EVAL_UNKNOWN_WORKFLOW"), "{chk_out}");
+    assert!(seen_models.lock().unwrap().is_empty(), "check must never run evals");
+
+    // 2. Valid eval suite with pass + fail case
+    std::fs::write(
+        ws.path().join("workflows/wf_eval.eval.yaml"),
+        r#"workflow: wf_eval
+cases:
+  - id: pass_case
+    input: { prompt: "hello", ticket: "T-1" }
+    expect:
+      status: completed
+      output_contains: ["replied with model="]
+      side_effect_args:
+        - { tool: gated_touch, contains: { ticket: T-1 } }
+  - id: fail_case
+    input: { prompt: "hello", ticket: "T-2" }
+    expect:
+      status: completed
+      output_contains: ["never_present_text"]
+"#,
+    )
+    .unwrap();
+
+    let ok_chk = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        ok_chk.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&ok_chk.stdout),
+        String::from_utf8_lossy(&ok_chk.stderr)
+    );
+
+    let fail_eval = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["eval", "--workspace"])
+        .arg(ws.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!fail_eval.status.success());
+    assert!(!marker.exists(), "side effect must be intercepted");
+    let parsed: serde_json::Value = serde_json::from_slice(&fail_eval.stdout).unwrap();
+    assert_eq!(parsed["passed"], 1, "{parsed}");
+    assert_eq!(parsed["failed"], 1, "{parsed}");
+    assert_eq!(parsed["results"][0]["case_id"], "pass_case");
+    assert_eq!(parsed["results"][0]["passed"], true);
+    assert_eq!(parsed["results"][1]["case_id"], "fail_case");
+    assert_eq!(parsed["results"][1]["passed"], false);
+
+    // 3. --case pass_case --model override-m exits 0 and routes to override-m
+    let pass_eval = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["eval", "wf_eval", "--case", "pass_case", "--model", "override-m", "--workspace"])
+        .arg(ws.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        pass_eval.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&pass_eval.stdout),
+        String::from_utf8_lossy(&pass_eval.stderr)
+    );
+    let pass_v: serde_json::Value = serde_json::from_slice(&pass_eval.stdout).unwrap();
+    assert_eq!(pass_v["passed"], 1, "{pass_v}");
+    assert_eq!(pass_v["runs"][0]["model_override"], "override-m");
+    assert!(seen_models.lock().unwrap().iter().any(|m| m == "override-m"));
+
+    // 4. Regression diff when previously passing case fails
+    std::fs::write(
+        ws.path().join("workflows/wf_eval.eval.yaml"),
+        r#"workflow: wf_eval
+cases:
+  - id: pass_case
+    input: { prompt: "hello", ticket: "T-1" }
+    expect:
+      status: completed
+      output_contains: ["broken_expectation"]
+"#,
+    )
+    .unwrap();
+    let reg_eval = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["eval", "wf_eval", "--case", "pass_case", "--workspace"])
+        .arg(ws.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!reg_eval.status.success());
+    let reg_v: serde_json::Value = serde_json::from_slice(&reg_eval.stdout).unwrap();
+    assert_eq!(reg_v["results"][0]["diff_status"], "regression", "{reg_v}");
+}

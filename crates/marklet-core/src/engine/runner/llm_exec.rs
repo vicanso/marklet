@@ -12,8 +12,8 @@ use crate::registry::bash::truncate_chars;
 
 use super::super::events::{RunEvent, RunRecord, RunStatus, ToolCallTrace};
 use super::budget_and_input::{
-    check_workflow_token_budget, current_test_sandbox, is_cancelled, is_test_isolation_error,
-    resolve_step_llm_model, wait_cancelled, ExecuteRunParams,
+    check_workflow_token_budget, current_eval_sandbox, current_test_sandbox, is_cancelled,
+    is_test_isolation_error, resolve_step_llm_model, wait_cancelled, ExecuteRunParams,
 };
 use super::citations::{verify_step_citations, CITATION_SYSTEM_PROMPT};
 use super::control_and_state::{AttemptOutcome, AttemptResult};
@@ -82,9 +82,12 @@ pub(super) async fn execute_llm_attempt(
         }
     }
 
-    let Some(m_name) = model_name
+    let eval_override = current_eval_sandbox().and_then(|eb| eb.model_override.clone());
+    let Some(m_name) = eval_override
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| model_name.map(str::trim).filter(|s| !s.is_empty()))
         .or_else(|| {
             resolve_step_llm_model(step_def, &params.workflow, params.default_model.as_deref())
         })
@@ -211,7 +214,12 @@ pub(super) async fn execute_llm_attempt(
             step_cancelled = true;
             break;
         }
-        if let Some(budget) = &params.workflow.token_budget {
+        if let Some(eb) = current_eval_sandbox() {
+            if let Err(msg) = eb.check_token_cap() {
+                step_failed = Some(msg);
+                break;
+            }
+        } else if let Some(budget) = &params.workflow.token_budget {
             let sb_opt = current_test_sandbox();
             let budget_store = match &sb_opt {
                 Some(sb) if sb.allow_real_llm => sb.persistent_store.as_ref(),
@@ -287,7 +295,9 @@ pub(super) async fn execute_llm_attempt(
                 run.total_tokens.add(&resp.usage);
                 run_token_delta.add(&resp.usage);
                 if resp.usage.total_tokens > 0 {
-                    if let Some(sb) = current_test_sandbox() {
+                    if let Some(eb) = current_eval_sandbox() {
+                        eb.record_tokens(resp.usage.total_tokens);
+                    } else if let Some(sb) = current_test_sandbox() {
                         if sb.allow_real_llm {
                             let _ = sb
                                 .persistent_store
@@ -423,14 +433,26 @@ pub(super) async fn execute_llm_attempt(
             output_json: None,
         }
     } else if let Some(err) = step_failed {
-        AttemptOutcome::RetryableFailure {
-            error: err,
-            input_summary: Some(input_summary),
-            output_text: String::new(),
-            output_json: None,
-            branch_decision: None,
-            reasoning_text,
-            child_meta: None,
+        if err.starts_with("eval_token_cap_exceeded:") {
+            AttemptOutcome::FatalFailure {
+                error: err,
+                input_summary: Some(input_summary),
+                output_text: String::new(),
+                output_json: None,
+                branch_decision: None,
+                reasoning_text,
+                child_meta: None,
+            }
+        } else {
+            AttemptOutcome::RetryableFailure {
+                error: err,
+                input_summary: Some(input_summary),
+                output_text: String::new(),
+                output_json: None,
+                branch_decision: None,
+                reasoning_text,
+                child_meta: None,
+            }
         }
     } else {
         let parsed_json = serde_json::from_str::<Value>(&final_text).ok();

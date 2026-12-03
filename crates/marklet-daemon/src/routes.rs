@@ -1,5 +1,6 @@
 mod connections;
 mod conversations;
+mod evals_and_feedback;
 mod registry_and_secrets;
 mod runs_and_schedules;
 mod workspaces_and_workflows;
@@ -22,6 +23,11 @@ use connections::{
     upsert_connection_route, upsert_knowledge_doc_route,
 };
 use conversations::{delete_conversation_route, get_conversation_route};
+use evals_and_feedback::{
+    add_eval_case_route, dismiss_knowledge_gap_route, get_eval_results_route,
+    list_knowledge_gaps_route, list_workspace_evals_route, list_workspace_feedback_route,
+    run_workspace_eval_route, submit_feedback_route,
+};
 
 use registry_and_secrets::{
     clear_default_model_route, delete_mcp_route, delete_model_route, delete_secret,
@@ -85,6 +91,35 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route(
             "/api/v1/workspaces/{id}/runs/{trace_id}/save-test",
             post(save_run_as_test_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/evals",
+            get(list_workspace_evals_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/evals/{workflow}/run",
+            post(run_workspace_eval_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/evals/{workflow}/results",
+            get(get_eval_results_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/evals/{workflow}/cases",
+            post(add_eval_case_route),
+        )
+        .route("/api/v1/runs/{run_id}/feedback", post(submit_feedback_route))
+        .route(
+            "/api/v1/workspaces/{id}/feedback",
+            get(list_workspace_feedback_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/knowledge-gaps",
+            get(list_knowledge_gaps_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/knowledge-gaps/dismiss",
+            post(dismiss_knowledge_gap_route),
         )
         .route(
             "/api/v1/workspaces/{id}/tools",

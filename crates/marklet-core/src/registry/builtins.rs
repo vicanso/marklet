@@ -1,23 +1,29 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 use rquickjs::{Context, Runtime};
 use serde_json::{json, Value};
 
+use crate::config::actors::Actor;
 use crate::config::secrets::SecretRedactor;
 use crate::config::workspace::{resolve_zoned_now, WorkspaceConfig};
 use crate::registry::bash::{validate_tool_args, ToolExecOutcome};
 use crate::registry::builtins_table::exec_builtin_render_table;
 use crate::registry::builtins_time::compute_time_range;
-use crate::registry::connections::{current_run_time, emit_source, SourceRecord};
+use crate::registry::connections::{
+    current_run_state, current_run_store, current_run_time, emit_source, SourceRecord,
+};
 use crate::registry::ts_http::{
     execute_sandbox_http_request, SandboxHttpError, SandboxHttpRequest,
 };
+use crate::store::turso::TursoStore;
 
 pub const BUILTIN_NOW: &str = "builtin.now";
 pub const BUILTIN_CALC: &str = "builtin.calc";
 pub const BUILTIN_WEB_FETCH: &str = "builtin.web_fetch";
 pub const BUILTIN_RENDER_TABLE: &str = "builtin.render_table";
+pub const BUILTIN_FEEDBACK: &str = "builtin.feedback";
 
 const CALC_TIMEOUT_MS: u64 = 1_000;
 const CALC_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -110,6 +116,32 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
             timeout_ms: 5_000,
             max_output_chars: 131_072,
         },
+        BuiltinToolDef {
+            name: BUILTIN_FEEDBACK,
+            description: "Record structured thumbs-up or thumbs-down user feedback for a run (defaults to the previous turn in an active conversation)",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "Optional target run ID. When omitted, resolves to conversation.last.run_id."
+                    },
+                    "rating": {
+                        "type": "string",
+                        "enum": ["up", "down"],
+                        "description": "Feedback rating (`up` or `down`)."
+                    },
+                    "correction": {
+                        "type": "string",
+                        "description": "Optional correction or explanation text."
+                    }
+                },
+                "required": ["rating"],
+                "additionalProperties": false
+            }),
+            timeout_ms: 5_000,
+            max_output_chars: 16_384,
+        },
     ]
 }
 
@@ -121,6 +153,30 @@ pub async fn execute_builtin_tool(
     workspace_allowed_hosts: &[String],
     redactor: &SecretRedactor,
 ) -> ToolExecOutcome {
+    execute_builtin_tool_with_store(
+        name,
+        parameters_schema,
+        args,
+        ws_config,
+        workspace_allowed_hosts,
+        redactor,
+        None,
+        "",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_builtin_tool_with_store(
+    name: &str,
+    parameters_schema: &Value,
+    args: &Value,
+    ws_config: &WorkspaceConfig,
+    workspace_allowed_hosts: &[String],
+    redactor: &SecretRedactor,
+    store: Option<Arc<TursoStore>>,
+    fallback_workspace_id: &str,
+) -> ToolExecOutcome {
     if let Err(err) = validate_tool_args(parameters_schema, args) {
         return ToolExecOutcome::ValidationError(err);
     }
@@ -131,6 +187,15 @@ pub async fn execute_builtin_tool(
             exec_builtin_web_fetch(args, workspace_allowed_hosts, redactor).await
         }
         BUILTIN_RENDER_TABLE => exec_builtin_render_table(args),
+        BUILTIN_FEEDBACK => {
+            Box::pin(exec_builtin_feedback(
+                args,
+                store,
+                fallback_workspace_id,
+                redactor,
+            ))
+            .await
+        }
         _ => ToolExecOutcome::Error(format!("unknown builtin tool `{name}`")),
     }
 }
@@ -407,4 +472,107 @@ async fn exec_builtin_web_fetch(
         "source_id": source_id,
     });
     ToolExecOutcome::Success(payload.to_string())
+}
+
+async fn exec_builtin_feedback(
+    args: &Value,
+    store_opt: Option<Arc<TursoStore>>,
+    fallback_workspace_id: &str,
+    redactor: &SecretRedactor,
+) -> ToolExecOutcome {
+    let rating = args
+        .get("rating")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if rating != "up" && rating != "down" {
+        return ToolExecOutcome::ValidationError(format!(
+            "rating must be `up` or `down`, got `{rating}`"
+        ));
+    }
+    let correction = args
+        .get("correction")
+        .and_then(|v| v.as_str())
+        .map(|s| redactor.redact_str(s.trim()))
+        .filter(|s| !s.is_empty());
+
+    let run_state = current_run_state();
+    let target_run_id = match args
+        .get("run_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit) => explicit.to_string(),
+        None => match run_state
+            .as_ref()
+            .and_then(|s| s.conversation.as_ref())
+            .and_then(|c| c.last_turn())
+            .map(|t| t.run_id.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(rid) => rid,
+            None => {
+                return ToolExecOutcome::Error(
+                    "feedback_run_unknown: run_id omitted without an active conversation turn"
+                        .to_string(),
+                );
+            }
+        },
+    };
+
+    let Some(store) = current_run_store().or(store_opt) else {
+        return ToolExecOutcome::Error(
+            "feedback_store_unavailable: active store is unavailable for builtin.feedback"
+                .to_string(),
+        );
+    };
+
+    let run_record_ws = match store.get_run_detail(&target_run_id).await {
+        Ok(Some(detail)) => Some(detail.run.workspace_id),
+        Ok(None) => None,
+        Err(e) => return ToolExecOutcome::Error(format!("feedback_lookup_failed: {e}")),
+    };
+
+    let workspace_id = run_record_ws
+        .or_else(|| {
+            run_state
+                .as_ref()
+                .map(|s| s.workspace_id.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| fallback_workspace_id.to_string());
+    if workspace_id.trim().is_empty() {
+        return ToolExecOutcome::Error(
+            "feedback_run_unknown: unable to determine workspace for target run".to_string(),
+        );
+    }
+
+    let actor = run_state
+        .as_ref()
+        .and_then(|s| s.actor.clone())
+        .unwrap_or_else(Actor::local);
+
+    match store
+        .insert_feedback(
+            &workspace_id,
+            &target_run_id,
+            rating,
+            correction.as_deref(),
+            &actor,
+            "tool",
+        )
+        .await
+    {
+        Ok(rec) => ToolExecOutcome::Success(
+            json!({
+                "feedback_id": rec.id,
+                "run_id": rec.run_id,
+                "rating": rec.rating,
+                "created_at": rec.created_at,
+            })
+            .to_string(),
+        ),
+        Err(e) => ToolExecOutcome::Error(format!("feedback_save_failed: {e}")),
+    }
 }

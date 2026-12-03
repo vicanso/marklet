@@ -12,7 +12,7 @@ use crate::config::workflow::{StepDefinition, StepType};
 use crate::llm::TokenUsage;
 
 use super::super::events::{BranchDecision, CitationRecord, RunRecord, RunStatus, ToolCallTrace};
-use super::budget_and_input::{is_cancelled, ExecuteRunParams};
+use super::budget_and_input::{current_eval_sandbox, is_cancelled, ExecuteRunParams};
 use super::control_and_state::{
     eval_optional_checkpoint, eval_set_state_entries, resolve_foreach_items, step_type_label,
     AttemptOutcome,
@@ -110,11 +110,12 @@ async fn execute_foreach_item(
     };
 
     if let Some(ref key) = ck {
-        if params
-            .store
-            .has_checkpoint(&params.workspace.id, &run_seed.workflow_name, key)
-            .await
-            .unwrap_or(false)
+        if current_eval_sandbox().is_none()
+            && params
+                .store
+                .has_checkpoint(&params.workspace.id, &run_seed.workflow_name, key)
+                .await
+                .unwrap_or(false)
         {
             return ForeachItemOutcome {
                 result_json: serde_json::json!({
@@ -164,7 +165,9 @@ async fn execute_foreach_item(
             child_meta: item_child_meta,
             ..
         } => {
-            if let Some(ref key) = ck {
+            if let Some(ref key) = ck
+                && current_eval_sandbox().is_none()
+            {
                 let commit_trace = item_child_meta
                     .as_ref()
                     .map(|(_, t)| t.as_str())
@@ -519,11 +522,12 @@ pub(super) async fn execute_action_step_core(
                 step_level_failure = Some(e);
             }
             Ok(Some(ck))
-                if params
-                    .store
-                    .has_checkpoint(&params.workspace.id, &run_seed.workflow_name, &ck)
-                    .await
-                    .unwrap_or(false) =>
+                if current_eval_sandbox().is_none()
+                    && params
+                        .store
+                        .has_checkpoint(&params.workspace.id, &run_seed.workflow_name, &ck)
+                        .await
+                        .unwrap_or(false) =>
             {
                 let skip_val = serde_json::json!({
                     "skipped": true,
@@ -639,7 +643,9 @@ pub(super) async fn execute_action_step_core(
                         reasoning_text = rt;
                         child_meta = cm.clone();
 
-                        if let Some(ref key) = ck {
+                        if let Some(ref key) = ck
+                            && current_eval_sandbox().is_none()
+                        {
                             let commit_trace = cm
                                 .as_ref()
                                 .map(|(_, t)| t.as_str())

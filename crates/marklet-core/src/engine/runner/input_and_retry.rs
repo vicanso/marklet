@@ -13,11 +13,59 @@ use crate::testing::TestMockOutcome;
 use super::super::approval::HumanInputOutcome;
 use super::super::events::{CitationRecord, RunRecord, RunStatus, ToolCallTrace};
 use super::budget_and_input::{
-    current_test_sandbox, is_cancelled, wait_cancelled, ExecuteRunParams,
+    current_eval_sandbox, current_test_sandbox, is_cancelled, wait_cancelled, ExecuteRunParams,
 };
 use super::control_and_state::AttemptOutcome;
 use super::llm_exec::execute_llm_attempt;
 use super::tool_and_subworkflow::{execute_tool_attempt, execute_workflow_attempt};
+
+fn validate_sandbox_input_value(
+    form_schema: &serde_json::Value,
+    val: serde_json::Value,
+    summary: &str,
+    redactor: &crate::config::secrets::SecretRedactor,
+) -> AttemptOutcome {
+    match jsonschema::validator_for(form_schema) {
+        Err(e) => AttemptOutcome::FatalFailure {
+            error: format!("invalid form_schema: {e}"),
+            input_summary: Some(summary.to_string()),
+            output_text: String::new(),
+            output_json: None,
+            branch_decision: None,
+            reasoning_text: None,
+            child_meta: None,
+        },
+        Ok(validator) => {
+            let errs: Vec<String> = validator
+                .iter_errors(&val)
+                .map(|e| format!("{} ({})", e, e.instance_path))
+                .collect();
+            if !errs.is_empty() {
+                AttemptOutcome::FatalFailure {
+                    error: format!("human_input form_schema violation: {}", errs.join("; ")),
+                    input_summary: Some(summary.to_string()),
+                    output_text: String::new(),
+                    output_json: None,
+                    branch_decision: None,
+                    reasoning_text: None,
+                    child_meta: None,
+                }
+            } else {
+                let json_str =
+                    redactor.redact_str(&serde_json::to_string(&val).unwrap_or_default());
+                AttemptOutcome::Completed {
+                    output_text: json_str,
+                    output_json: Some(val.clone()),
+                    ctx_parsed: Some(val),
+                    input_summary: Some(summary.to_string()),
+                    branch_decision: None,
+                    reasoning_text: None,
+                    child_meta: None,
+                }
+            }
+        }
+    }
+}
 
 async fn execute_input_step(
     params: &ExecuteRunParams,
@@ -124,51 +172,26 @@ async fn execute_input_step(
                 child_meta: None,
             },
             Some(TestMockOutcome::Output(val)) => {
-                match jsonschema::validator_for(&form_schema) {
-                    Err(e) => AttemptOutcome::FatalFailure {
-                        error: format!("invalid form_schema: {e}"),
-                        input_summary: Some(summary),
-                        output_text: String::new(),
-                        output_json: None,
-                        branch_decision: None,
-                        reasoning_text: None,
-                        child_meta: None,
-                    },
-                    Ok(validator) => {
-                        let errs: Vec<String> = validator
-                            .iter_errors(&val)
-                            .map(|e| format!("{} ({})", e, e.instance_path))
-                            .collect();
-                        if !errs.is_empty() {
-                            AttemptOutcome::FatalFailure {
-                                error: format!(
-                                    "human_input form_schema violation: {}",
-                                    errs.join("; ")
-                                ),
-                                input_summary: Some(summary),
-                                output_text: String::new(),
-                                output_json: None,
-                                branch_decision: None,
-                                reasoning_text: None,
-                                child_meta: None,
-                            }
-                        } else {
-                            let json_str = params
-                                .redactor
-                                .redact_str(&serde_json::to_string(&val).unwrap_or_default());
-                            AttemptOutcome::Completed {
-                                output_text: json_str,
-                                output_json: Some(val.clone()),
-                                ctx_parsed: Some(val),
-                                input_summary: Some(summary),
-                                branch_decision: None,
-                                reasoning_text: None,
-                                child_meta: None,
-                            }
-                        }
-                    }
-                }
+                validate_sandbox_input_value(&form_schema, val, &summary, &params.redactor)
             }
+        };
+    }
+
+    if let Some(eb) = current_eval_sandbox() {
+        return match eb.get_input(&params.workflow.name, params.depth, &step_def.id) {
+            None => AttemptOutcome::FatalFailure {
+                error: format!(
+                    "eval_input_required: human input step `{}` is missing from case.inputs",
+                    step_def.id
+                ),
+                input_summary: Some(summary),
+                output_text: String::new(),
+                output_json: None,
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+            },
+            Some(val) => validate_sandbox_input_value(&form_schema, val, &summary, &params.redactor),
         };
     }
 

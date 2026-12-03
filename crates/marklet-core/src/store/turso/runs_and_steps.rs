@@ -347,6 +347,8 @@ impl TursoStore {
                     .to_string(),
             );
         }
+        clauses.push("COALESCE(origin_json, '') NOT LIKE '%\"kind\":\"eval\"%'".to_string());
+        clauses.push("LOWER(source) != 'eval'".to_string());
 
         let where_sql = if clauses.is_empty() {
             String::new()
@@ -372,6 +374,9 @@ impl TursoStore {
             .filter(|s| !s.is_empty());
         let mut out = Vec::new();
         for run in rows {
+            if run.origin.is_eval() {
+                continue;
+            }
             if let Some(q) = &q_lower {
                 let hay = format!(
                     "{} {} {} {} {} {}",

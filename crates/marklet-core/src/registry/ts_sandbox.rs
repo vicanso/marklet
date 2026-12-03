@@ -90,6 +90,7 @@ pub(super) async fn execute_ts_sandbox(
         redactor: redactor.clone(),
         store: exec_ctx.store,
         test_sandbox: exec_ctx.test_sandbox,
+        eval_sandbox: exec_ctx.eval_sandbox,
         run_state: exec_ctx.run_state,
         call_sources: exec_ctx.call_sources,
         connection_calls: Some(conn_calls_handle.clone()),

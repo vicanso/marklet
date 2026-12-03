@@ -35,15 +35,16 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 
 use crate::config::connections::{
-    load_connections_yaml, ConnectionKind, ConnectionsYamlFile,
+    load_connections_yaml, ConnectionAccess, ConnectionKind, ConnectionsYamlFile,
 };
 use crate::config::models::{load_models_for_workspace, ModelConfig};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
+use crate::config::sql_check::{validate_sql_ast, SqlAstError};
 use crate::config::tools::{ToolsYamlFile, TsRuntime};
 use crate::config::workspace::{load_workspace_config, WorkspaceConfig};
 
 use self::bash::{execute_bash_tool, validate_tool_args, ToolExecOutcome};
-use self::builtins::execute_builtin_tool;
+use self::builtins::execute_builtin_tool_with_store;
 use self::catalog::{build_registered_map, RegisteredTool, ToolHandler};
 use self::connections::{
     current_run_state, current_step_exec_meta, test_connection_with_models, ConnectionCallRecord,
@@ -52,7 +53,7 @@ use self::connections::{
 use self::http::execute_http_tool;
 use self::mcp::{McpPool, McpServerStatus};
 use self::ts::{execute_ts_tool_with_context, TsExecContext};
-use crate::engine::runner::current_test_sandbox;
+use crate::engine::runner::{current_eval_sandbox, current_test_sandbox};
 use crate::store::starter::default_marklet_home;
 use crate::store::turso::TursoStore;
 
@@ -148,11 +149,7 @@ impl ToolRegistry {
             .unwrap_or_else(default_marklet_home)
     }
 
-    async fn effective_workspace_id(&self, ws: &Path) -> String {
-        let existing = self.workspace_id.read().await.clone();
-        if !existing.trim().is_empty() {
-            return existing;
-        }
+    pub fn deterministic_workspace_id(ws: &Path) -> String {
         use sha2::{Digest, Sha256};
         let canon = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
         let digest = Sha256::digest(canon.to_string_lossy().as_bytes());
@@ -160,6 +157,14 @@ impl ToolRegistry {
             "ws_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
             digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
         )
+    }
+
+    async fn effective_workspace_id(&self, ws: &Path) -> String {
+        let existing = self.workspace_id.read().await.clone();
+        if !existing.trim().is_empty() {
+            return existing;
+        }
+        Self::deterministic_workspace_id(ws)
     }
 
     async fn effective_models(&self, ws: &Path) -> BTreeMap<String, ModelConfig> {
@@ -272,6 +277,71 @@ impl ToolRegistry {
             .filter(|t| t.info.require_approval)
             .map(|t| t.info.name.clone())
             .collect()
+    }
+
+    pub async fn is_side_effect_tool_call(&self, name: &str, args: &Value) -> bool {
+        let reg = {
+            let guard = self.tools.read().await;
+            guard.get(name).cloned()
+        };
+        let Some(tool) = reg else {
+            return false;
+        };
+        if tool.info.require_approval {
+            return true;
+        }
+        match &tool.handler {
+            ToolHandler::Builtin { .. } => false,
+            ToolHandler::Http(cfg) => {
+                cfg.connection.is_some()
+                    && !is_read_only_http_method(cfg.method.as_deref().unwrap_or("GET"))
+            }
+            ToolHandler::Sql(cfg) => {
+                let Some(cname) = cfg.connection.as_deref() else {
+                    return false;
+                };
+                let conn = {
+                    let guard = self.connections.read().await;
+                    guard.connections.iter().find(|c| c.name == cname).cloned()
+                };
+                let Some(conn) = conn else {
+                    return false;
+                };
+                conn.access == ConnectionAccess::ReadWrite
+                    && conn.driver.is_some_and(|driver| {
+                        cfg.query.as_deref().is_some_and(|q| {
+                            matches!(
+                                validate_sql_ast(q, driver, false),
+                                Err(SqlAstError::WriteOnReadConnection(_))
+                            )
+                        })
+                    })
+            }
+            ToolHandler::ConnectionDerived(derived) => match derived.op {
+                ConnectionToolOp::HttpRequest => {
+                    let method = args.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+                    !is_read_only_http_method(method)
+                }
+                ConnectionToolOp::FilesWrite
+                | ConnectionToolOp::KnowledgeUpsert
+                | ConnectionToolOp::KnowledgeDelete => {
+                    derived.connection.access == ConnectionAccess::ReadWrite
+                }
+                ConnectionToolOp::SqlQuery => {
+                    derived.connection.access == ConnectionAccess::ReadWrite
+                        && derived.connection.driver.is_some_and(|driver| {
+                            args.get("sql").and_then(|v| v.as_str()).is_some_and(|sql| {
+                                matches!(
+                                    validate_sql_ast(sql, driver, false),
+                                    Err(SqlAstError::WriteOnReadConnection(_))
+                                )
+                            })
+                        })
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     pub async fn get_tool_info(&self, name: &str) -> Option<UnifiedToolInfo> {
@@ -477,7 +547,7 @@ impl ToolRegistry {
                                     .find(|c| c.name == conn_name)
                                     .cloned()
                             };
-                            connections::sql::execute_sql_tool(
+                            let (out, meta) = connections::sql::execute_sql_tool_detailed(
                                 &cfg,
                                 conn.as_ref(),
                                 args,
@@ -485,7 +555,11 @@ impl ToolRegistry {
                                 resolver,
                                 redactor,
                             )
-                            .await
+                            .await;
+                            if let Ok(mut g) = sql_trace_capture.lock() {
+                                *g = meta;
+                            }
+                            out
                         }
                         ToolHandler::ConnectionDerived(derived) => match derived.op {
                             ConnectionToolOp::HttpRequest => {
@@ -560,13 +634,17 @@ impl ToolRegistry {
                         } => {
                             let ws_cfg = self.workspace_config.read().await.clone();
                             let ws_allowed = self.sandbox_allowed_hosts.read().await.clone();
-                            execute_builtin_tool(
+                            let store = self.store.read().await.clone();
+                            let ws_id = self.effective_workspace_id(&ws).await;
+                            execute_builtin_tool_with_store(
                                 bname,
                                 &parameters,
                                 args,
                                 &ws_cfg,
                                 &ws_allowed,
                                 redactor,
+                                store,
+                                &ws_id,
                             )
                             .await
                         }
@@ -604,6 +682,7 @@ impl ToolRegistry {
                                     connections: conn_map,
                                     store,
                                     test_sandbox: current_test_sandbox(),
+                                    eval_sandbox: current_eval_sandbox(),
                                     run_state: current_run_state(),
                                     step_meta,
                                     call_sources: Some(sources_ref),
@@ -647,4 +726,11 @@ impl ToolRegistry {
             sql_trace,
         }
     }
+}
+
+pub(crate) fn is_read_only_http_method(method: &str) -> bool {
+    matches!(
+        method.trim().to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS"
+    )
 }

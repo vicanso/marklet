@@ -100,7 +100,7 @@ pub struct ToolCallTrace {
     pub row_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_preview: Option<Value>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retrieval_empty: Option<bool>,
 }
 
@@ -208,6 +208,10 @@ impl Default for RunOrigin {
 }
 
 impl RunOrigin {
+    pub fn is_eval(&self) -> bool {
+        self.kind == "eval"
+    }
+
     pub fn from_source(source: &str) -> Self {
         let s = source.trim().to_ascii_lowercase();
         let kind = if s == "schedule" || s.starts_with("schedule") {

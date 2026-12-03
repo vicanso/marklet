@@ -1,5 +1,7 @@
 mod approvals_and_stats;
 pub mod conversations;
+pub mod evals_and_feedback;
+pub mod knowledge_gaps;
 mod rows;
 mod runs_and_steps;
 pub mod tool_kv;
@@ -18,6 +20,11 @@ use crate::engine::events::RunStatus;
 use crate::llm::TokenUsage;
 
 pub use conversations::ConversationTurnRecord;
+pub use evals_and_feedback::{
+    EvalCaseDiffStatus, EvalCaseResultRecord, EvalDiffSummary, EvalRunRecord, EvalRunWithCases,
+    FeedbackRecord,
+};
+pub use knowledge_gaps::{KnowledgeGapGroup, KnowledgeGapRunRef, KnowledgeGapSignals};
 use rows::ensure_column;
 
 const SCHEMA_SQL: &str = "
@@ -150,6 +157,62 @@ CREATE TABLE IF NOT EXISTS conversation_turns (
 );
 CREATE INDEX IF NOT EXISTS idx_conv_turns_scope
     ON conversation_turns(workspace_id, workflow, conversation_key, turn_index);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    workflow TEXT NOT NULL,
+    model_override TEXT,
+    judge_model TEXT,
+    passed INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    total_cases INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_eval_runs_scope
+    ON eval_runs(workspace_id, workflow, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS eval_case_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    eval_run_id TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    passed INTEGER NOT NULL DEFAULT 0,
+    trace_id TEXT,
+    diff_status TEXT NOT NULL,
+    failures_json TEXT NOT NULL,
+    assertions_json TEXT NOT NULL,
+    intercepted_calls_json TEXT NOT NULL,
+    judge_json TEXT,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_eval_cases_run
+    ON eval_case_results(eval_run_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS feedback (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    rating TEXT NOT NULL,
+    correction TEXT,
+    actor_json TEXT NOT NULL,
+    source TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_ws_created
+    ON feedback(workspace_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_feedback_run
+    ON feedback(run_id);
+
+CREATE TABLE IF NOT EXISTS gap_dismissals (
+    workspace_id TEXT NOT NULL,
+    group_key TEXT NOT NULL,
+    dismissed_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, group_key)
+);
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

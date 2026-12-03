@@ -5,13 +5,13 @@ use serde_json::Value as JsonValue;
 use turso::{params, Value};
 
 use crate::engine::events::{
-    ApprovalRequestRecord, ApprovalStatus, RunRecord, RunStatus, SessionSummary,
+    ApprovalRequestRecord, ApprovalStatus, RunOrigin, RunRecord, RunStatus, SessionSummary,
 };
 use crate::llm::TokenUsage;
 
 use super::rows::{
-    preview_input, query_all, query_optional, row_i64, row_str, row_to_approval, row_to_run,
-    row_to_step, APPROVAL_SELECT_COLS, RUN_SELECT_COLS, STEP_SELECT_COLS,
+    preview_input, query_all, query_optional, row_i64, row_opt_str, row_str, row_to_approval,
+    row_to_run, row_to_step, APPROVAL_SELECT_COLS, RUN_SELECT_COLS, STEP_SELECT_COLS,
 };
 use super::{
     ActiveRunSummary, DailyStatsPoint, RawModelStats, RawStatsAggregate, TursoStore,
@@ -251,6 +251,9 @@ impl TursoStore {
         let now = Utc::now();
         let mut out = Vec::new();
         for run in runs {
+            if run.origin.is_eval() {
+                continue;
+            }
             if let Some(ws) = workspace_id {
                 if !ws.is_empty() && ws != "all" && run.workspace_id != ws {
                     continue;
@@ -305,6 +308,9 @@ impl TursoStore {
             BTreeMap::new();
 
         for run in runs {
+            if run.origin.is_eval() {
+                continue;
+            }
             if let Some(ws) = workspace_id {
                 if !ws.is_empty() && ws != "all" && run.workspace_id != ws {
                     continue;
@@ -472,7 +478,7 @@ impl TursoStore {
         let conn = self.conn.lock().await;
         query_optional(
             &conn,
-            "SELECT trace_id, started_at, status FROM runs WHERE workspace_id = ?1 AND workflow_name = ?2 ORDER BY started_at DESC LIMIT 1",
+            "SELECT trace_id, started_at, status FROM runs WHERE workspace_id = ?1 AND workflow_name = ?2 AND COALESCE(origin_json, '') NOT LIKE '%\"kind\":\"eval\"%' AND LOWER(source) != 'eval' ORDER BY started_at DESC LIMIT 1",
             params![workspace_id, workflow_name],
             |row| {
                 let trace_id = row_str(row, 0)?;
@@ -555,19 +561,34 @@ impl TursoStore {
         let conn = self.conn.lock().await;
         let rows = query_all(
             &conn,
-            "SELECT r.trace_id, MAX(r.total_tokens, COALESCE((SELECT SUM(s.total_tokens) FROM run_steps s WHERE s.trace_id = r.trace_id), 0)) AS effective_tokens, r.started_at
+            "SELECT r.trace_id, MAX(r.total_tokens, COALESCE((SELECT SUM(s.total_tokens) FROM run_steps s WHERE s.trace_id = r.trace_id), 0)) AS effective_tokens, r.started_at, r.origin_json, r.source
              FROM runs r
              WHERE r.workspace_id = ?1 AND r.workflow_name = ?2
              ORDER BY r.started_at DESC",
             params![workspace_id, workflow_name],
-            |row| Ok((row_str(row, 0)?, row_i64(row, 1)?, row_str(row, 2)?)),
+            |row| {
+                Ok((
+                    row_str(row, 0)?,
+                    row_i64(row, 1)?,
+                    row_str(row, 2)?,
+                    row_opt_str(row, 3)?,
+                    row_str(row, 4)?,
+                ))
+            },
         )
         .await?;
 
         let mut total = 0u64;
         let mut oldest_dt: Option<DateTime<Utc>> = None;
-        for (trace_id, effective_tokens, started_at) in rows {
+        for (trace_id, effective_tokens, started_at, origin_json, source) in rows {
             if exclude_trace_id == Some(trace_id.as_str()) {
+                continue;
+            }
+            let origin = origin_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<RunOrigin>(s).ok())
+                .unwrap_or_else(|| RunOrigin::from_source(&source));
+            if origin.is_eval() || source.eq_ignore_ascii_case("eval") {
                 continue;
             }
             if let Ok(started_dt) =

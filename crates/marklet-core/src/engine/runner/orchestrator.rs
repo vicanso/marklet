@@ -18,8 +18,8 @@ use super::super::conversation::{
 use super::super::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
 use super::action_dispatch::execute_action_step_core;
 use super::budget_and_input::{
-    apply_input_defaults, check_workflow_token_budget, current_test_sandbox, is_cancelled,
-    resolve_step_llm_model, validate_run_input, ExecuteRunParams,
+    apply_input_defaults, check_workflow_token_budget, current_eval_sandbox, current_test_sandbox,
+    is_cancelled, resolve_step_llm_model, validate_run_input, ExecuteRunParams,
 };
 use super::control_and_state::{
     apply_action_outcome_to_record, build_initial_step_record, execute_control_step,
@@ -51,7 +51,15 @@ pub async fn execute_workflow_run_with_ticket(
     validate_run_input(&params.workflow, &resolved_input)?;
 
     let ws_path = Path::new(&params.workspace.path);
-    let effective_origin = origin.unwrap_or_else(|| RunOrigin::from_source(&params.source));
+    let eb_opt = current_eval_sandbox();
+    let effective_origin = if eb_opt.is_some() {
+        RunOrigin {
+            kind: "eval".to_string(),
+            trigger_id: origin.and_then(|o| o.trigger_id),
+        }
+    } else {
+        origin.unwrap_or_else(|| RunOrigin::from_source(&params.source))
+    };
     let actors_file = crate::config::actors::load_actors_yaml(ws_path)?;
     let base_actor = params.actor.clone().unwrap_or_else(|| {
         crate::config::actors::Actor::default_for_origin(
@@ -94,8 +102,9 @@ pub async fn execute_workflow_run_with_ticket(
     };
 
     let sb_opt = current_test_sandbox();
-    let ticket_bundle = match (&conv_scope, &sb_opt) {
-        (ConvScope::Own { key, .. }, None) => match queued_ticket {
+    let in_sandbox = sb_opt.is_some() || eb_opt.is_some();
+    let ticket_bundle = match (&conv_scope, in_sandbox) {
+        (ConvScope::Own { key, .. }, false) => match queued_ticket {
             Some(qt) => Some(qt),
             None => {
                 let ticket = params.store.conversation_coordinator().try_enqueue(
@@ -236,6 +245,13 @@ pub async fn execute_workflow_run_with_ticket(
                     policy.max_turns,
                     policy.max_chars,
                 ))
+            } else if let Some(eb) = &eb_opt {
+                Some(eb.load_conversation(
+                    &params.workflow.name,
+                    key,
+                    policy.max_turns,
+                    policy.max_chars,
+                ))
             } else {
                 let rows = params
                     .store
@@ -325,8 +341,12 @@ pub async fn execute_workflow_run_with_ticket(
     state.actor = Some(resolved_actor);
     state.conversation = active_conversation;
     state.test_mode = state.test_mode || current_test_sandbox().is_some();
-    crate::registry::connections::ACTIVE_RUN_STATE
-        .scope(state, run_future)
+    let run_store = params.store.clone();
+    crate::registry::connections::ACTIVE_RUN_STORE
+        .scope(
+            run_store,
+            crate::registry::connections::ACTIVE_RUN_STATE.scope(state, run_future),
+        )
         .await
 }
 
@@ -356,26 +376,31 @@ async fn execute_workflow_steps_loop(
         run_error = Some(msg);
     }
 
-    if run_error.is_none()
-        && let Some(budget) = &params.workflow.token_budget
-    {
-        let sb_opt = current_test_sandbox();
-        let budget_store = match &sb_opt {
-            Some(sb) if sb.allow_real_llm => sb.persistent_store.as_ref(),
-            _ => params.store.as_ref(),
-        };
-        if let Err(msg) = check_workflow_token_budget(
-            budget_store,
-            &run.workspace_id,
-            &run.workflow_name,
-            budget,
-            Some(&run.trace_id),
-            run.total_tokens.total_tokens,
-        )
-        .await
-        {
-            terminal_status = RunStatus::Failed;
-            run_error = Some(msg);
+    if run_error.is_none() {
+        if let Some(eb) = current_eval_sandbox() {
+            if let Err(msg) = eb.check_token_cap() {
+                terminal_status = RunStatus::Failed;
+                run_error = Some(msg);
+            }
+        } else if let Some(budget) = &params.workflow.token_budget {
+            let sb_opt = current_test_sandbox();
+            let budget_store = match &sb_opt {
+                Some(sb) if sb.allow_real_llm => sb.persistent_store.as_ref(),
+                _ => params.store.as_ref(),
+            };
+            if let Err(msg) = check_workflow_token_budget(
+                budget_store,
+                &run.workspace_id,
+                &run.workflow_name,
+                budget,
+                Some(&run.trace_id),
+                run.total_tokens.total_tokens,
+            )
+            .await
+            {
+                terminal_status = RunStatus::Failed;
+                run_error = Some(msg);
+            }
         }
     }
 
@@ -452,8 +477,16 @@ async fn execute_workflow_steps_loop(
 
         let step_timer = Instant::now();
         let model_name = if step_def.step_type == StepType::Llm {
-            resolve_step_llm_model(step_def, &params.workflow, params.default_model.as_deref())
-                .map(str::to_string)
+            current_eval_sandbox()
+                .and_then(|eb| eb.model_override.clone())
+                .or_else(|| {
+                    resolve_step_llm_model(
+                        step_def,
+                        &params.workflow,
+                        params.default_model.as_deref(),
+                    )
+                    .map(str::to_string)
+                })
         } else {
             None
         };
@@ -690,6 +723,17 @@ async fn execute_workflow_steps_loop(
                     &created_at,
                     policy.max_turns,
                     params.depth == 0,
+                );
+            } else if let Some(eb) = current_eval_sandbox() {
+                eb.append_conversation_turn(
+                    &params.workflow.name,
+                    key,
+                    &run.trace_id,
+                    &run.actor.id,
+                    &run.input_json,
+                    &turn_output,
+                    &created_at,
+                    policy.max_turns,
                 );
             } else {
                 params

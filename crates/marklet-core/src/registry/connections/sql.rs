@@ -9,6 +9,7 @@ use crate::config::sql_check::{scan_and_rewrite_sql, validate_sql_ast, SqlAstErr
 use crate::config::tools::ToolConfig;
 use crate::registry::bash::{validate_tool_args, ToolExecOutcome};
 
+use super::sql_adhoc::SqlCallTraceMeta;
 use super::sql_drivers::run_driver_query;
 use super::{emit_source, redact_json_strings, resolve_connection_secret_str, SourceRecord};
 
@@ -126,36 +127,61 @@ pub async fn execute_sql_tool(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> ToolExecOutcome {
+    execute_sql_tool_detailed(config, conn_opt, args, workspace_dir, resolver, redactor)
+        .await
+        .0
+}
+
+pub async fn execute_sql_tool_detailed(
+    config: &ToolConfig,
+    conn_opt: Option<&ConnectionConfig>,
+    args: &Value,
+    workspace_dir: &Path,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> (ToolExecOutcome, Option<SqlCallTraceMeta>) {
     let effective_params = config.effective_parameters();
     if let Err(err) = validate_tool_args(&effective_params, args) {
-        return ToolExecOutcome::ValidationError(err);
+        return (ToolExecOutcome::ValidationError(err), None);
     }
     let Some(conn) = conn_opt else {
         let cname = config.connection.as_deref().unwrap_or("<missing>");
-        return ToolExecOutcome::Error(format!(
-            "unknown_connection: SQL tool `{}` references unknown connection '{cname}'",
-            config.name
-        ));
+        return (
+            ToolExecOutcome::Error(format!(
+                "unknown_connection: SQL tool `{}` references unknown connection '{cname}'",
+                config.name
+            )),
+            None,
+        );
     };
     if conn.kind != ConnectionKind::Sql {
-        return ToolExecOutcome::Error(format!(
-            "connection_kind_mismatch: SQL tool `{}` requires sql connection, got '{}'",
-            config.name,
-            conn.kind.as_str()
-        ));
+        return (
+            ToolExecOutcome::Error(format!(
+                "connection_kind_mismatch: SQL tool `{}` requires sql connection, got '{}'",
+                config.name,
+                conn.kind.as_str()
+            )),
+            None,
+        );
     }
     let raw_query = config.query.as_deref().unwrap_or("");
     if raw_query.trim().is_empty() {
-        return ToolExecOutcome::Error(format!(
-            "invalid_tool_config: SQL tool `{}` has empty query",
-            config.name
-        ));
+        return (
+            ToolExecOutcome::Error(format!(
+                "invalid_tool_config: SQL tool `{}` has empty query",
+                config.name
+            )),
+            None,
+        );
     }
     if raw_query.contains("{{") {
-        return ToolExecOutcome::Error(format!(
-            "sql_template_interpolation: SQL tool `{}` query contains `{{{{`",
-            config.name
-        ));
+        return (
+            ToolExecOutcome::Error(format!(
+                "sql_template_interpolation: SQL tool `{}` query contains `{{{{`",
+                config.name
+            )),
+            None,
+        );
     }
 
     let out = match execute_sql_raw(
@@ -171,23 +197,37 @@ pub async fn execute_sql_tool(
     {
         Ok(o) => o,
         Err(e) if e.starts_with("validation_error: ") => {
-            return ToolExecOutcome::ValidationError(
-                e.trim_start_matches("validation_error: ").to_string(),
+            return (
+                ToolExecOutcome::ValidationError(
+                    e.trim_start_matches("validation_error: ").to_string(),
+                ),
+                None,
             );
         }
-        Err(e) => return ToolExecOutcome::Error(e),
+        Err(e) => return (ToolExecOutcome::Error(e), None),
     };
 
     let source_id = emit_source(SourceRecord {
         kind: "sql".to_string(),
         connection: Some(conn.name.clone()),
-        statement: Some(out.redacted_statement),
+        statement: Some(out.redacted_statement.clone()),
         params: Some(out.redacted_params),
         row_count: Some(out.row_count),
         truncated: Some(out.truncated),
         limit_applied: Some(out.truncated),
         ..Default::default()
     });
+
+    let preview = out
+        .rows
+        .as_array()
+        .map(|arr| Value::Array(arr.iter().take(5).cloned().collect()));
+    let trace_meta = SqlCallTraceMeta {
+        executed_sql: Some(out.redacted_statement),
+        limit_applied: Some(out.truncated),
+        row_count: Some(out.row_count),
+        result_preview: preview,
+    };
 
     let payload = json!({
         "columns": out.columns,
@@ -197,8 +237,11 @@ pub async fn execute_sql_tool(
         "source_id": source_id,
     });
     match serde_json::to_string(&payload) {
-        Ok(s) => ToolExecOutcome::Success(s),
-        Err(e) => ToolExecOutcome::Error(format!("failed to serialize sql result: {e}")),
+        Ok(s) => (ToolExecOutcome::Success(s), Some(trace_meta)),
+        Err(e) => (
+            ToolExecOutcome::Error(format!("failed to serialize sql result: {e}")),
+            None,
+        ),
     }
 }
 

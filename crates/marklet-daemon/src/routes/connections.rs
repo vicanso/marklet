@@ -189,6 +189,10 @@ pub(super) struct KnowledgeUpsertBody {
     content: String,
     #[serde(default, alias = "sourceUrl")]
     source_url: Option<String>,
+    #[serde(default, alias = "resolveGapKey")]
+    resolve_gap_key: Option<String>,
+    #[serde(default, alias = "feedbackIds")]
+    feedback_ids: Option<Vec<String>>,
 }
 
 pub(super) async fn get_knowledge_index_status_route(
@@ -249,6 +253,22 @@ pub(super) async fn upsert_knowledge_doc_route(
         )
         .await
         .map_err(|(code, msg)| api_err(code, msg))?;
+    if body.resolve_gap_key.is_some() || body.feedback_ids.is_some() {
+        let resolved_count = state
+            .resolve_gap_after_kb_save(
+                &id,
+                body.resolve_gap_key.as_deref(),
+                body.feedback_ids.as_deref(),
+            )
+            .await
+            .map_err(|(code, msg)| api_err(code, msg))?;
+        return Ok(Json(json!({
+            "doc_id": res.doc_id,
+            "path": res.path,
+            "chunks_indexed": res.chunks_indexed,
+            "resolved_feedback_count": resolved_count,
+        })));
+    }
     Ok(Json(json!(res)))
 }
 

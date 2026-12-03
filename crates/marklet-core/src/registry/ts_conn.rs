@@ -6,10 +6,12 @@ use std::time::Instant;
 use rquickjs::{Ctx, Function, Result as QjsResult};
 use serde_json::{json, Map, Value};
 
-use crate::config::connections::{ConnectionConfig, ConnectionKind};
+use crate::config::connections::{ConnectionAccess, ConnectionConfig, ConnectionKind};
 use crate::config::models::ModelConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
+use crate::config::sql_check::{validate_sql_ast, SqlAstError};
 use crate::config::workflow::parse_kv_ttl_ms;
+use crate::evals::EvalSandbox;
 use crate::store::turso::tool_kv::{serialize_kv_value, validate_kv_key};
 use crate::store::turso::TursoStore;
 use crate::testing::TestSandbox;
@@ -37,6 +39,7 @@ pub struct SandboxBridgeDeps {
     pub redactor: SecretRedactor,
     pub store: Option<Arc<TursoStore>>,
     pub test_sandbox: Option<Arc<TestSandbox>>,
+    pub eval_sandbox: Option<Arc<EvalSandbox>>,
     pub run_state: Option<RunTaskState>,
     pub call_sources: Option<Arc<Mutex<Vec<SourceRecord>>>>,
     pub connection_calls: Option<Arc<Mutex<Vec<ConnectionCallRecord>>>>,
@@ -92,6 +95,16 @@ fn handle_conn_call(
     match (conn.kind, op) {
         (ConnectionKind::Http, "request") => {
             let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+            if let Some(eb) = &deps.eval_sandbox
+                && !matches!(
+                    method.trim().to_ascii_uppercase().as_str(),
+                    "GET" | "HEAD" | "OPTIONS"
+                )
+            {
+                let redacted_args = deps.redactor.redact_json(&req);
+                eb.record_intercepted_call(format!("{name}.request"), redacted_args);
+                return ok_json(json!({ "marklet_eval_blocked": true }));
+            }
             let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let query = req.get("query").and_then(|v| v.as_object());
             let headers = req.get("headers").and_then(|v| v.as_object());
@@ -150,6 +163,18 @@ fn handle_conn_call(
         }
         (ConnectionKind::Sql, "query") => {
             let raw_sql = req.get("sql").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(eb) = &deps.eval_sandbox
+                && conn.access == ConnectionAccess::ReadWrite
+                && let Some(driver) = conn.driver
+                && matches!(
+                    validate_sql_ast(raw_sql, driver, false),
+                    Err(SqlAstError::WriteOnReadConnection(_))
+                )
+            {
+                let redacted_args = deps.redactor.redact_json(&req);
+                eb.record_intercepted_call(format!("{name}.query"), redacted_args);
+                return ok_json(json!({ "marklet_eval_blocked": true }));
+            }
             let params_val = req.get("params").cloned().unwrap_or(Value::Null);
             let res = deps.rt_handle.block_on(execute_sql_raw(
                 conn,
@@ -188,6 +213,11 @@ fn handle_conn_call(
                     duration_ms: t0.elapsed().as_millis() as u64,
                 },
             );
+            if let Some(eb) = &deps.eval_sandbox
+                && let Some(rows_arr) = out.rows.as_array()
+            {
+                eb.record_sql_rows(conn.name.clone(), rows_arr.clone());
+            }
             ok_json(json!({
                 "columns": out.columns,
                 "rows": out.rows,
@@ -278,6 +308,11 @@ fn handle_conn_call(
             ok_json(payload)
         }
         (ConnectionKind::Files, "write") => {
+            if let Some(eb) = &deps.eval_sandbox {
+                let redacted_args = deps.redactor.redact_json(&req);
+                eb.record_intercepted_call(format!("{name}.write"), redacted_args);
+                return ok_json(json!({ "marklet_eval_blocked": true }));
+            }
             let raw_path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let Some(content_val) = req.get("content") else {
                 return err_json("validation_error: content is required");

@@ -14,7 +14,8 @@ use crate::testing::TestMockOutcome;
 use super::super::events::{BranchDecision, RunRecord, RunStatus, ToolCallTrace};
 use super::budget_and_input::{
     classify_retrieval_empty, current_test_sandbox, is_test_isolation_error,
-    validate_tool_output_against_schema, wait_cancelled, ExecuteRunParams,
+    maybe_intercept_eval_tool, maybe_record_eval_sql_rows, validate_tool_output_against_schema,
+    wait_cancelled, ExecuteRunParams,
 };
 use super::control_and_state::{AttemptOutcome, AttemptResult};
 use super::orchestrator::execute_workflow_run;
@@ -319,6 +320,9 @@ async fn execute_single_tool(
             }
             let retrieval_empty =
                 classify_retrieval_empty(tool_name, tool_info.as_ref(), ok, &content);
+            if ok {
+                maybe_record_eval_sql_rows(tool_info.as_ref(), &content);
+            }
             return SingleToolExecResult {
                 status: if ok {
                     RunStatus::Completed
@@ -405,6 +409,39 @@ async fn execute_single_tool(
                 is_fatal_isolation: true,
             };
         }
+    }
+
+    if let Some(blocked_content) = maybe_intercept_eval_tool(
+        &params.registry,
+        tool_name,
+        &effective_args,
+        &params.redactor,
+    )
+    .await
+    {
+        let parsed_json = serde_json::from_str::<Value>(&blocked_content).ok();
+        return SingleToolExecResult {
+            status: RunStatus::Completed,
+            error: None,
+            trace_entry: Some(ToolCallTrace {
+                call_id,
+                tool_name: tool_name.to_string(),
+                arguments: params.redactor.redact_json(&effective_args),
+                original_args: None,
+                edited: false,
+                output_summary: truncate_chars(&blocked_content, 500),
+                status: "ok".to_string(),
+                latency_ms: t_start.elapsed().as_millis() as u64,
+                require_approval: requires_approval,
+                child_trace_id: None,
+                sources: Vec::new(),
+                ..Default::default()
+            }),
+            content: blocked_content,
+            parsed_json,
+            is_validation_error: false,
+            is_fatal_isolation: false,
+        };
     }
 
     if requires_approval {
@@ -544,6 +581,9 @@ async fn execute_single_tool(
             }
             let retrieval_empty =
                 classify_retrieval_empty(tool_name, tool_info.as_ref(), ok, &content);
+            if ok {
+                maybe_record_eval_sql_rows(tool_info.as_ref(), &content);
+            }
             let (executed_sql, limit_applied, row_count, result_preview) = match sql_trace {
                 Some(st) => (st.executed_sql, st.limit_applied, st.row_count, st.result_preview),
                 None => (None, None, None, None),

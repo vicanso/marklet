@@ -16,7 +16,8 @@ use crate::testing::{TestMockOutcome, TestSandbox};
 use super::super::events::{RunRecord, RunStatus, ToolCallTrace};
 use super::budget_and_input::{
     classify_retrieval_empty, current_test_sandbox, is_test_isolation_error,
-    validate_tool_output_against_schema, ExecuteRunParams,
+    maybe_intercept_eval_tool, maybe_record_eval_sql_rows, validate_tool_output_against_schema,
+    ExecuteRunParams,
 };
 use super::citations::verify_step_citations;
 use super::control_and_state::{AttemptOutcome, AttemptResult};
@@ -676,6 +677,36 @@ async fn execute_llm_registered_tool(
         }
     }
 
+    if let Some(blocked_text) = maybe_intercept_eval_tool(
+        &params.registry,
+        &tc.function.name,
+        &effective_args,
+        &params.redactor,
+    )
+    .await
+    {
+        return (
+            tc.id.clone(),
+            blocked_text.clone(),
+            ToolCallTrace {
+                call_id: tc.id,
+                tool_name: tc.function.name,
+                arguments: params.redactor.redact_json(&effective_args),
+                original_args: None,
+                edited: false,
+                output_summary: truncate_chars(&blocked_text, 500),
+                status: "ok".to_string(),
+                latency_ms: t0.elapsed().as_millis() as u64,
+                require_approval: req_approval,
+                child_trace_id: None,
+                sources: Vec::new(),
+                ..Default::default()
+            },
+            TokenUsage::default(),
+            None,
+        );
+    }
+
     if req_approval {
         let _ = params
             .store
@@ -758,6 +789,9 @@ async fn execute_llm_registered_tool(
     }
     let retrieval_empty =
         classify_retrieval_empty(&tc.function.name, tool_info.as_ref(), ok, &text);
+    if ok {
+        maybe_record_eval_sql_rows(tool_info.as_ref(), &text);
+    }
     let (executed_sql, limit_applied, row_count, result_preview) = match sql_trace {
         Some(st) => (st.executed_sql, st.limit_applied, st.row_count, st.result_preview),
         None => (None, None, None, None),

@@ -1,4 +1,5 @@
 mod commands;
+mod eval_cmd;
 mod run_cmd;
 
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ use commands::{
     cmd_approve, cmd_check, cmd_human_input, cmd_index, cmd_migrate_jobs, cmd_serve,
     cmd_sessions, cmd_test, cmd_trace, cmd_types,
 };
+use eval_cmd::cmd_eval;
 use run_cmd::cmd_run;
 
 #[derive(Parser)]
@@ -65,6 +67,19 @@ enum Commands {
         workspace: Option<PathBuf>,
         #[arg(long)]
         case: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute live read-only workflow eval suites (with side-effect interception)
+    Eval {
+        /// Optional workflow name or file stem
+        workflow: Option<String>,
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        case: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -139,6 +154,13 @@ async fn main() {
             case,
             json,
         } => cmd_test(workflow, workspace, case, json).await,
+        Commands::Eval {
+            workflow,
+            workspace,
+            case,
+            model,
+            json,
+        } => cmd_eval(workflow, workspace, case, model, json).await,
         Commands::Sessions {
             workspace,
             status,

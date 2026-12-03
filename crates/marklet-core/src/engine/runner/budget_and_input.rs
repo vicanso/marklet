@@ -10,6 +10,7 @@ use crate::config::actors::Actor;
 use crate::config::models::ModelConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::workflow::{NormalizedTokenBudget, ParsedWorkflow, StepDefinition, TokenBudgetStatus};
+use crate::evals::EvalSandbox;
 use crate::registry::{ToolRegistry, UnifiedToolInfo, UnifiedToolSource};
 use crate::store::turso::{TursoStore, WorkspaceRecord};
 use crate::testing::TestSandbox;
@@ -19,11 +20,17 @@ use super::orchestrator::execute_workflow_run_with_origin;
 
 tokio::task_local! {
     static ACTIVE_TEST_SANDBOX: Arc<TestSandbox>;
+    static ACTIVE_EVAL_SANDBOX: Arc<EvalSandbox>;
 }
 
 /// Returns the active workflow test sandbox for the current async task, if any.
 pub fn current_test_sandbox() -> Option<Arc<TestSandbox>> {
     ACTIVE_TEST_SANDBOX.try_with(|sb| sb.clone()).ok()
+}
+
+/// Returns the active workflow eval sandbox for the current async task, if any.
+pub fn current_eval_sandbox() -> Option<Arc<EvalSandbox>> {
+    ACTIVE_EVAL_SANDBOX.try_with(|eb| eb.clone()).ok()
 }
 
 /// Executes a workflow run inside the provided sealed test sandbox task-local scope.
@@ -33,7 +40,18 @@ pub async fn execute_workflow_run_in_sandbox(
     sandbox: Arc<TestSandbox>,
 ) -> Result<RunRecord, String> {
     ACTIVE_TEST_SANDBOX
-        .scope(sandbox, execute_workflow_run_with_origin(params, origin))
+        .scope(sandbox, Box::pin(execute_workflow_run_with_origin(params, origin)))
+        .await
+}
+
+/// Executes a workflow run inside the provided live eval sandbox task-local scope.
+pub async fn execute_workflow_run_in_eval_sandbox(
+    params: ExecuteRunParams,
+    origin: Option<RunOrigin>,
+    sandbox: Arc<EvalSandbox>,
+) -> Result<RunRecord, String> {
+    ACTIVE_EVAL_SANDBOX
+        .scope(sandbox, Box::pin(execute_workflow_run_with_origin(params, origin)))
         .await
 }
 
@@ -383,4 +401,43 @@ pub async fn check_workflow_token_budget(
         }
     }
     Ok(())
+}
+
+pub(super) async fn maybe_intercept_eval_tool(
+    registry: &ToolRegistry,
+    tool_name: &str,
+    args: &Value,
+    redactor: &SecretRedactor,
+) -> Option<String> {
+    let eb = current_eval_sandbox()?;
+    if !registry.is_side_effect_tool_call(tool_name, args).await {
+        return None;
+    }
+    let redacted = redactor.redact_json(args);
+    eb.record_intercepted_call(tool_name.to_string(), redacted);
+    Some(r#"{"marklet_eval_blocked":true}"#.to_string())
+}
+
+pub(super) fn maybe_record_eval_sql_rows(
+    tool_info: Option<&UnifiedToolInfo>,
+    content: &str,
+) {
+    let Some(eb) = current_eval_sandbox() else {
+        return;
+    };
+    let Some(conn_name) = tool_info.and_then(|info| match &info.source {
+        UnifiedToolSource::Sql { connection } => Some(connection.clone()),
+        UnifiedToolSource::Connection {
+            connection,
+            kind: crate::config::connections::ConnectionKind::Sql,
+        } => Some(connection.clone()),
+        _ => None,
+    }) else {
+        return;
+    };
+    if let Ok(parsed) = serde_json::from_str::<Value>(content)
+        && let Some(rows) = parsed.get("rows").and_then(|v| v.as_array())
+    {
+        eb.record_sql_rows(conn_name, rows.clone());
+    }
 }

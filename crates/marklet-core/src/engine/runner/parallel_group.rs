@@ -11,7 +11,9 @@ use crate::config::workflow::{StepDefinition, StepType};
 
 use super::super::events::{RunEvent, RunRecord, RunStatus, StepExecutionRecord};
 use super::action_dispatch::execute_action_step_core;
-use super::budget_and_input::{is_cancelled, resolve_step_llm_model, ExecuteRunParams};
+use super::budget_and_input::{
+    current_eval_sandbox, is_cancelled, resolve_step_llm_model, ExecuteRunParams,
+};
 use super::control_and_state::{
     apply_action_outcome_to_record, build_initial_step_record, handle_loop_budget_exceeded,
     record_and_publish_step_finish, resolve_on_error_routing, LoopBudgetDisposition,
@@ -137,8 +139,12 @@ pub(super) async fn execute_parallel_group_step(
         let m_step_idx = base_step_idx + offset;
         let m_visit = ctx.step_visits[&m_def.id];
         let m_model = if m_def.step_type == StepType::Llm {
-            resolve_step_llm_model(m_def, &params.workflow, params.default_model.as_deref())
-                .map(str::to_string)
+            current_eval_sandbox()
+                .and_then(|eb| eb.model_override.clone())
+                .or_else(|| {
+                    resolve_step_llm_model(m_def, &params.workflow, params.default_model.as_deref())
+                        .map(str::to_string)
+                })
         } else {
             None
         };

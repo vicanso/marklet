@@ -10,9 +10,9 @@ mod parallel_group;
 mod tool_and_subworkflow;
 
 pub use budget_and_input::{
-    apply_input_defaults, check_workflow_token_budget, current_test_sandbox,
-    evaluate_workflow_token_budget, execute_workflow_run_in_sandbox, validate_run_input,
-    ExecuteRunParams,
+    apply_input_defaults, check_workflow_token_budget, current_eval_sandbox, current_test_sandbox,
+    evaluate_workflow_token_budget, execute_workflow_run_in_eval_sandbox,
+    execute_workflow_run_in_sandbox, validate_run_input, ExecuteRunParams,
 };
 pub use orchestrator::{
     execute_workflow_run, execute_workflow_run_with_origin, execute_workflow_run_with_ticket,

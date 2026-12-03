@@ -22,6 +22,7 @@ use marklet_core::config::workflow::{
     validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
 };
 use marklet_core::config::workspace::{load_workspace_config_file, validate_workspace_config};
+use marklet_core::evals::validate_workspace_eval_files;
 use marklet_core::registry::ts::{
     check_sandbox_bundle_syntax, detect_ts_host_runtime, load_ts_source,
 };
@@ -38,7 +39,7 @@ use marklet_core::testing::{
 use marklet_daemon::{discover_healthy_daemon, start_http_server, DaemonConfig, DaemonState};
 use serde_json::json;
 
-fn resolve_cli_workspace_dir(
+pub(super) fn resolve_cli_workspace_dir(
     marklet_home: &Path,
     workspace: Option<PathBuf>,
     allow_config_fallback: bool,
@@ -333,6 +334,23 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
         },
     );
     for d in test_diags {
+        let tag = match d.severity {
+            DiagnosticSeverity::Error => {
+                total_errors += 1;
+                "ERR"
+            }
+            DiagnosticSeverity::Warning => "WRN",
+            DiagnosticSeverity::Info => "INF",
+        };
+        println!("{tag} {} [{}] {}", d.file_name, d.code, d.message);
+    }
+
+    let (_, eval_diags) = validate_workspace_eval_files(
+        &ws_dir,
+        None,
+        Some((&models, default_model.as_deref())),
+    )?;
+    for d in eval_diags {
         let tag = match d.severity {
             DiagnosticSeverity::Error => {
                 total_errors += 1;

@@ -104,6 +104,11 @@ pub(super) fn handle_knowledge_conn_call(
             })))
         }
         "upsert" => {
+            if let Some(eb) = &deps.eval_sandbox {
+                let redacted_args = deps.redactor.redact_json(req);
+                eb.record_intercepted_call(format!("{}.upsert", conn.name), redacted_args);
+                return Some(ok_json(json!({ "marklet_eval_blocked": true })));
+            }
             let Some(doc_id) = req
                 .get("docId")
                 .or_else(|| req.get("doc_id"))
@@ -157,6 +162,11 @@ pub(super) fn handle_knowledge_conn_call(
             })))
         }
         "delete" => {
+            if let Some(eb) = &deps.eval_sandbox {
+                let redacted_args = deps.redactor.redact_json(req);
+                eb.record_intercepted_call(format!("{}.delete", conn.name), redacted_args);
+                return Some(ok_json(json!({ "marklet_eval_blocked": true })));
+            }
             let Some(doc_id) = req
                 .get("docId")
                 .or_else(|| req.get("doc_id"))

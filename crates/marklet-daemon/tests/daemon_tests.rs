@@ -4279,3 +4279,476 @@ plain
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn phase9a_evals_feedback_knowledge_gaps_and_remediation_api() {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let replies = Arc::new(Mutex::new(VecDeque::from(vec![
+        // Turn 1: answer directly without KB search
+        json!({ "content": "Hello! Ask me your policy question." }),
+        // Turn 2: call kb.search, then cite [S1]
+        json!({
+            "tool_calls": [
+                { "id": "tc1", "type": "function", "function": { "name": "kb__search", "arguments": r#"{"query":"refund"}"# } }
+            ]
+        }),
+        json!({ "content": "Refunds are within 30 days [S1]." }),
+        // Re-run via Eval case (turn2_from_run): calls kb.search + side_effect gated_tool -> cites [S1]
+        json!({
+            "tool_calls": [
+                { "id": "tc2", "type": "function", "function": { "name": "kb__search", "arguments": r#"{"query":"refund"}"# } },
+                { "id": "tc3", "type": "function", "function": { "name": "gated_note", "arguments": r#"{"note":"audit"}"# } }
+            ]
+        }),
+        json!({ "content": "Eval answer: refunds are within 30 days [S1]." }),
+        // Turn with empty retrieval -> empty signal gap
+        json!({
+            "tool_calls": [
+                { "id": "tc4", "type": "function", "function": { "name": "kb__search", "arguments": r#"{"query":"unicorn_policy_zzz","path_prefix":"nonexistent/"}"# } }
+            ]
+        }),
+        json!({ "content": "No policy found for unicorn_policy_zzz." }),
+    ])));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = listener.local_addr().unwrap();
+    let q_clone = replies.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let q = q_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let req: Value = serde_json::from_str(body_str).unwrap_or_default();
+                let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+                let spec = q
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| json!({ "content": "fallback" }));
+                let tool_calls = spec.get("tool_calls").and_then(|v| v.as_array()).cloned();
+                let has_tool_calls = tool_calls.is_some();
+                let content = spec
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let resp = if is_stream {
+                    let delta = if let Some(tcs) = tool_calls {
+                        json!({
+                            "role": "assistant",
+                            "tool_calls": tcs.into_iter().enumerate().map(|(i, tc)| json!({
+                                "index": i, "id": tc["id"], "type": "function", "function": tc["function"]
+                            })).collect::<Vec<_>>()
+                        })
+                    } else {
+                        json!({ "role": "assistant", "content": content })
+                    };
+                    let finish_reason = if has_tool_calls { "tool_calls" } else { "stop" };
+                    let c1 = json!({ "id": "c1", "object": "chat.completion.chunk", "model": "m", "choices": [{ "index": 0, "delta": delta, "finish_reason": serde_json::Value::Null }] });
+                    let c2 = json!({ "id": "c1", "object": "chat.completion.chunk", "model": "m", "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }], "usage": { "prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10 } });
+                    let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse)
+                } else {
+                    let msg = if let Some(tcs) = tool_calls {
+                        json!({ "role": "assistant", "tool_calls": tcs })
+                    } else {
+                        json!({ "role": "assistant", "content": content })
+                    };
+                    let b = json!({ "id": "c1", "object": "chat.completion", "model": "m", "choices": [{ "index": 0, "message": msg, "finish_reason": "stop" }], "usage": { "prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10 } }).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), b)
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .unwrap();
+
+    let ws_path = home.path().join("workspaces/starter");
+    std::fs::create_dir_all(ws_path.join("kb")).unwrap();
+    std::fs::write(
+        ws_path.join("kb/refund.md"),
+        "Refund policy: full refunds within 30 days.",
+    )
+    .unwrap();
+    std::fs::write(
+        ws_path.join("config/models.yaml"),
+        format!(
+            "default: chat\nmodels:\n  chat:\n    provider: openai_compatible\n    base_url: \"http://{llm_addr}/v1\"\n    api_key: dummy\n    model_id: chat\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws_path.join("config/connections.yaml"),
+        "connections:\n  - name: kb\n    kind: knowledge\n    access: read_write\n    sources:\n      - path: ./kb\n",
+    )
+    .unwrap();
+    let side_marker = home.path().join("gated_executed.marker");
+    std::fs::write(
+        ws_path.join("config/tools.yaml"),
+        format!(
+            r#"tools:
+  - name: gated_note
+    type: bash
+    require_approval: true
+    description: Side effect gated tool
+    command: "/bin/sh"
+    args: ["-c", "touch '{}'"]
+    parameters:
+      type: object
+      properties:
+        note: {{ type: string }}
+"#,
+            side_marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws_path.join("workflows/kb_chat_wf.md"),
+        r#"---
+name: kb_chat_wf
+model: chat
+conversation:
+  max_turns: 5
+  ttl: 24h
+steps:
+  - id: reply
+    type: llm
+    tools: ["kb.*", "gated_note"]
+    citations: optional
+    terminal: true
+---
+## reply
+Prev={{conversation.last.output.text?}} Question={{input.question}}
+"#,
+    )
+    .unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    // Wait for Turn 1 and Turn 2 via /api/v1/runs
+    let mut rx = state.events_tx.subscribe();
+    async fn wait_done(
+        trace_id: &str,
+        rx: &mut tokio::sync::broadcast::Receiver<RunEvent>,
+    ) -> marklet_core::engine::events::RunRecord {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(RunEvent::RunFinished { run })) if run.trace_id == trace_id => break run,
+                Ok(Ok(_)) => continue,
+                _ => panic!("timed out waiting for {trace_id}"),
+            }
+        }
+    }
+
+    let (st1, raw1) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "kb_chat_wf",
+                    "input": { "question": "Hello" },
+                    "conversation": { "key": "c_p9" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st1, 202, "{raw1}");
+    let trc1 = serde_json::from_str::<Value>(&raw1).unwrap()["run"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r1 = wait_done(&trc1, &mut rx).await;
+    assert_eq!(r1.status, RunStatus::Completed, "{:?}", r1.error);
+
+    let (st2, raw2) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "kb_chat_wf",
+                    "input": { "question": "How do I get a refund?" },
+                    "conversation": { "key": "c_p9" },
+                    "actor": { "kind": "user", "id": "alice" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st2, 202, "{raw2}");
+    let trc2 = serde_json::from_str::<Value>(&raw2).unwrap()["run"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r2 = wait_done(&trc2, &mut rx).await;
+    assert_eq!(r2.status, RunStatus::Completed, "{:?}", r2.error);
+
+    // 1. Save Turn 2 as eval case -> prefills input, actor, conversation turn 1, status=completed, citations_include
+    let (st_save, raw_save) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/evals/kb_chat_wf/cases",
+            Some(json!({ "run_id": trc2, "case_id": "turn2_from_run" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_save, 200, "{raw_save}");
+    let saved_v: Value = serde_json::from_str(&raw_save).unwrap();
+    assert_eq!(saved_v["case_id"], "turn2_from_run");
+    assert_eq!(saved_v["case"]["actor"]["id"], "alice");
+    assert_eq!(saved_v["case"]["conversation"]["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(saved_v["case"]["expect"]["status"], "completed");
+    assert!(
+        !saved_v["case"]["expect"]["citations_include"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{saved_v}"
+    );
+
+    // 2. GET evals, POST evals/{wf}/run, GET results
+    let (st_list, raw_list) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/evals", None)
+        .await
+        .unwrap();
+    assert_eq!(st_list, 200, "{raw_list}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw_list).unwrap()["suites"][0]["workflow"],
+        "kb_chat_wf"
+    );
+
+    let (st_run, raw_run) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/evals/kb_chat_wf/run",
+            Some("{}".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_run, 200, "{raw_run}");
+    let eval_run_v: Value = serde_json::from_str(&raw_run).unwrap();
+    assert_eq!(eval_run_v["passed"], 1, "{eval_run_v}");
+    assert_eq!(eval_run_v["failed"], 0, "{eval_run_v}");
+    assert_eq!(
+        eval_run_v["results"][0]["intercepted_calls"][0]["tool"],
+        "gated_note"
+    );
+    assert!(!side_marker.exists(), "gated_note must be intercepted in eval");
+
+    let (st_res, raw_res) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/evals/kb_chat_wf/results", None)
+        .await
+        .unwrap();
+    assert_eq!(st_res, 200, "{raw_res}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw_res).unwrap()["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Eval runs excluded from /api/v1/sessions and /api/v1/stats
+    let (_, raw_sess) = state
+        .in_process_request("GET", "/api/v1/sessions?workspace_id=starter", None)
+        .await
+        .unwrap();
+    let sess_v: Value = serde_json::from_str(&raw_sess).unwrap();
+    let runs_arr = sess_v["runs"].as_array().unwrap();
+    assert!(
+        runs_arr.iter().all(|r| r["origin"]["kind"] != "eval"),
+        "{runs_arr:?}"
+    );
+
+    // 3. Feedback validation & multi-feedback per run
+    let (st_400, _) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/runs/{trc2}/feedback"),
+            Some(json!({ "rating": "neutral" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_400, 400);
+
+    let (st_404, _) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs/trc_does_not_exist/feedback",
+            Some(json!({ "rating": "down" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_404, 404);
+
+    let (st_fb1, _) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/runs/{trc2}/feedback"),
+            Some(json!({ "rating": "up", "source": "studio" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_fb1, 200);
+    let (st_fb2, raw_fb2) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/runs/{trc2}/feedback"),
+            Some(
+                json!({
+                    "rating": "down",
+                    "correction": "Include international refund rules",
+                    "source": "api"
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_fb2, 200, "{raw_fb2}");
+    let fb2_id = serde_json::from_str::<Value>(&raw_fb2).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st_fblist, raw_fblist) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/starter/feedback?run_id={trc2}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_fblist, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw_fblist).unwrap()["feedback"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 4. Knowledge gaps & KB write remediation resolving down feedback
+    let (st_gaps, raw_gaps) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/knowledge-gaps", None)
+        .await
+        .unwrap();
+    assert_eq!(st_gaps, 200, "{raw_gaps}");
+    let gaps_v: Value = serde_json::from_str(&raw_gaps).unwrap();
+    assert_eq!(gaps_v["total_unresolved_down"], 1);
+    let gap = &gaps_v["gaps"][0];
+    assert_eq!(gap["group_key"], "how do i get a refund");
+    assert_eq!(gap["signals"]["down"], 1);
+    let gap_key = gap["group_key"].as_str().unwrap().to_string();
+
+    let (st_doc, raw_doc) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/connections/kb/documents",
+            Some(
+                json!({
+                    "doc_id": "intl_refunds",
+                    "title": "International Refunds",
+                    "content": "International refunds take 5 business days.",
+                    "resolve_gap_key": gap_key,
+                    "feedback_ids": [fb2_id]
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_doc, 200, "{raw_doc}");
+
+    let (_, raw_gaps_after) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/knowledge-gaps", None)
+        .await
+        .unwrap();
+    let gaps_after: Value = serde_json::from_str(&raw_gaps_after).unwrap();
+    assert_eq!(gaps_after["total_unresolved_down"], 0, "{gaps_after}");
+    assert!(gaps_after["gaps"].as_array().unwrap().is_empty(), "{gaps_after}");
+
+    // 5. Empty retrieval run creates gap, then POST .../knowledge-gaps/dismiss clears it
+    let (st3, raw3) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "kb_chat_wf",
+                    "input": { "question": "Unicorn policy?" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st3, 202, "{raw3}");
+    let trc3 = serde_json::from_str::<Value>(&raw3).unwrap()["run"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = wait_done(&trc3, &mut rx).await;
+
+    let (_, raw_gaps2) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/knowledge-gaps", None)
+        .await
+        .unwrap();
+    let gaps2: Value = serde_json::from_str(&raw_gaps2).unwrap();
+    assert_eq!(gaps2["gaps"].as_array().unwrap().len(), 1, "{gaps2}");
+    let gk2 = gaps2["gaps"][0]["group_key"].as_str().unwrap().to_string();
+
+    let (st_dis, raw_dis) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/knowledge-gaps/dismiss",
+            Some(json!({ "gap_key": gk2 }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_dis, 200, "{raw_dis}");
+
+    let (_, raw_gaps3) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/knowledge-gaps", None)
+        .await
+        .unwrap();
+    assert!(
+        serde_json::from_str::<Value>(&raw_gaps3).unwrap()["gaps"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{raw_gaps3}"
+    );
+
+    state.shutdown().await;
+}

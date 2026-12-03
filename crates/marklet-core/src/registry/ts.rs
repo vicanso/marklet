@@ -13,6 +13,7 @@ use crate::config::models::ModelConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::{ToolConfig, TsRuntime};
 use crate::config::workspace::{capture_run_time_metadata, load_workspace_config, WorkspaceConfig};
+use crate::evals::EvalSandbox;
 use crate::store::turso::TursoStore;
 use crate::testing::TestSandbox;
 
@@ -39,6 +40,7 @@ pub struct TsExecContext {
     pub connections: BTreeMap<String, ConnectionConfig>,
     pub store: Option<Arc<TursoStore>>,
     pub test_sandbox: Option<Arc<TestSandbox>>,
+    pub eval_sandbox: Option<Arc<EvalSandbox>>,
     pub run_state: Option<RunTaskState>,
     pub step_meta: Option<StepExecMeta>,
     pub call_sources: Option<Arc<Mutex<Vec<SourceRecord>>>>,
