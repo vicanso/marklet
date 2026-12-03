@@ -26,6 +26,7 @@ import { StepModifiersSection } from "./inspector/StepModifiersSection";
 import {
   CaseMapDispatchSection,
   SubworkflowActorSection,
+  SubworkflowConversationSection,
   SubworkflowBasicSection,
   ToolBasicSection,
 } from "./inspector/ToolAndSubworkflowSection";
@@ -246,6 +247,10 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
             <If when={props.step.type === "workflow"}>
               <View style={{ gap: 14 }}>
                 <SubworkflowActorSection
+                  step={props.step}
+                  onUpdateStep={props.onUpdateStep}
+                />
+                <SubworkflowConversationSection
                   step={props.step}
                   onUpdateStep={props.onUpdateStep}
                 />

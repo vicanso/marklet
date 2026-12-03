@@ -235,6 +235,11 @@ export function buildVariableChips(
     }
   }
 
+  if (doc.conversation) {
+    add("{{conversation}}");
+    add("{{conversation.key}}");
+    add("{{conversation.last.output?}}");
+  }
   add("{{context}}");
   return chips;
 }
@@ -476,6 +481,7 @@ export function countWorkflowAdvancedConfig(doc: EditableWorkflowDoc): number {
   if (typeof doc.max_context_chars === "number" && doc.max_context_chars !== 32000) count += 1;
   if (doc.token_budget) count += 1;
   if (doc.schedule) count += 1;
+  if (doc.conversation) count += 1;
   if (Array.isArray(doc.triggers) && doc.triggers.length > 0) count += 1;
   return count;
 }
@@ -525,6 +531,9 @@ export function countStepAdvancedConfig(step: StepDefinition): number {
       step.actor &&
       (step.actor.id?.trim() || step.actor.display_name?.trim())
     ) {
+      count += 1;
+    }
+    if (step.type === "workflow" && step.conversation?.key?.trim()) {
       count += 1;
     }
   }

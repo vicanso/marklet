@@ -152,6 +152,10 @@ export function parsedToEditableDoc(
               ...(st.actor.display_name ? { display_name: st.actor.display_name } : {}),
             }
           : undefined,
+      conversation:
+        st.type === "workflow" && st.conversation?.key?.trim()
+          ? { key: st.conversation.key.trim() }
+          : undefined,
       foreach: isAction ? (st.foreach ?? undefined) : undefined,
       item_var: isAction ? (st.item_var ?? undefined) : undefined,
       concurrency:
@@ -209,6 +213,13 @@ export function parsedToEditableDoc(
       ? (JSON.parse(JSON.stringify(parsed.triggers)) as TriggerConfig[])
       : [],
     allowed_actors: Array.isArray(parsed.allowed_actors) ? [...parsed.allowed_actors] : [],
+    conversation: parsed.conversation
+      ? {
+          max_turns: parsed.conversation.max_turns ?? 10,
+          ttl: parsed.conversation.ttl ?? "24h",
+          max_chars: parsed.conversation.max_chars ?? 8000,
+        }
+      : null,
     input_schema: inputSchema,
     output_schema: outputSchema,
     steps,
@@ -341,6 +352,10 @@ function serializeStepYaml(step: StepDefinition): string[] {
         lines.push(`      display_name: ${formatYamlScalar(step.actor.display_name.trim())}`);
       }
     }
+    if (step.type === "workflow" && step.conversation?.key?.trim()) {
+      lines.push("    conversation:");
+      lines.push(`      key: ${formatYamlScalar(step.conversation.key.trim())}`);
+    }
     const args = step.args ?? {};
     if (Object.keys(args).length > 0) {
       lines.push(...serializeYamlKeyValue("    ", 4, "args", args));
@@ -434,6 +449,18 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
   if (allowedActors.length > 0) {
     fm.push(...serializeYamlKeyValue("", 0, "allowed_actors", allowedActors));
   }
+  if (doc.conversation) {
+    fm.push("conversation:");
+    if (typeof doc.conversation.max_turns === "number") {
+      fm.push(`  max_turns: ${Math.round(doc.conversation.max_turns)}`);
+    }
+    if (doc.conversation.ttl?.trim()) {
+      fm.push(`  ttl: ${formatYamlScalar(doc.conversation.ttl.trim())}`);
+    }
+    if (typeof doc.conversation.max_chars === "number") {
+      fm.push(`  max_chars: ${Math.round(doc.conversation.max_chars)}`);
+    }
+  }
 
   const maxToolSteps = Math.max(1, Math.round(doc.max_tool_steps || 5));
   if (!doc.is_single_prompt || maxToolSteps !== 5) {
@@ -498,6 +525,9 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
           actorObj.display_name = trig.actor.display_name.trim();
         }
         obj.actor = actorObj;
+      }
+      if (trig.type === "webhook" && trig.conversation?.key?.trim()) {
+        obj.conversation = { key: trig.conversation.key.trim() };
       }
       if (trig.type === "file_watch") {
         obj.paths = Array.isArray(trig.paths)

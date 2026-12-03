@@ -129,6 +129,7 @@ export async function startWorkflowRun(opts: {
   sessionId?: string;
   source?: string;
   actor?: Actor;
+  conversation?: { key: string };
   switchToSessions?: boolean;
 }): Promise<RunRecord> {
   const wsId = opts.workspaceId ?? getActiveWorkspaceId();
@@ -139,6 +140,7 @@ export async function startWorkflowRun(opts: {
     session_id: opts.sessionId || undefined,
     source: opts.source ?? "studio",
     ...(opts.actor ? { actor: opts.actor } : {}),
+    ...(opts.conversation ? { conversation: opts.conversation } : {}),
   });
   storeSignals.workflowLiveTraceId.set(res.run.trace_id);
   storeSignals.selectedTraceId.set(res.run.trace_id);
@@ -163,6 +165,7 @@ export async function cancelRun(traceId: string): Promise<void> {
   if (getWorkflowLiveTraceId() === traceId) {
     await refreshWorkflowLiveDetail(traceId);
   }
+  storeSignals.conversationRevision.update((n) => n + 1);
   pushToast({
     title: L("Run cancelled", "已中止运行"),
     tone: "info",
@@ -295,6 +298,8 @@ export function handleIncomingEvent(evt: RunEvent) {
       if (getSelectedTraceId() === r.trace_id || !getSelectedTraceId()) {
         void selectTrace(r.trace_id);
       }
+      refreshIfWatchingTrace(r.trace_id);
+      storeSignals.conversationRevision.update((n) => n + 1);
       if (r.source === "cli" || r.source === "http" || r.source === "schedule") {
         pushToast({
           title:
@@ -385,6 +390,7 @@ export function handleIncomingEvent(evt: RunEvent) {
         void refreshWorkflows(r.workspace_id);
       }
       refreshIfWatchingTrace(r.trace_id);
+      storeSignals.conversationRevision.update((n) => n + 1);
       if (r.status === "failed") {
         pushToast({
           title: L(`Run failed: ${r.workflow_name}`, `运行失败：${r.workflow_name}`),

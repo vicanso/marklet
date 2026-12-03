@@ -1,4 +1,5 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { effect, Scroll, signal, Text, View } from "nsh";
+import { WorkflowChatPanel } from "./WorkflowChatPanel";
 import { RunExecutionView } from "../../components/RunExecutionView";
 import {
   buildPayloadFromSchemaValues,
@@ -72,6 +73,14 @@ export interface WorkflowRunAndTestsPaneProps {
 export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
   const cancelling = signal(false);
   const expandedFailedKeys = signal<Record<string, boolean>>({});
+  const hasConversation = () => Boolean(getWorkflowDetail()?.parsed?.conversation);
+
+  effect(() => {
+    const det = getWorkflowDetail();
+    if (det !== null && !det.parsed?.conversation && getWorkflowPaneTab() === "chat") {
+      setWorkflowPaneTab("run");
+    }
+  });
 
   const currentWfCanonicalName = () =>
     getWorkflowDetail()?.parsed?.name || getSelectedWorkflowName() || "";
@@ -133,8 +142,8 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
       maxSize={520}
       style={{ backgroundColor: colors.background }}
     >
-      <Scroll style={{ flex: 1 }}>
-        <View testID="wf-test-runner-pane" style={{ padding: 20, gap: 16 }}>
+      <View testID="wf-test-runner-pane" style={{ flex: 1 }}>
+        <View style={{ paddingHorizontal: 20, paddingTop: 20, paddingBottom: 12 }}>
           <Segmented
             fill
             size="small"
@@ -146,6 +155,15 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
                 label: L("Run", "调试运行"),
                 testID: "wf-pane-tab-run",
               },
+              ...(hasConversation()
+                ? [
+                    {
+                      value: "chat" as const,
+                      label: L("Chat", "对话"),
+                      testID: "wf-pane-tab-chat",
+                    },
+                  ]
+                : []),
               {
                 value: "tests",
                 label: L("Tests", "测试"),
@@ -160,6 +178,18 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
               }
             }}
           />
+        </View>
+
+        <If when={getWorkflowPaneTab() === "chat"}>
+          <WorkflowChatPanel
+            workflowName={getSelectedWorkflowName()}
+            detail={getWorkflowDetail()}
+          />
+        </If>
+
+        <If when={getWorkflowPaneTab() !== "chat"}>
+          <Scroll style={{ flex: 1 }}>
+            <View style={{ paddingHorizontal: 20, paddingBottom: 20, paddingTop: 4, gap: 16 }}>
 
           <If when={getWorkflowPaneTab() === "run"}>
             <>
@@ -567,8 +597,10 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
               </If>
             </View>
           </If>
-        </View>
-      </Scroll>
+            </View>
+          </Scroll>
+        </If>
+      </View>
     </SplitPane>
   );
 }

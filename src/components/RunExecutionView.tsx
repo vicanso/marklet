@@ -32,6 +32,7 @@ import {
 import { getPendingHumanInputs } from "../store/appStore";
 import { ApprovalCard } from "./ApprovalCard";
 import { RunCitationChips } from "./CitationChips";
+import { ConversationTurnsAccordion } from "./ConversationTurnsAccordion";
 import { HumanInputCard } from "./HumanInputCard";
 import { parseSqlRejectedError, RunActorBadge, SqlRejectedCallout } from "./SqlExecutionCard";
 import { StepTimeline } from "./StepTimeline";
@@ -56,6 +57,7 @@ export function computeEffectiveRunMetrics(detail: RunDetail): EffectiveRunMetri
     if (stepSum > 0) {
       latencyMs = stepSum;
     } else if (
+      detail.run.status === "queued" ||
       detail.run.status === "running" ||
       detail.run.status === "waiting_approval" ||
       detail.run.status === "waiting_input"
@@ -213,6 +215,10 @@ export interface RunExecutionViewProps {
   middleSlot?: JSX.Element;
   /** Optional testID on the Final Output section wrapper. */
   outputSectionTestID?: string;
+  /** Optional preloaded conversation turns (defaults to fetching from daemon when `conversation_key` is set). */
+  conversationTurns?: import("../store/types").ConversationTurnView[];
+  /** Optional handler when user opens a prior conversation turn's run detail. */
+  onOpenTurnRun?: (traceId: string) => void;
 }
 
 export function RunExecutionView(props: RunExecutionViewProps) {
@@ -221,7 +227,12 @@ export function RunExecutionView(props: RunExecutionViewProps) {
 
   const isActive = () => {
     const st = props.detail.run.status;
-    return st === "running" || st === "waiting_approval" || st === "waiting_input";
+    return (
+      st === "queued" ||
+      st === "running" ||
+      st === "waiting_approval" ||
+      st === "waiting_input"
+    );
   };
 
   const pendingApprovals = () =>
@@ -247,6 +258,12 @@ export function RunExecutionView(props: RunExecutionViewProps) {
     }
     if (d.run.status === "waiting_input") {
       return L("_Paused for human input above._", "_已暂停，请先完成上方的人工输入。_");
+    }
+    if (d.run.status === "queued") {
+      return L(
+        "_Queued behind an active run on this conversation key…_",
+        "_正在同会话键队列中排队，等待上一轮运行完成…_",
+      );
     }
     return d.run.status === "waiting_approval"
       ? L("_Paused for tool approval above._", "_已暂停，请先处理上方的工具审批。_")
@@ -292,6 +309,15 @@ export function RunExecutionView(props: RunExecutionViewProps) {
                 variant={runStatusBadgeVariant(props.detail.run.status)}
               />
               <RunActorBadge actor={props.detail.run.actor} />
+              <If when={Boolean(props.detail.run.conversation_key)}>
+                <View testID="run-conversation-key-badge">
+                  <Badge
+                    size={props.compact ? "sm" : undefined}
+                    variant="neutral"
+                    label={props.detail.run.conversation_key!}
+                  />
+                </View>
+              </If>
             </View>
 
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -413,6 +439,20 @@ export function RunExecutionView(props: RunExecutionViewProps) {
             testIdPrefix="run-citation"
           />
         </View>
+      </If>
+
+      {/* Expandable prior turns when run belongs to a multi-turn Conversation */}
+      <If when={Boolean(props.detail.run.conversation_key)}>
+        <ConversationTurnsAccordion
+          workspaceId={props.detail.run.workspace_id}
+          workflowName={props.detail.run.workflow_name}
+          conversationKey={props.detail.run.conversation_key!}
+          conversationOwner={props.detail.run.conversation_owner}
+          currentTraceId={props.detail.run.trace_id}
+          turns={props.conversationTurns}
+          compact={props.compact}
+          onOpenTurnRun={props.onOpenTurnRun}
+        />
       </If>
 
       {/* Optional middle slot (e.g. Run Input key/value table on SessionsPage) */}

@@ -394,6 +394,25 @@ export function WorkflowTriggersSection(props: WorkflowTriggersSectionProps) {
                             </Field>
                           </View>
                         </View>
+                        <Field
+                          label={L("Conversation key template", "会话键模板")}
+                          description={L(
+                            "Optional key (e.g. {{body.sender_id}}) to continue a workflow Conversation on webhook delivery.",
+                            "可选键模板（如 {{body.sender_id}}），用于在 Webhook 触发时续接多轮对话历史。",
+                          )}
+                        >
+                          <Input
+                            testID={`wf-trigger-conversation-key-${idx()}`}
+                            accessibilityLabel={L("Webhook conversation key", "Webhook 会话键模板")}
+                            value={trig().conversation?.key ?? ""}
+                            placeholder="{{body.sender_id}}"
+                            onChange={(val) =>
+                              updateTriggerAt(idx(), {
+                                conversation: val.trim() ? { key: val } : undefined,
+                              })
+                            }
+                          />
+                        </Field>
                         <View
                           style={{
                             flexDirection: "row",

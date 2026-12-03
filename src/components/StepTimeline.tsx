@@ -27,6 +27,8 @@ function stepIndicatorStatus(status: string): IndicatorStatus {
   switch (status) {
     case "running":
       return "running";
+    case "queued":
+      return "queued";
     case "waiting_approval":
     case "waiting_input":
       return "waiting";

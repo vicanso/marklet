@@ -3,6 +3,10 @@ name: refund_qa
 description: Query order and refund data safely via ad-hoc SQL and route empty results to a clear fallback response.
 model: mock-smart
 max_tool_steps: 4
+conversation:
+  max_turns: 10
+  ttl: "24h"
+  max_chars: 8000
 allowed_actors:
   - "group:support_team"
   - "group:data_team"
@@ -29,6 +33,8 @@ triggers:
     actor:
       id: "webhook:zendesk"
       display_name: "Zendesk Support"
+    conversation:
+      key: "zendesk:{{body.ticket_id}}"
 steps:
   - id: investigate
     type: llm
@@ -63,6 +69,8 @@ Actor running this request: `{{run.actor.id}}`.
 
 User question: {{input.question}}
 Optional order_id filter: {{input.order_id}}
+Prior conversation turns:
+{{conversation}}
 
 ## summarize
 Present a concise answer grounded in the SQL findings below, mentioning matching order/refund IDs, amounts, and customer tiers.

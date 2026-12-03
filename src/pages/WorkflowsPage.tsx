@@ -96,7 +96,7 @@ export function WorkflowsPage() {
     showTestRunner.set(getShowTestRunnerByDefault());
   });
   effect(() => {
-    if (getWorkflowPaneTab() === "tests" && !showTestRunner()) {
+    if ((getWorkflowPaneTab() === "tests" || getWorkflowPaneTab() === "chat") && !showTestRunner()) {
       showTestRunner.set(true);
     }
   });

@@ -117,6 +117,7 @@ export {
   getWorkflowLiveDetail,
   getWorkflowLiveTraceId,
   getWorkflowPaneTab,
+  getConversationRevision,
   getWorkflows,
   getWorkspaceConfig,
   getWorkspaces,
@@ -179,6 +180,9 @@ export {
 export {
   createWorkflow,
   deleteWorkflow,
+  deleteWorkflowConversation,
+  fetchRunDetail,
+  fetchWorkflowConversation,
   openWorkflow,
   refreshActiveWorkflowDiagnostics,
   refreshWorkflows,

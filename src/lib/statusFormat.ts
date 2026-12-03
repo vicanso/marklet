@@ -6,6 +6,8 @@ export function runStatusIndicator(status?: RunStatus | null): IndicatorStatus {
   switch (status) {
     case "running":
       return "running";
+    case "queued":
+      return "queued";
     case "waiting_approval":
     case "waiting_input":
       return "waiting";
@@ -30,6 +32,8 @@ export function runStatusBadgeVariant(
       return "warn";
     case "running":
       return "info";
+    case "queued":
+      return "neutral";
     case "completed":
       return opts?.completedAsInfo ? "info" : "neutral";
     case "failed":
@@ -48,6 +52,8 @@ export function runStatusLabel(
   switch (status) {
     case "running":
       return L("Running", "运行中");
+    case "queued":
+      return L("Queued", "排队中");
     case "waiting_approval":
       return L("Waiting for approval", "等待审批");
     case "waiting_input":

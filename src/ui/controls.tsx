@@ -55,6 +55,8 @@ export function Button(props: {
   expanded?: boolean;
   /** Whether the button opens a menu or popover (ARIA `aria-haspopup`). */
   hasPopup?: boolean;
+  /** Optional hover hint text shown on desktop pointers (even when disabled). */
+  tooltip?: string;
   onPress?: () => void;
   testID?: string;
   accessibilityLabel?: string;
@@ -124,7 +126,7 @@ export function Button(props: {
         return wash(fill.ghostPress);
     }
   };
-  return (
+  const btn = (
     <BaseButton
       testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
@@ -186,6 +188,18 @@ export function Button(props: {
         <View style={{ marginTop: (m().line - m().icon) / 2 }}><Icon name="check" size={m().icon} tint={colors.info} /></View>
       </If>
     </BaseButton>
+  );
+  if (!props.tooltip || touch) {
+    return btn;
+  }
+  return (
+    <View
+      testID={props.testID ? `${props.testID}-tooltip-anchor` : undefined}
+      tooltip={<Tooltip label={props.tooltip} />}
+      style={props.grow ? { flex: 1 } : undefined}
+    >
+      {btn}
+    </View>
   );
 }
 

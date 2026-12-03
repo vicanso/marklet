@@ -29,6 +29,7 @@ import {
 } from "./helpers";
 import { WorkflowAllowedActorsField } from "./WorkflowAllowedActorsField";
 import { WorkflowBudgetAndContractSection } from "./WorkflowBudgetAndContractSection";
+import { WorkflowConversationSection } from "./WorkflowConversationSection";
 import { WorkflowTriggersSection } from "./WorkflowTriggersSection";
 
 export interface WorkflowSettingsCardProps {
@@ -164,6 +165,13 @@ export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
 
                 <Separator />
 
+                <WorkflowConversationSection
+                  doc={props.doc}
+                  onUpdateDoc={props.onUpdateDoc}
+                />
+
+                <Separator />
+
                 <WorkflowTriggersSection doc={props.doc} onUpdateDoc={props.onUpdateDoc} />
               </>
             </AdvancedSection>
@@ -201,6 +209,16 @@ export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
           </If>
           <If when={Boolean(props.doc.schedule?.enabled)}>
             <Badge size="sm" variant="info" label={formatScheduleBadgeLabel(props.doc.schedule!)} />
+          </If>
+          <If when={Boolean(props.doc.conversation)}>
+            <Badge
+              size="sm"
+              variant="info"
+              label={L(
+                `${props.doc.conversation?.max_turns ?? 10} turns`,
+                `${props.doc.conversation?.max_turns ?? 10} 轮对话`,
+              )}
+            />
           </If>
           <If when={Boolean(props.doc.timeout?.trim())}>
             <Badge

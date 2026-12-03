@@ -61,6 +61,7 @@ Every color in TSX comes strictly from `colors` / `tints` / `token()` (`theme.ts
 | `MarkdownView` live streaming | Incremental block reuse (`options={{ streaming: true }}`), zero per-token animation | No motion |
 | `ToggleChip` (`allowed_actors` & Actor groups) | `duration.quick` (`120ms`) border/fill transition + `activeStyle` scale `press.control` (`0.96`) | Instant toggle, no scale |
 | `SqlExecutionCard` & `DataTable` preview | `Collapsible` `revealSpring: motion.control` for long SQL details + `DataTable` hover wash (`fill.ghostHover / 2`) | Instant expand & hover |
+| Test Runner Chat `List` & Prior Turns `Accordion` | Virtualized `List` (`initialScrollAtEnd`, recycled cells with parent-keyed state) + `AccordionPanel` (`motion.control`, `reveal={!reduceMotion()}`) + disabled `Button` `Tooltip` | Instant collapse/reveal & instant tooltip |
 
 ## 6. Progressive Disclosure
 
@@ -74,10 +75,10 @@ Marklet follows an **easy to start, possible to grow** authoring model: the Basi
 
 | Surface | Basic Tier (Always Visible) | Advanced Tier (`Advanced / 高级` Disclosure) |
 | --- | --- | --- |
-| **Workflow Settings** | `name`, `description`, `allowed_actors`, `input_schema` | `model`, `output_schema`, `timeout`, `max_*` limits, `token_budget`, `schedule`, `triggers` (incl. webhook `actor`) |
+| **Workflow Settings** | `name`, `description`, `allowed_actors`, `input_schema` | `model`, `output_schema`, `timeout`, `max_*` limits, `token_budget`, `conversation` (`max_turns`, `ttl`, `max_chars`), `schedule`, `triggers` (incl. webhook `actor` & `conversation.key`) |
 | **`tool` Step** | Target `tool`, `args` | Case Map (`on` / `cases`), `foreach` / `concurrency`, `checkpoint_key`, `retry`, `timeout`, `on_error`, `parallel` |
 | **`llm` Step** | Prompt body, `output_schema` | `model` override, `temperature`, `tools` allow-list, `citations` (`off` / `optional` / `required`), `workflows`, `foreach`, `retry`, `timeout`, `on_error`, `parallel` |
-| **`workflow` Step** | Target `workflow`, `args` | `actor` narrowing override, Case Map (`on` / `cases`), `foreach` / `concurrency`, `checkpoint_key`, `retry`, `timeout`, `on_error`, `parallel` |
+| **`workflow` Step** | Target `workflow`, `args` | `actor` narrowing override, `conversation.key`, Case Map (`on` / `cases`), `foreach` / `concurrency`, `checkpoint_key`, `retry`, `timeout`, `on_error`, `parallel` |
 | **`branch` Step** | `on`, `cases`, per-case `"Then"` action | — |
 | **`input` Step** | `form_schema`, prompt body | `timeout`, `on_error` |
 | **All Steps (Shared)** | Step `id` | `next`, `terminal`, `set_state`, `append_context`, `max_visits` / `on_limit` |

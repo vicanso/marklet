@@ -1,6 +1,7 @@
 export type AppSection = "overview" | "sessions" | "workflows" | "schedules" | "tools" | "settings" | "gallery";
 
 export type RunStatus =
+  | "queued"
   | "running"
   | "waiting_approval"
   | "waiting_input"
@@ -174,6 +175,8 @@ export interface RunRecord {
   origin?: RunOrigin | null;
   actor?: Actor | null;
   parent_trace_id?: string | null;
+  conversation_key?: string | null;
+  conversation_owner?: string | null;
   status: RunStatus;
   input_json: unknown;
   final_output?: string | null;
@@ -305,6 +308,7 @@ export interface StepDefinition {
   tool?: string | null;
   workflow?: string | null;
   actor?: ActorMappingConfig | null;
+  conversation?: ConversationKeyConfig | null;
   foreach?: string | null;
   item_var?: string | null;
   concurrency?: number | null;
@@ -346,6 +350,42 @@ export interface TriggerConfig {
   debounce?: string | null;
   input?: Record<string, unknown>;
   actor?: ActorMappingConfig | null;
+  conversation?: ConversationKeyConfig | null;
+}
+
+export interface ConversationKeyConfig {
+  key: string;
+}
+
+export interface ConversationPolicy {
+  max_turns?: number | null;
+  ttl?: string | null;
+  ttl_ms?: number | null;
+  max_chars?: number | null;
+}
+
+export interface ConversationTurnView {
+  turn_index?: number;
+  run_id: string;
+  actor: string;
+  input: unknown;
+  output: unknown;
+  at: string;
+}
+
+export interface ConversationResponse {
+  workspace_id: string;
+  workflow: string;
+  key: string;
+  policy: {
+    max_turns: number;
+    ttl: string;
+    ttl_ms: number;
+    max_chars: number;
+  };
+  turns: ConversationTurnView[];
+  last: ConversationTurnView | null;
+  markdown: string;
 }
 
 export interface ParsedWorkflow {
@@ -363,6 +403,8 @@ export interface ParsedWorkflow {
   token_budget?: WorkflowTokenBudget | null;
   triggers?: TriggerConfig[];
   allowed_actors?: string[];
+  conversation?: ConversationPolicy | null;
+  conversation_error?: string | null;
   input_schema?: unknown;
   output_schema?: unknown;
   steps: StepDefinition[];
@@ -781,6 +823,7 @@ export interface StatsOverview {
   rejected_runs: number;
   cancelled_runs: number;
   running_runs: number;
+  queued_runs?: number;
   waiting_approval_runs: number;
   avg_latency_ms: number;
   tokens: TokenUsage;

@@ -28,7 +28,9 @@ import {
 import {
   applyBranchThen,
   buildBranchOnChips,
+  buildVariableChips,
   countStepAdvancedConfig,
+  countWorkflowAdvancedConfig,
   inferClientToolParameters,
   resolveBranchCaseTail,
   resolveWorkflowDiagnostics,
@@ -38,7 +40,11 @@ import {
   formatCompactTokens,
   formatIntComma,
   formatTokenUsageParts,
+  isTerminalRunStatus,
   localizeOriginKind,
+  runStatusBadgeVariant,
+  runStatusIndicator,
+  runStatusLabel,
 } from "./src/lib/statusFormat";
 import { formatLocalClock } from "./src/lib/time";
 import { buildWorkflowTemplate, createDefaultStep } from "./src/lib/workflowTemplates";
@@ -3302,6 +3308,280 @@ test(
   },
   35_000,
 );
+
+test("Phase 8B: serializer conversation round-trip, advanced counters, variable chips, and queued status helpers", () => {
+  const parsed: ParsedWorkflow = {
+    name: "refund_qa",
+    description: "Multi-turn support assistant",
+    max_tool_steps: 4,
+    max_workflow_steps: 20,
+    conversation: {
+      max_turns: 12,
+      ttl: "48h",
+      max_chars: 12000,
+    },
+    triggers: [
+      {
+        id: "zendesk_hook",
+        type: "webhook",
+        actor: { id: "webhook:zendesk", display_name: "Zendesk Bot" },
+        conversation: { key: "zendesk:{{body.ticket_id}}" },
+      },
+    ],
+    steps: [
+      {
+        id: "fanout",
+        type: "workflow",
+        workflow: "refund_qa",
+        foreach: "{{input.messages}}",
+        concurrency: 3,
+        actor: { id: "{{item.sender}}" },
+        conversation: { key: "{{item.chat_id}}:{{item.sender}}" },
+        args: { question: "{{item.question}}" },
+      },
+    ],
+  };
+
+  const doc = parsedToEditableDoc(parsed, "# Prompt body");
+  expect(doc.conversation).toEqual({
+    max_turns: 12,
+    ttl: "48h",
+    max_chars: 12000,
+  });
+  expect(doc.triggers?.[0]?.conversation?.key).toBe("zendesk:{{body.ticket_id}}");
+  expect(doc.steps[0]?.conversation?.key).toBe("{{item.chat_id}}:{{item.sender}}");
+
+  expect(countWorkflowAdvancedConfig(doc)).toBeGreaterThanOrEqual(2);
+  expect(countStepAdvancedConfig(doc.steps[0]!)).toBeGreaterThanOrEqual(3);
+
+  const chips = buildVariableChips(doc, [], doc.steps[0]!, 0);
+  expect(chips).toContain("{{conversation}}");
+  expect(chips).toContain("{{conversation.key}}");
+  expect(chips).toContain("{{conversation.last.output?}}");
+
+  const md = serializeWorkflowMarkdown(doc);
+  expect(md).toContain("conversation:");
+  expect(md).toContain("max_turns: 12");
+  expect(md).toContain("ttl: 48h");
+  expect(md).toContain("max_chars: 12000");
+  expect(md).toContain('key: "zendesk:{{body.ticket_id}}"');
+  expect(md).toContain('key: "{{item.chat_id}}:{{item.sender}}"');
+
+  // Queued status parity
+  expect(runStatusIndicator("queued")).toBe("queued");
+  expect(runStatusBadgeVariant("queued")).toBe("neutral");
+  expect(["Queued", "排队中"]).toContain(runStatusLabel("queued"));
+  expect(isTerminalRunStatus("queued")).toBe(false);
+});
+
+test(
+  "Phase 8B: ConversationRunHarness renders Queued badge/cancel, Accordion prior turns, and Chat List [S1] Citation Popover + disabled Add to Eval Suite",
+  async () => {
+    const app = await open("./src/components/ConversationRunHarness.tsx", {
+      platform: "macos",
+      width: 1280,
+      height: 840,
+    });
+
+    // 1. Queued status in SessionListRow & RunExecutionView header + conversation_key beside Actor
+    await app.waitFor("id:run-conversation-key-badge", { timeout: 10_000 });
+    expect(app.texts().some((t) => t === "Queued" || t === "排队中")).toBe(true);
+    expect(app.texts().some((t) => t.includes("Alice") || t.includes("user:alice"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("room-42:user:alice"))).toBe(true);
+
+    // 2. Cancel queued run
+    await app.waitFor("id:harness-cancel-queued", { timeout: 10_000 });
+    await app.press("id:harness-cancel-queued");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("cancelled=1")),
+      { timeout: 10_000 },
+    );
+
+    // 3. Accordion prior turns -> expand Turn 1 and invoke Open run
+    await app.waitFor("id:run-conversation-turns-accordion", { timeout: 10_000 });
+    await app.press("id:run-prior-turn-trigger-0");
+    await app.waitFor("id:run-prior-turn-open-0", { timeout: 10_000 });
+    await app.press("id:run-prior-turn-open-0");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("opened=trace_turn_1")),
+      { timeout: 10_000 },
+    );
+
+    // 4. Virtualized Chat List turns, [S1] Citation Popover, and disabled Add to Eval Suite
+    await app.waitFor("id:wf-chat-turns-list", { timeout: 10_000 });
+    await app.waitFor("id:wf-chat-turn-0", { timeout: 10_000 });
+    await app.waitFor("id:wf-chat-turn-1", { timeout: 10_000 });
+    await app.waitFor("id:wf-chat-citation-0-S1", { timeout: 10_000 });
+    await app.press("id:wf-chat-citation-0-S1");
+    await app.waitFor("id:wf-chat-citation-0-popover-content-S1", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("knowledge/refund_policy.md"))).toBe(true);
+    await app.keyboard.press("escape");
+    await app.waitFor("id:wf-chat-citation-0-popover-content-S1", { state: "gone", timeout: 10_000 });
+
+    // Disabled "Add to Eval Suite" shows tooltip anchor and stays non-interactive
+    await app.waitFor("id:wf-chat-add-eval-0", { timeout: 10_000 });
+    expect(app.shows("id:wf-chat-add-eval-0-tooltip-anchor")).toBe(true);
+  },
+  35_000,
+);
+
+test(
+  "Phase 8B E2E: Conversation settings & trigger/step builders, Test Runner Chat mode, Actor picker, Save as test case, New conversation, and SessionsPage Accordion",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 860,
+    });
+
+    const suffix = Date.now().toString(36);
+    const builderWfName = `p8_builder_${suffix}`;
+    const chatWfName = `p8_chat_${suffix}`;
+
+    // 1. Verify non-conversation workflow hides "Chat" tab and builder edits serialize conversation fields
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:new-wf-name-input", { timeout: 10_000 });
+    await app.type("id:new-wf-name-input", builderWfName);
+    await app.press("id:create-workflow-submit-btn");
+    await app.waitUntil(() => !app.shows("id:create-workflow-submit-btn"), { timeout: 10_000 });
+
+    await app.waitFor("id:wf-test-runner-pane", { timeout: 10_000 });
+    expect(app.shows("id:wf-pane-tab-chat")).toBe(false);
+
+    await app.press("id:wf-settings-toggle");
+    await app.waitFor("id:wf-settings-advanced", { timeout: 10_000 });
+    if (!app.shows("id:wf-setting-conversation-enabled")) {
+      await app.press("id:wf-settings-advanced");
+      await app.waitFor("id:wf-setting-conversation-enabled", { timeout: 10_000 });
+    }
+    await app.press("id:wf-setting-conversation-enabled");
+    await app.waitFor("id:wf-setting-conversation-ttl", { timeout: 10_000 });
+    await app.clear("id:wf-setting-conversation-ttl");
+    await app.type("id:wf-setting-conversation-ttl", "6h");
+
+    await app.waitFor("id:wf-trigger-add-webhook", { timeout: 10_000 });
+    await app.press("id:wf-trigger-add-webhook");
+    await app.waitFor("id:wf-trigger-conversation-key-0", { timeout: 10_000 });
+    await app.type("id:wf-trigger-conversation-key-0", "hook:{{body.user_id}}");
+
+    await app.press("id:wf-add-step-workflow");
+    await app.waitFor("id:wf-step-advanced", { timeout: 10_000 });
+    if (!app.shows("id:step-subwf-conversation-key")) {
+      await app.press("id:wf-step-advanced");
+      await app.waitFor("id:step-subwf-conversation-key", { timeout: 10_000 });
+    }
+    await app.type("id:step-subwf-conversation-key", "{{item.chat_id}}:{{item.sender}}");
+
+    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    const serialized = app.value("id:wf-markdown-editor");
+    expect(serialized).toContain("conversation:");
+    expect(serialized).toContain("max_turns: 10");
+    expect(serialized).toContain("ttl: 6h");
+    expect(serialized).toContain('key: "hook:{{body.user_id}}"');
+    expect(serialized).toContain('key: "{{item.chat_id}}:{{item.sender}}"');
+
+    // 2. Create clean single-prompt conversation workflow, save, and run multi-turn Chat
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:new-wf-name-input", { timeout: 10_000 });
+    await app.type("id:new-wf-name-input", chatWfName);
+    await app.press("id:create-workflow-submit-btn");
+    await app.waitUntil(() => !app.shows("id:create-workflow-submit-btn"), { timeout: 10_000 });
+
+    await app.waitFor("id:wf-view-visual", { timeout: 10_000 });
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-settings-toggle", { timeout: 10_000 });
+    await app.press("id:wf-settings-toggle");
+    await app.waitFor("id:wf-settings-advanced", { timeout: 10_000 });
+    if (!app.shows("id:wf-setting-conversation-enabled")) {
+      await app.press("id:wf-settings-advanced");
+      await app.waitFor("id:wf-setting-conversation-enabled", { timeout: 10_000 });
+    }
+    await app.press("id:wf-setting-conversation-enabled");
+    await app.waitFor("id:save-workflow-btn", { timeout: 10_000 });
+    await app.press("id:save-workflow-btn");
+
+    // 3. "Chat" tab appears after workflow declares `conversation:`
+    await app.waitFor("id:wf-pane-tab-chat", { timeout: 15_000 });
+    await app.press("id:wf-pane-tab-chat");
+    await app.waitFor("id:wf-chat-turns-list", { timeout: 10_000 });
+    await app.waitFor("id:wf-chat-empty", { timeout: 10_000 });
+
+    // Simulated Actor preset
+    await app.waitFor("id:wf-chat-actor-preset-user:alice", { timeout: 10_000 });
+    await app.press("id:wf-chat-actor-preset-user:alice");
+    expect(app.value("id:wf-chat-actor-id")).toBe("user:alice");
+
+    const initialConvKey = app.value("id:wf-chat-conversation-key") ?? "";
+    expect(initialConvKey.length).toBeGreaterThan(0);
+
+    // Send Turn 1
+    await app.type("id:wf-chat-input", "First multi-turn question");
+    await app.press("id:wf-chat-send-btn");
+    await app.waitFor("id:wf-chat-turn-0", { timeout: 15_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("First multi-turn question")),
+      { timeout: 15_000 },
+    );
+
+    // Send Turn 2
+    await app.type("id:wf-chat-input", "Second follow-up question");
+    await app.press("id:wf-chat-send-btn");
+    await app.waitFor("id:wf-chat-turn-1", { timeout: 15_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("Second follow-up question")),
+      { timeout: 15_000 },
+    );
+
+    // Wait for Turn 1 & Turn 2 completion + verify disabled Add to Eval Suite and Save as test case
+    await app.waitFor("id:wf-chat-save-test-0", { timeout: 15_000 });
+    expect(app.shows("id:wf-chat-add-eval-0")).toBe(true);
+    await app.press("id:wf-chat-save-test-0");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("Saved as test case") || t.includes("已保存为测试用例")),
+      { timeout: 10_000 },
+    );
+
+    // 4. Open Turn 2 trace in SessionsPage -> verify conversation_key badge + Accordion prior turn linking to Turn 1
+    await app.waitFor("id:wf-chat-open-run-1", { timeout: 10_000 });
+    await app.press("id:wf-chat-open-run-1");
+    await app.waitFor("id:session-run-actor-badge", { timeout: 10_000 });
+    await app.waitFor("id:session-run-conversation-badge", { timeout: 10_000 });
+    await app.waitFor("id:run-conversation-turns-accordion", { timeout: 10_000 });
+    await app.waitFor("id:run-prior-turn-trigger-0", { timeout: 10_000 });
+    await app.press("id:run-prior-turn-trigger-0");
+    await app.waitFor("id:run-prior-turn-open-0", { timeout: 10_000 });
+    await app.press("id:run-prior-turn-open-0");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("First multi-turn question")),
+      { timeout: 10_000 },
+    );
+
+    // 5. Return to Workflows Chat mode and test "New conversation" reset
+    await app.press("id:nav-workflows");
+    await app.waitFor(`id:workflow-item-${chatWfName}`, { timeout: 10_000 });
+    await app.press(`id:workflow-item-${chatWfName}`);
+    await app.waitFor("id:wf-pane-tab-chat", { timeout: 10_000 });
+    await app.press("id:wf-pane-tab-chat");
+    await app.waitFor("id:wf-chat-new-conversation", { timeout: 10_000 });
+    await app.press("id:wf-chat-new-conversation");
+    await app.waitFor("id:wf-chat-empty", { timeout: 10_000 });
+    await app.waitUntil(
+      () => {
+        const nextKey = app.value("id:wf-chat-conversation-key") ?? "";
+        return nextKey.length > 0 && nextKey !== initialConvKey;
+      },
+      { timeout: 10_000 },
+    );
+  },
+  90_000,
+);
+
 
 
 

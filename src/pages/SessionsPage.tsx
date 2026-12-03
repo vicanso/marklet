@@ -407,6 +407,7 @@ export function SessionsPage() {
           <>
             <If
               when={
+                detail()?.run.status === "queued" ||
                 detail()?.run.status === "running" ||
                 detail()?.run.status === "waiting_approval" ||
                 detail()?.run.status === "waiting_input"
@@ -498,6 +499,14 @@ export function SessionsPage() {
                         }
                       />
                       <RunActorBadge actor={detail()!.run.actor} testID="session-run-actor-badge" />
+                      <If when={Boolean(detail()!.run.conversation_key)}>
+                        <View testID="session-run-conversation-badge">
+                          <Badge
+                            variant="neutral"
+                            label={`${L("Conv", "会话")}: ${detail()!.run.conversation_key}`}
+                          />
+                        </View>
+                      </If>
                       <Text style={{ fontFamily: mono, fontSize: 12.5, color: colors.faint }}>
                         {detail()!.run.trace_id}
                       </Text>

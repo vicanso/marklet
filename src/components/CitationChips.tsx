@@ -328,6 +328,7 @@ function CitationChip(props: { citation: CitationRecord; testIdPrefix: string })
 export function CitationChipsRow(props: {
   citations: CitationRecord[];
   testIdPrefix: string;
+  resetKey?: string;
 }) {
   return (
     <If when={props.citations.length > 0}>
@@ -344,7 +345,7 @@ export function CitationChipsRow(props: {
         <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.faint }}>
           {L("Sources", "引用来源")}
         </Text>
-        <Each of={props.citations} key={(c) => c.id}>
+        <Each of={props.citations} key={(c) => `${props.resetKey ?? props.testIdPrefix}:${c.id}`}>
           {(cit) => <CitationChip citation={cit()} testIdPrefix={props.testIdPrefix} />}
         </Each>
       </View>
@@ -356,9 +357,10 @@ export function RunCitationChips(props: {
   markdown: string;
   steps: StepExecutionRecord[];
   testIdPrefix: string;
+  resetKey?: string;
 }) {
   const resolved = () => resolveRunOutputCitations(props.markdown, props.steps);
-  return <CitationChipsRow citations={resolved()} testIdPrefix={props.testIdPrefix} />;
+  return <CitationChipsRow citations={resolved()} testIdPrefix={props.testIdPrefix} resetKey={props.resetKey} />;
 }
 
 export function StepCitationChips(props: {

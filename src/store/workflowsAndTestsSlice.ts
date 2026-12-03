@@ -10,6 +10,8 @@ import {
   storeSignals,
 } from "./state";
 import type {
+  ConversationResponse,
+  RunDetail,
   RunTestsSummary,
   SaveTestCaseResult,
   TestFileDiagnostic,
@@ -258,4 +260,38 @@ export async function deleteWorkflow(
     title: L(`Deleted workflow ${workflowName}`, `已删除工作流 ${workflowName}`),
     tone: "info",
   });
+}
+
+export async function fetchWorkflowConversation(
+  workflowName: string,
+  key: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<ConversationResponse> {
+  return await apiJson<ConversationResponse>(
+    "GET",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/workflows/${encodeURIComponent(workflowName)}/conversations/${encodeURIComponent(key)}`,
+  );
+}
+
+export async function deleteWorkflowConversation(
+  workflowName: string,
+  key: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<{ ok: boolean; workspace_id: string; workflow: string; key: string; deleted: number }> {
+  const res = await apiJson<{
+    ok: boolean;
+    workspace_id: string;
+    workflow: string;
+    key: string;
+    deleted: number;
+  }>(
+    "DELETE",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/workflows/${encodeURIComponent(workflowName)}/conversations/${encodeURIComponent(key)}`,
+  );
+  storeSignals.conversationRevision.update((n) => n + 1);
+  return res;
+}
+
+export async function fetchRunDetail(traceId: string): Promise<RunDetail> {
+  return await apiJson<RunDetail>("GET", `/api/v1/runs/${encodeURIComponent(traceId)}`);
 }

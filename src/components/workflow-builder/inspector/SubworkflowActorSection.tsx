@@ -67,3 +67,31 @@ export function SubworkflowActorSection(props: {
     </View>
   );
 }
+
+export function SubworkflowConversationSection(props: {
+  step: StepDefinition;
+  onUpdateStep: (updater: (step: StepDefinition) => StepDefinition) => void;
+}) {
+  return (
+    <Field
+      label={L("Conversation key (optional)", "会话键 (可选)")}
+      description={L(
+        "Preserve and inject {{conversation}} across calls to a conversation-enabled sub-workflow.",
+        "在开启了多轮对话策略的子工作流多次调用之间保留并注入 {{conversation}}。",
+      )}
+    >
+      <Input
+        testID="step-subwf-conversation-key"
+        accessibilityLabel={L("Sub-workflow conversation key", "子工作流会话键")}
+        value={props.step.conversation?.key ?? ""}
+        placeholder="{{item.chat_id}}:{{item.sender}}"
+        onChange={(val) =>
+          props.onUpdateStep((s) => ({
+            ...s,
+            conversation: val.trim() ? { key: val } : undefined,
+          }))
+        }
+      />
+    </Field>
+  );
+}

@@ -158,13 +158,14 @@ export function Sidebar() {
     getWorkspaces().find((w) => w.id === getActiveWorkspaceId()) ?? getWorkspaces()[0] ?? null;
 
   const pinnedPresets = () => getQuickRunPresets().filter((p) => p.pinned);
-  const runningSessions = () => getSessions().filter((s) => s.status === "running");
+  const runningSessions = () =>
+    getSessions().filter((s) => s.status === "running" || s.status === "queued");
   const recentSessions = () => {
     const limit = getRecentRunsLimit();
     const out: SessionSummary[] = [];
     const seenEmptyScheduledWf = new Set<string>();
     for (const s of getSessions()) {
-      if (s.status === "running") continue;
+      if (s.status === "running" || s.status === "queued") continue;
       const isEmptyScheduledTick =
         s.source === "schedule" &&
         s.status === "completed" &&
@@ -228,7 +229,10 @@ export function Sidebar() {
     return getSessions()
       .filter(
         (s) =>
-          s.status === "running" || s.status === "waiting_approval" || s.status === "waiting_input",
+          s.status === "running" ||
+          s.status === "queued" ||
+          s.status === "waiting_approval" ||
+          s.status === "waiting_input",
       )
       .map((s) => ({ trace_id: s.latest_trace_id }));
   };

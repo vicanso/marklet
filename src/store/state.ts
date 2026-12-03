@@ -69,7 +69,8 @@ export const storeSignals = {
   workflowDraft: signal<string>(""),
   workflowLiveTraceId: signal<string | null>(null),
   workflowLiveDetail: signal<RunDetail | null>(null),
-  workflowPaneTab: signal<"run" | "tests">("run"),
+  workflowPaneTab: signal<"run" | "chat" | "tests">("run"),
+  conversationRevision: signal(0),
   workspaceTestSuites: signal<WorkflowTestSuiteSummary[]>([]),
   workspaceTestDiagnostics: signal<TestFileDiagnostic[]>([]),
   lastTestRunSummary: signal<RunTestsSummary | null>(null),
@@ -160,7 +161,8 @@ export const getWorkflowDraft = () => storeSignals.workflowDraft();
 export const getWorkflowLiveTraceId = () => storeSignals.workflowLiveTraceId();
 export const getWorkflowLiveDetail = () => storeSignals.workflowLiveDetail();
 export const getWorkflowPaneTab = () => storeSignals.workflowPaneTab();
-export const setWorkflowPaneTab = (tab: "run" | "tests") => {
+export const getConversationRevision = () => storeSignals.conversationRevision();
+export const setWorkflowPaneTab = (tab: "run" | "chat" | "tests") => {
   storeSignals.workflowPaneTab.set(tab);
 };
 export const getWorkspaceTestSuites = () => storeSignals.workspaceTestSuites();

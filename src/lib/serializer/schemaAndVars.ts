@@ -31,6 +31,7 @@ export interface EditableWorkflowDoc {
   token_budget: WorkflowTokenBudget | null;
   triggers?: TriggerConfig[];
   allowed_actors?: string[];
+  conversation?: import("../../store/types").ConversationPolicy | null;
   input_schema: Record<string, unknown> | null;
   output_schema?: Record<string, unknown> | null;
   steps: StepDefinition[];
