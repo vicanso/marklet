@@ -328,3 +328,83 @@ async fn run_mysql_query(
         truncated,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn read_only_sqlite_transaction_rejects_writes() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path();
+        let db_path = ws.join("orders.sqlite");
+        let seed_opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let mut seed_conn = SqliteConnection::connect_with(&seed_opts).await.unwrap();
+        sqlx::query("CREATE TABLE orders (id INTEGER PRIMARY KEY, note TEXT NOT NULL)")
+            .execute(&mut seed_conn)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO orders (id, note) VALUES (1, 'initial')")
+            .execute(&mut seed_conn)
+            .await
+            .unwrap();
+        drop(seed_conn);
+
+        // Bypass AST guard and execute mutating SQL directly through `run_driver_query`
+        // under `ConnectionAccess::Read` (`read_only(true)` + `PRAGMA query_only = ON` + `BEGIN ... ROLLBACK`).
+        let insert_err = run_driver_query(
+            SqlDriver::Sqlite,
+            ws,
+            "sqlite://orders.sqlite",
+            "INSERT INTO orders (id, note) VALUES (99, 'mutated')",
+            &[],
+            10,
+            5_000,
+            ConnectionAccess::Read,
+        )
+        .await
+        .err()
+        .expect("INSERT must fail on read-only SQLite connection");
+        assert!(
+            insert_err.contains("sql_execution_error:")
+                && insert_err.to_lowercase().contains("readonly"),
+            "unexpected insert error: {insert_err}"
+        );
+
+        let pragma_err = run_driver_query(
+            SqlDriver::Sqlite,
+            ws,
+            "sqlite://orders.sqlite",
+            "PRAGMA user_version = 42",
+            &[],
+            10,
+            5_000,
+            ConnectionAccess::Read,
+        )
+        .await
+        .err()
+        .expect("mutating PRAGMA must fail on read-only SQLite connection");
+        assert!(
+            pragma_err.contains("sql_execution_error:")
+                && pragma_err.to_lowercase().contains("readonly"),
+            "unexpected pragma error: {pragma_err}"
+        );
+
+        let verify = run_driver_query(
+            SqlDriver::Sqlite,
+            ws,
+            "sqlite://orders.sqlite",
+            "SELECT id, note FROM orders ORDER BY id",
+            &[],
+            10,
+            5_000,
+            ConnectionAccess::Read,
+        )
+        .await
+        .expect("SELECT should still succeed");
+        assert_eq!(verify.rows, vec![json!({ "id": 1, "note": "initial" })]);
+    }
+}

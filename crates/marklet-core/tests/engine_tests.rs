@@ -9530,23 +9530,12 @@ async fn phase6a_limit_rewrite_readonly_tx_and_traces() {
       tables:
         orders:
           columns: [id, total_cents, status]
-  - name: rw_db
-    kind: sql
-    driver: sqlite
-    access: read
-    url: sqlite://orders.sqlite
 "#,
     )
     .unwrap();
     std::fs::write(
         ws.join("config/tools.yaml"),
-        r#"tools:
-  - name: bad_write_via_sqlite
-    type: sql
-    description: read connection mutating pragma test
-    connection: rw_db
-    query: "SELECT * FROM pragma_table_info('orders')"
-"#,
+        "tools: []\n",
     )
     .unwrap();
 
@@ -9649,11 +9638,13 @@ steps:
     assert_eq!(tc2.row_count, Some(3));
     assert_eq!(tc2.sources[0].limit_applied, Some(false));
 
-    // Read-only SQLite tx guard rejects mutating PRAGMA/INSERT even via non-adhoc path
-    let bad_res = registry
+    // Ad-hoc AST guard rejects INSERT pre-DB (`sql_rejected: not_select:`); runtime SQLite
+    // read-only transaction enforcement (`read_only(true)` + `PRAGMA query_only = ON`) is covered
+    // directly in `sql_drivers::tests::read_only_sqlite_transaction_rejects_writes`.
+    let non_denied_fn = registry
         .execute("analytics.query", &json!({ "sql": "SELECT randomblob(4) FROM orders" }), &resolver, &redactor)
         .await;
-    assert!(bad_res.is_ok()); // read-only function ok; test actual read-only file tx refusal on SQLite write:
+    assert!(non_denied_fn.is_ok());
     let write_res = registry
         .execute("analytics.query", &json!({ "sql": "INSERT INTO orders (id, customer_email, total_cents, status) VALUES (999, 'x', 1, 'bad')" }), &resolver, &redactor)
         .await;
