@@ -119,6 +119,32 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.to_string()
 }
 
+pub fn is_inline_shell_script_arg(
+    command: Option<&str>,
+    args: &[String],
+    arg_idx: usize,
+) -> bool {
+    if arg_idx != 1 {
+        return false;
+    }
+    let flag = args.first().map(String::as_str);
+    if !matches!(flag, Some("-c" | "/C" | "/c")) {
+        return false;
+    }
+    let Some(cmd_raw) = command.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let file_name = Path::new(cmd_raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(cmd_raw)
+        .to_ascii_lowercase();
+    matches!(
+        file_name.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "cmd" | "cmd.exe"
+    )
+}
+
 pub async fn execute_bash_tool(
     config: &ToolConfig,
     args: &Value,
@@ -146,7 +172,7 @@ pub async fn execute_bash_tool(
     };
 
     let mut rendered_args = Vec::with_capacity(config.args.len());
-    for arg_tpl in &config.args {
+    for (arg_idx, arg_tpl) in config.args.iter().enumerate() {
         if standalone_optional_placeholder_missing(arg_tpl, args) {
             continue;
         }
@@ -154,10 +180,15 @@ pub async fn execute_bash_tool(
             Ok(s) => s,
             Err(e) => return ToolExecOutcome::ValidationError(e),
         };
-        let with_secrets = match resolver.resolve_template(&with_params, redactor) {
-            Ok(s) => s,
-            Err(e) => return ToolExecOutcome::Error(e.to_string()),
-        };
+        let with_secrets =
+            if is_inline_shell_script_arg(config.command.as_deref(), &config.args, arg_idx) {
+                with_params
+            } else {
+                match resolver.resolve_template(&with_params, redactor) {
+                    Ok(s) => s,
+                    Err(e) => return ToolExecOutcome::Error(e.to_string()),
+                }
+            };
         rendered_args.push(with_secrets);
     }
 
@@ -173,21 +204,33 @@ pub async fn execute_bash_tool(
         _ => workspace_dir.to_path_buf(),
     };
 
-    let mut cmd = Command::new(&resolved_cmd);
-    cmd.args(&rendered_args)
-        .current_dir(&cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
+    let mut resolved_env = BTreeMap::new();
     for (k, v) in &config.env {
         let resolved_val = match resolver.resolve_template(v, redactor) {
             Ok(val) => val,
             Err(e) => return ToolExecOutcome::Error(e.to_string()),
         };
-        cmd.env(k, resolved_val);
+        resolved_env.insert(
+            k.clone(),
+            crate::shell_env::expand_path_if_key(k, &resolved_val),
+        );
     }
+
+    let effective_child_path = match resolved_env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
+        Some((_, v)) => std::ffi::OsStr::new(v.as_str()),
+        None => crate::shell_env::effective_path(),
+    };
+    let resolved_cmd = crate::shell_env::resolve_program_in_path(&resolved_cmd, effective_child_path);
+
+    let mut cmd = Command::new(&resolved_cmd);
+    cmd.args(&rendered_args)
+        .current_dir(&cwd)
+        .env("PATH", crate::shell_env::effective_path())
+        .envs(&resolved_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let timeout_dur = Duration::from_millis(config.timeout_ms.max(100));
     let output_res = tokio::time::timeout(timeout_dur, cmd.output()).await;
@@ -276,8 +319,11 @@ pub async fn execute_scheduled_bash_script(
             continue;
         }
         match resolver.resolve_template(v, redactor) {
-            Ok(val) => {
-                redactor.register(&val);
+            Ok(raw_val) => {
+                if !key.eq_ignore_ascii_case("PATH") {
+                    redactor.register(&raw_val);
+                }
+                let val = crate::shell_env::expand_path_if_key(key, &raw_val);
                 resolved_env.insert(key.to_string(), val);
             }
             Err(e) => return ToolExecOutcome::Error(e.to_string()),
@@ -362,6 +408,7 @@ pub async fn execute_scheduled_bash_script(
     };
 
     cmd.current_dir(&resolved_cwd)
+        .env("PATH", crate::shell_env::effective_path())
         .envs(&resolved_env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -498,6 +545,62 @@ mod tests {
         match script_outcome {
             ToolExecOutcome::Success(out) => assert!(out.contains("from_file:done"), "got: {out}"),
             other => panic!("expected script file success, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_tool_sh_minus_c_preserves_shell_vars_and_resolves_env_secrets() {
+        use crate::config::tools::ToolType;
+        use serde_json::json;
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::write(ws.join(".env"), "MY_SECRET=super_secret_token_999\n").unwrap();
+
+        let resolver = SecretResolver::new(home, Some(&ws));
+        let redactor = SecretRedactor::new();
+        let mut env = BTreeMap::new();
+        env.insert("API_TOKEN".to_string(), "${MY_SECRET}".to_string());
+
+        let cfg = ToolConfig {
+            name: "job_gitpull".to_string(),
+            display_name: None,
+            tool_type: ToolType::Bash,
+            description: "inline sh test".to_string(),
+            command: Some("/bin/sh".to_string()),
+            args: vec![
+                "-c".to_string(),
+                "for dir in */; do [ -e \"${dir}.git\" ] || echo \"skip:${dir%/}\"; done; echo \"tok=$API_TOKEN\"".to_string(),
+            ],
+            cwd: None,
+            runtime: None,
+            script: None,
+            code: None,
+            env,
+            allowed_hosts: Vec::new(),
+            url: None,
+            method: None,
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_ms: 5_000,
+            max_output_chars: 4_000,
+            require_approval: false,
+            parameters: None,
+            output_schema: None,
+            source_file: None,
+        };
+
+        let outcome = execute_bash_tool(&cfg, &json!({}), &ws, &resolver, &redactor).await;
+        match outcome {
+            ToolExecOutcome::Success(out) => {
+                assert!(out.contains("skip:sub"), "got: {out}");
+                assert!(out.contains("tok=[REDACTED]"), "got: {out}");
+                assert!(!out.contains("super_secret_token_999"));
+            }
+            other => panic!("expected success, got: {other:?}"),
         }
     }
 }

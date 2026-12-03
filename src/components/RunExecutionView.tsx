@@ -1,8 +1,14 @@
 import { type JSX, signal, Text, View } from "nsh";
 import { L, localizeActor } from "../lib/i18n";
-import { formatJsonPretty, hasEditedArgsDiff, runStatusBadgeVariant, runStatusIndicator, runStatusLabel } from "../lib/statusFormat";
+import {
+  formatJsonPretty,
+  formatTokenUsageParts,
+  hasEditedArgsDiff,
+  runStatusBadgeVariant,
+  runStatusIndicator,
+  runStatusLabel,
+} from "../lib/statusFormat";
 import { formatDuration } from "../lib/time";
-import { formatTokenCount } from "../lib/workflowI18n";
 import type { ApprovalRequestRecord, RunDetail } from "../store/types";
 import {
   alpha,
@@ -30,11 +36,18 @@ import { StepTimeline } from "./StepTimeline";
 
 export { runStatusBadgeVariant, runStatusIndicator, runStatusLabel };
 
-/** Aggregate latency and total tokens from completed steps when run-level totals are not finalized yet. */
-export function computeEffectiveRunMetrics(detail: RunDetail): {
+export interface EffectiveRunMetrics {
   latencyMs: number;
   totalTokens: number;
-} {
+  promptTokens: number;
+  completionTokens: number;
+  cachedPromptTokens: number;
+  reasoningTokens: number;
+  estimated: boolean;
+}
+
+/** Aggregate latency and detailed token breakdown from completed steps when run-level totals are not finalized yet. */
+export function computeEffectiveRunMetrics(detail: RunDetail): EffectiveRunMetrics {
   let latencyMs = detail.run.latency_ms;
   if (latencyMs <= 0) {
     const stepSum = detail.steps.reduce((acc, s) => acc + (s.latency_ms ?? 0), 0);
@@ -52,12 +65,45 @@ export function computeEffectiveRunMetrics(detail: RunDetail): {
     }
   }
 
-  let totalTokens = detail.run.total_tokens.total_tokens;
-  if (totalTokens <= 0) {
-    totalTokens = detail.steps.reduce((acc, s) => acc + (s.token_usage?.total_tokens ?? 0), 0);
+  const runTok = detail.run.total_tokens;
+  if (runTok.total_tokens > 0 || runTok.prompt_tokens > 0 || runTok.completion_tokens > 0) {
+    return {
+      latencyMs,
+      totalTokens: runTok.total_tokens,
+      promptTokens: runTok.prompt_tokens,
+      completionTokens: runTok.completion_tokens,
+      cachedPromptTokens: runTok.cached_prompt_tokens ?? 0,
+      reasoningTokens: runTok.reasoning_tokens ?? 0,
+      estimated: Boolean(runTok.estimated),
+    };
   }
 
-  return { latencyMs, totalTokens };
+  let totalTokens = 0;
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let cachedPromptTokens = 0;
+  let reasoningTokens = 0;
+  let estimated = Boolean(runTok.estimated);
+  for (const step of detail.steps) {
+    const u = step.token_usage;
+    if (!u) continue;
+    totalTokens += u.total_tokens ?? 0;
+    promptTokens += u.prompt_tokens ?? 0;
+    completionTokens += u.completion_tokens ?? 0;
+    cachedPromptTokens += u.cached_prompt_tokens ?? 0;
+    reasoningTokens += u.reasoning_tokens ?? 0;
+    if (u.estimated) estimated = true;
+  }
+
+  return {
+    latencyMs,
+    totalTokens,
+    promptTokens,
+    completionTokens,
+    cachedPromptTokens,
+    reasoningTokens,
+    estimated,
+  };
 }
 
 /** Compact 1-line expandable summary for already-resolved tool approval requests. */
@@ -279,9 +325,16 @@ export function RunExecutionView(props: RunExecutionViewProps) {
                       `耗时 ${formatDuration(metrics().latencyMs)}`,
                     )
                   : null,
-                metrics().totalTokens > 0
-                  ? `${props.detail.run.total_tokens.estimated ? "~" : ""}${formatTokenCount(metrics().totalTokens)} tok`
-                  : null,
+                ...(metrics().totalTokens > 0
+                  ? formatTokenUsageParts({
+                      total_tokens: metrics().totalTokens,
+                      prompt_tokens: metrics().promptTokens,
+                      completion_tokens: metrics().completionTokens,
+                      cached_prompt_tokens: metrics().cachedPromptTokens,
+                      reasoning_tokens: metrics().reasoningTokens,
+                      estimated: metrics().estimated,
+                    })
+                  : []),
               ]
                 .filter(Boolean)
                 .join(" · ")}

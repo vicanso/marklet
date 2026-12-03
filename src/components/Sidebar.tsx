@@ -5,9 +5,11 @@ import { runStatusIndicator } from "../lib/statusFormat";
 import {
   getQuickRunPresets,
   getRecentRunsLimit,
+  getSidebarRecentOpen,
   getSidebarSections,
   removeQuickRunPreset,
   setCustomizeTabActive,
+  setSidebarRecentOpen,
   type QuickRunPreset,
 } from "../lib/preferences";
 import { since } from "../lib/time";
@@ -72,10 +74,15 @@ function SideHeading(props: {
   count?: number | string;
   accent?: boolean;
   open?: Signal<boolean>;
+  isOpen?: boolean;
+  onToggle?: () => void;
   action?: JSX.Element;
   testID?: string;
 }) {
   const o = props.open;
+  const collapsible = Boolean(o || props.onToggle);
+  const expanded = () => (o ? o() : Boolean(props.isOpen));
+  const handleToggle = o ? () => o.set(!o()) : props.onToggle;
   return (
     <View
       style={{
@@ -90,9 +97,9 @@ function SideHeading(props: {
     >
       <View
         testID={props.testID}
-        onPress={o ? () => o.set(!o()) : undefined}
-        role={o ? "button" : undefined}
-        hoverStyle={o ? { opacity: 0.8 } : undefined}
+        onPress={handleToggle}
+        role={collapsible ? "button" : undefined}
+        hoverStyle={collapsible ? { opacity: 0.8 } : undefined}
         style={{
           flex: 1,
           minWidth: 0,
@@ -104,8 +111,8 @@ function SideHeading(props: {
         <Text style={{ flexShrink: 1, fontSize: 12, fontWeight: "600", color: colors.muted, letterSpacing: 0.4 }}>
           {props.title}
         </Text>
-        <If when={Boolean(o)}>
-          <Icon name={o?.() ? "chevron-up" : "chevron-down"} size={12} tint={colors.faint} />
+        <If when={collapsible}>
+          <Icon name={expanded() ? "chevron-up" : "chevron-down"} size={12} tint={colors.faint} />
         </If>
       </View>
       <If when={props.count !== undefined && props.count !== 0}>
@@ -134,7 +141,6 @@ function SideEmpty(props: { text: string }) {
 }
 
 export function Sidebar() {
-  const recentOpen = signal(true);
   const presetDialogOpen = signal(false);
   const editingPreset = signal<QuickRunPreset | null>(null);
   const launchingPresetId = signal<string | null>(null);
@@ -672,8 +678,13 @@ export function Sidebar() {
           {/* Recent */}
           <If when={getSidebarSections().recent && recentSessions().length > 0}>
             <>
-              <SideHeading title={L("Recent", "最近运行")} open={recentOpen} testID="side-recent" />
-              <Each of={recentOpen() ? recentSessions() : []} key={(s) => s.session_id}>
+              <SideHeading
+                title={L("Recent", "最近运行")}
+                isOpen={getSidebarRecentOpen()}
+                onToggle={() => setSidebarRecentOpen(!getSidebarRecentOpen())}
+                testID="side-recent"
+              />
+              <Each of={getSidebarRecentOpen() ? recentSessions() : []} key={(s) => s.session_id}>
                 {(sess) => (
                   <SidebarRow
                     onPress={() => void openRunDetail(sess().latest_trace_id)}

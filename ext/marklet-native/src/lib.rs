@@ -214,10 +214,17 @@ async fn bootstrap_inner() -> Result<String, String> {
     let health_raw = request_with_handle(&handle, "GET", "/api/v1/health", None).await?;
     let ws_raw = request_with_handle(&handle, "GET", "/api/v1/workspaces", None).await?;
     let apr_raw = request_with_handle(&handle, "GET", "/api/v1/approvals", None).await?;
+    let prefs_raw = request_with_handle(&handle, "GET", "/api/v1/preferences", None)
+        .await
+        .ok();
 
     let health: Value = serde_json::from_str(&health_raw).unwrap_or(Value::Null);
     let ws_val: Value = serde_json::from_str(&ws_raw).unwrap_or(json!({ "workspaces": [] }));
     let apr_val: Value = serde_json::from_str(&apr_raw).unwrap_or(json!({ "approvals": [] }));
+    let prefs_val: Value = prefs_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or(Value::Null);
 
     Ok(json!({
         "daemonUrl": daemon_url,
@@ -228,6 +235,9 @@ async fn bootstrap_inner() -> Result<String, String> {
         "health": health,
         "workspaces": ws_val["workspaces"],
         "pendingApprovals": apr_val["approvals"],
+        "preferences": prefs_val["preferences"],
+        "preferencesExists": prefs_val["exists"].as_bool().unwrap_or(false),
+        "preferencesPath": prefs_val["path"],
     })
     .to_string())
 }

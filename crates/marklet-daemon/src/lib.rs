@@ -51,6 +51,7 @@ pub struct DaemonState {
     pub approval_timeout_ms: u64,
     pub listen_url: RwLock<Option<String>>,
     pub mcp_reconnect_interval: Arc<RwLock<Duration>>,
+    pub(crate) prefs_lock: tokio::sync::Mutex<()>,
     pub(crate) shutdown_done: Arc<AtomicBool>,
     pub(crate) _watcher_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub(crate) _trigger_watcher_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,

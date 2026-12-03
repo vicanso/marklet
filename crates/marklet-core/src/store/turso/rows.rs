@@ -250,10 +250,14 @@ pub(super) fn row_to_approval(row: &Row) -> Result<ApprovalRequestRecord, String
 
 pub(super) fn preview_input(input: &JsonValue) -> String {
     if let Some(obj) = input.as_object() {
-        for key in ["question", "symptom", "query", "message", "order_id", "service"] {
-            if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
-                if !val.trim().is_empty() {
-                    return val.chars().take(120).collect();
+        for val in obj.values() {
+            if let Some(s) = val.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.starts_with("http://")
+                    && !trimmed.starts_with("https://")
+                {
+                    return trimmed.chars().take(120).collect();
                 }
             }
         }

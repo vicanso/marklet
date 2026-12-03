@@ -114,6 +114,8 @@ pub struct ToolsOverview {
     pub raw_yaml: String,
     #[serde(default)]
     pub files: Vec<String>,
+    #[serde(default)]
+    pub sandbox_allowed_hosts: Vec<String>,
 }
 
 /// Effective default model, configured models, and raw `models.yaml` for a workspace.

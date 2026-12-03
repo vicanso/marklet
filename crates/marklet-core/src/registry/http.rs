@@ -38,41 +38,84 @@ pub async fn execute_http_tool(
         Err(e) => return ToolExecOutcome::Error(format!("invalid HTTP method `{method_str}`: {e}")),
     };
 
-    let mut req = client
-        .request(method, &url)
-        .timeout(Duration::from_millis(config.timeout_ms.max(100)));
-
+    let mut rendered_headers = Vec::with_capacity(config.headers.len());
     for (k, v) in &config.headers {
         let rendered = match render_http_string_template(v, args, resolver, redactor) {
             Ok(val) => val,
             Err(e) => return ToolExecOutcome::Error(e),
         };
-        req = req.header(k.as_str(), rendered);
+        rendered_headers.push((k.clone(), rendered));
     }
 
-    if let Some(body_tpl) = &config.body {
-        let rendered_body = match render_json_template(body_tpl, args, resolver, redactor) {
-            Ok(b) => b,
+    let rendered_body = if let Some(body_tpl) = &config.body {
+        match render_json_template(body_tpl, args, resolver, redactor) {
+            Ok(b) => Some(b),
             Err(e) => return ToolExecOutcome::Error(e),
-        };
-        req = req.json(&rendered_body);
-    }
+        }
+    } else {
+        None
+    };
 
-    match req.send().await {
-        Err(err) => ToolExecOutcome::Error(format!("HTTP request failed: {err}")),
-        Ok(resp) => {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            let redacted = redactor.redact_str(text.trim());
-            if status.is_success() {
-                ToolExecOutcome::Success(truncate_chars(&redacted, config.max_output_chars))
-            } else {
-                ToolExecOutcome::Error(truncate_chars(
-                    &format!("ERROR (HTTP {}): {redacted}", status.as_u16()),
-                    config.max_output_chars,
-                ))
+    let target_urls = split_http_target_urls(&url);
+    let mut responses = Vec::with_capacity(target_urls.len());
+    for target_url in target_urls {
+        let mut req = client
+            .request(method.clone(), target_url)
+            .timeout(Duration::from_millis(config.timeout_ms.max(100)));
+
+        for (k, v) in &rendered_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(body) = &rendered_body {
+            req = req.json(body);
+        }
+
+        match req.send().await {
+            Err(err) => return ToolExecOutcome::Error(format!("HTTP request failed: {err}")),
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                let redacted = redactor.redact_str(text.trim());
+                if !status.is_success() {
+                    return ToolExecOutcome::Error(truncate_chars(
+                        &format!("ERROR (HTTP {}): {redacted}", status.as_u16()),
+                        config.max_output_chars,
+                    ));
+                }
+                responses.push(redacted);
             }
         }
+    }
+
+    ToolExecOutcome::Success(truncate_chars(&responses.join("\n"), config.max_output_chars))
+}
+
+/// Split comma-separated HTTP/HTTPS URLs when every non-empty segment is itself an `http(s)://` URL,
+/// preserving commas inside single URL query parameters.
+fn split_http_target_urls(rendered_url: &str) -> Vec<&str> {
+    let trimmed = rendered_url.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let parts: Vec<&str> = trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() > 1
+        && parts
+            .iter()
+            .all(|u| u.starts_with("http://") || u.starts_with("https://"))
+    {
+        let mut deduped = Vec::with_capacity(parts.len());
+        for part in parts {
+            if !deduped.contains(&part) {
+                deduped.push(part);
+            }
+        }
+        deduped
+    } else {
+        vec![trimmed]
     }
 }
 
@@ -152,5 +195,146 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn splits_comma_separated_urls_without_breaking_query_commas() {
+        assert_eq!(
+            split_http_target_urls(
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=a, https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=b , https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=a"
+            ),
+            vec![
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=a",
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=b",
+            ]
+        );
+        assert_eq!(
+            split_http_target_urls("https://example.com/api?fields=a,b,c"),
+            vec!["https://example.com/api?fields=a,b,c"]
+        );
+    }
+
+    #[tokio::test]
+    async fn executes_multiple_comma_separated_webhook_urls_sequentially() {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = captured.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured_conn = captured_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(2048);
+                    let mut tmp = [0u8; 512];
+                    let header_end;
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let content_len: usize = head
+                        .lines()
+                        .skip(1)
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body_val: Value = serde_json::from_slice(
+                        &buf[header_end..header_end + content_len],
+                    )
+                    .unwrap_or(Value::Null);
+                    captured_conn.lock().unwrap().push((path.clone(), body_val));
+                    let resp_body = format!(r#"{{"errcode":0,"path":"{path}"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let cfg = ToolConfig {
+            name: "wecom_notify".to_string(),
+            display_name: None,
+            tool_type: crate::config::tools::ToolType::Http,
+            description: "multi notify".to_string(),
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            runtime: None,
+            script: None,
+            code: None,
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            url: Some("{{webhook_url}}".to_string()),
+            method: Some("POST".to_string()),
+            headers: BTreeMap::from([("Content-Type".to_string(), "application/json".to_string())]),
+            body: Some(json!({
+                "msgtype": "markdown_v2",
+                "markdown_v2": { "content": "{{content}}" }
+            })),
+            timeout_ms: 5000,
+            max_output_chars: 4000,
+            require_approval: false,
+            parameters: None,
+            output_schema: None,
+            source_file: None,
+        };
+        let args = json!({
+            "webhook_url": format!("http://127.0.0.1:{port}/hook1, http://127.0.0.1:{port}/hook2"),
+            "content": "hello teams"
+        });
+        let resolver = SecretResolver::new(dir.path().to_path_buf(), None);
+        let redactor = SecretRedactor::new();
+        let outcome = execute_http_tool(&reqwest::Client::new(), &cfg, &args, &resolver, &redactor).await;
+        srv.abort();
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "{reqs:?}");
+        assert_eq!(reqs[0].0, "/hook1");
+        assert_eq!(reqs[1].0, "/hook2");
+        assert_eq!(reqs[0].1["markdown_v2"]["content"], "hello teams");
+        assert_eq!(reqs[1].1["markdown_v2"]["content"], "hello teams");
     }
 }

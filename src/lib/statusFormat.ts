@@ -1,6 +1,6 @@
-import type { PricingCurrency, RunStatus, ServiceRunState } from "../store/types";
+import type { PricingCurrency, RunOrigin, RunStatus, ServiceRunState, TokenUsage } from "../store/types";
 import type { BadgeVariant, IndicatorStatus } from "../ui";
-import { L } from "./i18n";
+import { L, localizeRunSource } from "./i18n";
 
 export function runStatusIndicator(status?: RunStatus | null): IndicatorStatus {
   switch (status) {
@@ -121,11 +121,89 @@ export function serviceStateLabel(state?: ServiceRunState, pid?: number | null):
   }
 }
 
+/** Deterministic comma-grouped non-negative integer formatter (e.g. `351915` -> `"351,915"`). */
+export function formatIntComma(n?: number | null): string {
+  if (typeof n !== "number" || !Number.isFinite(n) || n <= 0) return "0";
+  return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
 export function formatCompactTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "0";
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 10_000) return `${(n / 1000).toFixed(1)}K`;
-  return n.toLocaleString("en-US");
+  return formatIntComma(n);
+}
+
+/** Localize a run's trigger origin/source label concisely. */
+export function localizeOriginKind(source: string, origin?: RunOrigin | null): string {
+  const kind = (origin?.kind || source || "").trim();
+  switch (kind) {
+    case "schedule":
+      return localizeRunSource("schedule");
+    case "studio":
+    case "manual":
+      return localizeRunSource("studio");
+    case "cli":
+      return "CLI";
+    case "http":
+      return "HTTP API";
+    case "test":
+      return L("Test", "测试");
+    default:
+      return localizeRunSource(kind);
+  }
+}
+
+export type TokenUsageSummary = Pick<
+  TokenUsage,
+  | "prompt_tokens"
+  | "completion_tokens"
+  | "total_tokens"
+  | "cached_prompt_tokens"
+  | "reasoning_tokens"
+  | "estimated"
+>;
+
+/** Build comma-separated total, input/output, cache, and reasoning token segments. */
+export function formatTokenUsageParts(usage: TokenUsageSummary): string[] {
+  const parts: string[] = [
+    `${usage.estimated ? "~" : ""}${formatIntComma(usage.total_tokens)} tokens`,
+  ];
+  if (usage.total_tokens > 0 || usage.prompt_tokens > 0 || usage.completion_tokens > 0) {
+    parts.push(
+      L(
+        `in ${formatIntComma(usage.prompt_tokens)} / out ${formatIntComma(usage.completion_tokens)}`,
+        `输入 ${formatIntComma(usage.prompt_tokens)} / 输出 ${formatIntComma(usage.completion_tokens)}`,
+      ),
+    );
+  }
+  if ((usage.cached_prompt_tokens ?? 0) > 0) {
+    parts.push(
+      L(
+        `cached ${formatIntComma(usage.cached_prompt_tokens)}`,
+        `缓存 ${formatIntComma(usage.cached_prompt_tokens)}`,
+      ),
+    );
+  }
+  if ((usage.reasoning_tokens ?? 0) > 0) {
+    parts.push(
+      L(
+        `reasoning ${formatIntComma(usage.reasoning_tokens)}`,
+        `推理 ${formatIntComma(usage.reasoning_tokens)}`,
+      ),
+    );
+  }
+  return parts;
+}
+
+/** Collapse markdown formatting and line breaks into a single readable preview line. */
+export function cleanSingleLinePreview(text?: string | null): string {
+  if (!text) return "";
+  return text
+    .replace(/^[#>*\s]+/gm, "")
+    .replace(/[`*_~]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 export function formatMoney(amount: number, currency: PricingCurrency): string {

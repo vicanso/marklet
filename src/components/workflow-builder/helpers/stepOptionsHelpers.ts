@@ -523,6 +523,7 @@ export function countToolAdvancedConfig(opts: {
   maxOutputChars: string | number;
   cwd?: string | null;
   envText?: string | null;
+  allowedHostsText?: string | null;
   hasExplicitParams: boolean;
   outputSchemaText?: string | null;
   toolType: ToolConfig["type"];
@@ -544,7 +545,15 @@ export function countToolAdvancedConfig(opts: {
   ) {
     count += 1;
   }
-  if (opts.toolType === "ts" && opts.tsRuntime === "host" && opts.envText && opts.envText.trim()) {
+  if (opts.toolType === "ts" && opts.envText && opts.envText.trim()) {
+    count += 1;
+  }
+  if (
+    opts.toolType === "ts" &&
+    opts.tsRuntime !== "host" &&
+    opts.allowedHostsText &&
+    opts.allowedHostsText.trim()
+  ) {
     count += 1;
   }
   if (opts.hasExplicitParams) count += 1;

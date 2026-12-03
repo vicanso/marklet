@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use super::template::has_partial_syntax;
 use super::workflow::DiagnosticSeverity;
+use crate::registry::ts_http::{is_pattern_covered_by, parse_host_pattern};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +56,8 @@ pub struct ToolConfig {
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,12 +121,26 @@ pub struct McpServerConfig {
     pub source_file: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxNetworkConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
+}
+
+impl SandboxNetworkConfig {
+    pub fn is_empty(&self) -> bool {
+        self.allowed_hosts.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolsYamlFile {
     #[serde(default)]
     pub tools: Vec<ToolConfig>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    #[serde(default, skip_serializing_if = "SandboxNetworkConfig::is_empty")]
+    pub sandbox_network: SandboxNetworkConfig,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -343,6 +360,36 @@ pub fn validate_tools_diagnostics(file: &ToolsYamlFile) -> Vec<ToolConfigDiagnos
                 });
             }
         }
+        if tool.tool_type == ToolType::Ts && !tool.allowed_hosts.is_empty() {
+            let effective_rt = tool.runtime.unwrap_or_default();
+            if effective_rt == TsRuntime::Host {
+                diags.push(ToolConfigDiagnostic {
+                    tool_name: tool.name.clone(),
+                    severity: DiagnosticSeverity::Warning,
+                    code: "ALLOWED_HOSTS_IGNORED_ON_HOST_RUNTIME".to_string(),
+                    message: format!(
+                        "Tool `{}` sets `allowed_hosts` on `runtime: host`; host runtime uses OS networking and ignores sandbox allowlists",
+                        tool.name
+                    ),
+                });
+            } else {
+                for host in &tool.allowed_hosts {
+                    if let Ok(false) =
+                        is_pattern_covered_by(host, &file.sandbox_network.allowed_hosts)
+                    {
+                        diags.push(ToolConfigDiagnostic {
+                            tool_name: tool.name.clone(),
+                            severity: DiagnosticSeverity::Warning,
+                            code: "SANDBOX_HOST_NOT_IN_WORKSPACE_ALLOWLIST".to_string(),
+                            message: format!(
+                                "Tool `{}` allows `{host}`, which is not permitted by workspace `sandbox_network.allowed_hosts` and will be blocked at runtime",
+                                tool.name
+                            ),
+                        });
+                    }
+                }
+            }
+        }
     }
     for server in &file.mcp_servers {
         let cur_file = server
@@ -522,11 +569,24 @@ pub fn load_tools_file(workspace_dir: &Path) -> Result<ToolsYamlFile, ToolsConfi
         let part = load_single_tools_file(workspace_dir, &rel)?;
         merged.tools.extend(part.tools);
         merged.mcp_servers.extend(part.mcp_servers);
+        for host in part.sandbox_network.allowed_hosts {
+            if !merged.sandbox_network.allowed_hosts.contains(&host) {
+                merged.sandbox_network.allowed_hosts.push(host);
+            }
+        }
     }
     Ok(merged)
 }
 
 pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError> {
+    for pattern in &file.sandbox_network.allowed_hosts {
+        parse_host_pattern(pattern).map_err(|err| {
+            ToolsConfigError::Validation(format!(
+                "invalid `sandbox_network.allowed_hosts` entry `{pattern}`: {err}"
+            ))
+        })?;
+    }
+
     let mut seen_tools = HashSet::new();
     for tool in &file.tools {
         if !is_valid_tool_name(&tool.name) {
@@ -540,6 +600,22 @@ pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError>
                 "duplicate tool name `{}`",
                 tool.name
             )));
+        }
+        if !tool.allowed_hosts.is_empty() {
+            if tool.tool_type != ToolType::Ts {
+                return Err(ToolsConfigError::Validation(format!(
+                    "tool `{}` can only configure `allowed_hosts` when `type: ts`",
+                    tool.name
+                )));
+            }
+            for pattern in &tool.allowed_hosts {
+                parse_host_pattern(pattern).map_err(|err| {
+                    ToolsConfigError::Validation(format!(
+                        "ts tool `{}` has invalid `allowed_hosts` entry `{pattern}`: {err}",
+                        tool.name
+                    ))
+                })?;
+            }
         }
         match tool.tool_type {
             ToolType::Bash => {
@@ -564,13 +640,6 @@ pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError>
                 if has_script == has_code {
                     return Err(ToolsConfigError::Validation(format!(
                         "ts tool `{}` must specify either `script` or `code` (mutually exclusive)",
-                        tool.name
-                    )));
-                }
-                let effective_rt = tool.runtime.unwrap_or_default();
-                if effective_rt == TsRuntime::Sandbox && !tool.env.is_empty() {
-                    return Err(ToolsConfigError::Validation(format!(
-                        "ts tool `{}` uses `runtime: sandbox` which does not accept `env` secrets; switch to `runtime: host`",
                         tool.name
                     )));
                 }

@@ -10,3 +10,16 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = true
+strip = true
+panic = "abort"
+
+[profile.release.package.httparse]
+opt-level = 3
+
+[profile.release.package.quickjs-jit-sys]
+opt-level = 3

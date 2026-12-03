@@ -12,6 +12,7 @@ tools:
       properties:
         order_id:
           type: string
+          default: "ORD-2026001"
           description: "Order identifier, e.g. ORD-2026001"
       required: ["order_id"]
 
@@ -28,6 +29,7 @@ tools:
       properties:
         service:
           type: string
+          default: "checkout-api"
           description: "Service name, e.g. checkout-api"
       required: ["service"]
 
@@ -35,7 +37,7 @@ tools:
     display_name: "企微群通知 (Markdown v2)"
     type: http
     description: >-
-      通过企业微信群机器人 Webhook URL 发送 markdown_v2 格式通知。
+      通过企业微信群机器人 Webhook URL 发送 markdown_v2 格式通知，多个通知地址以 "," 分隔时会依次向每个地址发送消息。
       content 必须严格遵守企微 markdown_v2 支持的语法子集：
       1-6级标题（# 后需带空格）、*斜体*、**加粗**、无序/有序列表（支持缩进子列表）、
       1-3级引用（> / >> / >>>）、链接 [文字](url) 与图片 ![alt](url)、分割线 ---、
@@ -56,7 +58,7 @@ tools:
       properties:
         webhook_url:
           type: string
-          description: "企业微信群机器人 Webhook 通知地址，例如 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+          description: "企业微信群机器人 Webhook 通知地址（多个地址以 \",\" 分隔，将依次发送多条），例如 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
         content:
           type: string
           description: "markdown_v2 格式消息正文（仅支持 1-6级标题且#后加空格、*斜体*、**加粗**、无序/有序列表、1-3级引用、链接/图片、---分割线、行内/独立代码块、表格）"
@@ -64,6 +66,379 @@ tools:
         - webhook_url
         - content
       additionalProperties: false
+
+  - name: git_commit_changes
+    display_name: "查询 Git Commit 代码变更"
+    type: ts
+    runtime: host
+    description: >-
+      根据 Commit SHA 查询指定 Git 仓库或代码根目录下的提交元信息、变更文件列表（--name-status / --stat）及代码 Diff
+      （支持单仓库及多仓库父目录自动检索，支持按 repo / file_path 过滤，并通过 --first-parent 完整展示 Merge Commit 变更）。
+    timeout_ms: 25000
+    max_output_chars: 16000
+    require_approval: false
+    parameters:
+      type: object
+      properties:
+        commit_id:
+          type: string
+          description: "Git Commit SHA（6-40 位十六进制字符，例如 a1b2c3d4）"
+        repo:
+          type: string
+          default: ""
+          description: "可选，指定子仓库目录名（如 service-a）；留空则自动识别单仓库或在代码根目录下的所有 Git 子仓库中检索"
+        file_path:
+          type: string
+          default: ""
+          description: "可选，仅查看指定文件或子路径的 Diff（当整体 Diff 被截断时可传入具体文件路径获取完整变更）"
+        codes_root:
+          type: string
+          default: ""
+          description: "可选，指定 Git 仓库或包含多个子仓库的根目录路径；留空则读取环境变量 CODES_ROOT，未配置时回退至当前工作目录"
+        fetch_if_missing:
+          type: boolean
+          default: true
+          description: "本地未找到该 Commit 时是否尝试执行 git fetch --all（带 8 秒超时且禁用交互提示），默认 true"
+        max_diff_chars:
+          type: integer
+          default: 12000
+          minimum: 1000
+          maximum: 14000
+          description: "返回 Diff 文本的最大字符数（范围 1000..14000，默认 12000）"
+      required:
+        - commit_id
+      additionalProperties: false
+    code: |
+      import { execFileSync } from "node:child_process";
+      import fs from "node:fs";
+      import path from "node:path";
+
+      interface CommitChangesInput {
+        commit_id: string;
+        repo?: string;
+        file_path?: string;
+        codes_root?: string;
+        fetch_if_missing?: boolean;
+        max_diff_chars?: number;
+      }
+
+      interface HostContext {
+        workspaceDir?: string;
+        env?: Record<string, string>;
+      }
+
+      const MAX_BUFFER = 20 * 1024 * 1024;
+      const FETCH_TIMEOUT_MS = 8000;
+      const SKIP_DIRS = new Set(["node_modules", "target", ".git", ".nsh"]);
+
+      function hasTraversalSegment(relPath: string): boolean {
+        return relPath.replace(/\\/g, "/").split("/").includes("..");
+      }
+
+      function isWithinRoot(rootReal: string, candidateReal: string): boolean {
+        if (candidateReal === rootReal) return true;
+        const prefix = rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`;
+        return candidateReal.startsWith(prefix);
+      }
+
+      function runGit(
+        repoDir: string,
+        args: string[],
+        timeoutMs = 15_000,
+        extraEnv?: Record<string, string>,
+      ): string {
+        return execFileSync("git", ["-C", repoDir, ...args], {
+          encoding: "utf8",
+          timeout: timeoutMs,
+          maxBuffer: MAX_BUFFER,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+        });
+      }
+
+      function isDirectGitRepo(dir: string): boolean {
+        try {
+          return fs.existsSync(path.join(dir, ".git"));
+        } catch {
+          return false;
+        }
+      }
+
+      function resolveGitToplevel(dir: string): string | null {
+        try {
+          const out = runGit(dir, ["rev-parse", "--show-toplevel"], 5000).trim();
+          return out ? out : null;
+        } catch {
+          return null;
+        }
+      }
+
+      function discoverCandidateRepos(codesRoot: string, repoParam: string): string[] {
+        const rootReal = fs.realpathSync(codesRoot);
+
+        if (repoParam) {
+          if (repoParam.startsWith("-") || path.isAbsolute(repoParam) || hasTraversalSegment(repoParam)) {
+            throw new Error(
+              `Invalid repo "${repoParam}": leading "-", absolute paths, and ".." segments are not allowed`,
+            );
+          }
+          const candidate = path.resolve(codesRoot, repoParam);
+          if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) {
+            throw new Error(`Repository directory not found: ${candidate}`);
+          }
+          const candidateReal = fs.realpathSync(candidate);
+          if (!isWithinRoot(rootReal, candidateReal)) {
+            throw new Error(`Invalid repo "${repoParam}": escapes codes_root "${codesRoot}"`);
+          }
+          if (!isDirectGitRepo(candidateReal) && !resolveGitToplevel(candidateReal)) {
+            throw new Error(`Directory is not a Git repository: ${candidateReal}`);
+          }
+          return [candidateReal];
+        }
+
+        if (isDirectGitRepo(rootReal)) {
+          return [rootReal];
+        }
+
+        const subRepos: string[] = [];
+        const entries = fs.readdirSync(rootReal, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+          if (entry.name.startsWith(".") || SKIP_DIRS.has(entry.name)) continue;
+          const subDir = path.join(rootReal, entry.name);
+          try {
+            if (fs.statSync(subDir).isDirectory() && isDirectGitRepo(subDir)) {
+              subRepos.push(fs.realpathSync(subDir));
+            }
+          } catch {
+            // skip unreadable entries
+          }
+        }
+        if (subRepos.length > 0) {
+          return Array.from(new Set(subRepos)).sort();
+        }
+
+        const toplevel = resolveGitToplevel(rootReal);
+        if (toplevel) {
+          return [fs.realpathSync(toplevel)];
+        }
+
+        throw new Error(
+          `No Git repository found under "${codesRoot}". Pass "codes_root" or set CODES_ROOT.`,
+        );
+      }
+
+      function resolveCommitInRepo(repoDir: string, commitId: string): string | null {
+        try {
+          const sha = runGit(
+            repoDir,
+            ["rev-parse", "--verify", "--quiet", `${commitId}^{commit}`],
+            5000,
+          ).trim();
+          return sha || null;
+        } catch {
+          return null;
+        }
+      }
+
+      function hasAnyRemote(repoDir: string): boolean {
+        try {
+          return runGit(repoDir, ["remote"], 3000).trim().length > 0;
+        } catch {
+          return false;
+        }
+      }
+
+      function parseNameStatus(raw: string): Array<{ status: string; path: string; old_path?: string }> {
+        const out: Array<{ status: string; path: string; old_path?: string }> = [];
+        for (const line of raw.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const parts = trimmed.split("\t");
+          if (parts.length >= 3) {
+            out.push({ status: parts[0], old_path: parts[1], path: parts[2] });
+          } else if (parts.length === 2) {
+            out.push({ status: parts[0], path: parts[1] });
+          }
+        }
+        return out;
+      }
+
+      export default async function (input: CommitChangesInput, _ctx: HostContext) {
+        const commitId = String(input.commit_id ?? "").trim();
+        if (!/^[0-9a-fA-F]{6,40}$/.test(commitId)) {
+          throw new Error(`Invalid commit_id "${commitId}": expected 6-40 hexadecimal characters`);
+        }
+
+        const filePath = String(input.file_path ?? "").trim();
+        if (filePath) {
+          if (filePath.startsWith("-")) {
+            throw new Error(`Invalid file_path "${filePath}": must not start with "-"`);
+          }
+          if (path.isAbsolute(filePath) || hasTraversalSegment(filePath)) {
+            throw new Error(
+              `Invalid file_path "${filePath}": absolute paths and ".." segments are not allowed`,
+            );
+          }
+        }
+
+        const repoParam = String(input.repo ?? "").trim();
+        const fetchIfMissing =
+          input.fetch_if_missing === undefined || input.fetch_if_missing === null
+            ? true
+            : Boolean(input.fetch_if_missing);
+        const rawMaxDiff = Number(input.max_diff_chars ?? 12000);
+        const maxDiffChars = Number.isFinite(rawMaxDiff)
+          ? Math.max(1000, Math.min(14000, Math.floor(rawMaxDiff)))
+          : 12000;
+
+        const codesRoot =
+          String(input.codes_root ?? "").trim() ||
+          String(process.env.CODES_ROOT ?? "").trim() ||
+          process.cwd();
+
+        if (!fs.existsSync(codesRoot) || !fs.statSync(codesRoot).isDirectory()) {
+          throw new Error(`codes_root directory does not exist: ${codesRoot}`);
+        }
+
+        const candidateRepos = discoverCandidateRepos(codesRoot, repoParam);
+
+        let matchedRepo = "";
+        let fullSha = "";
+        let fetched = false;
+
+        for (const repoDir of candidateRepos) {
+          const found = resolveCommitInRepo(repoDir, commitId);
+          if (found) {
+            matchedRepo = repoDir;
+            fullSha = found;
+            break;
+          }
+        }
+
+        if (!matchedRepo && fetchIfMissing) {
+          const startMs = Date.now();
+          for (const repoDir of candidateRepos) {
+            const elapsed = Date.now() - startMs;
+            if (elapsed >= 20_000) break;
+            if (!hasAnyRemote(repoDir)) continue;
+            fetched = true;
+            const timeoutMs = Math.min(FETCH_TIMEOUT_MS, Math.max(1500, 21_000 - elapsed));
+            try {
+              runGit(repoDir, ["fetch", "--all", "--prune", "--quiet"], timeoutMs, {
+                GIT_TERMINAL_PROMPT: "0",
+              });
+            } catch {
+              // Ignore fetch failure on unreachable/unconfigured remotes and continue checking
+            }
+            const found = resolveCommitInRepo(repoDir, commitId);
+            if (found) {
+              matchedRepo = repoDir;
+              fullSha = found;
+              break;
+            }
+          }
+        }
+
+        if (!matchedRepo) {
+          const repoNames = candidateRepos.map((r) => path.basename(r)).join(", ");
+          throw new Error(
+            `Commit ${commitId} not found in [${repoNames}] (codes_root=${codesRoot}, fetch_if_missing=${fetchIfMissing})`,
+          );
+        }
+
+        const metaRaw = runGit(matchedRepo, [
+          "show",
+          "--no-patch",
+          "--first-parent",
+          "--format=%H%x00%h%x00%an%x00%ae%x00%aI%x00%P%x00%s%x00%b",
+          fullSha,
+        ]);
+        const [
+          hash = fullSha,
+          shortHash = fullSha.slice(0, 8),
+          authorName = "",
+          authorEmail = "",
+          authorDate = "",
+          parentsRaw = "",
+          subject = "",
+          ...bodyParts
+        ] = metaRaw.split("\0");
+        const parents = parentsRaw.trim() ? parentsRaw.trim().split(/\s+/) : [];
+        const body = bodyParts.join("\0").trim();
+
+        const pathArgs = filePath ? ["--", filePath] : [];
+        const nameStatusRaw = runGit(matchedRepo, [
+          "show",
+          "--first-parent",
+          "--format=",
+          "--name-status",
+          fullSha,
+          ...pathArgs,
+        ]).trim();
+        const statRaw = runGit(matchedRepo, [
+          "show",
+          "--first-parent",
+          "--format=",
+          "--stat=120",
+          fullSha,
+          ...pathArgs,
+        ]).trim();
+        const diffRaw = runGit(matchedRepo, [
+          "show",
+          "--first-parent",
+          "--format=",
+          "--patch",
+          fullSha,
+          ...pathArgs,
+        ]);
+
+        const diffTruncated = diffRaw.length > maxDiffChars;
+        const diff = diffTruncated ? diffRaw.slice(0, maxDiffChars) : diffRaw;
+        const changedFiles = parseNameStatus(nameStatusRaw);
+
+        const result: Record<string, unknown> = {
+          repo: path.basename(matchedRepo),
+          repo_path: matchedRepo,
+          commit_id: hash.trim(),
+          short_id: shortHash.trim(),
+          author: authorEmail.trim()
+            ? `${authorName.trim()} <${authorEmail.trim()}>`
+            : authorName.trim(),
+          date: authorDate.trim(),
+          parents,
+          is_merge: parents.length > 1,
+          subject: subject.trim(),
+          body,
+          file_path: filePath || null,
+          fetched,
+          changed_files: changedFiles,
+          stat: statRaw,
+          diff_total_chars: diffRaw.length,
+          diff_truncated: diffTruncated,
+          diff,
+        };
+
+        if (diffTruncated) {
+          result.note = `Diff truncated to ${maxDiffChars} of ${diffRaw.length} chars; pass file_path to inspect a specific file in full.`;
+        } else if (filePath && !diffRaw.trim() && changedFiles.length === 0) {
+          result.note = `No changes matched file_path "${filePath}" in commit ${shortHash.trim()}.`;
+        }
+
+        const serializedLen = JSON.stringify(result).length;
+        if (serializedLen > 15500 && typeof result.diff === "string") {
+          const excess = serializedLen - 15500;
+          const nextLen = Math.max(0, result.diff.length - excess - 64);
+          result.diff = result.diff.slice(0, nextLen);
+          result.diff_truncated = true;
+          result.note = `Diff trimmed to ${nextLen} of ${diffRaw.length} chars to fit output limit; pass file_path for a single file.`;
+        }
+        if (JSON.stringify(result).length > 15500 && typeof result.stat === "string") {
+          result.stat = result.stat.slice(0, 3000);
+        }
+
+        return result;
+      }
 
 mcp_servers:
   - name: crm

@@ -1,6 +1,7 @@
 import { Notifications, signal } from "nsh";
 import { isAvailable as desktopAvailable } from "nsh/desktop";
 import { MarkletNative } from "marklet-native";
+import { savePersistedSidebarOpen } from "../lib/preferences";
 import type {
   AppSection,
   ApprovalRequestRecord,
@@ -74,6 +75,7 @@ export const storeSignals = {
   mcpServers: signal<McpServerStatus[]>([]),
   toolConfigs: signal<ToolConfig[]>([]),
   mcpServerConfigs: signal<McpServerConfig[]>([]),
+  sandboxAllowedHosts: signal<string[]>([]),
   toolConfigFiles: signal<string[]>(["config/tools.yaml"]),
   selectedToolsFile: signal<string>("config/tools.yaml"),
   toolsYamlDraft: signal<string>(""),
@@ -155,6 +157,7 @@ export const getTools = () => storeSignals.tools();
 export const getMcpServers = () => storeSignals.mcpServers();
 export const getToolConfigs = () => storeSignals.toolConfigs();
 export const getMcpServerConfigs = () => storeSignals.mcpServerConfigs();
+export const getSandboxAllowedHosts = () => storeSignals.sandboxAllowedHosts();
 export const getToolConfigFiles = () => storeSignals.toolConfigFiles();
 export const getSelectedToolsFile = () => storeSignals.selectedToolsFile();
 export const getToolsYamlDraft = () => storeSignals.toolsYamlDraft();
@@ -187,6 +190,7 @@ export function setWindowVisible(next: boolean) {
 
 export function setSidebarOpen(next: boolean) {
   storeSignals.sidebarOpen.set(next);
+  savePersistedSidebarOpen(next);
 }
 
 export function closeRunDetail() {

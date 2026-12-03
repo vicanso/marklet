@@ -22,6 +22,7 @@ export function McpEditorDialog(props: {
   open: boolean;
   initial: McpServerConfig | null;
   onOpenChange: (open: boolean) => void;
+  onSaved?: (serverName: string, isNew: boolean) => void;
 }) {
   const sectionTab = signal<"connection" | "options">("connection");
   const name = signal("");
@@ -139,6 +140,7 @@ export function McpEditorDialog(props: {
     saving.set(true);
     try {
       await upsertMcpServer(payload, props.initial?.name);
+      props.onSaved?.(serverName, !props.initial);
       props.onOpenChange(false);
     } catch (err) {
       errorMsg.set(err instanceof Error ? err.message : String(err));

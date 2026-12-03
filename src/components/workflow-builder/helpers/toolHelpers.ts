@@ -192,7 +192,7 @@ export function parseToolArgInput(
     return {
       value: rawText,
       error: L(
-        'Enter a JSON array (e.g. ["/ask"]) or {{...}} template',
+        'Enter a JSON array (e.g. ["/ask", "@bot"]) or {{...}} template',
         '请输入 JSON 数组（如 ["/ask", "@bot"]）或 {{...}} 变量',
       ),
     };

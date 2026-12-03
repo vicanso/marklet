@@ -318,6 +318,8 @@ export interface ParsedWorkflow {
   steps: StepDefinition[];
   prompts?: Record<string, PromptSection>;
   raw_markdown?: string;
+  frontmatter_end_line?: number;
+  step_lines?: Record<string, number>;
 }
 
 export interface WorkflowDiagnostic {
@@ -396,6 +398,7 @@ export interface ToolConfig {
   script?: string | null;
   code?: string | null;
   env?: Record<string, string>;
+  allowed_hosts?: string[];
   url?: string | null;
   method?: string | null;
   headers?: Record<string, string>;

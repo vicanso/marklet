@@ -476,8 +476,8 @@ export function CustomizeSettingsTab(props: {
               </Text>
               <Text style={{ fontSize: 12.5, color: colors.muted }}>
                 {L(
-                  "Restores density, editor defaults, and sidebar sections without deleting presets or templates.",
-                  "恢复界面密度、编辑器默认设置与侧栏选项，不会删除已保存的预设或模板。",
+                  "Restores density, editor defaults, view filters, and sidebar state without deleting presets or templates.",
+                  "恢复界面密度、编辑器默认设置、列表筛选项与侧栏状态，不会删除已保存的预设或模板。",
                 )}
               </Text>
             </View>

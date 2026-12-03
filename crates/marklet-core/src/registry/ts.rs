@@ -1,7 +1,8 @@
 //! Dual-layer TypeScript tool runtime (`runtime: sandbox | host`).
 //!
-//! - `sandbox`: Strips TypeScript types in-process and runs inside embedded QuickJS with zero I/O,
-//!   hard memory limit, timeout interrupt handler, and `ctx.hash` / `ctx.log` helpers.
+//! - `sandbox`: Strips TypeScript types in-process and runs inside embedded QuickJS with allowlisted
+//!   outbound HTTP (`fetch` / `ctx.fetch`), secret-redacted `ctx.env`, hard memory limit,
+//!   timeout interrupt handler, and `ctx.hash` / `ctx.log` helpers.
 //! - `host`: Spawns `bun` (preferred) or `node` (>= 22.6) over a temp ESM bootstrapper,
 //!   passing schema-validated `input` + explicit `env:` secrets via stdin/env with redaction.
 
@@ -21,6 +22,7 @@ use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::{ToolConfig, TsRuntime};
 
 use super::bash::{truncate_chars, validate_tool_args, ToolExecOutcome};
+use super::ts_http::{execute_sandbox_http_bridge_json, SANDBOX_FETCH_JS_PRELUDE};
 use super::ts_strip::strip_typescript_for_sandbox;
 
 const SANDBOX_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
@@ -40,6 +42,7 @@ const SAFE_HOST_ENV_KEYS: &[&str] = &[
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
     "SYSTEMROOT",
+    "CODES_ROOT",
 ];
 
 #[derive(Debug, Clone)]
@@ -85,7 +88,7 @@ pub fn load_ts_source(config: &ToolConfig, workspace_dir: &Path) -> Result<(Stri
 /// Verify sandbox TypeScript compiles cleanly in QuickJS without executing user logic.
 pub fn check_sandbox_ts_syntax(source: &str, filename: &str) -> Result<(), String> {
     let js = strip_typescript_for_sandbox(source)?;
-    let wrapped = build_sandbox_wrapper(&js, "null", "check");
+    let wrapped = build_sandbox_wrapper(&js, "null", "{}", "check");
     let rt = Runtime::new().map_err(|e| format!("failed to initialize QuickJS check VM: {e}"))?;
     let ctx = Context::full(&rt).map_err(|e| format!("failed to initialize QuickJS context: {e}"))?;
     ctx.with(|qctx| {
@@ -155,8 +158,8 @@ fn resolve_explicit_runtime(spec: &str) -> Result<TsHostRuntime, String> {
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    let path_var = crate::shell_env::effective_path();
+    for dir in std::env::split_paths(path_var) {
         let cand = dir.join(name);
         if cand.is_file() {
             return Some(cand);
@@ -218,7 +221,16 @@ pub async fn execute_ts_tool(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> ToolExecOutcome {
-    execute_ts_tool_with_runtime_override(config, args, workspace_dir, resolver, redactor, None).await
+    execute_ts_tool_with_policy(
+        config,
+        args,
+        workspace_dir,
+        resolver,
+        redactor,
+        &[],
+        None,
+    )
+    .await
 }
 
 /// Execute a `type: ts` tool while optionally pinning the `host` runtime (`"bun"` or `"node"`).
@@ -230,13 +242,45 @@ pub async fn execute_ts_tool_with_runtime_override(
     redactor: &SecretRedactor,
     host_runtime_override: Option<&str>,
 ) -> ToolExecOutcome {
+    execute_ts_tool_with_policy(
+        config,
+        args,
+        workspace_dir,
+        resolver,
+        redactor,
+        &[],
+        host_runtime_override,
+    )
+    .await
+}
+
+/// Execute a `type: ts` tool with workspace sandbox HTTP allowlist policy and optional host override.
+pub async fn execute_ts_tool_with_policy(
+    config: &ToolConfig,
+    args: &Value,
+    workspace_dir: &Path,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+    workspace_allowed_hosts: &[String],
+    host_runtime_override: Option<&str>,
+) -> ToolExecOutcome {
     let effective_params = config.effective_parameters();
     if let Err(err) = validate_tool_args(&effective_params, args) {
         return ToolExecOutcome::ValidationError(err);
     }
 
     match config.runtime.unwrap_or_default() {
-        TsRuntime::Sandbox => execute_ts_sandbox(config, args, workspace_dir, redactor).await,
+        TsRuntime::Sandbox => {
+            execute_ts_sandbox(
+                config,
+                args,
+                workspace_dir,
+                resolver,
+                redactor,
+                workspace_allowed_hosts,
+            )
+            .await
+        }
         TsRuntime::Host => {
             execute_ts_host(
                 config,
@@ -251,6 +295,21 @@ pub async fn execute_ts_tool_with_runtime_override(
     }
 }
 
+fn resolve_tool_env(
+    env_cfg: &BTreeMap<String, String>,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut resolved = BTreeMap::new();
+    for (k, v) in env_cfg {
+        let val = resolver
+            .resolve_template(v, redactor)
+            .map_err(|e| e.to_string())?;
+        resolved.insert(k.clone(), val);
+    }
+    Ok(resolved)
+}
+
 fn format_output_value(val: &Value) -> String {
     match val {
         Value::Null => String::new(),
@@ -263,7 +322,9 @@ async fn execute_ts_sandbox(
     config: &ToolConfig,
     args: &Value,
     workspace_dir: &Path,
+    resolver: &SecretResolver,
     redactor: &SecretRedactor,
+    workspace_allowed_hosts: &[String],
 ) -> ToolExecOutcome {
     let (source, resolved_path) = match load_ts_source(config, workspace_dir) {
         Ok(v) => v,
@@ -274,6 +335,11 @@ async fn execute_ts_sandbox(
         Err(e) => return ToolExecOutcome::Error(e),
     };
 
+    let resolved_env = match resolve_tool_env(&config.env, resolver, redactor) {
+        Ok(env) => env,
+        Err(e) => return ToolExecOutcome::Error(redactor.redact_str(&e)),
+    };
+    let env_json = serde_json::to_string(&resolved_env).unwrap_or_else(|_| "{}".to_string());
     let input_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
     let tool_name = config.name.clone();
     let timeout_ms = config.timeout_ms.max(100);
@@ -283,9 +349,22 @@ async fn execute_ts_sandbox(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| format!("{}.ts", tool_name));
     let redactor_clone = redactor.clone();
+    let ws_hosts = workspace_allowed_hosts.to_vec();
+    let tool_hosts = config.allowed_hosts.clone();
+    let rt_handle = tokio::runtime::Handle::current();
 
     let handle = tokio::task::spawn_blocking(move || {
-        run_sandbox_blocking(&tool_name, &filename, &stripped_js, &input_json, timeout_ms)
+        run_sandbox_blocking(
+            &tool_name,
+            &filename,
+            &stripped_js,
+            &input_json,
+            &env_json,
+            timeout_ms,
+            ws_hosts,
+            tool_hosts,
+            rt_handle,
+        )
     })
     .await;
 
@@ -319,7 +398,12 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn build_sandbox_wrapper(stripped_js: &str, input_json: &str, tool_name: &str) -> String {
+fn build_sandbox_wrapper(
+    stripped_js: &str,
+    input_json: &str,
+    env_json: &str,
+    tool_name: &str,
+) -> String {
     let tool_literal = serde_json::to_string(tool_name).unwrap_or_else(|_| "\"ts_tool\"".into());
     format!(
         r#"(async () => {{
@@ -327,7 +411,10 @@ fn build_sandbox_wrapper(stripped_js: &str, input_json: &str, tool_name: &str) -
   const __ctx = Object.freeze({{
     toolName: {tool_literal},
     runtime: "sandbox",
-    env: Object.freeze({{}}),
+    env: Object.freeze({env_json}),
+    fetch(input, init) {{
+      return globalThis.fetch(input, init);
+    }},
     hash(algo, text) {{
       const kind = String(algo || "").toLowerCase();
       if (kind !== "sha1" && kind !== "sha256") {{
@@ -355,19 +442,32 @@ fn build_sandbox_wrapper(stripped_js: &str, input_json: &str, tool_name: &str) -
   globalThis.__marklet_ok__ = true;
   globalThis.__marklet_done__ = true;
 }})().catch((err) => {{
-  globalThis.__marklet_err__ = err && err.stack ? String(err.stack) : String(err);
+  if (err && typeof err === "object") {{
+    const codePrefix = err.code ? `[${{err.code}}] ` : "";
+    const name = err.name ? String(err.name) : "Error";
+    const message = "message" in err ? String(err.message) : String(err);
+    const stack = err.stack ? String(err.stack).trim() : "";
+    globalThis.__marklet_err__ = stack ? `${{codePrefix}}${{name}}: ${{message}}\n${{stack}}` : `${{codePrefix}}${{name}}: ${{message}}`;
+  }} else {{
+    globalThis.__marklet_err__ = String(err);
+  }}
   globalThis.__marklet_ok__ = false;
   globalThis.__marklet_done__ = true;
 }});"#
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_sandbox_blocking(
     tool_name: &str,
     filename: &str,
     stripped_js: &str,
     input_json: &str,
+    env_json: &str,
     timeout_ms: u64,
+    workspace_allowed_hosts: Vec<String>,
+    tool_allowed_hosts: Vec<String>,
+    rt_handle: tokio::runtime::Handle,
 ) -> Result<String, String> {
     let rt = Runtime::new().map_err(|e| format!("failed to init QuickJS runtime: {e}"))?;
     rt.set_memory_limit(SANDBOX_MEMORY_LIMIT_BYTES);
@@ -378,7 +478,7 @@ fn run_sandbox_blocking(
     let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let logs_clone = logs.clone();
 
-    let wrapped = build_sandbox_wrapper(stripped_js, input_json, tool_name);
+    let wrapped = build_sandbox_wrapper(stripped_js, input_json, env_json, tool_name);
 
     let result = ctx.with(|qctx| -> Result<String, String> {
         let globals = qctx.globals();
@@ -406,10 +506,33 @@ fn run_sandbox_blocking(
             .catch(&qctx)
             .map_err(|e| e.to_string())?;
 
+        let http_fn = Function::new(qctx.clone(), move |req_json: String| -> String {
+            execute_sandbox_http_bridge_json(
+                &req_json,
+                &workspace_allowed_hosts,
+                &tool_allowed_hosts,
+                &rt_handle,
+                deadline,
+            )
+        })
+        .catch(&qctx)
+        .map_err(|e| e.to_string())?;
+        globals
+            .set("__marklet_http_request", http_fn)
+            .catch(&qctx)
+            .map_err(|e| e.to_string())?;
+
         globals
             .set("__marklet_done__", false)
             .catch(&qctx)
             .map_err(|e| e.to_string())?;
+
+        let mut prelude_opts = rquickjs::context::EvalOptions::default();
+        prelude_opts.filename = Some("marklet:sandbox_http.js".to_string());
+        prelude_opts.strict = true;
+        qctx.eval_with_options::<(), _>(SANDBOX_FETCH_JS_PRELUDE, prelude_opts)
+            .catch(&qctx)
+            .map_err(|e| format!("ts sandbox HTTP prelude error: {e}"))?;
 
         let mut eval_opts = rquickjs::context::EvalOptions::default();
         eval_opts.filename = Some(filename.to_string());
@@ -540,15 +663,10 @@ async fn execute_ts_host(
     }
 
     // Resolve explicit `env:` mappings through SecretResolver
-    let mut resolved_env: BTreeMap<String, String> = BTreeMap::new();
-    for (k, v) in &config.env {
-        match resolver.resolve_template(v, redactor) {
-            Ok(val) => {
-                resolved_env.insert(k.clone(), val);
-            }
-            Err(e) => return ToolExecOutcome::Error(e.to_string()),
-        }
-    }
+    let resolved_env = match resolve_tool_env(&config.env, resolver, redactor) {
+        Ok(env) => env,
+        Err(e) => return ToolExecOutcome::Error(e),
+    };
 
     let cwd = match &config.cwd {
         Some(c) if !c.trim().is_empty() => {
@@ -577,8 +695,9 @@ async fn execute_ts_host(
             cmd.env(key, val);
         }
     }
+    cmd.env("PATH", crate::shell_env::effective_path());
     for (k, v) in &resolved_env {
-        cmd.env(k, v);
+        cmd.env(k, crate::shell_env::expand_path_if_key(k, v));
     }
 
     let payload = serde_json::json!({
@@ -692,6 +811,7 @@ try {
     hostKind: payload.ctx?.hostKind ?? "node",
     workspaceDir: payload.ctx?.workspaceDir ?? process.cwd(),
     env: Object.freeze({ ...(payload.ctx?.env ?? {}) }),
+    fetch: (...args) => globalThis.fetch(...args),
     hash(algo, text) {
       const kind = String(algo || "").toLowerCase();
       if (kind !== "sha1" && kind !== "sha256") {

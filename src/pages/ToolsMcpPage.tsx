@@ -2,12 +2,18 @@ import { Scroll, signal, View } from "nsh";
 import { McpEditorDialog } from "../components/McpEditorDialog";
 import { ToolEditorDialog } from "../components/ToolEditorDialog";
 import { L } from "../lib/i18n";
-import { getEditorFontSize } from "../lib/preferences";
+import {
+  getEditorFontSize,
+  getToolsSourceFilter,
+  setToolsSourceFilter,
+  type ToolsSourceFilter,
+} from "../lib/preferences";
 import {
   deleteMcpServer,
   deleteTool,
   getMcpServerConfigs,
   getMcpServers,
+  getSandboxAllowedHosts,
   getSelectedToolsFile,
   getToolConfigFiles,
   getToolConfigs,
@@ -16,6 +22,7 @@ import {
   isSidebarOpen,
   loadToolsRawFile,
   reconnectMcpServer,
+  saveSandboxAllowedHosts,
   saveToolsYaml,
   setSidebarOpen,
   setToolsYamlDraft,
@@ -44,7 +51,6 @@ import {
 export function ToolsMcpPage() {
   const tab = signal<"inspector" | "yaml">("inspector");
   const toolSearch = signal("");
-  const toolSourceFilter = signal<"all" | "local" | "mcp">("all");
   const selectedToolName = signal<string | null>(null);
   const testInputMode = signal<"form" | "json">("form");
   const showRawSchema = signal(false);
@@ -52,9 +58,11 @@ export function ToolsMcpPage() {
   const testArgsJson = signal("{}");
   const testResult = signal<{ ok: boolean; output: string; latency_ms: number } | null>(null);
   const testing = signal(false);
+  const expandedMcpName = signal<string | null>(null);
   const reconnecting = signal<string | null>(null);
   const togglingApproval = signal<string | null>(null);
   const savingYaml = signal(false);
+  const savingSandboxHosts = signal(false);
 
   const toolDialogOpen = signal(false);
   const editingTool = signal<ToolConfig | null>(null);
@@ -68,7 +76,7 @@ export function ToolsMcpPage() {
   const mcpToolsCount = () => getTools().filter((t) => !isLocalSource(t.source)).length;
 
   const filteredTools = () => {
-    const mode = toolSourceFilter();
+    const mode = getToolsSourceFilter();
     const q = toolSearch().trim().toLowerCase();
     return getTools().filter((t) => {
       if (mode === "local" && !isLocalSource(t.source)) return false;
@@ -141,6 +149,7 @@ export function ToolsMcpPage() {
     if (!confirmed) return;
     try {
       await deleteMcpServer(serverName);
+      if (expandedMcpName() === serverName) expandedMcpName.set(null);
     } catch (err) {
       pushToast({
         title: L(`Failed to remove ${serverName}`, `删除 MCP 服务 ${serverName} 失败`),
@@ -185,6 +194,10 @@ export function ToolsMcpPage() {
     }
   };
 
+  const handleToggleMcp = (serverName: string) => {
+    expandedMcpName.set(expandedMcpName() === serverName ? null : serverName);
+  };
+
   const handleToggleTool = (name: string) => {
     if (selectedToolName() === name) {
       selectedToolName.set(null);
@@ -199,6 +212,21 @@ export function ToolsMcpPage() {
     const initForm = initialFormValues(fields);
     testFormValues.set(initForm);
     testArgsJson.set(JSON.stringify(buildArgsFromForm(fields, initForm), null, 2));
+  };
+
+  const handleInspectMcpTool = (qualifiedName: string) => {
+    if (getToolsSourceFilter() === "local") {
+      setToolsSourceFilter("all");
+    }
+    if (
+      toolSearch().trim().length > 0 &&
+      !filteredTools().some((t) => t.name === qualifiedName)
+    ) {
+      toolSearch.set("");
+    }
+    if (selectedToolName() !== qualifiedName) {
+      handleToggleTool(qualifiedName);
+    }
   };
 
   const handleSwitchTestInputMode = (nextMode: "form" | "json", schema: unknown) => {
@@ -300,6 +328,22 @@ export function ToolsMcpPage() {
     }
   };
 
+  const handleSaveSandboxHosts = async (hosts: string[]) => {
+    if (savingSandboxHosts()) return;
+    savingSandboxHosts.set(true);
+    try {
+      await saveSandboxAllowedHosts(hosts);
+    } catch (err) {
+      pushToast({
+        title: L("Invalid sandbox host pattern", "沙箱域名规则无效"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      savingSandboxHosts.set(false);
+    }
+  };
+
   return (
     <View style={{ flex: 1 }}>
       <PageBar
@@ -380,12 +424,15 @@ export function ToolsMcpPage() {
         <Scroll style={{ flex: 1 }}>
           <ToolsRegistryView
             mcpServers={getMcpServers()}
+            sandboxAllowedHosts={getSandboxAllowedHosts()}
+            savingSandboxHosts={savingSandboxHosts()}
             tools={getTools()}
             filteredTools={filteredTools()}
             localToolsCount={localToolsCount()}
             mcpToolsCount={mcpToolsCount()}
-            toolSourceFilter={toolSourceFilter()}
+            toolSourceFilter={getToolsSourceFilter()}
             toolSearch={toolSearch()}
+            expandedMcpName={expandedMcpName()}
             selectedToolName={selectedToolName()}
             testInputMode={testInputMode()}
             showRawSchema={showRawSchema()}
@@ -395,11 +442,14 @@ export function ToolsMcpPage() {
             testing={testing()}
             reconnecting={reconnecting()}
             togglingApproval={togglingApproval()}
-            onToolSourceFilterChange={(v) => toolSourceFilter.set(v)}
+            onToolSourceFilterChange={(v) => setToolsSourceFilter(v as ToolsSourceFilter)}
             onToolSearchChange={(val) => toolSearch.set(val)}
+            onToggleMcp={handleToggleMcp}
             onEditMcp={openEditMcp}
             onDeleteMcp={(name) => void handleDeleteMcp(name)}
             onReconnectMcp={(name) => void handleReconnect(name)}
+            onInspectMcpTool={handleInspectMcpTool}
+            onSaveSandboxHosts={(hosts) => void handleSaveSandboxHosts(hosts)}
             onToggleTool={handleToggleTool}
             onToggleMcpApproval={(srv, tname, checked) => void handleToggleMcpApproval(srv, tname, checked)}
             onEditTool={openEditTool}
@@ -424,6 +474,11 @@ export function ToolsMcpPage() {
         open={mcpDialogOpen()}
         initial={editingMcp()}
         onOpenChange={(open) => mcpDialogOpen.set(open)}
+        onSaved={(serverName, isNew) => {
+          if (isNew || expandedMcpName() === editingMcp()?.name) {
+            expandedMcpName.set(serverName);
+          }
+        }}
       />
     </View>
   );

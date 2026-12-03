@@ -16,6 +16,7 @@ interface ToolsOverviewResponse {
   mcp_servers: McpServerStatus[];
   tool_configs?: ToolConfig[];
   mcp_server_configs?: McpServerConfig[];
+  sandbox_allowed_hosts?: string[];
   raw_yaml: string;
   files?: string[];
 }
@@ -25,6 +26,7 @@ function applyToolsOverview(res: ToolsOverviewResponse) {
   storeSignals.mcpServers.set(res.mcp_servers);
   if (res.tool_configs) storeSignals.toolConfigs.set(res.tool_configs);
   if (res.mcp_server_configs) storeSignals.mcpServerConfigs.set(res.mcp_server_configs);
+  storeSignals.sandboxAllowedHosts.set(res.sandbox_allowed_hosts ?? []);
   const nextFiles = res.files && res.files.length > 0 ? res.files : ["config/tools.yaml"];
   storeSignals.toolConfigFiles.set(nextFiles);
   if (!nextFiles.includes(getSelectedToolsFile())) {
@@ -76,6 +78,23 @@ export async function saveToolsYaml(
   }
   await Promise.all([refreshWorkflows(workspaceId), refreshHealth()]);
   pushToast({ title: L("Reloaded tools & MCP pool", "已重载工具与 MCP 服务池"), tone: "success" });
+}
+
+export async function saveSandboxAllowedHosts(
+  allowedHosts: string[],
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ToolsOverviewResponse>(
+    "PUT",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tools/sandbox-network`,
+    { allowed_hosts: allowedHosts },
+  );
+  applyToolsOverview(res);
+  await Promise.all([refreshWorkflows(workspaceId), refreshHealth()]);
+  pushToast({
+    title: L("Updated sandbox HTTP allowlist", "已更新沙箱 HTTP 域名白名单"),
+    tone: "success",
+  });
 }
 
 export async function upsertTool(

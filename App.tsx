@@ -6,6 +6,7 @@ import { NewRunDialog } from "./src/components/NewRunDialog";
 import { Sidebar } from "./src/components/Sidebar";
 import { getLangPref, getThemePref, L, setLangPref, setThemePref, toggleTheme } from "./src/lib/i18n";
 import {
+  flushPreferencesSave,
   getQuickRunPresets,
   setCustomizeTabActive,
 } from "./src/lib/preferences";
@@ -238,7 +239,7 @@ function WorkbenchShell() {
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
                     <Spinner size={18} tint={colors.muted} />
                     <Text style={{ fontSize: 13.5, color: colors.muted }}>
-                      {L("Initializing Marklet engine and MCP pool…", "正在初始化 Marklet 引擎与 MCP 服务池…")}
+                      {L("Starting Marklet…", "正在启动 Marklet…")}
                     </Text>
                   </View>
                 }
@@ -300,6 +301,11 @@ function App() {
     const shutdownAndQuit = async () => {
       if (quitting) return;
       quitting = true;
+      try {
+        await flushPreferencesSave();
+      } catch {
+        // best-effort flush before shutdown
+      }
       try {
         await MarkletNative.shutdown();
       } catch {

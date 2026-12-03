@@ -3,7 +3,12 @@ import { ScheduleEditorDialog } from "../components/ScheduleEditorDialog";
 import { ServiceEditorDialog } from "../components/ServiceEditorDialog";
 import { TokenBudgetAlertBanner, TokenBudgetBadge } from "../components/TokenBudgetView";
 import { L } from "../lib/i18n";
-import { getEditorFontSize } from "../lib/preferences";
+import {
+  getEditorFontSize,
+  getSchedulesFilter,
+  type SchedulesFilter,
+  setSchedulesFilter,
+} from "../lib/preferences";
 import {
   runStatusBadgeVariant,
   runStatusIndicator,
@@ -85,7 +90,6 @@ function servicePreview(svc: ManagedServiceConfig): string {
 
 export function SchedulesPage() {
   const tab = signal<"tasks" | "yaml">("tasks");
-  const filter = signal<"all" | "services" | "workflows">("all");
   const dialogOpen = signal(false);
   const serviceDialogOpen = signal(false);
   const editingService = signal<ManagedServiceConfig | null>(null);
@@ -333,7 +337,7 @@ export function SchedulesPage() {
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
               <Segmented
                 size="small"
-                value={filter()}
+                value={getSchedulesFilter()}
                 options={[
                   {
                     value: "all",
@@ -354,7 +358,7 @@ export function SchedulesPage() {
                     testID: "schedules-filter-workflows",
                   },
                 ]}
-                onChange={(next) => filter.set(next)}
+                onChange={(next) => setSchedulesFilter(next as SchedulesFilter)}
               />
               <Text style={{ fontSize: 12.5, color: colors.faint }}>
                 {L(
@@ -364,7 +368,7 @@ export function SchedulesPage() {
               </Text>
             </View>
 
-            <If when={filter() === "all" || filter() === "services"}>
+            <If when={getSchedulesFilter() === "all" || getSchedulesFilter() === "services"}>
               <SettingsGroup
                 title={L("App Lifecycle Services", "随应用启停 · 常驻脚本")}
                 hint={L(
@@ -602,7 +606,7 @@ export function SchedulesPage() {
               </SettingsGroup>
             </If>
 
-            <If when={filter() === "all" || filter() === "workflows"}>
+            <If when={getSchedulesFilter() === "all" || getSchedulesFilter() === "workflows"}>
               <SettingsGroup
                 title={L("Scheduled Workflows", "定时工作流")}
                 hint={L(

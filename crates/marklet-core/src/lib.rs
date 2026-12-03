@@ -2,6 +2,7 @@ pub mod config;
 pub mod engine;
 pub mod llm;
 pub mod registry;
+pub mod shell_env;
 pub mod store;
 pub mod testing;
 

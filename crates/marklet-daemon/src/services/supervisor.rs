@@ -451,6 +451,7 @@ impl ServiceManager {
         let cwd = resolve_cwd(ctx.config.cwd.as_deref(), &ctx.workspace_dir);
         let mut cmd = shell_inline_command(trimmed);
         cmd.current_dir(&cwd)
+            .env("PATH", marklet_core::shell_env::effective_path())
             .envs(&resolved_env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

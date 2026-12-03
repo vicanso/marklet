@@ -6,6 +6,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use marklet_core::config::models::ModelConfig;
+use marklet_core::config::preferences::{
+    load_preferences_with_status, preferences_file_path, save_preferences, UserPreferencesFile,
+};
 use marklet_core::config::tools::{McpServerConfig, ToolConfig};
 use marklet_core::engine::events::RunEvent;
 use marklet_core::llm::build_provider;
@@ -70,6 +73,23 @@ pub(super) async fn save_tools(
 ) -> Result<Json<ToolsOverview>, (StatusCode, Json<Value>)> {
     let overview = state
         .save_tools_yaml(&id, &body.raw_yaml)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+#[derive(Deserialize)]
+pub(super) struct SaveSandboxNetworkBody {
+    allowed_hosts: Vec<String>,
+}
+
+pub(super) async fn save_sandbox_network_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SaveSandboxNetworkBody>,
+) -> Result<Json<ToolsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .save_sandbox_network(&id, body.allowed_hosts)
         .await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(overview))
@@ -375,4 +395,35 @@ pub(super) async fn delete_secret(
         .delete(&key)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({ "key": key, "deleted": true })))
+}
+
+pub(super) async fn get_preferences_route(State(state): State<Arc<DaemonState>>) -> Json<Value> {
+    let _guard = state.prefs_lock.lock().await;
+    let home = state.marklet_home.clone();
+    let (prefs, exists) = tokio::task::spawn_blocking(move || load_preferences_with_status(&home))
+        .await
+        .unwrap_or_default();
+    let path = preferences_file_path(&state.marklet_home);
+    Json(json!({
+        "preferences": prefs,
+        "exists": exists,
+        "path": path.to_string_lossy(),
+    }))
+}
+
+pub(super) async fn save_preferences_route(
+    State(state): State<Arc<DaemonState>>,
+    Json(body): Json<UserPreferencesFile>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _guard = state.prefs_lock.lock().await;
+    let home = state.marklet_home.clone();
+    let (saved, path) = tokio::task::spawn_blocking(move || save_preferences(&home, &body))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({
+        "preferences": saved,
+        "exists": true,
+        "path": path.to_string_lossy(),
+    })))
 }

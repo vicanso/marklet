@@ -1,7 +1,7 @@
 import { Clipboard, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { formatProviderLabel } from "../../lib/modelI18n";
-import { getEditorFontSize } from "../../lib/preferences";
+import { getEditorFontSize, getPreferencesFilePath } from "../../lib/preferences";
 import { formatDuration } from "../../lib/time";
 import { extractModelSecretKey } from "../../lib/workflowSerializer";
 import {
@@ -395,6 +395,14 @@ export function EngineSettingsTab() {
               <Text style={{ fontSize: 14, color: colors.text }}>{L("MCP servers", "MCP 服务")}</Text>
               <Text style={{ fontSize: 13, color: colors.muted, fontVariant: ["tabular-nums"] }}>
                 {`${getDaemonHealth()?.mcp_connected ?? 0}/${getDaemonHealth()?.mcp_total ?? 0}`}
+              </Text>
+            </View>
+          </SettingsItem>
+          <SettingsItem>
+            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+              <Text style={{ fontSize: 14, color: colors.text }}>{L("Preferences file", "偏好配置文件")}</Text>
+              <Text style={{ flexShrink: 1, fontFamily: mono, fontSize: 12, color: colors.muted, numberOfLines: 1 }}>
+                {getPreferencesFilePath() || "~/.marklet/config/preferences.yaml"}
               </Text>
             </View>
           </SettingsItem>

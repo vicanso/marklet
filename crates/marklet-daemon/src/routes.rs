@@ -14,9 +14,10 @@ use crate::DaemonState;
 
 use registry_and_secrets::{
     clear_default_model_route, delete_mcp_route, delete_model_route, delete_secret,
-    delete_tool_route, get_models, get_tools, get_tools_raw, list_secrets, reconnect_mcp,
-    save_models, save_tools, save_tools_raw, set_default_model_route, set_secret, test_model,
-    test_tool, upsert_mcp_route, upsert_model_route, upsert_tool_route,
+    delete_tool_route, get_models, get_preferences_route, get_tools, get_tools_raw, list_secrets,
+    reconnect_mcp, save_models, save_preferences_route, save_sandbox_network_route, save_tools,
+    save_tools_raw, set_default_model_route, set_secret, test_model, test_tool, upsert_mcp_route,
+    upsert_model_route, upsert_tool_route,
 };
 use runs_and_schedules::{
     cancel_run_route, decide_approval, delete_service_route, get_run_detail, get_session_detail,
@@ -78,6 +79,10 @@ pub fn router(state: Arc<DaemonState>) -> Router {
             get(get_tools_raw).put(save_tools_raw),
         )
         .route(
+            "/api/v1/workspaces/{id}/tools/sandbox-network",
+            put(save_sandbox_network_route),
+        )
+        .route(
             "/api/v1/workspaces/{id}/tools/item",
             post(upsert_tool_route),
         )
@@ -129,6 +134,10 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route(
             "/api/v1/secrets/{key}",
             put(set_secret).delete(delete_secret),
+        )
+        .route(
+            "/api/v1/preferences",
+            get(get_preferences_route).put(save_preferences_route),
         )
         .route("/api/v1/sessions", get(list_sessions))
         .route("/api/v1/sessions/{session_id}", get(get_session_detail))

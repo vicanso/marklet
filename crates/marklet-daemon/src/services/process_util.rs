@@ -60,10 +60,13 @@ pub(super) fn resolve_env_map(
         if key.is_empty() {
             continue;
         }
-        let val = resolver
+        let raw_val = resolver
             .resolve_template(v, redactor)
             .map_err(|e| e.to_string())?;
-        redactor.register(&val);
+        if !key.eq_ignore_ascii_case("PATH") {
+            redactor.register(&raw_val);
+        }
+        let val = marklet_core::shell_env::expand_path_if_key(key, &raw_val);
         out.insert(key.to_string(), val);
     }
     Ok(out)
@@ -186,6 +189,7 @@ pub(super) fn build_service_command(
     };
 
     cmd.current_dir(cwd)
+        .env("PATH", marklet_core::shell_env::effective_path())
         .envs(resolved_env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

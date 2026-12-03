@@ -1,4 +1,5 @@
 import { L } from "../lib/i18n";
+import { savePersistedStatsRange, savePersistedStatsScope } from "../lib/preferences";
 import { pushToast } from "../ui";
 import {
   apiJson,
@@ -98,11 +99,13 @@ export async function previewSchedule(
 
 export async function setStatsRange(next: StatsRange) {
   storeSignals.statsRange.set(next);
+  savePersistedStatsRange(next);
   await refreshStats();
 }
 
 export async function setStatsScope(next: StatsScope) {
   storeSignals.statsScope.set(next);
+  savePersistedStatsScope(next);
   await Promise.all([refreshStats(), refreshSchedules()]);
 }
 

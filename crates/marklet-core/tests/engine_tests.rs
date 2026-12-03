@@ -115,6 +115,7 @@ async fn bash_tool_prevents_shell_injection_and_validates_schema() {
         script: None,
         code: None,
         env: BTreeMap::new(),
+        allowed_hosts: Vec::new(),
         url: None,
         method: None,
         headers: BTreeMap::new(),
@@ -1278,7 +1279,7 @@ steps:
         workspace: ws.clone(),
         workflow: watcher_wf.clone(),
         input: json!({
-            "group": "客服-智能答疑群",
+            "group": "研发技术支持群",
             "repo_path": PathBuf::from(env!("CARGO_MANIFEST_DIR")).display().to_string()
         }),
         source: "test".to_string(),
@@ -1319,7 +1320,7 @@ steps:
         workspace: ws.clone(),
         workflow: watcher_wf.clone(),
         input: json!({
-            "group": "客服-智能答疑群",
+            "group": "研发技术支持群",
             "repo_path": PathBuf::from(env!("CARGO_MANIFEST_DIR")).display().to_string()
         }),
         source: "test".to_string(),
@@ -1389,7 +1390,7 @@ steps:
         workspace: ws.clone(),
         workflow: watcher_wf,
         input: json!({
-            "group": "客服-智能答疑群",
+            "group": "研发技术支持群",
             "repo_path": PathBuf::from(env!("CARGO_MANIFEST_DIR")).display().to_string()
         }),
         source: "test".to_string(),
@@ -1543,20 +1544,63 @@ async fn ts_sandbox_strips_types_hashes_and_enforces_timeout() {
     let ws_dir = home.path().join("ts-sandbox-ws");
     std::fs::create_dir_all(ws_dir.join("scripts")).unwrap();
 
-    // 1. Validate sandbox env restriction & mutually exclusive script/code in tools.yaml parser
-    let bad_env = parse_tools_yaml(
+    // 1. Validate sandbox env support, empty env key rejection, and allowed_hosts syntax in tools.yaml parser
+    let sandbox_env_ok = parse_tools_yaml(
+        r#"sandbox_network:
+  allowed_hosts:
+    - api.github.com
+    - "*.weixin.qq.com"
+tools:
+  - name: sandbox_env_allowed
+    type: ts
+    runtime: sandbox
+    description: ok
+    code: "export default async function (_i, ctx) { return Boolean(ctx.env); }"
+    env:
+      SECRET: "${MY_SECRET}"
+    allowed_hosts:
+      - api.github.com
+"#,
+        "ok.yaml",
+    );
+    assert!(sandbox_env_ok.is_ok());
+
+    let empty_env_key = parse_tools_yaml(
         r#"tools:
-  - name: bad_sandbox_env
+  - name: bad_empty_env_key
     type: ts
     runtime: sandbox
     description: bad
     code: "export default async function () { return 1; }"
     env:
-      SECRET: "${MY_SECRET}"
+      "   ": "value"
 "#,
-        "bad.yaml",
+        "bad_empty_key.yaml",
     );
-    assert!(bad_env.is_err());
+    assert!(empty_env_key.is_err());
+
+    let bad_allowed_host = parse_tools_yaml(
+        r#"sandbox_network:
+  allowed_hosts:
+    - https://api.github.com
+tools: []
+"#,
+        "bad_host.yaml",
+    );
+    assert!(bad_allowed_host.is_err());
+
+    let non_ts_allowed_host = parse_tools_yaml(
+        r#"tools:
+  - name: bash_with_hosts
+    type: bash
+    description: bad
+    command: "echo hi"
+    allowed_hosts:
+      - api.github.com
+"#,
+        "bad_non_ts.yaml",
+    );
+    assert!(non_ts_allowed_host.is_err());
 
     let resolver = SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir));
     let redactor = SecretRedactor::new();
@@ -1591,6 +1635,7 @@ export default async function (input: Payload, ctx: { hash: (a: "sha1" | "sha256
             .to_string(),
         ),
         env: BTreeMap::new(),
+        allowed_hosts: Vec::new(),
         url: None,
         method: None,
         headers: BTreeMap::new(),
@@ -1696,6 +1741,7 @@ export default async function (
         script: Some("./scripts/inspect_env.ts".to_string()),
         code: None,
         env: env_map,
+        allowed_hosts: Vec::new(),
         url: None,
         method: None,
         headers: BTreeMap::new(),
@@ -1736,6 +1782,198 @@ export default async function (
         assert_eq!(parsed["envExists"], true);
         assert_eq!(parsed["leakedToken"], "[REDACTED]");
         assert_eq!(parsed["hashLen"], 64);
+    }
+    assert!(tested_runtimes >= 1, "expected at least bun or node >= 22.6 in PATH");
+}
+
+#[tokio::test]
+async fn starter_git_commit_changes_inspects_single_multi_and_merge_commits() {
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::config::tools::TsRuntime;
+    use marklet_core::registry::ts::{execute_ts_tool_with_runtime_override, resolve_ts_host_runtime};
+    use serde_json::json;
+    use std::process::Command;
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("starter-ws");
+    seed_workspace_files(&ws_dir).unwrap();
+
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let tool_cfg = tools_file
+        .tools
+        .into_iter()
+        .find(|t| t.name == "git_commit_changes")
+        .expect("starter tools.yaml must define git_commit_changes");
+    assert_eq!(tool_cfg.runtime, Some(TsRuntime::Host));
+    assert_eq!(tool_cfg.timeout_ms, 25_000);
+    assert_eq!(tool_cfg.max_output_chars, 16_000);
+    assert!(!tool_cfg.require_approval);
+
+    let run_git_cmd = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Build a multi-repo root with `service-a` (including a --no-ff merge commit) and `service-b`
+    let codes_root = home.path().join("codes");
+    let repo_a = codes_root.join("service-a");
+    let repo_b = codes_root.join("service-b");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+
+    for repo in [&repo_a, &repo_b] {
+        run_git_cmd(repo, &["init", "-q", "-b", "main"]);
+        run_git_cmd(repo, &["config", "user.email", "ci@example.com"]);
+        run_git_cmd(repo, &["config", "user.name", "CI Bot"]);
+    }
+
+    std::fs::write(repo_a.join("README.md"), "service-a\n").unwrap();
+    run_git_cmd(&repo_a, &["add", "README.md"]);
+    run_git_cmd(&repo_a, &["commit", "-qm", "init service-a"]);
+    run_git_cmd(&repo_a, &["checkout", "-qb", "feat/refund"]);
+    std::fs::create_dir_all(repo_a.join("src")).unwrap();
+    std::fs::write(repo_a.join("src/refund.ts"), "export const refund = () => true;\n").unwrap();
+    std::fs::write(repo_a.join("src/notes.txt"), "extra file\n").unwrap();
+    run_git_cmd(&repo_a, &["add", "."]);
+    run_git_cmd(&repo_a, &["commit", "-qm", "add refund handler"]);
+    run_git_cmd(&repo_a, &["checkout", "-q", "main"]);
+    std::fs::write(repo_a.join("README.md"), "service-a v2\n").unwrap();
+    run_git_cmd(&repo_a, &["add", "README.md"]);
+    run_git_cmd(&repo_a, &["commit", "-qm", "bump readme"]);
+    run_git_cmd(&repo_a, &["merge", "--no-ff", "feat/refund", "-m", "merge feat/refund"]);
+    let merge_sha = run_git_cmd(&repo_a, &["rev-parse", "HEAD"]);
+
+    std::fs::write(repo_b.join("app.ts"), "export const ok = 1;\n").unwrap();
+    run_git_cmd(&repo_b, &["add", "app.ts"]);
+    run_git_cmd(&repo_b, &["commit", "-qm", "init service-b"]);
+    let b_sha = run_git_cmd(&repo_b, &["rev-parse", "--short=8", "HEAD"]);
+
+    let resolver = SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir));
+    let redactor = SecretRedactor::new();
+
+    let mut tested_runtimes = 0usize;
+    for runtime in ["bun", "node"] {
+        if resolve_ts_host_runtime(Some(runtime)).is_err() {
+            continue;
+        }
+        tested_runtimes += 1;
+        let mut rt_cfg = tool_cfg.clone();
+
+        // 1. Multi-repo auto-discovery on merge commit (--first-parent returns full diff!)
+        let merge_res = execute_ts_tool_with_runtime_override(
+            &rt_cfg,
+            &json!({
+                "commit_id": &merge_sha[..10],
+                "codes_root": codes_root.display().to_string(),
+                "fetch_if_missing": false
+            }),
+            &ws_dir,
+            &resolver,
+            &redactor,
+            Some(runtime),
+        )
+        .await;
+        assert!(merge_res.is_ok(), "merge inspect ({runtime}) failed: {:?}", merge_res);
+        let merge_json: serde_json::Value =
+            serde_json::from_str(&merge_res.into_tool_content()).unwrap();
+        assert_eq!(merge_json["repo"], "service-a");
+        assert_eq!(merge_json["commit_id"], merge_sha);
+        assert_eq!(merge_json["is_merge"], true);
+        assert!(merge_json["diff"]
+            .as_str()
+            .unwrap()
+            .contains("export const refund = () => true;"));
+        assert!(merge_json["stat"].as_str().unwrap().contains("src/refund.ts"));
+
+        // 2. Single-repo codes_root + file_path filtering + CODES_ROOT env fallback
+        rt_cfg
+            .env
+            .insert("CODES_ROOT".to_string(), codes_root.display().to_string());
+        let filtered_res = execute_ts_tool_with_runtime_override(
+            &rt_cfg,
+            &json!({
+                "commit_id": &merge_sha[..8],
+                "repo": "service-a",
+                "file_path": "src/refund.ts",
+                "fetch_if_missing": false
+            }),
+            &ws_dir,
+            &resolver,
+            &redactor,
+            Some(runtime),
+        )
+        .await;
+        assert!(
+            filtered_res.is_ok(),
+            "filtered inspect ({runtime}) failed: {:?}",
+            filtered_res
+        );
+        let filtered_json: serde_json::Value =
+            serde_json::from_str(&filtered_res.into_tool_content()).unwrap();
+        assert!(filtered_json["diff"].as_str().unwrap().contains("src/refund.ts"));
+        assert!(!filtered_json["diff"].as_str().unwrap().contains("src/notes.txt"));
+
+        // 3. Direct single-repo root works when codes_root points straight to service-b
+        let single_res = execute_ts_tool_with_runtime_override(
+            &rt_cfg,
+            &json!({
+                "commit_id": b_sha,
+                "codes_root": repo_b.display().to_string(),
+                "fetch_if_missing": false
+            }),
+            &ws_dir,
+            &resolver,
+            &redactor,
+            Some(runtime),
+        )
+        .await;
+        assert!(
+            single_res.is_ok(),
+            "single repo inspect ({runtime}) failed: {:?}",
+            single_res
+        );
+        let single_json: serde_json::Value =
+            serde_json::from_str(&single_res.into_tool_content()).unwrap();
+        assert_eq!(single_json["repo"], "service-b");
+        assert_eq!(single_json["is_merge"], false);
+
+        // 4. Rejects invalid commit_id and unsafe file_path
+        let bad_commit = execute_ts_tool_with_runtime_override(
+            &rt_cfg,
+            &json!({ "commit_id": "--help" }),
+            &ws_dir,
+            &resolver,
+            &redactor,
+            Some(runtime),
+        )
+        .await;
+        assert!(!bad_commit.is_ok(), "expected --help commit_id to fail ({runtime})");
+
+        for unsafe_path in ["../secret", "-p"] {
+            let bad_path = execute_ts_tool_with_runtime_override(
+                &rt_cfg,
+                &json!({ "commit_id": &merge_sha[..8], "file_path": unsafe_path }),
+                &ws_dir,
+                &resolver,
+                &redactor,
+                Some(runtime),
+            )
+            .await;
+            assert!(
+                !bad_path.is_ok(),
+                "expected `{unsafe_path}` file_path to fail ({runtime})"
+            );
+        }
     }
     assert!(tested_runtimes >= 1, "expected at least bun or node >= 22.6 in PATH");
 }
@@ -8458,4 +8696,488 @@ steps:
     assert!(set.contains("A"), "{affected:?}");
     assert!(set.contains("C"), "{affected:?}");
     assert!(set.contains("D"), "{affected:?}");
+}
+
+#[tokio::test]
+async fn ts_sandbox_fetch_allowlist_redirects_and_secret_redaction() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::config::tools::{ToolConfig, ToolType, TsRuntime};
+    use marklet_core::registry::ts::execute_ts_tool_with_policy;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_test_server(
+        expected_auth: String,
+        forbidden_port: Option<u16>,
+    ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let expected = expected_auth.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 1024];
+                    let header_end;
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut content_len: usize = 0;
+                    let mut auth_header = String::new();
+                    for line in head.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case("authorization") {
+                                auth_header = v.trim().to_string();
+                            }
+                        }
+                    }
+                    let mut remaining = content_len.saturating_sub(buf.len() - header_end);
+                    while remaining > 0 {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        remaining = remaining.saturating_sub(n);
+                    }
+                    let req_body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]).to_string();
+                    let req_line = head.lines().next().unwrap_or("");
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    let response = if path.starts_with("/redirect-evil") {
+                        let target = forbidden_port.unwrap_or(1);
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target}/pwn\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path.starts_with("/redirect-ok") {
+                        "HTTP/1.1 302 Found\r\nLocation: /ok?redirected=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if path.starts_with("/loop") {
+                        "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        let auth_matched = auth_header == expected;
+                        let body = json!({
+                            "ok": true,
+                            "path": path,
+                            "authMatched": auth_matched,
+                            "echoBody": req_body,
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (port, hits, handle)
+    }
+
+    let (forbidden_port, forbidden_hits, forbidden_handle) =
+        spawn_test_server("Bearer super_secret_token_999".to_string(), None).await;
+    let (allowed_port, allowed_hits, allowed_handle) =
+        spawn_test_server("Bearer super_secret_token_999".to_string(), Some(forbidden_port)).await;
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("sandbox-http-ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(ws_dir.join(".env"), "SANDBOX_SECRET=super_secret_token_999\n").unwrap();
+
+    let resolver = SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir));
+    let mut env = BTreeMap::new();
+    env.insert("API_TOKEN".to_string(), "${SANDBOX_SECRET}".to_string());
+
+    let make_cfg = |code: &str, tool_allowed: Vec<String>| ToolConfig {
+        name: "sandbox_fetch_probe".to_string(),
+        display_name: None,
+        tool_type: ToolType::Ts,
+        description: "sandbox fetch probe".to_string(),
+        command: None,
+        args: Vec::new(),
+        cwd: None,
+        runtime: Some(TsRuntime::Sandbox),
+        script: None,
+        code: Some(code.to_string()),
+        env: env.clone(),
+        allowed_hosts: tool_allowed,
+        url: None,
+        method: None,
+        headers: BTreeMap::new(),
+        body: None,
+        timeout_ms: 5000,
+        max_output_chars: 4000,
+        require_approval: false,
+        parameters: Some(json!({ "type": "object", "properties": { "path": { "type": "string" } } })),
+        output_schema: None,
+        source_file: None,
+    };
+
+    let fetch_code = format!(
+        r#"
+export default async function (input: {{ path?: string }}, ctx: any) {{
+  const params = new URLSearchParams({{ q: "hello world" }});
+  const headers = new Headers({{ Authorization: "Bearer " + ctx.env.API_TOKEN, "X-Test": "1" }});
+  const url = "http://127.0.0.1:{allowed_port}" + (input.path || "/ok") + "?" + params.toString();
+  const res = await ctx.fetch(url, {{ method: "POST", headers, body: "ping-payload" }});
+  const data = await res.json();
+  return {{
+    status: res.status,
+    redirected: res.redirected,
+    ok: data.ok,
+    authMatched: data.authMatched,
+    path: data.path,
+    echoBody: data.echoBody,
+    leaked: ctx.env.API_TOKEN,
+  }};
+}}
+"#
+    );
+
+    // 1. Empty workspace allowlist denies all outbound HTTP before connecting.
+    let cfg = make_cfg(&fetch_code, Vec::new());
+    let denied_empty = execute_ts_tool_with_policy(
+        &cfg,
+        &json!({ "path": "/ok" }),
+        &ws_dir,
+        &resolver,
+        &SecretRedactor::new(),
+        &[],
+        None,
+    )
+    .await;
+    assert!(!denied_empty.is_ok(), "{denied_empty:?}");
+    let denied_empty_text = denied_empty.into_tool_content();
+    assert!(
+        denied_empty_text.contains("ERR_ACCESS_DENIED"),
+        "{denied_empty_text}"
+    );
+    assert_eq!(allowed_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Tool-level allowed_hosts narrows workspace allowlist (intersection semantics).
+    let narrowed_cfg = make_cfg(&fetch_code, vec!["api.github.com".to_string()]);
+    let ws_allow = vec![format!("127.0.0.1:{allowed_port}")];
+    let denied_narrow = execute_ts_tool_with_policy(
+        &narrowed_cfg,
+        &json!({ "path": "/ok" }),
+        &ws_dir,
+        &resolver,
+        &SecretRedactor::new(),
+        &ws_allow,
+        None,
+    )
+    .await;
+    assert!(!denied_narrow.is_ok(), "{denied_narrow:?}");
+    let denied_narrow_text = denied_narrow.into_tool_content();
+    assert!(
+        denied_narrow_text.contains("ERR_ACCESS_DENIED"),
+        "{denied_narrow_text}"
+    );
+    assert_eq!(allowed_hits.load(Ordering::SeqCst), 0);
+
+    // 3. Matching workspace + tool allowlist executes fetch with Headers/URLSearchParams & redacts secrets.
+    let allowed_cfg = make_cfg(&fetch_code, vec![format!("127.0.0.1:{allowed_port}")]);
+    let ok_res = execute_ts_tool_with_policy(
+        &allowed_cfg,
+        &json!({ "path": "/ok" }),
+        &ws_dir,
+        &resolver,
+        &SecretRedactor::new(),
+        &ws_allow,
+        None,
+    )
+    .await;
+    assert!(ok_res.is_ok(), "{ok_res:?}");
+    let out_text = ok_res.into_tool_content();
+    assert!(!out_text.contains("super_secret_token_999"), "{out_text}");
+    let parsed: serde_json::Value = serde_json::from_str(&out_text).unwrap();
+    assert_eq!(parsed["status"], 200);
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["authMatched"], true);
+    assert_eq!(parsed["echoBody"], "ping-payload");
+    assert_eq!(parsed["leaked"], "[REDACTED]");
+
+    // 4. Redirect to forbidden host is blocked BEFORE connecting to the redirect target.
+    let evil_res = execute_ts_tool_with_policy(
+        &allowed_cfg,
+        &json!({ "path": "/redirect-evil" }),
+        &ws_dir,
+        &resolver,
+        &SecretRedactor::new(),
+        &ws_allow,
+        None,
+    )
+    .await;
+    assert!(!evil_res.is_ok(), "{evil_res:?}");
+    let evil_text = evil_res.into_tool_content();
+    assert!(
+        evil_text.contains("ERR_ACCESS_DENIED"),
+        "{evil_text}"
+    );
+    assert_eq!(
+        forbidden_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target host must never receive a connection"
+    );
+
+    // 5. Redirect within allowlisted origin succeeds and marks redirected = true.
+    let redir_ok = execute_ts_tool_with_policy(
+        &allowed_cfg,
+        &json!({ "path": "/redirect-ok" }),
+        &ws_dir,
+        &resolver,
+        &SecretRedactor::new(),
+        &ws_allow,
+        None,
+    )
+    .await;
+    assert!(redir_ok.is_ok(), "{redir_ok:?}");
+    let redir_text = redir_ok.into_tool_content();
+    let redir_val: serde_json::Value = serde_json::from_str(&redir_text).unwrap();
+    assert_eq!(redir_val["redirected"], true);
+    assert_eq!(redir_val["ok"], true);
+
+    // 6. Infinite redirect loop stops at max hops.
+    let loop_res = execute_ts_tool_with_policy(
+        &allowed_cfg,
+        &json!({ "path": "/loop" }),
+        &ws_dir,
+        &resolver,
+        &SecretRedactor::new(),
+        &ws_allow,
+        None,
+    )
+    .await;
+    assert!(!loop_res.is_ok(), "{loop_res:?}");
+    let loop_text = loop_res.into_tool_content();
+    assert!(
+        loop_text.contains("ERR_TOO_MANY_REDIRECTS"),
+        "{loop_text}"
+    );
+
+    allowed_handle.abort();
+    forbidden_handle.abort();
+}
+
+#[tokio::test]
+async fn ts_sandbox_wecom_mermaid_render_and_multi_webhook_broadcast() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::config::tools::{ToolConfig, ToolType, TsRuntime};
+    use marklet_core::registry::ts::execute_ts_tool_with_policy;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = seen.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen_conn = seen_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 1024];
+                let header_end;
+                loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let raw_path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let path = raw_path.split('?').next().unwrap_or(&raw_path).to_string();
+                let content_len: usize = head
+                    .lines()
+                    .skip(1)
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body_val: serde_json::Value =
+                    serde_json::from_slice(&buf[header_end..header_end + content_len])
+                        .unwrap_or(serde_json::Value::Null);
+                seen_conn.lock().unwrap().push((path.clone(), body_val));
+                let resp_body = if path == "/charts/api/charts/short-links" {
+                    r#"{"id":"abc123","format":"png"}"#.to_string()
+                } else {
+                    r#"{"errcode":0,"errmsg":"ok"}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("wecom-generic-ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let resolver = SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir));
+
+    let code = r#"
+export default async function (input: Record<string, unknown>, ctx: any) {
+  const urls = [...new Set(String(input.webhook_url ?? "").split(/[\r\n,，]+/).map((s) => s.trim()).filter(Boolean))];
+  const baseUrl = String(ctx.env.CHARTS_BASE_URL ?? "").replace(/\/+$/, "");
+  let content = String(input.content ?? "").trim().replace(/<br\s*\/?>/gi, "\n");
+  const re = /```mermaid[^\S\r\n]*\r?\n([\s\S]*?)```/gi;
+  let out = "";
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(content)) !== null) {
+    out += content.slice(cursor, m.index);
+    cursor = re.lastIndex;
+    const src = m[1].trim();
+    const r = await ctx.fetch(`${baseUrl}/api/charts/short-links?format=png`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "mermaid", source: src, font_family: ctx.env.CHARTS_DEFAULT_FONT }),
+    });
+    const d = JSON.parse(await r.text());
+    const shortUrl = `${baseUrl}/s/${d.id}`;
+    out += `![图表](${shortUrl})\n[查看高清图表](${shortUrl})`;
+  }
+  out += content.slice(cursor);
+  const mention = String(input.mention ?? "").trim();
+  if (mention && !out.slice(0, 200).includes(mention)) {
+    out = `${mention}\n\n${out}`;
+  }
+  for (const u of urls) {
+    await ctx.fetch(u, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ msgtype: "markdown_v2", markdown_v2: { content: out } }),
+    });
+  }
+  return { ok: true, webhooks_sent: urls.length, rendered: out };
+}
+"#;
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "CHARTS_BASE_URL".to_string(),
+        format!("http://127.0.0.1:{port}/charts"),
+    );
+    env.insert("CHARTS_DEFAULT_FONT".to_string(), "Noto Sans SC".to_string());
+
+    let cfg = ToolConfig {
+        name: "wecom_notify_generic".to_string(),
+        display_name: None,
+        tool_type: ToolType::Ts,
+        description: "generic sandbox notify".to_string(),
+        command: None,
+        args: Vec::new(),
+        cwd: None,
+        runtime: Some(TsRuntime::Sandbox),
+        script: None,
+        code: Some(code.to_string()),
+        env,
+        allowed_hosts: vec![format!("127.0.0.1:{port}")],
+        url: None,
+        method: None,
+        headers: BTreeMap::new(),
+        body: None,
+        timeout_ms: 5000,
+        max_output_chars: 4000,
+        require_approval: false,
+        parameters: None,
+        output_schema: None,
+        source_file: None,
+    };
+
+    let res = execute_ts_tool_with_policy(
+        &cfg,
+        &json!({
+            "webhook_url": format!("http://127.0.0.1:{port}/hook-a, http://127.0.0.1:{port}/hook-b"),
+            "mention": "@张三",
+            "content": "主流程说明<br>如下：\n```mermaid\nflowchart TD\n  A-->B\n```\n请查收。"
+        }),
+        &ws_dir,
+        &resolver,
+        &SecretRedactor::new(),
+        &[format!("127.0.0.1:{port}")],
+        None,
+    )
+    .await;
+    srv.abort();
+
+    assert!(res.is_ok(), "{res:?}");
+    let out: serde_json::Value = serde_json::from_str(&res.into_tool_content()).unwrap();
+    assert_eq!(out["webhooks_sent"], 2);
+    let rendered = out["rendered"].as_str().unwrap();
+    assert!(rendered.starts_with("@张三\n\n"));
+    assert!(!rendered.contains("```mermaid"));
+    assert!(!rendered.contains("<br>"));
+    assert!(rendered.contains(&format!("![图表](http://127.0.0.1:{port}/charts/s/abc123)")));
+
+    let hits = seen.lock().unwrap();
+    assert_eq!(hits.len(), 3, "{hits:?}");
+    assert_eq!(hits[0].0, "/charts/api/charts/short-links");
+    assert_eq!(hits[0].1["font_family"], "Noto Sans SC");
+    assert_eq!(hits[1].0, "/hook-a");
+    assert_eq!(hits[2].0, "/hook-b");
+    assert_eq!(hits[1].1["markdown_v2"]["content"], rendered);
+    assert_eq!(hits[2].1["markdown_v2"]["content"], rendered);
 }

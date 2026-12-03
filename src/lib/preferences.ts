@@ -1,9 +1,25 @@
 import { Storage, signal } from "nsh";
+import { MarkletNative } from "marklet-native";
+import {
+  applyHydratedI18nPrefs,
+  getLangPref,
+  getThemePref,
+  type LangPref,
+  setI18nPrefChangeListener,
+  type ThemePref,
+} from "./i18n";
 
 export type UiDensity = "comfortable" | "compact";
 export type DefaultEditorMode = "visual" | "split" | "editor";
 export type EditorFontSize = 12 | 13 | 14 | 15;
 export type DefaultHomeTab = "overview" | "sessions";
+
+export type SessionSourceFilter = "all" | "manual" | "schedule";
+export type SessionStatusFilter = "all" | "waiting_approval" | "running" | "failed";
+export type StatsRangePref = "today" | "7d" | "30d" | "all";
+export type StatsScopePref = "workspace" | "all";
+export type SchedulesFilter = "all" | "services" | "workflows";
+export type ToolsSourceFilter = "all" | "local" | "mcp";
 
 export interface SidebarSectionVisibility {
   quickRuns: boolean;
@@ -29,14 +45,71 @@ export interface QuickRunPreset {
   createdAt: string;
 }
 
+export interface PreferencesFilePayload {
+  language: LangPref;
+  theme: ThemePref;
+  density: UiDensity;
+  default_home_tab: DefaultHomeTab;
+  default_editor_mode: DefaultEditorMode;
+  editor_font_size: EditorFontSize;
+  show_test_runner_by_default: boolean;
+  show_dev_gallery: boolean;
+  onboarding_dismissed: boolean;
+  active_workspace_id: string;
+  sidebar_open: boolean;
+  sidebar_recent_open: boolean;
+  recent_runs_limit: number;
+  sidebar_sections: {
+    quick_runs: boolean;
+    approvals: boolean;
+    running: boolean;
+    recent: boolean;
+  };
+  sessions_hide_empty: boolean;
+  sessions_source_filter: SessionSourceFilter;
+  sessions_status_filter: SessionStatusFilter;
+  sessions_workspace_filter: string;
+  stats_range: StatsRangePref;
+  stats_scope: StatsScopePref;
+  schedules_filter: SchedulesFilter;
+  tools_source_filter: ToolsSourceFilter;
+  quick_run_presets: {
+    id: string;
+    title: string;
+    workflow: string;
+    input: Record<string, unknown>;
+    pinned: boolean;
+    created_at: string;
+  }[];
+  custom_templates: {
+    id: string;
+    name: string;
+    description: string;
+    markdown: string;
+    created_at: string;
+  }[];
+}
+
 export const PREFS_STORAGE_KEY = "marklet.prefs.v1";
 export const TEMPLATES_STORAGE_KEY = "marklet.templates.v1";
 export const PRESETS_STORAGE_KEY = "marklet.presets.v1";
 
 let storageNamespace = "";
+let filePersistenceReady = false;
+let hadLegacyStorageData = false;
+let writeChain: Promise<void> = Promise.resolve();
+let resetListener: (() => void) | null = null;
 
 export function setPrefsStorageNamespace(ns: string): void {
   storageNamespace = ns;
+}
+
+export function setPreferencesResetListener(fn: (() => void) | null): void {
+  resetListener = fn;
+}
+
+export function flushPreferencesSave(): Promise<void> {
+  return writeChain;
 }
 
 function scopedKey(key: string): string {
@@ -53,6 +126,17 @@ interface PersistedPrefs {
   sidebarSections: SidebarSectionVisibility;
   recentRunsLimit: number;
   onboardingDismissed: boolean;
+  activeWorkspaceId: string;
+  sidebarOpen: boolean;
+  sidebarRecentOpen: boolean;
+  sessionsHideEmpty: boolean;
+  sessionsSourceFilter: SessionSourceFilter;
+  sessionsStatusFilter: SessionStatusFilter;
+  sessionsWorkspaceFilter: string;
+  statsRange: StatsRangePref;
+  statsScope: StatsScopePref;
+  schedulesFilter: SchedulesFilter;
+  toolsSourceFilter: ToolsSourceFilter;
 }
 
 const DEFAULT_SIDEBAR_SECTIONS: SidebarSectionVisibility = {
@@ -72,6 +156,17 @@ const DEFAULT_PREFS: PersistedPrefs = {
   sidebarSections: { ...DEFAULT_SIDEBAR_SECTIONS },
   recentRunsLimit: 8,
   onboardingDismissed: false,
+  activeWorkspaceId: "starter",
+  sidebarOpen: true,
+  sidebarRecentOpen: true,
+  sessionsHideEmpty: false,
+  sessionsSourceFilter: "all",
+  sessionsStatusFilter: "all",
+  sessionsWorkspaceFilter: "all",
+  statsRange: "7d",
+  statsScope: "workspace",
+  schedulesFilter: "all",
+  toolsSourceFilter: "all",
 };
 
 const uiDensity = signal<UiDensity>(DEFAULT_PREFS.density);
@@ -84,6 +179,19 @@ const sidebarSections = signal<SidebarSectionVisibility>({ ...DEFAULT_SIDEBAR_SE
 const recentRunsLimit = signal<number>(DEFAULT_PREFS.recentRunsLimit);
 const onboardingDismissed = signal<boolean>(DEFAULT_PREFS.onboardingDismissed);
 
+const activeWorkspaceIdPref = signal<string>(DEFAULT_PREFS.activeWorkspaceId);
+const sidebarOpenPref = signal<boolean>(DEFAULT_PREFS.sidebarOpen);
+const sidebarRecentOpen = signal<boolean>(DEFAULT_PREFS.sidebarRecentOpen);
+const sessionHideEmptyPref = signal<boolean>(DEFAULT_PREFS.sessionsHideEmpty);
+const sessionSourceFilterPref = signal<SessionSourceFilter>(DEFAULT_PREFS.sessionsSourceFilter);
+const sessionStatusFilterPref = signal<SessionStatusFilter>(DEFAULT_PREFS.sessionsStatusFilter);
+const sessionWorkspaceFilterPref = signal<string>(DEFAULT_PREFS.sessionsWorkspaceFilter);
+const statsRangePref = signal<StatsRangePref>(DEFAULT_PREFS.statsRange);
+const statsScopePref = signal<StatsScopePref>(DEFAULT_PREFS.statsScope);
+const schedulesFilter = signal<SchedulesFilter>(DEFAULT_PREFS.schedulesFilter);
+const toolsSourceFilter = signal<ToolsSourceFilter>(DEFAULT_PREFS.toolsSourceFilter);
+const preferencesFilePath = signal<string>("");
+
 const customTemplates = signal<CustomWorkflowTemplate[]>([]);
 const quickRunPresets = signal<QuickRunPreset[]>([]);
 
@@ -94,6 +202,12 @@ export const isCustomizeTabActive = () => customizeTabActive();
 export function setCustomizeTabActive(active: boolean): void {
   customizeTabActive.set(active);
 }
+
+setI18nPrefChangeListener(() => {
+  if (filePersistenceReady) {
+    enqueueFileSave();
+  }
+});
 
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
@@ -110,19 +224,100 @@ function snapshotPrefs(): PersistedPrefs {
     sidebarSections: { ...sidebarSections() },
     recentRunsLimit: recentRunsLimit(),
     onboardingDismissed: onboardingDismissed(),
+    activeWorkspaceId: activeWorkspaceIdPref(),
+    sidebarOpen: sidebarOpenPref(),
+    sidebarRecentOpen: sidebarRecentOpen(),
+    sessionsHideEmpty: sessionHideEmptyPref(),
+    sessionsSourceFilter: sessionSourceFilterPref(),
+    sessionsStatusFilter: sessionStatusFilterPref(),
+    sessionsWorkspaceFilter: sessionWorkspaceFilterPref(),
+    statsRange: statsRangePref(),
+    statsScope: statsScopePref(),
+    schedulesFilter: schedulesFilter(),
+    toolsSourceFilter: toolsSourceFilter(),
   };
+}
+
+function buildPreferencesFilePayload(): PreferencesFilePayload {
+  const sec = sidebarSections();
+  return {
+    language: getLangPref(),
+    theme: getThemePref(),
+    density: uiDensity(),
+    default_home_tab: defaultHomeTab(),
+    default_editor_mode: defaultEditorMode(),
+    editor_font_size: editorFontSize(),
+    show_test_runner_by_default: showTestRunnerByDefault(),
+    show_dev_gallery: showDevGallery(),
+    onboarding_dismissed: onboardingDismissed(),
+    active_workspace_id: activeWorkspaceIdPref(),
+    sidebar_open: sidebarOpenPref(),
+    sidebar_recent_open: sidebarRecentOpen(),
+    recent_runs_limit: recentRunsLimit(),
+    sidebar_sections: {
+      quick_runs: sec.quickRuns,
+      approvals: sec.approvals,
+      running: sec.running,
+      recent: sec.recent,
+    },
+    sessions_hide_empty: sessionHideEmptyPref(),
+    sessions_source_filter: sessionSourceFilterPref(),
+    sessions_status_filter: sessionStatusFilterPref(),
+    sessions_workspace_filter: sessionWorkspaceFilterPref(),
+    stats_range: statsRangePref(),
+    stats_scope: statsScopePref(),
+    schedules_filter: schedulesFilter(),
+    tools_source_filter: toolsSourceFilter(),
+    quick_run_presets: quickRunPresets().map((p) => ({
+      id: p.id,
+      title: p.title,
+      workflow: p.workflow,
+      input: p.input ?? {},
+      pinned: p.pinned,
+      created_at: p.createdAt,
+    })),
+    custom_templates: customTemplates().map((t) => ({
+      id: t.id,
+      name: t.name,
+      description: t.description,
+      markdown: t.markdown,
+      created_at: t.createdAt,
+    })),
+  };
+}
+
+function enqueueFileSave(): void {
+  if (!filePersistenceReady) return;
+  const serialized = JSON.stringify(buildPreferencesFilePayload());
+  writeChain = writeChain
+    .catch(() => {})
+    .then(async () => {
+      await MarkletNative.request("PUT", "/api/v1/preferences", serialized);
+    })
+    .catch(() => {});
 }
 
 function persistPrefs(): void {
   void Storage.setItem(scopedKey(PREFS_STORAGE_KEY), JSON.stringify(snapshotPrefs())).catch(() => {});
+  enqueueFileSave();
 }
 
 function persistTemplates(): void {
   void Storage.setItem(scopedKey(TEMPLATES_STORAGE_KEY), JSON.stringify(customTemplates())).catch(() => {});
+  enqueueFileSave();
 }
 
 function persistPresets(): void {
   void Storage.setItem(scopedKey(PRESETS_STORAGE_KEY), JSON.stringify(quickRunPresets())).catch(() => {});
+  enqueueFileSave();
+}
+
+function isValidLang(v: unknown): v is LangPref {
+  return v === "system" || v === "en" || v === "zh";
+}
+
+function isValidTheme(v: unknown): v is ThemePref {
+  return v === "system" || v === "light" || v === "dark";
 }
 
 function isValidDensity(v: unknown): v is UiDensity {
@@ -141,13 +336,40 @@ function isValidHomeTab(v: unknown): v is DefaultHomeTab {
   return v === "overview" || v === "sessions";
 }
 
+function isValidSessionSource(v: unknown): v is SessionSourceFilter {
+  return v === "all" || v === "manual" || v === "schedule";
+}
+
+function isValidSessionStatus(v: unknown): v is SessionStatusFilter {
+  return v === "all" || v === "waiting_approval" || v === "running" || v === "failed";
+}
+
+function isValidStatsRange(v: unknown): v is StatsRangePref {
+  return v === "today" || v === "7d" || v === "30d" || v === "all";
+}
+
+function isValidStatsScope(v: unknown): v is StatsScopePref {
+  return v === "workspace" || v === "all";
+}
+
+function isValidSchedulesFilter(v: unknown): v is SchedulesFilter {
+  return v === "all" || v === "services" || v === "workflows";
+}
+
+function isValidToolsSourceFilter(v: unknown): v is ToolsSourceFilter {
+  return v === "all" || v === "local" || v === "mcp";
+}
+
 export async function initUserPreferences(): Promise<void> {
+  filePersistenceReady = false;
+  hadLegacyStorageData = false;
   try {
     const [rawPrefs, rawTemplates, rawPresets] = await Promise.all([
       Storage.getItem(scopedKey(PREFS_STORAGE_KEY)),
       Storage.getItem(scopedKey(TEMPLATES_STORAGE_KEY)),
       Storage.getItem(scopedKey(PRESETS_STORAGE_KEY)),
     ]);
+    hadLegacyStorageData = Boolean(rawPrefs || rawTemplates || rawPresets);
 
     if (rawPrefs) {
       try {
@@ -176,6 +398,39 @@ export async function initUserPreferences(): Promise<void> {
         }
         if (typeof parsed.onboardingDismissed === "boolean") {
           onboardingDismissed.set(parsed.onboardingDismissed);
+        }
+        if (typeof parsed.activeWorkspaceId === "string" && parsed.activeWorkspaceId.trim()) {
+          activeWorkspaceIdPref.set(parsed.activeWorkspaceId.trim());
+        }
+        if (typeof parsed.sidebarOpen === "boolean") {
+          sidebarOpenPref.set(parsed.sidebarOpen);
+        }
+        if (typeof parsed.sidebarRecentOpen === "boolean") {
+          sidebarRecentOpen.set(parsed.sidebarRecentOpen);
+        }
+        if (typeof parsed.sessionsHideEmpty === "boolean") {
+          sessionHideEmptyPref.set(parsed.sessionsHideEmpty);
+        }
+        if (isValidSessionSource(parsed.sessionsSourceFilter)) {
+          sessionSourceFilterPref.set(parsed.sessionsSourceFilter);
+        }
+        if (isValidSessionStatus(parsed.sessionsStatusFilter)) {
+          sessionStatusFilterPref.set(parsed.sessionsStatusFilter);
+        }
+        if (typeof parsed.sessionsWorkspaceFilter === "string" && parsed.sessionsWorkspaceFilter.trim()) {
+          sessionWorkspaceFilterPref.set(parsed.sessionsWorkspaceFilter.trim());
+        }
+        if (isValidStatsRange(parsed.statsRange)) {
+          statsRangePref.set(parsed.statsRange);
+        }
+        if (isValidStatsScope(parsed.statsScope)) {
+          statsScopePref.set(parsed.statsScope);
+        }
+        if (isValidSchedulesFilter(parsed.schedulesFilter)) {
+          schedulesFilter.set(parsed.schedulesFilter);
+        }
+        if (isValidToolsSourceFilter(parsed.toolsSourceFilter)) {
+          toolsSourceFilter.set(parsed.toolsSourceFilter);
         }
       } catch {
         // Ignore malformed persisted preferences
@@ -224,6 +479,154 @@ export async function initUserPreferences(): Promise<void> {
   } catch {
     // Ignore storage access errors in ephemeral test contexts
   }
+}
+
+/** Hydrate all persisted settings and view filters from `<marklet_home>/config/preferences.yaml`. */
+export function hydratePreferencesFromFile(
+  filePrefs: Partial<PreferencesFilePayload> | null | undefined,
+  exists: boolean,
+  filePath?: string,
+): PreferencesFilePayload {
+  filePersistenceReady = false;
+  preferencesFilePath.set(filePath ?? "");
+
+  if (exists && filePrefs && typeof filePrefs === "object") {
+    const nextLang = isValidLang(filePrefs.language) ? filePrefs.language : getLangPref();
+    const nextTheme = isValidTheme(filePrefs.theme) ? filePrefs.theme : getThemePref();
+    applyHydratedI18nPrefs(nextLang, nextTheme);
+
+    if (isValidDensity(filePrefs.density)) uiDensity.set(filePrefs.density);
+    if (isValidHomeTab(filePrefs.default_home_tab)) defaultHomeTab.set(filePrefs.default_home_tab);
+    if (isValidEditorMode(filePrefs.default_editor_mode)) {
+      defaultEditorMode.set(filePrefs.default_editor_mode);
+    }
+    if (isValidFontSize(filePrefs.editor_font_size)) {
+      editorFontSize.set(filePrefs.editor_font_size);
+    }
+    if (typeof filePrefs.show_test_runner_by_default === "boolean") {
+      showTestRunnerByDefault.set(filePrefs.show_test_runner_by_default);
+    }
+    if (typeof filePrefs.show_dev_gallery === "boolean") {
+      showDevGallery.set(filePrefs.show_dev_gallery);
+    }
+    if (typeof filePrefs.onboarding_dismissed === "boolean") {
+      onboardingDismissed.set(filePrefs.onboarding_dismissed);
+    }
+    if (typeof filePrefs.active_workspace_id === "string" && filePrefs.active_workspace_id.trim()) {
+      activeWorkspaceIdPref.set(filePrefs.active_workspace_id.trim());
+    }
+    if (typeof filePrefs.sidebar_open === "boolean") {
+      sidebarOpenPref.set(filePrefs.sidebar_open);
+    }
+    if (typeof filePrefs.sidebar_recent_open === "boolean") {
+      sidebarRecentOpen.set(filePrefs.sidebar_recent_open);
+    }
+    if (
+      typeof filePrefs.recent_runs_limit === "number" &&
+      filePrefs.recent_runs_limit >= 1 &&
+      filePrefs.recent_runs_limit <= 50
+    ) {
+      recentRunsLimit.set(Math.round(filePrefs.recent_runs_limit));
+    }
+    if (filePrefs.sidebar_sections && typeof filePrefs.sidebar_sections === "object") {
+      const s = filePrefs.sidebar_sections;
+      sidebarSections.set({
+        quickRuns:
+          typeof s.quick_runs === "boolean" ? s.quick_runs : DEFAULT_SIDEBAR_SECTIONS.quickRuns,
+        approvals:
+          typeof s.approvals === "boolean" ? s.approvals : DEFAULT_SIDEBAR_SECTIONS.approvals,
+        running: typeof s.running === "boolean" ? s.running : DEFAULT_SIDEBAR_SECTIONS.running,
+        recent: typeof s.recent === "boolean" ? s.recent : DEFAULT_SIDEBAR_SECTIONS.recent,
+      });
+    }
+    if (typeof filePrefs.sessions_hide_empty === "boolean") {
+      sessionHideEmptyPref.set(filePrefs.sessions_hide_empty);
+    }
+    if (isValidSessionSource(filePrefs.sessions_source_filter)) {
+      sessionSourceFilterPref.set(filePrefs.sessions_source_filter);
+    }
+    if (isValidSessionStatus(filePrefs.sessions_status_filter)) {
+      sessionStatusFilterPref.set(filePrefs.sessions_status_filter);
+    }
+    if (
+      typeof filePrefs.sessions_workspace_filter === "string" &&
+      filePrefs.sessions_workspace_filter.trim()
+    ) {
+      sessionWorkspaceFilterPref.set(filePrefs.sessions_workspace_filter.trim());
+    }
+    if (isValidStatsRange(filePrefs.stats_range)) {
+      statsRangePref.set(filePrefs.stats_range);
+    }
+    if (isValidStatsScope(filePrefs.stats_scope)) {
+      statsScopePref.set(filePrefs.stats_scope);
+    }
+    if (isValidSchedulesFilter(filePrefs.schedules_filter)) {
+      schedulesFilter.set(filePrefs.schedules_filter);
+    }
+    if (isValidToolsSourceFilter(filePrefs.tools_source_filter)) {
+      toolsSourceFilter.set(filePrefs.tools_source_filter);
+    }
+
+    if (Array.isArray(filePrefs.quick_run_presets)) {
+      quickRunPresets.set(
+        filePrefs.quick_run_presets
+          .filter(
+            (item) =>
+              Boolean(item) &&
+              typeof item === "object" &&
+              typeof item.id === "string" &&
+              typeof item.title === "string" &&
+              typeof item.workflow === "string",
+          )
+          .map((item) => ({
+            id: item.id,
+            title: item.title,
+            workflow: item.workflow,
+            input:
+              item.input && typeof item.input === "object" && !Array.isArray(item.input)
+                ? item.input
+                : {},
+            pinned: Boolean(item.pinned),
+            createdAt: typeof item.created_at === "string" ? item.created_at : "",
+          })),
+      );
+    }
+
+    if (Array.isArray(filePrefs.custom_templates)) {
+      customTemplates.set(
+        filePrefs.custom_templates
+          .filter(
+            (item) =>
+              Boolean(item) &&
+              typeof item === "object" &&
+              typeof item.id === "string" &&
+              typeof item.name === "string" &&
+              typeof item.markdown === "string",
+          )
+          .map((item) => ({
+            id: item.id,
+            name: item.name,
+            description: typeof item.description === "string" ? item.description : "",
+            markdown: item.markdown,
+            createdAt: typeof item.created_at === "string" ? item.created_at : "",
+          })),
+      );
+    }
+
+    filePersistenceReady = true;
+    void Storage.setItem(scopedKey(PREFS_STORAGE_KEY), JSON.stringify(snapshotPrefs())).catch(() => {});
+  } else {
+    filePersistenceReady = true;
+    if (hadLegacyStorageData || getLangPref() !== "system" || getThemePref() !== "system") {
+      persistPrefs();
+    }
+  }
+
+  return buildPreferencesFilePayload();
+}
+
+export function getPreferencesFilePath(): string {
+  return preferencesFilePath();
 }
 
 export function getUiDensity(): UiDensity {
@@ -308,6 +711,83 @@ export function setOnboardingDismissed(dismissed: boolean): void {
   persistPrefs();
 }
 
+export function getSidebarRecentOpen(): boolean {
+  return sidebarRecentOpen();
+}
+
+export function setSidebarRecentOpen(open: boolean): void {
+  sidebarRecentOpen.set(open);
+  persistPrefs();
+}
+
+export function getSchedulesFilter(): SchedulesFilter {
+  return schedulesFilter();
+}
+
+export function setSchedulesFilter(next: SchedulesFilter): void {
+  schedulesFilter.set(next);
+  persistPrefs();
+}
+
+export function getToolsSourceFilter(): ToolsSourceFilter {
+  return toolsSourceFilter();
+}
+
+export function setToolsSourceFilter(next: ToolsSourceFilter): void {
+  toolsSourceFilter.set(next);
+  persistPrefs();
+}
+
+export function savePersistedWorkspaceId(workspaceId: string): void {
+  const trimmed = workspaceId.trim();
+  if (!trimmed) return;
+  activeWorkspaceIdPref.set(trimmed);
+  persistPrefs();
+}
+
+export function savePersistedSidebarOpen(open: boolean): void {
+  sidebarOpenPref.set(open);
+  persistPrefs();
+}
+
+export function savePersistedSessionFilters(opts: {
+  workspaceId?: string;
+  status?: string;
+  source?: string;
+  hideEmpty?: boolean;
+}): void {
+  let changed = false;
+  if (opts.workspaceId !== undefined) {
+    sessionWorkspaceFilterPref.set(opts.workspaceId.trim() || "all");
+    changed = true;
+  }
+  if (opts.status !== undefined && isValidSessionStatus(opts.status)) {
+    sessionStatusFilterPref.set(opts.status);
+    changed = true;
+  }
+  if (opts.source !== undefined && isValidSessionSource(opts.source)) {
+    sessionSourceFilterPref.set(opts.source);
+    changed = true;
+  }
+  if (opts.hideEmpty !== undefined) {
+    sessionHideEmptyPref.set(opts.hideEmpty);
+    changed = true;
+  }
+  if (changed) {
+    persistPrefs();
+  }
+}
+
+export function savePersistedStatsRange(range: StatsRangePref): void {
+  statsRangePref.set(range);
+  persistPrefs();
+}
+
+export function savePersistedStatsScope(scope: StatsScopePref): void {
+  statsScopePref.set(scope);
+  persistPrefs();
+}
+
 export function getCustomTemplates(): CustomWorkflowTemplate[] {
   return customTemplates();
 }
@@ -372,5 +852,17 @@ export function resetPreferences(): void {
   sidebarSections.set({ ...DEFAULT_SIDEBAR_SECTIONS });
   recentRunsLimit.set(DEFAULT_PREFS.recentRunsLimit);
   onboardingDismissed.set(DEFAULT_PREFS.onboardingDismissed);
+  sidebarOpenPref.set(DEFAULT_PREFS.sidebarOpen);
+  sidebarRecentOpen.set(DEFAULT_PREFS.sidebarRecentOpen);
+  sessionHideEmptyPref.set(DEFAULT_PREFS.sessionsHideEmpty);
+  sessionSourceFilterPref.set(DEFAULT_PREFS.sessionsSourceFilter);
+  sessionStatusFilterPref.set(DEFAULT_PREFS.sessionsStatusFilter);
+  sessionWorkspaceFilterPref.set(DEFAULT_PREFS.sessionsWorkspaceFilter);
+  statsRangePref.set(DEFAULT_PREFS.statsRange);
+  statsScopePref.set(DEFAULT_PREFS.statsScope);
+  schedulesFilter.set(DEFAULT_PREFS.schedulesFilter);
+  toolsSourceFilter.set(DEFAULT_PREFS.toolsSourceFilter);
   void Storage.removeItem(scopedKey(PREFS_STORAGE_KEY)).catch(() => {});
+  enqueueFileSave();
+  resetListener?.();
 }

@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { computeEffectiveRunMetrics } from "./src/components/RunExecutionView";
 import {
   rowsFromSchema,
   rowsToSchema,
@@ -16,14 +17,23 @@ import {
   countStepAdvancedConfig,
   inferClientToolParameters,
   resolveBranchCaseTail,
+  resolveWorkflowDiagnostics,
 } from "./src/components/workflow-builder/helpers";
+import {
+  cleanSingleLinePreview,
+  formatCompactTokens,
+  formatIntComma,
+  formatTokenUsageParts,
+  localizeOriginKind,
+} from "./src/lib/statusFormat";
+import { formatLocalClock } from "./src/lib/time";
 import { createDefaultStep } from "./src/lib/workflowTemplates";
 import {
   convertToMultiStep,
   parsedToEditableDoc,
   serializeWorkflowMarkdown,
 } from "./src/lib/workflowSerializer";
-import type { ParsedWorkflow, UnifiedToolInfo } from "./src/store/types";
+import type { ParsedWorkflow, RunDetail, UnifiedToolInfo } from "./src/store/types";
 
 test(
   "boots starter workspace and navigates across studio sections",
@@ -1624,3 +1634,447 @@ test(
   },
   60_000,
 );
+
+test(
+  "configures workspace sandbox HTTP allowlist and creates sandbox TS tool with env and host subset",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-tools", { timeout: 15_000 });
+    await app.press("id:nav-tools");
+    await app.waitFor("id:sandbox-allowed-hosts-input", { timeout: 10_000 });
+
+    // 1. Save workspace-wide sandbox HTTP allowlist in Tools & MCP
+    await app.clear("id:sandbox-allowed-hosts-input");
+    await app.type("id:sandbox-allowed-hosts-input", "api.github.com\n*.weixin.qq.com");
+    await app.press("id:save-sandbox-hosts-btn");
+    await app.waitUntil(
+      () =>
+        app.texts().some((t) => t === "api.github.com") &&
+        app.texts().some((t) => t === "*.weixin.qq.com"),
+      { timeout: 10_000 },
+    );
+
+    // 2. Create a runtime: sandbox TS tool with env + narrowed allowed_hosts
+    await app.press("id:add-tool-btn");
+    await app.waitFor("id:tool-type-ts", { timeout: 10_000 });
+    await app.press("id:tool-type-ts");
+    await app.type("id:tool-name-input", "sandbox_http_tool");
+    await app.press("id:tool-ts-source-code");
+
+    await app.waitFor("id:tool-advanced-section", { timeout: 10_000 });
+    await app.press("id:tool-advanced-section");
+    await app.waitFor("id:tool-ts-env-input", { timeout: 10_000 });
+    expect(app.shows("id:tool-ts-allowed-hosts-input")).toBe(true);
+
+    await app.clear("id:tool-ts-env-input");
+    await app.type("id:tool-ts-env-input", "API_KEY=${OPENAI_API_KEY}");
+    await app.waitFor("id:tool-ts-host-chip-api.github.com", { timeout: 10_000 });
+    await app.press("id:tool-ts-host-chip-api.github.com");
+    expect(app.value("id:tool-ts-allowed-hosts-input")).toBe("api.github.com");
+
+    await app.press("id:tool-save-btn");
+    await app.waitUntil(() => !app.shows("id:tool-editor-dialog"), { timeout: 10_000 });
+    await app.waitFor("id:edit-tool-sandbox_http_tool", { timeout: 10_000 });
+
+    // 3. Re-open tool editor and verify persisted env & narrowed allowed_hosts auto-expand and round-trip
+    await app.press("id:edit-tool-sandbox_http_tool");
+    await app.waitFor("id:tool-editor-dialog", { timeout: 10_000 });
+    await app.waitFor("id:tool-ts-env-input", { timeout: 10_000 });
+    expect(app.value("id:tool-ts-env-input")).toBe("API_KEY=${OPENAI_API_KEY}");
+    expect(app.value("id:tool-ts-allowed-hosts-input")).toBe("api.github.com");
+  },
+  45_000,
+);
+
+test(
+  "expands MCP server row to display all discovered tools and jumps to tool tester",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-tools", { timeout: 15_000 });
+    await app.press("id:nav-tools");
+    await app.waitFor("id:mcp-row-crm", { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("4 tools") || t.includes("4 个工具")),
+      { timeout: 10_000 },
+    );
+
+    // Filter lower Tools list to Local only so MCP tools are hidden below, and confirm MCP panel starts collapsed
+    await app.press("id:tools-filter-local");
+    await app.waitUntil(() => !app.shows("id:tool-row-crm.issue_refund"), { timeout: 10_000 });
+    expect(app.shows("id:mcp-tools-panel-crm")).toBe(false);
+
+    // Expand crm MCP server row and verify all 4 discovered tools render inline
+    await app.press("id:mcp-row-crm");
+    await app.waitFor("id:mcp-tools-panel-crm", { timeout: 10_000 });
+    await app.waitFor("id:mcp-tool-item-crm.get_refund_policy", { timeout: 10_000 });
+    await app.waitFor("id:mcp-tool-item-crm.track_shipment", { timeout: 10_000 });
+    await app.waitFor("id:mcp-tool-item-crm.issue_refund", { timeout: 10_000 });
+    await app.waitFor("id:mcp-tool-item-crm.restart_service", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("Execute a full or partial refund"))).toBe(true);
+
+    // Clicking Test jumps directly into the tool tester and clears conflicting Local filter
+    await app.press("id:mcp-inspect-tool-crm.issue_refund");
+    await app.waitFor("id:tool-row-crm.issue_refund", { timeout: 10_000 });
+    await app.waitFor("id:execute-tool-test-btn", { timeout: 10_000 });
+
+    // Click crm server row again to collapse its tools list
+    await app.press("id:mcp-row-crm");
+    await app.waitUntil(() => !app.shows("id:mcp-tools-panel-crm"), { timeout: 10_000 });
+  },
+  45_000,
+);
+
+test("resolves workflow diagnostics to step id and index via lines, messages, and spans", () => {
+  const parsed: ParsedWorkflow = {
+    name: "demo",
+    model: "gateway-llm",
+    max_tool_steps: 10,
+    max_workflow_steps: 30,
+    frontmatter_end_line: 30,
+    step_lines: { classify: 10, evaluate: 20, final_reply: 26 },
+    steps: [
+      { id: "classify", type: "llm" },
+      { id: "evaluate", type: "llm", model: "gateway-free" },
+      { id: "final_reply", type: "llm" },
+    ],
+    prompts: {
+      classify: { step_id: "classify", line: 32, template: "hi" },
+      evaluate: { step_id: "evaluate", line: 40, template: "check {{steps.unknown.output}}" },
+    },
+  };
+
+  const resolved = resolveWorkflowDiagnostics(
+    [
+      {
+        line: 22,
+        column: 0,
+        end_line: 22,
+        end_column: 80,
+        severity: "error",
+        code: "UNKNOWN_STEP_MODEL",
+        message: "Step `evaluate` references unregistered model `gateway-free`",
+      },
+      {
+        line: 42,
+        column: 0,
+        end_line: 42,
+        end_column: 80,
+        severity: "error",
+        code: "UNKNOWN_VAR",
+        message: "Template variable missing",
+      },
+      {
+        line: 2,
+        column: 0,
+        end_line: 2,
+        end_column: 80,
+        severity: "warning",
+        code: "WORKFLOW_INFO",
+        message: "Workflow-level hint",
+      },
+    ],
+    parsed,
+  );
+
+  expect(resolved.map((r) => [r.stepIndex, r.stepId])).toEqual([
+    [1, "evaluate"],
+    [1, "evaluate"],
+    [null, null],
+  ]);
+});
+
+test(
+  "displays step identifier on diagnostics banner, badges failing step, and click-locates step inspector",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+    await app.press("id:workflow-item-after_sale_qa");
+
+    await app.waitFor("id:wf-view-editor", { timeout: 10_000 });
+    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+
+    const invalidWorkflow = [
+      "---",
+      "name: after_sale_qa",
+      "model: mock-smart",
+      'steps: [{"id":"first_ok","type":"llm"},{"id":"bad_eval","type":"llm","model":"unregistered_model_xyz","terminal":true}]',
+      "---",
+      "",
+      "## first_ok",
+      "Step one",
+      "",
+      "## bad_eval",
+      "Step two",
+      "",
+    ].join("\n");
+    await app.clear("id:wf-markdown-editor");
+    await app.type("id:wf-markdown-editor", invalidWorkflow);
+
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-diagnostics-banner", { timeout: 10_000 });
+    await app.waitFor("id:wf-diag-locate-step-btn", { timeout: 10_000 });
+    await app.waitFor("id:wf-step-err-badge-bad_eval", { timeout: 10_000 });
+    expect(
+      app
+        .texts()
+        .some((t) => (t.includes("#2") && t.includes("bad_eval")) && t.includes("UNKNOWN_STEP_MODEL")),
+    ).toBe(true);
+
+    // Inspector is collapsed initially; pressing Locate opens step #2 (`bad_eval`) with inline diagnostic strip
+    expect(app.shows("id:wf-step-inspector")).toBe(false);
+    await app.press("id:wf-diag-locate-step-btn");
+    await app.waitFor("id:wf-step-inspector", { timeout: 10_000 });
+    await app.waitFor("id:wf-step-diag-strip-bad_eval", { timeout: 10_000 });
+  },
+  45_000,
+);
+
+test("formatIntComma, formatTokenUsageParts, and computeEffectiveRunMetrics format comma tokens and input/output breakdown", () => {
+  expect(formatIntComma(0)).toBe("0");
+  expect(formatIntComma(733)).toBe("733");
+  expect(formatIntComma(351915)).toBe("351,915");
+  expect(formatCompactTokens(3450)).toBe("3,450");
+  expect(formatCompactTokens(12500)).toBe("12.5K");
+
+  const parts = formatTokenUsageParts({
+    total_tokens: 351915,
+    prompt_tokens: 342000,
+    completion_tokens: 9915,
+    cached_prompt_tokens: 239360,
+    reasoning_tokens: 733,
+    estimated: false,
+  });
+  expect(parts[0]).toBe("351,915 tokens");
+  expect(parts[1] === "in 342,000 / out 9,915" || parts[1] === "输入 342,000 / 输出 9,915").toBe(
+    true,
+  );
+  expect(parts[2] === "cached 239,360" || parts[2] === "缓存 239,360").toBe(true);
+  expect(parts[3] === "reasoning 733" || parts[3] === "推理 733").toBe(true);
+
+  expect(cleanSingleLinePreview("## Summary\n`check` **ok**")).toBe("Summary check ok");
+  expect(localizeOriginKind("schedule", { kind: "schedule" }).length).toBeGreaterThan(0);
+  expect(formatLocalClock("2026-12-03T13:34:05Z", true)).toMatch(/^\d{2}:\d{2}:\d{2}$/);
+
+  const inProgressDetail: RunDetail = {
+    run: {
+      trace_id: "trc_live",
+      session_id: "sess_live",
+      workspace_id: "ws1",
+      workspace_name: "Starter",
+      workflow_name: "wf",
+      source: "studio",
+      status: "running",
+      input_json: {},
+      total_tokens: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      latency_ms: 0,
+      started_at: new Date(Date.now() - 1500).toISOString(),
+    },
+    steps: [
+      {
+        id: 1,
+        trace_id: "trc_live",
+        step_id: "s1",
+        step_index: 0,
+        step_type: "llm",
+        status: "completed",
+        input_summary: "prompt",
+        output_text: "reply",
+        tool_calls: [],
+        token_usage: {
+          prompt_tokens: 1200,
+          completion_tokens: 345,
+          total_tokens: 1545,
+          cached_prompt_tokens: 400,
+          reasoning_tokens: 50,
+          estimated: true,
+        },
+        latency_ms: 420,
+        started_at: new Date().toISOString(),
+      },
+    ],
+    approvals: [],
+    sibling_runs: [],
+  };
+  const liveMetrics = computeEffectiveRunMetrics(inProgressDetail);
+  expect(liveMetrics.latencyMs).toBe(420);
+  expect(liveMetrics.totalTokens).toBe(1545);
+  expect(liveMetrics.promptTokens).toBe(1200);
+  expect(liveMetrics.completionTokens).toBe(345);
+  expect(liveMetrics.cachedPromptTokens).toBe(400);
+  expect(liveMetrics.reasoningTokens).toBe(50);
+  expect(liveMetrics.estimated).toBe(true);
+});
+
+test(
+  "displays input/output token breakdown in Run Detail & StepTimeline and rich telemetry on Runs list rows",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:sidebar-new-run-btn", { timeout: 15_000 });
+    await app.press("id:sidebar-new-run-btn");
+    await app.waitFor("id:modal-start-run-btn", { timeout: 10_000 });
+    await app.press("id:modal-start-run-btn");
+
+    await app.waitFor("id:approve-btn", { timeout: 20_000 });
+    await app.press("id:approve-btn");
+    await app.waitFor("id:run-final-output-section", { timeout: 20_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("售后退款已受理")),
+      { timeout: 20_000 },
+    );
+
+    // Run Detail metadata strip + StepTimeline show total AND explicit input/output breakdown
+    await app.waitUntil(
+      () =>
+        app.texts().some(
+          (t) =>
+            t.includes("tokens") &&
+            ((t.includes("in ") && t.includes(" / out ")) ||
+              (t.includes("输入 ") && t.includes(" / 输出 "))),
+        ) &&
+        app.texts().some(
+          (t) =>
+            (t.includes("Total ") && t.includes("In ") && t.includes("Out ")) ||
+            (t.includes("总计 ") && t.includes("输入 ") && t.includes("输出 ")),
+        ),
+      { timeout: 10_000 },
+    );
+
+    // Return to Runs list and verify enriched row displays tokens, I/O split, duration, and output preview
+    await app.press("id:nav-sessions");
+    await app.waitFor("id:sessions-new-run-btn", { timeout: 10_000 });
+    await app.waitUntil(
+      () =>
+        app.texts().some((t) => t.includes("tok")) &&
+        app.texts().some((t) => t.includes(" / 出 ") || t.includes(" / out ")) &&
+        app.texts().some((t) => t.includes(" → ")),
+      { timeout: 10_000 },
+    );
+  },
+  45_000,
+);
+
+test(
+  "persists session filters, schedule/tool filters, and overview range across app reopen via preferences.yaml",
+  async () => {
+    const app1 = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app1.waitFor("id:nav-sessions", { timeout: 15_000 });
+    await app1.press("id:nav-sessions");
+    await app1.waitFor("id:sessions-new-run-btn", { timeout: 10_000 });
+    await app1.waitUntil(
+      () =>
+        app1.texts().some(
+          (t) => t.includes("after_sale_qa") || t.includes("售后退款已受理"),
+        ),
+      { timeout: 10_000 },
+    );
+
+    await app1.press("id:sessions-hide-empty-switch");
+    await app1.press("id:sessions-source-schedule");
+    await app1.waitUntil(
+      () => app1.texts().some((t) => t === "No runs yet" || t === "暂无运行记录"),
+      { timeout: 10_000 },
+    );
+
+    await app1.press("id:nav-overview");
+    await app1.waitFor("id:overview-range-30d", { timeout: 10_000 });
+    await app1.press("id:overview-range-30d");
+
+    await app1.press("id:nav-schedules");
+    await app1.waitFor("id:schedules-filter-workflows", { timeout: 10_000 });
+    await app1.press("id:schedules-filter-workflows");
+    await app1.waitUntil(
+      () =>
+        !app1.texts().some(
+          (t) => t.includes("App Lifecycle Services") || t.includes("随应用启停 · 常驻脚本"),
+        ),
+      { timeout: 10_000 },
+    );
+
+    await app1.press("id:nav-tools");
+    await app1.waitFor("id:tools-filter-mcp", { timeout: 10_000 });
+    await app1.press("id:tools-filter-mcp");
+
+    await app1.wait(250);
+    app1.dispose();
+
+    const app2 = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app2.waitFor("id:nav-settings", { timeout: 15_000 });
+    await app2.press("id:nav-settings");
+    await app2.waitFor("id:settings-tab-engine", { timeout: 10_000 });
+    await app2.press("id:settings-tab-engine");
+    await app2.waitUntil(
+      () => app2.texts().some((t) => t.includes("preferences.yaml")),
+      { timeout: 10_000 },
+    );
+
+    await app2.press("id:nav-sessions");
+    await app2.waitFor("id:sessions-new-run-btn", { timeout: 10_000 });
+    await app2.waitUntil(
+      () => app2.texts().some((t) => t === "No runs yet" || t === "暂无运行记录"),
+      { timeout: 10_000 },
+    );
+
+    await app2.press("id:nav-schedules");
+    await app2.waitFor("id:schedules-filter-workflows", { timeout: 10_000 });
+    await app2.waitUntil(
+      () =>
+        !app2.texts().some(
+          (t) => t.includes("App Lifecycle Services") || t.includes("随应用启停 · 常驻脚本"),
+        ),
+      { timeout: 10_000 },
+    );
+
+    await app2.press("id:nav-settings");
+    await app2.waitFor("id:settings-tab-customize", { timeout: 10_000 });
+    await app2.press("id:settings-tab-customize");
+    await app2.waitFor("id:pref-reset-btn", { timeout: 10_000 });
+    await app2.press("id:pref-reset-btn");
+    await app2.wait(250);
+
+    await app2.press("id:nav-sessions");
+    await app2.waitFor("id:sessions-new-run-btn", { timeout: 10_000 });
+    await app2.waitUntil(
+      () =>
+        app2.texts().some(
+          (t) => t.includes("after_sale_qa") || t.includes("售后退款已受理"),
+        ),
+      { timeout: 10_000 },
+    );
+  },
+  60_000,
+);
+
+

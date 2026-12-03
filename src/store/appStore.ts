@@ -2,7 +2,15 @@ import { Notifications } from "nsh";
 import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { MarkletNative } from "marklet-native";
 import { initPreferences, L, setI18nStorageNamespace } from "../lib/i18n";
-import { getDefaultHomeTab, initUserPreferences, setPrefsStorageNamespace } from "../lib/preferences";
+import {
+  getDefaultHomeTab,
+  hydratePreferencesFromFile,
+  initUserPreferences,
+  type PreferencesFilePayload,
+  savePersistedWorkspaceId,
+  setPreferencesResetListener,
+  setPrefsStorageNamespace,
+} from "../lib/preferences";
 import { pushToast } from "../ui";
 import { refreshModels, refreshTools } from "./registrySlice";
 import {
@@ -21,6 +29,7 @@ import {
 import {
   apiJson,
   getActiveWorkspaceId,
+  getMcpServers,
   getPendingAttentionCount,
   type SettingsTab,
   storeSignals,
@@ -35,6 +44,7 @@ import type {
 } from "./types";
 import {
   openWorkflow,
+  refreshActiveWorkflowDiagnostics,
   refreshWorkflows,
   refreshWorkspaceTests,
 } from "./workflowsAndTestsSlice";
@@ -61,6 +71,7 @@ export {
   getPendingAttentionCount,
   getPendingHumanInputs,
   getRuns,
+  getSandboxAllowedHosts,
   getSchedulesYamlDraft,
   getScheduleStatuses,
   getSecrets,
@@ -147,6 +158,7 @@ export {
   refreshModels,
   refreshTools,
   saveModelsYaml,
+  saveSandboxAllowedHosts,
   saveToolsYaml,
   setDefaultModel,
   testModelConnectivity,
@@ -223,13 +235,41 @@ async function loadWorkspaceResources(workspaceId: string) {
   ]);
 }
 
+async function pollWhileMcpConnecting(workspaceId: string) {
+  for (let i = 0; i < 40; i += 1) {
+    if (getActiveWorkspaceId() !== workspaceId) return;
+    if (!getMcpServers().some((s) => s.state === "connecting")) return;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    if (getActiveWorkspaceId() !== workspaceId) return;
+    await Promise.allSettled([
+      refreshTools(workspaceId),
+      refreshWorkflows(workspaceId),
+      refreshActiveWorkflowDiagnostics(workspaceId),
+    ]);
+  }
+}
+
 export async function selectWorkspace(workspaceId: string) {
   storeSignals.activeWorkspaceId.set(workspaceId);
+  savePersistedWorkspaceId(workspaceId);
   storeSignals.selectedWorkflowName.set(null);
   storeSignals.workflowDetail.set(null);
   await loadWorkspaceResources(workspaceId);
   await refreshStats();
 }
+
+setPreferencesResetListener(() => {
+  storeSignals.sidebarOpen.set(true);
+  storeSignals.sessionWorkspaceFilter.set("all");
+  storeSignals.sessionStatusFilter.set("all");
+  storeSignals.sessionSourceFilter.set("all");
+  storeSignals.sessionHideEmpty.set(false);
+  storeSignals.statsRange.set("7d");
+  storeSignals.statsScope.set("workspace");
+  void refreshSessions();
+  void refreshStats();
+  void refreshSchedules();
+});
 
 export async function bootstrapApp() {
   try {
@@ -243,10 +283,14 @@ export async function bootstrapApp() {
     const raw = await MarkletNative.bootstrap();
     const info = JSON.parse(raw) as {
       daemonUrl: string;
+      markletHome?: string;
       mode: "in_process" | "external";
       health: DaemonHealth;
       workspaces: WorkspaceRecord[];
       pendingApprovals: ApprovalRequestRecord[];
+      preferences?: Partial<PreferencesFilePayload>;
+      preferencesExists?: boolean;
+      preferencesPath?: string;
     };
     storeSignals.daemonUrl.set(info.daemonUrl);
     storeSignals.daemonMode.set(info.mode);
@@ -256,8 +300,31 @@ export async function bootstrapApp() {
     updateDockBadge(getPendingAttentionCount());
     void refreshHumanInputs().catch(() => {});
 
-    const firstWs = info.workspaces[0]?.id ?? "starter";
-    storeSignals.activeWorkspaceId.set(firstWs);
+    const fallbackPrefsPath = info.markletHome ? `${info.markletHome}/config/preferences.yaml` : "";
+    const hydrated = hydratePreferencesFromFile(
+      info.preferences,
+      Boolean(info.preferencesExists),
+      info.preferencesPath || fallbackPrefsPath,
+    );
+    storeSignals.section.set(hydrated.default_home_tab);
+    storeSignals.sidebarOpen.set(hydrated.sidebar_open);
+
+    const resolvedWs = info.workspaces.some((w) => w.id === hydrated.active_workspace_id)
+      ? hydrated.active_workspace_id
+      : (info.workspaces[0]?.id ?? "starter");
+    storeSignals.activeWorkspaceId.set(resolvedWs);
+
+    const resolvedWsFilter =
+      hydrated.sessions_workspace_filter === "all" ||
+      info.workspaces.some((w) => w.id === hydrated.sessions_workspace_filter)
+        ? hydrated.sessions_workspace_filter
+        : "all";
+    storeSignals.sessionWorkspaceFilter.set(resolvedWsFilter);
+    storeSignals.sessionStatusFilter.set(hydrated.sessions_status_filter);
+    storeSignals.sessionSourceFilter.set(hydrated.sessions_source_filter);
+    storeSignals.sessionHideEmpty.set(hydrated.sessions_hide_empty);
+    storeSignals.statsRange.set(hydrated.stats_range);
+    storeSignals.statsScope.set(hydrated.stats_scope);
 
     if (stopEventListener) {
       stopEventListener();
@@ -284,8 +351,21 @@ export async function bootstrapApp() {
       });
     }
 
-    await Promise.all([refreshSessions(), loadWorkspaceResources(firstWs), refreshStats()]);
+    await Promise.all([
+      refreshSessions(),
+      refreshWorkflows(resolvedWs),
+      refreshTools(resolvedWs),
+      refreshModels(resolvedWs),
+    ]);
     storeSignals.booted.set(true);
+    void Promise.allSettled([
+      refreshWorkspaceTests(resolvedWs),
+      refreshSecrets(resolvedWs),
+      refreshSchedules(resolvedWs),
+      refreshServices(resolvedWs),
+      refreshStats(),
+    ]);
+    void pollWhileMcpConnecting(resolvedWs);
   } catch (err) {
     storeSignals.bootError.set(err instanceof Error ? err.message : String(err));
   }

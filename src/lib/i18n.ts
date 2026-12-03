@@ -8,9 +8,14 @@ export const LANG_STORAGE_KEY = "marklet.lang";
 export const THEME_STORAGE_KEY = "marklet.theme";
 
 let storageNamespace = "";
+let prefChangeListener: (() => void) | null = null;
 
 export function setI18nStorageNamespace(ns: string): void {
   storageNamespace = ns;
+}
+
+export function setI18nPrefChangeListener(fn: (() => void) | null): void {
+  prefChangeListener = fn;
 }
 
 function scopedKey(key: string): string {
@@ -90,6 +95,7 @@ export function setLangPref(pref: LangPref): void {
   } else {
     void Storage.setItem(key, pref).catch(() => {});
   }
+  prefChangeListener?.();
 }
 
 /** Update and persist the app appearance preference (`system`, `light`, or `dark`). */
@@ -101,6 +107,26 @@ export function setThemePref(pref: ThemePref): void {
     void Storage.removeItem(key).catch(() => {});
   } else {
     void Storage.setItem(key, pref).catch(() => {});
+  }
+  prefChangeListener?.();
+}
+
+/** Hydrate language & appearance from `config/preferences.yaml` without re-triggering file save. */
+export function applyHydratedI18nPrefs(lang: LangPref, theme: ThemePref): void {
+  langPref.set(lang);
+  themePref.set(theme);
+  setColorScheme(theme);
+  const langKey = scopedKey(LANG_STORAGE_KEY);
+  if (lang === "system") {
+    void Storage.removeItem(langKey).catch(() => {});
+  } else {
+    void Storage.setItem(langKey, lang).catch(() => {});
+  }
+  const themeKey = scopedKey(THEME_STORAGE_KEY);
+  if (theme === "system") {
+    void Storage.removeItem(themeKey).catch(() => {});
+  } else {
+    void Storage.setItem(themeKey, theme).catch(() => {});
   }
 }
 

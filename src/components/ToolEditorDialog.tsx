@@ -7,7 +7,7 @@ import {
   splitCommandLine,
   suggestToolNameFromCommand,
 } from "../lib/shellSplit";
-import { upsertTool } from "../store/appStore";
+import { getSandboxAllowedHosts, upsertTool } from "../store/appStore";
 import type { ToolConfig } from "../store/types";
 import {
   AdvancedSection,
@@ -35,6 +35,11 @@ import {
   type ToolParamType,
   ToolSchemaBuilderSection,
 } from "./tool-editor/ToolSchemaBuilder";
+import {
+  parseAllowedHostsText,
+  ToolTsAdvancedFields,
+  ToolTsBasicFields,
+} from "./tool-editor/ToolTsFields";
 import { countToolAdvancedConfig, inferClientToolParameters } from "./workflow-builder/helpers";
 
 export {
@@ -81,6 +86,7 @@ export function ToolEditorDialog(props: {
     "export default async function (input: Record<string, unknown>, ctx) {\n  return { ok: true, input };\n}\n",
   );
   const tsEnvText = signal("");
+  const tsAllowedHostsText = signal("");
 
   const paramMode = signal<"form" | "json">("form");
   const hasExplicitParams = signal(false);
@@ -123,6 +129,7 @@ export function ToolEditorDialog(props: {
           "export default async function (input: Record<string, unknown>, ctx) {\n  return { ok: true, input };\n}\n",
       );
       tsEnvText.set(formatKeyValueLines(init.env, "="));
+      tsAllowedHostsText.set((init.allowed_hosts ?? []).join("\n"));
       const explicitSchema =
         init.parameters && typeof init.parameters === "object" ? init.parameters : null;
       hasExplicitParams.set(Boolean(explicitSchema));
@@ -161,6 +168,7 @@ export function ToolEditorDialog(props: {
         "export default async function (input: Record<string, unknown>, ctx) {\n  return { ok: true, input };\n}\n",
       );
       tsEnvText.set("");
+      tsAllowedHostsText.set("");
       hasExplicitParams.set(false);
       baseSchema.set(null);
       paramMode.set("form");
@@ -307,8 +315,11 @@ export function ToolEditorDialog(props: {
 
     const currentType = toolType();
     const isTs = currentType === "ts";
-    const parsedTsEnv =
-      isTs && tsRuntime() === "host" ? parseKeyValueLines(tsEnvText(), "=") : undefined;
+    const parsedTsEnv = isTs ? parseKeyValueLines(tsEnvText(), "=") : undefined;
+    const parsedTsAllowedHosts =
+      isTs && tsRuntime() === "sandbox"
+        ? parseAllowedHostsText(tsAllowedHostsText())
+        : undefined;
 
     const payload: ToolConfig = {
       name: toolName,
@@ -331,6 +342,10 @@ export function ToolEditorDialog(props: {
       script: isTs && tsSourceMode() === "script" ? tsScript().trim() || undefined : undefined,
       code: isTs && tsSourceMode() === "code" ? (tsCode().trim() ? tsCode() : undefined) : undefined,
       env: parsedTsEnv && Object.keys(parsedTsEnv).length > 0 ? parsedTsEnv : undefined,
+      allowed_hosts:
+        parsedTsAllowedHosts && parsedTsAllowedHosts.length > 0
+          ? parsedTsAllowedHosts
+          : undefined,
       url: currentType === "http" ? url().trim() || undefined : undefined,
       method: currentType === "http" ? (method() ?? "GET") : undefined,
       headers: currentType === "http" ? parseKeyValueLines(headersText(), ":") : undefined,
@@ -376,6 +391,7 @@ export function ToolEditorDialog(props: {
       maxOutputChars: maxOutputChars() !== null ? String(maxOutputChars()) : "8000",
       cwd: cwd(),
       envText: tsEnvText(),
+      allowedHostsText: tsAllowedHostsText(),
       hasExplicitParams: hasExplicitParams() || params().length > 0,
       outputSchemaText: outputSchemaText(),
       toolType: toolType(),
@@ -562,78 +578,16 @@ export function ToolEditorDialog(props: {
             </If>
 
             <If when={toolType() === "ts"}>
-              <View style={{ gap: 12 }}>
-                <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 10, flexWrap: "wrap" }}>
-                  <View style={{ flex: 1, minWidth: 210 }}>
-                    <Field
-                      label={L("Execution Runtime", "执行运行时")}
-                      description={L(
-                        "Sandbox is pure QuickJS (zero I/O); Host runs Bun/Node with local APIs.",
-                        "Sandbox 为内嵌 QuickJS 沙箱（零 IO）；Host 调用本地 Bun/Node 进程。",
-                      )}
-                    >
-                      <Segmented
-                        size="small"
-                        fill
-                        value={tsRuntime()}
-                        options={[
-                          { value: "sandbox", label: L("Sandbox (QuickJS)", "沙箱 (QuickJS)"), testID: "tool-ts-runtime-sandbox" },
-                          { value: "host", label: L("Host (Bun / Node)", "宿主 (Bun / Node)"), testID: "tool-ts-runtime-host" },
-                        ]}
-                        onChange={(v) => tsRuntime.set(v)}
-                      />
-                    </Field>
-                  </View>
-                  <View style={{ flex: 1, minWidth: 200 }}>
-                    <Field label={L("Source", "源码来源")}>
-                      <Segmented
-                        size="small"
-                        fill
-                        value={tsSourceMode()}
-                        options={[
-                          { value: "script", label: L("Script file (.ts)", "脚本文件 (.ts)"), testID: "tool-ts-source-script" },
-                          { value: "code", label: L("Inline code", "内联代码"), testID: "tool-ts-source-code" },
-                        ]}
-                        onChange={(v) => tsSourceMode.set(v)}
-                      />
-                    </Field>
-                  </View>
-                </View>
-
-                <If
-                  when={tsSourceMode() === "script"}
-                  else={
-                    <Field
-                      label={L("Inline TypeScript (export default async function)", "内联 TypeScript 代码（导出 export default）")}
-                      required
-                    >
-                      <Textarea
-                        testID="tool-ts-code-input"
-                        value={tsCode()}
-                        monospace
-                        minHeight={130}
-                        onChange={(val) => tsCode.set(val)}
-                      />
-                    </Field>
-                  }
-                >
-                  <Field
-                    label={L("Script File Path", "TypeScript 脚本路径")}
-                    description={L(
-                      "Workspace-relative .ts file exporting `export default async function (input, ctx)`.",
-                      "相对于当前工作区的 .ts 文件，默认导出 `export default async function (input, ctx)`。",
-                    )}
-                    required
-                  >
-                    <Input
-                      testID="tool-ts-script-input"
-                      value={tsScript()}
-                      placeholder="./scripts/my_tool.ts"
-                      onChange={(val) => tsScript.set(val)}
-                    />
-                  </Field>
-                </If>
-              </View>
+              <ToolTsBasicFields
+                runtime={tsRuntime()}
+                sourceMode={tsSourceMode()}
+                script={tsScript()}
+                code={tsCode()}
+                onRuntimeChange={(v) => tsRuntime.set(v)}
+                onSourceModeChange={(v) => tsSourceMode.set(v)}
+                onScriptChange={(v) => tsScript.set(v)}
+                onCodeChange={(v) => tsCode.set(v)}
+              />
             </If>
 
             {/* Human approval toggle is always in Basic tier (never hidden) */}
@@ -685,23 +639,15 @@ export function ToolEditorDialog(props: {
                   </Field>
                 </If>
 
-                <If when={toolType() === "ts" && tsRuntime() === "host"}>
-                  <Field
-                    label={L("Environment & Secrets (KEY=VALUE per line)", "环境变量与密钥（每行一条 KEY=VALUE）")}
-                    description={L(
-                      "Reference secrets as API_KEY=${MY_API_KEY}; redacted automatically in outputs.",
-                      "支持引用密钥如 API_KEY=${MY_API_KEY}，执行输出会自动脱敏。",
-                    )}
-                  >
-                    <Textarea
-                      testID="tool-ts-env-input"
-                      value={tsEnvText()}
-                      monospace
-                      minHeight={64}
-                      placeholder={"WECOM_CHAT_ID=${MARKLET_WECOM_CHAT_ID}\nMARKLET_WECOM_DRY_RUN=1"}
-                      onChange={(val) => tsEnvText.set(val)}
-                    />
-                  </Field>
+                <If when={toolType() === "ts"}>
+                  <ToolTsAdvancedFields
+                    runtime={tsRuntime()}
+                    envText={tsEnvText()}
+                    allowedHostsText={tsAllowedHostsText()}
+                    workspaceAllowedHosts={getSandboxAllowedHosts()}
+                    onEnvTextChange={(val) => tsEnvText.set(val)}
+                    onAllowedHostsTextChange={(val) => tsAllowedHostsText.set(val)}
+                  />
                 </If>
 
                 <ToolSchemaBuilderSection

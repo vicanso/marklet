@@ -15,7 +15,9 @@ use marklet_core::config::tools::{
 };
 use marklet_core::config::workflow::{DiagnosticSeverity, ParsedWorkflow};
 use marklet_core::engine::events::RunEvent;
+use marklet_core::registry::bash::is_inline_shell_script_arg;
 use marklet_core::registry::mcp::McpServerState;
+use marklet_core::registry::ts_http::normalize_host_patterns;
 
 use crate::types::{normalize_opt_string, ModelsOverview, ToolsOverview};
 use crate::workspace_runtime::{collect_referenced_mcp_servers, WorkspaceRuntime};
@@ -35,6 +37,7 @@ impl DaemonState {
             mcp_server_configs: rt.tools_file.mcp_servers.clone(),
             raw_yaml,
             files,
+            sandbox_allowed_hosts: rt.tools_file.sandbox_network.allowed_hosts.clone(),
         }
     }
 
@@ -96,6 +99,23 @@ impl DaemonState {
         }
         merged.tools.extend(parsed_target.tools);
         merged.mcp_servers.extend(parsed_target.mcp_servers);
+        for rel in list_tool_config_files(ws_dir).unwrap_or_default() {
+            if rel == target_rel {
+                continue;
+            }
+            if let Ok(other) = load_single_tools_file(ws_dir, &rel) {
+                for host in other.sandbox_network.allowed_hosts {
+                    if !merged.sandbox_network.allowed_hosts.contains(&host) {
+                        merged.sandbox_network.allowed_hosts.push(host);
+                    }
+                }
+            }
+        }
+        for host in parsed_target.sandbox_network.allowed_hosts {
+            if !merged.sandbox_network.allowed_hosts.contains(&host) {
+                merged.sandbox_network.allowed_hosts.push(host);
+            }
+        }
 
         if let Some(err_diag) = validate_tools_diagnostics(&merged)
             .into_iter()
@@ -127,6 +147,7 @@ impl DaemonState {
         config.cwd = normalize_opt_string(config.cwd);
         config.url = normalize_opt_string(config.url);
         config.method = normalize_opt_string(config.method);
+        config.allowed_hosts = normalize_host_patterns(&config.allowed_hosts)?;
 
         let rt = self.ensure_runtime(workspace_id).await?;
         let ws_dir = Path::new(&rt.workspace.path);
@@ -192,6 +213,23 @@ impl DaemonState {
 
         let yaml = serialize_tools_yaml(&target_doc).map_err(|e| e.to_string())?;
         self.save_tools_yaml_for_file(workspace_id, Some(&requested_file), &yaml)
+            .await
+    }
+
+    /// Updates workspace-wide `sandbox_network.allowed_hosts` inside `config/tools.yaml`.
+    pub async fn save_sandbox_network(
+        &self,
+        workspace_id: &str,
+        allowed_hosts: Vec<String>,
+    ) -> Result<ToolsOverview, String> {
+        let normalized = normalize_host_patterns(&allowed_hosts)?;
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_dir = Path::new(&rt.workspace.path);
+        let mut doc =
+            load_single_tools_file(ws_dir, "config/tools.yaml").map_err(|e| e.to_string())?;
+        doc.sandbox_network.allowed_hosts = normalized;
+        let yaml = serialize_tools_yaml(&doc).map_err(|e| e.to_string())?;
+        self.save_tools_yaml_for_file(workspace_id, Some("config/tools.yaml"), &yaml)
             .await
     }
 
@@ -468,7 +506,6 @@ impl DaemonState {
                 "global models.yaml",
                 self.marklet_home.join("config/models.yaml"),
             ),
-            ("config/tools.yaml", ws_path.join("config/tools.yaml")),
             (
                 "config/schedules.yaml",
                 ws_path.join("config/schedules.yaml"),
@@ -478,6 +515,50 @@ impl DaemonState {
                 for key in extract_env_var_names(&raw) {
                     refs.entry(key).or_default().push(label.to_string());
                 }
+            }
+        }
+        let tool_files = list_tool_config_files(ws_path)
+            .unwrap_or_else(|_| vec!["config/tools.yaml".to_string()]);
+        for rel in tool_files {
+            let mut record_keys = |text: &str| {
+                for key in extract_env_var_names(text) {
+                    refs.entry(key).or_default().push(rel.clone());
+                }
+            };
+            if let Ok(parsed) = load_single_tools_file(ws_path, &rel) {
+                for tool in &parsed.tools {
+                    for val in tool
+                        .env
+                        .values()
+                        .chain(tool.headers.values())
+                        .chain(tool.url.iter())
+                    {
+                        record_keys(val);
+                    }
+                    if let Some(body) = &tool.body {
+                        if let Ok(body_str) = serde_json::to_string(body) {
+                            record_keys(&body_str);
+                        }
+                    }
+                    for (idx, arg) in tool.args.iter().enumerate() {
+                        if !is_inline_shell_script_arg(tool.command.as_deref(), &tool.args, idx) {
+                            record_keys(arg);
+                        }
+                    }
+                }
+                for mcp in &parsed.mcp_servers {
+                    for val in mcp
+                        .env
+                        .values()
+                        .chain(mcp.headers.values())
+                        .chain(mcp.url.iter())
+                        .chain(mcp.args.iter())
+                    {
+                        record_keys(val);
+                    }
+                }
+            } else if let Ok(raw) = std::fs::read_to_string(ws_path.join(&rel)) {
+                record_keys(&raw);
             }
         }
         for key in rt.resolver.store().list_stored_keys() {
@@ -526,21 +607,22 @@ impl DaemonState {
             return false;
         }
 
-        let ws_path = Path::new(&rt.workspace.path);
         let mut reconnected_any = false;
         let mut still_offline = false;
-        for srv_name in offline {
-            let attempt = tokio::time::timeout(
+        let results = futures::future::join_all(offline.into_iter().map(|srv_name| async move {
+            tokio::time::timeout(
                 Duration::from_secs(5),
-                rt.registry.reconnect_mcp(
+                rt.registry.connect_mcp_if_needed(
                     &srv_name,
                     &rt.tools_file,
-                    ws_path,
                     &rt.resolver,
                     &rt.redactor,
                 ),
             )
-            .await;
+            .await
+        }))
+        .await;
+        for attempt in results {
             match attempt {
                 Ok(Ok(status)) if status.state == McpServerState::Connected => {
                     reconnected_any = true;

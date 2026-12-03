@@ -3033,14 +3033,231 @@ async fn daemon_create_workflow_preserves_unicode_filename() {
         .in_process_request(
             "POST",
             "/api/v1/workspaces/starter/workflows",
-            Some(json!({ "name": "客服-智能答疑测试" }).to_string()),
+            Some(json!({ "name": "技术支持测试" }).to_string()),
         )
         .await
         .unwrap();
     assert_eq!(st, 200, "{raw}");
     let body: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(body["workflow"]["file_name"], "客服-智能答疑测试.md");
-    assert_eq!(body["workflow"]["name"], "客服-智能答疑测试");
+    assert_eq!(body["workflow"]["file_name"], "技术支持测试.md");
+    assert_eq!(body["workflow"]["name"], "技术支持测试");
 
     state.shutdown().await;
+}
+
+#[tokio::test]
+async fn daemon_sandbox_network_allowlist_roundtrip_and_tool_test() {
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use std::collections::BTreeMap;
+
+    let app = Router::new().route(
+        "/ping",
+        get(|headers: axum::http::HeaderMap| async move {
+            let auth = headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            Json(json!({ "pong": true, "hasKey": auth == "secret_abc_123" }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .unwrap();
+
+    // Set secret used by sandbox TS tool env
+    let (sec_st, sec_raw) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/secrets/SANDBOX_API_KEY",
+            Some(json!({ "value": "secret_abc_123" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sec_st, 200, "{sec_raw}");
+
+    // 1. Reject invalid pattern containing URL scheme
+    let (bad_st, _) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/tools/sandbox-network",
+            Some(json!({ "allowed_hosts": ["https://api.github.com"] }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_st, 400);
+
+    // 2. Save workspace sandbox_network allowlist and verify persistence
+    let host_entry = format!("127.0.0.1:{port}");
+    let (put_st, put_raw) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/tools/sandbox-network",
+            Some(
+                json!({
+                    "allowed_hosts": [host_entry, "*.weixin.qq.com", "*.WEIXIN.qq.com"]
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_st, 200, "{put_raw}");
+    let overview: Value = serde_json::from_str(&put_raw).unwrap();
+    assert_eq!(
+        overview["sandbox_allowed_hosts"],
+        json!([format!("127.0.0.1:{port}"), "*.weixin.qq.com"])
+    );
+
+    let (get_st, get_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/tools", None)
+        .await
+        .unwrap();
+    assert_eq!(get_st, 200, "{get_raw}");
+    let fetched: Value = serde_json::from_str(&get_raw).unwrap();
+    assert_eq!(
+        fetched["sandbox_allowed_hosts"],
+        json!([format!("127.0.0.1:{port}"), "*.weixin.qq.com"])
+    );
+
+    // 3. Create sandbox TS tool with `env` + `allowed_hosts` and execute via `/tools/{name}/test`
+    let mut tool_env = BTreeMap::new();
+    tool_env.insert("API_KEY".to_string(), "${SANDBOX_API_KEY}".to_string());
+    let (up_st, up_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/tools/item",
+            Some(
+                json!({
+                    "tool": {
+                        "name": "sandbox_ping_ts",
+                        "type": "ts",
+                        "runtime": "sandbox",
+                        "description": "sandbox fetch ping",
+                        "code": format!(
+                            "export default async function (_input, ctx) {{\n  const r = await ctx.fetch(\"http://127.0.0.1:{port}/ping\", {{ headers: {{ \"X-Api-Key\": ctx.env.API_KEY }} }});\n  return await r.json();\n}}\n"
+                        ),
+                        "env": tool_env,
+                        "allowed_hosts": [format!("127.0.0.1:{port}")],
+                        "timeout_ms": 5000,
+                        "max_output_chars": 4000,
+                        "require_approval": false
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_st, 200, "{up_raw}");
+
+    let (test_st, test_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/tools/sandbox_ping_ts/test",
+            Some(json!({ "args": {} }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_st, 200, "{test_raw}");
+    let test_json: Value = serde_json::from_str(&test_raw).unwrap();
+    assert_eq!(test_json["ok"], true, "{test_json}");
+    let out: Value = serde_json::from_str(test_json["output"].as_str().unwrap()).unwrap();
+    assert_eq!(out["pong"], true);
+    assert_eq!(out["hasKey"], true);
+
+    srv_handle.abort();
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn preferences_api_persists_to_yaml_config_without_database() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .unwrap();
+
+    let (st0, raw0) = state
+        .in_process_request("GET", "/api/v1/preferences", None)
+        .await
+        .unwrap();
+    assert_eq!(st0, 200, "{raw0}");
+    let v0: Value = serde_json::from_str(&raw0).unwrap();
+    assert_eq!(v0["exists"], false);
+    assert_eq!(v0["preferences"]["sessions_hide_empty"], false);
+
+    let payload = json!({
+        "language": "zh",
+        "theme": "dark",
+        "sessions_hide_empty": true,
+        "sessions_source_filter": "schedule",
+        "sessions_status_filter": "failed",
+        "stats_range": "30d",
+        "stats_scope": "all",
+        "schedules_filter": "workflows",
+        "tools_source_filter": "mcp",
+        "sidebar_open": false,
+        "sidebar_recent_open": false,
+    });
+    let (st1, raw1) = state
+        .in_process_request("PUT", "/api/v1/preferences", Some(payload.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(st1, 200, "{raw1}");
+    let v1: Value = serde_json::from_str(&raw1).unwrap();
+    assert_eq!(v1["exists"], true);
+    assert_eq!(v1["preferences"]["sessions_hide_empty"], true);
+    assert_eq!(v1["preferences"]["sessions_source_filter"], "schedule");
+    assert_eq!(v1["preferences"]["stats_range"], "30d");
+
+    let prefs_path = home.path().join("config").join("preferences.yaml");
+    assert!(prefs_path.exists(), "expected config/preferences.yaml on disk");
+    let yaml_text = std::fs::read_to_string(&prefs_path).unwrap();
+    assert!(yaml_text.contains("sessions_hide_empty: true"));
+    assert!(yaml_text.contains("sessions_source_filter: schedule"));
+    assert!(yaml_text.contains("stats_range: 30d"));
+
+    state.shutdown().await;
+
+    let state2 = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .unwrap();
+    let (st2, raw2) = state2
+        .in_process_request("GET", "/api/v1/preferences", None)
+        .await
+        .unwrap();
+    assert_eq!(st2, 200, "{raw2}");
+    let v2: Value = serde_json::from_str(&raw2).unwrap();
+    assert_eq!(v2["exists"], true);
+    assert_eq!(v2["preferences"]["language"], "zh");
+    assert_eq!(v2["preferences"]["sessions_hide_empty"], true);
+    assert_eq!(v2["preferences"]["sessions_source_filter"], "schedule");
+    assert_eq!(v2["preferences"]["schedules_filter"], "workflows");
+    assert_eq!(v2["preferences"]["tools_source_filter"], "mcp");
+    assert_eq!(v2["preferences"]["sidebar_open"], false);
+    assert_eq!(v2["preferences"]["sidebar_recent_open"], false);
+
+    state2.shutdown().await;
 }

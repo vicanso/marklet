@@ -1,16 +1,19 @@
 import { Clipboard, List, Scroll, signal, Text, View } from "nsh";
 import { OnboardingBanner } from "../components/OnboardingBanner";
 import { computeEffectiveRunMetrics, RunExecutionView } from "../components/RunExecutionView";
-import { L, localizeRunSource } from "../lib/i18n";
+import { L } from "../lib/i18n";
 import { getOnboardingDismissed, getUiDensity } from "../lib/preferences";
 import {
-  formatCompactTokens,
+  formatIntComma,
+  formatTokenUsageParts,
   isTerminalRunStatus,
+  localizeOriginKind,
   runStatusBadgeVariant,
   runStatusIndicator,
   runStatusLabel,
 } from "../lib/statusFormat";
-import { dayLabel, formatDuration, since } from "../lib/time";
+import { dayLabel, formatDuration, formatLocalClock, since } from "../lib/time";
+import { SessionListRow } from "./sessions/SessionListRow";
 import {
   cancelRun,
   closeRunDetail,
@@ -21,6 +24,7 @@ import {
   getSessionSourceFilter,
   getSessionStatusFilter,
   getStreamingText,
+  getWorkflows,
   isRunDetailOpen,
   isSidebarOpen,
   openRunDetail,
@@ -42,7 +46,6 @@ import {
   Column,
   colors,
   corner,
-  duration,
   Empty,
   fill,
   IconButton,
@@ -51,7 +54,6 @@ import {
   PageBar,
   pageContent,
   PageHeader,
-  press,
   pushToast,
   SearchField,
   SectionLabel,
@@ -62,54 +64,38 @@ import {
   tints,
 } from "../ui";
 
-function formatClock(iso?: string | null): string {
-  if (!iso) return "";
-  const idx = iso.indexOf("T");
-  if (idx === -1) return iso;
-  return iso.slice(idx + 1, idx + 6);
+function isCandidateText(val: unknown): string | null {
+  if (typeof val !== "string") return null;
+  const trimmed = val.trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed)) return null;
+  return trimmed;
 }
-
-const IGNORED_HEADLINE_KEYS = new Set([
-  "group",
-  "groups",
-  "webhook_url",
-  "webhook",
-  "trigger",
-  "triggers",
-  "max_age_minutes",
-  "max_age",
-  "channel",
-  "bot_name",
-  "api_url",
-  "base_url",
-  "timeout_ms",
-  "cwd",
-]);
 
 function runHeadline(run: RunRecord): string {
   const input = run.input_json;
   if (input && typeof input === "object" && !Array.isArray(input)) {
     const obj = input as Record<string, unknown>;
-    const preferred =
-      obj.question ??
-      obj.symptom ??
-      obj.prompt ??
-      obj.query ??
-      obj.message ??
-      obj.topic ??
-      obj.title ??
-      obj.task;
-    if (typeof preferred === "string" && preferred.trim()) {
-      return preferred.trim();
-    }
-    for (const [key, val] of Object.entries(obj)) {
-      if (IGNORED_HEADLINE_KEYS.has(key.toLowerCase())) continue;
-      if (typeof val === "string") {
-        const trimmed = val.trim();
-        if (trimmed && !/^https?:\/\//i.test(trimmed)) {
-          return trimmed;
+    const wf = getWorkflows().find((w) => w.name === run.workflow_name);
+    if (wf && wf.inputs.length > 0) {
+      for (const field of wf.inputs) {
+        const text = isCandidateText(obj[field.name]);
+        if (text && String(field.default_value ?? "") !== text) {
+          return text;
         }
       }
+      for (const field of wf.inputs) {
+        if (!field.required) continue;
+        const text = isCandidateText(obj[field.name]);
+        if (text) return text;
+      }
+      for (const field of wf.inputs) {
+        const text = isCandidateText(obj[field.name]);
+        if (text) return text;
+      }
+    }
+    for (const val of Object.values(obj)) {
+      const text = isCandidateText(val);
+      if (text) return text;
     }
   }
   return run.workflow_name;
@@ -127,7 +113,7 @@ function inputEntries(inputJson: unknown): [string, string][] {
 
 type SessionListEntry =
   | { key: string; kind: "day"; day: string; firstGroup: boolean }
-  | { key: string; kind: "session"; session: SessionSummary };
+  | { key: string; kind: "session"; session: SessionSummary; firstInDay: boolean };
 
 export function SessionsPage() {
   const rerunning = signal(false);
@@ -153,9 +139,9 @@ export function SessionsPage() {
     const flat: SessionListEntry[] = [];
     groups.forEach((g, idx) => {
       flat.push({ key: `day:${g.day}`, kind: "day", day: g.day, firstGroup: idx === 0 });
-      for (const s of g.items) {
-        flat.push({ key: `sess:${s.session_id}`, kind: "session", session: s });
-      }
+      g.items.forEach((s, itemIdx) => {
+        flat.push({ key: `sess:${s.session_id}`, kind: "session", session: s, firstInDay: itemIdx === 0 });
+      });
     });
     return flat;
   };
@@ -163,7 +149,17 @@ export function SessionsPage() {
   const detail = () => getSelectedDetail();
   const detailMetrics = () => {
     const d = detail();
-    return d ? computeEffectiveRunMetrics(d) : { latencyMs: 0, totalTokens: 0 };
+    return d
+      ? computeEffectiveRunMetrics(d)
+      : {
+          latencyMs: 0,
+          totalTokens: 0,
+          promptTokens: 0,
+          completionTokens: 0,
+          cachedPromptTokens: 0,
+          reasoningTokens: 0,
+          estimated: false,
+        };
   };
 
   const handleCancelRun = async () => {
@@ -368,9 +364,9 @@ export function SessionsPage() {
             >
               {(entry) => {
                 const dayItem = () => (entry().kind === "day" ? (entry() as Extract<SessionListEntry, { kind: "day" }>) : null);
-                const sess = () =>
+                const sessEntry = () =>
                   entry().kind === "session"
-                    ? (entry() as Extract<SessionListEntry, { kind: "session" }>).session
+                    ? (entry() as Extract<SessionListEntry, { kind: "session" }>)
                     : null;
                 return (
                   <View
@@ -381,88 +377,18 @@ export function SessionsPage() {
                       paddingHorizontal: 32,
                     }}
                   >
-                    <If
-                      when={Boolean(dayItem())}
-                      else={
-                        <View
-                          role="button"
-                          testID={sess() ? `session-row-${sess()!.session_id}` : undefined}
-                          accessibilityLabel={
-                            sess()
-                              ? `${sess()!.workflow_name} ${runStatusLabel(sess()!.status)} ${sess()!.input_preview}`
-                              : undefined
-                          }
-                          onPress={() => {
-                            const s = sess();
-                            if (s) void openRunDetail(s.latest_trace_id);
-                          }}
-                          hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-                          activeStyle={{ transform: [{ scale: press.row }] }}
-                          style={{
-                            minHeight: compact() ? 40 : 52,
-                            flexDirection: "row",
-                            alignItems: "center",
-                            gap: compact() ? 10 : 12,
-                            paddingHorizontal: 12,
-                            paddingVertical: compact() ? 6 : 10,
-                            borderRadius: corner.item,
-                            borderCurve: "continuous",
-                            transitionProperty: "background-color, transform",
-                            transitionDuration: duration.settle,
-                            transitionTimingFunction: "ease-out",
-                          }}
-                        >
-                          <Indicator status={runStatusIndicator(sess()?.status)} />
-                          <View style={{ flex: 1, minWidth: 0, gap: compact() ? 1 : 2 }}>
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                              <Text
-                                style={{
-                                  fontSize: compact() ? 13.5 : 14.5,
-                                  fontWeight: "500",
-                                  color: colors.text,
-                                  numberOfLines: 1,
-                                }}
-                              >
-                                {sess()?.workflow_name ?? ""}
-                              </Text>
-                              <Badge
-                                size="sm"
-                                variant={runStatusBadgeVariant(sess()?.status)}
-                                label={runStatusLabel(sess()?.status)}
-                              />
-                            </View>
-                            <Text style={{ fontSize: compact() ? 12.5 : 13, color: colors.muted, numberOfLines: 1 }}>
-                              {sess()?.input_preview || sess()?.output_preview || sess()?.session_id || ""}
-                            </Text>
-                          </View>
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                            <If when={(sess()?.total_tokens?.total_tokens ?? 0) > 0}>
-                              <Badge
-                                size="sm"
-                                variant="neutral"
-                                label={`${formatCompactTokens(sess()?.total_tokens?.total_tokens ?? 0)} tok`}
-                              />
-                            </If>
-                            <Badge
-                              size="sm"
-                              variant="neutral"
-                              label={sess() ? sess()!.origin?.kind || localizeRunSource(sess()!.source) : ""}
-                            />
-                            <If when={(sess()?.run_count ?? 0) > 1}>
-                              <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                                {L(`${sess()?.run_count ?? 0} runs`, `${sess()?.run_count ?? 0} 次`)}
-                              </Text>
-                            </If>
-                            <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                              {sess() ? since(sess()!.updated_at) : ""}
-                            </Text>
-                          </View>
-                        </View>
-                      }
-                    >
+                    <If when={Boolean(dayItem())}>
                       <View style={{ paddingTop: dayItem()?.firstGroup ? 0 : compact() ? 14 : 22 }}>
                         <SectionLabel title={dayItem()?.day ?? ""} />
                       </View>
+                    </If>
+                    <If when={Boolean(sessEntry())}>
+                      <SessionListRow
+                        session={sessEntry()!.session}
+                        compact={compact()}
+                        showTopSeparator={!sessEntry()!.firstInDay}
+                        onOpen={(traceId) => void openRunDetail(traceId)}
+                      />
                     </If>
                   </View>
                 );
@@ -566,8 +492,8 @@ export function SessionsPage() {
                         variant="neutral"
                         label={
                           detail()!.run.origin?.trigger_id
-                            ? `${detail()!.run.origin!.kind}:${detail()!.run.origin!.trigger_id}`
-                            : detail()!.run.origin?.kind || localizeRunSource(detail()!.run.source)
+                            ? `${localizeOriginKind(detail()!.run.source, detail()!.run.origin)}:${detail()!.run.origin!.trigger_id}`
+                            : localizeOriginKind(detail()!.run.source, detail()!.run.origin)
                         }
                       />
                       <Text style={{ fontFamily: mono, fontSize: 12.5, color: colors.faint }}>
@@ -579,20 +505,24 @@ export function SessionsPage() {
                         {runHeadline(detail()!.run)}
                       </Text>
                     </View>
-                    <Text style={{ fontSize: 13.5, color: colors.muted }}>
+                    <Text style={{ fontSize: 13.5, color: colors.muted, fontVariant: ["tabular-nums"] }}>
                       {[
                         detail()!.run.workflow_name,
-                        detail()!.run.origin?.kind || localizeRunSource(detail()!.run.source),
+                        localizeOriginKind(detail()!.run.source, detail()!.run.origin),
                         L(`session ${detail()!.run.session_id}`, `会话 ${detail()!.run.session_id}`),
-                        L(`started ${formatClock(detail()!.run.started_at)}`, `开始于 ${formatClock(detail()!.run.started_at)}`),
+                        L(
+                          `started ${formatLocalClock(detail()!.run.started_at, true)}`,
+                          `开始于 ${formatLocalClock(detail()!.run.started_at, true)}`,
+                        ),
                         L(`took ${formatDuration(detailMetrics().latencyMs)}`, `耗时 ${formatDuration(detailMetrics().latencyMs)}`),
-                        `${detail()!.run.total_tokens.estimated ? "~" : ""}${String(detailMetrics().totalTokens)} tokens`,
-                        ...((detail()!.run.total_tokens.cached_prompt_tokens ?? 0) > 0
-                          ? [L(`cached ${detail()!.run.total_tokens.cached_prompt_tokens}`, `缓存 ${detail()!.run.total_tokens.cached_prompt_tokens}`)]
-                          : []),
-                        ...((detail()!.run.total_tokens.reasoning_tokens ?? 0) > 0
-                          ? [L(`reasoning ${detail()!.run.total_tokens.reasoning_tokens}`, `推理 ${detail()!.run.total_tokens.reasoning_tokens}`)]
-                          : []),
+                        ...formatTokenUsageParts({
+                          total_tokens: detailMetrics().totalTokens,
+                          prompt_tokens: detailMetrics().promptTokens,
+                          completion_tokens: detailMetrics().completionTokens,
+                          cached_prompt_tokens: detailMetrics().cachedPromptTokens,
+                          reasoning_tokens: detailMetrics().reasoningTokens,
+                          estimated: detailMetrics().estimated,
+                        }),
                       ].join(" · ")}
                     </Text>
                   </>
@@ -720,7 +650,13 @@ export function SessionsPage() {
                               {sib().trace_id}
                             </Text>
                             <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                              {`${sib().total_tokens.estimated ? "~" : ""}${formatIntComma(sib().total_tokens.total_tokens)} tok`}
+                            </Text>
+                            <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
                               {formatDuration(sib().latency_ms)}
+                            </Text>
+                            <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                              {formatLocalClock(sib().started_at, true)}
                             </Text>
                             <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
                               {since(sib().started_at)}

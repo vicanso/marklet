@@ -40,6 +40,17 @@ pub struct WorkspaceRuntime {
     pub mcp_reconnect_active: AtomicBool,
 }
 
+struct LoadedWorkspaceConfigs {
+    ws: WorkspaceRecord,
+    ws_dir: PathBuf,
+    resolver: Arc<SecretResolver>,
+    redactor: Arc<SecretRedactor>,
+    tools_file: ToolsYamlFile,
+    schedules_file: SchedulesYamlFile,
+    models: BTreeMap<String, ModelConfig>,
+    default_model: Option<String>,
+}
+
 struct RuntimeReconnectGuard(Arc<WorkspaceRuntime>);
 
 impl Drop for RuntimeReconnectGuard {
@@ -73,6 +84,9 @@ impl WorkspaceRuntime {
 impl DaemonState {
     /// Opens SQLite state, seeds the starter workspace, loads runtimes, and starts background watchers.
     pub async fn initialize(config: DaemonConfig) -> Result<Arc<Self>, String> {
+        drop(tokio::task::spawn_blocking(
+            marklet_core::shell_env::effective_path,
+        ));
         std::fs::create_dir_all(&config.marklet_home).map_err(|e| e.to_string())?;
         let db_path = config.marklet_home.join("state.db");
         let store = Arc::new(TursoStore::open(&db_path).await?);
@@ -99,6 +113,7 @@ impl DaemonState {
             approval_timeout_ms: config.approval_timeout_ms,
             listen_url: RwLock::new(None),
             mcp_reconnect_interval: Arc::new(RwLock::new(default_mcp_reconnect_interval())),
+            prefs_lock: tokio::sync::Mutex::new(()),
             shutdown_done: Arc::new(AtomicBool::new(false)),
             _watcher_stop: RwLock::new(None),
             _trigger_watcher_stop: RwLock::new(None),
@@ -111,9 +126,10 @@ impl DaemonState {
         let workspaces = state.store.list_workspaces().await?;
         for ws in workspaces {
             if Path::new(&ws.path).exists() {
-                let _ = state.reload_workspace(&ws.id).await;
+                let _ = state.initialize_workspace_fast(&ws.id).await;
             }
         }
+        state.refresh_trigger_watchers().await;
 
         state.start_file_watcher().await;
         state.start_trigger_watcher().await;
@@ -253,8 +269,10 @@ impl DaemonState {
         }
     }
 
-    /// Reloads tools, MCP connections, schedules/services, and models for `workspace_id`.
-    pub async fn reload_workspace(&self, workspace_id: &str) -> Result<Arc<WorkspaceRuntime>, String> {
+    async fn load_workspace_configs(
+        &self,
+        workspace_id: &str,
+    ) -> Result<LoadedWorkspaceConfigs, String> {
         let ws = self
             .store
             .get_workspace(workspace_id)
@@ -270,34 +288,167 @@ impl DaemonState {
             load_models_for_workspace(&self.marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
         let default_model = load_default_model_for_workspace(&self.marklet_home, Some(&ws_dir))
             .map_err(|e| e.to_string())?;
+        Ok(LoadedWorkspaceConfigs {
+            ws,
+            ws_dir,
+            resolver,
+            redactor,
+            tools_file,
+            schedules_file,
+            models,
+            default_model,
+        })
+    }
+
+    async fn is_current_runtime(&self, workspace_id: &str, rt: &Arc<WorkspaceRuntime>) -> bool {
+        let guard = self.runtimes.read().await;
+        guard
+            .get(workspace_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, rt))
+    }
+
+    /// Loads local configs/tools and service specs immediately on boot, connecting MCP servers in parallel in the background.
+    pub(crate) async fn initialize_workspace_fast(
+        self: &Arc<Self>,
+        workspace_id: &str,
+    ) -> Result<Arc<WorkspaceRuntime>, String> {
+        let cfg = self.load_workspace_configs(workspace_id).await?;
         let allow_autostart =
             std::env::var("MARKLET_DISABLE_SERVICES").ok().as_deref() != Some("1");
         self.services
             .sync_workspace_services(
                 workspace_id,
-                &ws.name,
-                &ws_dir,
-                &schedules_file.services,
-                &resolver,
-                &redactor,
+                &cfg.ws.name,
+                &cfg.ws_dir,
+                &cfg.schedules_file.services,
+                &cfg.resolver,
+                &cfg.redactor,
                 allow_autostart,
             )
             .await;
 
-        let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+        let registry = Arc::new(ToolRegistry::new(cfg.ws_dir.clone()));
         registry
-            .reload(&ws_dir, &tools_file, &resolver, &redactor)
+            .load_local_and_seed_mcp(&cfg.ws_dir, &cfg.tools_file)
             .await;
 
         let rt = Arc::new(WorkspaceRuntime {
-            workspace: ws,
-            tools_file,
-            schedules_file,
+            workspace: cfg.ws,
+            tools_file: cfg.tools_file,
+            schedules_file: cfg.schedules_file,
             registry,
-            models,
-            default_model,
-            resolver,
-            redactor,
+            models: cfg.models,
+            default_model: cfg.default_model,
+            resolver: cfg.resolver,
+            redactor: cfg.redactor,
+            mcp_reconnect_active: AtomicBool::new(false),
+        });
+
+        let servers = rt.registry.mcp_statuses().await;
+        {
+            let mut guard = self.runtimes.write().await;
+            guard.insert(workspace_id.to_string(), rt.clone());
+        }
+        let _ = self.events_tx.send(RunEvent::McpStatusChanged {
+            workspace_id: workspace_id.to_string(),
+            servers,
+        });
+
+        let state_weak = Arc::downgrade(self);
+        let ws_id = workspace_id.to_string();
+        let rt_bg = rt.clone();
+        tokio::spawn(async move {
+            let Some(state) = state_weak.upgrade() else {
+                return;
+            };
+            if state.shutdown_done.load(Ordering::SeqCst)
+                || !state.is_current_runtime(&ws_id, &rt_bg).await
+            {
+                return;
+            }
+
+            let server_names: Vec<String> = rt_bg
+                .tools_file
+                .mcp_servers
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            futures::future::join_all(server_names.into_iter().map(|srv_name| {
+                let state = state.clone();
+                let rt_bg = rt_bg.clone();
+                let ws_id = ws_id.clone();
+                async move {
+                    if state.shutdown_done.load(Ordering::SeqCst)
+                        || !state.is_current_runtime(&ws_id, &rt_bg).await
+                    {
+                        return;
+                    }
+                    let _ = rt_bg
+                        .registry
+                        .connect_mcp_if_needed(
+                            &srv_name,
+                            &rt_bg.tools_file,
+                            &rt_bg.resolver,
+                            &rt_bg.redactor,
+                        )
+                        .await;
+                    if !state.shutdown_done.load(Ordering::SeqCst)
+                        && state.is_current_runtime(&ws_id, &rt_bg).await
+                    {
+                        let servers = rt_bg.registry.mcp_statuses().await;
+                        let _ = state.events_tx.send(RunEvent::McpStatusChanged {
+                            workspace_id: ws_id.clone(),
+                            servers,
+                        });
+                        let _ = state
+                            .events_tx
+                            .send(RunEvent::WorkspaceChanged { workspace_id: ws_id });
+                    }
+                }
+            }))
+            .await;
+
+            if !state.shutdown_done.load(Ordering::SeqCst)
+                && state.is_current_runtime(&ws_id, &rt_bg).await
+            {
+                state.maybe_spawn_mcp_reconnect(&ws_id, rt_bg).await;
+            }
+        });
+
+        Ok(rt)
+    }
+
+    /// Reloads tools, MCP connections, schedules/services, and models for `workspace_id`.
+    pub async fn reload_workspace(&self, workspace_id: &str) -> Result<Arc<WorkspaceRuntime>, String> {
+        let cfg = self.load_workspace_configs(workspace_id).await?;
+        let allow_autostart =
+            std::env::var("MARKLET_DISABLE_SERVICES").ok().as_deref() != Some("1");
+        self.services
+            .sync_workspace_services(
+                workspace_id,
+                &cfg.ws.name,
+                &cfg.ws_dir,
+                &cfg.schedules_file.services,
+                &cfg.resolver,
+                &cfg.redactor,
+                allow_autostart,
+            )
+            .await;
+
+        let registry = Arc::new(ToolRegistry::new(cfg.ws_dir.clone()));
+        registry
+            .reload(&cfg.ws_dir, &cfg.tools_file, &cfg.resolver, &cfg.redactor)
+            .await;
+
+        let rt = Arc::new(WorkspaceRuntime {
+            workspace: cfg.ws,
+            tools_file: cfg.tools_file,
+            schedules_file: cfg.schedules_file,
+            registry,
+            models: cfg.models,
+            default_model: cfg.default_model,
+            resolver: cfg.resolver,
+            redactor: cfg.redactor,
             mcp_reconnect_active: AtomicBool::new(false),
         });
 

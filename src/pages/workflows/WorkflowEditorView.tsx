@@ -1,5 +1,6 @@
 import { keymap, signal, Text, View } from "nsh";
 import { TokenBudgetBadge } from "../../components/TokenBudgetView";
+import { resolveWorkflowDiagnostics } from "../../components/workflow-builder/helpers";
 import { WorkflowVisualBuilder } from "../../components/WorkflowVisualBuilder";
 import { L } from "../../lib/i18n";
 import { type DefaultEditorMode, getEditorFontSize } from "../../lib/preferences";
@@ -92,8 +93,20 @@ export interface WorkflowEditorViewProps {
 
 export function WorkflowEditorView(props: WorkflowEditorViewProps) {
   const reconnectingMcp = signal(false);
+  const focusStepRequest = signal<{ stepId: string; seq: number } | null>(null);
 
   const allDiagnostics = () => getWorkflowDetail()?.diagnostics ?? [];
+  const resolvedDiagnostics = () =>
+    resolveWorkflowDiagnostics(allDiagnostics(), getWorkflowDetail()?.parsed);
+  const firstDiagnosticTarget = () =>
+    resolvedDiagnostics().find((r) => r.stepId !== null) ?? null;
+
+  const locateStepInBuilder = (stepId: string) => {
+    if (props.viewMode === "editor") {
+      props.onChangeViewMode("visual");
+    }
+    focusStepRequest.set({ stepId, seq: (focusStepRequest()?.seq ?? 0) + 1 });
+  };
 
   const editorDiagnostics = (): EditorDiagnostic[] =>
     allDiagnostics().map((d) => ({
@@ -567,6 +580,18 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                           onPress={() => void handleReconnectUnavailableMcp()}
                         />
                       </If>
+                      <If when={Boolean(firstDiagnosticTarget())}>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          label={L(
+                            `Locate step #${firstDiagnosticTarget()!.stepIndex! + 1} (${firstDiagnosticTarget()!.stepId!})`,
+                            `定位步骤 #${firstDiagnosticTarget()!.stepIndex! + 1} · ${firstDiagnosticTarget()!.stepId!}`,
+                          )}
+                          testID="wf-diag-locate-step-btn"
+                          onPress={() => locateStepInBuilder(firstDiagnosticTarget()!.stepId!)}
+                        />
+                      </If>
                       <If when={props.viewMode !== "editor" && !hasOnlyMcpUnavailableDiags()}>
                         <Button
                           size="sm"
@@ -581,21 +606,58 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
 
                   <View style={{ gap: 3, paddingLeft: 23 }}>
                     <Each
-                      of={allDiagnostics().slice(0, 3)}
-                      key={(d, i) => `${d.line}:${d.code}:${i}`}
+                      of={resolvedDiagnostics().slice(0, 3)}
+                      key={(r, i) => `${r.diag.line}:${r.diag.code}:${i}`}
                     >
-                      {(diag) => (
-                        <Text
-                          style={{
-                            fontFamily: mono,
-                            fontSize: 12,
-                            color: diag().severity === "error" ? colors.danger : colors.text,
-                            numberOfLines: 2,
-                          }}
-                        >
-                          {`L${diag().line + 1} [${diag().code}] ${diag().message}`}
-                        </Text>
-                      )}
+                      {(item) => {
+                        const diag = () => item().diag;
+                        const prefix = () =>
+                          item().stepId !== null && item().stepIndex !== null
+                            ? L(
+                                `[Step #${item().stepIndex! + 1} ${item().stepId!}] `,
+                                `[步骤 #${item().stepIndex! + 1} · ${item().stepId!}] `,
+                              )
+                            : "";
+                        const lineText = () =>
+                          `${prefix()}L${diag().line + 1} [${diag().code}] ${diag().message}`;
+                        return (
+                          <If
+                            when={Boolean(item().stepId)}
+                            else={
+                              <Text
+                                style={{
+                                  fontFamily: mono,
+                                  fontSize: 12,
+                                  color: diag().severity === "error" ? colors.danger : colors.text,
+                                  numberOfLines: 2,
+                                }}
+                              >
+                                {lineText()}
+                              </Text>
+                            }
+                          >
+                            <View
+                              role="button"
+                              testID={`wf-diag-row-${item().stepId!}`}
+                              accessibilityLabel={lineText()}
+                              hoverStyle={{ opacity: 0.8 }}
+                              onPress={() => locateStepInBuilder(item().stepId!)}
+                              style={{ paddingVertical: 1 }}
+                            >
+                              <Text
+                                style={{
+                                  fontFamily: mono,
+                                  fontSize: 12,
+                                  color: diag().severity === "error" ? colors.danger : colors.text,
+                                  numberOfLines: 2,
+                                }}
+                              >
+                                {lineText()}
+                              </Text>
+                            </View>
+                          </If>
+                        );
+                      }}
                     </Each>
                     <If when={allDiagnostics().length > 3}>
                       <Text style={{ fontSize: 11.5, color: colors.muted }}>
@@ -619,6 +681,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                   tools={getTools()}
                   workflows={getWorkflows()}
                   budgetStatus={getWorkflowDetail()?.token_budget_status}
+                  focusStepRequest={focusStepRequest()}
                   onChangeMarkdown={props.onDraftChange}
                   onSwitchToMarkdown={() => props.onChangeViewMode("editor")}
                 />
@@ -647,6 +710,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                       tools={getTools()}
                       workflows={getWorkflows()}
                       budgetStatus={getWorkflowDetail()?.token_budget_status}
+                      focusStepRequest={focusStepRequest()}
                       onChangeMarkdown={props.onDraftChange}
                       onSwitchToMarkdown={() => props.onChangeViewMode("editor")}
                     />

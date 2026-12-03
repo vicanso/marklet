@@ -183,7 +183,7 @@ export function ToolBasicSection(props: ToolBasicSectionProps) {
                 const k = entry().key;
                 const t = entry().type;
                 if (t === "array") {
-                  return L(`["a", "b"] or {{input.${k}}}`, `["/ask"] 或 {{input.${k}}}`);
+                  return L(`["a", "b"] or {{input.${k}}}`, `["/ask", "@bot"] 或 {{input.${k}}}`);
                 }
                 if (t === "object") {
                   return L(

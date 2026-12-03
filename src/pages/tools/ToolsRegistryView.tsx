@@ -17,7 +17,6 @@ import {
   Icon,
   IconButton,
   Indicator,
-  type IndicatorStatus,
   Input,
   mono,
   SearchField,
@@ -25,10 +24,11 @@ import {
   SelectField,
   SettingsGroup,
   SettingsItem,
-  Spinner,
   Switch,
   Textarea,
 } from "../../ui";
+import { McpServersCard } from "./McpServersCard";
+import { SandboxNetworkCard } from "./SandboxNetworkCard";
 
 export interface ToolSchemaField {
   name: string;
@@ -61,19 +61,6 @@ export function mcpServerNameOf(src: UnifiedToolSource): string | null {
     return src.mcp.server;
   }
   return null;
-}
-
-function mcpIndicator(state: string): IndicatorStatus {
-  switch (state) {
-    case "connected":
-      return "online";
-    case "connecting":
-      return "running";
-    case "error":
-      return "error";
-    default:
-      return "idle";
-  }
 }
 
 export function extractSchemaFields(schema: unknown): ToolSchemaField[] {
@@ -121,10 +108,6 @@ export function initialFormValues(fields: ToolSchemaField[]): Record<string, str
       out[f.name] = "{}";
     } else if (f.enumValues.length > 0) {
       out[f.name] = f.enumValues[0];
-    } else if (f.name === "order_id") {
-      out[f.name] = "ORD-2026001";
-    } else if (f.name === "service") {
-      out[f.name] = "checkout-api";
     } else {
       out[f.name] = "";
     }
@@ -199,12 +182,15 @@ export function buildArgsFromForm(
 
 export function ToolsRegistryView(props: {
   mcpServers: McpServerStatus[];
+  sandboxAllowedHosts: string[];
+  savingSandboxHosts: boolean;
   tools: UnifiedToolInfo[];
   filteredTools: UnifiedToolInfo[];
   localToolsCount: number;
   mcpToolsCount: number;
   toolSourceFilter: "all" | "local" | "mcp";
   toolSearch: string;
+  expandedMcpName: string | null;
   selectedToolName: string | null;
   testInputMode: "form" | "json";
   showRawSchema: boolean;
@@ -216,9 +202,12 @@ export function ToolsRegistryView(props: {
   togglingApproval: string | null;
   onToolSourceFilterChange: (v: "all" | "local" | "mcp") => void;
   onToolSearchChange: (v: string) => void;
+  onToggleMcp: (name: string) => void;
   onEditMcp: (name: string) => void;
   onDeleteMcp: (name: string) => void;
   onReconnectMcp: (name: string) => void;
+  onInspectMcpTool: (toolName: string) => void;
+  onSaveSandboxHosts: (hosts: string[]) => void;
   onToggleTool: (name: string) => void;
   onToggleMcpApproval: (serverName: string, toolName: string, checked: boolean) => void;
   onEditTool: (name: string) => void;
@@ -231,72 +220,25 @@ export function ToolsRegistryView(props: {
 }) {
   return (
     <Column max={780}>
-      <SettingsGroup
-        title={L("MCP servers", "MCP 服务")}
-        hint={L(
-          "Persistent stdio / streamable HTTP connections shared by every run.",
-          "所有工作流运行共享的持久化 stdio / streamable HTTP 长连接。",
-        )}
-      >
-        <>
-          <If when={props.mcpServers.length === 0}>
-            <SettingsItem first>
-              <Text style={{ fontSize: 13.5, color: colors.faint }}>
-                {L("No MCP servers declared in config/tools.yaml", "config/tools.yaml 中尚未声明 MCP 服务")}
-              </Text>
-            </SettingsItem>
-          </If>
-          <Each of={props.mcpServers} key={(s) => s.name}>
-            {(srv, idx) => (
-              <SettingsItem first={idx() === 0}>
-                <View style={{ gap: 6 }}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                    <Indicator status={mcpIndicator(srv().state)} />
-                    <Text style={{ fontSize: 14.5, fontWeight: "500", color: colors.text }}>
-                      {srv().name}
-                    </Text>
-                    <Badge size="sm" label={srv().transport} variant="neutral" />
-                    <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                      {L(`${srv().tools.length} tools`, `${srv().tools.length} 个工具`)}
-                    </Text>
-                    <View style={{ flex: 1 }} />
-                    <IconButton
-                      icon="edit"
-                      label={L("Edit MCP", "编辑服务")}
-                      size="sm"
-                      testID={`edit-mcp-${srv().name}`}
-                      onPress={() => props.onEditMcp(srv().name)}
-                    />
-                    <IconButton
-                      icon="trash"
-                      label={L("Remove MCP", "移除服务")}
-                      size="sm"
-                      testID={`delete-mcp-${srv().name}`}
-                      onPress={() => props.onDeleteMcp(srv().name)}
-                    />
-                    <If
-                      when={props.reconnecting !== srv().name}
-                      else={<Spinner size={14} tint={colors.muted} />}
-                    >
-                      <IconButton
-                        icon="refresh"
-                        label={L("Reconnect", "重新连接")}
-                        size="sm"
-                        onPress={() => props.onReconnectMcp(srv().name)}
-                      />
-                    </If>
-                  </View>
-                  <If when={Boolean(srv().last_error)}>
-                    <Text style={{ fontSize: 12.5, color: colors.danger }}>
-                      {srv().last_error!}
-                    </Text>
-                  </If>
-                </View>
-              </SettingsItem>
-            )}
-          </Each>
-        </>
-      </SettingsGroup>
+      <McpServersCard
+        mcpServers={props.mcpServers}
+        tools={props.tools}
+        expandedMcpName={props.expandedMcpName}
+        reconnecting={props.reconnecting}
+        togglingApproval={props.togglingApproval}
+        onToggleMcp={props.onToggleMcp}
+        onEditMcp={props.onEditMcp}
+        onDeleteMcp={props.onDeleteMcp}
+        onReconnectMcp={props.onReconnectMcp}
+        onToggleMcpApproval={props.onToggleMcpApproval}
+        onInspectMcpTool={props.onInspectMcpTool}
+      />
+
+      <SandboxNetworkCard
+        allowedHosts={props.sandboxAllowedHosts}
+        saving={props.savingSandboxHosts}
+        onSave={props.onSaveSandboxHosts}
+      />
 
       <View style={{ gap: 10 }}>
         <View

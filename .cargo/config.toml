@@ -1,0 +1,18 @@
+# `nsh package` and `nsh run --release` compile from the generated workspace
+# `.nsh/rust/Cargo.toml`, where Cargo ignores the root `Cargo.toml`'s
+# `[profile.release]`. Placing the release profile here ensures `nsh package`
+# (`--profile runner`, which inherits `release`), `nsh run --release`, and
+# `cargo build --release` all get the same size optimizations across
+# macOS, Linux, and Windows.
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = true
+strip = true
+panic = "abort"
+
+[profile.release.package.httparse]
+opt-level = 3
+
+[profile.release.package.quickjs-jit-sys]
+opt-level = 3

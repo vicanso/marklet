@@ -51,6 +51,23 @@ export function formatDuration(ms: number): string {
   return `${mins}m ${String(secs).padStart(2, "0")}s`;
 }
 
+/** Local wall-clock time formatter (`HH:MM` or `HH:MM:SS`). */
+export function formatLocalClock(iso?: string | null, withSeconds = false): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (Number.isFinite(ms)) {
+    const d = new Date(ms);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    if (!withSeconds) return `${hh}:${mi}`;
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `${hh}:${mi}:${ss}`;
+  }
+  const idx = iso.indexOf("T");
+  if (idx === -1) return iso;
+  return iso.slice(idx + 1, idx + (withSeconds ? 9 : 6));
+}
+
 /** Format upcoming schedule trigger time relative to now, or localized fallback. */
 export function formatUpcoming(iso?: string | null, enabled = true): string {
   if (!enabled) return L("Paused", "已暂停");

@@ -42,10 +42,12 @@ ifneq ($(strip $(ARCH)),)
   NSH_PKG_ARGS += --arch "$(ARCH)"
 endif
 
-.PHONY: help dev dev-isolated check test test-rust test-ui test-native build cli daemon bundle-app bundle clean
+VERSION := $(shell sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+
+.PHONY: help dev dev-isolated check test test-rust test-ui test-native build cli daemon bundle-app bundle bloat sync-version clean
 
 help:
-	@printf "Marklet Makefile (host target: %s)\n\n" "$(TARGET)"
+	@printf "Marklet Makefile (host target: %s, version: %s)\n\n" "$(TARGET)" "$(VERSION)"
 	@printf "Usage:\n"
 	@printf "  make dev             启动原生宿主热重载应用（使用隔离 dev DB: %s, 端口: %s）\n" "$(DEV_HOME)" "$(DEV_PORT)"
 	@printf "  make dev-isolated    使用临时隔离 MARKLET_HOME 启动热重载应用\n"
@@ -55,10 +57,12 @@ help:
 	@printf "  make test-ui         仅运行隔离无头端到端 UI 测试 (nsh test)\n"
 	@printf "  make test-native     在原生桌面窗口运行隔离端到端 UI 测试 (nsh test --target %s)\n" "$(TARGET)"
 	@printf "  make build           编译 NSH 应用产物与 Debug 版 marklet CLI\n"
-	@printf "  make cli             编译 Release 版 marklet CLI 二进制\n"
+	@printf "  make cli             编译 Release 版 marklet CLI 二进制（含路径重映射裁剪）\n"
 	@printf "  make daemon          启动独立开发后台守护进程 (marklet serve --port %s)\n" "$(DEV_PORT)"
 	@printf "  make bundle-app      仅打包当前系统桌面安装包到 OUT_DIR (%s)\n" "$(OUT_DIR)"
 	@printf "  make bundle          打包当前系统桌面应用 (nsh package) + Release CLI\n"
+	@printf "  make bloat           按 crate 统计 Release CLI 二进制体积占比 (cargo bloat)\n"
+	@printf "  make sync-version    将 Cargo.toml 版本号 (%s) 同步到 nsh.json 与 ext/marklet-native\n" "$(VERSION)"
 	@printf "  make clean           清理构建输出目录与 Cargo target\n\n"
 	@printf "Variables:\n"
 	@printf "  TARGET=%s    DEV_HOME=%s    DEV_PORT=%s    OUT_DIR=%s    OFFLINE=1\n" "$(TARGET)" "$(DEV_HOME)" "$(DEV_PORT)" "$(OUT_DIR)"
@@ -102,6 +106,9 @@ build:
 	cargo build -p marklet-cli $(CARGO_OFFLINE_FLAG)
 
 cli:
+	@cargo_home="$${CARGO_HOME:-$$HOME/.cargo}"; \
+	rustup_home="$${RUSTUP_HOME:-$$HOME/.rustup}"; \
+	RUSTFLAGS="--remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$$cargo_home=/cargo --remap-path-prefix=$$rustup_home=/rustup $${RUSTFLAGS:-}" \
 	cargo build --release -p marklet-cli $(CARGO_OFFLINE_FLAG)
 
 daemon:
@@ -109,12 +116,31 @@ daemon:
 
 bundle-app:
 	@mkdir -p $(OUT_DIR)
+	@cargo_home="$${CARGO_HOME:-$$HOME/.cargo}"; \
+	rustup_home="$${RUSTUP_HOME:-$$HOME/.rustup}"; \
+	RUSTFLAGS="--remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$$cargo_home=/cargo --remap-path-prefix=$$rustup_home=/rustup $${RUSTFLAGS:-}" \
 	nsh package $(NSH_PKG_ARGS)
+	@if [ "$(TARGET)" = "macos" ] && [ -f "assets/icon.icns" ] && [ -d "$(OUT_DIR)/Marklet.app/Contents/Resources" ]; then \
+		cp "assets/icon.icns" "$(OUT_DIR)/Marklet.app/Contents/Resources/AppIcon.icns"; \
+		sign_id="$${SIGN:-}"; \
+		if [ -z "$$sign_id" ]; then sign_id="-"; fi; \
+		codesign --force --deep --sign "$$sign_id" "$(OUT_DIR)/Marklet.app"; \
+	fi
 
 bundle:
 	$(MAKE) bundle-app
 	$(MAKE) cli
 	@printf "\nArtifacts ready:\n  App bundle: %s\n  CLI binary: %s/release/marklet\n" "$(OUT_DIR)" "$(CARGO_TARGET_DIR)"
+
+bloat:
+	cargo bloat --release --crates -p marklet-cli $(CARGO_OFFLINE_FLAG)
+
+sync-version:
+	@test -n "$(VERSION)" || { echo "could not read version from Cargo.toml"; exit 1; }
+	@sed -i.bak -E 's/^(  "version": *")[^"]*(",?)$$/\1$(VERSION)\2/' nsh.json && rm -f nsh.json.bak
+	@sed -i.bak -E 's/^(version = ")[^"]*"/\1$(VERSION)"/' ext/marklet-native/Cargo.toml && rm -f ext/marklet-native/Cargo.toml.bak
+	@grep -q '^  "version": "$(VERSION)"' nsh.json || { echo "failed to set version in nsh.json"; exit 1; }
+	@echo "synced version -> $(VERSION)"
 
 clean:
 	rm -rf $(OUT_DIR)

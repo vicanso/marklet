@@ -1,6 +1,7 @@
 import { Notifications } from "nsh";
 import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { L } from "../lib/i18n";
+import { savePersistedSessionFilters } from "../lib/preferences";
 import { dismissToast, pushToast } from "../ui";
 import { refreshTools } from "./registrySlice";
 import {
@@ -52,6 +53,19 @@ export async function setSessionFilters(opts: {
   if (opts.source !== undefined) storeSignals.sessionSourceFilter.set(opts.source);
   if (opts.hideEmpty !== undefined) storeSignals.sessionHideEmpty.set(opts.hideEmpty);
   if (opts.q !== undefined) storeSignals.sessionSearchQuery.set(opts.q);
+  if (
+    opts.workspaceId !== undefined ||
+    opts.status !== undefined ||
+    opts.source !== undefined ||
+    opts.hideEmpty !== undefined
+  ) {
+    savePersistedSessionFilters({
+      workspaceId: opts.workspaceId,
+      status: opts.status,
+      source: opts.source,
+      hideEmpty: opts.hideEmpty,
+    });
+  }
   await refreshSessions();
 }
 

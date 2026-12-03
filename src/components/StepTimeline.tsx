@@ -1,5 +1,6 @@
 import { signal, Text, View } from "nsh";
 import { L } from "../lib/i18n";
+import { formatIntComma } from "../lib/statusFormat";
 import { formatDuration } from "../lib/time";
 import type { StepDefinition, StepExecutionRecord } from "../store/types";
 import {
@@ -124,7 +125,12 @@ export function StepTimeline(props: StepTimelineProps) {
                       fontVariant: ["tabular-nums"],
                     }}
                   >
-                    {`${step().token_usage.estimated ? "~" : ""}${step().token_usage.total_tokens} tok`}
+                    {props.compact
+                      ? `${step().token_usage.estimated ? "~" : ""}${formatIntComma(step().token_usage.total_tokens)} tok`
+                      : `${step().token_usage.estimated ? "~" : ""}${formatIntComma(step().token_usage.total_tokens)} tok · ${L(
+                          `in ${formatIntComma(step().token_usage.prompt_tokens)} / out ${formatIntComma(step().token_usage.completion_tokens)}`,
+                          `入 ${formatIntComma(step().token_usage.prompt_tokens)} / 出 ${formatIntComma(step().token_usage.completion_tokens)}`,
+                        )}`}
                   </Text>
                 </If>
                 <View
@@ -181,21 +187,42 @@ export function StepTimeline(props: StepTimelineProps) {
 
                   <If
                     when={
-                      (step().token_usage.cached_prompt_tokens ?? 0) > 0 ||
-                      (step().token_usage.reasoning_tokens ?? 0) > 0 ||
+                      step().token_usage.total_tokens > 0 ||
+                      step().token_usage.prompt_tokens > 0 ||
+                      step().token_usage.completion_tokens > 0 ||
                       Boolean(step().token_usage.estimated)
                     }
                   >
                     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
                       <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
                         {[
-                          L(`In ${step().token_usage.prompt_tokens}`, `输入 ${step().token_usage.prompt_tokens}`),
-                          L(`Out ${step().token_usage.completion_tokens}`, `输出 ${step().token_usage.completion_tokens}`),
+                          L(
+                            `Total ${formatIntComma(step().token_usage.total_tokens)}`,
+                            `总计 ${formatIntComma(step().token_usage.total_tokens)}`,
+                          ),
+                          L(
+                            `In ${formatIntComma(step().token_usage.prompt_tokens)}`,
+                            `输入 ${formatIntComma(step().token_usage.prompt_tokens)}`,
+                          ),
+                          L(
+                            `Out ${formatIntComma(step().token_usage.completion_tokens)}`,
+                            `输出 ${formatIntComma(step().token_usage.completion_tokens)}`,
+                          ),
                           ...((step().token_usage.cached_prompt_tokens ?? 0) > 0
-                            ? [L(`Cached ${step().token_usage.cached_prompt_tokens}`, `缓存 ${step().token_usage.cached_prompt_tokens}`)]
+                            ? [
+                                L(
+                                  `Cached ${formatIntComma(step().token_usage.cached_prompt_tokens)}`,
+                                  `缓存 ${formatIntComma(step().token_usage.cached_prompt_tokens)}`,
+                                ),
+                              ]
                             : []),
                           ...((step().token_usage.reasoning_tokens ?? 0) > 0
-                            ? [L(`Reasoning ${step().token_usage.reasoning_tokens}`, `推理 ${step().token_usage.reasoning_tokens}`)]
+                            ? [
+                                L(
+                                  `Reasoning ${formatIntComma(step().token_usage.reasoning_tokens)}`,
+                                  `推理 ${formatIntComma(step().token_usage.reasoning_tokens)}`,
+                                ),
+                              ]
                             : []),
                         ].join(" · ")}
                       </Text>

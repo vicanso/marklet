@@ -50,6 +50,7 @@ export interface WorkflowVisualBuilderProps {
   tools: UnifiedToolInfo[];
   workflows?: WorkflowSummary[];
   budgetStatus?: TokenBudgetStatus | null;
+  focusStepRequest?: { stepId: string; seq: number } | null;
   compact?: boolean;
   onChangeMarkdown: (nextMarkdown: string) => void;
   onSwitchToMarkdown: () => void;
@@ -71,6 +72,7 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
   let lastEmittedMarkdown: string | null = null;
   let lastWorkflowName: string | null = null;
   let lastWasStaleParsed = false;
+  let lastFocusSeq = 0;
 
   const hydrateInputRows = (schema: Record<string, unknown> | null) => {
     const rows = inputSchemaToRows(schema);
@@ -135,6 +137,18 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
 
       selectedStepId.set(nextSelected);
       hydrateVersion.update((v) => v + 1);
+    });
+  });
+
+  effect(() => {
+    const req = props.focusStepRequest;
+    const curDoc = doc();
+    if (!req || req.seq === lastFocusSeq || !curDoc) return;
+    if (!curDoc.steps.some((s) => s.id === req.stepId)) return;
+    lastFocusSeq = req.seq;
+    batch(() => {
+      selectedStepId.set(req.stepId);
+      inspectorExpanded.set(true);
     });
   });
 
@@ -453,6 +467,8 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
                   secrets={props.secrets}
                   tools={props.tools}
                   workflows={props.workflows}
+                  diagnostics={props.detail?.diagnostics ?? []}
+                  parsed={props.detail?.parsed ?? null}
                   onSelectStepToggle={handleSelectStepToggle}
                   onCollapseInspector={() => inspectorExpanded.set(false)}
                   onAddStep={handleAddStep}

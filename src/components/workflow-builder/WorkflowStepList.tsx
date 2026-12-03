@@ -3,9 +3,11 @@ import { L } from "../../lib/i18n";
 import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../lib/workflowSerializer";
 import type {
   ModelConfig,
+  ParsedWorkflow,
   SecretInfo,
   StepDefinition,
   UnifiedToolInfo,
+  WorkflowDiagnostic,
   WorkflowSummary,
 } from "../../store/types";
 import {
@@ -23,7 +25,7 @@ import {
   press,
   tints,
 } from "../../ui";
-import { buildStepSummary } from "./helpers";
+import { buildStepSummary, resolveWorkflowDiagnostics } from "./helpers";
 import { WorkflowStepInspector } from "./WorkflowStepInspector";
 
 export type AddStepKind = "llm" | "tool" | "branch" | "workflow" | "input" | "end";
@@ -38,6 +40,8 @@ export interface WorkflowStepListProps {
   secrets: SecretInfo[];
   tools: UnifiedToolInfo[];
   workflows?: WorkflowSummary[];
+  diagnostics?: WorkflowDiagnostic[];
+  parsed?: ParsedWorkflow | null;
   onSelectStepToggle: (stepId: string) => void;
   onCollapseInspector: () => void;
   onAddStep: (kind: AddStepKind) => void;
@@ -50,6 +54,18 @@ export interface WorkflowStepListProps {
 }
 
 export function WorkflowStepList(props: WorkflowStepListProps) {
+  const stepDiagsMap = () => {
+    const map = new Map<string, WorkflowDiagnostic[]>();
+    const resolved = resolveWorkflowDiagnostics(props.diagnostics ?? [], props.parsed);
+    for (const item of resolved) {
+      if (!item.stepId) continue;
+      const list = map.get(item.stepId) ?? [];
+      list.push(item.diag);
+      map.set(item.stepId, list);
+    }
+    return map;
+  };
+
   return (
     <View
       style={{
@@ -146,6 +162,9 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
             const isSelected = () => props.selectedStepId === st().id;
             const isExpanded = () => isSelected() && props.inspectorExpanded;
             const stepSummary = () => buildStepSummary(st(), props.doc);
+            const stepDiags = () => stepDiagsMap().get(st().id) ?? [];
+            const errCount = () => stepDiags().filter((d) => d.severity === "error").length;
+            const warnCount = () => stepDiags().filter((d) => d.severity === "warning").length;
 
             return (
               <View
@@ -153,7 +172,13 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
                   borderRadius: corner.item,
                   borderCurve: "continuous",
                   borderWidth: 1,
-                  borderColor: isSelected() ? alpha(colors.info, 0.45) : "transparent",
+                  borderColor: isSelected()
+                    ? alpha(colors.info, 0.45)
+                    : errCount() > 0
+                      ? alpha(colors.danger, 0.45)
+                      : warnCount() > 0
+                        ? alpha(colors.warn, 0.4)
+                        : "transparent",
                   backgroundColor: isExpanded()
                     ? colors.surface
                     : isSelected()
@@ -239,6 +264,24 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
                     >
                       {st().id}
                     </Text>
+                    <If when={errCount() > 0}>
+                      <View testID={`wf-step-err-badge-${st().id}`}>
+                        <Badge
+                          size="sm"
+                          variant="danger"
+                          label={L(`${errCount()} error`, `${errCount()} 处错误`)}
+                        />
+                      </View>
+                    </If>
+                    <If when={errCount() === 0 && warnCount() > 0}>
+                      <View testID={`wf-step-warn-badge-${st().id}`}>
+                        <Badge
+                          size="sm"
+                          variant="warn"
+                          label={L(`${warnCount()} warn`, `${warnCount()} 处警告`)}
+                        />
+                      </View>
+                    </If>
                     <If when={Boolean(stepSummary())}>
                       <Text
                         style={{
@@ -342,21 +385,50 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
 
                 {/* Inline Step Inspector directly underneath the selected step */}
                 <If when={isExpanded()}>
-                  <WorkflowStepInspector
-                    doc={props.doc}
-                    step={st()}
-                    stepIndex={idx()}
-                    hydrateVersion={props.hydrateVersion}
-                    inputRows={props.inputRows}
-                    models={props.models}
-                    secrets={props.secrets}
-                    tools={props.tools}
-                    workflows={props.workflows}
-                    onCollapse={() => props.onCollapseInspector()}
-                    onRenameStep={(oldId, nextId) => props.onRenameStep(oldId, nextId)}
-                    onUpdateDoc={(updater) => props.onUpdateDoc(updater)}
-                    onUpdateStep={(updater) => props.onUpdateSelectedStep(updater)}
-                  />
+                  <>
+                    <If when={stepDiags().length > 0}>
+                      <View
+                        testID={`wf-step-diag-strip-${st().id}`}
+                        style={{
+                          paddingHorizontal: 12,
+                          paddingVertical: 8,
+                          backgroundColor: errCount() > 0 ? tints.danger : tints.warn,
+                          borderBottomWidth: 1,
+                          borderBottomColor: cardEdge(),
+                          gap: 3,
+                        }}
+                      >
+                        <Each of={stepDiags()} key={(d, i) => `${d.line}:${d.code}:${i}`}>
+                          {(diag) => (
+                            <Text
+                              style={{
+                                fontFamily: mono,
+                                fontSize: 12,
+                                color: diag().severity === "error" ? colors.danger : colors.text,
+                              }}
+                            >
+                              {`[${diag().code}] ${diag().message}`}
+                            </Text>
+                          )}
+                        </Each>
+                      </View>
+                    </If>
+                    <WorkflowStepInspector
+                      doc={props.doc}
+                      step={st()}
+                      stepIndex={idx()}
+                      hydrateVersion={props.hydrateVersion}
+                      inputRows={props.inputRows}
+                      models={props.models}
+                      secrets={props.secrets}
+                      tools={props.tools}
+                      workflows={props.workflows}
+                      onCollapse={() => props.onCollapseInspector()}
+                      onRenameStep={(oldId, nextId) => props.onRenameStep(oldId, nextId)}
+                      onUpdateDoc={(updater) => props.onUpdateDoc(updater)}
+                      onUpdateStep={(updater) => props.onUpdateSelectedStep(updater)}
+                    />
+                  </>
                 </If>
               </View>
             );
