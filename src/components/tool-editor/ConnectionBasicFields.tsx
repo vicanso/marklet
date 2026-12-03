@@ -8,6 +8,8 @@ import type {
   SqlDriver,
 } from "../../store/types";
 import { alpha, cardEdge, colors, corner, Field, Input, Segmented, Switch, tints } from "../../ui";
+import type { KnowledgeSourceDraft } from "./connectionHelpers";
+import { KnowledgeBasicFields } from "./KnowledgeBasicFields";
 import { SqlAdhocSchemaBrowser } from "./SqlAdhocSchemaBrowser";
 
 export function ConnectionKindSpecificFields(props: {
@@ -23,6 +25,9 @@ export function ConnectionKindSpecificFields(props: {
   introspectDialect: string | null;
   introspecting: boolean;
   introspectError: string | null;
+  knowledgeSources: KnowledgeSourceDraft[];
+  ingestDir: string;
+  embeddingModel: string | null;
   onBaseUrlChange: (v: string) => void;
   onSqlDriverChange: (v: SqlDriver) => void;
   onSqlUrlChange: (v: string) => void;
@@ -30,6 +35,9 @@ export function ConnectionKindSpecificFields(props: {
   onRequireApprovalWritesChange: (v: boolean) => void;
   onAdhocChange: (next: SqlAdhocConfig) => void;
   onIntrospect: () => void;
+  onKnowledgeSourcesChange: (next: KnowledgeSourceDraft[]) => void;
+  onIngestDirChange: (v: string) => void;
+  onEmbeddingModelChange: (v: string | null) => void;
 }) {
   return (
     <View style={{ gap: 12 }}>
@@ -155,6 +163,17 @@ export function ConnectionKindSpecificFields(props: {
             onChange={props.onFilesRootChange}
           />
         </Field>
+      </If>
+
+      <If when={props.kind === "knowledge"}>
+        <KnowledgeBasicFields
+          sources={props.knowledgeSources}
+          ingestDir={props.ingestDir}
+          embeddingModel={props.embeddingModel}
+          onSourcesChange={props.onKnowledgeSourcesChange}
+          onIngestDirChange={props.onIngestDirChange}
+          onEmbeddingModelChange={props.onEmbeddingModelChange}
+        />
       </If>
 
       <View

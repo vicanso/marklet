@@ -43,6 +43,7 @@ export {
   collectStateKeys,
   summarizeBranchTargets,
   extractModelSecretKey,
+  isChatModel,
   isModelReady,
   pickDefaultReadyModel,
 } from "./serializer/schemaAndVars";
@@ -163,6 +164,10 @@ export function parsedToEditableDoc(
       args: st.args ? (JSON.parse(JSON.stringify(st.args)) as Record<string, unknown>) : undefined,
       model: st.model ?? undefined,
       temperature: typeof st.temperature === "number" ? st.temperature : undefined,
+      citations:
+        st.type === "llm" && (st.citations === "required" || st.citations === "optional")
+          ? st.citations
+          : undefined,
       tools: Array.isArray(st.tools) ? [...st.tools] : undefined,
       workflows: Array.isArray(st.workflows) && st.workflows.length > 0 ? [...st.workflows] : undefined,
       output_schema:
@@ -307,6 +312,9 @@ function serializeStepYaml(step: StepDefinition): string[] {
     }
     lines.push(...serializeInlineOrListYaml("tools", step.tools));
     lines.push(...serializeInlineOrListYaml("workflows", step.workflows));
+    if (step.citations === "required" || step.citations === "optional") {
+      lines.push(`    citations: ${step.citations}`);
+    }
     if (step.output_schema && typeof step.output_schema === "object") {
       lines.push(...serializeYamlKeyValue("    ", 4, "output_schema", step.output_schema));
     }

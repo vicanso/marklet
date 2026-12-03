@@ -231,6 +231,11 @@ export function ModelsSettingsTab(props: {
                         </If>
                         <Badge
                           size="sm"
+                          variant={model().kind === "embedding" ? "accent" : "neutral"}
+                          label={model().kind === "embedding" ? L("Embedding", "向量") : L("Chat", "对话")}
+                        />
+                        <Badge
+                          size="sm"
                           variant={readiness().ready ? "neutral" : "warn"}
                           label={readiness().label}
                         />
@@ -256,7 +261,7 @@ export function ModelsSettingsTab(props: {
                             label={probe()!.ok ? L("Connected", "连通") : L("Failed", "失败")}
                           />
                         </If>
-                        <If when={getDefaultModel() !== model().name}>
+                        <If when={getDefaultModel() !== model().name && model().kind !== "embedding"}>
                           <Button
                             size="sm"
                             variant="ghost"

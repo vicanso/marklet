@@ -5,6 +5,7 @@ import {
   type EditableWorkflowDoc,
   extractOutputSchemaFields,
   type InputFieldSchemaRow,
+  isChatModel,
   isModelReady,
   scanInputVariables,
   summarizeBranchTargets,
@@ -87,7 +88,7 @@ export function buildModelOptions(
         : L("Workspace default (unset)", "跟随工作区默认（未设置）"),
     });
   }
-  for (const m of models) {
+  for (const m of models.filter(isChatModel)) {
     const ready = isModelReady(m, secrets);
     const suffix = modelReadinessSuffix(ready, m.provider === "mock");
     items.push({
@@ -372,6 +373,9 @@ export function buildStepSummary(step: StepDefinition, doc: EditableWorkflowDoc)
   if (step.tools && step.tools.length > 0) {
     parts.push(L(`${step.tools.length} tools`, `${step.tools.length} 工具`));
   }
+  if (step.citations === "required" || step.citations === "optional") {
+    parts.push(L(`citations:${step.citations}`, `引用:${step.citations}`));
+  }
   if (step.output_schema) parts.push("JSON");
   return parts.join(" · ");
 }
@@ -508,6 +512,7 @@ export function countStepAdvancedConfig(step: StepDefinition): number {
     if (typeof step.temperature === "number") count += 1;
     if (Array.isArray(step.tools) && step.tools.length > 0) count += 1;
     if (Array.isArray(step.workflows) && step.workflows.length > 0) count += 1;
+    if (step.citations === "required" || step.citations === "optional") count += 1;
   } else if (step.type === "tool" || step.type === "workflow") {
     if (
       (step.on && step.on.trim()) ||

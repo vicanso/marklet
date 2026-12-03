@@ -10,6 +10,7 @@ import type {
   ConnectionConfigDiagnostic,
   DaemonHealth,
   HumanInputRequestRecord,
+  KnowledgeIndexStatus,
   ManagedServiceConfig,
   ManagedServiceStatus,
   McpServerConfig,
@@ -88,6 +89,7 @@ export const storeSignals = {
   connectionDiagnostics: signal<ConnectionConfigDiagnostic[]>([]),
   connectionFiles: signal<string[]>(["config/connections.yaml"]),
   connectionsYamlDraft: signal<string>(""),
+  knowledgeIndexStatuses: signal<Record<string, KnowledgeIndexStatus>>({}),
   actorGroups: signal<Record<string, string[]>>({}),
   actorsYamlDraft: signal<string>(""),
   actorDiagnostics: signal<ActorsConfigDiagnostic[]>([]),
@@ -180,6 +182,11 @@ export const getConnections = () => storeSignals.connections();
 export const getConnectionDiagnostics = () => storeSignals.connectionDiagnostics();
 export const getConnectionFiles = () => storeSignals.connectionFiles();
 export const getConnectionsYamlDraft = () => storeSignals.connectionsYamlDraft();
+export const getKnowledgeIndexStatuses = () => storeSignals.knowledgeIndexStatuses();
+export const getKnowledgeIndexStatusFor = (
+  connectionName: string,
+  workspaceId: string = getActiveWorkspaceId(),
+) => storeSignals.knowledgeIndexStatuses()[`${workspaceId}:${connectionName}`] ?? null;
 export const getActorGroups = () => storeSignals.actorGroups();
 export const getActorsYamlDraft = () => storeSignals.actorsYamlDraft();
 export const getActorDiagnostics = () => storeSignals.actorDiagnostics();

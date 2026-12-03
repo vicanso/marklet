@@ -223,6 +223,11 @@ export function extractModelSecretKey(apiKey?: string | null): string | null {
   return null;
 }
 
+/** Whether a configured model supports chat/LLM completion (excludes `kind: "embedding"`). */
+export function isChatModel(model: ModelConfig): boolean {
+  return (model.kind ?? "chat") !== "embedding";
+}
+
 /** Check whether a model is ready to execute (mock, keyless local endpoint, or configured secret). */
 export function isModelReady(model: ModelConfig, secrets: SecretInfo[]): boolean {
   if (model.provider === "mock") return true;
@@ -234,20 +239,21 @@ export function isModelReady(model: ModelConfig, secrets: SecretInfo[]): boolean
 }
 
 /**
- * Pick the best default model for new workflows:
- * 1) First ready non-mock model (configured API key or keyless local endpoint)
+ * Pick the best default chat model for new workflows:
+ * 1) First ready non-mock chat model (configured API key or keyless local endpoint)
  * 2) `mock-smart` if registered
- * 3) Any ready model
- * 4) First registered model or `"mock-smart"`
+ * 3) Any ready chat model
+ * 4) First registered chat model or `"mock-smart"`
  */
 export function pickDefaultReadyModel(models: ModelConfig[], secrets: SecretInfo[]): string {
-  const readyReal = models.find(
+  const chatModels = models.filter(isChatModel);
+  const readyReal = chatModels.find(
     (m) => m.provider !== "mock" && isModelReady(m, secrets),
   );
   if (readyReal) return readyReal.name;
-  const mockSmart = models.find((m) => m.name === "mock-smart");
+  const mockSmart = chatModels.find((m) => m.name === "mock-smart");
   if (mockSmart) return mockSmart.name;
-  const anyReady = models.find((m) => isModelReady(m, secrets));
+  const anyReady = chatModels.find((m) => isModelReady(m, secrets));
   if (anyReady) return anyReady.name;
-  return models[0]?.name ?? "mock-smart";
+  return chatModels[0]?.name ?? "mock-smart";
 }

@@ -127,6 +127,14 @@ export interface HumanInputRequestRecord {
   created_at: string;
 }
 
+export type CitationMode = "required" | "optional";
+
+export interface CitationRecord {
+  id: string;
+  source: SourceRecord;
+  valid: boolean;
+}
+
 export interface StepExecutionRecord {
   id: number;
   trace_id: string;
@@ -139,6 +147,7 @@ export interface StepExecutionRecord {
   output_text: string;
   output_json?: unknown;
   tool_calls: ToolCallTrace[];
+  citations?: CitationRecord[];
   branch_decision?: BranchDecision | null;
   token_usage: TokenUsage;
   reasoning_text?: string | null;
@@ -319,6 +328,7 @@ export interface StepDefinition {
   terminal?: boolean;
   append_context?: boolean;
   temperature?: number | null;
+  citations?: CitationMode | null;
 }
 
 export interface ScheduleSummary {
@@ -499,6 +509,62 @@ export interface SqlIntrospectResponse {
   tables: IntrospectedTable[];
 }
 
+export interface KnowledgeSourceConfig {
+  path: string;
+  include?: string[];
+}
+
+export interface KnowledgeChunkConfig {
+  max_chars: number;
+  overlap_chars: number;
+}
+
+export interface KnowledgeIndexFailure {
+  path: string;
+  error: string;
+}
+
+export interface KnowledgeIndexStatus {
+  state: "idle" | "indexing" | "error" | string;
+  doc_count: number;
+  chunk_count: number;
+  last_indexed_at?: string | null;
+  failures: KnowledgeIndexFailure[];
+}
+
+export interface KnowledgeSearchHit {
+  source_id: string;
+  doc_id: string;
+  path: string;
+  title: string;
+  chunk_id: string;
+  score: number;
+  updated_at: string;
+  snippet: string;
+}
+
+export interface KnowledgeSearchResult {
+  hits: KnowledgeSearchHit[];
+  total_hits: number;
+}
+
+export interface KnowledgeUpsertInput {
+  doc_id: string;
+  title: string;
+  content: string;
+  source_url?: string | null;
+}
+
+export interface KnowledgeUpsertResult {
+  doc_id: string;
+  path: string;
+  chunks_indexed: number;
+}
+
+export interface KnowledgeDeleteResult {
+  deleted: boolean;
+}
+
 export interface ConnectionConfig {
   name: string;
   kind: ConnectionKind;
@@ -519,6 +585,10 @@ export interface ConnectionConfig {
   root?: string | null;
   include?: string[];
   max_file_bytes?: number | null;
+  sources?: KnowledgeSourceConfig[];
+  ingest_dir?: string | null;
+  embedding_model?: string | null;
+  chunk?: KnowledgeChunkConfig | null;
 }
 
 export interface ConnectionConfigDiagnostic {
@@ -586,6 +656,11 @@ export interface SourceRecord {
   path?: string | null;
   sheet?: string | null;
   title?: string | null;
+  doc_id?: string | null;
+  chunk_id?: string | null;
+  snippet?: string | null;
+  score?: number | null;
+  updated_at?: string | null;
 }
 
 export interface ToolTestResult {
@@ -637,8 +712,11 @@ export interface ModelPricing {
   currency: PricingCurrency;
 }
 
+export type ModelKind = "chat" | "embedding";
+
 export interface ModelConfig {
   name: string;
+  kind?: ModelKind;
   provider: ModelProviderKind;
   base_url?: string | null;
   api_key?: string | null;

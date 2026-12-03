@@ -2,6 +2,7 @@ import { effect, signal, Text, untracked, View } from "nsh";
 import { L } from "../../../lib/i18n";
 import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../../lib/workflowSerializer";
 import type {
+  CitationMode,
   ModelConfig,
   SecretInfo,
   StepDefinition,
@@ -21,6 +22,7 @@ import {
   mono,
   NumberField,
   press,
+  Segmented,
   SelectField,
   Textarea,
   ToggleChip,
@@ -354,6 +356,30 @@ export function LlmAdvancedSection(props: LlmAdvancedSectionProps) {
           }))
         }
       />
+
+      <Field
+        label={L("Citations", "引用约束 (citations)")}
+        description={L(
+          "Optional tracks [S<n>] source markers; Required validates all [S<n>] markers against tool sources.",
+          "可选模式跟踪 [S<n>] 来源标记；必需模式会校验答案中存在且仅引用工具返回的有效来源。",
+        )}
+      >
+        <Segmented
+          size="small"
+          value={props.step.citations ?? "off"}
+          options={[
+            { value: "off", label: L("Off", "关闭"), testID: "wf-step-citations-off" },
+            { value: "optional", label: L("Optional", "可选"), testID: "wf-step-citations-optional" },
+            { value: "required", label: L("Required", "必需"), testID: "wf-step-citations-required" },
+          ]}
+          onChange={(val) =>
+            props.onUpdateStep((s) => ({
+              ...s,
+              citations: val === "off" ? undefined : (val as CitationMode),
+            }))
+          }
+        />
+      </Field>
 
       {/* Callable Workflows as Tools (Phase 2 workflows:) */}
       <View testID="wf-tools-group-workflows">

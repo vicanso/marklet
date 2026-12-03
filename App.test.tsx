@@ -1,9 +1,15 @@
 import { expect, open, test } from "nsh/test";
+import {
+  extractCitationIds,
+  resolveRunOutputCitations,
+  resolveStepCitations,
+} from "./src/components/CitationChips";
 import { computeEffectiveRunMetrics } from "./src/components/RunExecutionView";
 import { workflowUsesAdhocSqlQuery } from "./src/components/workflow-builder/WorkflowAllowedActorsField";
 import { isSqlToolTrace, parseSqlRejectedError } from "./src/components/SqlExecutionCard";
 import {
   cloneSqlAdhocConfig,
+  countConnectionAdvancedConfig,
   mergeIntrospectedAndAdhocTables,
   validateConnectionDraft,
 } from "./src/components/tool-editor/connectionHelpers";
@@ -35,14 +41,22 @@ import {
   localizeOriginKind,
 } from "./src/lib/statusFormat";
 import { formatLocalClock } from "./src/lib/time";
-import { createDefaultStep } from "./src/lib/workflowTemplates";
+import { buildWorkflowTemplate, createDefaultStep } from "./src/lib/workflowTemplates";
 import { resolveTsCompletions } from "./src/ui/tsCompletions";
 import {
   convertToMultiStep,
+  isChatModel,
   parsedToEditableDoc,
   serializeWorkflowMarkdown,
 } from "./src/lib/workflowSerializer";
-import type { ParsedWorkflow, RunDetail, ToolCallTrace, UnifiedToolInfo } from "./src/store/types";
+import type {
+  ModelConfig,
+  ParsedWorkflow,
+  RunDetail,
+  StepExecutionRecord,
+  ToolCallTrace,
+  UnifiedToolInfo,
+} from "./src/store/types";
 
 test(
   "boots starter workspace and navigates across studio sections",
@@ -2880,6 +2894,415 @@ test(
   },
   90_000,
 );
+
+test("Phase 7B: serializer citations round-trip, embedding model filtering, knowledge config, citation resolver, and Data Q&A wizard", () => {
+  // 1. Model kind filtering
+  const chatDefault: ModelConfig = { name: "mock-smart", provider: "mock", model_id: "mock-smart", structured_output: "json_schema" };
+  const chatExplicit: ModelConfig = { name: "gpt-4o", provider: "openai_compatible", model_id: "gpt-4o", structured_output: "auto", kind: "chat" };
+  const embedModel: ModelConfig = { name: "embed-small", provider: "openai_compatible", model_id: "text-embedding-3-small", structured_output: "auto", kind: "embedding" };
+  expect(isChatModel(chatDefault)).toBe(true);
+  expect(isChatModel(chatExplicit)).toBe(true);
+  expect(isChatModel(embedModel)).toBe(false);
+
+  // 2. Citations round-trip in Markdown serializer & Advanced count
+  const parsedWithCit: ParsedWorkflow = {
+    name: "kb_qa",
+    model: "mock-smart",
+    max_tool_steps: 4,
+    max_workflow_steps: 2,
+    steps: [
+      { id: "search", type: "tool", tool: "docs.search", args: { query: "{{input.question}}" } },
+      { id: "answer", type: "llm", citations: "required", terminal: true },
+      { id: "opt", type: "llm", citations: "optional" },
+    ],
+    prompts: {
+      answer: { step_id: "answer", line: 10, template: "Use [S1] to answer." },
+      opt: { step_id: "opt", line: 14, template: "Optional citations." },
+    },
+  };
+  const doc = parsedToEditableDoc(parsedWithCit);
+  expect(doc.steps[1].citations).toBe("required");
+  expect(doc.steps[2].citations).toBe("optional");
+  expect(countStepAdvancedConfig({ id: "plain", type: "llm", citations: "required" })).toBe(1);
+  expect(countStepAdvancedConfig(doc.steps[1])).toBe(2);
+  expect(countStepAdvancedConfig({ id: "plain", type: "llm" })).toBe(0);
+
+  const md = serializeWorkflowMarkdown(doc);
+  expect(md).toContain("citations: required");
+  expect(md).toContain("citations: optional");
+
+  // 3. Knowledge Connection draft validation & Advanced chunk count
+  const badChunk = validateConnectionDraft({
+    kind: "knowledge",
+    name: "docs",
+    description: "",
+    access: "read",
+    requireApprovalWrites: true,
+    baseUrl: "",
+    sqlDriver: "sqlite",
+    sqlUrl: "",
+    filesRoot: "",
+    timeoutMs: 15000,
+    statementTimeoutMs: 5000,
+    maxRows: 500,
+    maxResponseBytes: 1048576,
+    maxFileBytes: 2097152,
+    headersText: "",
+    allowedMethodsText: "",
+    includeText: "",
+    knowledgeSources: [{ path: "./knowledge", includeText: "**/*.md" }],
+    chunkMaxChars: 100,
+    chunkOverlapChars: 20,
+  });
+  expect(badChunk.payload).toBeUndefined();
+  expect(badChunk.error).toContain("200");
+
+  const validKb = validateConnectionDraft({
+    kind: "knowledge",
+    name: "docs",
+    description: "Policy FAQ",
+    access: "read_write",
+    requireApprovalWrites: true,
+    baseUrl: "",
+    sqlDriver: "sqlite",
+    sqlUrl: "",
+    filesRoot: "",
+    timeoutMs: 15000,
+    statementTimeoutMs: 5000,
+    maxRows: 500,
+    maxResponseBytes: 1048576,
+    maxFileBytes: 2097152,
+    headersText: "",
+    allowedMethodsText: "",
+    includeText: "",
+    knowledgeSources: [{ path: "./knowledge", includeText: "**/*.md\n**/*.txt" }],
+    ingestDir: "./knowledge/ingested",
+    embeddingModel: "embed-small",
+    chunkMaxChars: 800,
+    chunkOverlapChars: 120,
+  });
+  expect(validKb.error).toBeUndefined();
+  expect(validKb.payload?.kind).toBe("knowledge");
+  expect(validKb.payload?.sources?.[0]).toEqual({ path: "./knowledge", include: ["**/*.md", "**/*.txt"] });
+  expect(validKb.payload?.ingest_dir).toBe("./knowledge/ingested");
+  expect(validKb.payload?.embedding_model).toBe("embed-small");
+  expect(validKb.payload?.chunk).toEqual({ max_chars: 800, overlap_chars: 120 });
+  expect(
+    countConnectionAdvancedConfig({
+      kind: "knowledge",
+      timeoutMs: 15000,
+      statementTimeoutMs: 5000,
+      maxRows: 500,
+      maxResponseBytes: 1048576,
+      maxFileBytes: 2097152,
+      headersText: "",
+      allowedMethodsText: "",
+      includeText: "",
+      chunkMaxChars: 800,
+      chunkOverlapChars: 120,
+    }),
+  ).toBe(2);
+
+  // 4. Citation resolution across Knowledge + SQL sources & unresolved [S99]
+  expect(extractCitationIds("见 [S1] 与 [S99] 和 [S1]。")).toEqual(["S1", "S99"]);
+  const mockSteps: StepExecutionRecord[] = [
+    {
+      id: 1,
+      trace_id: "t1",
+      step_index: 0,
+      step_id: "search",
+      step_type: "tool",
+      status: "completed",
+      input_summary: "",
+      output_text: "ok",
+      tool_calls: [
+        {
+          call_id: "c1",
+          tool_name: "docs.search",
+          arguments: {},
+          output_summary: "",
+          status: "completed",
+          latency_ms: 5,
+          require_approval: false,
+          sources: [
+            {
+              id: "S1",
+              kind: "knowledge",
+              connection: "docs",
+              title: "Refund Policy",
+              path: "refund_policy.md",
+              snippet: "1-3 business days",
+              updated_at: "2026-01-01T00:00:00Z",
+              score: 0.92,
+              retrieved_at: "2026-01-01T00:00:00Z",
+            },
+          ],
+        },
+        {
+          call_id: "c2",
+          tool_name: "orders.query",
+          arguments: {},
+          output_summary: "",
+          status: "completed",
+          latency_ms: 8,
+          require_approval: false,
+          sources: [
+            {
+              id: "S2",
+              kind: "sql",
+              connection: "orders",
+              statement: "SELECT order_id FROM orders LIMIT 5",
+              row_count: 2,
+              retrieved_at: "2026-01-01T00:00:00Z",
+            },
+          ],
+        },
+      ],
+      token_usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      latency_ms: 15,
+      started_at: "2026-01-01T00:00:00Z",
+    },
+    {
+      id: 2,
+      trace_id: "t1",
+      step_index: 1,
+      step_id: "answer",
+      step_type: "llm",
+      status: "failed",
+      input_summary: "",
+      output_text: "Ref [S1], order [S2], fake [S99].",
+      tool_calls: [],
+      citations: [
+        { id: "S1", valid: true, source: { id: "S1", kind: "knowledge", path: "refund_policy.md", retrieved_at: "2026-01-01T00:00:00Z" } },
+        { id: "S99", valid: false, source: { id: "S99", kind: "unknown", retrieved_at: "" } },
+      ],
+      token_usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      latency_ms: 10,
+      started_at: "2026-01-01T00:00:00Z",
+    },
+  ];
+  const stepResolved = resolveStepCitations(mockSteps[1], mockSteps);
+  expect(stepResolved.map((c) => `${c.id}:${c.valid}`)).toEqual(["S1:true", "S99:false", "S2:true"]);
+  const runResolved = resolveRunOutputCitations("Summary [S1] and [S99].", mockSteps);
+  expect(runResolved.map((c) => `${c.id}:${c.valid}`)).toEqual(["S1:true", "S99:false"]);
+
+  // 5. Data Q&A assistant wizard template builder
+  const generatedMd = buildWorkflowTemplate({
+    name: "support_assistant",
+    template: "data_qa_assistant",
+    defaultModel: "mock-smart",
+    dataQa: {
+      sqlSelections: [{ connection: "orders", tables: ["orders", "refunds"] }],
+      knowledgeConnections: ["docs"],
+      actorGroups: ["support_team"],
+    },
+  });
+  expect(generatedMd).toContain("builtin.now");
+  expect(generatedMd).toContain("orders.describe");
+  expect(generatedMd).toContain("orders.query");
+  expect(generatedMd).toContain("builtin.render_table");
+  expect(generatedMd).toContain("docs.search");
+  expect(generatedMd).toContain("citations: required");
+  expect(generatedMd).toContain("group:support_team");
+  expect(generatedMd).toContain("{{steps.investigate.meta.empty}}");
+  expect(generatedMd).toContain("fallback");
+});
+
+test(
+  "Phase 7B: embedding ModelEditorDialog, Knowledge Base inspector & Try-Search, Data Q&A wizard, and LlmStepSection citations",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 860,
+    });
+
+    // 1. ModelEditorDialog: add kind: embedding model & verify picker/default isolation
+    await app.waitFor("id:nav-settings", { timeout: 15_000 });
+    await app.press("id:nav-settings");
+    await app.waitFor("id:settings-tab-models", { timeout: 10_000 });
+    await app.press("id:settings-tab-models");
+    await app.waitFor("id:add-model-btn", { timeout: 10_000 });
+
+    await app.press("id:add-model-btn");
+    await app.waitFor("id:model-kind-embedding", { timeout: 10_000 });
+    await app.press("id:model-kind-embedding");
+    await app.press("id:model-provider-mock");
+    await app.clear("id:model-name-input");
+    await app.type("id:model-name-input", "embed-mock");
+    expect(app.texts().includes("Structured Output")).toBe(false);
+    await app.press("id:model-save-btn");
+    await app.waitUntil(() => !app.shows("id:model-editor-dialog"), { timeout: 10_000 });
+    await app.waitUntil(() => app.texts().some((t) => t.includes("embed-mock")), { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("Embedding") || t.includes("向量"))).toBe(true);
+
+    // 2. Seed Chinese KB Markdown + corrupt.pdf in isolated workspace via bash tool
+    await app.press("id:nav-tools");
+    await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
+    await app.press("id:tools-tab-tools");
+    await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
+    await app.press("id:add-tool-btn");
+    await app.waitFor("id:tool-type-bash", { timeout: 10_000 });
+    await app.press("id:tool-type-bash");
+    await app.type("id:tool-name-input", "seed_kb_docs");
+    await app.type("id:tool-desc-input", "Seed Knowledge Base docs and corrupt PDF");
+    await app.type("id:tool-command-input", "sh");
+    await app.type(
+      "id:tool-args-input",
+      "-c\nmkdir -p knowledge/ingested && printf '# 退款政策说明\\n\\n审核通过后，微信或支付宝退款 1 至 3 个工作日原路到账，银行卡 3 至 7 个工作日到账。\\n' > knowledge/refund_faq.md && printf 'not-a-real-pdf-stream' > knowledge/corrupt.pdf",
+    );
+    await app.press("id:tool-save-btn");
+    await app.waitUntil(() => !app.shows("id:tool-editor-dialog"), { timeout: 10_000 });
+    await app.waitFor("id:tool-row-seed_kb_docs", { timeout: 10_000 });
+    await app.press("id:tool-row-seed_kb_docs");
+    await app.waitFor("id:execute-tool-test-btn", { timeout: 10_000 });
+    await app.press("id:execute-tool-test-btn");
+    await app.waitFor("id:tool-test-duration", { timeout: 10_000 });
+
+    // 3. Create Knowledge connection -> embedding_model picker shows ONLY embed-mock, Advanced chunk fields
+    await app.press("id:tools-tab-connections");
+    await app.waitFor("id:add-connection-btn", { timeout: 10_000 });
+    await app.press("id:add-connection-btn");
+    await app.waitFor("id:conn-kind-knowledge", { timeout: 10_000 });
+    await app.press("id:conn-kind-knowledge");
+    await app.type("id:conn-name-input", "docs_kb");
+    await app.press("id:conn-access-read_write");
+    await app.clear("id:conn-kb-source-include-0");
+    await app.type("id:conn-kb-ingest-dir-input", "./knowledge/ingested");
+
+    // Embedding picker shows embed-mock (embedding) and excludes mock-smart (chat)
+    await app.press("id:conn-kb-embedding-model-select");
+    await app.waitUntil(() => app.texts().some((t) => t.includes("embed-mock")), { timeout: 5_000 });
+    expect(app.texts().some((t) => t.includes("mock-smart"))).toBe(false);
+    await app.press("text:embed-mock (text-embedding-3-small)");
+
+    await app.press("id:conn-advanced-section");
+    await app.waitFor("id:conn-kb-chunk-max-chars", { timeout: 10_000 });
+    await app.clear("id:conn-kb-chunk-max-chars");
+    await app.type("id:conn-kb-chunk-max-chars", "800");
+    await app.press("id:conn-save-btn");
+    await app.waitUntil(() => !app.shows("id:conn-editor-dialog"), { timeout: 10_000 });
+
+    // 4. Knowledge detail inspector: Reindex -> status, failures (corrupt.pdf), live Try-Search, & doc upsert
+    await app.waitFor("id:kb-docs_kb-panel", { timeout: 15_000 });
+    await app.press("id:kb-docs_kb-reindex-btn");
+    await app.waitFor("id:kb-docs_kb-failures", { timeout: 15_000 });
+    await app.waitFor("id:kb-docs_kb-doc-count", { timeout: 10_000 });
+    await app.waitFor("id:kb-docs_kb-chunk-count", { timeout: 10_000 });
+    await app.waitFor("id:kb-docs_kb-last-indexed", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("corrupt.pdf"))).toBe(true);
+
+    await app.type("id:kb-docs_kb-search-input", "退款几天到账");
+    await app.press("id:kb-docs_kb-search-btn");
+    await app.waitFor("id:kb-docs_kb-hit-0", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("refund_faq.md"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("工作日"))).toBe(true);
+
+    await app.press("id:kb-docs_kb-toggle-upsert-btn");
+    await app.waitFor("id:kb-docs_kb-upsert-form", { timeout: 10_000 });
+    await app.type("id:kb-docs_kb-doc-id-input", "shipping_note");
+    await app.type("id:kb-docs_kb-doc-title-input", "运费政策");
+    await app.type("id:kb-docs_kb-doc-content-input", "单笔满 99 元全国包邮，每日 16:00 前订单当日出库。");
+    await app.press("id:kb-docs_kb-save-doc-btn");
+    await app.waitUntil(() => !app.shows("id:kb-docs_kb-upsert-form"), { timeout: 10_000 });
+    await app.clear("id:kb-docs_kb-search-input");
+    await app.type("id:kb-docs_kb-search-input", "全国包邮");
+    await app.press("id:kb-docs_kb-search-btn");
+    await app.waitUntil(() => app.texts().some((t) => t.includes("shipping_note")), { timeout: 10_000 });
+
+    // 5. Data Q&A assistant wizard + chat model picker exclusion + LlmStepSection citations field
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:new-wf-name-input", { timeout: 10_000 });
+
+    // Workflow model selector excludes embedding model
+    await app.press("id:new-wf-model-select");
+    await app.waitUntil(() => app.texts().some((t) => t.includes("mock-smart")), { timeout: 5_000 });
+    expect(app.texts().some((t) => t.includes("embed-mock"))).toBe(false);
+    await app.keyboard.press("escape");
+
+    await app.type("id:new-wf-name-input", "wizard_kb_qa");
+    await app.press("id:wf-template-data_qa_assistant");
+    await app.waitFor("id:data-qa-wizard-section", { timeout: 10_000 });
+    await app.waitFor("id:wizard-kb-conn-docs_kb", { timeout: 10_000 });
+    await app.press("id:create-workflow-submit-btn");
+    await app.waitUntil(() => !app.shows("id:new-workflow-dialog"), { timeout: 10_000 });
+
+    await app.waitFor("id:wf-view-editor", { timeout: 10_000 });
+    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "valid" || t === "通过"),
+      { timeout: 10_000 },
+    );
+    const wizardMd = app.value("id:wf-markdown-editor");
+    expect(wizardMd).toContain("docs_kb.search");
+    expect(wizardMd).toContain("citations: required");
+    expect(wizardMd).toContain("allowed_actors:");
+    expect(wizardMd).toContain("meta.empty");
+
+    // Inspect answer step -> LlmStepSection Advanced shows citations selector + excludes embed-mock
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-step-node-answer", { timeout: 10_000 });
+    await app.press("id:wf-step-node-answer");
+    await app.waitFor("id:wf-step-advanced", { timeout: 10_000 });
+    if (!app.shows("id:wf-step-citations-required")) {
+      await app.press("id:wf-step-advanced");
+      await app.waitFor("id:wf-step-citations-required", { timeout: 10_000 });
+    }
+    expect(app.shows("id:wf-step-citations-off")).toBe(true);
+    expect(app.shows("id:wf-step-citations-optional")).toBe(true);
+    expect(app.shows("id:wf-step-citations-required")).toBe(true);
+    await app.press("id:wf-step-model-select");
+    await app.waitUntil(() => app.texts().some((t) => t.includes("mock-smart")), { timeout: 5_000 });
+    expect(app.texts().some((t) => t.includes("embed-mock"))).toBe(false);
+    await app.keyboard.press("escape");
+  },
+  90_000,
+);
+
+test(
+  "Phase 7B: RunExecutionView renders interactive [S1]/[S2] Citation Popover chips and invalid [S99] red state",
+  async () => {
+    const app = await open("./src/components/CitationRunHarness.tsx", {
+      platform: "macos",
+      width: 1120,
+      height: 820,
+    });
+
+    // 1. Valid Knowledge [S1] citation chip + Popover preview (snippet, doc path, updated_at, score) + Escape/Close dismissal
+    await app.waitFor("id:run-citation-S1", { timeout: 10_000 });
+    expect(app.shows("id:run-citation-S2")).toBe(true);
+    expect(app.shows("id:run-citation-S99")).toBe(true);
+    await app.press("id:run-citation-S1");
+    await app.waitFor("id:run-citation-popover-content-S1", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("knowledge/refund_policy.md"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("2026-12-01T08:00:00Z"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("0.94"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("原路到账"))).toBe(true);
+    await app.keyboard.press("escape");
+    await app.waitFor("id:run-citation-popover-content-S1", { state: "gone", timeout: 10_000 });
+
+    // 2. Valid SQL [S2] citation chip + Popover preview (statement) + Close button
+    await app.press("id:run-citation-S2");
+    await app.waitFor("id:run-citation-popover-content-S2", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("SELECT order_id, status FROM orders LIMIT 5"))).toBe(true);
+    await app.press("id:run-citation-close-S2");
+    await app.waitFor("id:run-citation-popover-content-S2", { state: "gone", timeout: 10_000 });
+
+    // 3. Invalid [S99] citation rendered in red / Unresolved Popover on auto-expanded failed StepTimeline step
+    await app.waitFor("id:step-1-reply-cit-S99", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("[S99]") && (t.includes("Invalid") || t.includes("无效")))).toBe(true);
+    await app.press("id:step-1-reply-cit-S99");
+    await app.waitFor("id:step-1-reply-cit-popover-content-S99", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("Unresolved") || t.includes("未解析"))).toBe(true);
+    await app.keyboard.press("escape");
+    await app.waitFor("id:step-1-reply-cit-popover-content-S99", { state: "gone", timeout: 10_000 });
+  },
+  35_000,
+);
+
 
 
 

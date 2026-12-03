@@ -1,4 +1,4 @@
-import { Text, View } from "nsh";
+import { Scroll, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import {
   type CustomWorkflowTemplate,
@@ -6,12 +6,12 @@ import {
   removeCustomTemplate,
 } from "../../lib/preferences";
 import { modelReadinessSuffix } from "../../lib/workflowI18n";
-import { isModelReady } from "../../lib/workflowSerializer";
+import { isChatModel, isModelReady } from "../../lib/workflowSerializer";
 import {
   BUILTIN_WORKFLOW_TEMPLATES,
   type WorkflowTemplateId,
 } from "../../lib/workflowTemplates";
-import { getModels, getSecrets } from "../../store/appStore";
+import { getConnections, getModels, getSecrets } from "../../store/appStore";
 import {
   alpha,
   Button,
@@ -24,11 +24,13 @@ import {
   IconButton,
   Input,
   ModalDialog,
-  Segmented,
   SelectField,
   Switch,
   tints,
+  ToggleChip,
+  ToggleChipGroup,
 } from "../../ui";
+import { DataQaWizardSection } from "./DataQaWizardSection";
 
 export interface WorkflowDialogsProps {
   createModalOpen: boolean;
@@ -41,6 +43,12 @@ export interface WorkflowDialogsProps {
   onChangeNewWorkflowTemplate: (val: WorkflowTemplateId) => void;
   selectedCustomTemplateId: string | null;
   onChangeSelectedCustomTemplateId: (id: string | null) => void;
+  wizardSqlConnections: string[];
+  wizardTablesByConn: Record<string, string[]>;
+  wizardKnowledgeConnections: string[];
+  onToggleWizardSqlConnection: (connName: string, checked: boolean) => void;
+  onToggleWizardSqlTable: (connName: string, tableName: string, checked: boolean) => void;
+  onToggleWizardKnowledgeConnection: (connName: string, checked: boolean) => void;
   onCreateWorkflow: () => void;
 
   templateModalOpen: boolean;
@@ -63,18 +71,23 @@ export interface WorkflowDialogsProps {
 export function WorkflowDialogs(props: WorkflowDialogsProps) {
   const newWorkflowModelOptions = () => {
     const secs = getSecrets();
-    const list = getModels().map((m) => {
-      const ready = isModelReady(m, secs);
-      return {
-        value: m.name,
-        title: `${m.name} · ${modelReadinessSuffix(ready, m.provider === "mock")}`,
-      };
-    });
+    const list = getModels()
+      .filter(isChatModel)
+      .map((m) => {
+        const ready = isModelReady(m, secs);
+        return {
+          value: m.name,
+          title: `${m.name} · ${modelReadinessSuffix(ready, m.provider === "mock")}`,
+        };
+      });
     if (list.length === 0) {
       return [{ value: "mock-smart", title: "mock-smart" }];
     }
     return list;
   };
+
+  const sqlConnections = () => getConnections().filter((c) => c.kind === "sql");
+  const knowledgeConnections = () => getConnections().filter((c) => c.kind === "knowledge");
 
   const selectedBuiltinSummary = () => {
     const desc = BUILTIN_WORKFLOW_TEMPLATES.find((t) => t.id === props.newWorkflowTemplate);
@@ -88,7 +101,7 @@ export function WorkflowDialogs(props: WorkflowDialogsProps) {
       <ModalDialog
         open={props.createModalOpen}
         testID="new-workflow-dialog"
-        width={540}
+        width={580}
         title={L("New Markdown Workflow", "新建 Markdown 工作流")}
         description={L(
           "Creates a declarative workflow file under workflows/.",
@@ -97,77 +110,76 @@ export function WorkflowDialogs(props: WorkflowDialogsProps) {
         onOpenChange={props.onCreateOpenChange}
       >
         <View style={{ gap: 14 }}>
-          <Field
-            label={L("Workflow Identifier", "工作流标识")}
-            required
-            description={L(
-              "Lowercase letters, numbers, and underscores",
-              "支持英文、数字、下划线或中文名称",
-            )}
-          >
-            <Input
-              testID="new-wf-name-input"
-              value={props.newWorkflowName}
-              placeholder={L("e.g. billing_inquiry", "例如 billing_inquiry")}
-              onChange={props.onChangeNewWorkflowName}
-              onSubmit={props.onCreateWorkflow}
-            />
-          </Field>
+          <Scroll style={{ maxHeight: 490 }}>
+            <View style={{ gap: 14, paddingRight: 4 }}>
+              <Field
+                label={L("Workflow Identifier", "工作流标识")}
+                required
+                description={L(
+                  "Lowercase letters, numbers, and underscores",
+                  "支持英文、数字、下划线或中文名称",
+                )}
+              >
+                <Input
+                  testID="new-wf-name-input"
+                  value={props.newWorkflowName}
+                  placeholder={L("e.g. billing_inquiry", "例如 billing_inquiry")}
+                  onChange={props.onChangeNewWorkflowName}
+                  onSubmit={props.onCreateWorkflow}
+                />
+              </Field>
 
-          <Field
-            label={L("Default Model", "默认模型")}
-            description={L(
-              "Defaults to a ready model so the workflow can run immediately.",
-              "默认选中已就绪模型，创建后即可直接调试运行。",
-            )}
-          >
-            <SelectField
-              testID="new-wf-model-select"
-              value={props.newWorkflowModel}
-              items={newWorkflowModelOptions()}
-              placeholder={L("Select model", "选择模型")}
-              onChange={(val) => {
-                if (val) props.onChangeNewWorkflowModel(val);
-              }}
-            />
-          </Field>
+              <Field
+                label={L("Default Model", "默认模型")}
+                description={L(
+                  "Defaults to a ready chat model so the workflow can run immediately.",
+                  "默认选中已就绪对话模型，创建后即可直接调试运行。",
+                )}
+              >
+                <SelectField
+                  testID="new-wf-model-select"
+                  value={props.newWorkflowModel}
+                  items={newWorkflowModelOptions()}
+                  placeholder={L("Select model", "选择模型")}
+                  onChange={(val) => {
+                    if (val) props.onChangeNewWorkflowModel(val);
+                  }}
+                />
+              </Field>
 
-          <Field
-            label={L("Built-in Template", "内置起始模板")}
-            description={selectedBuiltinSummary()}
-          >
-            <Segmented
-              size="regular"
-              fill
-              value={props.newWorkflowTemplate}
-              options={[
-                {
-                  value: "simple",
-                  label: L("Single Step", "基础单步"),
-                  testID: "wf-template-simple",
-                },
-                {
-                  value: "tool_pipeline",
-                  label: L("Tool Pipeline", "工具采集"),
-                  testID: "wf-template-tool_pipeline",
-                },
-                {
-                  value: "decision_loop",
-                  label: L("Decision Loop", "决策循环"),
-                  testID: "wf-template-decision_loop",
-                },
-                {
-                  value: "composable_loop_router",
-                  label: L("Composable Loop", "可组合循环"),
-                  testID: "wf-template-composable_loop_router",
-                },
-              ]}
-              onChange={(v) => {
-                props.onChangeNewWorkflowTemplate(v);
-                props.onChangeSelectedCustomTemplateId(null);
-              }}
-            />
-          </Field>
+              <Field
+                label={L("Built-in Template", "内置起始模板")}
+                description={selectedBuiltinSummary()}
+              >
+                <ToggleChipGroup>
+                  <Each of={BUILTIN_WORKFLOW_TEMPLATES} key={(t) => t.id}>
+                    {(tpl) => (
+                      <ToggleChip
+                        testID={`wf-template-${tpl().id}`}
+                        pressed={!props.selectedCustomTemplateId && props.newWorkflowTemplate === tpl().id}
+                        label={L(tpl().titleEn, tpl().titleZh)}
+                        onChange={() => {
+                          props.onChangeNewWorkflowTemplate(tpl().id);
+                          props.onChangeSelectedCustomTemplateId(null);
+                        }}
+                      />
+                    )}
+                  </Each>
+                </ToggleChipGroup>
+              </Field>
+
+              <If when={!props.selectedCustomTemplateId && props.newWorkflowTemplate === "data_qa_assistant"}>
+                <DataQaWizardSection
+                  sqlConnections={sqlConnections()}
+                  knowledgeConnections={knowledgeConnections()}
+                  selectedSqlConnections={props.wizardSqlConnections}
+                  selectedTablesByConn={props.wizardTablesByConn}
+                  selectedKnowledgeConnections={props.wizardKnowledgeConnections}
+                  onToggleSqlConnection={props.onToggleWizardSqlConnection}
+                  onToggleSqlTable={props.onToggleWizardSqlTable}
+                  onToggleKnowledgeConnection={props.onToggleWizardKnowledgeConnection}
+                />
+              </If>
 
           <If when={getCustomTemplates().length > 0}>
             <View style={{ gap: 6 }}>
@@ -263,6 +275,8 @@ export function WorkflowDialogs(props: WorkflowDialogsProps) {
               </View>
             </View>
           </If>
+            </View>
+          </Scroll>
 
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
             <Button

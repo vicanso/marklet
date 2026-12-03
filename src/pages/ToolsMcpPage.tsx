@@ -1,4 +1,4 @@
-import { Scroll, signal, View } from "nsh";
+import { effect, Scroll, signal, View } from "nsh";
 import { L } from "../lib/i18n";
 import {
   getEditorFontSize,
@@ -7,10 +7,12 @@ import {
   type ToolsSourceFilter,
 } from "../lib/preferences";
 import {
+  fetchKnowledgeIndexStatus,
   generateWorkspaceTypes,
   getConnectionDiagnostics,
   getConnections,
   getConnectionsYamlDraft,
+  getKnowledgeIndexStatusFor,
   getMcpServerConfigs,
   getMcpServers,
   getSandboxAllowedHosts,
@@ -93,6 +95,17 @@ export function ToolsMcpPage() {
   const localToolsCount = () => toolViews().localToolsCount;
   const mcpToolsCount = () => toolViews().mcpToolsCount;
   const filteredTools = () => toolViews().filteredTools;
+
+  const requestedKbStatus = new Set<string>();
+  effect(() => {
+    if (tab() !== "connections") return;
+    for (const conn of getConnections()) {
+      if (conn.kind !== "knowledge") continue;
+      if (getKnowledgeIndexStatusFor(conn.name) || requestedKbStatus.has(conn.name)) continue;
+      requestedKbStatus.add(conn.name);
+      void fetchKnowledgeIndexStatus(conn.name);
+    }
+  });
 
   const openNewConn = () => {
     editingConn.set(null);

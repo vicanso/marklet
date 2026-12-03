@@ -22,6 +22,8 @@ import {
 import {
   createWorkflow,
   getActiveWorkspaceId,
+  getActorGroups,
+  getConnections,
   getDefaultModel,
   getModels,
   getSecrets,
@@ -69,6 +71,9 @@ export function WorkflowsPage() {
   const newWorkflowModel = signal<string>("mock-smart");
   const newWorkflowTemplate = signal<WorkflowTemplateId>("simple");
   const selectedCustomTemplateId = signal<string | null>(null);
+  const wizardSqlConnections = signal<string[]>([]);
+  const wizardTablesByConn = signal<Record<string, string[]>>({});
+  const wizardKnowledgeConnections = signal<string[]>([]);
 
   // Save as Custom Template Modal state
   const templateModalOpen = signal(false);
@@ -266,11 +271,67 @@ export function WorkflowsPage() {
     }
   };
 
+  const resetDataQaWizardDefaults = () => {
+    const conns = getConnections();
+    const sqlConns = conns.filter((c) => c.kind === "sql");
+    const kbConns = conns.filter((c) => c.kind === "knowledge");
+    const nextTables: Record<string, string[]> = {};
+    const defaultSqlNames: string[] = [];
+    for (const c of sqlConns) {
+      const tableNames = Object.keys(c.adhoc?.tables ?? {}).sort();
+      nextTables[c.name] = tableNames;
+      if (c.adhoc?.enabled || sqlConns.length === 1) {
+        defaultSqlNames.push(c.name);
+      }
+    }
+    wizardSqlConnections.set(defaultSqlNames);
+    wizardTablesByConn.set(nextTables);
+    wizardKnowledgeConnections.set(kbConns.map((c) => c.name));
+  };
+
+  const toggleWizardSqlConnection = (connName: string, checked: boolean) => {
+    wizardSqlConnections.update((prev) =>
+      checked
+        ? prev.includes(connName)
+          ? prev
+          : [...prev, connName]
+        : prev.filter((c) => c !== connName),
+    );
+    if (checked && !wizardTablesByConn()[connName]) {
+      const conn = getConnections().find((c) => c.name === connName);
+      const tableNames = Object.keys(conn?.adhoc?.tables ?? {}).sort();
+      wizardTablesByConn.update((prev) => ({ ...prev, [connName]: tableNames }));
+    }
+  };
+
+  const toggleWizardSqlTable = (connName: string, tableName: string, checked: boolean) => {
+    wizardTablesByConn.update((prev) => {
+      const curr = prev[connName] ?? [];
+      const next = checked
+        ? curr.includes(tableName)
+          ? curr
+          : [...curr, tableName]
+        : curr.filter((t) => t !== tableName);
+      return { ...prev, [connName]: next };
+    });
+  };
+
+  const toggleWizardKnowledgeConnection = (connName: string, checked: boolean) => {
+    wizardKnowledgeConnections.update((prev) =>
+      checked
+        ? prev.includes(connName)
+          ? prev
+          : [...prev, connName]
+        : prev.filter((c) => c !== connName),
+    );
+  };
+
   const openNewWorkflowModal = () => {
     newWorkflowName.set("");
     newWorkflowModel.set(getDefaultModel() || pickDefaultReadyModel(getModels(), getSecrets()));
     newWorkflowTemplate.set("simple");
     selectedCustomTemplateId.set(null);
+    resetDataQaWizardDefaults();
     createModalOpen.set(true);
   };
 
@@ -281,6 +342,11 @@ export function WorkflowsPage() {
       const chosenModel = newWorkflowModel() || pickDefaultReadyModel(getModels(), getSecrets());
       const customId = selectedCustomTemplateId();
       const tpl = customId ? getCustomTemplates().find((t) => t.id === customId) : undefined;
+      const actorGroups = Object.keys(getActorGroups() ?? {});
+      const sqlSelections = wizardSqlConnections().map((connName) => ({
+        connection: connName,
+        tables: wizardTablesByConn()[connName] ?? [],
+      }));
       const content = tpl
         ? upsertModelInFrontmatter(applyTemplateName(tpl.markdown, name), chosenModel)
         : buildWorkflowTemplate({
@@ -288,11 +354,17 @@ export function WorkflowsPage() {
             template: newWorkflowTemplate(),
             defaultModel: chosenModel,
             firstTool: getTools()[0] ?? null,
+            dataQa: {
+              sqlSelections,
+              knowledgeConnections: wizardKnowledgeConnections(),
+              actorGroups,
+            },
           });
       await createWorkflow(name, content);
       newWorkflowName.set("");
       newWorkflowTemplate.set("simple");
       selectedCustomTemplateId.set(null);
+      resetDataQaWizardDefaults();
       createModalOpen.set(false);
       capturedWorkflowKey = "";
       await openWorkflowEditor(name);
@@ -446,6 +518,12 @@ export function WorkflowsPage() {
         onChangeNewWorkflowTemplate={(val) => newWorkflowTemplate.set(val)}
         selectedCustomTemplateId={selectedCustomTemplateId()}
         onChangeSelectedCustomTemplateId={(id) => selectedCustomTemplateId.set(id)}
+        wizardSqlConnections={wizardSqlConnections()}
+        wizardTablesByConn={wizardTablesByConn()}
+        wizardKnowledgeConnections={wizardKnowledgeConnections()}
+        onToggleWizardSqlConnection={toggleWizardSqlConnection}
+        onToggleWizardSqlTable={toggleWizardSqlTable}
+        onToggleWizardKnowledgeConnection={toggleWizardKnowledgeConnection}
         onCreateWorkflow={() => void handleCreate()}
         templateModalOpen={templateModalOpen()}
         onTemplateOpenChange={(open) => templateModalOpen.set(open)}

@@ -31,6 +31,7 @@ import {
 } from "../ui";
 import { getPendingHumanInputs } from "../store/appStore";
 import { ApprovalCard } from "./ApprovalCard";
+import { RunCitationChips } from "./CitationChips";
 import { HumanInputCard } from "./HumanInputCard";
 import { parseSqlRejectedError, RunActorBadge, SqlRejectedCallout } from "./SqlExecutionCard";
 import { StepTimeline } from "./StepTimeline";
@@ -406,6 +407,11 @@ export function RunExecutionView(props: RunExecutionViewProps) {
             markdown={effectiveOutput()}
             streaming={props.detail.run.status === "running"}
           />
+          <RunCitationChips
+            markdown={effectiveOutput()}
+            steps={props.detail.steps}
+            testIdPrefix="run-citation"
+          />
         </View>
       </If>
 
@@ -438,6 +444,11 @@ export function RunExecutionView(props: RunExecutionViewProps) {
           <MarkdownView
             markdown={effectiveOutput()}
             streaming={props.detail.run.status === "running"}
+          />
+          <RunCitationChips
+            markdown={effectiveOutput()}
+            steps={props.detail.steps}
+            testIdPrefix="run-citation"
           />
         </View>
       </If>

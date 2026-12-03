@@ -15,6 +15,7 @@ import {
   type IndicatorStatus,
   mono,
 } from "../ui";
+import { StepCitationChips } from "./CitationChips";
 import {
   isSqlToolTrace,
   parseSqlRejectedError,
@@ -55,7 +56,11 @@ export interface StepTimelineProps {
 }
 
 function stepHasSqlOrError(step: StepExecutionRecord): boolean {
-  return Boolean(step.error?.trim()) || step.tool_calls.some(isSqlToolTrace);
+  return (
+    Boolean(step.error?.trim()) ||
+    step.tool_calls.some(isSqlToolTrace) ||
+    Boolean(step.citations?.some((c) => !c.valid))
+  );
 }
 
 /** Flat collapsible execution timeline; the last step and SQL/errored steps start expanded. */
@@ -291,6 +296,12 @@ export function StepTimeline(props: StepTimelineProps) {
                     </View>
                   </If>
 
+                  <StepCitationChips
+                    step={step()}
+                    allSteps={props.steps}
+                    testIdPrefix={`step-${step().step_index}-${step().step_id}-cit`}
+                  />
+
                   <If
                     when={
                       Boolean(step().error) &&
@@ -370,6 +381,13 @@ export function WorkflowGraphList(props: { steps: StepDefinition[] }) {
                 <Badge size="sm" label={`≤${String(st().max_visits)}`} variant="neutral" />
               </If>
               <View style={{ flex: 1 }} />
+              <If when={Boolean(st().citations)}>
+                <Badge
+                  size="sm"
+                  label={L(`citations: ${st().citations}`, `引用: ${st().citations}`)}
+                  variant={st().citations === "required" ? "info" : "neutral"}
+                />
+              </If>
               <If when={Boolean(st().append_context)}>
                 <Badge size="sm" label={L("+context", "+上下文")} variant="neutral" />
               </If>

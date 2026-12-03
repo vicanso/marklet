@@ -1,6 +1,6 @@
 import { effect, Scroll, signal, Text, View } from "nsh";
 import { L } from "../lib/i18n";
-import { introspectWorkspaceConnection, testWorkspaceConnection, upsertConnection } from "../store/appStore";
+import { testWorkspaceConnection, upsertConnection } from "../store/appStore";
 import type {
   ConnectionAccess,
   ConnectionConfig,
@@ -31,11 +31,16 @@ import {
   DEFAULT_CONN_TIMEOUT_MS,
   DEFAULT_FILES_MAX_BYTES,
   DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+  DEFAULT_KNOWLEDGE_CHUNK_MAX_CHARS,
+  DEFAULT_KNOWLEDGE_CHUNK_OVERLAP_CHARS,
   DEFAULT_SQL_MAX_ROWS,
   DEFAULT_SQL_STMT_TIMEOUT_MS,
   formatConnectionHeaders,
+  type KnowledgeSourceDraft,
+  knowledgeSourcesToDrafts,
   validateConnectionDraft,
 } from "./tool-editor/connectionHelpers";
+import { runSqlSchemaIntrospection } from "./tool-editor/sqlIntrospectHelper";
 
 export function ConnectionEditorDialog(props: {
   open: boolean;
@@ -52,6 +57,11 @@ export function ConnectionEditorDialog(props: {
   const sqlDriver = signal<SqlDriver>("sqlite");
   const sqlUrl = signal("");
   const filesRoot = signal("");
+  const knowledgeSources = signal<KnowledgeSourceDraft[]>([
+    { path: "./knowledge", includeText: "**/*.md" },
+  ]);
+  const ingestDir = signal("");
+  const embeddingModel = signal<string | null>(null);
 
   const timeoutMs = signal<number | null>(DEFAULT_CONN_TIMEOUT_MS);
   const statementTimeoutMs = signal<number | null>(DEFAULT_SQL_STMT_TIMEOUT_MS);
@@ -61,6 +71,8 @@ export function ConnectionEditorDialog(props: {
   const headersText = signal("");
   const allowedMethodsText = signal("");
   const includeText = signal("");
+  const chunkMaxChars = signal<number | null>(DEFAULT_KNOWLEDGE_CHUNK_MAX_CHARS);
+  const chunkOverlapChars = signal<number | null>(DEFAULT_KNOWLEDGE_CHUNK_OVERLAP_CHARS);
 
   const savedOriginalName = signal<string | undefined>(undefined);
   const adhoc = signal<SqlAdhocConfig>({ enabled: false, tables: {} });
@@ -92,6 +104,9 @@ export function ConnectionEditorDialog(props: {
       sqlDriver.set(init.driver ?? "sqlite");
       sqlUrl.set(init.url ?? "");
       filesRoot.set(init.root ?? "");
+      knowledgeSources.set(knowledgeSourcesToDrafts(init.sources));
+      ingestDir.set(init.ingest_dir ?? "");
+      embeddingModel.set(init.embedding_model ?? null);
       timeoutMs.set(init.timeout_ms ?? DEFAULT_CONN_TIMEOUT_MS);
       statementTimeoutMs.set(init.statement_timeout_ms ?? DEFAULT_SQL_STMT_TIMEOUT_MS);
       maxRows.set(init.max_rows ?? DEFAULT_SQL_MAX_ROWS);
@@ -100,6 +115,8 @@ export function ConnectionEditorDialog(props: {
       headersText.set(formatConnectionHeaders(init.headers));
       allowedMethodsText.set((init.allowed_methods ?? []).join(", "));
       includeText.set((init.include ?? []).join("\n"));
+      chunkMaxChars.set(init.chunk?.max_chars ?? DEFAULT_KNOWLEDGE_CHUNK_MAX_CHARS);
+      chunkOverlapChars.set(init.chunk?.overlap_chars ?? DEFAULT_KNOWLEDGE_CHUNK_OVERLAP_CHARS);
       adhoc.set(cloneSqlAdhocConfig(init.adhoc));
     } else {
       savedOriginalName.set(undefined);
@@ -112,6 +129,9 @@ export function ConnectionEditorDialog(props: {
       sqlDriver.set("sqlite");
       sqlUrl.set("");
       filesRoot.set("");
+      knowledgeSources.set([{ path: "./knowledge", includeText: "**/*.md" }]);
+      ingestDir.set("");
+      embeddingModel.set(null);
       timeoutMs.set(DEFAULT_CONN_TIMEOUT_MS);
       statementTimeoutMs.set(DEFAULT_SQL_STMT_TIMEOUT_MS);
       maxRows.set(DEFAULT_SQL_MAX_ROWS);
@@ -120,6 +140,8 @@ export function ConnectionEditorDialog(props: {
       headersText.set("");
       allowedMethodsText.set("");
       includeText.set("");
+      chunkMaxChars.set(DEFAULT_KNOWLEDGE_CHUNK_MAX_CHARS);
+      chunkOverlapChars.set(DEFAULT_KNOWLEDGE_CHUNK_OVERLAP_CHARS);
       adhoc.set({ enabled: false, tables: {} });
     }
   });
@@ -144,6 +166,11 @@ export function ConnectionEditorDialog(props: {
       allowedMethodsText: allowedMethodsText(),
       includeText: includeText(),
       adhoc: kind() === "sql" ? adhoc() : undefined,
+      knowledgeSources: knowledgeSources(),
+      ingestDir: ingestDir(),
+      embeddingModel: embeddingModel(),
+      chunkMaxChars: chunkMaxChars(),
+      chunkOverlapChars: chunkOverlapChars(),
     });
 
   const handleSave = async () => {
@@ -196,64 +223,28 @@ export function ConnectionEditorDialog(props: {
     if (introspecting() || saving() || testing()) return;
     errorMsg.set(null);
     introspectError.set(null);
-    const trimmedName = name().trim();
-    const trimmedUrl = sqlUrl().trim();
-    if (!trimmedName || !/^[a-z][a-z0-9_]{0,47}$/.test(trimmedName)) {
-      introspectError.set(
-        L(
-          "Enter a valid connection name before fetching schema.",
-          "拉取库表结构前请先输入有效的连接名称。",
-        ),
-      );
-      return;
-    }
-    if (!trimmedUrl) {
-      introspectError.set(
-        L(
-          "Enter a Database URL / Path before fetching schema.",
-          "拉取库表结构前请先填写数据库地址或路径。",
-        ),
-      );
-      return;
-    }
     introspecting.set(true);
     try {
       const init = props.initial;
-      const needsUpsert =
-        !savedOriginalName() ||
-        savedOriginalName() !== trimmedName ||
-        init?.kind !== "sql" ||
-        (init?.driver ?? "sqlite") !== sqlDriver() ||
-        (init?.url ?? "") !== trimmedUrl;
-      if (needsUpsert) {
-        const { payload, error } = validateConnectionDraft({
-          kind: "sql",
-          name: trimmedName,
-          description: description(),
-          access: access(),
-          requireApprovalWrites: requireApprovalWrites(),
-          baseUrl: "",
-          sqlDriver: sqlDriver(),
-          sqlUrl: trimmedUrl,
-          filesRoot: "",
-          timeoutMs: timeoutMs(),
-          statementTimeoutMs: statementTimeoutMs(),
-          maxRows: maxRows(),
-          maxResponseBytes: maxResponseBytes(),
-          maxFileBytes: maxFileBytes(),
-          headersText: "",
-          allowedMethodsText: "",
-          includeText: "",
-          adhoc: init?.adhoc ?? undefined,
-        });
-        if (!payload) {
-          introspectError.set(error ?? L("Fix SQL connection fields before introspecting.", "请先修正 SQL 连接字段。"));
-          return;
-        }
-        await upsertConnection(payload, savedOriginalName());
-        savedOriginalName.set(payload.name);
-      }
-      const res = await introspectWorkspaceConnection(trimmedName);
+      const res = await runSqlSchemaIntrospection({
+        name: name(),
+        description: description(),
+        access: access(),
+        requireApprovalWrites: requireApprovalWrites(),
+        sqlDriver: sqlDriver(),
+        sqlUrl: sqlUrl(),
+        timeoutMs: timeoutMs(),
+        statementTimeoutMs: statementTimeoutMs(),
+        maxRows: maxRows(),
+        maxResponseBytes: maxResponseBytes(),
+        maxFileBytes: maxFileBytes(),
+        savedOriginalName: savedOriginalName(),
+        initialKind: init?.kind,
+        initialDriver: init?.driver,
+        initialUrl: init?.url,
+        initialAdhoc: init?.adhoc ?? undefined,
+        onSavedName: (savedName) => savedOriginalName.set(savedName),
+      });
       introspectedTables.set(res.tables ?? []);
       introspectDialect.set(res.dialect ?? null);
     } catch (err) {
@@ -274,6 +265,8 @@ export function ConnectionEditorDialog(props: {
       headersText: headersText(),
       allowedMethodsText: allowedMethodsText(),
       includeText: includeText(),
+      chunkMaxChars: chunkMaxChars(),
+      chunkOverlapChars: chunkOverlapChars(),
     });
 
   return (
@@ -287,30 +280,23 @@ export function ConnectionEditorDialog(props: {
           : L("New Connection", "新建连接")
       }
       description={L(
-        "Declare an HTTP, SQL, or Files connection in config/connections.yaml for workflows and TS tools.",
-        "在 config/connections.yaml 中声明 HTTP、SQL 或文件连接，供工作流与 TypeScript 工具调用。",
+        "Declare an HTTP, SQL, Files, or Knowledge Base connection in config/connections.yaml for workflows and TS tools.",
+        "在 config/connections.yaml 中声明 HTTP、SQL、文件或知识库连接，供工作流与 TypeScript 工具调用。",
       )}
       onOpenChange={(open) => props.onOpenChange(open)}
     >
       <View style={{ gap: 14 }}>
-        <View style={{ gap: 6 }}>
-          <Segmented
-            size="small"
-            value={kind() === "knowledge" ? "http" : kind()}
-            options={[
-              { value: "http", label: "HTTP", testID: "conn-kind-http" },
-              { value: "sql", label: "SQL", testID: "conn-kind-sql" },
-              { value: "files", label: L("Files", "文件"), testID: "conn-kind-files" },
-            ]}
-            onChange={(v) => kind.set(v as ConnectionKind)}
-          />
-          <Text style={{ fontSize: 11.5, color: colors.faint }}>
-            {L(
-              "Knowledge base (`knowledge`) connections are coming in Phase 7.",
-              "知识库连接（knowledge）将在第 7 阶段提供支持。",
-            )}
-          </Text>
-        </View>
+        <Segmented
+          size="small"
+          value={kind()}
+          options={[
+            { value: "http", label: "HTTP", testID: "conn-kind-http" },
+            { value: "sql", label: "SQL", testID: "conn-kind-sql" },
+            { value: "files", label: L("Files", "文件"), testID: "conn-kind-files" },
+            { value: "knowledge", label: L("Knowledge", "知识库"), testID: "conn-kind-knowledge" },
+          ]}
+          onChange={(v) => kind.set(v as ConnectionKind)}
+        />
 
         <Scroll style={{ maxHeight: 470 }}>
           <View style={{ gap: 12, paddingRight: 4 }}>
@@ -374,6 +360,9 @@ export function ConnectionEditorDialog(props: {
               introspectDialect={introspectDialect()}
               introspecting={introspecting()}
               introspectError={introspectError()}
+              knowledgeSources={knowledgeSources()}
+              ingestDir={ingestDir()}
+              embeddingModel={embeddingModel()}
               onBaseUrlChange={(v) => baseUrl.set(v)}
               onSqlDriverChange={(v) => sqlDriver.set(v)}
               onSqlUrlChange={(v) => sqlUrl.set(v)}
@@ -381,6 +370,9 @@ export function ConnectionEditorDialog(props: {
               onRequireApprovalWritesChange={(v) => requireApprovalWrites.set(v)}
               onAdhocChange={(next) => adhoc.set(next)}
               onIntrospect={handleIntrospect}
+              onKnowledgeSourcesChange={(next) => knowledgeSources.set(next)}
+              onIngestDirChange={(v) => ingestDir.set(v)}
+              onEmbeddingModelChange={(v) => embeddingModel.set(v)}
             />
 
             {/* Advanced Tier */}
@@ -399,6 +391,8 @@ export function ConnectionEditorDialog(props: {
                 headersText={headersText()}
                 allowedMethodsText={allowedMethodsText()}
                 includeText={includeText()}
+                chunkMaxChars={chunkMaxChars()}
+                chunkOverlapChars={chunkOverlapChars()}
                 onTimeoutMsChange={(v) => timeoutMs.set(v)}
                 onStatementTimeoutMsChange={(v) => statementTimeoutMs.set(v)}
                 onMaxRowsChange={(v) => maxRows.set(v)}
@@ -407,6 +401,8 @@ export function ConnectionEditorDialog(props: {
                 onHeadersTextChange={(v) => headersText.set(v)}
                 onAllowedMethodsTextChange={(v) => allowedMethodsText.set(v)}
                 onIncludeTextChange={(v) => includeText.set(v)}
+                onChunkMaxCharsChange={(v) => chunkMaxChars.set(v)}
+                onChunkOverlapCharsChange={(v) => chunkOverlapChars.set(v)}
               />
             </AdvancedSection>
 

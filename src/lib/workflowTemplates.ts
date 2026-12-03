@@ -1,10 +1,12 @@
 import type { StepDefinition, UnifiedToolInfo } from "../store/types";
+import { buildDataQaWorkflowTemplate, type DataQaSqlSelection } from "./dataQaTemplate";
 
 export type WorkflowTemplateId =
   | "simple"
   | "tool_pipeline"
   | "decision_loop"
-  | "composable_loop_router";
+  | "composable_loop_router"
+  | "data_qa_assistant";
 
 export interface BuiltinTemplateDescriptor {
   id: WorkflowTemplateId;
@@ -48,6 +50,14 @@ export const BUILTIN_WORKFLOW_TEMPLATES: readonly BuiltinTemplateDescriptor[] = 
     summaryZh: "意图分流 + Evidence Log + Workflow State + Loop Budget 兜底收口。",
     stepCount: 5,
   },
+  {
+    id: "data_qa_assistant",
+    titleEn: "Data Q&A assistant",
+    titleZh: "数据答疑助手",
+    summaryEn: "Pick SQL tables and/or Knowledge Bases to generate a cited Q&A workflow with empty-result fallback.",
+    summaryZh: "引导勾选 SQL 数据表与知识库，生成带引用校验、参与者控制与空结果分支的答疑工作流。",
+    stepCount: 4,
+  },
 ];
 
 function requiredArgNames(tool: UnifiedToolInfo): string[] {
@@ -78,8 +88,23 @@ export function buildWorkflowTemplate(opts: {
   template: WorkflowTemplateId;
   defaultModel: string;
   firstTool?: UnifiedToolInfo | null;
+  dataQa?: {
+    sqlSelections: DataQaSqlSelection[];
+    knowledgeConnections: string[];
+    actorGroups?: string[];
+  };
 }): string {
   const model = opts.defaultModel || "mock-smart";
+
+  if (opts.template === "data_qa_assistant") {
+    return buildDataQaWorkflowTemplate({
+      name: opts.name,
+      defaultModel: model,
+      sqlSelections: opts.dataQa?.sqlSelections ?? [],
+      knowledgeConnections: opts.dataQa?.knowledgeConnections ?? [],
+      actorGroups: opts.dataQa?.actorGroups,
+    });
+  }
 
   if (opts.template === "simple") {
     return [

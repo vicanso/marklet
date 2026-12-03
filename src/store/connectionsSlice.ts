@@ -9,19 +9,52 @@ import type {
   ConnectionsOverviewResponse,
   ConnectionTestResult,
   GeneratedTypesResult,
+  KnowledgeDeleteResult,
+  KnowledgeIndexStatus,
+  KnowledgeSearchResult,
+  KnowledgeUpsertInput,
+  KnowledgeUpsertResult,
   SqlIntrospectResponse,
   WeekStart,
   WorkspaceTimeConfig,
 } from "./types";
 import { refreshActiveWorkflowDiagnostics, refreshWorkflows } from "./workflowsAndTestsSlice";
 
-function applyConnectionsOverview(res: ConnectionsOverviewResponse) {
+function knowledgeStatusKey(workspaceId: string, connectionName: string): string {
+  return `${workspaceId}:${connectionName}`;
+}
+
+function setKnowledgeStatusCache(
+  workspaceId: string,
+  connectionName: string,
+  status: KnowledgeIndexStatus,
+) {
+  const key = knowledgeStatusKey(workspaceId, connectionName);
+  storeSignals.knowledgeIndexStatuses.update((prev) => ({
+    ...prev,
+    [key]: status,
+  }));
+}
+
+async function refreshAllKnowledgeStatuses(
+  connections: ConnectionConfig[],
+  workspaceId: string,
+) {
+  const kbConns = connections.filter((c) => c.kind === "knowledge");
+  if (kbConns.length === 0) return;
+  await Promise.allSettled(
+    kbConns.map((c) => fetchKnowledgeIndexStatus(c.name, workspaceId)),
+  );
+}
+
+function applyConnectionsOverview(res: ConnectionsOverviewResponse, workspaceId: string) {
   storeSignals.connections.set(res.connections ?? []);
   storeSignals.connectionDiagnostics.set(res.diagnostics ?? []);
   storeSignals.connectionFiles.set(
     res.files && res.files.length > 0 ? res.files : ["config/connections.yaml"],
   );
   storeSignals.connectionsYamlDraft.set(res.raw_yaml ?? "");
+  void refreshAllKnowledgeStatuses(res.connections ?? [], workspaceId);
 }
 
 async function afterConnectionMutation(workspaceId: string) {
@@ -38,7 +71,7 @@ export async function refreshConnections(workspaceId: string = getActiveWorkspac
     "GET",
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connections`,
   );
-  applyConnectionsOverview(res);
+  applyConnectionsOverview(res, workspaceId);
 }
 
 export async function saveConnectionsYaml(
@@ -50,7 +83,7 @@ export async function saveConnectionsYaml(
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connections`,
     { raw_yaml: rawYaml },
   );
-  applyConnectionsOverview(res);
+  applyConnectionsOverview(res, workspaceId);
   await afterConnectionMutation(workspaceId);
   pushToast({
     title: L("Saved connections.yaml", "已保存 connections.yaml"),
@@ -68,7 +101,7 @@ export async function upsertConnection(
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connections/item`,
     { original_name: originalName || undefined, connection },
   );
-  applyConnectionsOverview(res);
+  applyConnectionsOverview(res, workspaceId);
   await afterConnectionMutation(workspaceId);
   pushToast({
     title: originalName
@@ -86,7 +119,7 @@ export async function deleteConnection(
     "DELETE",
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connections/item/${encodeURIComponent(connectionName)}`,
   );
-  applyConnectionsOverview(res);
+  applyConnectionsOverview(res, workspaceId);
   await afterConnectionMutation(workspaceId);
   pushToast({
     title: L(`Removed connection ${connectionName}`, `已删除连接 ${connectionName}`),
@@ -117,6 +150,88 @@ export async function introspectWorkspaceConnection(
     "POST",
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connections/${encodeURIComponent(connectionName)}/introspect`,
   );
+}
+
+export async function fetchKnowledgeIndexStatus(
+  connectionName: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<KnowledgeIndexStatus> {
+  const status = await apiJson<KnowledgeIndexStatus>(
+    "GET",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connections/${encodeURIComponent(connectionName)}/index-status`,
+  );
+  setKnowledgeStatusCache(workspaceId, connectionName, status);
+  return status;
+}
+
+export async function reindexKnowledgeConnection(
+  connectionName: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<KnowledgeIndexStatus> {
+  const status = await apiJson<KnowledgeIndexStatus>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connections/${encodeURIComponent(connectionName)}/reindex`,
+  );
+  setKnowledgeStatusCache(workspaceId, connectionName, status);
+  pushToast({
+    title: L(`Reindexed ${connectionName}`, `已重建 ${connectionName} 索引`),
+    description: L(
+      `${status.doc_count} docs · ${status.chunk_count} chunks`,
+      `${status.doc_count} 篇文档 · ${status.chunk_count} 个分块`,
+    ),
+    tone: status.failures.length > 0 ? "warning" : "success",
+  });
+  return status;
+}
+
+export async function searchKnowledgePreview(
+  connectionName: string,
+  params: { query: string; top_k?: number; path_prefix?: string },
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<KnowledgeSearchResult> {
+  return apiJson<KnowledgeSearchResult>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connections/${encodeURIComponent(connectionName)}/search-preview`,
+    params,
+  );
+}
+
+export async function upsertKnowledgeDocument(
+  connectionName: string,
+  doc: KnowledgeUpsertInput,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<KnowledgeUpsertResult> {
+  const res = await apiJson<KnowledgeUpsertResult>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connections/${encodeURIComponent(connectionName)}/documents`,
+    doc,
+  );
+  void fetchKnowledgeIndexStatus(connectionName, workspaceId).catch(() => {});
+  pushToast({
+    title: L(`Saved document ${res.doc_id}`, `已写入文档 ${res.doc_id}`),
+    description: L(`${res.chunks_indexed} chunk(s) indexed`, `已索引 ${res.chunks_indexed} 个分块`),
+    tone: "success",
+  });
+  return res;
+}
+
+export async function deleteKnowledgeDocument(
+  connectionName: string,
+  docId: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<KnowledgeDeleteResult> {
+  const res = await apiJson<KnowledgeDeleteResult>(
+    "DELETE",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connections/${encodeURIComponent(connectionName)}/documents/${encodeURIComponent(docId)}`,
+  );
+  void fetchKnowledgeIndexStatus(connectionName, workspaceId).catch(() => {});
+  pushToast({
+    title: res.deleted
+      ? L(`Deleted document ${docId}`, `已删除文档 ${docId}`)
+      : L(`Document ${docId} not found`, `未找到文档 ${docId}`),
+    tone: "info",
+  });
+  return res;
 }
 
 function applyActorsOverview(res: ActorsOverviewResponse) {

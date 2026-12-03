@@ -1,5 +1,6 @@
-import { Text, View } from "nsh";
+import { signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
+import { getKnowledgeIndexStatusFor } from "../../store/appStore";
 import type {
   ConnectionConfig,
   ConnectionConfigDiagnostic,
@@ -20,6 +21,7 @@ import {
   tints,
 } from "../../ui";
 import { formatConnectionKindLabel } from "../../components/tool-editor/connectionHelpers";
+import { KnowledgeConnectionPanel } from "../../components/tool-editor/KnowledgeConnectionPanel";
 
 export function ConnectionsListView(props: {
   connections: ConnectionConfig[];
@@ -31,11 +33,17 @@ export function ConnectionsListView(props: {
   onDeleteConnection: (name: string) => void;
   onTestConnection: (name: string) => void;
 }) {
+  const collapsedKb = signal<Record<string, boolean>>({});
+
   const connectionSummary = (conn: ConnectionConfig) => {
     if (conn.description?.trim()) return conn.description.trim();
     if (conn.kind === "http") return conn.base_url ?? "";
     if (conn.kind === "sql") return `${conn.driver ?? "sql"} · ${conn.url ?? ""}`;
     if (conn.kind === "files") return conn.root ?? "";
+    if (conn.kind === "knowledge") {
+      const paths = (conn.sources ?? []).map((s) => s.path).filter(Boolean).join(", ");
+      return conn.embedding_model ? `${paths} · ${conn.embedding_model}` : paths;
+    }
     return "";
   };
 
@@ -72,8 +80,8 @@ export function ConnectionsListView(props: {
         testID="connections-list-group"
         title={L("Connections", "外部连接")}
         hint={L(
-          "Declared HTTP APIs, SQL databases, and workspace file roots in config/connections.yaml.",
-          "在 config/connections.yaml 中声明的 HTTP API、SQL 数据库与工作区文件目录连接。",
+          "Declared HTTP APIs, SQL databases, file roots, and Knowledge Bases in config/connections.yaml.",
+          "在 config/connections.yaml 中声明的 HTTP API、SQL 数据库、文件目录与知识库连接。",
         )}
       >
         <>
@@ -85,8 +93,8 @@ export function ConnectionsListView(props: {
               >
                 <Text style={{ fontSize: 13.5, color: colors.faint, flex: 1 }}>
                   {L(
-                    "No connections configured yet. Add an HTTP API, SQL database, or Files directory.",
-                    "暂未配置任何外部连接，可新建 HTTP API、SQL 数据库或文件目录连接。",
+                    "No connections configured yet. Add an HTTP API, SQL database, Files directory, or Knowledge Base.",
+                    "暂未配置任何外部连接，可新建 HTTP API、SQL 数据库、文件目录或知识库连接。",
                   )}
                 </Text>
                 <Button
@@ -104,6 +112,16 @@ export function ConnectionsListView(props: {
           <Each of={props.connections} key={(c) => c.name}>
             {(conn, idx) => {
               const latestTest = () => props.testResults[conn().name];
+              const kbStatus = () => getKnowledgeIndexStatusFor(conn().name);
+              const kbExpanded = () =>
+                conn().kind === "knowledge" && collapsedKb()[conn().name] !== true;
+              const toggleKbInspector = () => {
+                const name = conn().name;
+                collapsedKb.update((prev) => ({
+                  ...prev,
+                  [name]: prev[name] !== true,
+                }));
+              };
               return (
                 <SettingsItem first={idx() === 0}>
                   <View style={{ gap: 6 }}>
@@ -132,6 +150,16 @@ export function ConnectionsListView(props: {
                           <If when={conn().kind === "sql" && Boolean(conn().adhoc?.enabled)}>
                             <Badge size="sm" variant="accent" label={L("Ad-hoc SQL", "临时 SQL")} />
                           </If>
+                          <If when={conn().kind === "knowledge" && Boolean(kbStatus())}>
+                            <Badge
+                              size="sm"
+                              variant="accent"
+                              label={L(
+                                `${kbStatus()!.doc_count} docs · ${kbStatus()!.chunk_count} chunks`,
+                                `${kbStatus()!.doc_count} 文档 · ${kbStatus()!.chunk_count} 分块`,
+                              )}
+                            />
+                          </If>
                         </View>
                         <If when={Boolean(connectionSummary(conn()))}>
                           <Text style={{ fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>
@@ -141,6 +169,17 @@ export function ConnectionsListView(props: {
                       </View>
 
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                        <If when={conn().kind === "knowledge"}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            icon="search"
+                            label={kbExpanded() ? L("Hide KB", "收起知识库") : L("Inspect KB", "查看知识库")}
+                            expanded={kbExpanded()}
+                            testID={`kb-inspect-toggle-${conn().name}`}
+                            onPress={toggleKbInspector}
+                          />
+                        </If>
                         <Button
                           size="sm"
                           variant="outline"
@@ -166,6 +205,14 @@ export function ConnectionsListView(props: {
                         />
                       </View>
                     </View>
+
+                    <If when={kbExpanded()}>
+                      <KnowledgeConnectionPanel
+                        connection={conn()}
+                        status={kbStatus()}
+                        testIdPrefix={`kb-${conn().name}`}
+                      />
+                    </If>
 
                     <If when={Boolean(latestTest())}>
                       <View

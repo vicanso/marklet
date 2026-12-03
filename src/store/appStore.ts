@@ -73,6 +73,8 @@ export {
   getDaemonMode,
   getDaemonUrl,
   getDefaultModel,
+  getKnowledgeIndexStatuses,
+  getKnowledgeIndexStatusFor,
   getLastTestRunSummary,
   getManagedServices,
   getMarkletEnvDts,
@@ -145,18 +147,23 @@ export {
 } from "./state";
 export {
   deleteConnection,
+  deleteKnowledgeDocument,
+  fetchKnowledgeIndexStatus,
   fetchMarkletEnvDts,
   generateWorkspaceTypes,
   introspectWorkspaceConnection,
   refreshActors,
   refreshConnections,
   refreshWorkspaceConfig,
+  reindexKnowledgeConnection,
   saveActorsGroups,
   saveActorsYaml,
   saveConnectionsYaml,
   saveWorkspaceConfig,
+  searchKnowledgePreview,
   testWorkspaceConnection,
   upsertConnection,
+  upsertKnowledgeDocument,
 } from "./connectionsSlice";
 export {
   cancelRun,

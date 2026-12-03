@@ -8,6 +8,8 @@ import type {
   ConnectionKind,
   IntrospectedColumn,
   IntrospectedTable,
+  KnowledgeChunkConfig,
+  KnowledgeSourceConfig,
   SqlAdhocConfig,
   SqlDriver,
 } from "../../store/types";
@@ -17,6 +19,40 @@ export const DEFAULT_SQL_STMT_TIMEOUT_MS = 10000;
 export const DEFAULT_SQL_MAX_ROWS = 200;
 export const DEFAULT_HTTP_MAX_RESPONSE_BYTES = 2097152;
 export const DEFAULT_FILES_MAX_BYTES = 20971520;
+export const DEFAULT_KNOWLEDGE_CHUNK_MAX_CHARS = 1200;
+export const DEFAULT_KNOWLEDGE_CHUNK_OVERLAP_CHARS = 150;
+
+export interface KnowledgeSourceDraft {
+  path: string;
+  includeText: string;
+}
+
+export function knowledgeSourcesToDrafts(
+  sources?: KnowledgeSourceConfig[],
+): KnowledgeSourceDraft[] {
+  if (!Array.isArray(sources) || sources.length === 0) {
+    return [{ path: "./knowledge", includeText: "**/*.md, **/*.markdown, **/*.txt, **/*.pdf" }];
+  }
+  return sources.map((s) => ({
+    path: s.path ?? "",
+    includeText: (s.include ?? []).join(", "),
+  }));
+}
+
+export function parseKnowledgeSourcesDraft(
+  drafts: KnowledgeSourceDraft[],
+): KnowledgeSourceConfig[] {
+  return drafts
+    .map((d) => {
+      const path = d.path.trim();
+      const include = parseListInput(d.includeText);
+      return {
+        path,
+        ...(include.length > 0 ? { include } : {}),
+      };
+    })
+    .filter((s) => s.path.length > 0);
+}
 
 export function parseListInput(text: string): string[] {
   const seen = new Set<string>();
@@ -47,6 +83,8 @@ export function countConnectionAdvancedConfig(opts: {
   headersText: string;
   allowedMethodsText: string;
   includeText: string;
+  chunkMaxChars?: number | null;
+  chunkOverlapChars?: number | null;
 }): number {
   let count = 0;
   if (opts.timeoutMs !== null && opts.timeoutMs !== DEFAULT_CONN_TIMEOUT_MS) {
@@ -78,6 +116,22 @@ export function countConnectionAdvancedConfig(opts: {
       count += 1;
     }
     if (opts.includeText.trim()) count += 1;
+  }
+  if (opts.kind === "knowledge") {
+    if (
+      opts.chunkMaxChars !== undefined &&
+      opts.chunkMaxChars !== null &&
+      opts.chunkMaxChars !== DEFAULT_KNOWLEDGE_CHUNK_MAX_CHARS
+    ) {
+      count += 1;
+    }
+    if (
+      opts.chunkOverlapChars !== undefined &&
+      opts.chunkOverlapChars !== null &&
+      opts.chunkOverlapChars !== DEFAULT_KNOWLEDGE_CHUNK_OVERLAP_CHARS
+    ) {
+      count += 1;
+    }
   }
   return count;
 }
@@ -238,6 +292,11 @@ export function validateConnectionDraft(draft: {
   allowedMethodsText: string;
   includeText: string;
   adhoc?: SqlAdhocConfig | null;
+  knowledgeSources?: KnowledgeSourceDraft[];
+  ingestDir?: string;
+  embeddingModel?: string | null;
+  chunkMaxChars?: number | null;
+  chunkOverlapChars?: number | null;
 }): { payload?: ConnectionConfig; error?: string } {
   const trimmedName = draft.name.trim();
   if (!trimmedName) {
@@ -261,6 +320,45 @@ export function validateConnectionDraft(draft: {
   }
   if (draft.kind === "files" && !draft.filesRoot.trim()) {
     return { error: L("Root directory is required for Files connections.", "文件连接必须填写根目录路径。") };
+  }
+  const kbSources =
+    draft.kind === "knowledge" ? parseKnowledgeSourcesDraft(draft.knowledgeSources ?? []) : [];
+  let kbChunk: KnowledgeChunkConfig | undefined;
+  if (draft.kind === "knowledge") {
+    if (kbSources.length === 0) {
+      return {
+        error: L(
+          "At least one source directory is required for Knowledge Base connections.",
+          "知识库连接必须至少配置一个文档源目录。",
+        ),
+      };
+    }
+    const maxChars = Math.round(draft.chunkMaxChars ?? DEFAULT_KNOWLEDGE_CHUNK_MAX_CHARS);
+    const overlapChars = Math.round(
+      draft.chunkOverlapChars ?? DEFAULT_KNOWLEDGE_CHUNK_OVERLAP_CHARS,
+    );
+    if (!Number.isFinite(maxChars) || maxChars < 200 || maxChars > 8000) {
+      return {
+        error: L(
+          "Chunk max_chars must be between 200 and 8000.",
+          "分块大小 max_chars 必须在 200 到 8000 之间。",
+        ),
+      };
+    }
+    if (!Number.isFinite(overlapChars) || overlapChars < 0 || overlapChars >= maxChars) {
+      return {
+        error: L(
+          "Chunk overlap_chars must be >= 0 and less than max_chars.",
+          "分块重叠字数 overlap_chars 必须小于 max_chars 且不能为负数。",
+        ),
+      };
+    }
+    if (
+      maxChars !== DEFAULT_KNOWLEDGE_CHUNK_MAX_CHARS ||
+      overlapChars !== DEFAULT_KNOWLEDGE_CHUNK_OVERLAP_CHARS
+    ) {
+      kbChunk = { max_chars: maxChars, overlap_chars: overlapChars };
+    }
   }
   if (draft.kind === "sql" && draft.adhoc?.enabled) {
     if (draft.access !== "read") {
@@ -336,6 +434,17 @@ export function validateConnectionDraft(draft: {
             draft.maxFileBytes !== null && draft.maxFileBytes > 0
               ? Math.round(draft.maxFileBytes)
               : undefined,
+        }
+      : {}),
+    ...(draft.kind === "knowledge"
+      ? {
+          sources: kbSources,
+          ingest_dir: draft.ingestDir?.trim() ? draft.ingestDir.trim() : undefined,
+          embedding_model:
+            draft.embeddingModel && draft.embeddingModel.trim() && draft.embeddingModel !== "__none__"
+              ? draft.embeddingModel.trim()
+              : undefined,
+          ...(kbChunk ? { chunk: kbChunk } : {}),
         }
       : {}),
   };

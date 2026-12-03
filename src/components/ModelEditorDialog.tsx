@@ -2,7 +2,14 @@ import { effect, Scroll, signal, Text, View } from "nsh";
 import { deriveSecretVarName, extractSecretVarName, formatSecretSource, mL } from "../lib/modelI18n";
 import { formatKeyValueLines, parseKeyValueLines } from "../lib/shellSplit";
 import { getModels, getSecrets, saveSecret, upsertModel } from "../store/appStore";
-import type { ModelConfig, ModelPricing, ModelProviderKind, PricingCurrency, SecretInfo } from "../store/types";
+import type {
+  ModelConfig,
+  ModelKind,
+  ModelPricing,
+  ModelProviderKind,
+  PricingCurrency,
+  SecretInfo,
+} from "../store/types";
 import {
   alpha,
   Badge,
@@ -171,6 +178,7 @@ export function ModelEditorDialog(props: {
 }) {
   const activePreset = signal<string | null>(null);
   const name = signal("");
+  const kind = signal<ModelKind>("chat");
   const provider = signal<"openai_compatible" | "openai_responses" | "anthropic" | "gemini" | "mock">(
     "openai_compatible",
   );
@@ -200,6 +208,7 @@ export function ModelEditorDialog(props: {
     if (init) {
       activePreset.set(null);
       name.set(init.name);
+      kind.set(init.kind === "embedding" ? "embedding" : "chat");
       provider.set(normalizeProvider(init.provider));
       baseUrl.set(init.base_url ?? "");
       modelId.set(init.model_id ?? "");
@@ -232,6 +241,7 @@ export function ModelEditorDialog(props: {
       activePreset.set("openai");
       const existing = new Set(getModels().map((m) => m.name));
       name.set(pickAvailableModelName("gpt-4o-mini", existing));
+      kind.set("chat");
       provider.set("openai_compatible");
       baseUrl.set("https://api.openai.com/v1");
       modelId.set("gpt-4o-mini");
@@ -389,12 +399,13 @@ export function ModelEditorDialog(props: {
 
     const payload: ModelConfig = {
       name: trimmedName,
+      kind: kind(),
       provider: curProvider,
       base_url: isRemote && trimmedBaseUrl ? trimmedBaseUrl : null,
       api_key: isRemote && nextApiKeyRef ? nextApiKeyRef : null,
       model_id: trimmedModelId,
-      structured_output: structuredOutput() ?? "auto",
-      temperature: parsedTemp,
+      structured_output: kind() === "embedding" ? "auto" : (structuredOutput() ?? "auto"),
+      temperature: kind() === "embedding" ? null : parsedTemp,
       headers: Object.keys(parsedHeaders).length > 0 ? parsedHeaders : {},
       pricing: parsedPricing,
     };
@@ -460,6 +471,48 @@ export function ModelEditorDialog(props: {
                 </ToggleChipGroup>
               </View>
             </If>
+
+            {/* Model Kind (Chat vs Embedding) */}
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <View style={{ gap: 2 }}>
+                <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
+                  {mL("Model Kind", "模型类型")}
+                </Text>
+                <Text style={{ fontSize: 11.5, color: colors.faint }}>
+                  {kind() === "embedding"
+                    ? mL(
+                        "Embedding models power Knowledge Base vector search (excluded from LLM step pickers).",
+                        "向量嵌入模型仅用于知识库检索（不会出现在工作流对话模型下拉中）。",
+                      )
+                    : mL(
+                        "Chat models run workflow LLM steps.",
+                        "对话模型用于执行工作流 LLM 推理步骤。",
+                      )}
+                </Text>
+              </View>
+              <Segmented
+                size="small"
+                value={kind()}
+                options={[
+                  { value: "chat", label: mL("Chat", "对话 (chat)"), testID: "model-kind-chat" },
+                  { value: "embedding", label: mL("Embedding", "向量 (embedding)"), testID: "model-kind-embedding" },
+                ]}
+                onChange={(v) => {
+                  if (isBuiltinMock()) return;
+                  const nextKind = v as ModelKind;
+                  kind.set(nextKind);
+                  if (!props.initial && nextKind === "embedding") {
+                    if (name() === "gpt-4o-mini" || name().startsWith("gpt-4o-mini-")) {
+                      const existing = new Set(getModels().map((m) => m.name));
+                      name.set(pickAvailableModelName("embed-small", existing));
+                    }
+                    if (modelId() === "gpt-4o-mini") {
+                      modelId.set("text-embedding-3-small");
+                    }
+                  }
+                }}
+              />
+            </View>
 
             {/* Provider Kind */}
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
@@ -662,39 +715,41 @@ export function ModelEditorDialog(props: {
               </View>
             </If>
 
-            {/* Structured Output & Temperature */}
-            <View style={{ flexDirection: "row", gap: 12 }}>
-              <View style={{ flex: 1 }}>
-                <Field
-                  label={mL("Structured Output", "结构化输出模式")}
-                  description={mL("Used when steps define output_schema", "步骤声明 output_schema 时的输出策略")}
-                >
-                  <SelectField
-                    testID="model-structured-output-select"
-                    value={structuredOutput()}
-                    items={STRUCTURED_OUTPUT_OPTIONS}
-                    onChange={(val) => structuredOutput.set(val)}
-                  />
-                </Field>
+            {/* Structured Output & Temperature (chat models only) */}
+            <If when={kind() !== "embedding"}>
+              <View style={{ flexDirection: "row", gap: 12 }}>
+                <View style={{ flex: 1 }}>
+                  <Field
+                    label={mL("Structured Output", "结构化输出模式")}
+                    description={mL("Used when steps define output_schema", "步骤声明 output_schema 时的输出策略")}
+                  >
+                    <SelectField
+                      testID="model-structured-output-select"
+                      value={structuredOutput()}
+                      items={STRUCTURED_OUTPUT_OPTIONS}
+                      onChange={(val) => structuredOutput.set(val)}
+                    />
+                  </Field>
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Field
+                    label={mL("Default Temperature (optional)", "默认温度（可选）")}
+                    description={mL("0.0 – 2.0, blank for provider default", "0.0 – 2.0，留空使用提供方默认值")}
+                  >
+                    <NumberField
+                      allowEmpty
+                      testID="model-temperature-input"
+                      value={temperature()}
+                      min={0}
+                      max={2}
+                      step={0.1}
+                      placeholder={mL("Provider default", "提供方默认")}
+                      onChange={(val) => temperature.set(val)}
+                    />
+                  </Field>
+                </View>
               </View>
-              <View style={{ flex: 1 }}>
-                <Field
-                  label={mL("Default Temperature (optional)", "默认温度（可选）")}
-                  description={mL("0.0 – 2.0, blank for provider default", "0.0 – 2.0，留空使用提供方默认值")}
-                >
-                  <NumberField
-                    allowEmpty
-                    testID="model-temperature-input"
-                    value={temperature()}
-                    min={0}
-                    max={2}
-                    step={0.1}
-                    placeholder={mL("Provider default", "提供方默认")}
-                    onChange={(val) => temperature.set(val)}
-                  />
-                </Field>
-              </View>
-            </View>
+            </If>
 
             {/* Collapsible Pricing & Custom HTTP Headers */}
             <If when={isRemoteProvider()}>

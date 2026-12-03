@@ -6,6 +6,8 @@ import {
   DEFAULT_CONN_TIMEOUT_MS,
   DEFAULT_FILES_MAX_BYTES,
   DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+  DEFAULT_KNOWLEDGE_CHUNK_MAX_CHARS,
+  DEFAULT_KNOWLEDGE_CHUNK_OVERLAP_CHARS,
   DEFAULT_SQL_MAX_ROWS,
   DEFAULT_SQL_STMT_TIMEOUT_MS,
 } from "./connectionHelpers";
@@ -20,6 +22,8 @@ export function ConnectionAdvancedFields(props: {
   headersText: string;
   allowedMethodsText: string;
   includeText: string;
+  chunkMaxChars: number | null;
+  chunkOverlapChars: number | null;
   onTimeoutMsChange: (v: number | null) => void;
   onStatementTimeoutMsChange: (v: number | null) => void;
   onMaxRowsChange: (v: number | null) => void;
@@ -28,6 +32,8 @@ export function ConnectionAdvancedFields(props: {
   onHeadersTextChange: (v: string) => void;
   onAllowedMethodsTextChange: (v: string) => void;
   onIncludeTextChange: (v: string) => void;
+  onChunkMaxCharsChange: (v: number | null) => void;
+  onChunkOverlapCharsChange: (v: number | null) => void;
 }) {
   return (
     <View style={{ gap: 12 }}>
@@ -142,6 +148,41 @@ export function ConnectionAdvancedFields(props: {
             onChange={props.onIncludeTextChange}
           />
         </Field>
+      </If>
+
+      <If when={props.kind === "knowledge"}>
+        <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
+          <Field
+            label={L("Chunk max chars", "分块最大字符数")}
+            description={L("Between 200 and 8000 characters.", "取值范围为 200 至 8000 字符。")}
+          >
+            <NumberField
+              testID="conn-kb-chunk-max-chars"
+              allowEmpty
+              value={props.chunkMaxChars}
+              min={200}
+              max={8000}
+              step={100}
+              placeholder={String(DEFAULT_KNOWLEDGE_CHUNK_MAX_CHARS)}
+              onChange={props.onChunkMaxCharsChange}
+            />
+          </Field>
+          <Field
+            label={L("Chunk overlap chars", "分块重叠字符数")}
+            description={L("Overlap between adjacent chunks (< max chars).", "相邻分块的重叠字符数（需小于分块大小）。")}
+          >
+            <NumberField
+              testID="conn-kb-chunk-overlap-chars"
+              allowEmpty
+              value={props.chunkOverlapChars}
+              min={0}
+              max={7999}
+              step={50}
+              placeholder={String(DEFAULT_KNOWLEDGE_CHUNK_OVERLAP_CHARS)}
+              onChange={props.onChunkOverlapCharsChange}
+            />
+          </Field>
+        </View>
       </If>
     </View>
   );

@@ -31,3 +31,15 @@ connections:
         customers_summary:
           description: "Customer loyalty tier summary"
           columns: "*"
+
+  - name: docs
+    kind: knowledge
+    access: read
+    description: "Chinese after-sale refund SLA, shipping, and warranty FAQ documents"
+    sources:
+      - path: "./knowledge"
+        include:
+          - "**/*.md"
+    chunk:
+      max_chars: 1200
+      overlap_chars: 150
