@@ -45,7 +45,7 @@ _Avoid_: Snippet, Include file, System prompt
 ### Run memory
 
 **Run Context**:
-The isolated working memory owned by a single Workflow execution, passed explicitly into Sub-workflow Calls and updated explicitly from their results.
+The isolated working memory owned by a single Workflow execution, passed explicitly into Sub-workflow Calls and updated explicitly from their results. Distinct from a Conversation, which outlives individual runs.
 _Avoid_: Global context, Shared blackboard
 
 **Evidence Log**:
@@ -81,12 +81,52 @@ A `type: ts` tool exposing `export default async function (input, ctx)` with JSO
 _Avoid_: Inline JS hook, Arbitrary script step
 
 **Sandbox Runtime**:
-The default pure-computation `runtime: sandbox` mode for a TypeScript Tool, executing stripped TypeScript inside embedded QuickJS with `ctx.hash` / `ctx.log`, hard memory and timeout limits, and zero filesystem, network, or subprocess access.
+The default pure-computation `runtime: sandbox` mode for a TypeScript Tool, executing stripped TypeScript inside embedded QuickJS with `ctx.hash` / `ctx.log`, hard memory and timeout limits, and no direct filesystem, network, or subprocess access — all outside access goes through allowlisted fetch and declared Connections.
 _Avoid_: Node worker, Unsafe eval
 
 **Host Runtime**:
 The `runtime: host` mode for a TypeScript Tool that spawns an external native TypeScript process (`bun` first, `node >= 22.6` fallback, overridable via `MARKLET_TS_RUNTIME`) with full local APIs and explicit `env:` secret injection and output redaction.
 _Avoid_: Unrestricted shell environment, Browser bridge
+
+**Built-in Tool**:
+A tool shipped with Marklet and available in every workspace without configuration, usable by an LLM step only when listed explicitly.
+_Avoid_: Default tool, System tool, Native tool
+
+**Connection Tool**:
+A tool derived automatically from a Connection's capabilities (describe, query, search, read, and so on), usable without writing code.
+_Avoid_: Generated tool, Auto tool
+
+### Data access
+
+**Connection**:
+A workspace-declared, named, policy-bounded access point to an external system — an HTTP API, a SQL database, a local directory, or a Knowledge Base. It is the only path by which tools and sandboxed scripts reach data, and it is read-only unless declared otherwise.
+_Avoid_: Data source, Datasource, Resource, Integration
+
+**Knowledge Base**:
+A Connection over a set of documents that answers searches with ranked passages and can optionally accept document writes.
+_Avoid_: Vector store, RAG index, Corpus
+
+**Ad-hoc Query**:
+A SQL statement written by an LLM at run time against a Connection that explicitly allows it, restricted to a single read query over allowlisted tables and columns.
+_Avoid_: Text-to-SQL, Raw SQL, Free query
+
+**Source**:
+A record of one piece of data a run retrieved through a Connection or Built-in Tool — a query result, a document passage, a file, or a web page — identified within the run so that answers can cite it.
+_Avoid_: Reference, Evidence (reserved for Evidence Log), Provenance
+
+**Citation**:
+A reference from an LLM step's output to a Source retrieved in the same run, whose existence the engine verifies.
+_Avoid_: Footnote, Reference link
+
+### Identity and conversation
+
+**Actor**:
+The identity of the person or system on whose behalf a run executes, supplied by its Trigger, its caller, or the local operator, and used to restrict who may run a Workflow.
+_Avoid_: User, Caller, Requester, Principal
+
+**Conversation**:
+A bounded, expiring record of completed turns — each turn is a run's input and declared output — that links successive runs sharing one conversation key. It is owned by the layer that declared the key and appended only by the engine.
+_Avoid_: Session (the UI already uses "session" for runs), Chat history, Thread, Memory
 
 ### Starting runs
 
@@ -121,3 +161,17 @@ _Avoid_: Fixture, Snapshot, Eval
 **Mock**:
 A stand-in result for a tool, LLM step, Sub-workflow Call, or Human Input Step inside a Test Case; anything not mocked is refused unless explicitly allowed, and side-effecting tools can never run for real in a test.
 _Avoid_: Stub, Fake
+
+### Quality
+
+**Eval Suite**:
+A set of real questions with expected outcomes for one Workflow, run against real models and read-only Connections to measure answer quality rather than verify execution structure.
+_Avoid_: Test suite, Benchmark, Test Case
+
+**Feedback**:
+An Actor's rating of a run's answer, with an optional correction, used to find Knowledge Gaps and grow Eval Suites, and never changing Workflow behavior automatically.
+_Avoid_: Rating, Review, Annotation
+
+**Knowledge Gap**:
+A recurring question that runs could not answer with grounded Sources, evidenced by empty retrieval, failed Citations, or negative Feedback.
+_Avoid_: Miss, Unanswered list

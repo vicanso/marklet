@@ -18,6 +18,15 @@ flowchart LR
     P0 --> P2["Phase 2: Composition & Parallelism"]
     P2 --> P3["Phase 3: Triggers & Human Input"]
     P0 --> P4["Phase 4: Sealed Workflow Testing"]
+    P3 --> P5["Phase 5: Connections & TS Sandbox"]
+    P4 --> P5
+    P5 --> P6["Phase 6: Ad-hoc SQL & Actors"]
+    P5 --> P7["Phase 7: Knowledge Base & Citations"]
+    P6 --> P8["Phase 8: Scoped Conversation"]
+    P7 --> P8
+    P6 --> P9["Phase 9: Eval Suites & Feedback"]
+    P7 --> P9
+    P8 --> P9
 ```
 
 > **Cross-phase note**: Phase 4 (`workflows/<name>.test.yaml`) depends only on Phase 0 for core execution, except mocking **Human Input Steps** (`type: input`), which requires Phase 3. Implementers running Phase 4 before Phase 3 must implement tool/llm/workflow mocks immediately and add `input`-step mock support once `StepType::Input` lands in Phase 3.
@@ -33,6 +42,11 @@ flowchart LR
 | **Phase 2** | [phase-2-composition.md](./phase-2-composition.md) | [ADR-0005 §5](../adr/0005-workflow-output-contract.md), [ADR-0006](../adr/0006-parallel-groups-not-dag.md) | Workflows callable as tools (`workflows:`), `foreach` `concurrency`, Parallel Groups (9 invariants), `{{context.<step_id>[.last]}}`, Prompt Partials (`prompts/*.md`), split `config/tools/*.yaml` |
 | **Phase 3** | [phase-3-triggers-and-human-input.md](./phase-3-triggers-and-human-input.md) | [ADR-0007](../adr/0007-merge-scheduled-jobs-into-workflows.md), [CONTEXT.md](../../CONTEXT.md) | Event Triggers (`webhook`, `file_watch`), Approval argument editing, Human Input Step (`type: input`), Scheduled Job merge + `jobs:` auto-migration |
 | **Phase 4** | [phase-4-testing.md](./phase-4-testing.md) | [ADR-0008](../adr/0008-sealed-by-default-workflow-tests.md) | `workflows/<name>.test.yaml`, sealed-by-default Mocks, `marklet test`, `"Save as test case"` from traces, dependent tests on save |
+| **Phase 5** | [phase-5-connections-and-sandbox.md](./phase-5-connections-and-sandbox.md) | [ADR-0002](../adr/0002-typescript-tool-runtime.md), [ADR-0009](../adr/0009-connections-brokered-capability-layer.md) | `config/workspace.yaml` (`timezone`/`week_start`), `config/connections*.yaml` (`http`/`sql`/`files`), `type: sql`, **Built-in Tools**, **Connection Tools**, `Sources` (`meta.sources`), TS `ctx.conn`/`ctx.kv`/`ctx.run`/`ctx.signal`, relative `.ts` imports, Web globals, `marklet:std/*` (`jiff` time), `marklet types`, `"Tools & Connections"` UI |
+| **Phase 6** | [phase-6-data-query.md](./phase-6-data-query.md) | [ADR-0009](../adr/0009-connections-brokered-capability-layer.md), [ADR-0010](../adr/0010-conversation-scope-ownership.md) | Opt-in **Ad-hoc Query** (`<c>.describe`, `<c>.query`, 9 AST rules, `LIMIT` rewrite, invisible omitted columns), **Actor** (`config/actors.yaml`, `allowed_actors`, narrowing overrides), `steps.<id>.meta.empty`, SQL schema browser UI, `examples/data-qa-workspace` |
+| **Phase 7** | [phase-7-knowledge-and-citations.md](./phase-7-knowledge-and-citations.md) | [ADR-0009](../adr/0009-connections-brokered-capability-layer.md) | `kind: embedding` models, `knowledge` **Connections** (CJK BM25 + vector RRF, incremental sha256 index, file-backed `upsert`/`delete`), `citations: required \| optional` (`meta.citations`), `"Data Q&A assistant"` wizard, Chinese KB docs in `examples/data-qa-workspace` |
+| **Phase 8** | [phase-8-conversation.md](./phase-8-conversation.md) | [ADR-0010](../adr/0010-conversation-scope-ownership.md) | Workflow `conversation:` policy, scope ownership by key-declaring layer (webhook/`workflow` step/API/Chat), `RunStatus::Queued` FIFO queue, `conversation_turns`, `{{conversation}}`, seeded test `conversation:`, Test Runner `"Chat"` mode |
+| **Phase 9** | [phase-9-evals-and-feedback.md](./phase-9-evals-and-feedback.md) | [ADR-0011](../adr/0011-eval-suites-separate-from-tests.md) | `workflows/<name>.eval.yaml`, live read + intercepted side effects, LLM judge, 20-run regression diff, `marklet eval`, **Feedback** (`builtin.feedback` + Run UI), 30-day **Knowledge Gaps** with human-approved KB writeback |
 
 ---
 
@@ -54,14 +68,14 @@ flowchart LR
    - Visual builder & dialogs (`src/components/workflow-builder/*`, `src/components/*`)
    - Starter templates (`crates/marklet-core/src/store/starter.rs`, `src/lib/workflowTemplates.ts`, `examples/`) where applicable
 5. **Definition of Done (Every Phase)**:
-   - `make check` (`cargo check --workspace --tests`, `nsh check -v`, and `marklet check` on both `examples/starter-workspace` and `examples/composable-qa-workspace`) passes with zero errors.
+   - `make check` (`cargo check --workspace --tests`, `nsh check -v`, and `marklet check` on `examples/starter-workspace`, `examples/composable-qa-workspace`, and—from Phase 6 onward—`examples/data-qa-workspace`) passes with zero errors.
    - `make test-rust` (`cargo test`) passes.
    - `make test-ui` (`nsh test` / `App.test.tsx`) passes.
    - Every acceptance test listed in the phase's Section 10 is implemented and passing.
 
 ---
 
-## Master Decision Table (20 Decisions)
+## Master Decision Table (35 Decisions)
 
 | # | Area | Decision Summary | Linked ADR / Doc | Phase |
 | --- | --- | --- | --- | --- |
@@ -85,6 +99,21 @@ flowchart LR
 | 18 | Scheduled Job Merge | Remove **Scheduled Jobs**; represent scheduled scripts as single-`tool` Workflows with **Schedules** (`jobs:` auto-migrates); keep **Managed Services** | [ADR-0007](../adr/0007-merge-scheduled-jobs-into-workflows.md) | Phase 3 |
 | 19 | Sealed Test Cases | Declare `workflows/<name>.test.yaml` or generate from traces via `"Save as test case"`; side-effect tools never run real, read-only/LLM need opt-in | [ADR-0008](../adr/0008-sealed-by-default-workflow-tests.md) | Phase 4 |
 | 20 | Regression & Triggers | Generated cases assert structure (`path`, `branches`, `approvals`, `output_schema`); `marklet test` runs suite; workflow save runs caller tests; `marklet check` stays static | [ADR-0008](../adr/0008-sealed-by-default-workflow-tests.md) | Phase 4 |
+| 21 | Q&A / Data-Query Positioning | Keep deterministic-first orchestration while empowering constrained `llm` tool use (option C) for Q&A and data queries | [ADR-0009](../adr/0009-connections-brokered-capability-layer.md) | Global |
+| 22 | Connection Layer | Three-layer Rust-brokered capability model: workspace **Connections** (`http`/`sql`/`files`/`knowledge`) → declarative/**Connection Tools** → sandbox `ctx.conn(name)` | [ADR-0009](../adr/0009-connections-brokered-capability-layer.md) | Phase 5 |
+| 23 | Sandbox `ctx` Boundary | Expose brokered IO (`conn`, TTL-required `kv`, `fetch`) and read-only `run`/`signal`; prohibit `ctx.callTool()`, `ctx.llm()`, and direct **Workflow State** mutation | [ADR-0009](../adr/0009-connections-brokered-capability-layer.md) | Phase 5 |
+| 24 | Ad-hoc SQL Opt-In | Allow **Ad-hoc Queries** only on opt-in `read` SQL connections under 9 `sqlparser` AST rules, table/column allowlists, outer `LIMIT`, read-only tx, and `allowed_actors` | [ADR-0009](../adr/0009-connections-brokered-capability-layer.md) | Phase 6 |
+| 25 | Column Invisibility | Columns omitted from `adhoc.tables.*.columns` are completely invisible rather than masked | [ADR-0009](../adr/0009-connections-brokered-capability-layer.md) | Phase 6 |
+| 26 | Sandbox Modules & Globals | Allow workspace-relative `.ts` imports and `marklet:std/*` plus Web standard globals (`URL`, `TextEncoder`, `crypto`, `structuredClone`, bounded timers); disallow npm | [CONTEXT.md](../../CONTEXT.md) | Phase 5 |
+| 27 | `jiff` Time & Workspace Zone | Back `marklet:std/time` (Temporal-style subset) and `builtin.now` with Rust `jiff`; configure workspace `timezone` and `week_start` in `config/workspace.yaml` | [CONTEXT.md](../../CONTEXT.md) | Phase 5 |
+| 28 | Built-in & Connection Tools | Provide `builtin.*` and `<connection>.<op>` tools; keep both unexposed to `llm` steps unless explicitly listed in `tools:` | [CONTEXT.md](../../CONTEXT.md) | Phase 5 |
+| 29 | Hybrid Knowledge Base | Always run CJK-capable BM25, add cosine vector recall when `embedding_model` is set (RRF `k=60`), and back writes (`upsert`/`delete`) with Markdown files in `ingest_dir` | [CONTEXT.md](../../CONTEXT.md) | Phase 7 |
+| 30 | Sources & Citations | Record root-run sequential **Sources** (`S<n>`, `meta.sources`) starting in Phase 5; enforce `[S<n>]` **Citations** (`citations: required \| optional`) in Phase 7 | [CONTEXT.md](../../CONTEXT.md) | Phase 5 / 7 |
+| 31 | Actor & Access Control | Resolve **Actor** across triggers/calls/CLI, add `config/actors.yaml` groups and workflow `allowed_actors` (`local` exempted), with narrowing-only `workflow` step overrides | [ADR-0010](../adr/0010-conversation-scope-ownership.md) | Phase 6 |
+| 32 | Conversation Ownership | Scope **Conversation** to whichever layer declares the key (`webhook`, `workflow` step, API, Chat); append `input + declared output` on `Completed` only; serialize FIFO (`Queued`) | [ADR-0010](../adr/0010-conversation-scope-ownership.md) | Phase 8 |
+| 33 | Eval Suites | Separate live read-only **Eval Suites** (`workflows/<name>.eval.yaml`) from sealed **Test Cases**, intercepting side-effect calls without executing them | [ADR-0011](../adr/0011-eval-suites-separate-from-tests.md) | Phase 9 |
+| 34 | Feedback & Knowledge Gaps | Capture **Feedback** (`up`/`down` + `builtin.feedback`) and aggregate 30-day **Knowledge Gaps** deterministically with human-approved KB writeback and Eval capture | [CONTEXT.md](../../CONTEXT.md) | Phase 9 |
+| 35 | Tools & Connections UI | Rename `"Tools & MCP"` to `"Tools & Connections"` (4 tabs, no extra sidebar item) and surface Chat mode, SQL browser, Citation chips, Evals tab, and Overview Gaps | [DESIGN.md](../../DESIGN.md) | Phase 5–9 |
 
 ---
 
@@ -103,3 +132,14 @@ flowchart LR
 - **Resumable runs across daemon restart**: Durable checkpointing of mid-flight pending **Approval Gates** and **Human Input Steps** across process restarts is out of scope; UI displays an explicit restart warning.
 - **Automatic LLM context compaction**: Explicitly out of scope per the original design doc; authors persist durable facts via `set_state`.
 - **Full DAG scheduling (`needs:`)**: Rejected in favor of linear Markdown steps + jumps + **Parallel Groups** ([ADR-0006](../adr/0006-parallel-groups-not-dag.md)).
+- **Built-in IM Trigger adapters / IM Connection kind**: Enterprise chat platforms (WeCom, Lark, Slack) stay outside the core engine via `webhook` **Triggers** and polling fan-out **Workflows** ([ADR-0010](../adr/0010-conversation-scope-ownership.md)).
+- **Row-level SQL security**: Automatic tenant/user `WHERE` rewriting for **Ad-hoc Queries** is deferred in favor of `allowed_actors` plus strict table/column allowlists ([ADR-0009](../adr/0009-connections-brokered-capability-layer.md)).
+- **Sensitive-column masking in SQL results**: Omitted columns remain completely invisible rather than masked.
+- **`ctx.callTool()` and `ctx.llm()` inside TS tools**: Kept out of sandbox scripts so orchestration, **Approval Gates**, and **Token Budgets** remain explicit in Markdown **Workflows**.
+- **`npm` inside Sandbox Runtime**: Package dependencies stay in **Host Runtime** tools.
+- **`Host Runtime` `ctx.conn` and `ctx.kv`**: Deferred beyond Phase 5 (`Host Runtime` receives `ctx.run` and `ctx.signal` only).
+- **ClickHouse SQL driver**: Deferred; use HTTP **Connections** / `type: http` tools against ClickHouse HTTP interfaces.
+- **Migrating Schedule rules from `chrono` to `jiff`**: **Schedules** remain evaluated in local machine time via `chrono`.
+- **Chart rendering (`builtin.render_chart`) & `builtin.web_search`**: Deferred beyond `builtin.render_table` and `builtin.web_fetch`.
+- **LLM clustering of Knowledge Gaps**: **Knowledge Gaps** aggregate strictly via normalized question strings.
+- **Automatic learning from Feedback**: **Knowledge Base** writes and **Eval Suite** additions always require explicit human confirmation.
