@@ -98,11 +98,34 @@ pub struct RunContext {
     pub step_visits: BTreeMap<String, usize>,
     #[serde(default)]
     pub executed_steps: usize,
+    #[serde(default)]
+    pub run_timezone: String,
+    #[serde(default)]
+    pub run_now: String,
     #[serde(skip)]
     pub extra_scope: serde_json::Map<String, Value>,
 }
 
 impl RunContext {
+    pub fn effective_run_timezone(&self) -> String {
+        if !self.run_timezone.is_empty() {
+            return self.run_timezone.clone();
+        }
+        crate::config::workspace::system_iana_timezone()
+    }
+
+    pub fn effective_run_now(&self) -> String {
+        if !self.run_now.is_empty() {
+            return self.run_now.clone();
+        }
+        let tz = if self.run_timezone.is_empty() {
+            None
+        } else {
+            Some(self.run_timezone.as_str())
+        };
+        crate::config::workspace::capture_run_time_metadata(tz).1
+    }
+
     pub fn record_step_output(&mut self, step_id: impl Into<String>, output: StepOutputValue) {
         let id = step_id.into();
         self.steps.insert(id.clone(), output);
@@ -319,6 +342,18 @@ pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
     if let Some(rest) = trimmed.strip_prefix("input.") {
         return navigate_json(&ctx.input, rest);
     }
+    if trimmed == "run.timezone" {
+        return Some(Value::String(ctx.effective_run_timezone()));
+    }
+    if trimmed == "run.now" {
+        return Some(Value::String(ctx.effective_run_now()));
+    }
+    if trimmed == "run" {
+        return Some(serde_json::json!({
+            "timezone": ctx.effective_run_timezone(),
+            "now": ctx.effective_run_now(),
+        }));
+    }
     if trimmed == "input" {
         return Some(ctx.input.clone());
     }
@@ -417,10 +452,57 @@ pub fn value_to_display_string(val: &Value) -> String {
     }
 }
 
+fn expand_each_blocks(template: &str, ctx: &RunContext) -> Result<String, TemplateError> {
+    if !template.contains("{{#each") {
+        return Ok(template.to_string());
+    }
+    let open_re = Regex::new(r"\{\{\s*#each\s+([a-zA-Z0-9_.-]+)\s*\}\}").expect("valid regex");
+    let mut cur = template.to_string();
+    while let Some(cap) = open_re.captures(&cur) {
+        let m = cap.get(0).expect("full match");
+        let start = m.start();
+        let body_start = m.end();
+        let path = cap[1].to_string();
+        let Some(rel_close) = cur[body_start..].find("{{/each}}") else {
+            break;
+        };
+        let body_end = body_start + rel_close;
+        let close_end = body_end + "{{/each}}".len();
+        let body = &cur[body_start..body_end];
+
+        let mut rendered_items = String::new();
+        match lookup_path(&path, ctx) {
+            Some(Value::Array(items)) => {
+                for (idx, item) in items.iter().enumerate() {
+                    let mut item_ctx = ctx.clone();
+                    item_ctx.item = Some(("this".to_string(), item.clone()));
+                    item_ctx.item_index = Some(idx);
+                    if let Some(obj) = item.as_object() {
+                        for (k, v) in obj {
+                            item_ctx
+                                .extra_scope
+                                .entry(k.clone())
+                                .or_insert_with(|| v.clone());
+                        }
+                    }
+                    let chunk = body.replace("{{@index}}", &idx.to_string());
+                    rendered_items.push_str(&render_string(&chunk, &item_ctx)?);
+                }
+            }
+            Some(Value::Null) => {}
+            Some(_) => {}
+            None => return Err(TemplateError::MissingVariable(path)),
+        }
+        cur.replace_range(start..close_end, &rendered_items);
+    }
+    Ok(cur)
+}
+
 pub fn render_string(template: &str, ctx: &RunContext) -> Result<String, TemplateError> {
+    let expanded = expand_each_blocks(template, ctx)?;
     let re = Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)(\?)?\s*\}\}").expect("valid regex");
     let mut missing: Option<String> = None;
-    let out = re.replace_all(template, |caps: &regex::Captures| {
+    let out = re.replace_all(&expanded, |caps: &regex::Captures| {
         let path = &caps[1];
         let optional = caps.get(2).is_some();
         if let Some(val) = lookup_path(path, ctx) {

@@ -3261,3 +3261,189 @@ async fn preferences_api_persists_to_yaml_config_without_database() {
 
     state2.shutdown().await;
 }
+
+#[tokio::test]
+async fn daemon_connections_and_workspace_config_routes_roundtrip() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .unwrap();
+
+    // 1. Workspace time config GET/PUT + invalid timezone/week_start rejection
+    let (wc0_st, wc0_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/workspace-config", None)
+        .await
+        .unwrap();
+    assert_eq!(wc0_st, 200, "{wc0_raw}");
+    let wc0: Value = serde_json::from_str(&wc0_raw).unwrap();
+    assert_eq!(wc0["week_start"], "monday");
+    assert!(!wc0["timezone"].as_str().unwrap().is_empty());
+
+    let (wc_bad_st, wc_bad_raw) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/workspace-config",
+            Some(json!({ "timezone": "Not/A_Zone", "week_start": "friday" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wc_bad_st, 400, "{wc_bad_raw}");
+    assert!(wc_bad_raw.contains("INVALID_TIMEZONE"), "{wc_bad_raw}");
+
+    let (wc_ok_st, wc_ok_raw) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/workspace-config",
+            Some(json!({ "timezone": "America/New_York", "week_start": "sunday" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wc_ok_st, 200, "{wc_ok_raw}");
+    let wc_ok: Value = serde_json::from_str(&wc_ok_raw).unwrap();
+    assert_eq!(wc_ok["timezone"], "America/New_York");
+    assert_eq!(wc_ok["week_start"], "sunday");
+
+    // 2. Connections PUT validation rejects `builtin` collision and bad names
+    let (bad_conn_st, bad_conn_raw) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/connections",
+            Some(
+                json!({
+                    "connections": [{
+                        "name": "builtin",
+                        "kind": "http",
+                        "base_url": "https://example.com"
+                    }]
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_conn_st, 400, "{bad_conn_raw}");
+    assert!(bad_conn_raw.contains("NAMESPACE_COLLISION"), "{bad_conn_raw}");
+
+    // 3. POST /connections/item creates SQLite & HTTP connections and lists secret refs
+    let rt = state.ensure_runtime("starter").await.unwrap();
+    let db_file = std::path::Path::new(&rt.workspace.path).join("test.sqlite");
+    drop(
+        marklet_core::store::turso::TursoStore::open(&db_file)
+            .await
+            .unwrap(),
+    );
+
+    let (up1_st, up1_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/connections/item",
+            Some(
+                json!({
+                    "connection": {
+                        "name": "app_db",
+                        "kind": "sql",
+                        "driver": "sqlite",
+                        "url": "sqlite:test.sqlite"
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up1_st, 200, "{up1_raw}");
+
+    let (up2_st, up2_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/connections/item",
+            Some(
+                json!({
+                    "connection": {
+                        "name": "ext_api",
+                        "kind": "http",
+                        "base_url": "http://127.0.0.1:9",
+                        "headers": { "Authorization": "Bearer ${EXT_CONN_TOKEN}" }
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up2_st, 200, "{up2_raw}");
+
+    // GET /connections + GET /tools reflects auto-derived `ext_api.request` & `builtin.*`
+    let (get_c_st, get_c_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/connections", None)
+        .await
+        .unwrap();
+    assert_eq!(get_c_st, 200, "{get_c_raw}");
+    let get_c: Value = serde_json::from_str(&get_c_raw).unwrap();
+    assert_eq!(get_c["connections"].as_array().unwrap().len(), 2);
+
+    let (_, tools_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/tools", None)
+        .await
+        .unwrap();
+    let tools_val: Value = serde_json::from_str(&tools_raw).unwrap();
+    let tool_names: Vec<_> = tools_val["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(tool_names.contains(&"ext_api.request"), "{tool_names:?}");
+    assert!(tool_names.contains(&"builtin.now"), "{tool_names:?}");
+
+    // GET /secrets surfaces ${EXT_CONN_TOKEN} from connections.yaml
+    let (sec_st, sec_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/secrets", None)
+        .await
+        .unwrap();
+    assert_eq!(sec_st, 200, "{sec_raw}");
+    let sec_val: Value = serde_json::from_str(&sec_raw).unwrap();
+    assert!(
+        sec_val["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["key"] == "EXT_CONN_TOKEN"),
+        "{sec_raw}"
+    );
+
+    // 4. POST /connections/{name}/test
+    let (t1_st, t1_raw) = state
+        .in_process_request("POST", "/api/v1/workspaces/starter/connections/app_db/test", None)
+        .await
+        .unwrap();
+    assert_eq!(t1_st, 200, "{t1_raw}");
+    let t1_val: Value = serde_json::from_str(&t1_raw).unwrap();
+    assert_eq!(t1_val["ok"], true);
+
+    let (t_missing_st, _) = state
+        .in_process_request("POST", "/api/v1/workspaces/starter/connections/missing/test", None)
+        .await
+        .unwrap();
+    assert_eq!(t_missing_st, 404);
+
+    // 5. DELETE /connections/item/{name}
+    let (del_st, del_raw) = state
+        .in_process_request(
+            "DELETE",
+            "/api/v1/workspaces/starter/connections/item/ext_api",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_st, 200, "{del_raw}");
+    let del_val: Value = serde_json::from_str(&del_raw).unwrap();
+    assert_eq!(del_val["connections"].as_array().unwrap().len(), 1);
+
+    state.shutdown().await;
+}

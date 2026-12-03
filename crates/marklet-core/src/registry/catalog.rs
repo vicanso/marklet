@@ -1,0 +1,169 @@
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use crate::config::connections::ConnectionConfig;
+use crate::config::secrets::{SecretRedactor, SecretResolver};
+use crate::config::tools::{ToolConfig, ToolType};
+
+use super::builtins::builtin_tool_defs;
+use super::connections::{derive_connection_tools, resolve_connection_secret_str, DerivedConnectionTool};
+use super::mcp::McpDiscoveredTool;
+use super::{UnifiedToolInfo, UnifiedToolSource};
+
+#[derive(Clone)]
+pub(super) enum ToolHandler {
+    Bash(ToolConfig),
+    Http(ToolConfig),
+    Sql(ToolConfig),
+    Ts(ToolConfig),
+    ConnectionDerived(DerivedConnectionTool),
+    Builtin {
+        name: &'static str,
+        parameters: Value,
+    },
+    Mcp {
+        server_name: String,
+        tool_name: String,
+        parameters: Value,
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct RegisteredTool {
+    pub(super) info: UnifiedToolInfo,
+    pub(super) handler: ToolHandler,
+}
+
+fn tool_config_to_registered(tool: &ToolConfig) -> RegisteredTool {
+    let (source, handler) = match tool.tool_type {
+        ToolType::Bash => (UnifiedToolSource::Bash, ToolHandler::Bash(tool.clone())),
+        ToolType::Http => (UnifiedToolSource::Http, ToolHandler::Http(tool.clone())),
+        ToolType::Sql => (
+            UnifiedToolSource::Sql {
+                connection: tool.connection.clone().unwrap_or_default(),
+            },
+            ToolHandler::Sql(tool.clone()),
+        ),
+        ToolType::Ts => (
+            UnifiedToolSource::Ts {
+                runtime: tool.runtime.unwrap_or_default(),
+            },
+            ToolHandler::Ts(tool.clone()),
+        ),
+    };
+    RegisteredTool {
+        info: UnifiedToolInfo {
+            name: tool.name.clone(),
+            display_name: tool.display_name.clone(),
+            source,
+            description: tool.description.clone(),
+            parameters: tool.effective_parameters(),
+            output_schema: tool.output_schema.clone(),
+            require_approval: tool.require_approval,
+            timeout_ms: tool.timeout_ms,
+            max_output_chars: tool.max_output_chars,
+        },
+        handler,
+    }
+}
+
+pub(super) fn build_registered_map(
+    tools: &[ToolConfig],
+    connections: &[ConnectionConfig],
+    discovered: Vec<McpDiscoveredTool>,
+) -> BTreeMap<String, RegisteredTool> {
+    let mut next = BTreeMap::new();
+    for tool in tools {
+        next.insert(tool.name.clone(), tool_config_to_registered(tool));
+    }
+    for derived in derive_connection_tools(connections) {
+        let info = UnifiedToolInfo {
+            name: derived.name.clone(),
+            display_name: None,
+            source: UnifiedToolSource::Connection {
+                connection: derived.connection.name.clone(),
+                kind: derived.connection.kind,
+            },
+            description: derived.description.clone(),
+            parameters: derived.parameters.clone(),
+            output_schema: None,
+            require_approval: derived.require_approval,
+            timeout_ms: derived.timeout_ms,
+            max_output_chars: derived.max_output_chars,
+        };
+        next.insert(
+            derived.name.clone(),
+            RegisteredTool {
+                info,
+                handler: ToolHandler::ConnectionDerived(derived),
+            },
+        );
+    }
+    for mcp_tool in discovered {
+        let info = UnifiedToolInfo {
+            name: mcp_tool.qualified_name.clone(),
+            display_name: None,
+            source: UnifiedToolSource::Mcp {
+                server: mcp_tool.server_name.clone(),
+            },
+            description: mcp_tool.description,
+            parameters: mcp_tool.parameters.clone(),
+            output_schema: mcp_tool.output_schema.clone(),
+            require_approval: mcp_tool.require_approval,
+            timeout_ms: 15_000,
+            max_output_chars: 8_000,
+        };
+        let handler = ToolHandler::Mcp {
+            server_name: mcp_tool.server_name,
+            tool_name: mcp_tool.tool_name,
+            parameters: mcp_tool.parameters,
+        };
+        next.insert(mcp_tool.qualified_name, RegisteredTool { info, handler });
+    }
+    for def in builtin_tool_defs() {
+        let info = UnifiedToolInfo {
+            name: def.name.to_string(),
+            display_name: None,
+            source: UnifiedToolSource::Builtin,
+            description: def.description.to_string(),
+            parameters: def.parameters.clone(),
+            output_schema: None,
+            require_approval: false,
+            timeout_ms: def.timeout_ms,
+            max_output_chars: def.max_output_chars,
+        };
+        next.insert(
+            def.name.to_string(),
+            RegisteredTool {
+                info,
+                handler: ToolHandler::Builtin {
+                    name: def.name,
+                    parameters: def.parameters,
+                },
+            },
+        );
+    }
+    next
+}
+
+pub fn register_connection_secrets(
+    connections: &[ConnectionConfig],
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) {
+    for conn in connections {
+        if let Some(base) = &conn.base_url {
+            let _ = resolve_connection_secret_str(base, resolver, redactor);
+        }
+        if let Some(url) = &conn.url {
+            let _ = resolve_connection_secret_str(url, resolver, redactor);
+        }
+        if let Some(root) = &conn.root {
+            let _ = resolve_connection_secret_str(root, resolver, redactor);
+        }
+        for v in conn.headers.values() {
+            let _ = resolve_connection_secret_str(v, resolver, redactor);
+        }
+    }
+}

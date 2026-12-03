@@ -52,6 +52,18 @@ pub fn append_step_trace(
             latency_ms: tc.latency_ms,
             require_approval: tc.require_approval,
             child_trace_id: tc.child_trace_id.clone(),
+            sources: tc
+                .sources
+                .iter()
+                .map(|s| {
+                    let mut cloned = s.clone();
+                    cloned.url = cloned.url.map(|u| redactor.redact_str(&u));
+                    cloned.query = cloned.query.map(|q| redactor.redact_str(&q));
+                    cloned.label = cloned.label.map(|l| redactor.redact_str(&l));
+                    cloned.excerpt = cloned.excerpt.map(|e| redactor.redact_str(&e));
+                    cloned
+                })
+                .collect(),
         })
         .collect();
 

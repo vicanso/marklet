@@ -180,13 +180,29 @@ pub(super) async fn execute_parallel_group_step(
         let model_opt = rec.model.clone();
         let s_idx = *m_step_idx;
         async move {
-            let out =
-                execute_action_step_core(&gp, &rs, m_def, &ctx_snap, model_opt.as_deref(), s_idx)
+            let buf = std::sync::Arc::new(
+                crate::registry::connections::BufferedSourceRecorder::new(),
+            );
+            let out = crate::registry::connections::with_buffered_source_scope(
+                buf.clone(),
+                async move {
+                    let out = execute_action_step_core(
+                        &gp,
+                        &rs,
+                        m_def,
+                        &ctx_snap,
+                        model_opt.as_deref(),
+                        s_idx,
+                    )
                     .await;
-            if out.aborted.is_some() {
-                gc.cancel();
-            }
-            out
+                    if out.aborted.is_some() {
+                        gc.cancel();
+                    }
+                    out
+                },
+            )
+            .await;
+            (out, buf)
         }
     });
     let outcomes = join_all(member_futs).await;
@@ -194,7 +210,13 @@ pub(super) async fn execute_parallel_group_step(
     let mut aborted_group: Option<(RunStatus, Option<String>)> = None;
     let mut first_failed: Option<(&StepDefinition, RunStatus, Option<String>)> = None;
 
-    for ((_, m_def, m_visit, _, mut rec), out) in records.into_iter().zip(outcomes.into_iter()) {
+    for ((_, m_def, m_visit, _, mut rec), (mut out, buf)) in
+        records.into_iter().zip(outcomes.into_iter())
+    {
+        let replacements = crate::registry::connections::commit_buffered_sources(&buf);
+        if !replacements.is_empty() {
+            super::action_dispatch::rewrite_action_outcome_sources(&mut out, &replacements);
+        }
         let (child_meta, _, latency_ms, finished_at) = apply_action_outcome_to_record(
             run,
             &mut rec,

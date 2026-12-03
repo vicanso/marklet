@@ -2,14 +2,20 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use marklet_core::config::connections::{
+    load_connections_yaml, validate_connections_diagnostics, ConnectionsYamlFile,
+};
 use marklet_core::config::models::{load_default_model_for_workspace, load_models_for_workspace};
 use marklet_core::config::schedules::{check_deprecated_scheduled_jobs, migrate_scheduled_jobs};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-use marklet_core::config::tools::{load_tools_file, validate_tools_diagnostics, ToolType, TsRuntime};
+use marklet_core::config::tools::{
+    load_tools_file, validate_tools_diagnostics_with_connections, ToolType, TsRuntime,
+};
 use marklet_core::config::workflow::{
     collect_workspace_workflow_names, collect_workspace_workflows, parse_workflow_markdown,
     validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
 };
+use marklet_core::config::workspace::{load_workspace_config_file, validate_workspace_config};
 use marklet_core::registry::ts::{
     check_sandbox_ts_syntax, detect_ts_host_runtime, load_ts_source,
 };
@@ -99,7 +105,55 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
     }
 
     let mut total_errors = 0usize;
-    for d in validate_tools_diagnostics(&tools_file) {
+    match load_workspace_config_file(&ws_dir) {
+        Err(err) => {
+            total_errors += 1;
+            println!("ERR config/workspace.yaml [INVALID_WORKSPACE_CONFIG] {err}");
+        }
+        Ok(ws_cfg_file) => {
+            for d in validate_workspace_config(&ws_cfg_file) {
+                let tag = match d.severity {
+                    DiagnosticSeverity::Error => {
+                        total_errors += 1;
+                        "ERR"
+                    }
+                    DiagnosticSeverity::Warning => "WRN",
+                    DiagnosticSeverity::Info => "INF",
+                };
+                println!("{tag} config/workspace.yaml [{}] {}", d.code, d.message);
+            }
+        }
+    }
+
+    let connections_file = match load_connections_yaml(&ws_dir) {
+        Err(err) => {
+            total_errors += 1;
+            println!("ERR config/connections.yaml [INVALID_CONNECTION] {err}");
+            ConnectionsYamlFile::default()
+        }
+        Ok(cf) => {
+            let mcp_set: std::collections::BTreeSet<String> =
+                configured_mcp.iter().cloned().collect();
+            for d in validate_connections_diagnostics(&cf, &ws_dir, &mcp_set) {
+                let tag = match d.severity {
+                    DiagnosticSeverity::Error => {
+                        total_errors += 1;
+                        "ERR"
+                    }
+                    DiagnosticSeverity::Warning => "WRN",
+                    DiagnosticSeverity::Info => "INF",
+                };
+                let file_label = d
+                    .source_file
+                    .as_deref()
+                    .unwrap_or("config/connections.yaml");
+                println!("{tag} {file_label} [{}] {}", d.code, d.message);
+            }
+            cf
+        }
+    };
+
+    for d in validate_tools_diagnostics_with_connections(&tools_file, &connections_file) {
         let tag = match d.severity {
             DiagnosticSeverity::Error => {
                 total_errors += 1;

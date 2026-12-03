@@ -71,7 +71,7 @@ pub async fn execute_workflow_run_with_origin(
 
     let ws_path = Path::new(&params.workspace.path);
 
-    let mut run = RunRecord {
+    let run = RunRecord {
         trace_id: params.trace_id.clone(),
         session_id: params.session_id.clone(),
         workspace_id: params.workspace.id.clone(),
@@ -101,11 +101,64 @@ pub async fn execute_workflow_run_with_origin(
         .map(|(i, s)| (s.id.clone(), i))
         .collect();
 
-    let mut ctx = RunContext {
+    let (run_timezone, run_now) = match crate::registry::connections::current_run_time() {
+        Some(rt) => rt,
+        None => {
+            let disk_ws = crate::config::workspace::load_workspace_config(ws_path).ok();
+            let tz = match disk_ws {
+                Some(cfg) => cfg.timezone,
+                None => params.registry.workspace_config().await.timezone,
+            };
+            crate::config::workspace::capture_run_time_metadata(Some(&tz))
+        }
+    };
+
+    let ctx = RunContext {
         input: resolved_input,
+        run_timezone: run_timezone.clone(),
+        run_now: run_now.clone(),
         ..RunContext::default()
     };
 
+    let root_state_unset = !crate::registry::connections::is_run_state_active();
+    let run_future = Box::pin(execute_workflow_steps_loop(
+        &params,
+        run,
+        ctx,
+        &step_index_map,
+        ws_path,
+        run_start,
+        &timed_out,
+        timeout_label.as_deref(),
+        &watchdog_handle,
+    ));
+
+    if root_state_unset {
+        let state = crate::registry::connections::RunTaskState {
+            source_scope: crate::registry::connections::SourceScope::new_root(),
+            run_timezone,
+            run_now,
+        };
+        crate::registry::connections::ACTIVE_RUN_STATE
+            .scope(state, run_future)
+            .await
+    } else {
+        run_future.await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_workflow_steps_loop(
+    params: &ExecuteRunParams,
+    mut run: RunRecord,
+    mut ctx: RunContext,
+    step_index_map: &HashMap<String, usize>,
+    ws_path: &Path,
+    run_start: Instant,
+    timed_out: &Arc<AtomicBool>,
+    timeout_label: Option<&str>,
+    watchdog_handle: &Option<tokio::task::JoinHandle<()>>,
+) -> Result<RunRecord, String> {
     let mut cursor: usize = 0;
     let mut executed_steps: usize = 0;
     let mut last_output: Option<String> = None;
@@ -481,6 +534,9 @@ fn capture_sandbox_root_context(run: &RunRecord, ctx: &RunContext) {
                 entry.insert("error".to_string(), Value::String(err.clone()));
             }
         }
+        if let Some(meta) = ctx.step_meta.get(step_id) {
+            entry.insert("meta".to_string(), meta.clone());
+        }
         steps_map.insert(step_id.clone(), Value::Object(entry));
     }
     let output_val = match &run.final_output {
@@ -494,5 +550,9 @@ fn capture_sandbox_root_context(run: &RunRecord, ctx: &RunContext) {
         "state": Value::Object(ctx.state.clone()),
         "steps": Value::Object(steps_map),
         "output": output_val,
+        "run": {
+            "timezone": ctx.effective_run_timezone(),
+            "now": ctx.effective_run_now(),
+        },
     }));
 }

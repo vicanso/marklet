@@ -2,6 +2,7 @@ pub mod routes;
 pub mod services;
 
 mod file_watch_matcher;
+mod state_connections;
 mod state_registry;
 mod state_runs_and_services;
 mod state_workflows;

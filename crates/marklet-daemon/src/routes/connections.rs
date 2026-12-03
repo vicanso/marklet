@@ -1,0 +1,124 @@
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::Json;
+use marklet_core::config::connections::ConnectionConfig;
+use marklet_core::config::workspace::WorkspaceConfigFile;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::DaemonState;
+
+use super::api_err;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum SaveConnectionsBody {
+    Raw { raw_yaml: String },
+    Structured { connections: Vec<ConnectionConfig> },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum UpsertConnectionBody {
+    Wrapped {
+        #[serde(default)]
+        original_name: Option<String>,
+        connection: ConnectionConfig,
+    },
+    Direct(ConnectionConfig),
+}
+
+pub(super) async fn get_connections_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let payload = state
+        .get_connections_overview(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(payload))
+}
+
+pub(super) async fn save_connections_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SaveConnectionsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let payload = match body {
+        SaveConnectionsBody::Raw { raw_yaml } => state
+            .save_connections_raw(&id, &raw_yaml)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?,
+        SaveConnectionsBody::Structured { connections } => state
+            .save_connections_list(&id, connections)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?,
+    };
+    Ok(Json(payload))
+}
+
+pub(super) async fn upsert_connection_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertConnectionBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (original_name, conn) = match body {
+        UpsertConnectionBody::Wrapped {
+            original_name,
+            connection,
+        } => (original_name, connection),
+        UpsertConnectionBody::Direct(conn) => (None, conn),
+    };
+    let payload = state
+        .upsert_connection(&id, original_name.as_deref(), conn)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(payload))
+}
+
+pub(super) async fn delete_connection_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let payload = state
+        .delete_connection(&id, &name)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(payload))
+}
+
+pub(super) async fn test_connection_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let payload = state
+        .test_workspace_connection(&id, &name)
+        .await
+        .map_err(|(code, msg)| api_err(code, msg))?;
+    Ok(Json(payload))
+}
+
+pub(super) async fn get_workspace_config_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let payload = state
+        .get_workspace_time_config(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(payload))
+}
+
+pub(super) async fn save_workspace_config_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<WorkspaceConfigFile>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let payload = state
+        .save_workspace_time_config(&id, body)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(payload))
+}

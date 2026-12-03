@@ -3,6 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use marklet_core::config::connections::{
+    list_connection_yaml_files, load_connections_yaml, CONNECTIONS_YAML_REL_PATH,
+};
 use marklet_core::config::models::{
     config_to_entry, load_workspace_models_file, parse_models_yaml, serialize_models_yaml,
     validate_model_entry, ModelConfig, ModelProviderKind,
@@ -10,7 +13,7 @@ use marklet_core::config::models::{
 use marklet_core::config::secrets::extract_env_var_names;
 use marklet_core::config::tools::{
     list_tool_config_files, load_single_tools_file, parse_tools_yaml, read_single_tools_file,
-    serialize_tools_yaml, validate_rel_tool_config_path, validate_tools_diagnostics,
+    serialize_tools_yaml, validate_rel_tool_config_path, validate_tools_diagnostics_with_connections,
     write_single_tools_file, McpServerConfig, ToolConfig, ToolsYamlFile,
 };
 use marklet_core::config::workflow::{DiagnosticSeverity, ParsedWorkflow};
@@ -117,11 +120,24 @@ impl DaemonState {
             }
         }
 
-        if let Some(err_diag) = validate_tools_diagnostics(&merged)
+        if let Some(err_diag) = validate_tools_diagnostics_with_connections(&merged, &rt.connections_file)
             .into_iter()
             .find(|d| d.severity == DiagnosticSeverity::Error)
         {
             return Err(err_diag.message);
+        }
+        for srv in &merged.mcp_servers {
+            if rt
+                .connections_file
+                .connections
+                .iter()
+                .any(|c| c.name == srv.name)
+            {
+                return Err(format!(
+                    "MCP server `{}` collides with existing connection `{}`",
+                    srv.name, srv.name
+                ));
+            }
         }
 
         write_single_tools_file(ws_dir, &target_rel, raw_yaml).map_err(|e| e.to_string())?;
@@ -559,6 +575,46 @@ impl DaemonState {
                 }
             } else if let Ok(raw) = std::fs::read_to_string(ws_path.join(&rel)) {
                 record_keys(&raw);
+            }
+        }
+        if let Ok(conn_file) = load_connections_yaml(ws_path) {
+            for conn in &conn_file.connections {
+                let label = conn
+                    .source_file
+                    .clone()
+                    .unwrap_or_else(|| CONNECTIONS_YAML_REL_PATH.to_string());
+                let vals = conn
+                    .base_url
+                    .iter()
+                    .chain(conn.url.iter())
+                    .chain(conn.root.iter())
+                    .chain(conn.headers.values());
+                for val in vals {
+                    for key in extract_env_var_names(val) {
+                        refs.entry(key).or_default().push(label.clone());
+                    }
+                    let trimmed = val.trim();
+                    if let Some(env_key) = trimmed.strip_prefix("env:").map(str::trim)
+                        && !env_key.is_empty()
+                    {
+                        refs.entry(env_key.to_string())
+                            .or_default()
+                            .push(label.clone());
+                    }
+                }
+            }
+        } else {
+            for p in list_connection_yaml_files(ws_path) {
+                let label = p
+                    .strip_prefix(ws_path)
+                    .ok()
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| CONNECTIONS_YAML_REL_PATH.to_string());
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    for key in extract_env_var_names(&raw) {
+                        refs.entry(key).or_default().push(label.clone());
+                    }
+                }
             }
         }
         for key in rt.resolver.store().list_stored_keys() {

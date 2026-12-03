@@ -121,7 +121,7 @@ fn split_http_target_urls(rendered_url: &str) -> Vec<&str> {
 
 /// Resolve static `${SECRET}` placeholders authored in tool config before runtime `{{param}}` substitution,
 /// so user/LLM payloads containing `${var}` (e.g. code snippets) pass through verbatim without triggering MissingSecret.
-fn render_http_string_template(
+pub(crate) fn render_http_string_template(
     template: &str,
     args: &Value,
     resolver: &SecretResolver,
@@ -133,7 +133,7 @@ fn render_http_string_template(
     render_tool_param_template(&with_secrets, args)
 }
 
-fn render_json_template(
+pub(crate) fn render_json_template(
     val: &Value,
     args: &Value,
     resolver: &SecretResolver,
@@ -313,6 +313,9 @@ mod tests {
                 "msgtype": "markdown_v2",
                 "markdown_v2": { "content": "{{content}}" }
             })),
+            connection: None,
+            connections: Vec::new(),
+            query: None,
             timeout_ms: 5000,
             max_output_chars: 4000,
             require_approval: false,

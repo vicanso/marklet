@@ -86,6 +86,8 @@ pub struct ToolCallTrace {
     pub require_approval: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<crate::registry::connections::SourceRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

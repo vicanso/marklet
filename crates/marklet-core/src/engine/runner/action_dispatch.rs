@@ -360,39 +360,64 @@ pub(super) async fn execute_action_step_core(
                             let fc = fanout_cancel.clone();
                             let outer_cancel = params.cancel_token.clone();
                             async move {
-                                let _permit = tokio::select! {
-                                    _ = fc.cancelled() => {
-                                        return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Cancelled by sibling abort");
-                                    }
-                                    p = sem_c.acquire_owned() => match p {
-                                        Ok(p) => p,
-                                        Err(_) => {
-                                            return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Semaphore closed");
+                                let buf = Arc::new(
+                                    crate::registry::connections::BufferedSourceRecorder::new(),
+                                );
+                                let res = crate::registry::connections::with_buffered_source_scope(
+                                    buf.clone(),
+                                    async move {
+                                        let _permit = tokio::select! {
+                                            _ = fc.cancelled() => {
+                                                return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Cancelled by sibling abort");
+                                            }
+                                            p = sem_c.acquire_owned() => match p {
+                                                Ok(p) => p,
+                                                Err(_) => {
+                                                    return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Semaphore closed");
+                                                }
+                                            }
+                                        };
+                                        if is_cancelled(&outer_cancel) || fc.is_cancelled() {
+                                            return ForeachItemOutcome::aborted(
+                                                RunStatus::Cancelled,
+                                                "Cancelled",
+                                            );
                                         }
-                                    }
-                                };
-                                if is_cancelled(&outer_cancel) || fc.is_cancelled() {
-                                    return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Cancelled");
-                                }
-                                let res = execute_foreach_item(
-                                    &fp,
-                                    &rs,
-                                    step_def,
-                                    &ctx_c,
-                                    model_name,
-                                    step_idx,
-                                    idx,
-                                    &iv,
-                                    &item_owned,
+                                        let res = execute_foreach_item(
+                                            &fp,
+                                            &rs,
+                                            step_def,
+                                            &ctx_c,
+                                            model_name,
+                                            step_idx,
+                                            idx,
+                                            &iv,
+                                            &item_owned,
+                                        )
+                                        .await;
+                                        if res.aborted.is_some() {
+                                            fc.cancel();
+                                        }
+                                        res
+                                    },
                                 )
                                 .await;
-                                if res.aborted.is_some() {
-                                    fc.cancel();
-                                }
-                                res
+                                (res, buf)
                             }
                         });
-                        outcomes = join_all(futs).await;
+                        let buffered = join_all(futs).await;
+                        for (mut item_res, buf) in buffered {
+                            let replacements =
+                                crate::registry::connections::commit_buffered_sources(&buf);
+                            if !replacements.is_empty() {
+                                rewrite_tool_calls_sources(&mut item_res.tool_calls, &replacements);
+                                crate::registry::connections::rewrite_source_ids_in_value(
+                                    &mut item_res.result_json,
+                                    &replacements,
+                                );
+                            }
+                            outcomes.push(item_res);
+                        }
                     }
 
                     let mut item_results = Vec::with_capacity(outcomes.len());
@@ -690,5 +715,43 @@ pub(super) async fn execute_action_step_core(
         latency_ms: step_timer.elapsed().as_millis() as u64,
         finished_at: Utc::now().to_rfc3339(),
         aborted: aborted_run_status,
+    }
+}
+
+pub(super) fn rewrite_tool_calls_sources(
+    calls: &mut [ToolCallTrace],
+    replacements: &[(String, String)],
+) {
+    use crate::registry::connections::{rewrite_source_ids_in_str, rewrite_source_ids_in_value};
+    for tc in calls {
+        tc.output_summary = rewrite_source_ids_in_str(&tc.output_summary, replacements);
+        rewrite_source_ids_in_value(&mut tc.arguments, replacements);
+        for src in &mut tc.sources {
+            src.id = rewrite_source_ids_in_str(&src.id, replacements);
+        }
+    }
+}
+
+pub(super) fn rewrite_action_outcome_sources(
+    out: &mut ActionStepOutcome,
+    replacements: &[(String, String)],
+) {
+    use crate::registry::connections::{rewrite_source_ids_in_str, rewrite_source_ids_in_value};
+    rewrite_tool_calls_sources(&mut out.tool_calls, replacements);
+    out.output_text = rewrite_source_ids_in_str(&out.output_text, replacements);
+    if let Some(v) = &mut out.output_json {
+        rewrite_source_ids_in_value(v, replacements);
+    }
+    if let Some(v) = &mut out.ctx_parsed {
+        rewrite_source_ids_in_value(v, replacements);
+    }
+    if let Some(ev) = &mut out.append_evidence {
+        *ev = rewrite_source_ids_in_str(ev, replacements);
+    }
+    for (_, v) in &mut out.resolved_state {
+        rewrite_source_ids_in_value(v, replacements);
+    }
+    if let Some(lo) = &mut out.last_output {
+        *lo = rewrite_source_ids_in_str(lo, replacements);
     }
 }

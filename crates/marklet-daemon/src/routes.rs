@@ -1,3 +1,4 @@
+mod connections;
 mod registry_and_secrets;
 mod runs_and_schedules;
 mod workspaces_and_workflows;
@@ -11,6 +12,12 @@ use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
 
 use crate::DaemonState;
+
+use connections::{
+    delete_connection_route, get_connections_route, get_workspace_config_route,
+    save_connections_route, save_workspace_config_route, test_connection_route,
+    upsert_connection_route,
+};
 
 use registry_and_secrets::{
     clear_default_model_route, delete_mcp_route, delete_model_route, delete_secret,
@@ -105,6 +112,26 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route(
             "/api/v1/workspaces/{id}/tools/{tool_name}/test",
             post(test_tool),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/connections",
+            get(get_connections_route).put(save_connections_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/connections/item",
+            post(upsert_connection_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/connections/item/{name}",
+            delete(delete_connection_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/connections/{name}/test",
+            post(test_connection_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/workspace-config",
+            get(get_workspace_config_route).put(save_workspace_config_route),
         )
         .route(
             "/api/v1/workspaces/{id}/models",

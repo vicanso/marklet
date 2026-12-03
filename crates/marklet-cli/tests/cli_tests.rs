@@ -148,3 +148,90 @@ steps:
     assert_eq!(arr[1]["passed"], false);
     assert!(!arr[1]["failures"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn cli_check_validates_workspace_config_connections_and_sql_tools() {
+    let home = TempDirGuard::new("marklet_cli_check_home");
+    let ws = TempDirGuard::new("marklet_cli_check_ws");
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::create_dir_all(ws.path().join("workflows")).unwrap();
+    std::fs::create_dir_all(ws.path().join("docs")).unwrap();
+
+    std::fs::write(
+        ws.path().join("config/models.yaml"),
+        "default: mock-fast\nmodels:\n  mock-fast:\n    provider: mock\n    model_id: mock-fast\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("config/workspace.yaml"),
+        "timezone: Invalid/Zone\nweek_start: monday\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("config/connections.yaml"),
+        "connections:\n  - name: ro_db\n    kind: sql\n    driver: sqlite\n    url: sqlite:data.sqlite\n  - name: docs\n    kind: files\n    root: ./docs\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("config/tools.yaml"),
+        r#"tools:
+  - name: bad_sql
+    type: sql
+    connection: ro_db
+    description: Write on read
+    query: "DELETE FROM items"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("workflows/demo.md"),
+        "---\nname: demo\nmodel: mock-fast\ntools: [builtin.*, docs.*]\nsteps:\n  - id: s1\n    type: tool\n    tool: builtin.now\n    terminal: true\n---\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_marklet");
+    let bad = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let bad_stdout = String::from_utf8_lossy(&bad.stdout);
+    assert!(bad_stdout.contains("INVALID_TIMEZONE"), "{bad_stdout}");
+    assert!(
+        bad_stdout.contains("SQL_WRITE_ON_READ_CONNECTION"),
+        "{bad_stdout}"
+    );
+
+    // Fix workspace.yaml and SQL query -> passes exit 0
+    std::fs::write(
+        ws.path().join("config/workspace.yaml"),
+        "timezone: America/New_York\nweek_start: monday\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("config/tools.yaml"),
+        r#"tools:
+  - name: ok_sql
+    type: sql
+    connection: ro_db
+    description: Read query
+    query: "SELECT 1 AS ok WHERE :flag = 1"
+"#,
+    )
+    .unwrap();
+
+    let ok = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+}

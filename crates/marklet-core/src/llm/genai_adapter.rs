@@ -382,7 +382,7 @@ fn is_valid_wire_tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn sanitize_wire_tool_name(raw: &str) -> String {
+pub fn sanitize_wire_tool_name(raw: &str) -> String {
     let mut sanitized = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch == '.' {

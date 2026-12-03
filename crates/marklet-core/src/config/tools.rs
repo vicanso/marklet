@@ -5,6 +5,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::connections::{ConnectionAccess, ConnectionConfig, ConnectionKind, ConnectionsYamlFile, has_secret_reference};
+use super::sql_check::{SqlAstError, scan_sql_bind_params, validate_sql_ast};
 use super::template::has_partial_syntax;
 use super::workflow::DiagnosticSeverity;
 use crate::registry::ts_http::{is_pattern_covered_by, parse_host_pattern};
@@ -15,6 +17,7 @@ pub enum ToolType {
     Bash,
     Http,
     Ts,
+    Sql,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -66,6 +69,12 @@ pub struct ToolConfig {
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default = "default_max_output_chars")]
@@ -235,6 +244,14 @@ impl ToolConfig {
                 }
             }
             ToolType::Ts => {}
+            ToolType::Sql => {
+                if let Some(query) = &self.query {
+                    for p in scan_sql_bind_params(query) {
+                        order.push(p.clone());
+                        required_map.insert(p, true);
+                    }
+                }
+            }
         }
         order
             .into_iter()
@@ -257,7 +274,12 @@ impl ToolConfig {
         let mut props = serde_json::Map::new();
         let mut required = Vec::new();
         for (name, is_req) in scanned {
-            props.insert(name.clone(), json!({ "type": "string" }));
+            let prop_schema = if self.tool_type == ToolType::Sql {
+                json!({ "type": ["string", "number", "integer", "boolean", "null"] })
+            } else {
+                json!({ "type": "string" })
+            };
+            props.insert(name.clone(), prop_schema);
             if is_req {
                 required.push(Value::String(name));
             }
@@ -282,9 +304,21 @@ fn json_contains_partial(val: &Value) -> bool {
 }
 
 pub fn validate_tools_diagnostics(file: &ToolsYamlFile) -> Vec<ToolConfigDiagnostic> {
+    validate_tools_diagnostics_with_connections(file, &ConnectionsYamlFile::default())
+}
+
+pub fn validate_tools_diagnostics_with_connections(
+    file: &ToolsYamlFile,
+    connections_file: &ConnectionsYamlFile,
+) -> Vec<ToolConfigDiagnostic> {
     let mut diags = Vec::new();
     let mut seen_tools: HashMap<String, String> = HashMap::new();
     let mut seen_servers: HashMap<String, String> = HashMap::new();
+    let conn_map: HashMap<&str, &ConnectionConfig> = connections_file
+        .connections
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
 
     for tool in &file.tools {
         let cur_file = tool
@@ -317,7 +351,7 @@ pub fn validate_tools_diagnostics(file: &ToolsYamlFile) -> Vec<ToolConfigDiagnos
                     || tool.headers.values().any(|v| has_partial_syntax(v))
                     || tool.body.as_ref().is_some_and(json_contains_partial)
             }
-            ToolType::Ts => false,
+            ToolType::Ts | ToolType::Sql => false,
         };
         if has_partial {
             diags.push(ToolConfigDiagnostic {
@@ -330,7 +364,7 @@ pub fn validate_tools_diagnostics(file: &ToolsYamlFile) -> Vec<ToolConfigDiagnos
         }
 
         if let Some(explicit_params) = &tool.parameters {
-            if matches!(tool.tool_type, ToolType::Bash | ToolType::Http) {
+            if matches!(tool.tool_type, ToolType::Bash | ToolType::Http | ToolType::Sql) {
                 let declared = explicit_params
                     .get("properties")
                     .and_then(|v| v.as_object());
@@ -390,6 +424,8 @@ pub fn validate_tools_diagnostics(file: &ToolsYamlFile) -> Vec<ToolConfigDiagnos
                 }
             }
         }
+
+        validate_tool_connection_diagnostics(tool, &conn_map, &mut diags);
     }
     for server in &file.mcp_servers {
         let cur_file = server
@@ -410,6 +446,14 @@ pub fn validate_tools_diagnostics(file: &ToolsYamlFile) -> Vec<ToolConfigDiagnos
         } else {
             seen_servers.insert(server.name.clone(), cur_file);
         }
+        if server.name == "builtin" {
+            diags.push(ToolConfigDiagnostic {
+                tool_name: server.name.clone(),
+                severity: DiagnosticSeverity::Error,
+                code: "NAMESPACE_COLLISION".to_string(),
+                message: "MCP server name `builtin` is reserved for built-in tools".to_string(),
+            });
+        }
 
         for (tool_key, out_schema) in &server.tool_output_schemas {
             if let Err(err) = jsonschema::validator_for(out_schema) {
@@ -428,6 +472,205 @@ pub fn validate_tools_diagnostics(file: &ToolsYamlFile) -> Vec<ToolConfigDiagnos
         }
     }
     diags
+}
+
+fn validate_tool_connection_diagnostics(
+    tool: &ToolConfig,
+    conn_map: &HashMap<&str, &ConnectionConfig>,
+    diags: &mut Vec<ToolConfigDiagnostic>,
+) {
+    let push_err = |diags: &mut Vec<ToolConfigDiagnostic>, code: &str, msg: String| {
+        diags.push(ToolConfigDiagnostic {
+            tool_name: tool.name.clone(),
+            severity: DiagnosticSeverity::Error,
+            code: code.to_string(),
+            message: msg,
+        });
+    };
+
+    match tool.tool_type {
+        ToolType::Sql => {
+            let conn_name = tool.connection.as_deref().map(str::trim).unwrap_or("");
+            let query_raw = tool.query.as_deref().unwrap_or("");
+            if conn_name.is_empty()
+                || query_raw.trim().is_empty()
+                || tool.url.is_some()
+                || tool.command.is_some()
+                || !tool.allowed_hosts.is_empty()
+            {
+                push_err(
+                    diags,
+                    "INVALID_TOOL_CONFIG",
+                    format!(
+                        "SQL tool `{}` requires `connection` and non-empty `query` and cannot set `url`, `command`, or `allowed_hosts`",
+                        tool.name
+                    ),
+                );
+            }
+            if query_raw.contains("{{") {
+                push_err(
+                    diags,
+                    "SQL_TEMPLATE_INTERPOLATION",
+                    format!(
+                        "SQL tool `{}` query contains `{{{{` template interpolation; use `:param` bind placeholders",
+                        tool.name
+                    ),
+                );
+            }
+            if conn_name.is_empty() {
+                return;
+            }
+            let Some(conn) = conn_map.get(conn_name).copied() else {
+                push_err(
+                    diags,
+                    "UNKNOWN_CONNECTION",
+                    format!("SQL tool `{}` references unknown connection `{conn_name}`", tool.name),
+                );
+                return;
+            };
+            if conn.kind != ConnectionKind::Sql {
+                push_err(
+                    diags,
+                    "CONNECTION_KIND_MISMATCH",
+                    format!(
+                        "SQL tool `{}` requires sql connection, got `{}` for `{conn_name}`",
+                        tool.name,
+                        conn.kind.as_str()
+                    ),
+                );
+                return;
+            }
+            if !query_raw.trim().is_empty()
+                && !query_raw.contains("{{")
+                && let Some(driver) = conn.driver
+            {
+                let allow_write = conn.access == ConnectionAccess::ReadWrite;
+                if let Err(err) = validate_sql_ast(query_raw, driver, allow_write) {
+                    match err {
+                        SqlAstError::ParseError(msg) => {
+                            push_err(
+                                diags,
+                                "SQL_PARSE_ERROR",
+                                format!("SQL tool `{}` failed to parse: {msg}", tool.name),
+                            );
+                        }
+                        SqlAstError::WriteOnReadConnection(msg) => {
+                            push_err(
+                                diags,
+                                "SQL_WRITE_ON_READ_CONNECTION",
+                                format!("SQL tool `{}` on read connection `{conn_name}`: {msg}", tool.name),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        ToolType::Http => {
+            let Some(raw_conn) = tool.connection.as_deref() else {
+                return;
+            };
+            let conn_name = raw_conn.trim();
+            if conn_name.is_empty() {
+                push_err(
+                    diags,
+                    "INVALID_TOOL_CONFIG",
+                    format!("HTTP tool `{}` has empty `connection` name", tool.name),
+                );
+                return;
+            }
+            if !tool.allowed_hosts.is_empty() {
+                push_err(
+                    diags,
+                    "INVALID_TOOL_CONFIG",
+                    format!(
+                        "HTTP tool `{}` cannot specify both `connection` and `allowed_hosts`",
+                        tool.name
+                    ),
+                );
+            }
+            let Some(conn) = conn_map.get(conn_name).copied() else {
+                push_err(
+                    diags,
+                    "UNKNOWN_CONNECTION",
+                    format!("HTTP tool `{}` references unknown connection `{conn_name}`", tool.name),
+                );
+                return;
+            };
+            if conn.kind != ConnectionKind::Http {
+                push_err(
+                    diags,
+                    "CONNECTION_KIND_MISMATCH",
+                    format!(
+                        "HTTP tool `{}` requires http connection, got `{}` for `{conn_name}`",
+                        tool.name,
+                        conn.kind.as_str()
+                    ),
+                );
+                return;
+            }
+            if let (Some(raw_url), Some(base)) = (tool.url.as_deref(), conn.base_url.as_deref())
+                && !raw_url.contains("{{")
+                && !has_secret_reference(base)
+                && let (Ok(abs), Ok(base_url)) = (
+                    reqwest::Url::parse(raw_url.trim()),
+                    reqwest::Url::parse(base.trim()),
+                )
+                && (abs.host_str() != base_url.host_str()
+                    || abs.port_or_known_default() != base_url.port_or_known_default())
+            {
+                push_err(
+                    diags,
+                    "INVALID_TOOL_CONFIG",
+                    format!(
+                        "HTTP tool `{}` absolute url `{raw_url}` host does not match connection `{conn_name}` base_url `{base}`",
+                        tool.name
+                    ),
+                );
+            }
+        }
+        ToolType::Ts => {
+            if tool.connections.is_empty() {
+                return;
+            }
+            if tool.runtime.unwrap_or_default() == TsRuntime::Host {
+                push_err(
+                    diags,
+                    "CONNECTIONS_ON_HOST_RUNTIME",
+                    format!(
+                        "TypeScript tool `{}` binds `connections` on `runtime: host`, which is unsupported; use `runtime: sandbox`",
+                        tool.name
+                    ),
+                );
+            }
+            for conn_name in &tool.connections {
+                match conn_map.get(conn_name.as_str()).copied() {
+                    None => push_err(
+                        diags,
+                        "UNKNOWN_CONNECTION",
+                        format!(
+                            "TypeScript tool `{}` references unknown connection `{conn_name}`",
+                            tool.name
+                        ),
+                    ),
+                    Some(conn)
+                        if conn.access == ConnectionAccess::ReadWrite && !tool.require_approval =>
+                    {
+                        diags.push(ToolConfigDiagnostic {
+                            tool_name: tool.name.clone(),
+                            severity: DiagnosticSeverity::Warning,
+                            code: "WRITE_CONNECTION_WITHOUT_APPROVAL".to_string(),
+                            message: format!(
+                                "TypeScript tool `{}` binds read_write connection `{conn_name}` with require_approval: false",
+                                tool.name
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        ToolType::Bash => {}
+    }
 }
 
 pub fn parse_tools_yaml(raw: &str, source_name: &str) -> Result<ToolsYamlFile, ToolsConfigError> {
@@ -602,7 +845,9 @@ pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError>
             )));
         }
         if !tool.allowed_hosts.is_empty() {
-            if tool.tool_type != ToolType::Ts {
+            let allow_conn_http_diag =
+                tool.tool_type == ToolType::Http && tool.connection.is_some();
+            if tool.tool_type != ToolType::Ts && !allow_conn_http_diag {
                 return Err(ToolsConfigError::Validation(format!(
                     "tool `{}` can only configure `allowed_hosts` when `type: ts`",
                     tool.name
@@ -634,6 +879,7 @@ pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError>
                     )));
                 }
             }
+            ToolType::Sql => {}
             ToolType::Ts => {
                 let has_script = !tool.script.as_deref().unwrap_or("").trim().is_empty();
                 let has_code = !tool.code.as_deref().unwrap_or("").trim().is_empty();

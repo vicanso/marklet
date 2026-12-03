@@ -225,7 +225,9 @@ impl TestSandbox {
     }
 
     pub fn is_tool_allowed_real(&self, tool_name: &str) -> bool {
-        self.allow_real.contains(tool_name)
+        self.allow_real
+            .iter()
+            .any(|pattern| crate::config::workflow::tool_pattern_matches(pattern, tool_name))
     }
 
     pub fn record_approval(&self, tool_name: &str) {

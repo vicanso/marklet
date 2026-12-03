@@ -323,6 +323,7 @@ async fn execute_single_tool(
                     latency_ms: t_ms,
                     require_approval: requires_approval,
                     child_trace_id: None,
+                    sources: Vec::new(),
                 }),
                 content,
                 parsed_json,
@@ -352,6 +353,7 @@ async fn execute_single_tool(
                     latency_ms: t_start.elapsed().as_millis() as u64,
                     require_approval: true,
                     child_trace_id: None,
+                    sources: Vec::new(),
                 }),
                 is_validation_error: false,
                 is_fatal_isolation: true,
@@ -379,6 +381,7 @@ async fn execute_single_tool(
                     latency_ms: t_start.elapsed().as_millis() as u64,
                     require_approval: false,
                     child_trace_id: None,
+                    sources: Vec::new(),
                 }),
                 is_validation_error: false,
                 is_fatal_isolation: true,
@@ -444,6 +447,7 @@ async fn execute_single_tool(
                             latency_ms: t_start.elapsed().as_millis() as u64,
                             require_approval: true,
                             child_trace_id: None,
+                            sources: Vec::new(),
                         }),
                         is_validation_error: false,
                         is_fatal_isolation: false,
@@ -460,7 +464,7 @@ async fn execute_single_tool(
     let t0 = Instant::now();
     let outcome_opt = tokio::select! {
         _ = wait_cancelled(attempt_cancel) => None,
-        out = params.registry.execute(
+        out = params.registry.execute_with_sources(
             tool_name,
             &effective_args,
             &params.resolver,
@@ -477,7 +481,7 @@ async fn execute_single_tool(
             is_validation_error: false,
             is_fatal_isolation: false,
         },
-        Some(outcome) => {
+        Some((outcome, sources)) => {
             let t_ms = t0.elapsed().as_millis() as u64;
             let mut ok = outcome.is_ok();
             let is_validation_error = matches!(outcome, ToolExecOutcome::ValidationError(_));
@@ -519,6 +523,7 @@ async fn execute_single_tool(
                     latency_ms: t_ms,
                     require_approval: requires_approval,
                     child_trace_id: None,
+                    sources: if ok { sources } else { Vec::new() },
                 }),
                 content,
                 parsed_json,

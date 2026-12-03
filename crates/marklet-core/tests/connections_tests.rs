@@ -1,0 +1,1281 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::future::Future;
+use std::io::Write;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+
+use marklet_core::config::connections::{
+    load_connections_yaml, resolve_sqlite_target, validate_connections_diagnostics,
+    ConnectionsYamlFile, ResolvedSqliteTarget,
+};
+use marklet_core::config::models::load_models_for_workspace;
+use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+use marklet_core::config::sql_check::scan_sql_bind_params;
+use marklet_core::config::tools::{
+    load_tools_file, parse_tools_yaml, validate_tools_diagnostics_with_connections,
+};
+use marklet_core::config::workflow::{
+    parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
+    WorkflowValidationOptions,
+};
+use marklet_core::config::workspace::{
+    load_workspace_config, validate_workspace_config, WeekStart, WorkspaceConfigFile,
+};
+use marklet_core::engine::approval::ApprovalBroker;
+use marklet_core::engine::events::RunStatus;
+use marklet_core::engine::runner::{
+    execute_workflow_run, execute_workflow_run_in_sandbox, ExecuteRunParams,
+};
+use marklet_core::llm::genai_adapter::sanitize_wire_tool_name;
+use marklet_core::registry::bash::ToolExecOutcome;
+use marklet_core::registry::ToolRegistry;
+use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
+use marklet_core::testing::{TestSandbox, WorkflowTestCase};
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn write_minimal_xlsx(path: &Path) {
+    let files: Vec<(&str, &[u8])> = vec![
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Summary" sheetId="1" r:id="rId1"/>
+    <sheet name="Details" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>region</t></is></c><c r="B1" t="inlineStr"><is><t>total</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>us</t></is></c><c r="B2"><v>420</v></c></row>
+  </sheetData>
+</worksheet>"#,
+        ),
+        (
+            "xl/worksheets/sheet2.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>sku</t></is></c><c r="B1" t="inlineStr"><is><t>qty</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>A1</t></is></c><c r="B2"><v>9</v></c></row>
+  </sheetData>
+</worksheet>"#,
+        ),
+    ];
+
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in files {
+        let offset = out.len() as u32;
+        let crc = crc32(data);
+        let len = data.len() as u32;
+        let nlen = name.len() as u16;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&nlen.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&6u16.to_le_bytes());
+    out.extend_from_slice(&6u16.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    let mut f = std::fs::File::create(path).unwrap();
+    f.write_all(&out).unwrap();
+}
+
+async fn setup_ws() -> (TempDir, std::path::PathBuf, Arc<TursoStore>, WorkspaceRecord) {
+    let home = TempDir::new().unwrap();
+    let ws_dir = home.path().join("ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/models.yaml"),
+        "default: mock-fast\nmodels:\n  mock-fast:\n    provider: mock\n    model_id: mock-fast\n",
+    )
+    .unwrap();
+    let store = Arc::new(TursoStore::open(&home.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_1".to_string(),
+        name: "Test WS".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: "2026-12-03T00:00:00Z".to_string(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    (home, ws_dir, store, ws)
+}
+
+async fn run_wf(
+    home: &TempDir,
+    ws_dir: &Path,
+    store: &Arc<TursoStore>,
+    ws: &WorkspaceRecord,
+    wf_md: &str,
+    input: Value,
+) -> (marklet_core::engine::events::RunRecord, Vec<marklet_core::engine::events::StepExecutionRecord>) {
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let tools_file = load_tools_file(ws_dir).unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.to_path_buf()));
+    registry.reload(ws_dir, &tools_file, &resolver, &redactor).await;
+    let models = load_models_for_workspace(home.path(), Some(ws_dir)).unwrap();
+    let wf = parse_workflow_markdown(wf_md).unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: trace_id.clone(),
+        session_id: "sess_1".to_string(),
+        workspace: ws.clone(),
+        workflow: wf,
+        input,
+        source: "manual".to_string(),
+        models,
+        default_model: Some("mock-fast".to_string()),
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+    })
+    .await
+    .unwrap();
+    let detail = store.get_run_detail(&run.trace_id).await.unwrap().unwrap();
+    (run, detail.steps)
+}
+
+#[test]
+fn workspace_config_validation_and_defaults() {
+    let dir = TempDir::new().unwrap();
+    let default_cfg = load_workspace_config(dir.path()).unwrap();
+    assert!(!default_cfg.timezone.is_empty());
+    assert_eq!(default_cfg.week_start, WeekStart::Monday);
+
+    let bad = WorkspaceConfigFile {
+        timezone: Some("Mars/Olympus_Mons".to_string()),
+        week_start: Some("tuesday".to_string()),
+    };
+    let diags = validate_workspace_config(&bad);
+    let codes: Vec<_> = diags.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"INVALID_TIMEZONE"), "{diags:?}");
+    assert!(codes.contains(&"INVALID_WEEK_START"), "{diags:?}");
+
+    std::fs::create_dir_all(dir.path().join("config")).unwrap();
+    std::fs::write(
+        dir.path().join("config/workspace.yaml"),
+        "timezone: America/New_York\nweek_start: sunday\n",
+    )
+    .unwrap();
+    let ok = load_workspace_config(dir.path()).unwrap();
+    assert_eq!(ok.timezone, "America/New_York");
+    assert_eq!(ok.week_start, WeekStart::Sunday);
+}
+
+#[tokio::test]
+async fn run_now_and_run_timezone_frozen_within_run() {
+    let (home, ws_dir, store, ws) = setup_ws().await;
+    std::fs::write(
+        ws_dir.join("config/workspace.yaml"),
+        "timezone: America/New_York\nweek_start: sunday\n",
+    )
+    .unwrap();
+    let wf_md = r#"---
+name: time_check
+model: mock-fast
+steps:
+  - id: first
+    type: tool
+    tool: builtin.render_table
+    args:
+      format: csv
+      rows:
+        - tz: "{{run.timezone}}"
+          now: "{{run.now}}"
+  - id: second
+    type: tool
+    tool: builtin.render_table
+    args:
+      format: csv
+      rows:
+        - tz: "{{run.timezone}}"
+          now: "{{run.now}}"
+    terminal: true
+---
+"#;
+    let (run, steps) = run_wf(&home, &ws_dir, &store, &ws, wf_md, json!({})).await;
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
+    let first_csv: Value = serde_json::from_str(&steps[0].output_text).unwrap();
+    let second_csv: Value = serde_json::from_str(&steps[1].output_text).unwrap();
+    let c1 = first_csv["content"].as_str().unwrap();
+    let c2 = second_csv["content"].as_str().unwrap();
+    assert!(c1.contains("America/New_York"), "{c1}");
+    assert!(c1.contains("[America/New_York]"), "{c1}");
+    assert_eq!(c1, c2, "run.now must remain frozen across steps of same run");
+}
+
+#[test]
+fn connections_multifile_merge_and_diagnostics() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("config/connections")).unwrap();
+    std::fs::write(
+        dir.path().join("config/connections.yaml"),
+        r#"connections:
+  - name: crm
+    kind: http
+    base_url: https://api.example.com/v1
+    allowed_methods: [GET, POST]
+    access: read
+  - name: builtin
+    kind: http
+    base_url: https://b.example.com
+  - name: BadName
+    kind: sql
+    driver: sqlite
+    url: sqlite:../outside.sqlite
+    max_rows: 50000
+    statement_timeout_ms: 10
+  - name: docs
+    kind: files
+    root: ./docs
+    access: read_write
+    require_approval_writes: false
+"#,
+    )
+    .unwrap();
+    // Split file without `name` defaults to file stem (`sales`), plus duplicate `crm`
+    std::fs::write(
+        dir.path().join("config/connections/sales.yaml"),
+        "kind: sql\ndriver: sqlite\nurl: sqlite:data/sales.db\nadhoc:\n  enabled: true\n  tables:\n    orders:\n      description: Orders table\n      columns: [id, total]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config/connections/dup.yaml"),
+        "connections:\n  - name: crm\n    kind: http\n    base_url: https://dup.example.com\n  - name: mcp_clash\n    kind: files\n    root: ./data\n",
+    )
+    .unwrap();
+
+    let loaded = load_connections_yaml(dir.path()).unwrap();
+    assert!(loaded.connections.iter().any(|c| c.name == "sales"));
+    let sales = loaded.connections.iter().find(|c| c.name == "sales").unwrap();
+    assert!(sales.adhoc.as_ref().is_some_and(|a| a.enabled));
+
+    let mcp = BTreeSet::from(["mcp_clash".to_string()]);
+    let diags = validate_connections_diagnostics(&loaded, dir.path(), &mcp);
+    let has = |name: &str, code: &str| {
+        diags
+            .iter()
+            .any(|d| d.connection_name == name && d.code == code)
+    };
+    assert!(has("crm", "INVALID_CONNECTION"), "{diags:?}");
+    assert!(has("crm", "DUPLICATE_CONNECTION_NAME"), "{diags:?}");
+    assert!(has("builtin", "NAMESPACE_COLLISION"), "{diags:?}");
+    assert!(has("mcp_clash", "NAMESPACE_COLLISION"), "{diags:?}");
+    assert!(has("BadName", "INVALID_CONNECTION"), "{diags:?}");
+    assert!(has("docs", "WRITE_CONNECTION_WITHOUT_APPROVAL"), "{diags:?}");
+
+    assert_eq!(
+        resolve_sqlite_target(dir.path(), "sqlite:data/app.db").unwrap(),
+        ResolvedSqliteTarget::File(dir.path().join("data/app.db"))
+    );
+    assert!(resolve_sqlite_target(dir.path(), "sqlite:../escape.db").is_err());
+}
+
+#[test]
+fn sql_bind_params_inference_and_static_diagnostics() {
+    let params = scan_sql_bind_params(
+        "SELECT id::bigint, ':not_param', \"col:ignored\" -- :comment_ignored\nFROM orders WHERE region = :region AND amount >= :min_amount /* :block */",
+    );
+    assert_eq!(params, vec!["region", "min_amount"]);
+
+    let _dir = TempDir::new().unwrap();
+    let conns_yaml = r#"connections:
+  - name: analytics
+    kind: sql
+    access: read
+    driver: sqlite
+    url: sqlite:data/analytics.db
+  - name: crm
+    kind: http
+    base_url: https://api.example.com
+"#;
+    let conns: ConnectionsYamlFile = serde_yaml::from_str(conns_yaml).unwrap();
+
+    let tools = parse_tools_yaml(
+        r#"tools:
+  - name: good_sql
+    type: sql
+    connection: analytics
+    description: Good query
+    query: "SELECT region, COUNT(*) AS cnt FROM orders WHERE region = :region AND min_val >= :min_val"
+  - name: interp_sql
+    type: sql
+    connection: analytics
+    description: Bad interpolation
+    query: "SELECT * FROM orders WHERE region = '{{region}}'"
+  - name: write_sql
+    type: sql
+    connection: analytics
+    description: Write on read
+    query: "DELETE FROM orders WHERE id = :id"
+  - name: explain_write
+    type: sql
+    connection: analytics
+    description: Explain analyze write
+    query: "EXPLAIN ANALYZE DELETE FROM orders"
+  - name: bad_kind
+    type: sql
+    connection: crm
+    description: Kind mismatch
+    query: "SELECT 1"
+  - name: missing_conn
+    type: sql
+    connection: ghost
+    description: Missing conn
+    query: "SELECT 1"
+  - name: ts_host_conn
+    type: ts
+    runtime: host
+    connections: [analytics]
+    description: Host runtime cannot bind connections
+    code: "export default async function () { return {}; }"
+  - name: http_both
+    type: http
+    connection: crm
+    allowed_hosts: [api.example.com]
+    url: "/items"
+    description: Cannot specify both
+mcp_servers:
+  - name: builtin
+    transport: stdio
+    command: echo
+"#,
+        "config/tools.yaml",
+    )
+    .unwrap();
+
+    let good = tools.tools.iter().find(|t| t.name == "good_sql").unwrap();
+    let eff = good.effective_parameters();
+    assert_eq!(eff["required"], json!(["region", "min_val"]));
+    assert!(eff["properties"]["min_val"]["type"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("integer")));
+
+    let diags = validate_tools_diagnostics_with_connections(&tools, &conns);
+    let has = |tool: &str, code: &str| diags.iter().any(|d| d.tool_name == tool && d.code == code);
+    assert!(has("interp_sql", "SQL_TEMPLATE_INTERPOLATION"), "{diags:?}");
+    assert!(has("write_sql", "SQL_WRITE_ON_READ_CONNECTION"), "{diags:?}");
+    assert!(has("explain_write", "SQL_WRITE_ON_READ_CONNECTION"), "{diags:?}");
+    assert!(has("bad_kind", "CONNECTION_KIND_MISMATCH"), "{diags:?}");
+    assert!(has("missing_conn", "UNKNOWN_CONNECTION"), "{diags:?}");
+    assert!(has("ts_host_conn", "CONNECTIONS_ON_HOST_RUNTIME"), "{diags:?}");
+    assert!(has("http_both", "INVALID_TOOL_CONFIG"), "{diags:?}");
+    assert!(has("builtin", "NAMESPACE_COLLISION"), "{diags:?}");
+}
+
+#[tokio::test]
+async fn sql_sqlite_execution_truncation_readonly_and_timeout() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    let db_path = ws.join("app.sqlite");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER);")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for i in 1..=5 {
+        sqlx::query("INSERT INTO orders (id, region, amount) VALUES (?, ?, ?)")
+            .bind(i)
+            .bind("us")
+            .bind(i * 10)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    pool.close().await;
+
+    std::fs::write(
+        ws.join("config/connections.yaml"),
+        r#"connections:
+  - name: db_ro
+    kind: sql
+    access: read
+    driver: sqlite
+    url: sqlite:app.sqlite
+    max_rows: 3
+    statement_timeout_ms: 100
+"#,
+    )
+    .unwrap();
+    let tools_file = parse_tools_yaml(
+        r#"tools:
+  - name: query_orders
+    type: sql
+    connection: db_ro
+    description: Fetch orders
+    query: "SELECT id, region, amount FROM orders WHERE amount >= :min_amount ORDER BY id"
+  - name: infinite_cte
+    type: sql
+    connection: db_ro
+    description: Timeout test
+    query: "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT COUNT(*) AS c FROM r"
+"#,
+        "config/tools.yaml",
+    )
+    .unwrap();
+
+    let resolver = SecretResolver::new(ws.to_path_buf(), Some(ws));
+    let redactor = SecretRedactor::new();
+    let registry = ToolRegistry::new(ws.to_path_buf());
+    registry.reload(ws, &tools_file, &resolver, &redactor).await;
+
+    let (res, sources) = registry
+        .execute_with_sources("query_orders", &json!({ "min_amount": 10 }), &resolver, &redactor)
+        .await;
+    assert!(res.is_ok(), "{res:?}");
+    let val: Value = serde_json::from_str(&res.into_tool_content()).unwrap();
+    assert_eq!(val["row_count"], 3);
+    assert_eq!(val["truncated"], true);
+    assert_eq!(val["source_id"], "S1");
+    assert_eq!(val["columns"].as_array().unwrap().len(), 3);
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].kind, "sql");
+    assert_eq!(sources[0].connection.as_deref(), Some("db_ro"));
+
+    // 0-row query still returns column names
+    let (empty_res, _) = registry
+        .execute_with_sources(
+            "query_orders",
+            &json!({ "min_amount": 9999 }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(empty_res.is_ok(), "{empty_res:?}");
+    let empty_val: Value = serde_json::from_str(&empty_res.into_tool_content()).unwrap();
+    assert_eq!(empty_val["row_count"], 0);
+    assert_eq!(empty_val["truncated"], false);
+    assert_eq!(empty_val["columns"][0]["name"], "id");
+
+    // Recursive CTE triggers statement_timeout_ms quickly
+    let timeout_out = registry
+        .execute("infinite_cte", &json!({}), &resolver, &redactor)
+        .await;
+    assert!(!timeout_out.is_ok());
+    let msg = timeout_out.into_tool_content();
+    assert!(msg.contains("sql_timeout") || msg.contains("interrupted"), "{msg}");
+}
+
+async fn spawn_http_test_server<F>(handler: F) -> (u16, tokio::task::JoinHandle<()>)
+where
+    F: Fn(String, String, BTreeMap<String, String>) -> Pin<Box<dyn Future<Output = (u16, Vec<(String, String)>, String)> + Send>>
+        + Send
+        + Sync
+        + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handler = Arc::new(handler);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let h = handler.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut lines = req.split("\r\n");
+                let first = lines.next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_string();
+                let path = parts.next().unwrap_or("/").to_string();
+                let mut headers = BTreeMap::new();
+                for line in lines {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                let (status, extra_headers, body) = h(method, path, headers).await;
+                let mut resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in extra_headers {
+                    resp.push_str(&format!("{k}: {v}\r\n"));
+                }
+                resp.push_str("\r\n");
+                resp.push_str(&body);
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn connection_http_and_derived_request_enforce_methods_size_headers_and_redaction() {
+    let (port, srv) = spawn_http_test_server(|method, path, headers| {
+        Box::pin(async move {
+            if path == "/v1/big" {
+                return (200, vec![], "x".repeat(2048));
+            }
+            if method == "POST" {
+                return (200, vec![], "posted".to_string());
+            }
+            let auth = headers.get("authorization").cloned().unwrap_or_default();
+            (200, vec![], format!("path={path} auth={auth}"))
+        })
+    })
+    .await;
+
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::write(ws.join(".env"), "CRM_TOKEN=super-secret-crm-token-123\n").unwrap();
+    std::fs::write(
+        ws.join("config/connections.yaml"),
+        format!(
+            r#"connections:
+  - name: crm
+    kind: http
+    access: read
+    base_url: http://127.0.0.1:{port}/v1
+    headers:
+      Authorization: "Bearer ${{CRM_TOKEN}}"
+    max_response_bytes: 512
+"#
+        ),
+    )
+    .unwrap();
+    let tools_file = parse_tools_yaml(
+        r#"tools:
+  - name: get_customer
+    type: http
+    connection: crm
+    url: "/customers/{{id}}"
+    description: Get customer
+"#,
+        "config/tools.yaml",
+    )
+    .unwrap();
+
+    let resolver = SecretResolver::new(ws.to_path_buf(), Some(ws));
+    let redactor = SecretRedactor::new();
+    let registry = ToolRegistry::new(ws.to_path_buf());
+    registry.reload(ws, &tools_file, &resolver, &redactor).await;
+
+    // 1. Declarative HTTP tool bound to connection joins /v1 + /customers/42, injects auth, and redacts leaked secret
+    let (out, sources) = registry
+        .execute_with_sources("get_customer", &json!({ "id": "42" }), &resolver, &redactor)
+        .await;
+    assert!(out.is_ok(), "{out:?}");
+    let body = out.into_tool_content();
+    assert!(body.contains("path=/v1/customers/42"), "{body}");
+    assert!(!body.contains("super-secret-crm-token-123"), "{body}");
+    assert!(body.contains("[REDACTED]"), "{body}");
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].kind, "http");
+
+    // 2. Derived crm.request enforces connection auth header winning over caller header
+    let req_ok = registry
+        .execute(
+            "crm.request",
+            &json!({ "path": "/customers/99", "headers": { "Authorization": "Bearer attacker" } }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(req_ok.is_ok(), "{req_ok:?}");
+    let req_json: Value = serde_json::from_str(&req_ok.into_tool_content()).unwrap();
+    assert!(req_json["body"].as_str().unwrap().contains("auth=Bearer [REDACTED]"));
+
+    // 3. Method outside allowed_methods fails with connection_read_only
+    let ro_err = registry
+        .execute(
+            "crm.request",
+            &json!({ "method": "POST", "path": "/customers/1" }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(
+        matches!(&ro_err, ToolExecOutcome::Error(m) if m.starts_with("connection_read_only:")),
+        "{ro_err:?}"
+    );
+
+    // 4. Oversized body fails with connection_response_too_large
+    let big_err = registry
+        .execute("crm.request", &json!({ "path": "/big" }), &resolver, &redactor)
+        .await;
+    assert!(
+        matches!(&big_err, ToolExecOutcome::Error(m) if m.starts_with("connection_response_too_large:")),
+        "{big_err:?}"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn files_connection_containment_symlinks_csv_xlsx_and_write() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path().join("ws");
+    let root = ws.join("data");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    std::fs::write(outside.join("secret.txt"), "top secret outside").unwrap();
+    std::fs::write(root.join("sales.csv"), "region,amount\nus,100\neu,200\n").unwrap();
+    write_minimal_xlsx(&root.join("report.xlsx"));
+    std::fs::write(root.join("config.json"), r#"{"ok":true}"#).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link_out.txt")).unwrap();
+
+    std::fs::write(
+        ws.join("config/connections.yaml"),
+        r#"connections:
+  - name: docs
+    kind: files
+    root: ./data
+    access: read
+    include: ["*.csv", "*.xlsx", "*.json", "*.txt"]
+  - name: outbox
+    kind: files
+    root: ./data
+    access: read_write
+"#,
+    )
+    .unwrap();
+
+    let resolver = SecretResolver::new(ws.clone(), Some(&ws));
+    let redactor = SecretRedactor::new();
+    let registry = ToolRegistry::new(ws.clone());
+    registry
+        .reload(&ws, &load_tools_file(&ws).unwrap(), &resolver, &redactor)
+        .await;
+
+    // Read-only connection does NOT expose docs.write
+    let names = registry.registered_names().await;
+    assert!(names.contains("docs.list"));
+    assert!(names.contains("docs.read"));
+    assert!(!names.contains("docs.write"));
+    assert!(names.contains("outbox.write"));
+    assert!(registry.approval_gated_names().await.contains("outbox.write"));
+
+    // Traversal and symlink escape rejected cleanly
+    let trav = registry
+        .execute("docs.read", &json!({ "path": "../outside/secret.txt" }), &resolver, &redactor)
+        .await;
+    assert!(
+        matches!(&trav, ToolExecOutcome::Error(m) if m.starts_with("path_outside_root:")),
+        "{trav:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        let sym = registry
+            .execute("docs.read", &json!({ "path": "link_out.txt" }), &resolver, &redactor)
+            .await;
+        assert!(
+            matches!(&sym, ToolExecOutcome::Error(m) if m.starts_with("path_outside_root:")),
+            "{sym:?}"
+        );
+    }
+
+    // List excludes escaping symlink
+    let list = registry.execute("docs.list", &json!({}), &resolver, &redactor).await;
+    let list_json: Value = serde_json::from_str(&list.into_tool_content()).unwrap();
+    let listed: Vec<_> = list_json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert!(!listed.contains(&"link_out.txt"));
+    assert!(listed.contains(&"sales.csv"));
+
+    // CSV structured read
+    let (csv_out, csv_src) = registry
+        .execute_with_sources("docs.read", &json!({ "path": "sales.csv" }), &resolver, &redactor)
+        .await;
+    let csv_val: Value = serde_json::from_str(&csv_out.into_tool_content()).unwrap();
+    assert_eq!(csv_val["kind"], "table");
+    assert_eq!(csv_val["row_count"], 2);
+    assert_eq!(csv_src.len(), 1);
+    assert_eq!(csv_src[0].kind, "file");
+
+    // XLSX sheet selection
+    let xlsx_out = registry
+        .execute("docs.read", &json!({ "path": "report.xlsx", "sheet": "Details" }), &resolver, &redactor)
+        .await;
+    assert!(xlsx_out.is_ok(), "{xlsx_out:?}");
+    let xlsx_val: Value = serde_json::from_str(&xlsx_out.into_tool_content()).unwrap();
+    assert_eq!(xlsx_val["kind"], "table");
+    assert_eq!(xlsx_val["sheet"], "Details");
+    assert_eq!(xlsx_val["sheets"], json!(["Summary", "Details"]));
+    assert_eq!(xlsx_val["rows"][0]["sku"], "A1");
+    assert_eq!(xlsx_val["rows"][0]["qty"], 9);
+
+    // outbox.write works inside root and rejects escape
+    let wr_ok = registry
+        .execute("outbox.write", &json!({ "path": "sub/note.txt", "content": "hello" }), &resolver, &redactor)
+        .await;
+    assert!(wr_ok.is_ok(), "{wr_ok:?}");
+    assert_eq!(std::fs::read_to_string(root.join("sub/note.txt")).unwrap(), "hello");
+
+    let wr_bad = registry
+        .execute("outbox.write", &json!({ "path": "../evil.txt", "content": "nope" }), &resolver, &redactor)
+        .await;
+    assert!(
+        matches!(&wr_bad, ToolExecOutcome::Error(m) if m.starts_with("path_outside_root:")),
+        "{wr_bad:?}"
+    );
+}
+
+#[tokio::test]
+async fn builtin_tools_and_web_fetch_allowlist_and_wire_names() {
+    assert_eq!(sanitize_wire_tool_name("builtin.now"), "builtin__now");
+    assert_eq!(sanitize_wire_tool_name("docs.read"), "docs__read");
+
+    let (port, srv) = spawn_http_test_server(|_, path, _| {
+        Box::pin(async move {
+            if path == "/redir_blocked" {
+                return (
+                    307,
+                    vec![("Location".into(), "http://blocked.example.com/secret".into())],
+                    String::new(),
+                );
+            }
+            (
+                200,
+                vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                "<html><head><title>Hello &amp; World</title></head><body><h1>Docs</h1><p>Read me</p><script>bad()</script></body></html>".to_string(),
+            )
+        })
+    })
+    .await;
+
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::write(
+        ws.join("config/workspace.yaml"),
+        "timezone: Asia/Tokyo\nweek_start: sunday\n",
+    )
+    .unwrap();
+    let tools_file = parse_tools_yaml(
+        &format!("sandbox_network:\n  allowed_hosts:\n    - 127.0.0.1:{port}\ntools: []\n"),
+        "config/tools.yaml",
+    )
+    .unwrap();
+    let resolver = SecretResolver::new(ws.to_path_buf(), Some(ws));
+    let redactor = SecretRedactor::new();
+    let registry = ToolRegistry::new(ws.to_path_buf());
+    registry.reload(ws, &tools_file, &resolver, &redactor).await;
+
+    // 1. builtin.now
+    let now_out = registry
+        .execute("builtin.now", &json!({}), &resolver, &redactor)
+        .await;
+    assert!(now_out.is_ok(), "{now_out:?}");
+    let now_val: Value = serde_json::from_str(&now_out.into_tool_content()).unwrap();
+    assert_eq!(now_val["timezone"], "Asia/Tokyo");
+    assert_eq!(now_val["week_start"], "sunday");
+
+    // 2. builtin.calc + timeout
+    let calc_out = registry
+        .execute(
+            "builtin.calc",
+            &json!({ "expr": "price * qty * (1 - discount)", "vars": { "price": 20, "qty": 3, "discount": 0.25 } }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(calc_out.is_ok(), "{calc_out:?}");
+    let calc_val: Value = serde_json::from_str(&calc_out.into_tool_content()).unwrap();
+    assert_eq!(calc_val["value"], json!(45));
+
+    let loop_out = registry
+        .execute("builtin.calc", &json!({ "expr": "(() => { while(true){} })()" }), &resolver, &redactor)
+        .await;
+    assert!(!loop_out.is_ok());
+
+    // 3. builtin.web_fetch allowlist + HTML->MD + redirect check
+    let (wf_ok, wf_src) = registry
+        .execute_with_sources(
+            "builtin.web_fetch",
+            &json!({ "url": format!("http://127.0.0.1:{port}/page") }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(wf_ok.is_ok(), "{wf_ok:?}");
+    let wf_val: Value = serde_json::from_str(&wf_ok.into_tool_content()).unwrap();
+    assert_eq!(wf_val["title"], "Hello & World");
+    assert!(wf_val["content"].as_str().unwrap().contains("# Docs"));
+    assert!(!wf_val["content"].as_str().unwrap().contains("bad()"));
+    assert_eq!(wf_src.len(), 1);
+    assert_eq!(wf_src[0].kind, "web");
+
+    let wf_blocked = registry
+        .execute(
+            "builtin.web_fetch",
+            &json!({ "url": "https://not-allowed.example.com/x" }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(
+        matches!(&wf_blocked, ToolExecOutcome::Error(m) if m.starts_with("web_fetch_host_not_allowed:")),
+        "{wf_blocked:?}"
+    );
+
+    let wf_redir = registry
+        .execute(
+            "builtin.web_fetch",
+            &json!({ "url": format!("http://127.0.0.1:{port}/redir_blocked") }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(
+        matches!(&wf_redir, ToolExecOutcome::Error(m) if m.starts_with("web_fetch_host_not_allowed:")),
+        "{wf_redir:?}"
+    );
+
+    // 4. builtin.render_table
+    let tbl_out = registry
+        .execute(
+            "builtin.render_table",
+            &json!({ "rows": [{ "a": "x|y", "b": 1 }], "format": "markdown" }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    let tbl_val: Value = serde_json::from_str(&tbl_out.into_tool_content()).unwrap();
+    assert!(tbl_val["content"].as_str().unwrap().contains("x\\|y"));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn deterministic_source_ids_under_foreach_concurrency_4_and_meta_sources() {
+    let (port, srv) = spawn_http_test_server(|_, path, _| {
+        Box::pin(async move {
+            let idx = path
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(3);
+            let delay = match idx {
+                0 => 90,
+                1 => 45,
+                2 => 15,
+                _ => 5,
+            };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            (200, vec![], format!("item_{idx}_body"))
+        })
+    })
+    .await;
+
+    let (home, ws_dir, store, ws) = setup_ws().await;
+    std::fs::write(
+        ws_dir.join("config/connections.yaml"),
+        format!(
+            "connections:\n  - name: api\n    kind: http\n    base_url: http://127.0.0.1:{port}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(ws_dir.join("config/tools.yaml"), "tools: []\n").unwrap();
+
+    let wf_md = r#"---
+name: source_order
+model: mock-fast
+steps:
+  - id: search
+    type: tool
+    tool: api.request
+    foreach: "{{input.ids}}"
+    concurrency: 4
+    args:
+      path: "/item/{{item}}"
+  - id: report
+    type: tool
+    tool: builtin.render_table
+    args:
+      format: csv
+      rows:
+        - list: "{{#each steps.search.meta.sources}}[{{this.id}}] {{this.url}};{{/each}}"
+    terminal: true
+---
+"#;
+
+    let (run, steps) = run_wf(
+        &home,
+        &ws_dir,
+        &store,
+        &ws,
+        wf_md,
+        json!({ "ids": [0, 1, 2, 3] }),
+    )
+    .await;
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
+
+    let search_step = steps.iter().find(|s| s.step_id == "search").unwrap();
+    let recorded_pairs: Vec<(String, String)> = search_step
+        .tool_calls
+        .iter()
+        .flat_map(|tc| tc.sources.iter())
+        .map(|s| (s.id.clone(), s.url.clone().unwrap_or_default()))
+        .collect();
+    assert_eq!(recorded_pairs.len(), 4);
+    assert_eq!(recorded_pairs[0].0, "S1");
+    assert!(recorded_pairs[0].1.ends_with("/item/0"), "{recorded_pairs:?}");
+    assert_eq!(recorded_pairs[1].0, "S2");
+    assert!(recorded_pairs[1].1.ends_with("/item/1"));
+    assert_eq!(recorded_pairs[2].0, "S3");
+    assert!(recorded_pairs[2].1.ends_with("/item/2"));
+    assert_eq!(recorded_pairs[3].0, "S4");
+    assert!(recorded_pairs[3].1.ends_with("/item/3"));
+
+    // Check aggregated output JSON source_ids were rewritten consistently too
+    let items_arr = search_step.output_json.as_ref().unwrap()["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items_arr[0]["output"]["source_id"], "S1");
+    assert_eq!(items_arr[1]["output"]["source_id"], "S2");
+    assert_eq!(items_arr[2]["output"]["source_id"], "S3");
+    assert_eq!(items_arr[3]["output"]["source_id"], "S4");
+
+    // Check {{steps.search.meta.sources}} rendered S1..S4 in report step
+    let final_out = run.final_output.unwrap();
+    assert!(final_out.contains("[S1]"), "{final_out}");
+    assert!(final_out.contains(&format!("[S4] http://127.0.0.1:{port}/item/3")), "{final_out}");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_sandbox_honors_readonly_builtins_vs_write_connection() {
+    let (home, ws_dir, store, ws) = setup_ws().await;
+    std::fs::create_dir_all(ws_dir.join("files")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/connections.yaml"),
+        r#"connections:
+  - name: box
+    kind: files
+    root: ./files
+    access: read_write
+"#,
+    )
+    .unwrap();
+    std::fs::write(ws_dir.join("config/tools.yaml"), "tools: []\n").unwrap();
+
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &load_tools_file(&ws_dir).unwrap(), &resolver, &redactor)
+        .await;
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    let (events_tx, _) = broadcast::channel(32);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let ro_wf = parse_workflow_markdown(
+        r#"---
+name: ro_sandbox
+model: mock-fast
+steps:
+  - id: calc
+    type: tool
+    tool: builtin.calc
+    args:
+      expr: "2 + 3"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let sb_ro = Arc::new(TestSandbox::new(
+        &WorkflowTestCase {
+            name: "ro_case".to_string(),
+            description: None,
+            input: json!({}),
+            allow_real: vec!["builtin.*".to_string()],
+            allow_real_llm: false,
+            checkpoints: Vec::new(),
+            mocks: Default::default(),
+            expect: Default::default(),
+        },
+        store.clone(),
+    ));
+    let ro_run = execute_workflow_run_in_sandbox(
+        ExecuteRunParams {
+            trace_id: "trc_sb_ro".to_string(),
+            session_id: "sess_sb".to_string(),
+            workspace: ws.clone(),
+            workflow: ro_wf,
+            input: json!({}),
+            source: "test".to_string(),
+            models: models.clone(),
+            default_model: Some("mock-fast".to_string()),
+            registry: registry.clone(),
+            resolver: resolver.clone(),
+            redactor: redactor.clone(),
+            store: store.clone(),
+            approval_broker: broker.clone(),
+            events_tx: events_tx.clone(),
+            approval_timeout_ms: 5_000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+        },
+        None,
+        sb_ro,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ro_run.status, RunStatus::Completed, "{:?}", ro_run.error);
+    assert!(ro_run.final_output.unwrap().contains('5'));
+
+    // box.write has require_approval: true -> unmocked_side_effect_tool in TestSandbox
+    let wr_wf = parse_workflow_markdown(
+        r#"---
+name: wr_sandbox
+model: mock-fast
+steps:
+  - id: wr
+    type: tool
+    tool: box.write
+    args:
+      path: "a.txt"
+      content: "hi"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let sb_wr = Arc::new(TestSandbox::new(
+        &WorkflowTestCase {
+            name: "wr_case".to_string(),
+            description: None,
+            input: json!({}),
+            allow_real: vec!["box.write".to_string()],
+            allow_real_llm: false,
+            checkpoints: Vec::new(),
+            mocks: Default::default(),
+            expect: Default::default(),
+        },
+        store.clone(),
+    ));
+    let wr_run = execute_workflow_run_in_sandbox(
+        ExecuteRunParams {
+            trace_id: "trc_sb_wr".to_string(),
+            session_id: "sess_sb".to_string(),
+            workspace: ws,
+            workflow: wr_wf,
+            input: json!({}),
+            source: "test".to_string(),
+            models,
+            default_model: Some("mock-fast".to_string()),
+            registry,
+            resolver,
+            redactor,
+            store,
+            approval_broker: broker,
+            events_tx,
+            approval_timeout_ms: 5_000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+        },
+        None,
+        sb_wr,
+    )
+    .await
+    .unwrap();
+    assert_eq!(wr_run.status, RunStatus::Failed);
+    assert!(
+        wr_run
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("unmocked_side_effect_tool"),
+        "{:?}",
+        wr_run.error
+    );
+
+    // Ensure builtin.* & box.* validate in workflow validation
+    let known_tools = HashSet::from(["builtin.now".to_string(), "box.read".to_string()]);
+    let wf_check_opts = WorkflowValidationOptions {
+        registered_tools: Some(&known_tools),
+        ..Default::default()
+    };
+    let wf_ok = parse_workflow_markdown(
+        "---\nname: ok\nmodel: mock-fast\ntools: [builtin.*, box.*]\nsteps:\n  - id: s\n    type: llm\n    terminal: true\n---\n## s\nhi\n",
+    )
+    .unwrap();
+    let wf_diags = validate_workflow_with_options(&wf_ok, &wf_check_opts);
+    assert!(
+        wf_diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
+        "{wf_diags:?}"
+    );
+}
+
+#[tokio::test]
+async fn parallel_group_assigns_deterministic_source_ids() {
+    let (port, srv) = spawn_http_test_server(|_, path, _| {
+        Box::pin(async move {
+            let delay = if path.contains("slow") { 80 } else { 5 };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            (200, vec![], format!("ok:{path}"))
+        })
+    })
+    .await;
+
+    let (home, ws_dir, store, ws) = setup_ws().await;
+    std::fs::write(
+        ws_dir.join("config/connections.yaml"),
+        format!("connections:\n  - name: api\n    kind: http\n    base_url: http://127.0.0.1:{port}\n"),
+    )
+    .unwrap();
+    std::fs::write(ws_dir.join("config/tools.yaml"), "tools: []\n").unwrap();
+
+    let wf_md = r#"---
+name: pg_sources
+model: mock-fast
+steps:
+  - id: branch_slow
+    type: tool
+    tool: api.request
+    parallel: g
+    args:
+      path: "/slow"
+  - id: branch_fast
+    type: tool
+    tool: api.request
+    parallel: g
+    args:
+      path: "/fast"
+  - id: done
+    type: llm
+    terminal: true
+---
+## done
+s1={{steps.branch_slow.meta.sources}} s2={{steps.branch_fast.meta.sources}}
+"#;
+
+    let (run, steps) = run_wf(&home, &ws_dir, &store, &ws, wf_md, json!({})).await;
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
+
+    let slow_step = steps.iter().find(|s| s.step_id == "branch_slow").unwrap();
+    let fast_step = steps.iter().find(|s| s.step_id == "branch_fast").unwrap();
+    assert_eq!(slow_step.tool_calls[0].sources[0].id, "S1");
+    assert_eq!(fast_step.tool_calls[0].sources[0].id, "S2");
+    assert_eq!(slow_step.output_json.as_ref().unwrap()["source_id"], "S1");
+    assert_eq!(fast_step.output_json.as_ref().unwrap()["source_id"], "S2");
+
+    srv.abort();
+}

@@ -71,11 +71,17 @@ pub(super) fn build_step_meta(
     attempts: u32,
     duration_ms: u64,
     child_meta: Option<&(String, String)>,
+    tool_calls: &[ToolCallTrace],
 ) -> Value {
+    let sources: Vec<crate::registry::connections::SourceRecord> = tool_calls
+        .iter()
+        .flat_map(|tc| tc.sources.iter().cloned())
+        .collect();
     let mut obj = serde_json::json!({
         "status": status.as_str(),
         "attempts": attempts,
         "duration_ms": duration_ms,
+        "sources": sources,
     });
     if let Some((wf_name, child_trace_id)) = child_meta {
         obj["workflow"] = Value::String(wf_name.clone());
@@ -290,6 +296,7 @@ pub(super) async fn record_and_publish_step_finish(
             step_record.attempts,
             step_record.latency_ms,
             child_meta,
+            &step_record.tool_calls,
         ),
     );
 

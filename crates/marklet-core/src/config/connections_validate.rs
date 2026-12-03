@@ -1,0 +1,359 @@
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
+
+use reqwest::Url;
+
+use super::connections::{
+    ConnectionAccess, ConnectionConfig, ConnectionConfigDiagnostic, ConnectionKind,
+    ConnectionsYamlFile, SqlDriver, MAX_SQL_MAX_ROWS, MIN_TIMEOUT_MS,
+};
+use super::workflow::DiagnosticSeverity;
+
+pub fn is_valid_connection_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 48
+        && b[0].is_ascii_lowercase()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+pub fn has_secret_reference(raw: &str) -> bool {
+    let t = raw.trim();
+    t.starts_with("env:") || t.contains("${")
+}
+
+pub fn has_parent_escape(raw_rel: &str) -> bool {
+    let mut depth: isize = 0;
+    for comp in Path::new(raw_rel).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedSqliteTarget {
+    Memory,
+    File(PathBuf),
+}
+
+pub fn resolve_sqlite_target(
+    workspace_dir: &Path,
+    raw_url: &str,
+) -> Result<ResolvedSqliteTarget, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("empty sqlite url".to_string());
+    }
+    let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if matches!(clean, ":memory:" | "sqlite::memory:" | "sqlite://:memory:") {
+        return Ok(ResolvedSqliteTarget::Memory);
+    }
+    let rest = clean
+        .strip_prefix("sqlite://")
+        .or_else(|| clean.strip_prefix("sqlite:"))
+        .ok_or_else(|| {
+            format!("sqlite connection url must start with 'sqlite:' or ':memory:' (got '{raw_url}')")
+        })?;
+    if rest.is_empty() {
+        return Err("sqlite connection url is missing a database path".to_string());
+    }
+    if rest == ":memory:" {
+        return Ok(ResolvedSqliteTarget::Memory);
+    }
+    let path = Path::new(rest);
+    if path.is_absolute() {
+        return Ok(ResolvedSqliteTarget::File(path.to_path_buf()));
+    }
+    if has_parent_escape(rest) {
+        return Err(format!("sqlite relative path '{rest}' escapes workspace root via '..'"));
+    }
+    Ok(ResolvedSqliteTarget::File(workspace_dir.join(path)))
+}
+
+fn push_diag(
+    conn: &ConnectionConfig,
+    severity: DiagnosticSeverity,
+    code: &str,
+    message: impl Into<String>,
+    diags: &mut Vec<ConnectionConfigDiagnostic>,
+) {
+    diags.push(ConnectionConfigDiagnostic {
+        connection_name: conn.name.clone(),
+        severity,
+        code: code.to_string(),
+        message: message.into(),
+        source_file: conn.source_file.clone(),
+    });
+}
+
+pub fn validate_connections_diagnostics(
+    file: &ConnectionsYamlFile,
+    workspace_dir: &Path,
+    mcp_server_names: &BTreeSet<String>,
+) -> Vec<ConnectionConfigDiagnostic> {
+    let mut diags = Vec::new();
+    let mut seen = BTreeSet::new();
+    for conn in &file.connections {
+        if !is_valid_connection_name(&conn.name) {
+            push_diag(
+                conn,
+                DiagnosticSeverity::Error,
+                "INVALID_CONNECTION",
+                format!(
+                    "connection name '{}' must match ^[a-z][a-z0-9_]{{0,47}}$",
+                    conn.name
+                ),
+                &mut diags,
+            );
+        }
+        if !conn.name.is_empty() && !seen.insert(conn.name.clone()) {
+            push_diag(
+                conn,
+                DiagnosticSeverity::Error,
+                "DUPLICATE_CONNECTION_NAME",
+                format!("duplicate connection name '{}'", conn.name),
+                &mut diags,
+            );
+        }
+        if conn.name == "builtin" || mcp_server_names.contains(&conn.name) {
+            push_diag(
+                conn,
+                DiagnosticSeverity::Error,
+                "NAMESPACE_COLLISION",
+                format!(
+                    "connection name '{}' collides with built-in namespace or MCP server",
+                    conn.name
+                ),
+                &mut diags,
+            );
+        }
+        if conn.access == ConnectionAccess::ReadWrite && conn.require_approval_writes == Some(false) {
+            push_diag(
+                conn,
+                DiagnosticSeverity::Warning,
+                "WRITE_CONNECTION_WITHOUT_APPROVAL",
+                format!(
+                    "connection '{}' sets access: read_write with require_approval_writes: false",
+                    conn.name
+                ),
+                &mut diags,
+            );
+        }
+        validate_kind_specific_fields(conn, workspace_dir, &mut diags);
+    }
+    diags
+}
+
+fn validate_kind_specific_fields(
+    conn: &ConnectionConfig,
+    workspace_dir: &Path,
+    diags: &mut Vec<ConnectionConfigDiagnostic>,
+) {
+    if let Some(ms) = conn.timeout_ms
+        && ms < MIN_TIMEOUT_MS
+    {
+        push_diag(
+            conn,
+            DiagnosticSeverity::Error,
+            "INVALID_CONNECTION",
+            format!("timeout_ms must be >= {MIN_TIMEOUT_MS} (got {ms})"),
+            diags,
+        );
+    }
+    match conn.kind {
+        ConnectionKind::Http => validate_http_fields(conn, diags),
+        ConnectionKind::Sql => validate_sql_fields(conn, workspace_dir, diags),
+        ConnectionKind::Files => validate_files_fields(conn, diags),
+        ConnectionKind::Knowledge => {
+            if let Some(c) = &conn.chunk
+                && c.max_chars == 0
+            {
+                push_diag(
+                    conn,
+                    DiagnosticSeverity::Error,
+                    "INVALID_CONNECTION",
+                    "knowledge chunk.max_chars must be > 0",
+                    diags,
+                );
+            }
+        }
+    }
+}
+
+fn validate_http_fields(conn: &ConnectionConfig, diags: &mut Vec<ConnectionConfigDiagnostic>) {
+    match conn.base_url.as_deref().map(str::trim) {
+        None | Some("") => push_diag(
+            conn,
+            DiagnosticSeverity::Error,
+            "INVALID_CONNECTION",
+            "http connection requires a non-empty base_url",
+            diags,
+        ),
+        Some(raw) if !has_secret_reference(raw) => match Url::parse(raw) {
+            Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => {}
+            Ok(u) => push_diag(
+                conn,
+                DiagnosticSeverity::Error,
+                "INVALID_CONNECTION",
+                format!(
+                    "http base_url must use http:// or https:// with host (got '{}')",
+                    u.scheme()
+                ),
+                diags,
+            ),
+            Err(e) => push_diag(
+                conn,
+                DiagnosticSeverity::Error,
+                "INVALID_CONNECTION",
+                format!("invalid base_url '{raw}': {e}"),
+                diags,
+            ),
+        },
+        Some(_) => {}
+    }
+    if conn.max_response_bytes == Some(0) {
+        push_diag(
+            conn,
+            DiagnosticSeverity::Error,
+            "INVALID_CONNECTION",
+            "max_response_bytes must be > 0",
+            diags,
+        );
+    }
+    for m in &conn.allowed_methods {
+        let u = m.trim().to_ascii_uppercase();
+        if !matches!(
+            u.as_str(),
+            "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+        ) {
+            push_diag(
+                conn,
+                DiagnosticSeverity::Error,
+                "INVALID_CONNECTION",
+                format!("invalid HTTP method '{m}'"),
+                diags,
+            );
+        } else if conn.access == ConnectionAccess::Read
+            && !matches!(u.as_str(), "GET" | "HEAD" | "OPTIONS")
+        {
+            push_diag(
+                conn,
+                DiagnosticSeverity::Error,
+                "INVALID_CONNECTION",
+                format!("http connection with access: read cannot allow method '{u}'"),
+                diags,
+            );
+        }
+    }
+}
+
+fn validate_sql_fields(
+    conn: &ConnectionConfig,
+    workspace_dir: &Path,
+    diags: &mut Vec<ConnectionConfigDiagnostic>,
+) {
+    let Some(driver) = conn.driver else {
+        push_diag(
+            conn,
+            DiagnosticSeverity::Error,
+            "INVALID_CONNECTION",
+            "sql connection requires driver: sqlite | postgres | mysql",
+            diags,
+        );
+        return;
+    };
+    match conn.url.as_deref().map(str::trim) {
+        None | Some("") => push_diag(
+            conn,
+            DiagnosticSeverity::Error,
+            "INVALID_CONNECTION",
+            "sql connection requires a non-empty url",
+            diags,
+        ),
+        Some(raw) if driver == SqlDriver::Sqlite && !has_secret_reference(raw) => {
+            if let Err(e) = resolve_sqlite_target(workspace_dir, raw) {
+                push_diag(conn, DiagnosticSeverity::Error, "INVALID_CONNECTION", e, diags);
+            }
+        }
+        Some(_) => {}
+    }
+    if let Some(m) = conn.max_rows
+        && (m == 0 || m > MAX_SQL_MAX_ROWS)
+    {
+        push_diag(
+            conn,
+            DiagnosticSeverity::Error,
+            "INVALID_CONNECTION",
+            format!("max_rows must be within 1..={MAX_SQL_MAX_ROWS} (got {m})"),
+            diags,
+        );
+    }
+    if let Some(st) = conn.statement_timeout_ms
+        && st < MIN_TIMEOUT_MS
+    {
+        push_diag(
+            conn,
+            DiagnosticSeverity::Error,
+            "INVALID_CONNECTION",
+            format!("statement_timeout_ms must be >= {MIN_TIMEOUT_MS} (got {st})"),
+            diags,
+        );
+    }
+}
+
+fn validate_files_fields(conn: &ConnectionConfig, diags: &mut Vec<ConnectionConfigDiagnostic>) {
+    match conn.root.as_deref().map(str::trim) {
+        None | Some("") => push_diag(
+            conn,
+            DiagnosticSeverity::Error,
+            "INVALID_CONNECTION",
+            "files connection requires a non-empty root",
+            diags,
+        ),
+        Some(raw) if !has_secret_reference(raw) => {
+            let p = Path::new(raw);
+            if !p.is_absolute() && has_parent_escape(raw) {
+                push_diag(
+                    conn,
+                    DiagnosticSeverity::Error,
+                    "INVALID_CONNECTION",
+                    format!("files relative root '{raw}' escapes workspace via '..'"),
+                    diags,
+                );
+            }
+        }
+        Some(_) => {}
+    }
+    for pat in &conn.include {
+        if let Err(e) = globset::Glob::new(pat) {
+            push_diag(
+                conn,
+                DiagnosticSeverity::Error,
+                "INVALID_CONNECTION",
+                format!("invalid include glob '{pat}': {e}"),
+                diags,
+            );
+        }
+    }
+    if conn.max_file_bytes == Some(0) {
+        push_diag(
+            conn,
+            DiagnosticSeverity::Error,
+            "INVALID_CONNECTION",
+            "max_file_bytes must be > 0",
+            diags,
+        );
+    }
+}

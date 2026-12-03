@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use marklet_core::config::connections::{load_connections_yaml, ConnectionsYamlFile};
 use marklet_core::config::models::{
     load_default_model_for_workspace, load_models_for_workspace, ModelConfig,
 };
@@ -14,10 +15,11 @@ use marklet_core::config::schedules::{
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::tools::{load_tools_file, ToolsYamlFile};
 use marklet_core::config::workflow::ParsedWorkflow;
+use marklet_core::config::workspace::{load_workspace_config, WorkspaceConfig};
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::RunEvent;
 use marklet_core::registry::mcp::McpServerState;
-use marklet_core::registry::ToolRegistry;
+use marklet_core::registry::{register_connection_secrets, ToolRegistry};
 use marklet_core::store::starter::{ensure_starter_workspace, seed_workspace_files};
 use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -31,6 +33,8 @@ use crate::DaemonState;
 pub struct WorkspaceRuntime {
     pub workspace: WorkspaceRecord,
     pub tools_file: ToolsYamlFile,
+    pub connections_file: ConnectionsYamlFile,
+    pub workspace_config: WorkspaceConfig,
     pub schedules_file: SchedulesYamlFile,
     pub registry: Arc<ToolRegistry>,
     pub models: BTreeMap<String, ModelConfig>,
@@ -46,6 +50,8 @@ struct LoadedWorkspaceConfigs {
     resolver: Arc<SecretResolver>,
     redactor: Arc<SecretRedactor>,
     tools_file: ToolsYamlFile,
+    connections_file: ConnectionsYamlFile,
+    workspace_config: WorkspaceConfig,
     schedules_file: SchedulesYamlFile,
     models: BTreeMap<String, ModelConfig>,
     default_model: Option<String>,
@@ -210,6 +216,9 @@ impl DaemonState {
                 if p.join("config").exists() {
                     let _ = watcher.watch(&p.join("config"), RecursiveMode::NonRecursive);
                 }
+                if p.join("config/connections").exists() {
+                    let _ = watcher.watch(&p.join("config/connections"), RecursiveMode::NonRecursive);
+                }
             }
         }
 
@@ -283,6 +292,9 @@ impl DaemonState {
         let resolver = Arc::new(SecretResolver::new(self.marklet_home.clone(), Some(&ws_dir)));
         let redactor = Arc::new(SecretRedactor::new());
         let tools_file = load_tools_file(&ws_dir).map_err(|e| e.to_string())?;
+        let connections_file = load_connections_yaml(&ws_dir).unwrap_or_default();
+        let workspace_config = load_workspace_config(&ws_dir).unwrap_or_default();
+        register_connection_secrets(&connections_file.connections, &resolver, &redactor);
         let schedules_file = load_schedules_file(&ws_dir).map_err(|e| e.to_string())?;
         let models =
             load_models_for_workspace(&self.marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
@@ -294,6 +306,8 @@ impl DaemonState {
             resolver,
             redactor,
             tools_file,
+            connections_file,
+            workspace_config,
             schedules_file,
             models,
             default_model,
@@ -335,6 +349,8 @@ impl DaemonState {
         let rt = Arc::new(WorkspaceRuntime {
             workspace: cfg.ws,
             tools_file: cfg.tools_file,
+            connections_file: cfg.connections_file,
+            workspace_config: cfg.workspace_config,
             schedules_file: cfg.schedules_file,
             registry,
             models: cfg.models,
@@ -437,12 +453,21 @@ impl DaemonState {
 
         let registry = Arc::new(ToolRegistry::new(cfg.ws_dir.clone()));
         registry
-            .reload(&cfg.ws_dir, &cfg.tools_file, &cfg.resolver, &cfg.redactor)
+            .reload_with_connections(
+                &cfg.ws_dir,
+                &cfg.tools_file,
+                cfg.connections_file.clone(),
+                cfg.workspace_config.clone(),
+                &cfg.resolver,
+                &cfg.redactor,
+            )
             .await;
 
         let rt = Arc::new(WorkspaceRuntime {
             workspace: cfg.ws,
             tools_file: cfg.tools_file,
+            connections_file: cfg.connections_file,
+            workspace_config: cfg.workspace_config,
             schedules_file: cfg.schedules_file,
             registry,
             models: cfg.models,
