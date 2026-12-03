@@ -238,6 +238,15 @@ pub fn validate_workflow_with_options(
         ));
     }
 
+    if let Some(err) = &wf.conversation_error {
+        diags.push(diag(
+            2,
+            DiagnosticSeverity::Error,
+            "INVALID_CONVERSATION",
+            format!("Workflow `{}` has invalid `conversation` configuration: {err}", wf.name),
+        ));
+    }
+
     if let (Some(dm), Some(models)) = (default_model, opts.registered_models) {
         if !models.contains(dm) {
             diags.push(diag(

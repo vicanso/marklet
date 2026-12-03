@@ -116,6 +116,7 @@ pub fn infer_input_fields_with_workspace(
             step.workflow.as_deref(),
             step.foreach.as_deref(),
             step.checkpoint_key.as_deref(),
+            step.conversation.as_ref().map(|c| c.key.as_str()),
         ]
         .into_iter()
         .flatten()

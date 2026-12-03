@@ -172,7 +172,8 @@ impl TursoStore {
                 && total_tokens.total_tokens == 0
                 && !matches!(
                     latest.status,
-                    RunStatus::Running
+                    RunStatus::Queued
+                        | RunStatus::Running
                         | RunStatus::WaitingApproval
                         | RunStatus::WaitingInput
                         | RunStatus::Failed
@@ -244,7 +245,7 @@ impl TursoStore {
     ) -> Result<Vec<ActiveRunSummary>, String> {
         let conn = self.conn.lock().await;
         let sql = format!(
-            "SELECT {RUN_SELECT_COLS} FROM runs WHERE status IN ('running', 'waiting_approval', 'waiting_input') ORDER BY started_at DESC"
+            "SELECT {RUN_SELECT_COLS} FROM runs WHERE status IN ('queued', 'running', 'waiting_approval', 'waiting_input') ORDER BY started_at DESC"
         );
         let runs = query_all(&conn, &sql, (), row_to_run).await?;
         let now = Utc::now();
@@ -325,6 +326,7 @@ impl TursoStore {
                 RunStatus::Failed => agg.failed_runs += 1,
                 RunStatus::Rejected => agg.rejected_runs += 1,
                 RunStatus::Cancelled => agg.cancelled_runs += 1,
+                RunStatus::Queued => agg.queued_runs += 1,
                 RunStatus::Running => agg.running_runs += 1,
                 RunStatus::WaitingApproval | RunStatus::WaitingInput => {
                     agg.waiting_approval_runs += 1

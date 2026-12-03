@@ -31,9 +31,9 @@ use crate::services::ServiceManager;
 pub use triggers_and_scheduler::check_multi_rule_schedule_due;
 pub use types::{
     default_daemon_port, DaemonConfig, DaemonDiscovery, ManagedServicesOverview, ModelUsageStats,
-    ModelsOverview, ScheduleItemKind, ScheduleStatusItem, ScheduleSummary, StartRunRequest,
-    StatsOverview, ToolsOverview, WorkflowDetail, WorkflowSummary, DEFAULT_DAEMON_PORT,
-    DEFAULT_DEV_DAEMON_PORT,
+    ModelsOverview, RunConversationInput, ScheduleItemKind, ScheduleStatusItem, ScheduleSummary,
+    StartRunRequest, StatsOverview, ToolsOverview, WorkflowDetail, WorkflowSummary,
+    DEFAULT_DAEMON_PORT, DEFAULT_DEV_DAEMON_PORT,
 };
 pub use workspace_runtime::WorkspaceRuntime;
 

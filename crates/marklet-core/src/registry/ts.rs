@@ -403,7 +403,10 @@ pub(super) fn build_run_ctx_value(
         "now": now,
         "testMode": run_state.map(|s| s.test_mode).unwrap_or(false) || has_test_sandbox,
         "actor": actor_val,
-        "conversation": Value::Null,
+        "conversation": run_state
+            .and_then(|s| s.conversation.as_ref())
+            .map(|c| c.to_ts_value())
+            .unwrap_or(Value::Null),
     })
 }
 

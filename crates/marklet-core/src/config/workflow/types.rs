@@ -92,6 +92,34 @@ pub struct ActorMappingConfig {
     pub display_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationKeyConfig {
+    #[serde(default)]
+    pub key: String,
+}
+
+pub const DEFAULT_CONVERSATION_MAX_TURNS: usize = 10;
+pub const DEFAULT_CONVERSATION_TTL: &str = "24h";
+pub const DEFAULT_CONVERSATION_MAX_CHARS: usize = 8_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationPolicyInput {
+    #[serde(default)]
+    pub max_turns: Option<i64>,
+    #[serde(default)]
+    pub ttl: Option<String>,
+    #[serde(default)]
+    pub max_chars: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationPolicy {
+    pub max_turns: usize,
+    pub ttl: String,
+    pub ttl_ms: u64,
+    pub max_chars: usize,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StepDefinition {
     pub id: String,
@@ -103,6 +131,8 @@ pub struct StepDefinition {
     pub workflow: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<ActorMappingConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<ConversationKeyConfig>,
     #[serde(default, rename = "workflow_on", skip_serializing)]
     pub legacy_workflow_on: Option<String>,
     #[serde(default, rename = "workflow_cases", skip_serializing)]
@@ -188,6 +218,8 @@ pub struct TriggerConfig {
     pub input: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<ActorMappingConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<ConversationKeyConfig>,
 }
 
 impl TriggerConfig {
@@ -365,6 +397,8 @@ pub struct WorkflowFrontmatter {
     pub triggers: Vec<TriggerConfig>,
     #[serde(default)]
     pub allowed_actors: Vec<String>,
+    #[serde(default)]
+    pub conversation: Option<ConversationPolicyInput>,
     #[serde(default)]
     pub input_schema: Option<Value>,
     #[serde(default)]
@@ -557,6 +591,54 @@ pub fn parse_workflow_timeout(raw: &str) -> Result<(String, u64), String> {
     Ok((norm, ms / 1000))
 }
 
+/// Parses and validates a conversation `ttl` duration (`1m..=30d`, supporting `ms`, `s`, `m`, `h`, `d`).
+pub fn parse_conversation_ttl_ms(raw: &str) -> Result<(String, u64), String> {
+    parse_duration_ms_inner(raw, 60_000, 30 * 86_400_000, true)
+}
+
+/// Parses and validates workflow frontmatter `conversation:` policy bounds.
+pub fn parse_conversation_policy(
+    input: &ConversationPolicyInput,
+) -> Result<ConversationPolicy, String> {
+    let max_turns_i64 = input
+        .max_turns
+        .unwrap_or(DEFAULT_CONVERSATION_MAX_TURNS as i64);
+    if !(1..=50).contains(&max_turns_i64) {
+        return Err(format!(
+            "`max_turns` must be between 1 and 50 (got {max_turns_i64})"
+        ));
+    }
+
+    let raw_ttl = match input.ttl.as_deref() {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("`ttl` cannot be empty".to_string());
+            }
+            trimmed
+        }
+        None => DEFAULT_CONVERSATION_TTL,
+    };
+    let (norm_ttl, ttl_ms) = parse_conversation_ttl_ms(raw_ttl)
+        .map_err(|e| format!("invalid `ttl` (`1m..=30d` allowed): {e}"))?;
+
+    let max_chars_i64 = input
+        .max_chars
+        .unwrap_or(DEFAULT_CONVERSATION_MAX_CHARS as i64);
+    if !(500..=100_000).contains(&max_chars_i64) {
+        return Err(format!(
+            "`max_chars` must be between 500 and 100000 (got {max_chars_i64})"
+        ));
+    }
+
+    Ok(ConversationPolicy {
+        max_turns: max_turns_i64 as usize,
+        ttl: norm_ttl,
+        ttl_ms,
+        max_chars: max_chars_i64 as usize,
+    })
+}
+
 fn default_max_tool_steps() -> usize {
     5
 }
@@ -611,6 +693,12 @@ pub struct ParsedWorkflow {
     pub triggers: Vec<TriggerConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_actors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<ConversationPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_error: Option<String>,
+    #[serde(default)]
+    pub schedule_has_conversation: bool,
     pub input_schema: Option<Value>,
     #[serde(default)]
     pub output_schema: Option<Value>,

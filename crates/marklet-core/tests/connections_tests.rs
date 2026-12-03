@@ -233,8 +233,8 @@ async fn run_wf(
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
-
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -1284,6 +1284,7 @@ steps:
         &WorkflowTestCase {
             name: "ro_case".to_string(),
             description: None,
+            conversation: None,
             input: json!({}),
             allow_real: vec!["builtin.*".to_string()],
             allow_real_llm: false,
@@ -1314,8 +1315,8 @@ steps:
             cancel_token: None,
             depth: 0,
             parent_trace_id: None,
-
             actor: None,
+            conversation_key: None,
         },
         None,
         sb_ro,
@@ -1346,6 +1347,7 @@ steps:
         &WorkflowTestCase {
             name: "wr_case".to_string(),
             description: None,
+            conversation: None,
             input: json!({}),
             allow_real: vec!["box.write".to_string()],
             allow_real_llm: false,
@@ -1376,8 +1378,8 @@ steps:
             cancel_token: None,
             depth: 0,
             parent_trace_id: None,
-
             actor: None,
+            conversation_key: None,
         },
         None,
         sb_wr,
@@ -1434,6 +1436,7 @@ steps:
             cases: vec![WorkflowTestCase {
                 name: "wildcards".to_string(),
                 description: None,
+                conversation: None,
                 input: json!({}),
                 allow_real: vec!["builtin.*".to_string(), "box.*".to_string()],
                 allow_real_llm: false,
@@ -1457,6 +1460,7 @@ steps:
             cases: vec![WorkflowTestCase {
                 name: "bad_allow_real".to_string(),
                 description: None,
+                conversation: None,
                 input: json!({}),
                 allow_real: vec!["outbox.*".to_string(), "ghost.*".to_string()],
                 allow_real_llm: false,

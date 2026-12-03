@@ -22,6 +22,7 @@ pub(super) async fn cmd_run(
     input_raw: String,
     session: Option<String>,
     workspace: Option<String>,
+    conversation_key: Option<String>,
     no_interactive: bool,
     json_output: bool,
 ) -> Result<(), String> {
@@ -36,6 +37,7 @@ pub(super) async fn cmd_run(
             input,
             session,
             workspace,
+            conversation_key,
             no_interactive,
             json_output,
         )
@@ -48,33 +50,41 @@ pub(super) async fn cmd_run(
         input,
         session,
         workspace,
+        conversation_key,
         no_interactive,
         json_output,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_via_daemon(
     base_url: &str,
     workflow: &str,
     input: Value,
     session: Option<String>,
     workspace: Option<String>,
+    conversation_key: Option<String>,
     no_interactive: bool,
     json_output: bool,
 ) -> Result<(), String> {
     let client = reqwest::Client::new();
     let workspace_id = resolve_daemon_workspace(&client, base_url, workspace.as_deref()).await?;
 
+    let mut payload = json!({
+        "workspace_id": workspace_id,
+        "workflow_name": workflow,
+        "input": input,
+        "session_id": session,
+        "source": "cli"
+    });
+    if let Some(key) = conversation_key {
+        payload["conversation"] = json!({ "key": key });
+    }
+
     let resp = client
         .post(format!("{base_url}/api/v1/runs?stream=true"))
-        .json(&json!({
-            "workspace_id": workspace_id,
-            "workflow_name": workflow,
-            "input": input,
-            "session_id": session,
-            "source": "cli"
-        }))
+        .json(&payload)
         .send()
         .await
         .map_err(|e| format!("failed to contact daemon: {e}"))?;
@@ -89,6 +99,7 @@ async fn run_via_daemon(
     let mut buffer = String::new();
     let mut final_run: Option<Value> = None;
     let mut printed_stream_header = false;
+    let mut printed_run_header = false;
 
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| e.to_string())?;
@@ -109,10 +120,14 @@ async fn run_via_daemon(
             };
             match evt {
                 RunEvent::RunStarted { run } => {
-                    if !json_output {
+                    if !json_output && !printed_run_header {
+                        printed_run_header = true;
                         eprintln!(
-                            "[marklet] session={} trace={} workflow={}",
-                            run.session_id, run.trace_id, run.workflow_name
+                            "[marklet] session={} trace={} workflow={} status={}",
+                            run.session_id,
+                            run.trace_id,
+                            run.workflow_name,
+                            run.status.as_str()
                         );
                     }
                 }
@@ -288,12 +303,14 @@ async fn resolve_daemon_workspace(
         .to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_offline_direct(
     marklet_home: &Path,
     workflow_name: &str,
     input: Value,
     session: Option<String>,
     workspace: Option<String>,
+    conversation_key: Option<String>,
     no_interactive: bool,
     json_output: bool,
 ) -> Result<(), String> {
@@ -371,6 +388,30 @@ async fn run_offline_direct(
             .collect::<Vec<_>>()
             .join("\n")
     })?;
+    if let Some(err) = &wf.conversation_error {
+        return Err(format!(
+            "Workflow `{}` has invalid `conversation` configuration: {err}",
+            wf.name
+        ));
+    }
+    let normalized_conv_key = match conversation_key {
+        None => None,
+        Some(raw_key) => {
+            let trimmed = raw_key.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(
+                    "conversation_key_empty: conversation.key cannot be empty".to_string()
+                );
+            }
+            if wf.conversation.is_none() {
+                return Err(format!(
+                    "conversation_not_declared: workflow `{}` does not declare a `conversation` policy",
+                    wf.name
+                ));
+            }
+            Some(trimmed)
+        }
+    };
 
     let (events_tx, mut events_rx) = broadcast::channel(256);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
@@ -478,6 +519,7 @@ async fn run_offline_direct(
         depth: 0,
         parent_trace_id: None,
         actor: None,
+        conversation_key: normalized_conv_key,
     })
     .await?;
 

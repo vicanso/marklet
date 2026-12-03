@@ -244,6 +244,7 @@ async fn end_to_end_workflow_with_mcp_approval_and_jsonl() {
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .expect("run completes");
@@ -351,6 +352,7 @@ async fn approval_rejected_in_llm_loop_returns_graceful_reply() {
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .expect("run finishes gracefully");
@@ -457,6 +459,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -684,6 +687,7 @@ visits={{loop.visits.classify}} steps={{loop.step_count}}
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -1309,6 +1313,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -1352,6 +1357,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -1424,6 +1430,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -1529,6 +1536,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -2164,6 +2172,7 @@ Skipped.
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -2332,6 +2341,7 @@ hello
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .expect("run completes");
@@ -2447,6 +2457,7 @@ Handled.
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -2510,6 +2521,7 @@ Handled.
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -2818,6 +2830,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -2860,6 +2873,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -2987,6 +3001,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -3132,6 +3147,8 @@ Reply briefly with ok.
             latency_ms: 10,
             started_at: (chrono::Utc::now() - Duration::hours(2)).to_rfc3339(),
             finished_at: Some((chrono::Utc::now() - Duration::hours(2)).to_rfc3339()),
+            conversation_key: None,
+            conversation_owner: None,
         })
         .await
         .unwrap();
@@ -3157,6 +3174,7 @@ Reply briefly with ok.
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -3189,6 +3207,8 @@ Reply briefly with ok.
             latency_ms: 10,
             started_at: (chrono::Utc::now() - Duration::minutes(5)).to_rfc3339(),
             finished_at: Some((chrono::Utc::now() - Duration::minutes(5)).to_rfc3339()),
+            conversation_key: None,
+            conversation_owner: None,
         })
         .await
         .unwrap();
@@ -3214,6 +3234,7 @@ Reply briefly with ok.
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -3275,6 +3296,7 @@ Say bye.
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -3354,6 +3376,8 @@ async fn evaluate_workflow_token_budget_reports_usage_remaining_exceeded_and_res
         latency_ms: 10,
         started_at: (now - Duration::minutes(ago_mins)).to_rfc3339(),
         finished_at: Some((now - Duration::minutes(ago_mins)).to_rfc3339()),
+        conversation_key: None,
+        conversation_owner: None,
     };
 
     // Expired run outside 1h window (ignored)
@@ -3490,6 +3514,7 @@ HAD_CONTENT
             parent_trace_id: None,
 
             actor: None,
+            conversation_key: None,
         })
         .await
         .unwrap();
@@ -3575,6 +3600,7 @@ NON_EMPTY_FALLBACK
             parent_trace_id: None,
 
             actor: None,
+            conversation_key: None,
         })
         .await
         .unwrap();
@@ -3921,6 +3947,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -4069,6 +4096,7 @@ attempts={{steps.call_flaky.meta.attempts}};err=[{{steps.call_flaky.error}}];ok=
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -4135,6 +4163,7 @@ failed_status={{steps.always_bad.meta.status}};attempts={{steps.always_bad.meta.
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -4255,6 +4284,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -4377,6 +4407,7 @@ RECOVERED
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -4436,6 +4467,7 @@ RECOVERED
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -4555,6 +4587,7 @@ SHOULD_NOT_RUN
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -4607,6 +4640,7 @@ err={{steps.bad_fan.error}}
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -4826,6 +4860,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -4858,6 +4893,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -4898,6 +4934,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -5029,6 +5066,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -5320,6 +5358,7 @@ Hello {{input.name}}
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -5487,6 +5526,7 @@ Explain {{input.topic}} in three bullet points.
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -5786,6 +5826,7 @@ Captured {{steps.call_bad.error}}
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -5836,6 +5877,7 @@ Call the tool to verify.
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -6069,6 +6111,7 @@ A=[{{context.a}}|{{context.a.last}}] B=[{{context.b.last}}]
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -6472,6 +6515,7 @@ Look up topic {{input.topic}} using the helper workflow.
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -6644,6 +6688,7 @@ Run gated_helper.
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -6693,6 +6738,7 @@ Run gated_helper.
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -6980,6 +7026,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -7065,6 +7112,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -7206,6 +7254,7 @@ ctx=[{{context}}] m1={{steps.m1.output}} m3={{steps.m3.output}} k1={{state.k1}} 
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -7300,6 +7349,7 @@ g1={{steps.g1.output}} g2={{steps.g2.output}}
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -7374,6 +7424,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -7503,6 +7554,7 @@ steps:
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -7651,6 +7703,7 @@ deploying {{steps.ask_env.output.env}}
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -7702,6 +7755,7 @@ timedout={{steps.wait_user.error}}
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -8581,6 +8635,7 @@ Prepare check
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -8682,6 +8737,7 @@ Notify ops team
         parent_trace_id: None,
 
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -9607,6 +9663,7 @@ steps:
         depth: 0,
         parent_trace_id: None,
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -9754,6 +9811,7 @@ steps:
             display_name: None,
             groups: Vec::new(),
         }),
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -9792,6 +9850,7 @@ steps:
             display_name: Some("Alice".to_string()),
             groups: Vec::new(),
         }),
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -9850,6 +9909,7 @@ Denied cleanly: {{steps.narrow_deny.error}}
         depth: 0,
         parent_trace_id: None,
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -10122,6 +10182,7 @@ EMPTY_ROUTED non_empty={{steps.non_empty_q.meta.empty}} zero={{steps.zero_q.meta
         depth: 0,
         parent_trace_id: None,
         actor: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -10134,4 +10195,1664 @@ EMPTY_ROUTED non_empty={{steps.non_empty_q.meta.empty}} zero={{steps.zero_q.meta
     let meta_json_str = out.split("non_ret_meta=").nth(1).unwrap().trim();
     let meta_val: serde_json::Value = serde_json::from_str(meta_json_str).unwrap();
     assert!(meta_val.get("empty").is_none(), "{meta_val}");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_phase8a_exec_params(
+    trace_id: &str,
+    ws_rec: WorkspaceRecord,
+    workflow: marklet_core::config::workflow::ParsedWorkflow,
+    input: serde_json::Value,
+    models: BTreeMap<String, marklet_core::config::models::ModelConfig>,
+    registry: Arc<ToolRegistry>,
+    resolver: Arc<SecretResolver>,
+    redactor: Arc<SecretRedactor>,
+    store: Arc<TursoStore>,
+    broker: Arc<ApprovalBroker>,
+    events_tx: broadcast::Sender<RunEvent>,
+    actor: Option<marklet_core::config::actors::Actor>,
+    conversation_key: Option<String>,
+) -> ExecuteRunParams {
+    ExecuteRunParams {
+        trace_id: trace_id.to_string(),
+        session_id: format!("sess_{trace_id}"),
+        workspace: ws_rec,
+        workflow,
+        input,
+        source: "api".to_string(),
+        models,
+        default_model: Some("mock-smart".to_string()),
+        registry,
+        resolver,
+        redactor,
+        store,
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor,
+        conversation_key,
+    }
+}
+
+#[test]
+fn phase8a_conversation_static_validation_and_bounds() {
+    use marklet_core::config::workflow::{
+        collect_workspace_workflows, validate_workflow_with_options, WorkflowValidationOptions,
+    };
+    use marklet_core::testing::{validate_workspace_test_files, TestValidationContext};
+
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("workflows")).unwrap();
+
+    // Target workflows: one with conversation policy, one without.
+    std::fs::write(
+        ws.join("workflows/chat_callee.md"),
+        r#"---
+name: chat_callee
+conversation:
+  max_turns: 5
+  ttl: 1h
+  max_chars: 4000
+steps:
+  - id: done
+    type: end
+    terminal: true
+---
+## done
+ok
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("workflows/plain_callee.md"),
+        r#"---
+name: plain_callee
+steps:
+  - id: done
+    type: end
+    terminal: true
+---
+## done
+ok
+"#,
+    )
+    .unwrap();
+
+    let contracts = collect_workspace_workflows(&ws.join("workflows"));
+    let avail = HashSet::from(["chat_callee".to_string(), "plain_callee".to_string()]);
+    let opts = WorkflowValidationOptions {
+        available_workflows: Some(&avail),
+        workflow_contracts: Some(&contracts),
+        workspace_dir: Some(ws),
+        ..Default::default()
+    };
+
+    // 1. Out-of-bounds max_turns / ttl / max_chars -> INVALID_CONVERSATION
+    for bad_conv in [
+        "max_turns: 0",
+        "max_turns: 51",
+        "ttl: 30s",
+        "ttl: 31d",
+        "ttl: not_a_dur",
+        "max_chars: 499",
+        "max_chars: 100001",
+    ] {
+        let md = format!(
+            "---\nname: bad_policy\nconversation:\n  {bad_conv}\nsteps:\n  - id: done\n    type: end\n    terminal: true\n---\n"
+        );
+        let wf = parse_workflow_markdown(&md).unwrap();
+        let diags = validate_workflow_with_options(&wf, &opts);
+        assert!(
+            diags.iter().any(|d| d.code == "INVALID_CONVERSATION" && d.severity == DiagnosticSeverity::Error),
+            "expected INVALID_CONVERSATION for `{bad_conv}`, got {diags:?}"
+        );
+    }
+
+    // 2. Webhook trigger with conversation.key on workflow lacking `conversation:` -> CONVERSATION_NOT_DECLARED
+    let wh_missing = parse_workflow_markdown(
+        r#"---
+name: wh_no_policy
+triggers:
+  - type: webhook
+    id: hook1
+    conversation:
+      key: "{{body.thread}}"
+steps:
+  - id: done
+    type: end
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let d_wh = validate_workflow_with_options(&wh_missing, &opts);
+    assert!(
+        d_wh.iter()
+            .any(|d| d.code == "CONVERSATION_NOT_DECLARED" && d.severity == DiagnosticSeverity::Error),
+        "{d_wh:?}"
+    );
+
+    // 3. `workflow` step supplying conversation.key for callee lacking `conversation:` -> CONVERSATION_NOT_DECLARED
+    //    AND `workflow` step supplying conversation.key for callee WITH `conversation:` -> clean!
+    let step_missing = parse_workflow_markdown(
+        r#"---
+name: caller_step_bad
+steps:
+  - id: call_plain
+    type: workflow
+    workflow: plain_callee
+    conversation:
+      key: "k1"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let d_step_bad = validate_workflow_with_options(&step_missing, &opts);
+    assert!(
+        d_step_bad
+            .iter()
+            .any(|d| d.code == "CONVERSATION_NOT_DECLARED" && d.severity == DiagnosticSeverity::Error),
+        "{d_step_bad:?}"
+    );
+
+    let step_ok = parse_workflow_markdown(
+        r#"---
+name: caller_step_ok
+steps:
+  - id: call_chat
+    type: workflow
+    workflow: chat_callee
+    conversation:
+      key: "{{input.thread}}"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let d_step_ok = validate_workflow_with_options(&step_ok, &opts);
+    assert!(
+        d_step_ok.iter().all(|d| d.severity != DiagnosticSeverity::Error),
+        "{d_step_ok:?}"
+    );
+
+    // 4. file_watch & schedule triggers with conversation -> CONVERSATION_KEY_ON_UNSUPPORTED_TRIGGER
+    let fw_bad = parse_workflow_markdown(
+        r#"---
+name: fw_conv_bad
+conversation:
+  max_turns: 5
+triggers:
+  - type: file_watch
+    id: fw1
+    path: ./docs
+    conversation:
+      key: "k1"
+steps:
+  - id: done
+    type: end
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let d_fw = validate_workflow_with_options(&fw_bad, &opts);
+    assert!(
+        d_fw.iter().any(|d| {
+            d.code == "CONVERSATION_KEY_ON_UNSUPPORTED_TRIGGER"
+                && d.severity == DiagnosticSeverity::Error
+        }),
+        "{d_fw:?}"
+    );
+
+    let sched_bad = parse_workflow_markdown(
+        r#"---
+name: sched_conv_bad
+conversation:
+  max_turns: 5
+schedule:
+  enabled: true
+  cron: "0 * * * *"
+  conversation:
+    key: "k1"
+steps:
+  - id: done
+    type: end
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let d_sched = validate_workflow_with_options(&sched_bad, &opts);
+    assert!(
+        d_sched.iter().any(|d| {
+            d.code == "CONVERSATION_KEY_ON_UNSUPPORTED_TRIGGER"
+                && d.severity == DiagnosticSeverity::Error
+        }),
+        "{d_sched:?}"
+    );
+
+    // 5. Non-workflow step (`end`) with `conversation:` -> STEP_FIELD_NOT_ALLOWED
+    let non_wf_step = parse_workflow_markdown(
+        r#"---
+name: non_wf_step_conv
+conversation:
+  max_turns: 5
+steps:
+  - id: done
+    type: end
+    conversation:
+      key: "k1"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let d_nws = validate_workflow_with_options(&non_wf_step, &opts);
+    assert!(
+        d_nws
+            .iter()
+            .any(|d| d.code == "STEP_FIELD_NOT_ALLOWED" && d.severity == DiagnosticSeverity::Error),
+        "{d_nws:?}"
+    );
+
+    // 6. Test file validation -> INVALID_TEST_CONVERSATION
+    let empty_set = HashSet::new();
+    let tv_ctx = TestValidationContext {
+        available_workflows: &avail,
+        workflow_contracts: &contracts,
+        registered_tools: &empty_set,
+        approval_gated_tools: &empty_set,
+        configured_mcp_servers: &empty_set,
+    };
+
+    let test_no_policy_path = ws.join("workflows/plain_callee.test.yaml");
+    std::fs::write(
+        &test_no_policy_path,
+        "cases:\n  - name: bad_case\n    conversation:\n      key: c1\n      turns: []\n    input: {}\n",
+    )
+    .unwrap();
+    let td1 = validate_workspace_test_files(ws, &tv_ctx);
+    assert!(td1.iter().any(|d| d.code == "INVALID_TEST_CONVERSATION"), "{td1:?}");
+    let _ = std::fs::remove_file(&test_no_policy_path);
+
+    let test_bad_turn_path = ws.join("workflows/chat_callee.test.yaml");
+    std::fs::write(
+        &test_bad_turn_path,
+        "cases:\n  - name: missing_output\n    conversation:\n      turns:\n        - input: { q: hi }\n    input: {}\n",
+    )
+    .unwrap();
+    let td2 = validate_workspace_test_files(ws, &tv_ctx);
+    assert!(td2.iter().any(|d| d.code == "INVALID_TEST_CONVERSATION"), "{td2:?}");
+}
+
+#[tokio::test]
+async fn phase8a_conversation_followup_templates_ts_ctx_max_chars_and_nokey() {
+    use marklet_core::config::actors::{Actor, ActorKind};
+
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("workflows")).unwrap();
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: inspect_conv
+    type: ts
+    description: Inspect ctx.run.conversation and rendered template arguments
+    code: |
+      export default async function (args, ctx) {
+        const conv = ctx.run.conversation;
+        return {
+          answer: "ans:" + args.q,
+          time_range: args.range,
+          prev_range: args.prev_range_tpl ?? "",
+          conv_key_tpl: args.conv_key_tpl ?? "",
+          turn_actor: args.turn_actor_tpl ?? "",
+          ts_has_conv: conv !== null,
+          ts_first_run_id: conv && conv.turns.length > 0 ? conv.turns[0].runId : null,
+          ts_last_time_range: conv && conv.last && conv.last.output ? conv.last.output.time_range : null,
+          ts_turn_count: conv ? conv.turns.length : 0,
+          transcript: args.transcript ?? ""
+        };
+      }
+"#,
+    )
+    .unwrap();
+    let wf_md = r#"---
+name: follow_wf
+conversation:
+  max_turns: 10
+  ttl: 24h
+  max_chars: 500
+output_schema:
+  type: object
+  properties:
+    answer: { type: string }
+    time_range: { type: string }
+    prev_range: { type: string }
+    conv_key_tpl: { type: string }
+    turn_actor: { type: string }
+    ts_has_conv: { type: boolean }
+    ts_first_run_id: { type: ["string", "null"] }
+    ts_last_time_range: { type: ["string", "null"] }
+    ts_turn_count: { type: integer }
+    transcript: { type: string }
+  required: ["answer", "time_range", "prev_range", "conv_key_tpl", "turn_actor", "ts_has_conv", "ts_first_run_id", "ts_last_time_range", "ts_turn_count", "transcript"]
+steps:
+  - id: spy
+    type: tool
+    tool: inspect_conv
+    args:
+      q: "{{input.q}}"
+      range: "{{input.range}}"
+      prev_range_tpl: "{{conversation.last.output.time_range?}}"
+      conv_key_tpl: "{{conversation.key?}}"
+      turn_actor_tpl: "{{conversation.turns.0.actor?}}"
+      transcript: "{{conversation}}"
+  - id: route_prev
+    type: branch
+    on: "{{steps.spy.output.ts_turn_count}}"
+    cases:
+      "0": reply
+      default: spy_strict
+  - id: reply
+    type: end
+    terminal: true
+  - id: spy_strict
+    type: tool
+    tool: inspect_conv
+    args:
+      q: "{{input.q}}"
+      range: "{{input.range}}"
+      prev_range_tpl: "{{conversation.last.output.time_range}}"
+      conv_key_tpl: "{{conversation.key}}"
+      turn_actor_tpl: "{{conversation.turns.0.actor}}"
+      transcript: "{{conversation}}"
+  - id: reply_followup
+    type: end
+    terminal: true
+---
+## reply
+{{steps.spy.output}}
+
+## reply_followup
+{{steps.spy_strict.output}}
+"#;
+    let wf = parse_workflow_markdown(wf_md).unwrap();
+    std::fs::write(ws.join("workflows/follow_wf.md"), wf_md).unwrap();
+
+    let tools_file = load_tools_file(ws).unwrap();
+    let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register("sk-conv-secret-123");
+    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    registry.reload(ws, &tools_file, &resolver, &redactor).await;
+    let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_conv_follow".to_string(),
+        name: "ws_conv_follow".to_string(),
+        path: ws.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let (events_tx, _) = broadcast::channel(32);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let mut models = BTreeMap::new();
+    models.insert("mock-smart".to_string(), builtin_mock_model());
+    let actor = Some(Actor {
+        kind: ActorKind::User,
+        id: "alice@acme.com".to_string(),
+        display_name: None,
+        groups: vec![],
+    });
+
+    // Run 1: asks "上周" with secret in input; starts empty and appends structured output.
+    let run1 = execute_workflow_run(build_phase8a_exec_params(
+        "trc_follow_1",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({ "q": "上周", "range": "2026-11-23..2026-11-29", "secret": "sk-conv-secret-123" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        actor.clone(),
+        Some("chat-1".to_string()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(run1.status, RunStatus::Completed, "{:?}", run1.error);
+    assert_eq!(run1.conversation_key.as_deref(), Some("chat-1"));
+    assert_eq!(run1.conversation_owner.as_deref(), Some("follow_wf"));
+
+    // Run 2: follow-up "那上上周呢？" on same key reads Run 1 structured output via template & TS ctx.
+    let run2 = execute_workflow_run(build_phase8a_exec_params(
+        "trc_follow_2",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({ "q": "那上上周呢？", "range": "2026-11-16..2026-11-22" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        actor.clone(),
+        Some("chat-1".to_string()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(run2.status, RunStatus::Completed, "{:?}", run2.error);
+    let out2: serde_json::Value = serde_json::from_str(run2.final_output.as_deref().unwrap()).unwrap();
+    assert_eq!(out2["prev_range"], "2026-11-23..2026-11-29");
+    assert_eq!(out2["conv_key_tpl"], "chat-1");
+    assert_eq!(out2["turn_actor"], "alice@acme.com");
+    assert_eq!(out2["ts_has_conv"], true);
+    assert_eq!(out2["ts_turn_count"], 1);
+    assert_eq!(out2["ts_first_run_id"], "trc_follow_1");
+    assert_eq!(out2["ts_last_time_range"], "2026-11-23..2026-11-29");
+    let tr2 = out2["transcript"].as_str().unwrap();
+    assert!(tr2.contains("2026-11-23..2026-11-29"), "{tr2}");
+    assert!(!tr2.contains("sk-conv-secret-123"), "secret leaked into transcript: {tr2}");
+    assert!(tr2.contains("[REDACTED]"), "{tr2}");
+
+    // Run 3 without any conversation_key runs normally with `ctx.run.conversation === null` and never appends.
+    let run_nokey = execute_workflow_run(build_phase8a_exec_params(
+        "trc_follow_nokey",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({ "q": "stateless", "range": "none" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        actor.clone(),
+        None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(run_nokey.status, RunStatus::Completed, "{:?}", run_nokey.error);
+    let out_nk: serde_json::Value =
+        serde_json::from_str(run_nokey.final_output.as_deref().unwrap()).unwrap();
+    assert_eq!(out_nk["ts_has_conv"], false);
+    assert_eq!(out_nk["transcript"], "");
+    assert_eq!(store.count_conversation_turns_raw(&ws_rec.id, "follow_wf", "chat-1").await.unwrap(), 2);
+
+    // Run 4 with a long input exceeds `max_chars: 500`, so Run 5 sees oldest turns trimmed while staying <= 500 chars.
+    let run4 = execute_workflow_run(build_phase8a_exec_params(
+        "trc_follow_4",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({ "q": "Q".repeat(220), "range": "2026-11-09..2026-11-15" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        actor.clone(),
+        Some("chat-1".to_string()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(run4.status, RunStatus::Completed, "{:?}", run4.error);
+    let run5 = execute_workflow_run(build_phase8a_exec_params(
+        "trc_follow_5",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({ "q": "check_trim", "range": "latest" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        actor,
+        Some("chat-1".to_string()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(run5.status, RunStatus::Completed, "{:?}", run5.error);
+    let out5: serde_json::Value = serde_json::from_str(run5.final_output.as_deref().unwrap()).unwrap();
+    let tr5 = out5["transcript"].as_str().unwrap();
+    assert!(tr5.chars().count() <= 500, "transcript exceeded max_chars: {}", tr5.chars().count());
+    assert!(tr5.contains("2026-11-09..2026-11-15"), "newest prior turn should be retained: {tr5}");
+    assert!(!tr5.contains("2026-11-23..2026-11-29"), "oldest turn should be dropped: {tr5}");
+
+    // Runtime checks: empty key -> conversation_key_empty; workflow lacking policy -> conversation_not_declared.
+    let err_empty = execute_workflow_run(build_phase8a_exec_params(
+        "trc_empty_key",
+        ws_rec.clone(),
+        wf,
+        json!({ "q": "x", "range": "x" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        None,
+        Some("   ".to_string()),
+    ))
+    .await
+    .unwrap_err();
+    assert!(err_empty.starts_with("conversation_key_empty:"), "{err_empty}");
+
+    let plain_wf = parse_workflow_markdown("---\nname: no_conv\nsteps:\n  - id: done\n    type: end\n    terminal: true\n---\n").unwrap();
+    let err_undecl = execute_workflow_run(build_phase8a_exec_params(
+        "trc_undecl",
+        ws_rec,
+        plain_wf,
+        json!({}),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store,
+        broker,
+        events_tx,
+        None,
+        Some("chat-1".to_string()),
+    ))
+    .await
+    .unwrap_err();
+    assert!(err_undecl.starts_with("conversation_not_declared:"), "{err_undecl}");
+}
+
+#[tokio::test]
+async fn phase8a_conversation_fifo_serialization_and_cross_key_parallelism() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("workflows")).unwrap();
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: gated_echo
+    type: bash
+    description: Requires approval
+    require_approval: true
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' \"$1\"", "--", "{{val}}"]
+    parameters:
+      type: object
+      properties:
+        val: { type: string }
+      required: ["val"]
+  - name: plain_echo
+    type: ts
+    description: Plain echo + conversation count
+    code: |
+      export default async function (args, ctx) {
+        const count = ctx.run.conversation ? ctx.run.conversation.turns.length : 0;
+        const prev = ctx.run.conversation && ctx.run.conversation.last && ctx.run.conversation.last.output ? ctx.run.conversation.last.output.text : "";
+        return "cur=" + args.val + " prev=" + prev + " count=" + count;
+      }
+"#,
+    )
+    .unwrap();
+
+    let wf_md = r#"---
+name: fifo_wf
+conversation:
+  max_turns: 10
+steps:
+  - id: route
+    type: branch
+    on: "{{input.gate}}"
+    cases:
+      "true": echo_gated
+      default: echo_plain
+  - id: echo_gated
+    type: tool
+    tool: gated_echo
+    args:
+      val: "{{input.msg}}"
+    terminal: true
+  - id: echo_plain
+    type: tool
+    tool: plain_echo
+    args:
+      val: "{{input.msg}}"
+    terminal: true
+---
+"#;
+    let wf = parse_workflow_markdown(wf_md).unwrap();
+    let tools_file = load_tools_file(ws).unwrap();
+    let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    registry.reload(ws, &tools_file, &resolver, &redactor).await;
+    let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_fifo".to_string(),
+        name: "ws_fifo".to_string(),
+        path: ws.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let models = BTreeMap::from([("mock-smart".to_string(), builtin_mock_model())]);
+
+    // 1. Start Run A1 (gated) holding key "key-A".
+    let h_a1 = tokio::spawn(execute_workflow_run(build_phase8a_exec_params(
+        "trc_fifo_a1",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({ "msg": "A1", "gate": "true" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        None,
+        Some("key-A".to_string()),
+    )));
+
+    // Wait until A1 reaches ApprovalRequested (it holds key-A lock).
+    let approval_id = loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), events_rx.recv())
+            .await
+            .expect("approval timeout")
+            .unwrap()
+        {
+            RunEvent::ApprovalRequested { approval } if approval.trace_id == "trc_fifo_a1" => {
+                break approval.approval_id;
+            }
+            _ => {}
+        }
+    };
+
+    // 2. While A1 holds key-A, spawn A2 & A3 on key-A (queued FIFO) AND B1 on key-B (concurrent).
+    let h_a2 = tokio::spawn(execute_workflow_run(build_phase8a_exec_params(
+        "trc_fifo_a2",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({ "msg": "A2", "gate": "false" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        None,
+        Some("key-A".to_string()),
+    )));
+    // Wait until A2 persists Queued before spawning A3 so FIFO ordering (A2 before A3) is deterministic.
+    let mut a2_queued_event = false;
+    while !a2_queued_event {
+        if let RunEvent::RunStarted { run } = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            events_rx.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        {
+            if run.trace_id == "trc_fifo_a2" && run.status == RunStatus::Queued {
+                a2_queued_event = true;
+            }
+        }
+    }
+
+    let h_a3 = tokio::spawn(execute_workflow_run(build_phase8a_exec_params(
+        "trc_fifo_a3",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({ "msg": "A3", "gate": "false" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        None,
+        Some("key-A".to_string()),
+    )));
+
+    // Key B runs and finishes WITHOUT waiting for key A's approval!
+    let run_b1 = execute_workflow_run(build_phase8a_exec_params(
+        "trc_fifo_b1",
+        ws_rec.clone(),
+        wf,
+        json!({ "msg": "B1", "gate": "false" }),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store.clone(),
+        broker.clone(),
+        events_tx,
+        None,
+        Some("key-B".to_string()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(run_b1.status, RunStatus::Completed, "{:?}", run_b1.error);
+
+    // Verify A2 & A3 are still persisted in `Queued` state while A1 holds lock A.
+    let a2_detail = store.get_run_detail("trc_fifo_a2").await.unwrap().unwrap();
+    assert_eq!(a2_detail.run.status, RunStatus::Queued);
+    assert!(a2_detail.steps.is_empty());
+
+    // 3. Approve A1 -> A1 completes, then A2 runs (sees A1), then A3 runs (sees A2).
+    broker
+        .decide(
+            &approval_id,
+            ApprovalDecision {
+                approved: true,
+                reason: None,
+                decided_by: "tester".to_string(),
+                edited_args: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let run_a1 = h_a1.await.unwrap().unwrap();
+    let run_a2 = h_a2.await.unwrap().unwrap();
+    let run_a3 = h_a3.await.unwrap().unwrap();
+    assert_eq!(run_a1.status, RunStatus::Completed, "{:?}", run_a1.error);
+    assert_eq!(run_a2.status, RunStatus::Completed, "{:?}", run_a2.error);
+    assert_eq!(run_a3.status, RunStatus::Completed, "{:?}", run_a3.error);
+    assert!(run_a2.final_output.as_deref().unwrap().contains("prev=A1"), "{:?}", run_a2.final_output);
+    assert!(run_a3.final_output.as_deref().unwrap().contains("prev=cur=A2"), "{:?}", run_a3.final_output);
+    assert!(run_a3.final_output.as_deref().unwrap().contains("count=2"), "{:?}", run_a3.final_output);
+
+    let turns_a = store
+        .load_conversation_turns(&ws_rec.id, "fifo_wf", "key-A", 86_400_000, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        turns_a.iter().map(|t| t.run_id.as_str()).collect::<Vec<_>>(),
+        vec!["trc_fifo_a1", "trc_fifo_a2", "trc_fifo_a3"]
+    );
+}
+
+#[tokio::test]
+async fn phase8a_conversation_failed_rejected_cancelled_never_append_and_ttl_max_turns() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("workflows")).unwrap();
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: maybe_fail
+    type: ts
+    description: Optionally fails or echoes with turn count
+    code: |
+      export default async function (args, ctx) {
+        if (args.fail === "yes") {
+          throw new Error("boom_mid_step");
+        }
+        const prev_len = ctx.run.conversation ? ctx.run.conversation.turns.length : 0;
+        return { msg: args.msg, prev_len };
+      }
+  - name: gated_tool
+    type: bash
+    description: Approval gated
+    require_approval: true
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' \"$1\"", "--", "{{msg}}"]
+    parameters:
+      type: object
+      properties:
+        msg: { type: string }
+      required: ["msg"]
+"#,
+    )
+    .unwrap();
+
+    let wf_md = r#"---
+name: trim_ttl_wf
+conversation:
+  max_turns: 2
+  ttl: 1m
+  max_chars: 2000
+output_schema:
+  type: object
+  properties:
+    msg: { type: string }
+    prev_len: { type: integer }
+  required: ["msg", "prev_len"]
+steps:
+  - id: work
+    type: tool
+    tool: maybe_fail
+    args:
+      msg: "{{input.msg}}"
+      fail: "{{input.fail}}"
+  - id: gate
+    type: branch
+    on: "{{input.reject}}"
+    cases:
+      "yes": need_approval
+      default: check_json
+  - id: need_approval
+    type: tool
+    tool: gated_tool
+    args:
+      msg: "{{input.msg}}"
+  - id: check_json
+    type: branch
+    on: "{{input.bad_json}}"
+    cases:
+      "yes": bad_done
+      default: done
+  - id: bad_done
+    type: end
+    terminal: true
+  - id: done
+    type: end
+    terminal: true
+---
+## bad_done
+not_valid_json
+
+## done
+{{steps.work.output}}
+"#;
+    let wf = parse_workflow_markdown(wf_md).unwrap();
+    let tools_file = load_tools_file(ws).unwrap();
+    let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    registry.reload(ws, &tools_file, &resolver, &redactor).await;
+    let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_ttl".to_string(),
+        name: "ws_ttl".to_string(),
+        path: ws.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let models = BTreeMap::from([("mock-smart".to_string(), builtin_mock_model())]);
+
+    // 1. Seed a stale turn older than `1m` (5 minutes ago) directly in TursoStore.
+    let stale_ts = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    store
+        .append_conversation_turn(
+            &ws_rec.id,
+            "trim_ttl_wf",
+            "ttl-k",
+            "trc_stale",
+            "local",
+            &json!({ "msg": "ancient" }),
+            &json!({ "msg": "ancient", "prev_len": 0 }),
+            &stale_ts,
+            2,
+        )
+        .await
+        .unwrap();
+
+    // New run lazily expires the stale row -> starts fresh (`prev_len == 0`) and stores only Turn 1!
+    let r_fresh = execute_workflow_run(build_phase8a_exec_params(
+        "trc_fresh_1",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({ "msg": "fresh-1", "fail": "no", "reject": "no", "bad_json": "no" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        None,
+        Some("ttl-k".to_string()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(r_fresh.status, RunStatus::Completed, "{:?}", r_fresh.error);
+    let out_fresh: serde_json::Value =
+        serde_json::from_str(r_fresh.final_output.as_deref().unwrap()).unwrap();
+    assert_eq!(out_fresh["prev_len"], 0);
+    assert_eq!(store.count_conversation_turns_raw(&ws_rec.id, "trim_ttl_wf", "ttl-k").await.unwrap(), 1);
+
+    // 2. Failed mid-step never appends.
+    let r_fail = execute_workflow_run(build_phase8a_exec_params(
+        "trc_err_fail",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({ "msg": "fail", "fail": "yes", "reject": "no", "bad_json": "no" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        None,
+        Some("ttl-k".to_string()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(r_fail.status, RunStatus::Failed);
+
+    // 3. Output schema violation never appends.
+    let r_bad_schema = execute_workflow_run(build_phase8a_exec_params(
+        "trc_err_schema",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({ "msg": "badschema", "fail": "no", "reject": "no", "bad_json": "yes" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        None,
+        Some("ttl-k".to_string()),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(r_bad_schema.status, RunStatus::Failed);
+    assert!(r_bad_schema.error.as_deref().unwrap_or("").starts_with("output_schema_violation:"));
+
+    // 4. Rejected approval never appends.
+    let h_rej = tokio::spawn(execute_workflow_run(build_phase8a_exec_params(
+        "trc_err_rej",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({ "msg": "reject-me", "fail": "no", "reject": "yes", "bad_json": "no" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        None,
+        Some("ttl-k".to_string()),
+    )));
+    let rej_aid = loop {
+        if let RunEvent::ApprovalRequested { approval } = events_rx.recv().await.unwrap() {
+            if approval.trace_id == "trc_err_rej" {
+                break approval.approval_id;
+            }
+        }
+    };
+    broker
+        .decide(
+            &rej_aid,
+            ApprovalDecision {
+                approved: false,
+                reason: Some("deny".to_string()),
+                decided_by: "tester".to_string(),
+                edited_args: None,
+            },
+        )
+        .await
+        .unwrap();
+    let r_rej = h_rej.await.unwrap().unwrap();
+    assert_eq!(r_rej.status, RunStatus::Rejected);
+
+    // 5. Cancelled run never appends.
+    let cancel_tok = tokio_util::sync::CancellationToken::new();
+    let mut p_cancel = build_phase8a_exec_params(
+        "trc_err_cancel",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({ "msg": "cancel-me", "fail": "no", "reject": "yes", "bad_json": "no" }),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        None,
+        Some("ttl-k".to_string()),
+    );
+    p_cancel.cancel_token = Some(cancel_tok.clone());
+    let h_can = tokio::spawn(execute_workflow_run(p_cancel));
+    loop {
+        if let RunEvent::ApprovalRequested { approval } = events_rx.recv().await.unwrap() {
+            if approval.trace_id == "trc_err_cancel" {
+                cancel_tok.cancel();
+                break;
+            }
+        }
+    }
+    let r_can = h_can.await.unwrap().unwrap();
+    assert_eq!(r_can.status, RunStatus::Cancelled);
+
+    // Still only 1 turn (`fresh-1`) in `conversation_turns`!
+    let turns_after_errs = store
+        .load_conversation_turns(&ws_rec.id, "trim_ttl_wf", "ttl-k", 60_000, 10)
+        .await
+        .unwrap();
+    assert_eq!(turns_after_errs.len(), 1);
+    assert_eq!(turns_after_errs[0].run_id, "trc_fresh_1");
+
+    // 6. Execute 3 more completed turns (total 4 = `max_turns + 2`), trimming to newest 2!
+    for i in 2..=4 {
+        let r = execute_workflow_run(build_phase8a_exec_params(
+            &format!("trc_fresh_{i}"),
+            ws_rec.clone(),
+            wf.clone(),
+            json!({ "msg": format!("fresh-{i}"), "fail": "no", "reject": "no", "bad_json": "no" }),
+            models.clone(),
+            registry.clone(),
+            resolver.clone(),
+            redactor.clone(),
+            store.clone(),
+            broker.clone(),
+            events_tx.clone(),
+            None,
+            Some("ttl-k".to_string()),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(r.status, RunStatus::Completed);
+    }
+
+    assert_eq!(store.count_conversation_turns_raw(&ws_rec.id, "trim_ttl_wf", "ttl-k").await.unwrap(), 2);
+    let kept = store
+        .load_conversation_turns(&ws_rec.id, "trim_ttl_wf", "ttl-k", 60_000, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        kept.iter().map(|t| t.run_id.as_str()).collect::<Vec<_>>(),
+        vec!["trc_fresh_3", "trc_fresh_4"]
+    );
+}
+
+#[tokio::test]
+async fn phase8a_conversation_subworkflow_readonly_vs_owning_and_step_timeout() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("workflows")).unwrap();
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: read_ctx
+    type: ts
+    description: Returns ctx.run.conversation
+    code: |
+      export default async function (args, ctx) {
+        const c = ctx.run.conversation;
+        return {
+          key: c ? c.key : null,
+          count: c ? c.turns.length : 0
+        };
+      }
+  - name: slow_gate
+    type: bash
+    description: Pauses on approval
+    require_approval: true
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' \"$1\"", "--", "{{v}}"]
+    parameters:
+      type: object
+      properties:
+        v: { type: string }
+      required: ["v"]
+"#,
+    )
+    .unwrap();
+
+    // C1: child without `conversation:` key inherits parent `P` read-only (`workflow` step or `llm.workflows`).
+    std::fs::write(
+        ws.join("workflows/child_ro.md"),
+        r#"---
+name: child_ro
+description: Read-only child workflow
+conversation:
+  max_turns: 5
+input_schema:
+  type: object
+  properties: {}
+output_schema:
+  type: object
+  properties:
+    key: { type: ["string", "null"] }
+    count: { type: integer }
+  required: ["key", "count"]
+steps:
+  - id: spy
+    type: tool
+    tool: read_ctx
+    args: {}
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    // C2: child with its own `conversation.key: K2` owns `(ws, child_own, K2)` independently from parent `P`.
+    std::fs::write(
+        ws.join("workflows/child_own.md"),
+        r#"---
+name: child_own
+conversation:
+  max_turns: 5
+steps:
+  - id: spy
+    type: tool
+    tool: read_ctx
+    args: {}
+  - id: out
+    type: end
+    terminal: true
+---
+## out
+{"own_key":"{{conversation.key}}","own_prev_count":{{steps.spy.output.count}},"msg":"{{input.msg}}"}
+"#,
+    )
+    .unwrap();
+
+    // Gated child to test step `timeout` counting queued wait time.
+    std::fs::write(
+        ws.join("workflows/gated_child.md"),
+        r#"---
+name: gated_child
+conversation:
+  max_turns: 5
+steps:
+  - id: wait
+    type: tool
+    tool: slow_gate
+    args:
+      v: "ok"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let parent_wf = parse_workflow_markdown(
+        r#"---
+name: parent_wf
+model: mock-smart
+conversation:
+  max_turns: 10
+steps:
+  - id: call_ro
+    type: workflow
+    workflow: child_ro
+    args: {}
+  - id: call_llm_ro
+    type: llm
+    workflows: ["child_ro"]
+  - id: call_own
+    type: workflow
+    workflow: child_own
+    conversation:
+      key: "K2"
+    args:
+      msg: "{{input.msg}}"
+  - id: out
+    type: end
+    terminal: true
+---
+## call_llm_ro
+Look up info using the helper workflow.
+
+## out
+{"ro":{{steps.call_ro.output}},"own":{{steps.call_own.output}},"parent_key":"{{conversation.key}}"}
+"#,
+    )
+    .unwrap();
+
+    let tools_file = load_tools_file(ws).unwrap();
+    let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    registry.reload(ws, &tools_file, &resolver, &redactor).await;
+    let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_subwf".to_string(),
+        name: "ws_subwf".to_string(),
+        path: ws.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let models = BTreeMap::from([("mock-smart".to_string(), builtin_mock_model())]);
+
+    // Turn 1 sets `P` turn 1 & `K2` turn 1; Turn 2 verifies `child_ro` reads `P` (1 turn) without appending,
+    // `llm.workflows` child (`child_ro`) inherits `P` read-only and never appends, and `child_own` reads/appends only `K2`!
+    for (idx, msg) in ["first", "second"].into_iter().enumerate() {
+        let r = execute_workflow_run(build_phase8a_exec_params(
+            &format!("trc_parent_{idx}"),
+            ws_rec.clone(),
+            parent_wf.clone(),
+            json!({ "msg": msg }),
+            models.clone(),
+            registry.clone(),
+            resolver.clone(),
+            redactor.clone(),
+            store.clone(),
+            broker.clone(),
+            events_tx.clone(),
+            None,
+            Some("P".to_string()),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(r.status, RunStatus::Completed, "{:?}", r.error);
+        let out: serde_json::Value = serde_json::from_str(r.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(out["ro"]["key"], "P");
+        assert_eq!(out["ro"]["count"], idx);
+        assert_eq!(out["own"]["own_key"], "K2");
+        assert_eq!(out["own"]["own_prev_count"], idx);
+
+        // Verify llm.workflows child record inherited P & owner = parent_wf!
+        let p_detail = store.get_run_detail(&r.trace_id).await.unwrap().unwrap();
+        let llm_tc = &p_detail.steps[1].tool_calls[0];
+        let llm_child_id = llm_tc.child_trace_id.as_deref().unwrap();
+        let llm_child_det = store.get_run_detail(llm_child_id).await.unwrap().unwrap();
+        assert_eq!(llm_child_det.run.conversation_key.as_deref(), Some("P"));
+        assert_eq!(llm_child_det.run.conversation_owner.as_deref(), Some("parent_wf"));
+    }
+
+    // `P` has ONLY parent_wf's 2 turns; `child_ro` NEVER wrote its own turns; `K2` has 2 `child_own` turns.
+    assert_eq!(store.count_conversation_turns_raw(&ws_rec.id, "parent_wf", "P").await.unwrap(), 2);
+    assert_eq!(store.count_conversation_turns_raw(&ws_rec.id, "child_ro", "P").await.unwrap(), 0);
+    assert_eq!(store.count_conversation_turns_raw(&ws_rec.id, "child_own", "K2").await.unwrap(), 2);
+
+    // Test queued sub-workflow step timeout: hold `gated_child` lock on `K_held`, call with `timeout: 200ms`.
+    let gated_wf = parse_workflow_markdown(&std::fs::read_to_string(ws.join("workflows/gated_child.md")).unwrap()).unwrap();
+    let h_hold = tokio::spawn(execute_workflow_run(build_phase8a_exec_params(
+        "trc_hold_kheld",
+        ws_rec.clone(),
+        gated_wf,
+        json!({}),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        None,
+        Some("K_held".to_string()),
+    )));
+    let hold_aid = loop {
+        if let RunEvent::ApprovalRequested { approval } = events_rx.recv().await.unwrap() {
+            if approval.trace_id == "trc_hold_kheld" {
+                break approval.approval_id;
+            }
+        }
+    };
+
+    let timeout_caller = parse_workflow_markdown(
+        r#"---
+name: timeout_caller
+steps:
+  - id: wait_sub
+    type: workflow
+    workflow: gated_child
+    timeout: 200ms
+    conversation:
+      key: "K_held"
+    args: {}
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let r_to = execute_workflow_run(build_phase8a_exec_params(
+        "trc_caller_timeout",
+        ws_rec.clone(),
+        timeout_caller,
+        json!({}),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store.clone(),
+        broker.clone(),
+        events_tx,
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(r_to.status, RunStatus::Failed);
+    assert!(r_to.error.as_deref().unwrap_or("").starts_with("step_timeout:"), "{:?}", r_to.error);
+    assert_eq!(store.count_conversation_turns_raw(&ws_rec.id, "gated_child", "K_held").await.unwrap(), 0);
+
+    // Release hold cleanly.
+    broker
+        .decide(
+            &hold_aid,
+            ApprovalDecision {
+                approved: true,
+                reason: None,
+                decided_by: "tester".to_string(),
+                edited_args: None,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = h_hold.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn phase8a_conversation_queue_full_20_cap() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("workflows")).unwrap();
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: gated_echo
+    type: bash
+    description: Pauses on approval
+    require_approval: true
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' \"ok\""]
+    parameters:
+      type: object
+      properties: {}
+"#,
+    )
+    .unwrap();
+    let wf = parse_workflow_markdown(
+        r#"---
+name: cap_wf
+conversation:
+  max_turns: 10
+steps:
+  - id: wait
+    type: tool
+    tool: gated_echo
+    args: {}
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let tools_file = load_tools_file(ws).unwrap();
+    let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    registry.reload(ws, &tools_file, &resolver, &redactor).await;
+    let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_cap".to_string(),
+        name: "ws_cap".to_string(),
+        path: ws.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let (events_tx, mut events_rx) = broadcast::channel(128);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let models = BTreeMap::from([("mock-smart".to_string(), builtin_mock_model())]);
+
+    // 1. Run 1 holds lock on key "cap-k".
+    let cancel_rest = tokio_util::sync::CancellationToken::new();
+    let h1 = tokio::spawn(execute_workflow_run(build_phase8a_exec_params(
+        "trc_cap_1",
+        ws_rec.clone(),
+        wf.clone(),
+        json!({}),
+        models.clone(),
+        registry.clone(),
+        resolver.clone(),
+        redactor.clone(),
+        store.clone(),
+        broker.clone(),
+        events_tx.clone(),
+        None,
+        Some("cap-k".to_string()),
+    )));
+    let aid1 = loop {
+        if let RunEvent::ApprovalRequested { approval } = events_rx.recv().await.unwrap() {
+            if approval.trace_id == "trc_cap_1" {
+                break approval.approval_id;
+            }
+        }
+    };
+
+    // 2. Enqueue runs 2..=20 (all hit Queue and stay waiting at depth 20).
+    let mut queued_handles = Vec::new();
+    for i in 2..=20 {
+        let mut p = build_phase8a_exec_params(
+            &format!("trc_cap_{i}"),
+            ws_rec.clone(),
+            wf.clone(),
+            json!({}),
+            models.clone(),
+            registry.clone(),
+            resolver.clone(),
+            redactor.clone(),
+            store.clone(),
+            broker.clone(),
+            events_tx.clone(),
+            None,
+            Some("cap-k".to_string()),
+        );
+        p.cancel_token = Some(cancel_rest.clone());
+        queued_handles.push(tokio::spawn(execute_workflow_run(p)));
+    }
+    // Wait until coordinator reports full depth == 20.
+    for _ in 0..100 {
+        if store.conversation_coordinator().queue_depth(&ws_rec.id, "cap_wf", "cap-k") == 20 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(store.conversation_coordinator().queue_depth(&ws_rec.id, "cap_wf", "cap-k"), 20);
+
+    // 3. Run 21 fails IMMEDIATELY with `conversation_queue_full:`.
+    let err21 = execute_workflow_run(build_phase8a_exec_params(
+        "trc_cap_21",
+        ws_rec,
+        wf,
+        json!({}),
+        models,
+        registry,
+        resolver,
+        redactor,
+        store,
+        broker.clone(),
+        events_tx,
+        None,
+        Some("cap-k".to_string()),
+    ))
+    .await
+    .unwrap_err();
+    assert!(err21.starts_with("conversation_queue_full:"), "{err21}");
+
+    // Clean shutdown of held & queued runs.
+    cancel_rest.cancel();
+    let _ = broker
+        .decide(
+            &aid1,
+            ApprovalDecision {
+                approved: false,
+                reason: Some("cleanup".to_string()),
+                decided_by: "tester".to_string(),
+                edited_args: None,
+            },
+        )
+        .await;
+    let _ = h1.await;
+    for h in queued_handles {
+        let _ = h.await;
+    }
+}
+
+#[tokio::test]
+async fn phase8a_conversation_seeded_test_cases_and_isolated_overlay() {
+    use marklet_core::testing::{run_workspace_tests, RunWorkspaceTestsOptions};
+
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("workflows")).unwrap();
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: maybe_fail
+    type: ts
+    description: Fail when fail=yes
+    code: |
+      export default async function (args) {
+        if (args.fail === "yes") throw new Error("forced_fail");
+        return { ok: true };
+      }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("workflows/seeded_wf.md"),
+        r#"---
+name: seeded_wf
+conversation:
+  max_turns: 10
+output_schema:
+  type: object
+  properties:
+    prev_reply: { type: string }
+    turn_actor: { type: string }
+  required: ["prev_reply", "turn_actor"]
+steps:
+  - id: chk
+    type: tool
+    tool: maybe_fail
+    args:
+      fail: "{{input.fail}}"
+  - id: reply
+    type: end
+    terminal: true
+---
+## reply
+{"prev_reply":"{{conversation.last.output.reply?}}","turn_actor":"{{conversation.last.actor?}}"}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("workflows/seeded_wf.test.yaml"),
+        r#"cases:
+  - name: seeded_followup_appends
+    allow_real: [maybe_fail]
+    conversation:
+      key: seeded-k
+      turns:
+        - actor: alice
+          input: { q: "hi" }
+          output: { reply: "hello back" }
+    input: { fail: "no" }
+    expect:
+      status: completed
+      conversation_appended: true
+      assertions:
+        - { path: output.prev_reply, equals: "hello back" }
+        - { path: output.turn_actor, equals: "alice" }
+  - name: failed_run_does_not_append
+    allow_real: [maybe_fail]
+    conversation:
+      key: seeded-k
+      turns:
+        - input: { q: "hi" }
+          output: { reply: "hello back" }
+    input: { fail: "yes" }
+    expect:
+      status: failed
+      conversation_appended: false
+  - name: mismatch_conversation_appended_detected
+    allow_real: [maybe_fail]
+    conversation:
+      key: seeded-k
+      turns: []
+    input: { fail: "no" }
+    expect:
+      status: completed
+      conversation_appended: false
+"#,
+    )
+    .unwrap();
+
+    let tools_file = load_tools_file(ws).unwrap();
+    let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    registry.reload(ws, &tools_file, &resolver, &redactor).await;
+    let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_seeded".to_string(),
+        name: "ws_seeded".to_string(),
+        path: ws.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+
+    // Put a real persisted turn in `conversation_turns` and confirm sealed tests NEVER touch it!
+    store
+        .append_conversation_turn(
+            &ws_rec.id,
+            "seeded_wf",
+            "real-key",
+            "trc_real",
+            "real_user",
+            &json!({ "q": "real" }),
+            &json!({ "reply": "untouched" }),
+            &chrono::Utc::now().to_rfc3339(),
+            10,
+        )
+        .await
+        .unwrap();
+
+    let summary = run_workspace_tests(RunWorkspaceTestsOptions {
+        workspace: ws_rec.clone(),
+        workflow_filter: Some("seeded_wf".to_string()),
+        case_filter: None,
+        include_callers: false,
+        models: BTreeMap::from([("mock-smart".to_string(), builtin_mock_model())]),
+        default_model: Some("mock-smart".to_string()),
+        registry,
+        resolver,
+        redactor,
+        persistent_store: store.clone(),
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(summary.results.len(), 3, "{summary:?}");
+    assert!(summary.results[0].passed, "{:?}", summary.results[0]);
+    assert!(summary.results[1].passed, "{:?}", summary.results[1]);
+    assert!(!summary.results[2].passed, "expected mismatch failure");
+    assert!(
+        summary.results[2]
+            .failures
+            .iter()
+            .any(|f| f.contains("conversation_appended")),
+        "{:?}",
+        summary.results[2]
+    );
+
+    // Persistent store stays 100% isolated.
+    assert_eq!(store.count_conversation_turns_raw(&ws_rec.id, "seeded_wf", "seeded-k").await.unwrap(), 0);
+    assert_eq!(store.count_conversation_turns_raw(&ws_rec.id, "seeded_wf", "real-key").await.unwrap(), 1);
 }

@@ -8,6 +8,7 @@ use crate::registry::mcp::McpServerStatus;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
+    Queued,
     Running,
     WaitingApproval,
     WaitingInput,
@@ -20,6 +21,7 @@ pub enum RunStatus {
 impl RunStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
+            RunStatus::Queued => "queued",
             RunStatus::Running => "running",
             RunStatus::WaitingApproval => "waiting_approval",
             RunStatus::WaitingInput => "waiting_input",
@@ -32,6 +34,7 @@ impl RunStatus {
 
     pub fn from_str(s: &str) -> Self {
         match s {
+            "queued" => RunStatus::Queued,
             "running" => RunStatus::Running,
             "waiting_approval" => RunStatus::WaitingApproval,
             "waiting_input" => RunStatus::WaitingInput,
@@ -239,6 +242,10 @@ pub struct RunRecord {
     pub actor: crate::config::actors::Actor,
     #[serde(default)]
     pub parent_trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_owner: Option<String>,
     pub status: RunStatus,
     pub input_json: Value,
     pub final_output: Option<String>,

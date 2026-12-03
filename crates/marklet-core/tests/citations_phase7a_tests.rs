@@ -227,6 +227,7 @@ Summarize {{steps.retrieve.output}}
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -311,6 +312,7 @@ Answer
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -363,6 +365,7 @@ Recovered safely: {{steps.answer.error}}
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+        conversation_key: None,
     })
     .await
     .unwrap();
@@ -429,6 +432,7 @@ FOUND_BRANCH
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+        conversation_key: None,
     })
     .await
     .unwrap();

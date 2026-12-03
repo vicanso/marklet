@@ -539,3 +539,138 @@ models:
     let bad_stdout = String::from_utf8_lossy(&bad_chk.stdout);
     assert!(bad_stdout.contains("INVALID_DEFAULT_MODEL_KIND"), "{bad_stdout}");
 }
+
+#[test]
+fn phase8a_cli_run_conversation_key_and_test_seeding() {
+    let bin = env!("CARGO_BIN_EXE_marklet");
+    let home = TempDirGuard::new("marklet_p8a_cli_home");
+    let ws = TempDirGuard::new("marklet_p8a_cli_ws");
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::create_dir_all(ws.path().join("workflows")).unwrap();
+    std::fs::write(ws.path().join("config/tools.yaml"), "tools: []\n").unwrap();
+    std::fs::write(
+        ws.path().join("workflows/chat_cli.md"),
+        r#"---
+name: chat_cli
+conversation:
+  max_turns: 5
+steps:
+  - id: out
+    type: end
+---
+## out
+msg={{input.msg}};prev={{conversation.last.output.text?}};key={{conversation.key}}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("workflows/plain_cli.md"),
+        "---\nname: plain_cli\nsteps:\n  - id: out\n    type: end\n---\n## out\nok\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("workflows/chat_cli.test.yaml"),
+        r#"cases:
+  - name: seeded_cli
+    conversation:
+      key: cli-seed
+      turns:
+        - input: { msg: "seeded_in" }
+          output: { text: "first_cli_turn" }
+    input: { msg: "second" }
+    expect:
+      status: completed
+      conversation_appended: true
+      assertions:
+        - { path: output, contains: "key=cli-seed" }
+        - { path: output, contains: "prev=first_cli_turn" }
+"#,
+    )
+    .unwrap();
+
+    // 1. `marklet run chat_cli --conversation-key ck-1` twice executes turn 1 and turn 2 sequentially.
+    let r1 = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args([
+            "run",
+            "chat_cli",
+            "--workspace",
+            &ws.path().display().to_string(),
+            "--input",
+            r#"{"msg":"hello1"}"#,
+            "--conversation-key",
+            "ck-1",
+            "--json",
+            "--no-interactive",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r1.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let j1: serde_json::Value = serde_json::from_slice(&r1.stdout).unwrap();
+    assert_eq!(j1["conversation_key"], "ck-1");
+    assert_eq!(j1["conversation_owner"], "chat_cli");
+
+    let r2 = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args([
+            "run",
+            "chat_cli",
+            "--workspace",
+            &ws.path().display().to_string(),
+            "--input",
+            r#"{"msg":"hello2"}"#,
+            "--conversation-key",
+            "ck-1",
+            "--json",
+            "--no-interactive",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r2.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&r2.stdout),
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    let j2: serde_json::Value = serde_json::from_slice(&r2.stdout).unwrap();
+    let final_out2 = j2["final_output"].as_str().unwrap();
+    assert!(final_out2.contains("key=ck-1"), "{final_out2}");
+    assert!(final_out2.contains("msg=hello1"), "{final_out2}");
+
+    // 2. `marklet run plain_cli --conversation-key ck-1` fails with conversation_not_declared.
+    let bad = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args([
+            "run",
+            "plain_cli",
+            "--workspace",
+            &ws.path().display().to_string(),
+            "--conversation-key",
+            "ck-1",
+            "--no-interactive",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_err.contains("conversation_not_declared"), "{bad_err}");
+
+    // 3. `marklet test chat_cli` runs seeded conversation test cleanly.
+    let t_out = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["test", "chat_cli", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        t_out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&t_out.stdout),
+        String::from_utf8_lossy(&t_out.stderr)
+    );
+}

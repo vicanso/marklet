@@ -1,4 +1,5 @@
 mod connections;
+mod conversations;
 mod registry_and_secrets;
 mod runs_and_schedules;
 mod workspaces_and_workflows;
@@ -20,6 +21,7 @@ use connections::{
     save_workspace_config_route, search_knowledge_preview_route, test_connection_route,
     upsert_connection_route, upsert_knowledge_doc_route,
 };
+use conversations::{delete_conversation_route, get_conversation_route};
 
 use registry_and_secrets::{
     clear_default_model_route, delete_mcp_route, delete_model_route, delete_secret,
@@ -67,6 +69,10 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route(
             "/api/v1/workspaces/{id}/workflows/{name}/schedule/toggle",
             post(toggle_workflow_schedule_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/workflows/{name}/conversations/{key}",
+            get(get_conversation_route).delete(delete_conversation_route),
         )
         .route(
             "/api/v1/workspaces/{id}/tests",

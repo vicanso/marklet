@@ -593,6 +593,33 @@ async fn execute_single_subworkflow(
     let child_input = render_tool_args(&step_def.args, ctx).map_err(|e| e.to_string())?;
     let ws_path = Path::new(&params.workspace.path);
     let child_wf = load_workspace_workflow(ws_path, &target_wf_name)?;
+    let child_conversation_key = match &step_def.conversation {
+        None => None,
+        Some(conv_cfg) => {
+            let rendered = render_string(&conv_cfg.key, ctx).map_err(|e| e.to_string())?;
+            let trimmed = rendered.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(format!(
+                    "conversation_key_empty: workflow step `{}` rendered empty conversation.key",
+                    step_def.id
+                ));
+            }
+            if child_wf.conversation.is_none() {
+                return Err(format!(
+                    "conversation_not_declared: workflow `{}` does not declare a `conversation` policy",
+                    child_wf.name
+                ));
+            }
+            Some(trimmed)
+        }
+    };
+    let (child_conv_key_rec, child_conv_owner_rec) = match &child_conversation_key {
+        Some(k) => (Some(k.clone()), Some(child_wf.name.clone())),
+        None => (
+            parent_run.conversation_key.clone(),
+            parent_run.conversation_owner.clone(),
+        ),
+    };
     let child_trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
     let child_actor = match &step_def.actor {
         None => parent_run.actor.clone(),
@@ -645,6 +672,8 @@ async fn execute_single_subworkflow(
                     origin: parent_run.origin.clone(),
                     actor: resolved_child_actor,
                     parent_trace_id: Some(parent_run.trace_id.clone()),
+                    conversation_key: child_conv_key_rec.clone(),
+                    conversation_owner: child_conv_owner_rec.clone(),
                     status: RunStatus::Failed,
                     input_json: child_input,
                     final_output: None,
@@ -673,6 +702,8 @@ async fn execute_single_subworkflow(
                             origin: parent_run.origin.clone(),
                             actor: resolved_child_actor,
                             parent_trace_id: Some(parent_run.trace_id.clone()),
+                            conversation_key: child_conv_key_rec.clone(),
+                            conversation_owner: child_conv_owner_rec.clone(),
                             status: RunStatus::Failed,
                             input_json: child_input,
                             final_output: None,
@@ -717,6 +748,27 @@ async fn execute_single_subworkflow(
                             }
                         }
                     }
+                    if status == RunStatus::Completed
+                        && let Some(k) = &child_conversation_key
+                        && let Some(policy) = &child_wf.conversation
+                    {
+                        let turn_out = crate::engine::conversation::build_turn_output_json(
+                            child_wf.output_schema.as_ref(),
+                            Some(&redacted),
+                            &params.redactor,
+                        );
+                        sb.append_conversation_turn(
+                            &child_wf.name,
+                            k,
+                            &child_trace_id,
+                            &resolved_child_actor.id,
+                            &params.redactor.redact_json(&child_input),
+                            &turn_out,
+                            &now,
+                            policy.max_turns,
+                            false,
+                        );
+                    }
                     return Ok((
                         RunRecord {
                             trace_id: child_trace_id,
@@ -728,6 +780,8 @@ async fn execute_single_subworkflow(
                             origin: parent_run.origin.clone(),
                             actor: resolved_child_actor,
                             parent_trace_id: Some(parent_run.trace_id.clone()),
+                            conversation_key: child_conv_key_rec,
+                            conversation_owner: child_conv_owner_rec,
                             status,
                             input_json: child_input,
                             final_output: Some(redacted),
@@ -765,6 +819,7 @@ async fn execute_single_subworkflow(
         depth: params.depth + 1,
         parent_trace_id: Some(parent_run.trace_id.clone()),
         actor: Some(child_actor),
+        conversation_key: child_conversation_key,
     };
 
     let child_run = Box::pin(execute_workflow_run(child_params)).await?;

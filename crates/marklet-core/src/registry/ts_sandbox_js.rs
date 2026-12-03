@@ -11,6 +11,15 @@ pub(super) fn build_sandbox_bootstrap(
   const __env = Object.freeze({env_json});
   const __runRaw = {run_json};
   if (__runRaw && __runRaw.origin) Object.freeze(__runRaw.origin);
+  if (__runRaw && __runRaw.actor) Object.freeze(__runRaw.actor);
+  if (__runRaw && __runRaw.conversation) {{
+    if (Array.isArray(__runRaw.conversation.turns)) {{
+      __runRaw.conversation.turns.forEach((t) => t && Object.freeze(t));
+      Object.freeze(__runRaw.conversation.turns);
+    }}
+    if (__runRaw.conversation.last) Object.freeze(__runRaw.conversation.last);
+    Object.freeze(__runRaw.conversation);
+  }}
   const __run = Object.freeze(__runRaw);
   const __toolSignal = global.__marklet_create_tool_signal();
   global.__marklet_trigger_tool_abort = () => __toolSignal._triggerAbort();

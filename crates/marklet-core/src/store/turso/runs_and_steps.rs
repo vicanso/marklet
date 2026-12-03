@@ -14,7 +14,7 @@ impl TursoStore {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().await;
         conn.execute(
-            "UPDATE runs SET status = 'failed', error = COALESCE(error, 'Interrupted by daemon restart'), finished_at = COALESCE(finished_at, ?1) WHERE status IN ('running', 'waiting_approval', 'waiting_input')",
+            "UPDATE runs SET status = 'failed', error = COALESCE(error, 'Interrupted by daemon restart'), finished_at = COALESCE(finished_at, ?1) WHERE status IN ('queued', 'running', 'waiting_approval', 'waiting_input')",
             params![now.clone()],
         )
         .await
@@ -120,10 +120,12 @@ impl TursoStore {
             Value::from(run.parent_trace_id.as_deref()),
             Value::from(origin_str),
             Value::from(actor_str),
+            Value::from(run.conversation_key.as_deref()),
+            Value::from(run.conversation_owner.as_deref()),
         ];
         conn.execute(
-            "INSERT INTO runs (trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, latency_ms, started_at, finished_at, parent_trace_id, origin_json, actor_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            "INSERT INTO runs (trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, latency_ms, started_at, finished_at, parent_trace_id, origin_json, actor_json, conversation_key, conversation_owner)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             p,
         )
         .await
@@ -341,7 +343,7 @@ impl TursoStore {
         }
         if hide_empty {
             clauses.push(
-                "(total_tokens > 0 OR status IN ('running', 'waiting_approval', 'waiting_input', 'failed', 'rejected'))"
+                "(total_tokens > 0 OR status IN ('queued', 'running', 'waiting_approval', 'waiting_input', 'failed', 'rejected'))"
                     .to_string(),
             );
         }
@@ -451,7 +453,10 @@ impl TursoStore {
 
         if !matches!(
             existing.status,
-            RunStatus::Running | RunStatus::WaitingApproval | RunStatus::WaitingInput
+            RunStatus::Queued
+                | RunStatus::Running
+                | RunStatus::WaitingApproval
+                | RunStatus::WaitingInput
         ) {
             return Ok(Some(existing));
         }

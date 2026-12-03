@@ -26,7 +26,7 @@ use crate::file_watch_matcher::{
     build_trigger_notify_watcher, canonicalize_event_path, compile_watch_pattern, constant_time_eq,
     map_notify_event_kind, CompiledFileWatch, PendingFileWatchEvent,
 };
-use crate::types::StartRunRequest;
+use crate::types::{RunConversationInput, StartRunRequest};
 use crate::DaemonState;
 
 impl DaemonState {
@@ -185,6 +185,7 @@ impl DaemonState {
                             source: "schedule".to_string(),
                             origin: None,
                             actor: None,
+                            conversation: None,
                         };
                         tokio::spawn(async move {
                             let _ = state_c.start_run(req).await;
@@ -205,7 +206,10 @@ impl DaemonState {
                 r.workflow_name == workflow_name
                     && matches!(
                         r.status,
-                        RunStatus::Running | RunStatus::WaitingApproval | RunStatus::WaitingInput
+                        RunStatus::Queued
+                            | RunStatus::Running
+                            | RunStatus::WaitingApproval
+                            | RunStatus::WaitingInput
                     )
             })
     }
@@ -239,6 +243,8 @@ impl DaemonState {
             },
             actor: failed_actor,
             parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
             status: RunStatus::Failed,
             input_json: rt.redactor.redact_json(&raw_input),
             final_output: None,
@@ -436,6 +442,64 @@ impl DaemonState {
             None
         };
 
+        let mapped_conversation_key = if let Some(conv_cfg) = &trigger.conversation {
+            if workflow.conversation.is_none() {
+                let msg = format!(
+                    "conversation_not_declared: workflow `{}` does not declare a `conversation` policy",
+                    workflow.name
+                );
+                let _ = self
+                    .record_trigger_failure(
+                        workspace_id,
+                        &workflow.name,
+                        trigger_id,
+                        "webhook",
+                        body_val,
+                        msg.clone(),
+                    )
+                    .await;
+                return Err((StatusCode::UNPROCESSABLE_ENTITY, msg));
+            }
+            let rendered_key = match render_string(&conv_cfg.key, &trigger_ctx) {
+                Ok(s) => s.trim().to_string(),
+                Err(e) => {
+                    let msg = format!(
+                        "conversation_key_empty: failed to render webhook conversation.key: {e}"
+                    );
+                    let _ = self
+                        .record_trigger_failure(
+                            workspace_id,
+                            &workflow.name,
+                            trigger_id,
+                            "webhook",
+                            body_val,
+                            msg.clone(),
+                        )
+                        .await;
+                    return Err((StatusCode::UNPROCESSABLE_ENTITY, msg));
+                }
+            };
+            if rendered_key.is_empty() {
+                let msg = format!(
+                    "conversation_key_empty: webhook trigger `{trigger_id}` rendered empty conversation.key"
+                );
+                let _ = self
+                    .record_trigger_failure(
+                        workspace_id,
+                        &workflow.name,
+                        trigger_id,
+                        "webhook",
+                        body_val,
+                        msg.clone(),
+                    )
+                    .await;
+                return Err((StatusCode::UNPROCESSABLE_ENTITY, msg));
+            }
+            Some(rendered_key)
+        } else {
+            None
+        };
+
         let candidate = if !trigger.input.is_empty() {
             match render_tool_args(&trigger.input, &trigger_ctx) {
                 Ok(v) => v,
@@ -502,9 +566,22 @@ impl DaemonState {
                     trigger_id: Some(trigger_id.to_string()),
                 }),
                 actor: mapped_actor,
+                conversation: mapped_conversation_key
+                    .map(|key| RunConversationInput { key }),
             })
             .await
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            .map_err(|e| {
+                let status = if e.starts_with("conversation_queue_full:") {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else if e.starts_with("conversation_not_declared:")
+                    || e.starts_with("conversation_key_empty:")
+                {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                (status, e)
+            })?;
         Ok(run.trace_id)
     }
 
@@ -825,6 +902,7 @@ impl DaemonState {
                     trigger_id: Some(evt.trigger_id),
                 }),
                 actor: None,
+                conversation: None,
             })
             .await;
     }

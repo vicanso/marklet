@@ -188,6 +188,69 @@ pub fn validate_test_file_with_context(
     }
 
     for case in &test_file.cases {
+        if let Some(conv) = &case.conversation {
+            if let Some(wf) = target_wf
+                && wf.conversation.is_none()
+                && wf.conversation_error.is_none()
+            {
+                diags.push(TestFileDiagnostic {
+                    file_name: discovered.file_name.clone(),
+                    severity: DiagnosticSeverity::Error,
+                    code: "INVALID_TEST_CONVERSATION".to_string(),
+                    message: format!(
+                        "Test case `{}` has invalid `conversation` fixture: workflow `{target_wf_name}` does not declare a `conversation` policy",
+                        case.name
+                    ),
+                });
+            }
+            if conv.key.as_deref().is_some_and(|k| k.trim().is_empty()) {
+                diags.push(TestFileDiagnostic {
+                    file_name: discovered.file_name.clone(),
+                    severity: DiagnosticSeverity::Error,
+                    code: "INVALID_TEST_CONVERSATION".to_string(),
+                    message: format!(
+                        "Test case `{}` has invalid `conversation` fixture: `conversation.key` cannot be empty",
+                        case.name
+                    ),
+                });
+            }
+            for (idx, turn) in conv.turns.iter().enumerate() {
+                let turn_num = idx + 1;
+                if turn.input.is_none() {
+                    diags.push(TestFileDiagnostic {
+                        file_name: discovered.file_name.clone(),
+                        severity: DiagnosticSeverity::Error,
+                        code: "INVALID_TEST_CONVERSATION".to_string(),
+                        message: format!(
+                            "Test case `{}` has invalid `conversation` fixture: turn #{turn_num} is missing `input`",
+                            case.name
+                        ),
+                    });
+                }
+                if turn.output.is_none() {
+                    diags.push(TestFileDiagnostic {
+                        file_name: discovered.file_name.clone(),
+                        severity: DiagnosticSeverity::Error,
+                        code: "INVALID_TEST_CONVERSATION".to_string(),
+                        message: format!(
+                            "Test case `{}` has invalid `conversation` fixture: turn #{turn_num} is missing `output`",
+                            case.name
+                        ),
+                    });
+                }
+                if turn.actor.as_deref().is_some_and(|a| a.trim().is_empty()) {
+                    diags.push(TestFileDiagnostic {
+                        file_name: discovered.file_name.clone(),
+                        severity: DiagnosticSeverity::Error,
+                        code: "INVALID_TEST_CONVERSATION".to_string(),
+                        message: format!(
+                            "Test case `{}` has invalid `conversation` fixture: turn #{turn_num} has empty `actor`",
+                            case.name
+                        ),
+                    });
+                }
+            }
+        }
         for (wf_name, entry) in &case.mocks.workflows {
             if !ctx.available_workflows.contains(wf_name) {
                 diags.push(TestFileDiagnostic {
@@ -540,6 +603,16 @@ pub(super) fn evaluate_case_expectations(
                     }
                 }
             }
+        }
+    }
+
+    // 5b. conversation_appended expectation
+    if let Some(expected_appended) = case.expect.conversation_appended {
+        let actual_appended = sandbox.root_conversation_appended();
+        if actual_appended != expected_appended {
+            failures.push(format!(
+                "expected conversation_appended={expected_appended}, got {actual_appended}"
+            ));
         }
     }
 

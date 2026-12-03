@@ -1,4 +1,5 @@
 mod approvals_and_stats;
+pub mod conversations;
 mod rows;
 mod runs_and_steps;
 pub mod tool_kv;
@@ -6,14 +7,17 @@ pub mod tool_kv;
 mod tests;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use turso::{Builder, Connection, Database};
 
+use crate::engine::conversation::ConversationCoordinator;
 use crate::engine::events::RunStatus;
 use crate::llm::TokenUsage;
 
+pub use conversations::ConversationTurnRecord;
 use rows::ensure_column;
 
 const SCHEMA_SQL: &str = "
@@ -45,7 +49,9 @@ CREATE TABLE IF NOT EXISTS runs (
     started_at TEXT NOT NULL,
     finished_at TEXT,
     origin_json TEXT,
-    actor_json TEXT
+    actor_json TEXT,
+    conversation_key TEXT,
+    conversation_owner TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at DESC);
@@ -129,6 +135,21 @@ CREATE TABLE IF NOT EXISTS tool_kv (
     PRIMARY KEY (workspace_id, tool_name, key)
 );
 CREATE INDEX IF NOT EXISTS idx_tool_kv_expires ON tool_kv(expires_at);
+
+CREATE TABLE IF NOT EXISTS conversation_turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    workflow TEXT NOT NULL,
+    conversation_key TEXT NOT NULL,
+    turn_index INTEGER NOT NULL,
+    run_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    input_json TEXT NOT NULL,
+    output_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conv_turns_scope
+    ON conversation_turns(workspace_id, workflow, conversation_key, turn_index);
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +211,7 @@ pub struct RawStatsAggregate {
     pub rejected_runs: usize,
     pub cancelled_runs: usize,
     pub running_runs: usize,
+    pub queued_runs: usize,
     pub waiting_approval_runs: usize,
     pub avg_latency_ms: u64,
     pub tokens: TokenUsage,
@@ -202,9 +224,13 @@ pub struct RawStatsAggregate {
 pub struct TursoStore {
     pub(super) _db: Database,
     pub(super) conn: Mutex<Connection>,
+    pub(super) conversation_coordinator: Arc<ConversationCoordinator>,
 }
 
 impl TursoStore {
+    pub fn conversation_coordinator(&self) -> &Arc<ConversationCoordinator> {
+        &self.conversation_coordinator
+    }
     /// Opens or creates the local Turso database at `db_path`, initializes tables, and applies migrations.
     pub async fn open(db_path: &Path) -> Result<Self, String> {
         if let Some(parent) = db_path.parent() {
@@ -245,6 +271,8 @@ impl TursoStore {
         ensure_column(&conn, "runs", "parent_trace_id", "TEXT").await?;
         ensure_column(&conn, "runs", "origin_json", "TEXT").await?;
         ensure_column(&conn, "runs", "actor_json", "TEXT").await?;
+        ensure_column(&conn, "runs", "conversation_key", "TEXT").await?;
+        ensure_column(&conn, "runs", "conversation_owner", "TEXT").await?;
         ensure_column(&conn, "run_steps", "cached_prompt_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "usage_estimated", "INTEGER NOT NULL DEFAULT 0").await?;
@@ -257,6 +285,7 @@ impl TursoStore {
         Ok(Self {
             _db: db,
             conn: Mutex::new(conn),
+            conversation_coordinator: Arc::new(ConversationCoordinator::new()),
         })
     }
 }

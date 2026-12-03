@@ -105,6 +105,8 @@ async fn migrates_legacy_db_and_preserves_granular_usage() {
         origin: RunOrigin::from_source("studio"),
         actor: crate::config::actors::Actor::local(),
         parent_trace_id: Some("trc_legacy".to_string()),
+        conversation_key: None,
+        conversation_owner: None,
         status: RunStatus::Running,
         input_json: serde_json::json!({"q": "hi"}),
         final_output: None,

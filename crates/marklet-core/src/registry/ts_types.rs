@@ -13,10 +13,18 @@ interface ActorView {
   groups: string[];
 }
 
+interface ConversationTurnView {
+  readonly runId: string;
+  readonly actor: string;
+  readonly input: unknown;
+  readonly output: unknown;
+  readonly at: string;
+}
+
 interface ConversationView {
-  id: string;
-  channel?: string;
-  threadId?: string;
+  readonly key: string;
+  readonly turns: readonly ConversationTurnView[];
+  readonly last: ConversationTurnView | null;
 }
 
 interface HttpConn {

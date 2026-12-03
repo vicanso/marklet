@@ -1257,6 +1257,8 @@ Reply ok.
             latency_ms: 5,
             started_at: (chrono::Utc::now() - Duration::minutes(2)).to_rfc3339(),
             finished_at: Some((chrono::Utc::now() - Duration::minutes(2)).to_rfc3339()),
+            conversation_key: None,
+            conversation_owner: None,
         })
         .await
         .unwrap();
@@ -1270,6 +1272,7 @@ Reply ok.
             source: "http".to_string(),
             origin: None,
             actor: None,
+            conversation: None,
         })
         .await
         .expect_err("expected start_run to block over-budget workflow");
@@ -1393,6 +1396,8 @@ Shorthand body untouched.
         latency_ms: 12,
         started_at: (now - Duration::seconds(ago_secs)).to_rfc3339(),
         finished_at: Some((now - Duration::seconds(ago_secs)).to_rfc3339()),
+        conversation_key: None,
+        conversation_owner: None,
     };
 
     state
@@ -3856,6 +3861,421 @@ steps:
         "{:?}",
         newest.error
     );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase8a_daemon_conversations_runs_webhook_queue_full_and_reset() {
+    let home = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("MARKLET_HOME", home.path());
+    }
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .unwrap();
+
+    let ws_path = home.path().join("workspaces/starter");
+    std::fs::write(
+        ws_path.join("config/tools.yaml"),
+        r#"tools:
+  - name: gated_echo
+    type: bash
+    description: Requires approval
+    require_approval: true
+    command: "/bin/sh"
+    args: ["-c", "printf '%s' \"$1\"", "--", "{{msg}}"]
+    parameters:
+      type: object
+      properties:
+        msg: { type: string }
+      required: ["msg"]
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_path.join("workflows/conv_api_wf.md"),
+        r#"---
+name: conv_api_wf
+model: mock-smart
+conversation:
+  max_turns: 5
+  ttl: 24h
+  max_chars: 4000
+triggers:
+  - type: webhook
+    id: hook_conv
+    secret: wh-conv-secret
+    conversation:
+      key: "{{body.thread}}"
+    input:
+      msg: "{{body.msg}}"
+      gate: "{{body.gate}}"
+steps:
+  - id: route
+    type: branch
+    on: "{{input.gate}}"
+    cases:
+      "true": echo_gated
+      default: out
+  - id: echo_gated
+    type: tool
+    tool: gated_echo
+    args:
+      msg: "{{input.msg}}"
+    terminal: true
+  - id: out
+    type: end
+---
+## out
+cur={{input.msg}} prev={{conversation.last.output.text?}}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_path.join("workflows/plain_api_wf.md"),
+        r#"---
+name: plain_api_wf
+model: mock-smart
+steps:
+  - id: out
+    type: end
+---
+## out
+plain
+"#,
+    )
+    .unwrap();
+
+    state.reload_workspace("starter").await.unwrap();
+
+    // 1. POST /api/v1/runs with conversation key on workflow lacking policy -> 422
+    let (st_undecl, raw_undecl) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "plain_api_wf",
+                    "input": {},
+                    "conversation": { "key": "k1" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_undecl, 422, "{raw_undecl}");
+    assert!(raw_undecl.contains("conversation_not_declared"), "{raw_undecl}");
+
+    // 2. POST /api/v1/runs with whitespace conversation key -> 422
+    let (st_empty, raw_empty) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "conv_api_wf",
+                    "input": { "msg": "x", "gate": "false" },
+                    "conversation": { "key": "   " }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_empty, 422, "{raw_empty}");
+    assert!(raw_empty.contains("conversation_key_empty"), "{raw_empty}");
+
+    // 3. POST /api/v1/runs with conversation key succeeds and stores conversation metadata & turn 1.
+    let (st_r1, raw_r1) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "conv_api_wf",
+                    "input": { "msg": "turn1", "gate": "false" },
+                    "conversation": { "key": "api-k1" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_r1, 202, "{raw_r1}");
+    let r1_val: Value = serde_json::from_str(&raw_r1).unwrap();
+    let trc1 = r1_val["run"]["trace_id"].as_str().unwrap().to_string();
+    assert_eq!(r1_val["run"]["conversation_key"], "api-k1");
+    assert_eq!(r1_val["run"]["conversation_owner"], "conv_api_wf");
+
+    for _ in 0..40 {
+        let (_, det_raw) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{trc1}"), None)
+            .await
+            .unwrap();
+        let det: Value = serde_json::from_str(&det_raw).unwrap();
+        if det["detail"]["run"]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // 4. GET conversations route returns 1 turn; webhook appends turn 2; empty webhook key -> 422 + failed RunRecord.
+    let (st_get1, raw_get1) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/workspaces/starter/workflows/conv_api_wf/conversations/api-k1",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_get1, 200, "{raw_get1}");
+    let get1: Value = serde_json::from_str(&raw_get1).unwrap();
+    assert_eq!(get1["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(get1["turns"][0]["input"]["msg"], "turn1");
+
+    let mut wh_headers = axum::http::HeaderMap::new();
+    wh_headers.insert("x-marklet-secret", "wh-conv-secret".parse().unwrap());
+    let wh_trc = state
+        .dispatch_webhook_trigger(
+            "starter",
+            "conv_api_wf",
+            "hook_conv",
+            &wh_headers,
+            Default::default(),
+            br#"{"thread":"api-k1","msg":"turn2","gate":"false"}"#,
+        )
+        .await
+        .unwrap();
+
+    for _ in 0..40 {
+        let (_, det_raw) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{wh_trc}"), None)
+            .await
+            .unwrap();
+        let det: Value = serde_json::from_str(&det_raw).unwrap();
+        if det["detail"]["run"]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let (st_get2, raw_get2) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/workspaces/starter/workflows/conv_api_wf/conversations/api-k1",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_get2, 200, "{raw_get2}");
+    let get2: Value = serde_json::from_str(&raw_get2).unwrap();
+    assert_eq!(get2["turns"].as_array().unwrap().len(), 2);
+    assert!(
+        get2["turns"][1]["output"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("prev=cur=turn1"),
+        "{get2}"
+    );
+
+    let before_wh_fail = state
+        .store
+        .list_runs(Some("starter"), None, None, 50)
+        .await
+        .unwrap()
+        .len();
+    let wh_empty_res = state
+        .dispatch_webhook_trigger(
+            "starter",
+            "conv_api_wf",
+            "hook_conv",
+            &wh_headers,
+            Default::default(),
+            br#"{"thread":"   ","msg":"bad","gate":"false"}"#,
+        )
+        .await;
+    assert_eq!(
+        wh_empty_res.as_ref().err().map(|(c, _)| c.as_u16()),
+        Some(422),
+        "{wh_empty_res:?}"
+    );
+    let after_wh_fail = state
+        .store
+        .list_runs(Some("starter"), None, None, 50)
+        .await
+        .unwrap();
+    assert_eq!(after_wh_fail.len(), before_wh_fail + 1);
+    assert_eq!(after_wh_fail[0].status, RunStatus::Failed);
+    assert!(
+        after_wh_fail[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("conversation_key_empty:"),
+        "{:?}",
+        after_wh_fail[0].error
+    );
+
+    // 5. Hold key `"q-cap"` with approval gate, fill queue to 20 -> verify `queued` status & stats,
+    //    and verify 21st request returns HTTP 429 (`conversation_queue_full`).
+    let mut rx = state.events_tx.subscribe();
+    let (st_hold, raw_hold) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "conv_api_wf",
+                    "input": { "msg": "hold", "gate": "true" },
+                    "conversation": { "key": "q-cap" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_hold, 202, "{raw_hold}");
+    let hold_trc = serde_json::from_str::<Value>(&raw_hold).unwrap()["run"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let hold_aid = loop {
+        if let RunEvent::ApprovalRequested { approval } = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            rx.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        {
+            if approval.trace_id == hold_trc {
+                break approval.approval_id;
+            }
+        }
+    };
+
+    let mut queued_traces = Vec::new();
+    for i in 2..=20 {
+        let (st_q, raw_q) = state
+            .in_process_request(
+                "POST",
+                "/api/v1/runs",
+                Some(
+                    json!({
+                        "workspace_id": "starter",
+                        "workflow_name": "conv_api_wf",
+                        "input": { "msg": format!("q{i}"), "gate": "false" },
+                        "conversation": { "key": "q-cap" }
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_q, 202, "{raw_q}");
+        let qv: Value = serde_json::from_str(&raw_q).unwrap();
+        assert_eq!(qv["run"]["status"], "queued", "{qv}");
+        queued_traces.push(qv["run"]["trace_id"].as_str().unwrap().to_string());
+    }
+
+    let (st_stats, raw_stats) = state
+        .in_process_request("GET", "/api/v1/stats", None)
+        .await
+        .unwrap();
+    assert_eq!(st_stats, 200, "{raw_stats}");
+    let stats_v: Value = serde_json::from_str(&raw_stats).unwrap();
+    assert!(
+        stats_v["stats"]["queued_runs"].as_u64().unwrap_or(0) >= 19,
+        "{stats_v}"
+    );
+
+    let (st_429, raw_429) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "conv_api_wf",
+                    "input": { "msg": "overflow", "gate": "false" },
+                    "conversation": { "key": "q-cap" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_429, 429, "{raw_429}");
+    assert!(raw_429.contains("conversation_queue_full"), "{raw_429}");
+
+    let wh_429 = state
+        .dispatch_webhook_trigger(
+            "starter",
+            "conv_api_wf",
+            "hook_conv",
+            &wh_headers,
+            Default::default(),
+            br#"{"thread":"q-cap","msg":"overflow","gate":"false"}"#,
+        )
+        .await;
+    assert_eq!(
+        wh_429.as_ref().err().map(|(c, _)| c.as_u16()),
+        Some(429),
+        "{wh_429:?}"
+    );
+
+    // Cancel queued runs & reject held run cleanly.
+    for qt in queued_traces {
+        let _ = state
+            .in_process_request("POST", &format!("/api/v1/runs/{qt}/cancel"), None)
+            .await;
+    }
+    let _ = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/approvals/{hold_aid}/decide"),
+            Some(json!({ "approved": false, "reason": "cleanup", "decided_by": "tester" }).to_string()),
+        )
+        .await;
+
+    // 6. DELETE conversation resets stored turns for "api-k1".
+    let (st_del, raw_del) = state
+        .in_process_request(
+            "DELETE",
+            "/api/v1/workspaces/starter/workflows/conv_api_wf/conversations/api-k1",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_del, 200, "{raw_del}");
+    let del_v: Value = serde_json::from_str(&raw_del).unwrap();
+    assert_eq!(del_v["deleted"], 2);
+
+    let (st_after, raw_after) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/workspaces/starter/workflows/conv_api_wf/conversations/api-k1",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_after, 200, "{raw_after}");
+    let after_v: Value = serde_json::from_str(&raw_after).unwrap();
+    assert_eq!(after_v["turns"].as_array().unwrap().len(), 0);
 
     state.shutdown().await;
 }

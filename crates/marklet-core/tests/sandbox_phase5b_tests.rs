@@ -715,6 +715,7 @@ steps:
         &WorkflowTestCase {
             name: "seeded_case".to_string(),
             description: None,
+            conversation: None,
             input: json!({}),
             allow_real: vec!["kv_and_conn".to_string()],
             allow_real_llm: false,
@@ -747,8 +748,8 @@ steps:
             cancel_token: None,
             depth: 0,
             parent_trace_id: None,
-
             actor: None,
+            conversation_key: None,
         },
         None,
         sb,
@@ -821,8 +822,8 @@ steps:
             cancel_token: None,
             depth: 0,
             parent_trace_id: None,
-
             actor: None,
+            conversation_key: None,
         },
         Some(RunOrigin {
             kind: "manual".to_string(),

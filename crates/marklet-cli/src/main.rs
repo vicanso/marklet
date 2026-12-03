@@ -41,6 +41,8 @@ enum Commands {
         #[arg(long)]
         workspace: Option<String>,
         #[arg(long)]
+        conversation_key: Option<String>,
+        #[arg(long)]
         no_interactive: bool,
         #[arg(long)]
         json: bool,
@@ -125,9 +127,10 @@ async fn main() {
             input,
             session,
             workspace,
+            conversation_key,
             no_interactive,
             json,
-        } => cmd_run(workflow, input, session, workspace, no_interactive, json).await,
+        } => cmd_run(workflow, input, session, workspace, conversation_key, no_interactive, json).await,
         Commands::Check { workspace } => cmd_check(workspace).await,
         Commands::Types { workspace } => cmd_types(workspace),
         Commands::Test {

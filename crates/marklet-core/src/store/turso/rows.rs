@@ -9,7 +9,7 @@ use crate::llm::TokenUsage;
 
 use super::WorkspaceRecord;
 
-pub(super) const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, parent_trace_id, origin_json, actor_json";
+pub(super) const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, parent_trace_id, origin_json, actor_json, conversation_key, conversation_owner";
 pub(super) const STEP_SELECT_COLS: &str = "id, trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, latency_ms, error, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts, parallel_group, citations_json";
 pub(super) const APPROVAL_SELECT_COLS: &str = "approval_id, trace_id, session_id, workspace_id, workflow_name, step_id, tool_name, arguments_json, status, reason, decided_by, created_at, decided_at, expires_at, edited_args_json";
 
@@ -179,6 +179,8 @@ pub(super) fn row_to_run(row: &Row) -> Result<RunRecord, String> {
         origin,
         actor,
         parent_trace_id: row_opt_str(row, 19)?,
+        conversation_key: row_opt_str(row, 22)?,
+        conversation_owner: row_opt_str(row, 23)?,
         status: RunStatus::from_str(&status_str),
         input_json: serde_json::from_str(&input_str).unwrap_or(JsonValue::Null),
         final_output: row_opt_str(row, 8)?,

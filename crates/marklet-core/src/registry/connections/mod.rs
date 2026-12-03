@@ -146,6 +146,7 @@ pub struct RunTaskState {
     pub workflow_name: String,
     pub origin: Option<RunOrigin>,
     pub actor: Option<Actor>,
+    pub conversation: Option<crate::engine::conversation::ConversationContext>,
     pub test_mode: bool,
 }
 

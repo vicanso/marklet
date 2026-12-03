@@ -5,9 +5,44 @@ use regex::Regex;
 use crate::config::schedule::parse_schedule;
 
 use super::types::{
-    parse_token_budget, parse_workflow_timeout, DiagnosticSeverity, ParsedWorkflow, PromptSection,
-    StepDefinition, StepType, WorkflowDiagnostic, WorkflowFrontmatter,
+    parse_conversation_policy, parse_token_budget, parse_workflow_timeout, DiagnosticSeverity,
+    ParsedWorkflow, PromptSection, StepDefinition, StepType, WorkflowDiagnostic,
+    WorkflowFrontmatter,
 };
+
+fn frontmatter_schedule_has_conversation(yaml_str: &str) -> bool {
+    let Ok(serde_yaml::Value::Mapping(root)) = serde_yaml::from_str::<serde_yaml::Value>(yaml_str)
+    else {
+        return false;
+    };
+    let Some(sched) = root.get(serde_yaml::Value::String("schedule".to_string())) else {
+        return false;
+    };
+    let serde_yaml::Value::Mapping(sched_map) = sched else {
+        return false;
+    };
+    let conv_key = serde_yaml::Value::String("conversation".to_string());
+    if sched_map
+        .get(&conv_key)
+        .is_some_and(|v| !matches!(v, serde_yaml::Value::Null))
+    {
+        return true;
+    }
+    if let Some(serde_yaml::Value::Sequence(rules)) =
+        sched_map.get(serde_yaml::Value::String("rules".to_string()))
+    {
+        for rule in rules {
+            if let serde_yaml::Value::Mapping(rule_map) = rule
+                && rule_map
+                    .get(&conv_key)
+                    .is_some_and(|v| !matches!(v, serde_yaml::Value::Null))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<WorkflowDiagnostic>> {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
@@ -184,6 +219,15 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         },
     };
 
+    let (conversation, conversation_error) = match fm.conversation {
+        None => (None, None),
+        Some(spec) => match parse_conversation_policy(&spec) {
+            Ok(c) => (Some(c), None),
+            Err(e) => (None, Some(e)),
+        },
+    };
+    let schedule_has_conversation = frontmatter_schedule_has_conversation(&yaml_str);
+
     Ok(ParsedWorkflow {
         name: fm.name,
         description: fm.description,
@@ -202,6 +246,9 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         token_budget_error,
         triggers: fm.triggers,
         allowed_actors: fm.allowed_actors,
+        conversation,
+        conversation_error,
+        schedule_has_conversation,
         input_schema: fm.input_schema,
         output_schema: fm.output_schema,
         steps,

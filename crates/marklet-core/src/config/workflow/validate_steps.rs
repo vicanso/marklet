@@ -303,6 +303,9 @@ fn validate_step_field_matrix(
     if step.actor.is_some() && step.step_type != StepType::Workflow {
         diags.push(disallow_diag("actor"));
     }
+    if step.conversation.is_some() && step.step_type != StepType::Workflow {
+        diags.push(disallow_diag("conversation"));
+    }
     if !step.args.is_empty() && !matches!(step.step_type, StepType::Tool | StepType::Workflow) {
         diags.push(disallow_diag("args"));
     }
@@ -779,6 +782,27 @@ fn validate_step_type_specific(
                     ));
                 }
             }
+            if let Some(conv_cfg) = &step.conversation {
+                if conv_cfg.key.trim().is_empty() {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "INVALID_CONVERSATION",
+                        format!(
+                            "Workflow `{}` has invalid `conversation` configuration: step `{}` `conversation.key` must be non-empty",
+                            wf.name, step.id
+                        ),
+                    ));
+                }
+                if has_partial_syntax(&conv_cfg.key) {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "PARTIAL_NOT_ALLOWED_HERE",
+                        "Prompt partial syntax `{{> ...}}` is only allowed in prompt sections",
+                    ));
+                }
+            }
             let static_wf = step.workflow.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let candidate_wfs = validate_case_map_targets(
                 step,
@@ -809,6 +833,20 @@ fn validate_step_type_specific(
                 }
                 if let Some(contracts) = opts.workflow_contracts {
                     if let Some(callee) = contracts.get(wf_target) {
+                        if step.conversation.is_some()
+                            && callee.conversation.is_none()
+                            && callee.conversation_error.is_none()
+                        {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Error,
+                                "CONVERSATION_NOT_DECLARED",
+                                format!(
+                                    "Conversation key on `{}` targets workflow `{wf_target}`, which does not declare a `conversation` policy",
+                                    step.id
+                                ),
+                            ));
+                        }
                         if let Some(schema_obj) = callee.input_schema.as_ref().and_then(|s| s.as_object()) {
                             if let Some(req_arr) = schema_obj.get("required").and_then(|r| r.as_array()) {
                                 for req_key in req_arr.iter().filter_map(|v| v.as_str()) {

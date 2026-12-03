@@ -111,6 +111,14 @@ fn workflow_references_adhoc_query(wf: &ParsedWorkflow, opts: &WorkflowValidatio
 }
 
 pub(super) fn validate_triggers(wf: &ParsedWorkflow, diags: &mut Vec<WorkflowDiagnostic>) {
+    if wf.schedule_has_conversation {
+        diags.push(diag(
+            2,
+            DiagnosticSeverity::Error,
+            "CONVERSATION_KEY_ON_UNSUPPORTED_TRIGGER",
+            "`conversation` key mapping is only supported on `webhook` triggers and `workflow` steps",
+        ));
+    }
     if wf.triggers.is_empty() {
         return;
     }
@@ -174,8 +182,48 @@ pub(super) fn validate_triggers(wf: &ParsedWorkflow, diags: &mut Vec<WorkflowDia
                         ));
                     }
                 }
+                if let Some(conv_cfg) = &trig.conversation {
+                    if has_partial_syntax(&conv_cfg.key) {
+                        diags.push(diag(
+                            3,
+                            DiagnosticSeverity::Error,
+                            "PARTIAL_NOT_ALLOWED_HERE",
+                            "Prompt partial syntax `{{> ...}}` is only allowed in prompt sections",
+                        ));
+                    }
+                    if conv_cfg.key.trim().is_empty() {
+                        diags.push(diag(
+                            3,
+                            DiagnosticSeverity::Error,
+                            "INVALID_CONVERSATION",
+                            format!(
+                                "Workflow `{}` has invalid `conversation` configuration: webhook trigger `{tid}` `conversation.key` must be non-empty",
+                                wf.name
+                            ),
+                        ));
+                    }
+                    if wf.conversation.is_none() && wf.conversation_error.is_none() {
+                        diags.push(diag(
+                            3,
+                            DiagnosticSeverity::Error,
+                            "CONVERSATION_NOT_DECLARED",
+                            format!(
+                                "Conversation key on `webhook:{tid}` targets workflow `{}`, which does not declare a `conversation` policy",
+                                wf.name
+                            ),
+                        ));
+                    }
+                }
             }
             "file_watch" => {
+                if trig.conversation.is_some() {
+                    diags.push(diag(
+                        3,
+                        DiagnosticSeverity::Error,
+                        "CONVERSATION_KEY_ON_UNSUPPORTED_TRIGGER",
+                        "`conversation` key mapping is only supported on `webhook` triggers and `workflow` steps",
+                    ));
+                }
                 if trig.actor.is_some() {
                     diags.push(diag(
                         3,

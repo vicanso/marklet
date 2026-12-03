@@ -361,7 +361,20 @@ try {
   if (typeof mod?.default !== "function") {
     throw new Error("TypeScript tool must export a default function: export default async function (input, ctx)");
   }
-  const runInfo = Object.freeze({ ...(payload.ctx?.run ?? {}) });
+  const rawRun = payload.ctx?.run ?? {};
+  if (rawRun.conversation && typeof rawRun.conversation === "object") {
+    if (Array.isArray(rawRun.conversation.turns)) {
+      for (const t of rawRun.conversation.turns) {
+        if (t && typeof t === "object") Object.freeze(t);
+      }
+      Object.freeze(rawRun.conversation.turns);
+    }
+    if (rawRun.conversation.last && typeof rawRun.conversation.last === "object") {
+      Object.freeze(rawRun.conversation.last);
+    }
+    Object.freeze(rawRun.conversation);
+  }
+  const runInfo = Object.freeze({ ...rawRun });
   const ctx = Object.freeze({
     toolName: payload.ctx?.toolName ?? "",
     runtime: "host",

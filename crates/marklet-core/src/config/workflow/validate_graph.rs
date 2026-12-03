@@ -249,6 +249,7 @@ fn validate_parallel_groups(
                 member.workflow.as_deref(),
                 member.foreach.as_deref(),
                 member.checkpoint_key.as_deref(),
+                member.conversation.as_ref().map(|c| c.key.as_str()),
             ]
             .into_iter()
             .flatten()
@@ -353,6 +354,7 @@ fn validate_partials_and_field_refs(
             step.workflow.as_deref(),
             step.foreach.as_deref(),
             step.checkpoint_key.as_deref(),
+            step.conversation.as_ref().map(|c| c.key.as_str()),
         ]
         .into_iter()
         .flatten()

@@ -9,9 +9,12 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::template::RunContext;
-use crate::config::workflow::{StepType, END_TARGET_ID};
+use crate::config::workflow::{ConversationPolicy, StepType, END_TARGET_ID};
 use crate::llm::TokenUsage;
 
+use super::super::conversation::{
+    build_turn_output_json, ConversationContext, QueuedRunTicket,
+};
 use super::super::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
 use super::action_dispatch::execute_action_step_core;
 use super::budget_and_input::{
@@ -32,15 +35,168 @@ pub async fn execute_workflow_run(params: ExecuteRunParams) -> Result<RunRecord,
 
 /// Executes a workflow run end-to-end, persisting trace records and emitting live events.
 pub async fn execute_workflow_run_with_origin(
+    params: ExecuteRunParams,
+    origin: Option<RunOrigin>,
+) -> Result<RunRecord, String> {
+    execute_workflow_run_with_ticket(params, origin, None).await
+}
+
+/// Executes a workflow run with an optional pre-enqueued conversation ticket.
+pub async fn execute_workflow_run_with_ticket(
     mut params: ExecuteRunParams,
     origin: Option<RunOrigin>,
+    queued_ticket: Option<QueuedRunTicket>,
 ) -> Result<RunRecord, String> {
     let resolved_input = apply_input_defaults(&params.workflow, &params.input);
     validate_run_input(&params.workflow, &resolved_input)?;
 
-    let run_start = Instant::now();
-    let started_at = Utc::now().to_rfc3339();
+    let ws_path = Path::new(&params.workspace.path);
+    let effective_origin = origin.unwrap_or_else(|| RunOrigin::from_source(&params.source));
+    let actors_file = crate::config::actors::load_actors_yaml(ws_path)?;
+    let base_actor = params.actor.clone().unwrap_or_else(|| {
+        crate::config::actors::Actor::default_for_origin(
+            &effective_origin.kind,
+            effective_origin
+                .trigger_id
+                .as_deref()
+                .or(Some(&params.source)),
+        )
+    });
+    let resolved_actor = base_actor.with_resolved_groups(&actors_file);
 
+    enum ConvScope {
+        None,
+        Inherit(ConversationContext),
+        Own {
+            key: String,
+            policy: ConversationPolicy,
+        },
+    }
+    let conv_scope = if let Some(raw_key) = params.conversation_key.as_deref() {
+        let key = raw_key.trim().to_string();
+        if key.is_empty() {
+            return Err("conversation_key_empty: conversation.key cannot be empty".to_string());
+        }
+        let Some(policy) = params.workflow.conversation.clone() else {
+            return Err(format!(
+                "conversation_not_declared: workflow `{}` does not declare a `conversation` policy",
+                params.workflow.name
+            ));
+        };
+        ConvScope::Own { key, policy }
+    } else if params.depth > 0 {
+        match crate::registry::connections::current_run_state().and_then(|s| s.conversation) {
+            Some(inherited) => ConvScope::Inherit(inherited),
+            None => ConvScope::None,
+        }
+    } else {
+        ConvScope::None
+    };
+
+    let sb_opt = current_test_sandbox();
+    let ticket_bundle = match (&conv_scope, &sb_opt) {
+        (ConvScope::Own { key, .. }, None) => match queued_ticket {
+            Some(qt) => Some(qt),
+            None => {
+                let ticket = params.store.conversation_coordinator().try_enqueue(
+                    &params.workspace.id,
+                    &params.workflow.name,
+                    key,
+                )?;
+                Some(QueuedRunTicket {
+                    ticket,
+                    already_inserted: false,
+                    started_at: None,
+                })
+            }
+        },
+        _ => None,
+    };
+
+    let (conv_key_opt, conv_owner_opt) = match &conv_scope {
+        ConvScope::None => (None, None),
+        ConvScope::Inherit(c) => (Some(c.key.clone()), Some(c.owner_workflow.clone())),
+        ConvScope::Own { key, .. } => (Some(key.clone()), Some(params.workflow.name.clone())),
+    };
+    let initially_queued = ticket_bundle
+        .as_ref()
+        .is_some_and(|tb| tb.ticket.is_queued());
+    let started_at = ticket_bundle
+        .as_ref()
+        .and_then(|tb| tb.started_at.clone())
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
+    let already_inserted = ticket_bundle
+        .as_ref()
+        .is_some_and(|tb| tb.already_inserted);
+
+    let mut run = RunRecord {
+        trace_id: params.trace_id.clone(),
+        session_id: params.session_id.clone(),
+        workspace_id: params.workspace.id.clone(),
+        workspace_name: params.workspace.name.clone(),
+        workflow_name: params.workflow.name.clone(),
+        source: params.source.clone(),
+        origin: effective_origin,
+        actor: resolved_actor.clone(),
+        parent_trace_id: params.parent_trace_id.clone(),
+        conversation_key: conv_key_opt,
+        conversation_owner: conv_owner_opt,
+        status: if initially_queued {
+            RunStatus::Queued
+        } else {
+            RunStatus::Running
+        },
+        input_json: params.redactor.redact_json(&resolved_input),
+        final_output: None,
+        error: None,
+        total_tokens: TokenUsage::default(),
+        latency_ms: 0,
+        started_at,
+        finished_at: None,
+    };
+
+    let _conv_guard = if let Some(tb) = ticket_bundle {
+        if tb.ticket.is_queued() {
+            if !already_inserted {
+                params.store.insert_run(&run).await?;
+                let _ = params.events_tx.send(RunEvent::RunStarted { run: run.clone() });
+            }
+            match tb.ticket.acquire(params.cancel_token.as_ref()).await {
+                Ok(guard) => {
+                    run.status = RunStatus::Running;
+                    params
+                        .store
+                        .update_run_status(&run.trace_id, RunStatus::Running)
+                        .await?;
+                    let _ = params.events_tx.send(RunEvent::RunStarted { run: run.clone() });
+                    Some(guard)
+                }
+                Err(_) => {
+                    run.status = RunStatus::Cancelled;
+                    run.error = Some("Cancelled by user".to_string());
+                    run.finished_at = Some(Utc::now().to_rfc3339());
+                    params.store.finish_run(&run).await?;
+                    let _ = params.events_tx.send(RunEvent::RunFinished { run: run.clone() });
+                    return Ok(run);
+                }
+            }
+        } else {
+            let guard = tb.ticket.acquire(None).await.expect("already acquired");
+            if !already_inserted {
+                params.store.insert_run(&run).await?;
+            }
+            let _ = params.events_tx.send(RunEvent::RunStarted { run: run.clone() });
+            Some(guard)
+        }
+    } else {
+        if !already_inserted {
+            params.store.insert_run(&run).await?;
+        }
+        let _ = params.events_tx.send(RunEvent::RunStarted { run: run.clone() });
+        None
+    };
+
+    let run_start = Instant::now();
     let timed_out = Arc::new(AtomicBool::new(false));
     let timeout_label = params
         .workflow
@@ -69,42 +225,37 @@ pub async fn execute_workflow_run_with_origin(
         None
     };
 
-    let ws_path = Path::new(&params.workspace.path);
-    let effective_origin = origin.unwrap_or_else(|| RunOrigin::from_source(&params.source));
-    let actors_file = crate::config::actors::load_actors_yaml(ws_path)?;
-    let base_actor = params.actor.clone().unwrap_or_else(|| {
-        crate::config::actors::Actor::default_for_origin(
-            &effective_origin.kind,
-            effective_origin
-                .trigger_id
-                .as_deref()
-                .or(Some(&params.source)),
-        )
-    });
-    let resolved_actor = base_actor.with_resolved_groups(&actors_file);
-
-    let run = RunRecord {
-        trace_id: params.trace_id.clone(),
-        session_id: params.session_id.clone(),
-        workspace_id: params.workspace.id.clone(),
-        workspace_name: params.workspace.name.clone(),
-        workflow_name: params.workflow.name.clone(),
-        source: params.source.clone(),
-        origin: effective_origin,
-        actor: resolved_actor.clone(),
-        parent_trace_id: params.parent_trace_id.clone(),
-        status: RunStatus::Running,
-        input_json: params.redactor.redact_json(&resolved_input),
-        final_output: None,
-        error: None,
-        total_tokens: TokenUsage::default(),
-        latency_ms: 0,
-        started_at,
-        finished_at: None,
+    let active_conversation: Option<ConversationContext> = match &conv_scope {
+        ConvScope::None => None,
+        ConvScope::Inherit(c) => Some(c.clone()),
+        ConvScope::Own { key, policy } => {
+            if let Some(sb) = &sb_opt {
+                Some(sb.load_conversation(
+                    &params.workflow.name,
+                    key,
+                    policy.max_turns,
+                    policy.max_chars,
+                ))
+            } else {
+                let rows = params
+                    .store
+                    .load_conversation_turns(
+                        &params.workspace.id,
+                        &params.workflow.name,
+                        key,
+                        policy.ttl_ms,
+                        policy.max_turns,
+                    )
+                    .await?;
+                Some(ConversationContext {
+                    key: key.clone(),
+                    owner_workflow: params.workflow.name.clone(),
+                    max_chars: policy.max_chars,
+                    turns: rows.into_iter().map(|r| r.into_view()).collect(),
+                })
+            }
+        }
     };
-
-    params.store.insert_run(&run).await?;
-    let _ = params.events_tx.send(RunEvent::RunStarted { run: run.clone() });
 
     let step_index_map: HashMap<String, usize> = params
         .workflow
@@ -131,6 +282,7 @@ pub async fn execute_workflow_run_with_origin(
         run_timezone: run_timezone.clone(),
         run_now: run_now.clone(),
         actor: Some(resolved_actor.clone()),
+        conversation: active_conversation.clone(),
         ..RunContext::default()
     };
 
@@ -171,6 +323,7 @@ pub async fn execute_workflow_run_with_origin(
     state.workflow_name = state_wf_name;
     state.origin = state_origin;
     state.actor = Some(resolved_actor);
+    state.conversation = active_conversation;
     state.test_mode = state.test_mode || current_test_sandbox().is_some();
     crate::registry::connections::ACTIVE_RUN_STATE
         .scope(state, run_future)
@@ -512,6 +665,49 @@ async fn execute_workflow_steps_loop(
 
     if params.depth == 0 {
         capture_sandbox_root_context(&run, &ctx);
+    }
+
+    if run.status == RunStatus::Completed
+        && let Some(raw_key) = params.conversation_key.as_deref()
+        && let Some(policy) = &params.workflow.conversation
+    {
+        let key = raw_key.trim();
+        if !key.is_empty() {
+            let turn_output = build_turn_output_json(
+                params.workflow.output_schema.as_ref(),
+                run.final_output.as_deref(),
+                &params.redactor,
+            );
+            let created_at = Utc::now().to_rfc3339();
+            if let Some(sb) = current_test_sandbox() {
+                sb.append_conversation_turn(
+                    &params.workflow.name,
+                    key,
+                    &run.trace_id,
+                    &run.actor.id,
+                    &run.input_json,
+                    &turn_output,
+                    &created_at,
+                    policy.max_turns,
+                    params.depth == 0,
+                );
+            } else {
+                params
+                    .store
+                    .append_conversation_turn(
+                        &run.workspace_id,
+                        &params.workflow.name,
+                        key,
+                        &run.trace_id,
+                        &run.actor.id,
+                        &run.input_json,
+                        &turn_output,
+                        &created_at,
+                        policy.max_turns,
+                    )
+                    .await?;
+            }
+        }
     }
 
     params.store.finish_run(&run).await?;

@@ -66,6 +66,7 @@ pub struct ExecuteRunParams {
     pub depth: usize,
     pub parent_trace_id: Option<String>,
     pub actor: Option<Actor>,
+    pub conversation_key: Option<String>,
 }
 
 fn is_json_value_empty(val: &Value) -> bool {

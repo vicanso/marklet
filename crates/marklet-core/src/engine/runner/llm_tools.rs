@@ -439,6 +439,7 @@ async fn execute_llm_callable_workflow(
         depth: params.depth + 1,
         parent_trace_id: Some(run.trace_id.clone()),
         actor: Some(run.actor.clone()),
+        conversation_key: None,
     };
 
     match Box::pin(execute_workflow_run(child_params)).await {

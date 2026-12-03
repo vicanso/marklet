@@ -15,9 +15,10 @@ use marklet_core::config::schedules::{
     parse_schedules_yaml, serialize_schedules_yaml, ManagedServiceConfig,
 };
 use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
+use marklet_core::engine::conversation::QueuedRunTicket;
 use marklet_core::engine::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
 use marklet_core::engine::runner::{
-    apply_input_defaults, check_workflow_token_budget, execute_workflow_run_with_origin,
+    apply_input_defaults, check_workflow_token_budget, execute_workflow_run_with_ticket,
     validate_run_input, ExecuteRunParams,
 };
 use serde_json::Value;
@@ -98,6 +99,25 @@ impl DaemonState {
             .await?;
         }
 
+        let requested_conversation_key = match req.conversation {
+            None => None,
+            Some(conv) => {
+                let key = conv.key.trim().to_string();
+                if key.is_empty() {
+                    return Err(
+                        "conversation_key_empty: conversation.key cannot be empty".to_string()
+                    );
+                }
+                if workflow.conversation.is_none() {
+                    return Err(format!(
+                        "conversation_not_declared: workflow `{}` does not declare a `conversation` policy",
+                        workflow.name
+                    ));
+                }
+                Some(key)
+            }
+        };
+
         let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
         let session_id = req
             .session_id
@@ -133,6 +153,17 @@ impl DaemonState {
             .with_resolved_groups(&rt.actors_file)
         });
 
+        let ticket_opt = if let Some(ref key) = requested_conversation_key {
+            Some(self.store.conversation_coordinator().try_enqueue(
+                &rt.workspace.id,
+                &workflow.name,
+                key,
+            )?)
+        } else {
+            None
+        };
+        let is_queued = ticket_opt.as_ref().is_some_and(|t| t.is_queued());
+
         let initial_preview = RunRecord {
             trace_id: trace_id.clone(),
             session_id: session_id.clone(),
@@ -143,7 +174,15 @@ impl DaemonState {
             origin: run_origin.clone(),
             actor: preview_actor,
             parent_trace_id: None,
-            status: RunStatus::Running,
+            conversation_key: requested_conversation_key.clone(),
+            conversation_owner: requested_conversation_key
+                .as_ref()
+                .map(|_| workflow.name.clone()),
+            status: if is_queued {
+                RunStatus::Queued
+            } else {
+                RunStatus::Running
+            },
             input_json: rt.redactor.redact_json(&input),
             final_output: None,
             error: None,
@@ -152,6 +191,19 @@ impl DaemonState {
             started_at: Utc::now().to_rfc3339(),
             finished_at: None,
         };
+
+        if is_queued {
+            self.store.insert_run(&initial_preview).await?;
+            let _ = self.events_tx.send(RunEvent::RunStarted {
+                run: initial_preview.clone(),
+            });
+        }
+
+        let queued_ticket = ticket_opt.map(|ticket| QueuedRunTicket {
+            ticket,
+            already_inserted: is_queued,
+            started_at: Some(initial_preview.started_at.clone()),
+        });
 
         let cancel_token = CancellationToken::new();
         {
@@ -181,11 +233,12 @@ impl DaemonState {
             depth: 0,
             parent_trace_id: None,
             actor: requested_actor,
+            conversation_key: requested_conversation_key,
         };
 
         state_c.active_runs.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
-            let _ = execute_workflow_run_with_origin(params, Some(run_origin)).await;
+            let _ = execute_workflow_run_with_ticket(params, Some(run_origin), queued_ticket).await;
             state_c.active_runs.fetch_sub(1, Ordering::Relaxed);
             let mut guard = state_c.running_cancels.write().await;
             guard.remove(&trace_id_c);
@@ -208,7 +261,10 @@ impl DaemonState {
                 if let Ok(Some(detail)) = self.store.get_run_detail(trace_id).await {
                     if !matches!(
                         detail.run.status,
-                        RunStatus::Running | RunStatus::WaitingApproval | RunStatus::WaitingInput
+                        RunStatus::Queued
+                            | RunStatus::Running
+                            | RunStatus::WaitingApproval
+                            | RunStatus::WaitingInput
                     ) {
                         return Ok(detail.run);
                     }
@@ -340,6 +396,7 @@ impl DaemonState {
             rejected_runs: raw.rejected_runs,
             cancelled_runs: raw.cancelled_runs,
             running_runs: raw.running_runs,
+            queued_runs: raw.queued_runs,
             waiting_approval_runs: raw.waiting_approval_runs,
             avg_latency_ms: raw.avg_latency_ms,
             tokens: raw.tokens,

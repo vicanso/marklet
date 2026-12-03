@@ -347,10 +347,18 @@ pub(super) async fn start_run(
         None
     };
 
-    let run = state
-        .start_run(body)
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    let run = state.start_run(body).await.map_err(|e| {
+        let status = if e.starts_with("conversation_queue_full:") {
+            StatusCode::TOO_MANY_REQUESTS
+        } else if e.starts_with("conversation_not_declared:")
+            || e.starts_with("conversation_key_empty:")
+        {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        api_err(status, e)
+    })?;
 
     if let Some(rx) = rx {
         let trace_id = run.trace_id.clone();

@@ -104,6 +104,8 @@ pub struct RunContext {
     pub run_now: String,
     #[serde(default)]
     pub actor: Option<crate::config::actors::Actor>,
+    #[serde(default)]
+    pub conversation: Option<crate::engine::conversation::ConversationContext>,
     #[serde(skip)]
     pub extra_scope: serde_json::Map<String, Value>,
 }
@@ -279,6 +281,57 @@ fn expand_prompt_partials_inner(
 
 pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
     let trimmed = path.trim();
+    if trimmed == "conversation" {
+        return Some(Value::String(
+            ctx.conversation
+                .as_ref()
+                .map(|c| c.format_markdown())
+                .unwrap_or_default(),
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix("conversation.") {
+        if rest == "key" {
+            return Some(
+                ctx.conversation
+                    .as_ref()
+                    .map(|c| Value::String(c.key.clone()))
+                    .unwrap_or(Value::Null),
+            );
+        }
+        if rest == "turns" {
+            return Some(
+                ctx.conversation
+                    .as_ref()
+                    .map(|c| c.template_turns_value())
+                    .unwrap_or_else(|| Value::Array(Vec::new())),
+            );
+        }
+        if let Some(sub) = rest.strip_prefix("turns.") {
+            let turns_val = ctx
+                .conversation
+                .as_ref()
+                .map(|c| c.template_turns_value())
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            return navigate_json(&turns_val, sub);
+        }
+        if rest == "last" {
+            return Some(
+                ctx.conversation
+                    .as_ref()
+                    .map(|c| c.template_last_value())
+                    .unwrap_or(Value::Null),
+            );
+        }
+        if let Some(sub) = rest.strip_prefix("last.") {
+            let last_val = ctx
+                .conversation
+                .as_ref()
+                .map(|c| c.template_last_value())
+                .unwrap_or(Value::Null);
+            return navigate_json(&last_val, sub);
+        }
+        return None;
+    }
     if trimmed == "context" {
         let joined = ctx
             .context_entries

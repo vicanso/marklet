@@ -14,4 +14,6 @@ pub use budget_and_input::{
     evaluate_workflow_token_budget, execute_workflow_run_in_sandbox, validate_run_input,
     ExecuteRunParams,
 };
-pub use orchestrator::{execute_workflow_run, execute_workflow_run_with_origin};
+pub use orchestrator::{
+    execute_workflow_run, execute_workflow_run_with_origin, execute_workflow_run_with_ticket,
+};

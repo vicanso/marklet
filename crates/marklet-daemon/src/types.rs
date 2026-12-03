@@ -149,6 +149,8 @@ pub struct StatsOverview {
     pub rejected_runs: usize,
     pub cancelled_runs: usize,
     pub running_runs: usize,
+    #[serde(default)]
+    pub queued_runs: usize,
     pub waiting_approval_runs: usize,
     pub avg_latency_ms: u64,
     pub tokens: TokenUsage,
@@ -212,6 +214,11 @@ pub struct ScheduleStatusItem {
     pub last_skip_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunConversationInput {
+    pub key: String,
+}
+
 /// Request payload to start a workflow run via HTTP or daemon triggers.
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartRunRequest {
@@ -227,6 +234,8 @@ pub struct StartRunRequest {
     pub origin: Option<RunOrigin>,
     #[serde(default)]
     pub actor: Option<Actor>,
+    #[serde(default)]
+    pub conversation: Option<RunConversationInput>,
 }
 
 fn default_source() -> String {

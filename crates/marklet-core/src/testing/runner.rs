@@ -232,6 +232,11 @@ async fn evaluate_and_run_case(
     }
 
     let sandbox = Arc::new(TestSandbox::new(&case, persistent_store));
+    let conversation_key = case.conversation.as_ref().map(|conv| {
+        let key = conv.effective_key();
+        sandbox.seed_conversation(&workflow.name, &key, &conv.turns);
+        key
+    });
     let (events_tx, _) = broadcast::channel::<RunEvent>(128);
     let approval_broker = Arc::new(ApprovalBroker::new(events_tx.clone(), ephemeral_store.clone()));
     let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
@@ -258,6 +263,7 @@ async fn evaluate_and_run_case(
             depth: 0,
             parent_trace_id: None,
             actor: None,
+            conversation_key,
         },
         Some(RunOrigin {
             kind: "test".to_string(),
@@ -754,6 +760,7 @@ pub async fn save_run_as_test_case(
     let case = WorkflowTestCase {
         name: case_name.clone(),
         description: Some(format!("Generated from run {}", detail.run.trace_id)),
+        conversation: None,
         input: detail.run.input_json.clone(),
         allow_real: Vec::new(),
         allow_real_llm: false,
@@ -766,6 +773,7 @@ pub async fn save_run_as_test_case(
             branches: (!branches.is_empty()).then_some(branches),
             approvals: Some(approvals),
             output_schema_valid,
+            conversation_appended: None,
             assertions: Vec::new(),
         },
     };

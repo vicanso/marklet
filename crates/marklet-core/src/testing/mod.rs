@@ -11,7 +11,8 @@ pub use runner::{
 pub use types::{
     DiscoveredTestFile, MockEntry, MockErrorSpec, MockOutcomeSpec, MockOutputSpec,
     MockSequenceSpec, RunTestsSummary, RunWorkspaceTestsOptions, SaveTestCaseResult, TestAssertion,
-    TestCaseResult, TestFileDiagnostic, TestFixtures, TestMockOutcome, TestSandbox,
+    TestCaseResult, TestConversationConfig, TestConversationTurn, TestFileDiagnostic, TestFixtures,
+    TestMockOutcome, TestSandbox,
     TestValidationContext, WorkflowTestCase, WorkflowTestCaseSummary, WorkflowTestExpectation,
     WorkflowTestFile, WorkflowTestMocks, WorkflowTestSuiteSummary, WorkspaceWorkflowEntry,
 };

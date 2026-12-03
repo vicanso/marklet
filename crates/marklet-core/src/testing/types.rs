@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::config::models::ModelConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::workflow::{DiagnosticSeverity, ParsedWorkflow, WorkflowDiagnostic};
+use crate::engine::conversation::{ConversationContext, ConversationTurnView};
 use crate::registry::ToolRegistry;
 use crate::store::turso::tool_kv::{
     serialize_kv_value, validate_kv_key, MAX_KV_KEYS_PER_TOOL,
@@ -41,11 +42,46 @@ pub struct TestFixtures {
     pub kv: BTreeMap<String, Value>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TestConversationTurn {
+    #[serde(default)]
+    pub input: Option<Value>,
+    #[serde(default)]
+    pub output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TestConversationConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<TestConversationTurn>,
+}
+
+impl TestConversationConfig {
+    pub fn effective_key(&self) -> String {
+        self.key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("test-conversation")
+            .to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowTestCase {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<TestConversationConfig>,
     #[serde(default = "default_empty_obj")]
     pub input: Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -122,6 +158,8 @@ pub struct WorkflowTestExpectation {
     pub approvals: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema_valid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_appended: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assertions: Vec<TestAssertion>,
 }
@@ -134,6 +172,7 @@ impl Default for WorkflowTestExpectation {
             branches: None,
             approvals: None,
             output_schema_valid: None,
+            conversation_appended: None,
             assertions: Vec::new(),
         }
     }
@@ -221,6 +260,8 @@ pub struct TestSandbox {
     captured_root_context: Mutex<Option<Value>>,
     seeded_kv: BTreeMap<String, Value>,
     kv_overrides: Mutex<HashMap<(String, String), InMemoryKvEntry>>,
+    conversation_turns: Mutex<HashMap<(String, String), Vec<ConversationTurnView>>>,
+    root_conversation_appended: Mutex<bool>,
 }
 
 impl TestSandbox {
@@ -237,7 +278,131 @@ impl TestSandbox {
             captured_root_context: Mutex::new(None),
             seeded_kv: case.fixtures.kv.clone(),
             kv_overrides: Mutex::new(HashMap::new()),
+            conversation_turns: Mutex::new(HashMap::new()),
+            root_conversation_appended: Mutex::new(false),
         }
+    }
+
+    pub fn seed_conversation(
+        &self,
+        workflow_name: &str,
+        key: &str,
+        turns: &[TestConversationTurn],
+    ) {
+        let now = Utc::now().to_rfc3339();
+        let seeded: Vec<ConversationTurnView> = turns
+            .iter()
+            .enumerate()
+            .map(|(i, t)| ConversationTurnView {
+                turn_index: i + 1,
+                run_id: t
+                    .run_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("test_turn_{}", i + 1)),
+                actor: t
+                    .actor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("local")
+                    .to_string(),
+                input: t.input.clone().unwrap_or(Value::Null),
+                output: t.output.clone().unwrap_or(Value::Null),
+                at: t
+                    .at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| now.clone()),
+            })
+            .collect();
+        let mut guard = self
+            .conversation_turns
+            .lock()
+            .expect("conversation_turns mutex");
+        guard.insert((workflow_name.to_string(), key.to_string()), seeded);
+    }
+
+    pub fn load_conversation(
+        &self,
+        workflow_name: &str,
+        key: &str,
+        max_turns: usize,
+        max_chars: usize,
+    ) -> ConversationContext {
+        let guard = self
+            .conversation_turns
+            .lock()
+            .expect("conversation_turns mutex");
+        let mut turns = guard
+            .get(&(workflow_name.to_string(), key.to_string()))
+            .cloned()
+            .unwrap_or_default();
+        if max_turns > 0 && turns.len() > max_turns {
+            let drain_count = turns.len() - max_turns;
+            turns.drain(..drain_count);
+        }
+        ConversationContext {
+            key: key.to_string(),
+            owner_workflow: workflow_name.to_string(),
+            max_chars,
+            turns,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_conversation_turn(
+        &self,
+        workflow_name: &str,
+        key: &str,
+        run_id: &str,
+        actor: &str,
+        input: &Value,
+        output: &Value,
+        at: &str,
+        max_turns: usize,
+        is_root: bool,
+    ) {
+        {
+            let mut guard = self
+                .conversation_turns
+                .lock()
+                .expect("conversation_turns mutex");
+            let entry = guard
+                .entry((workflow_name.to_string(), key.to_string()))
+                .or_default();
+            let next_idx = entry.iter().map(|t| t.turn_index).max().unwrap_or(0) + 1;
+            entry.push(ConversationTurnView {
+                turn_index: next_idx,
+                run_id: run_id.to_string(),
+                actor: actor.to_string(),
+                input: input.clone(),
+                output: output.clone(),
+                at: at.to_string(),
+            });
+            if max_turns > 0 && entry.len() > max_turns {
+                let drain_count = entry.len() - max_turns;
+                entry.drain(..drain_count);
+            }
+        }
+        if is_root {
+            let mut flag = self
+                .root_conversation_appended
+                .lock()
+                .expect("root_conversation_appended mutex");
+            *flag = true;
+        }
+    }
+
+    pub fn root_conversation_appended(&self) -> bool {
+        *self
+            .root_conversation_appended
+            .lock()
+            .expect("root_conversation_appended mutex")
     }
 
     pub fn kv_get(&self, tool_name: &str, key: &str) -> Result<Option<Value>, String> {
