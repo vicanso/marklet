@@ -9,6 +9,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::config::secrets::SecretRedactor;
+use crate::registry::connections::knowledge::chunker::is_cjk_char;
 
 use super::genai_adapter::map_genai_error;
 use super::LlmError;
@@ -189,16 +190,4 @@ pub(super) fn deterministic_hash_embedding(text: &str) -> Vec<f32> {
         vec[0] = 1.0;
     }
     vec
-}
-
-fn is_cjk_char(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x4E00..=0x9FFF
-            | 0x3400..=0x4DBF
-            | 0xF900..=0xFAFF
-            | 0x3040..=0x309F
-            | 0x30A0..=0x30FF
-            | 0xAC00..=0xD7AF
-    )
 }

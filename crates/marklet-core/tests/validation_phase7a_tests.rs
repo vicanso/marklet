@@ -84,6 +84,40 @@ Answer without sources
     assert!(codes.contains(&("STEP_FIELD_NOT_ALLOWED", DiagnosticSeverity::Error)), "{diags:?}");
     assert!(codes.contains(&("CITATIONS_WITHOUT_SOURCES", DiagnosticSeverity::Warning)), "{diags:?}");
 
+    // `builtin.web_fetch` counts as a source-producing tool so CITATIONS_WITHOUT_SOURCES is suppressed.
+    let wf_web = parse_workflow_markdown(
+        r#"---
+name: check_web_fetch_sources
+model: chat_m
+steps:
+  - id: ask
+    type: llm
+    tools: [builtin.web_fetch]
+    citations: required
+    terminal: true
+---
+## ask
+Summarize page
+"#,
+    )
+    .unwrap();
+    let reg_tools_web = HashSet::from(["builtin.web_fetch".to_string()]);
+    let web_diags = validate_workflow_with_options(
+        &wf_web,
+        &WorkflowValidationOptions {
+            registered_tools: Some(&reg_tools_web),
+            registered_models: Some(&reg_models),
+            model_configs: Some(&models),
+            default_model: Some("chat_m"),
+            workspace_dir: Some(dir.path()),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !web_diags.iter().any(|d| d.code == "CITATIONS_WITHOUT_SOURCES"),
+        "builtin.web_fetch should satisfy citations: required sources check: {web_diags:?}"
+    );
+
     let bad_conns = parse_connections_yaml(
         r#"
 connections:
