@@ -274,12 +274,7 @@ impl ToolConfig {
         let mut props = serde_json::Map::new();
         let mut required = Vec::new();
         for (name, is_req) in scanned {
-            let prop_schema = if self.tool_type == ToolType::Sql {
-                json!({ "type": ["string", "number", "integer", "boolean", "null"] })
-            } else {
-                json!({ "type": "string" })
-            };
-            props.insert(name.clone(), prop_schema);
+            props.insert(name.clone(), json!({ "type": "string" }));
             if is_req {
                 required.push(Value::String(name));
             }
@@ -607,6 +602,27 @@ fn validate_tool_connection_diagnostics(
                     ),
                 );
                 return;
+            }
+            let effective_method = tool
+                .method
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("GET");
+            if !effective_method.contains("{{") {
+                let upper = effective_method.to_ascii_uppercase();
+                let allowed = conn.effective_allowed_methods();
+                if !allowed.iter().any(|m| m == &upper) {
+                    push_err(
+                        diags,
+                        "INVALID_TOOL_CONFIG",
+                        format!(
+                            "HTTP tool `{}` method `{upper}` is not allowed by connection `{conn_name}` (allowed: {})",
+                            tool.name,
+                            allowed.join(", ")
+                        ),
+                    );
+                }
             }
             if let (Some(raw_url), Some(base)) = (tool.url.as_deref(), conn.base_url.as_deref())
                 && !raw_url.contains("{{")

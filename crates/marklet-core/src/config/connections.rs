@@ -6,8 +6,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use super::workflow::DiagnosticSeverity;
 
 pub use super::connections_validate::{
-    has_parent_escape, has_secret_reference, is_valid_connection_name, resolve_sqlite_target,
-    validate_connections_diagnostics, ResolvedSqliteTarget,
+    expand_tilde_path, has_parent_escape, has_secret_reference, is_valid_connection_name,
+    resolve_sqlite_target, validate_connections_diagnostics, ResolvedSqliteTarget,
 };
 
 pub const CONNECTIONS_YAML_REL_PATH: &str = "config/connections.yaml";
@@ -107,7 +107,7 @@ pub struct KnowledgeSourceConfig {
     pub include: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KnowledgeChunkConfig {
     #[serde(default = "default_chunk_max_chars")]
     pub max_chars: usize,
@@ -115,8 +115,17 @@ pub struct KnowledgeChunkConfig {
     pub overlap_chars: usize,
 }
 
+impl Default for KnowledgeChunkConfig {
+    fn default() -> Self {
+        Self {
+            max_chars: default_chunk_max_chars(),
+            overlap_chars: default_chunk_overlap_chars(),
+        }
+    }
+}
+
 fn default_chunk_max_chars() -> usize {
-    900
+    1200
 }
 fn default_chunk_overlap_chars() -> usize {
     150

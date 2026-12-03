@@ -13,8 +13,9 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
 use marklet_core::config::connections::{
-    load_connections_yaml, resolve_sqlite_target, validate_connections_diagnostics,
-    ConnectionsYamlFile, ResolvedSqliteTarget,
+    expand_tilde_path, load_connections_yaml, resolve_sqlite_target,
+    validate_connections_diagnostics, ConnectionConfig, ConnectionKind, ConnectionsYamlFile,
+    KnowledgeChunkConfig, ResolvedSqliteTarget,
 };
 use marklet_core::config::models::load_models_for_workspace;
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
@@ -38,7 +39,10 @@ use marklet_core::llm::genai_adapter::sanitize_wire_tool_name;
 use marklet_core::registry::bash::ToolExecOutcome;
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
-use marklet_core::testing::{TestSandbox, WorkflowTestCase};
+use marklet_core::testing::{
+    validate_test_file_with_context, DiscoveredTestFile, TestSandbox, TestValidationContext,
+    WorkflowTestCase, WorkflowTestFile,
+};
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
@@ -279,7 +283,6 @@ steps:
     type: tool
     tool: builtin.render_table
     args:
-      format: csv
       rows:
         - tz: "{{run.timezone}}"
           now: "{{run.now}}"
@@ -287,7 +290,6 @@ steps:
     type: tool
     tool: builtin.render_table
     args:
-      format: csv
       rows:
         - tz: "{{run.timezone}}"
           now: "{{run.now}}"
@@ -296,10 +298,11 @@ steps:
 "#;
     let (run, steps) = run_wf(&home, &ws_dir, &store, &ws, wf_md, json!({})).await;
     assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
-    let first_csv: Value = serde_json::from_str(&steps[0].output_text).unwrap();
-    let second_csv: Value = serde_json::from_str(&steps[1].output_text).unwrap();
-    let c1 = first_csv["content"].as_str().unwrap();
-    let c2 = second_csv["content"].as_str().unwrap();
+    let first_tbl: Value = serde_json::from_str(&steps[0].output_text).unwrap();
+    let second_tbl: Value = serde_json::from_str(&steps[1].output_text).unwrap();
+    let c1 = first_tbl["markdown"].as_str().unwrap();
+    let c2 = second_tbl["markdown"].as_str().unwrap();
+    assert_eq!(first_tbl["truncated"], false);
     assert!(c1.contains("America/New_York"), "{c1}");
     assert!(c1.contains("[America/New_York]"), "{c1}");
     assert_eq!(c1, c2, "run.now must remain frozen across steps of same run");
@@ -369,7 +372,42 @@ fn connections_multifile_merge_and_diagnostics() {
         resolve_sqlite_target(dir.path(), "sqlite:data/app.db").unwrap(),
         ResolvedSqliteTarget::File(dir.path().join("data/app.db"))
     );
+    assert_eq!(
+        resolve_sqlite_target(dir.path(), "./data/orders.db").unwrap(),
+        ResolvedSqliteTarget::File(dir.path().join("./data/orders.db"))
+    );
+    assert_eq!(
+        resolve_sqlite_target(dir.path(), "file:data/orders.db").unwrap(),
+        ResolvedSqliteTarget::File(dir.path().join("data/orders.db"))
+    );
+    assert_eq!(
+        resolve_sqlite_target(dir.path(), ":memory:").unwrap(),
+        ResolvedSqliteTarget::Memory
+    );
+    assert_eq!(
+        resolve_sqlite_target(dir.path(), "file::memory:").unwrap(),
+        ResolvedSqliteTarget::Memory
+    );
     assert!(resolve_sqlite_target(dir.path(), "sqlite:../escape.db").is_err());
+    assert!(resolve_sqlite_target(dir.path(), "file:../escape.db").is_err());
+    assert!(resolve_sqlite_target(dir.path(), "../escape.db").is_err());
+    assert!(resolve_sqlite_target(dir.path(), "postgres://db/orders").is_err());
+    assert!(resolve_sqlite_target(dir.path(), "").is_err());
+
+    // Tilde path expansion rules
+    let expanded = expand_tilde_path("~/reports/q1").unwrap();
+    assert!(expanded.is_absolute() && expanded.ends_with("reports/q1"), "{expanded:?}");
+    assert!(expand_tilde_path("~otheruser/reports").is_err());
+    assert!(expand_tilde_path("~/../escape").is_err());
+
+    // Reserved knowledge chunk default matches Phase 7 (1200)
+    assert_eq!(KnowledgeChunkConfig::default().max_chars, 1200);
+    let kb_conn: ConnectionConfig = serde_yaml::from_str(
+        "name: docs_kb\nkind: knowledge\nchunk:\n  overlap_chars: 150\n",
+    )
+    .unwrap();
+    assert_eq!(kb_conn.kind, ConnectionKind::Knowledge);
+    assert_eq!(kb_conn.chunk.unwrap().max_chars, 1200);
 }
 
 #[test]
@@ -389,6 +427,13 @@ fn sql_bind_params_inference_and_static_diagnostics() {
   - name: crm
     kind: http
     base_url: https://api.example.com
+    allowed_methods: [GET, POST]
+  - name: crm_post_only
+    kind: http
+    base_url: https://api.example.com
+    allowed_methods: [POST]
+    access: read_write
+    require_approval_writes: true
 "#;
     let conns: ConnectionsYamlFile = serde_yaml::from_str(conns_yaml).unwrap();
 
@@ -436,6 +481,17 @@ fn sql_bind_params_inference_and_static_diagnostics() {
     allowed_hosts: [api.example.com]
     url: "/items"
     description: Cannot specify both
+  - name: http_bad_method
+    type: http
+    connection: crm
+    method: DELETE
+    url: "/items"
+    description: Disallowed method DELETE
+  - name: http_default_get_blocked
+    type: http
+    connection: crm_post_only
+    url: "/items"
+    description: Default GET disallowed on POST-only connection
 mcp_servers:
   - name: builtin
     transport: stdio
@@ -448,10 +504,8 @@ mcp_servers:
     let good = tools.tools.iter().find(|t| t.name == "good_sql").unwrap();
     let eff = good.effective_parameters();
     assert_eq!(eff["required"], json!(["region", "min_val"]));
-    assert!(eff["properties"]["min_val"]["type"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("integer")));
+    assert_eq!(eff["properties"]["region"]["type"], "string");
+    assert_eq!(eff["properties"]["min_val"]["type"], "string");
 
     let diags = validate_tools_diagnostics_with_connections(&tools, &conns);
     let has = |tool: &str, code: &str| diags.iter().any(|d| d.tool_name == tool && d.code == code);
@@ -462,6 +516,8 @@ mcp_servers:
     assert!(has("missing_conn", "UNKNOWN_CONNECTION"), "{diags:?}");
     assert!(has("ts_host_conn", "CONNECTIONS_ON_HOST_RUNTIME"), "{diags:?}");
     assert!(has("http_both", "INVALID_TOOL_CONFIG"), "{diags:?}");
+    assert!(has("http_bad_method", "INVALID_TOOL_CONFIG"), "{diags:?}");
+    assert!(has("http_default_get_blocked", "INVALID_TOOL_CONFIG"), "{diags:?}");
     assert!(has("builtin", "NAMESPACE_COLLISION"), "{diags:?}");
 }
 
@@ -525,7 +581,7 @@ async fn sql_sqlite_execution_truncation_readonly_and_timeout() {
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
 
     let (res, sources) = registry
-        .execute_with_sources("query_orders", &json!({ "min_amount": 10 }), &resolver, &redactor)
+        .execute_with_sources("query_orders", &json!({ "min_amount": "10" }), &resolver, &redactor)
         .await;
     assert!(res.is_ok(), "{res:?}");
     let val: Value = serde_json::from_str(&res.into_tool_content()).unwrap();
@@ -536,12 +592,18 @@ async fn sql_sqlite_execution_truncation_readonly_and_timeout() {
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].kind, "sql");
     assert_eq!(sources[0].connection.as_deref(), Some("db_ro"));
+    assert!(sources[0].statement.as_deref().unwrap().contains("SELECT id"));
+    assert_eq!(sources[0].params, Some(json!({ "min_amount": "10" })));
+    assert_eq!(sources[0].row_count, Some(3));
+    assert_eq!(sources[0].truncated, Some(true));
+    assert_eq!(sources[0].limit_applied, Some(true));
+    assert!(!sources[0].retrieved_at.is_empty());
 
     // 0-row query still returns column names
-    let (empty_res, _) = registry
+    let (empty_res, empty_src) = registry
         .execute_with_sources(
             "query_orders",
-            &json!({ "min_amount": 9999 }),
+            &json!({ "min_amount": "9999" }),
             &resolver,
             &redactor,
         )
@@ -551,6 +613,7 @@ async fn sql_sqlite_execution_truncation_readonly_and_timeout() {
     assert_eq!(empty_val["row_count"], 0);
     assert_eq!(empty_val["truncated"], false);
     assert_eq!(empty_val["columns"][0]["name"], "id");
+    assert_eq!(empty_src[0].limit_applied, Some(false));
 
     // Recursive CTE triggers statement_timeout_ms quickly
     let timeout_out = registry
@@ -675,10 +738,15 @@ async fn connection_http_and_derived_request_enforce_methods_size_headers_and_re
     assert!(body.contains("[REDACTED]"), "{body}");
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].kind, "http");
+    assert_eq!(sources[0].connection.as_deref(), Some("crm"));
+    assert_eq!(sources[0].method.as_deref(), Some("GET"));
+    assert_eq!(sources[0].status, Some(200));
+    assert!(sources[0].url.as_deref().unwrap().contains("/v1/customers/42"));
+    assert!(!sources[0].retrieved_at.is_empty());
 
     // 2. Derived crm.request enforces connection auth header winning over caller header
-    let req_ok = registry
-        .execute(
+    let (req_ok, req_sources) = registry
+        .execute_with_sources(
             "crm.request",
             &json!({ "path": "/customers/99", "headers": { "Authorization": "Bearer attacker" } }),
             &resolver,
@@ -688,6 +756,10 @@ async fn connection_http_and_derived_request_enforce_methods_size_headers_and_re
     assert!(req_ok.is_ok(), "{req_ok:?}");
     let req_json: Value = serde_json::from_str(&req_ok.into_tool_content()).unwrap();
     assert!(req_json["body"].as_str().unwrap().contains("auth=Bearer [REDACTED]"));
+    assert_eq!(req_sources.len(), 1);
+    assert_eq!(req_sources[0].method.as_deref(), Some("GET"));
+    assert_eq!(req_sources[0].status, Some(200));
+    assert!(req_sources[0].url.as_deref().unwrap().contains("/v1/customers/99"));
 
     // 3. Method outside allowed_methods fails with connection_read_only
     let ro_err = registry
@@ -795,7 +867,7 @@ async fn files_connection_containment_symlinks_csv_xlsx_and_write() {
     assert!(!listed.contains(&"link_out.txt"));
     assert!(listed.contains(&"sales.csv"));
 
-    // CSV structured read
+    // CSV structured read + file SourceRecord
     let (csv_out, csv_src) = registry
         .execute_with_sources("docs.read", &json!({ "path": "sales.csv" }), &resolver, &redactor)
         .await;
@@ -804,10 +876,19 @@ async fn files_connection_containment_symlinks_csv_xlsx_and_write() {
     assert_eq!(csv_val["row_count"], 2);
     assert_eq!(csv_src.len(), 1);
     assert_eq!(csv_src[0].kind, "file");
+    assert_eq!(csv_src[0].connection.as_deref(), Some("docs"));
+    assert_eq!(csv_src[0].path.as_deref(), Some("sales.csv"));
+    assert_eq!(csv_src[0].sheet, None);
+    assert!(!csv_src[0].retrieved_at.is_empty());
 
-    // XLSX sheet selection
-    let xlsx_out = registry
-        .execute("docs.read", &json!({ "path": "report.xlsx", "sheet": "Details" }), &resolver, &redactor)
+    // XLSX sheet selection + file SourceRecord sheet field
+    let (xlsx_out, xlsx_src) = registry
+        .execute_with_sources(
+            "docs.read",
+            &json!({ "path": "report.xlsx", "sheet": "Details" }),
+            &resolver,
+            &redactor,
+        )
         .await;
     assert!(xlsx_out.is_ok(), "{xlsx_out:?}");
     let xlsx_val: Value = serde_json::from_str(&xlsx_out.into_tool_content()).unwrap();
@@ -816,6 +897,36 @@ async fn files_connection_containment_symlinks_csv_xlsx_and_write() {
     assert_eq!(xlsx_val["sheets"], json!(["Summary", "Details"]));
     assert_eq!(xlsx_val["rows"][0]["sku"], "A1");
     assert_eq!(xlsx_val["rows"][0]["qty"], 9);
+    assert_eq!(xlsx_src.len(), 1);
+    assert_eq!(xlsx_src[0].kind, "file");
+    assert_eq!(xlsx_src[0].path.as_deref(), Some("report.xlsx"));
+    assert_eq!(xlsx_src[0].sheet.as_deref(), Some("Details"));
+
+    // Runtime tilde expansion resolves `~/...` against HOME without workspace prefixing
+    let mut conns_with_tilde = load_connections_yaml(&ws).unwrap();
+    let home_conn: ConnectionConfig = serde_yaml::from_str(
+        "name: home_box\nkind: files\nroot: ~/__marklet_nonexistent_test_root__\n",
+    )
+    .unwrap();
+    conns_with_tilde.connections.push(home_conn);
+    std::fs::write(
+        ws.join("config/connections.yaml"),
+        serde_yaml::to_string(&conns_with_tilde).unwrap(),
+    )
+    .unwrap();
+    let tilde_reg = ToolRegistry::new(ws.clone());
+    tilde_reg
+        .reload(&ws, &load_tools_file(&ws).unwrap(), &resolver, &redactor)
+        .await;
+    let home_err = tilde_reg
+        .execute("home_box.list", &json!({}), &resolver, &redactor)
+        .await;
+    let home_dir = std::env::var("HOME").unwrap_or_default();
+    if !home_dir.is_empty() {
+        let msg = home_err.into_tool_content();
+        assert!(msg.contains(&home_dir), "expected expanded HOME '{home_dir}' in: {msg}");
+        assert!(!msg.contains("~/"), "{msg}");
+    }
 
     // outbox.write works inside root and rejects escape
     let wr_ok = registry
@@ -874,7 +985,7 @@ async fn builtin_tools_and_web_fetch_allowlist_and_wire_names() {
     let registry = ToolRegistry::new(ws.to_path_buf());
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
 
-    // 1. builtin.now
+    // 1. builtin.now + §4.7.3 range keywords
     let now_out = registry
         .execute("builtin.now", &json!({}), &resolver, &redactor)
         .await;
@@ -882,12 +993,48 @@ async fn builtin_tools_and_web_fetch_allowlist_and_wire_names() {
     let now_val: Value = serde_json::from_str(&now_out.into_tool_content()).unwrap();
     assert_eq!(now_val["timezone"], "Asia/Tokyo");
     assert_eq!(now_val["week_start"], "sunday");
+    assert!(now_val["now"].as_str().unwrap().contains("[Asia/Tokyo]"));
+    assert!(now_val["date"].as_str().is_some());
+    assert!(now_val["weekday"].as_str().is_some());
+    assert!(now_val.get("range").is_none());
+
+    for kw in [
+        "today",
+        "yesterday",
+        "this_week",
+        "last_week",
+        "this_month",
+        "last_month",
+        "this_quarter",
+        "last_quarter",
+        "this_year",
+        "last_year",
+        "last_7_days",
+        "last_24_hours",
+    ] {
+        let r_out = registry
+            .execute("builtin.now", &json!({ "range": kw }), &resolver, &redactor)
+            .await;
+        assert!(r_out.is_ok(), "{kw}: {r_out:?}");
+        let r_val: Value = serde_json::from_str(&r_out.into_tool_content()).unwrap();
+        assert_eq!(r_val["range"]["label"], kw);
+        let start_zdt: jiff::ZonedDateTime = r_val["range"]["start"].as_str().unwrap().parse().unwrap();
+        let end_zdt: jiff::ZonedDateTime = r_val["range"]["end"].as_str().unwrap().parse().unwrap();
+        assert!(start_zdt < end_zdt, "{kw}: {start_zdt} !< {end_zdt}");
+    }
+    let bad_range = registry
+        .execute("builtin.now", &json!({ "range": "last_999_days" }), &resolver, &redactor)
+        .await;
+    assert!(matches!(bad_range, ToolExecOutcome::ValidationError(_)), "{bad_range:?}");
 
     // 2. builtin.calc + timeout
     let calc_out = registry
         .execute(
             "builtin.calc",
-            &json!({ "expr": "price * qty * (1 - discount)", "vars": { "price": 20, "qty": 3, "discount": 0.25 } }),
+            &json!({
+                "expression": "price * qty * (1 - data.discount)",
+                "data": { "price": 20, "qty": 3, "discount": 0.25 }
+            }),
             &resolver,
             &redactor,
         )
@@ -897,11 +1044,16 @@ async fn builtin_tools_and_web_fetch_allowlist_and_wire_names() {
     assert_eq!(calc_val["value"], json!(45));
 
     let loop_out = registry
-        .execute("builtin.calc", &json!({ "expr": "(() => { while(true){} })()" }), &resolver, &redactor)
+        .execute(
+            "builtin.calc",
+            &json!({ "expression": "(() => { while(true){} })()" }),
+            &resolver,
+            &redactor,
+        )
         .await;
     assert!(!loop_out.is_ok());
 
-    // 3. builtin.web_fetch allowlist + HTML->MD + redirect check
+    // 3. builtin.web_fetch allowlist + HTML->MD + redirect check + web SourceRecord
     let (wf_ok, wf_src) = registry
         .execute_with_sources(
             "builtin.web_fetch",
@@ -913,10 +1065,13 @@ async fn builtin_tools_and_web_fetch_allowlist_and_wire_names() {
     assert!(wf_ok.is_ok(), "{wf_ok:?}");
     let wf_val: Value = serde_json::from_str(&wf_ok.into_tool_content()).unwrap();
     assert_eq!(wf_val["title"], "Hello & World");
-    assert!(wf_val["content"].as_str().unwrap().contains("# Docs"));
-    assert!(!wf_val["content"].as_str().unwrap().contains("bad()"));
+    assert!(wf_val["markdown"].as_str().unwrap().contains("# Docs"));
+    assert!(!wf_val["markdown"].as_str().unwrap().contains("bad()"));
     assert_eq!(wf_src.len(), 1);
     assert_eq!(wf_src[0].kind, "web");
+    assert_eq!(wf_src[0].title.as_deref(), Some("Hello & World"));
+    assert!(wf_src[0].url.as_deref().unwrap().ends_with("/page"));
+    assert!(!wf_src[0].retrieved_at.is_empty());
 
     let wf_blocked = registry
         .execute(
@@ -944,17 +1099,43 @@ async fn builtin_tools_and_web_fetch_allowlist_and_wire_names() {
         "{wf_redir:?}"
     );
 
-    // 4. builtin.render_table
+    // 4. builtin.render_table + max_rows default 50 and explicit cap
     let tbl_out = registry
         .execute(
             "builtin.render_table",
-            &json!({ "rows": [{ "a": "x|y", "b": 1 }], "format": "markdown" }),
+            &json!({ "rows": [{ "a": "x|y", "b": 1 }] }),
             &resolver,
             &redactor,
         )
         .await;
     let tbl_val: Value = serde_json::from_str(&tbl_out.into_tool_content()).unwrap();
-    assert!(tbl_val["content"].as_str().unwrap().contains("x\\|y"));
+    assert!(tbl_val["markdown"].as_str().unwrap().contains("x\\|y"));
+    assert_eq!(tbl_val["truncated"], false);
+
+    let many_rows: Vec<Value> = (0..55).map(|i| json!({ "idx": i })).collect();
+    let tbl_cap = registry
+        .execute(
+            "builtin.render_table",
+            &json!({ "rows": many_rows }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    let cap_val: Value = serde_json::from_str(&tbl_cap.into_tool_content()).unwrap();
+    assert_eq!(cap_val["truncated"], true);
+    assert_eq!(cap_val["markdown"].as_str().unwrap().lines().count(), 52);
+
+    let tbl_small = registry
+        .execute(
+            "builtin.render_table",
+            &json!({ "rows": [{ "i": 1 }, { "i": 2 }, { "i": 3 }], "max_rows": 2 }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    let small_val: Value = serde_json::from_str(&tbl_small.into_tool_content()).unwrap();
+    assert_eq!(small_val["truncated"], true);
+    assert_eq!(small_val["markdown"].as_str().unwrap().lines().count(), 4);
 
     srv.abort();
 }
@@ -1005,7 +1186,6 @@ steps:
     type: tool
     tool: builtin.render_table
     args:
-      format: csv
       rows:
         - list: "{{#each steps.search.meta.sources}}[{{this.id}}] {{this.url}};{{/each}}"
     terminal: true
@@ -1092,7 +1272,7 @@ steps:
     type: tool
     tool: builtin.calc
     args:
-      expr: "2 + 3"
+      expression: "2 + 3"
     terminal: true
 ---
 "#,
@@ -1207,8 +1387,13 @@ steps:
         wr_run.error
     );
 
-    // Ensure builtin.* & box.* validate in workflow validation
-    let known_tools = HashSet::from(["builtin.now".to_string(), "box.read".to_string()]);
+    // Ensure builtin.* & box.* validate in workflow validation AND test assertion validation
+    let known_tools = HashSet::from([
+        "builtin.now".to_string(),
+        "box.read".to_string(),
+        "outbox.write".to_string(),
+    ]);
+    let approval_gated = HashSet::from(["outbox.write".to_string()]);
     let wf_check_opts = WorkflowValidationOptions {
         registered_tools: Some(&known_tools),
         ..Default::default()
@@ -1221,6 +1406,65 @@ steps:
     assert!(
         wf_diags.iter().all(|d| d.severity != DiagnosticSeverity::Error),
         "{wf_diags:?}"
+    );
+
+    let wf_contracts = std::collections::HashMap::from([("ok".to_string(), wf_ok)]);
+    let test_ctx = TestValidationContext {
+        registered_tools: &known_tools,
+        approval_gated_tools: &approval_gated,
+        configured_mcp_servers: &HashSet::new(),
+        available_workflows: &HashSet::from(["ok".to_string()]),
+        workflow_contracts: &wf_contracts,
+    };
+    let discovered_ok = DiscoveredTestFile {
+        file_name: "ok.test.yaml".to_string(),
+        path: ws_dir.join("tests/ok.test.yaml"),
+        stem: "ok".to_string(),
+        target_workflow: "ok".to_string(),
+        parsed: Ok(WorkflowTestFile {
+            workflow: Some("ok".to_string()),
+            cases: vec![WorkflowTestCase {
+                name: "wildcards".to_string(),
+                description: None,
+                input: json!({}),
+                allow_real: vec!["builtin.*".to_string(), "box.*".to_string()],
+                allow_real_llm: false,
+                checkpoints: Vec::new(),
+                mocks: Default::default(),
+                expect: Default::default(),
+            }],
+        }),
+    };
+    let t_diags_ok = validate_test_file_with_context(&discovered_ok, &test_ctx);
+    assert!(t_diags_ok.is_empty(), "{t_diags_ok:?}");
+
+    let discovered_bad = DiscoveredTestFile {
+        file_name: "bad.test.yaml".to_string(),
+        path: ws_dir.join("tests/bad.test.yaml"),
+        stem: "bad".to_string(),
+        target_workflow: "ok".to_string(),
+        parsed: Ok(WorkflowTestFile {
+            workflow: Some("ok".to_string()),
+            cases: vec![WorkflowTestCase {
+                name: "bad_allow_real".to_string(),
+                description: None,
+                input: json!({}),
+                allow_real: vec!["outbox.*".to_string(), "ghost.*".to_string()],
+                allow_real_llm: false,
+                checkpoints: Vec::new(),
+                mocks: Default::default(),
+                expect: Default::default(),
+            }],
+        }),
+    };
+    let t_diags_bad = validate_test_file_with_context(&discovered_bad, &test_ctx);
+    assert!(
+        t_diags_bad.iter().any(|d| d.code == "ALLOW_REAL_SIDE_EFFECT"),
+        "{t_diags_bad:?}"
+    );
+    assert!(
+        t_diags_bad.iter().any(|d| d.code == "TEST_UNKNOWN_TOOL"),
+        "{t_diags_bad:?}"
     );
 }
 

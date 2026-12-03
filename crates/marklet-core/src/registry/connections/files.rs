@@ -24,9 +24,10 @@ fn resolve_canonical_root(
         .as_deref()
         .ok_or_else(|| format!("invalid_connection: files connection '{}' has no root", conn.name))?;
     let resolved_root = resolve_connection_secret_str(raw_root, resolver, redactor)?;
-    let root_path = Path::new(&resolved_root);
+    let root_path = crate::config::connections::expand_tilde_path(&resolved_root)
+        .map_err(|e| format!("files_root_error: invalid root for connection '{}': {e}", conn.name))?;
     let abs = if root_path.is_absolute() {
-        root_path.to_path_buf()
+        root_path
     } else {
         workspace_dir.join(root_path)
     };
@@ -327,16 +328,16 @@ fn exec_read(
         },
     };
 
+    let sheet = payload
+        .get("sheet")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let source_id = emit_source(SourceRecord {
-        id: String::new(),
         kind: "file".to_string(),
         connection: Some(conn.name.clone()),
-        label: Some(rel_str.clone()),
-        url: None,
         path: Some(rel_str),
-        query: None,
-        excerpt: None,
-        retrieved_at: None,
+        sheet,
+        ..Default::default()
     });
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("source_id".to_string(), Value::String(source_id));

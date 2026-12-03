@@ -223,15 +223,12 @@ pub async fn execute_connection_http_tool(
 
     let redacted_url = redactor.redact_str(target_url.as_str());
     emit_source(SourceRecord {
-        id: String::new(),
         kind: "http".to_string(),
         connection: Some(conn.name.clone()),
-        label: Some(format!("{} {}", method.as_str(), redacted_url)),
+        method: Some(method.as_str().to_string()),
         url: Some(redacted_url),
-        path: None,
-        query: None,
-        excerpt: None,
-        retrieved_at: None,
+        status: Some(status),
+        ..Default::default()
     });
     ToolExecOutcome::Success(truncate_chars(&redacted, config.max_output_chars))
 }
@@ -326,15 +323,12 @@ pub async fn execute_derived_http_request(
 
     let redacted_url = redactor.redact_str(target_url.as_str());
     let source_id = emit_source(SourceRecord {
-        id: String::new(),
         kind: "http".to_string(),
         connection: Some(conn.name.clone()),
-        label: Some(format!("{} {}", method.as_str(), redacted_url)),
+        method: Some(method.as_str().to_string()),
         url: Some(redacted_url),
-        path: None,
-        query: None,
-        excerpt: None,
-        retrieved_at: None,
+        status: Some(status),
+        ..Default::default()
     });
 
     let payload = json!({

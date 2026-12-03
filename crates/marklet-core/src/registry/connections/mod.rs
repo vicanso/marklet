@@ -17,24 +17,36 @@ use crate::config::secrets::{SecretRedactor, SecretResolver};
 
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceRecord {
     pub id: String,
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+    #[serde(default)]
+    pub retrieved_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
+    pub statement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_applied: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub query: Option<String>,
+    pub sheet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub excerpt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retrieved_at: Option<String>,
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -127,8 +139,8 @@ where
 }
 
 pub fn emit_source(mut record: SourceRecord) -> String {
-    if record.retrieved_at.is_none() {
-        record.retrieved_at = Some(jiff::Timestamp::now().to_string());
+    if record.retrieved_at.trim().is_empty() {
+        record.retrieved_at = jiff::Timestamp::now().to_string();
     }
     let id = match ACTIVE_RUN_STATE.try_with(|state| match &state.source_scope {
         SourceScope::Direct(counter) => {

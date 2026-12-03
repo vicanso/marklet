@@ -126,17 +126,17 @@ pub async fn execute_sql_tool(
     };
 
     let redacted_rows = redact_json_strings(Value::Array(output.rows), redactor);
+    let redacted_params = redact_json_strings(args.clone(), redactor);
     let row_count = redacted_rows.as_array().map(|a| a.len()).unwrap_or(0);
     let source_id = emit_source(SourceRecord {
-        id: String::new(),
         kind: "sql".to_string(),
         connection: Some(conn.name.clone()),
-        label: Some(config.name.clone()),
-        url: None,
-        path: None,
-        query: Some(redactor.redact_str(raw_query.trim())),
-        excerpt: Some(format!("{row_count} row(s)")),
-        retrieved_at: None,
+        statement: Some(redactor.redact_str(raw_query.trim())),
+        params: Some(redacted_params),
+        row_count: Some(row_count),
+        truncated: Some(output.truncated),
+        limit_applied: Some(output.truncated),
+        ..Default::default()
     });
 
     let payload = json!({

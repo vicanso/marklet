@@ -48,6 +48,35 @@ pub enum ResolvedSqliteTarget {
     File(PathBuf),
 }
 
+pub fn expand_tilde_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .map_err(|_| {
+                "cannot expand '~' path: HOME environment variable is not set".to_string()
+            })?;
+        let home_trimmed = home.trim();
+        if home_trimmed.is_empty() {
+            return Err("cannot expand '~' path: HOME environment variable is empty".to_string());
+        }
+        if trimmed == "~" {
+            return Ok(PathBuf::from(home_trimmed));
+        }
+        let rest = &trimmed[2..];
+        if has_parent_escape(rest) {
+            return Err(format!("tilde path '{raw}' escapes via '..'"));
+        }
+        return Ok(PathBuf::from(home_trimmed).join(rest));
+    }
+    if trimmed.starts_with('~') {
+        return Err(format!(
+            "unsupported '~user' path '{raw}'; use '~/...' or an explicit path"
+        ));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
 pub fn resolve_sqlite_target(
     workspace_dir: &Path,
     raw_url: &str,
@@ -57,21 +86,41 @@ pub fn resolve_sqlite_target(
         return Err("empty sqlite url".to_string());
     }
     let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    if matches!(clean, ":memory:" | "sqlite::memory:" | "sqlite://:memory:") {
+    if matches!(
+        clean,
+        ":memory:" | "sqlite::memory:" | "sqlite://:memory:" | "file::memory:"
+    ) {
         return Ok(ResolvedSqliteTarget::Memory);
     }
-    let rest = clean
+    let rest = if let Some(after) = clean
         .strip_prefix("sqlite://")
         .or_else(|| clean.strip_prefix("sqlite:"))
-        .ok_or_else(|| {
-            format!("sqlite connection url must start with 'sqlite:' or ':memory:' (got '{raw_url}')")
-        })?;
-    if rest.is_empty() {
-        return Err("sqlite connection url is missing a database path".to_string());
-    }
-    if rest == ":memory:" {
-        return Ok(ResolvedSqliteTarget::Memory);
-    }
+        .or_else(|| clean.strip_prefix("file://"))
+        .or_else(|| clean.strip_prefix("file:"))
+    {
+        if after.is_empty() {
+            return Err("sqlite connection url is missing a database path".to_string());
+        }
+        if after == ":memory:" {
+            return Ok(ResolvedSqliteTarget::Memory);
+        }
+        after
+    } else {
+        if clean.contains("://") {
+            return Err(format!(
+                "sqlite connection url uses unsupported scheme (got '{raw_url}')"
+            ));
+        }
+        if let Some((prefix, _)) = clean.split_once(':') {
+            let is_win_drive = prefix.len() == 1 && prefix.chars().all(|c| c.is_ascii_alphabetic());
+            if !is_win_drive && !prefix.contains(['/', '\\', '.']) {
+                return Err(format!(
+                    "sqlite connection url uses unsupported scheme '{prefix}:' (got '{raw_url}')"
+                ));
+            }
+        }
+        clean
+    };
     let path = Path::new(rest);
     if path.is_absolute() {
         return Ok(ResolvedSqliteTarget::File(path.to_path_buf()));
@@ -322,18 +371,23 @@ fn validate_files_fields(conn: &ConnectionConfig, diags: &mut Vec<ConnectionConf
             "files connection requires a non-empty root",
             diags,
         ),
-        Some(raw) if !has_secret_reference(raw) => {
-            let p = Path::new(raw);
-            if !p.is_absolute() && has_parent_escape(raw) {
-                push_diag(
-                    conn,
-                    DiagnosticSeverity::Error,
-                    "INVALID_CONNECTION",
-                    format!("files relative root '{raw}' escapes workspace via '..'"),
-                    diags,
-                );
-            }
-        }
+        Some(raw) if !has_secret_reference(raw) => match expand_tilde_path(raw) {
+            Err(msg) => push_diag(
+                conn,
+                DiagnosticSeverity::Error,
+                "INVALID_CONNECTION",
+                format!("files root '{raw}' is invalid: {msg}"),
+                diags,
+            ),
+            Ok(p) if !p.is_absolute() && has_parent_escape(raw) => push_diag(
+                conn,
+                DiagnosticSeverity::Error,
+                "INVALID_CONNECTION",
+                format!("files relative root '{raw}' escapes workspace via '..'"),
+                diags,
+            ),
+            Ok(_) => {}
+        },
         Some(_) => {}
     }
     for pat in &conn.include {

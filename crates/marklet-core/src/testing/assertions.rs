@@ -18,7 +18,14 @@ fn is_known_tool(
     registered_tools: &HashSet<String>,
     configured_mcp_servers: &HashSet<String>,
 ) -> bool {
-    if registered_tools.contains(tool_name) {
+    if registered_tools.contains(tool_name)
+        || registered_tools
+            .iter()
+            .any(|reg| crate::config::workflow::tool_pattern_matches(tool_name, reg))
+    {
+        return true;
+    }
+    if tool_name.trim() == "*" && !configured_mcp_servers.is_empty() {
         return true;
     }
     if let Some((prefix, rest)) = tool_name.split_once('.') {
@@ -242,7 +249,11 @@ pub fn validate_test_file_with_context(
                         case.name
                     ),
                 });
-            } else if ctx.approval_gated_tools.contains(tool_name) {
+            } else if ctx
+                .approval_gated_tools
+                .iter()
+                .any(|gated| crate::config::workflow::tool_pattern_matches(tool_name, gated))
+            {
                 diags.push(TestFileDiagnostic {
                     file_name: discovered.file_name.clone(),
                     severity: DiagnosticSeverity::Error,

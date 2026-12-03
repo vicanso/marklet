@@ -57,10 +57,13 @@ pub fn append_step_trace(
                 .iter()
                 .map(|s| {
                     let mut cloned = s.clone();
+                    cloned.connection = cloned.connection.map(|c| redactor.redact_str(&c));
+                    cloned.statement = cloned.statement.map(|st| redactor.redact_str(&st));
+                    cloned.params = cloned.params.map(|p| redactor.redact_json(&p));
                     cloned.url = cloned.url.map(|u| redactor.redact_str(&u));
-                    cloned.query = cloned.query.map(|q| redactor.redact_str(&q));
-                    cloned.label = cloned.label.map(|l| redactor.redact_str(&l));
-                    cloned.excerpt = cloned.excerpt.map(|e| redactor.redact_str(&e));
+                    cloned.path = cloned.path.map(|p| redactor.redact_str(&p));
+                    cloned.sheet = cloned.sheet.map(|sh| redactor.redact_str(&sh));
+                    cloned.title = cloned.title.map(|t| redactor.redact_str(&t));
                     cloned
                 })
                 .collect(),
@@ -90,4 +93,88 @@ pub fn append_step_trace(
         .open(file_path)?;
     writeln!(f, "{line}")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::events::{RunStatus, StepExecutionRecord};
+    use crate::registry::connections::SourceRecord;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn append_step_trace_redacts_source_record_fields() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let redactor = SecretRedactor::new();
+        redactor.register("super-secret-val");
+
+        let step = StepExecutionRecord {
+            id: 1,
+            trace_id: "trc_1".to_string(),
+            step_index: 0,
+            step_id: "fetch".to_string(),
+            step_type: "tool".to_string(),
+            status: RunStatus::Completed,
+            model: None,
+            input_summary: "ok".to_string(),
+            output_text: "ok".to_string(),
+            output_json: None,
+            tool_calls: vec![ToolCallTrace {
+                call_id: "c1".to_string(),
+                tool_name: "db_q".to_string(),
+                arguments: json!({}),
+                original_args: None,
+                edited: false,
+                output_summary: "ok".to_string(),
+                status: "ok".to_string(),
+                latency_ms: 1,
+                require_approval: false,
+                child_trace_id: None,
+                sources: vec![SourceRecord {
+                    id: "S1".to_string(),
+                    kind: "sql".to_string(),
+                    connection: Some("db".to_string()),
+                    retrieved_at: "2026-01-01T00:00:00Z".to_string(),
+                    statement: Some("SELECT * FROM t WHERE k = 'super-secret-val'".to_string()),
+                    params: Some(json!({ "tok": "super-secret-val" })),
+                    row_count: Some(1),
+                    truncated: Some(false),
+                    limit_applied: Some(false),
+                    method: Some("GET".to_string()),
+                    url: Some("https://api.example.com?token=super-secret-val".to_string()),
+                    status: Some(200),
+                    path: Some("dir/super-secret-val.csv".to_string()),
+                    sheet: Some("sheet-super-secret-val".to_string()),
+                    title: Some("Title super-secret-val".to_string()),
+                }],
+            }],
+            branch_decision: None,
+            token_usage: TokenUsage::default(),
+            reasoning_text: None,
+            attempts: 1,
+            latency_ms: 1,
+            error: None,
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            finished_at: Some("2026-01-01T00:00:00Z".to_string()),
+            parallel_group: None,
+        };
+
+        append_step_trace(dir.path(), "wf", "sess", &step, &redactor).unwrap();
+        let log_file = std::fs::read_dir(dir.path().join("logs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let raw = std::fs::read_to_string(log_file).unwrap();
+        assert!(!raw.contains("super-secret-val"), "{raw}");
+        let entry: Value = serde_json::from_str(raw.trim()).unwrap();
+        let src = &entry["tool_calls"][0]["sources"][0];
+        assert!(src["statement"].as_str().unwrap().contains("[REDACTED]"));
+        assert_eq!(src["params"]["tok"], "[REDACTED]");
+        assert!(src["url"].as_str().unwrap().contains("[REDACTED]"));
+        assert!(src["path"].as_str().unwrap().contains("[REDACTED]"));
+        assert!(src["sheet"].as_str().unwrap().contains("[REDACTED]"));
+        assert!(src["title"].as_str().unwrap().contains("[REDACTED]"));
+    }
 }

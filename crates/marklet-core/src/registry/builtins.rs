@@ -8,6 +8,7 @@ use crate::config::secrets::SecretRedactor;
 use crate::config::workspace::{resolve_zoned_now, WorkspaceConfig};
 use crate::registry::bash::{validate_tool_args, ToolExecOutcome};
 use crate::registry::builtins_table::exec_builtin_render_table;
+use crate::registry::builtins_time::compute_time_range;
 use crate::registry::connections::{current_run_time, emit_source, SourceRecord};
 use crate::registry::ts_http::{
     execute_sandbox_http_request, SandboxHttpError, SandboxHttpRequest,
@@ -37,10 +38,14 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
     vec![
         BuiltinToolDef {
             name: BUILTIN_NOW,
-            description: "Return current date, time, weekday, timezone, week_start, and unix_ms",
+            description: "Return current timestamp, date, weekday, timezone, week_start, and optional named time range",
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "range": {
+                        "type": "string",
+                        "description": "Optional half-open date/time range keyword (e.g. today, yesterday, this_week, last_week, this_month, last_month, this_quarter, last_quarter, this_year, last_year, last_<N>_days, last_<N>_hours)"
+                    },
                     "timezone": { "type": "string", "description": "Optional IANA timezone name" }
                 },
                 "additionalProperties": false
@@ -54,10 +59,10 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "expr": { "type": "string", "description": "JavaScript expression to evaluate" },
-                    "vars": { "type": "object", "description": "Optional input variables bound as consts and `vars`" }
+                    "expression": { "type": "string", "description": "JavaScript expression to evaluate" },
+                    "data": { "description": "Optional input data bound as `data` (and top-level object keys as consts)" }
                 },
-                "required": ["expr"],
+                "required": ["expression"],
                 "additionalProperties": false
             }),
             timeout_ms: CALC_TIMEOUT_MS,
@@ -80,7 +85,7 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
         },
         BuiltinToolDef {
             name: BUILTIN_RENDER_TABLE,
-            description: "Format rows as a Markdown GFM table or RFC 4180 CSV",
+            description: "Format rows as a Markdown GFM table with optional column ordering and row cap",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -93,9 +98,10 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
                         "items": { "type": "string" },
                         "description": "Optional ordered list of column names"
                     },
-                    "format": {
-                        "type": "string",
-                        "enum": ["markdown", "csv"]
+                    "max_rows": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum rows to render before truncating (default 50)"
                     }
                 },
                 "required": ["rows"],
@@ -161,15 +167,25 @@ fn exec_builtin_now(args: &Value, ws_config: &WorkspaceConfig) -> ToolExecOutcom
         .iana_name()
         .unwrap_or(&ws_config.timezone)
         .to_string();
-    let payload = json!({
-        "iso": zdt.to_string(),
-        "date": zdt.date().to_string(),
-        "time": format!("{:02}:{:02}:{:02}", zdt.hour(), zdt.minute(), zdt.second()),
+    let range_val = if let Some(raw_range) = args.get("range").and_then(|v| v.as_str()) {
+        match compute_time_range(raw_range, &zdt, ws_config.week_start) {
+            Ok(r) => Some(r),
+            Err(e) => return ToolExecOutcome::ValidationError(e),
+        }
+    } else {
+        None
+    };
+
+    let mut payload = json!({
+        "now": zdt.to_string(),
         "timezone": tz_name,
         "week_start": ws_config.week_start.as_str(),
+        "date": zdt.date().to_string(),
         "weekday": weekday_lower(zdt.weekday()),
-        "unix_ms": zdt.timestamp().as_millisecond(),
     });
+    if let (Some(r), Some(obj)) = (range_val, payload.as_object_mut()) {
+        obj.insert("range".to_string(), r);
+    }
     ToolExecOutcome::Success(payload.to_string())
 }
 
@@ -180,7 +196,7 @@ fn is_safe_js_ident(key: &str) -> bool {
         "import", "in", "instanceof", "new", "null", "return", "super", "switch", "this",
         "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield", "let",
         "static", "implements", "interface", "package", "private", "protected", "public",
-        "await", "arguments", "eval", "vars",
+        "await", "arguments", "eval", "data",
     ];
     let bytes = key.as_bytes();
     if bytes.is_empty() || RESERVED.contains(&key) {
@@ -194,20 +210,20 @@ fn is_safe_js_ident(key: &str) -> bool {
 }
 
 async fn exec_builtin_calc(args: &Value) -> ToolExecOutcome {
-    let expr = args
-        .get("expr")
+    let expression = args
+        .get("expression")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if expr.trim().is_empty() {
-        return ToolExecOutcome::ValidationError("expr cannot be empty".to_string());
+    if expression.trim().is_empty() {
+        return ToolExecOutcome::ValidationError("expression cannot be empty".to_string());
     }
-    let vars = args
-        .get("vars")
+    let data = args
+        .get("data")
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    let res = tokio::task::spawn_blocking(move || eval_calc_quickjs(&expr, &vars)).await;
+    let res = tokio::task::spawn_blocking(move || eval_calc_quickjs(&expression, &data)).await;
     match res {
         Ok(Ok(val)) => ToolExecOutcome::Success(json!({ "value": val }).to_string()),
         Ok(Err(e)) => ToolExecOutcome::Error(e),
@@ -215,21 +231,21 @@ async fn exec_builtin_calc(args: &Value) -> ToolExecOutcome {
     }
 }
 
-fn eval_calc_quickjs(expr: &str, vars: &Value) -> Result<Value, String> {
+fn eval_calc_quickjs(expression: &str, data: &Value) -> Result<Value, String> {
     let rt = Runtime::new().map_err(|e| format!("calc_error: init QuickJS failed: {e}"))?;
     rt.set_memory_limit(CALC_MEMORY_LIMIT_BYTES);
     let deadline = Instant::now() + Duration::from_millis(CALC_TIMEOUT_MS);
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
 
     let ctx = Context::full(&rt).map_err(|e| format!("calc_error: QuickJS context failed: {e}"))?;
-    let vars_json = serde_json::to_string(vars)
-        .map_err(|e| format!("calc_error: invalid vars JSON: {e}"))?;
+    let data_json = serde_json::to_string(data)
+        .map_err(|e| format!("calc_error: invalid data JSON: {e}"))?;
 
     let mut bindings = String::new();
-    if let Some(obj) = vars.as_object() {
+    if let Some(obj) = data.as_object() {
         for key in obj.keys() {
             if is_safe_js_ident(key) {
-                bindings.push_str(&format!("const {key} = vars[{:?}];\n", key));
+                bindings.push_str(&format!("const {key} = data[{:?}];\n", key));
             }
         }
     }
@@ -237,8 +253,8 @@ fn eval_calc_quickjs(expr: &str, vars: &Value) -> Result<Value, String> {
     let script = format!(
         r#"(function() {{
 "use strict";
-const vars = {vars_json};
-{bindings}const __val = ({expr});
+const data = {data_json};
+{bindings}const __val = ({expression});
 if (__val === undefined) {{
   throw new Error("expression evaluated to undefined");
 }}
@@ -376,22 +392,17 @@ async fn exec_builtin_web_fetch(
 
     let final_url = redactor.redact_str(&resp.url);
     let source_id = emit_source(SourceRecord {
-        id: String::new(),
         kind: "web".to_string(),
-        connection: None,
-        label: title.clone().or_else(|| Some(final_url.clone())),
         url: Some(final_url.clone()),
-        path: None,
-        query: None,
-        excerpt: None,
-        retrieved_at: None,
+        title: Some(title.clone().unwrap_or_default()),
+        ..Default::default()
     });
 
     let payload = json!({
         "url": final_url,
-        "status": resp.status,
         "title": title,
-        "content": content,
+        "markdown": content,
+        "status": resp.status,
         "truncated": truncated,
         "source_id": source_id,
     });
