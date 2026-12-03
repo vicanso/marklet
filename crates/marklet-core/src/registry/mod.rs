@@ -8,9 +8,22 @@ pub mod http;
 pub mod mcp;
 pub mod mcp_demo;
 pub mod ts;
+pub mod ts_conn;
+mod ts_globals;
+mod ts_globals_js;
+mod ts_host;
 pub mod ts_http;
 pub mod ts_http_js;
+pub mod ts_modules;
+mod ts_sandbox;
+mod ts_sandbox_js;
+mod ts_std;
+mod ts_std_crypto;
+mod ts_std_crypto_js;
+mod ts_std_data_js;
+mod ts_std_time_js;
 pub mod ts_strip;
+pub mod ts_types;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,11 +44,14 @@ use self::bash::{execute_bash_tool, validate_tool_args, ToolExecOutcome};
 use self::builtins::execute_builtin_tool;
 use self::catalog::{build_registered_map, RegisteredTool, ToolHandler};
 use self::connections::{
-    test_connection, ConnectionToolOp, SourceRecord, ACTIVE_CALL_SOURCES,
+    current_run_state, current_step_exec_meta, test_connection, ConnectionCallRecord,
+    ConnectionToolOp, SourceRecord, ACTIVE_CALL_SOURCES, ACTIVE_CONNECTION_CALLS,
 };
 use self::http::execute_http_tool;
 use self::mcp::{McpPool, McpServerStatus};
-use self::ts::execute_ts_tool_with_policy;
+use self::ts::{execute_ts_tool_with_context, TsExecContext};
+use crate::engine::runner::current_test_sandbox;
+use crate::store::turso::TursoStore;
 
 pub use self::catalog::register_connection_secrets;
 
@@ -67,27 +83,45 @@ pub struct UnifiedToolInfo {
     pub max_output_chars: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct ToolDetailedResult {
+    pub outcome: ToolExecOutcome,
+    pub sources: Vec<SourceRecord>,
+    pub logs: Vec<String>,
+    pub connection_calls: Vec<ConnectionCallRecord>,
+    pub duration_ms: u64,
+}
+
 pub struct ToolRegistry {
     workspace_dir: RwLock<PathBuf>,
+    workspace_id: RwLock<String>,
     tools: RwLock<BTreeMap<String, RegisteredTool>>,
     connections: RwLock<ConnectionsYamlFile>,
     workspace_config: RwLock<WorkspaceConfig>,
     sandbox_allowed_hosts: RwLock<Vec<String>>,
     mcp_pool: Arc<McpPool>,
     http_client: reqwest::Client,
+    store: RwLock<Option<Arc<TursoStore>>>,
 }
 
 impl ToolRegistry {
     pub fn new(workspace_dir: PathBuf) -> Self {
         Self {
             workspace_dir: RwLock::new(workspace_dir),
+            workspace_id: RwLock::new(String::new()),
             tools: RwLock::new(BTreeMap::new()),
             connections: RwLock::new(ConnectionsYamlFile::default()),
             workspace_config: RwLock::new(WorkspaceConfig::default()),
             sandbox_allowed_hosts: RwLock::new(Vec::new()),
             mcp_pool: Arc::new(McpPool::new()),
             http_client: reqwest::Client::new(),
+            store: RwLock::new(None),
         }
+    }
+
+    pub async fn attach_store(&self, workspace_id: String, store: Arc<TursoStore>) {
+        *self.workspace_id.write().await = workspace_id;
+        *self.store.write().await = Some(store);
     }
 
     pub fn mcp_pool(&self) -> Arc<McpPool> {
@@ -292,27 +326,76 @@ impl ToolRegistry {
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
     ) -> (ToolExecOutcome, Vec<SourceRecord>) {
+        let detailed = self
+            .execute_tool_detailed(name, args, resolver, redactor, None)
+            .await;
+        (detailed.outcome, detailed.sources)
+    }
+
+    pub async fn execute_tool_detailed(
+        &self,
+        name: &str,
+        args: &Value,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+    ) -> ToolDetailedResult {
+        let t0 = std::time::Instant::now();
         let registered = {
             let guard = self.tools.read().await;
             guard.get(name).cloned()
         };
         let Some(tool) = registered else {
-            return (
-                ToolExecOutcome::Error(format!("tool `{name}` is not registered")),
-                Vec::new(),
-            );
+            return ToolDetailedResult {
+                outcome: ToolExecOutcome::Error(format!("tool `{name}` is not registered")),
+                sources: Vec::new(),
+                logs: Vec::new(),
+                connection_calls: Vec::new(),
+                duration_ms: 0,
+            };
         };
         let ws = self.workspace_dir.read().await.clone();
         let call_sources = Arc::new(Mutex::new(Vec::new()));
+        let call_conns = Arc::new(Mutex::new(Vec::new()));
+        let ts_logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ts_logs_ref = ts_logs.clone();
+        let sources_ref = call_sources.clone();
+        let conns_ref = call_conns.clone();
 
         let outcome = ACTIVE_CALL_SOURCES
-            .scope(call_sources.clone(), async move {
-                match tool.handler {
-                    ToolHandler::Bash(cfg) => {
-                        execute_bash_tool(&cfg, args, &ws, resolver, redactor).await
-                    }
-                    ToolHandler::Http(cfg) => {
-                        if let Some(conn_name) = cfg.connection.as_deref() {
+            .scope(
+                sources_ref.clone(),
+                ACTIVE_CONNECTION_CALLS.scope(conns_ref.clone(), async move {
+                    match tool.handler {
+                        ToolHandler::Bash(cfg) => {
+                            execute_bash_tool(&cfg, args, &ws, resolver, redactor).await
+                        }
+                        ToolHandler::Http(cfg) => {
+                            if let Some(conn_name) = cfg.connection.as_deref() {
+                                let conn = {
+                                    let guard = self.connections.read().await;
+                                    guard
+                                        .connections
+                                        .iter()
+                                        .find(|c| c.name == conn_name)
+                                        .cloned()
+                                };
+                                connections::http::execute_connection_http_tool(
+                                    &self.http_client,
+                                    &cfg,
+                                    conn.as_ref(),
+                                    args,
+                                    resolver,
+                                    redactor,
+                                )
+                                .await
+                            } else {
+                                execute_http_tool(&self.http_client, &cfg, args, resolver, redactor)
+                                    .await
+                            }
+                        }
+                        ToolHandler::Sql(cfg) => {
+                            let conn_name = cfg.connection.as_deref().unwrap_or("");
                             let conn = {
                                 let guard = self.connections.read().await;
                                 guard
@@ -321,110 +404,125 @@ impl ToolRegistry {
                                     .find(|c| c.name == conn_name)
                                     .cloned()
                             };
-                            connections::http::execute_connection_http_tool(
-                                &self.http_client,
+                            connections::sql::execute_sql_tool(
                                 &cfg,
                                 conn.as_ref(),
                                 args,
+                                &ws,
                                 resolver,
                                 redactor,
                             )
                             .await
-                        } else {
-                            execute_http_tool(&self.http_client, &cfg, args, resolver, redactor)
-                                .await
                         }
-                    }
-                    ToolHandler::Sql(cfg) => {
-                        let conn_name = cfg.connection.as_deref().unwrap_or("");
-                        let conn = {
-                            let guard = self.connections.read().await;
-                            guard
-                                .connections
-                                .iter()
-                                .find(|c| c.name == conn_name)
-                                .cloned()
-                        };
-                        connections::sql::execute_sql_tool(
-                            &cfg,
-                            conn.as_ref(),
-                            args,
-                            &ws,
-                            resolver,
-                            redactor,
-                        )
-                        .await
-                    }
-                    ToolHandler::ConnectionDerived(derived) => match derived.op {
-                        ConnectionToolOp::HttpRequest => {
-                            connections::http::execute_derived_http_request(
-                                &self.http_client,
+                        ToolHandler::ConnectionDerived(derived) => match derived.op {
+                            ConnectionToolOp::HttpRequest => {
+                                connections::http::execute_derived_http_request(
+                                    &self.http_client,
+                                    &derived.connection,
+                                    &derived.parameters,
+                                    args,
+                                    resolver,
+                                    redactor,
+                                )
+                                .await
+                            }
+                            ConnectionToolOp::FilesList
+                            | ConnectionToolOp::FilesRead
+                            | ConnectionToolOp::FilesWrite => connections::files::execute_files_tool(
+                                derived.op,
                                 &derived.connection,
                                 &derived.parameters,
                                 args,
+                                &ws,
                                 resolver,
+                                redactor,
+                            ),
+                        },
+                        ToolHandler::Builtin {
+                            name: bname,
+                            parameters,
+                        } => {
+                            let ws_cfg = self.workspace_config.read().await.clone();
+                            let ws_allowed = self.sandbox_allowed_hosts.read().await.clone();
+                            execute_builtin_tool(
+                                bname,
+                                &parameters,
+                                args,
+                                &ws_cfg,
+                                &ws_allowed,
                                 redactor,
                             )
                             .await
                         }
-                        ConnectionToolOp::FilesList
-                        | ConnectionToolOp::FilesRead
-                        | ConnectionToolOp::FilesWrite => connections::files::execute_files_tool(
-                            derived.op,
-                            &derived.connection,
-                            &derived.parameters,
-                            args,
-                            &ws,
-                            resolver,
-                            redactor,
-                        ),
-                    },
-                    ToolHandler::Builtin { name: bname, parameters } => {
-                        let ws_cfg = self.workspace_config.read().await.clone();
-                        let ws_allowed = self.sandbox_allowed_hosts.read().await.clone();
-                        execute_builtin_tool(
-                            bname,
-                            &parameters,
-                            args,
-                            &ws_cfg,
-                            &ws_allowed,
-                            redactor,
-                        )
-                        .await
-                    }
-                    ToolHandler::Ts(cfg) => {
-                        let ws_allowed_hosts = self.sandbox_allowed_hosts.read().await.clone();
-                        execute_ts_tool_with_policy(
-                            &cfg,
-                            args,
-                            &ws,
-                            resolver,
-                            redactor,
-                            &ws_allowed_hosts,
-                            None,
-                        )
-                        .await
-                    }
-                    ToolHandler::Mcp {
-                        server_name,
-                        tool_name,
-                        parameters,
-                    } => {
-                        if let Err(err) = validate_tool_args(&parameters, args) {
-                            return ToolExecOutcome::ValidationError(err);
+                        ToolHandler::Ts(cfg) => {
+                            let ws_allowed_hosts = self.sandbox_allowed_hosts.read().await.clone();
+                            let ws_cfg = self.workspace_config.read().await.clone();
+                            let ws_id = self.workspace_id.read().await.clone();
+                            let store = self.store.read().await.clone();
+                            let conn_map = self
+                                .connections
+                                .read()
+                                .await
+                                .connections
+                                .iter()
+                                .map(|c| (c.name.clone(), c.clone()))
+                                .collect();
+                            let step_meta = current_step_exec_meta();
+                            let effective_cancel = cancel_token
+                                .or_else(|| step_meta.as_ref().and_then(|m| m.cancel_token.clone()));
+                            let res = execute_ts_tool_with_context(
+                                &cfg,
+                                args,
+                                &ws,
+                                resolver,
+                                redactor,
+                                &ws_allowed_hosts,
+                                None,
+                                TsExecContext {
+                                    workspace_id: ws_id,
+                                    workspace_config: ws_cfg,
+                                    connections: conn_map,
+                                    store,
+                                    test_sandbox: current_test_sandbox(),
+                                    run_state: current_run_state(),
+                                    step_meta,
+                                    call_sources: Some(sources_ref),
+                                    connection_calls: Some(conns_ref),
+                                    cancel_token: effective_cancel,
+                                },
+                            )
+                            .await;
+                            if let Ok(mut g) = ts_logs_ref.lock() {
+                                *g = res.logs;
+                            }
+                            res.outcome
                         }
-                        self.mcp_pool
-                            .call_tool(&server_name, &tool_name, args, resolver, redactor)
-                            .await
+                        ToolHandler::Mcp {
+                            server_name,
+                            tool_name,
+                            parameters,
+                        } => {
+                            if let Err(err) = validate_tool_args(&parameters, args) {
+                                return ToolExecOutcome::ValidationError(err);
+                            }
+                            self.mcp_pool
+                                .call_tool(&server_name, &tool_name, args, resolver, redactor)
+                                .await
+                        }
                     }
-                }
-            })
+                }),
+            )
             .await;
 
-        let sources = call_sources
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        (outcome, sources)
+        let sources = call_sources.lock().map(|g| g.clone()).unwrap_or_default();
+        let connection_calls = call_conns.lock().map(|g| g.clone()).unwrap_or_default();
+        let logs = ts_logs.lock().map(|g| g.clone()).unwrap_or_default();
+        ToolDetailedResult {
+            outcome,
+            sources,
+            logs,
+            connection_calls,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        }
     }
 }

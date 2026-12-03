@@ -235,3 +235,91 @@ fn cli_check_validates_workspace_config_connections_and_sql_tools() {
         String::from_utf8_lossy(&ok.stderr)
     );
 }
+
+#[test]
+fn cli_types_command_and_sandbox_import_checks() {
+    let home = TempDirGuard::new("marklet_cli_types_home");
+    let ws = TempDirGuard::new("marklet_cli_types_ws");
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::create_dir_all(ws.path().join("workflows")).unwrap();
+    std::fs::create_dir_all(ws.path().join("scripts/lib")).unwrap();
+    std::fs::write(
+        ws.path().join("config/models.yaml"),
+        "default: mock-fast\nmodels:\n  mock-fast:\n    provider: mock\n    model_id: mock-fast\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("scripts/lib/util.ts"),
+        "export const label: string = 'ok';\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("scripts/good.ts"),
+        "import { label } from './lib/util';\nimport * as time from 'marklet:std/time';\nexport default async function () { return { label, tz: time.now().timezone }; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("scripts/bad.ts"),
+        "import fs from 'node:fs';\nexport default async function () { return fs; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("workflows/demo.md"),
+        "---\nname: demo\nmodel: mock-fast\nsteps:\n  - id: s1\n    type: tool\n    tool: good_ts\n    terminal: true\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("config/tools.yaml"),
+        "tools:\n  - name: good_ts\n    type: ts\n    description: good tool\n    script: scripts/good.ts\n  - name: bad_ts\n    type: ts\n    description: bad tool\n    script: scripts/bad.ts\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_marklet");
+
+    // 1. `marklet types --workspace <ws>` creates scripts/marklet-env.d.ts
+    let types_out = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["types", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        types_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&types_out.stderr)
+    );
+    let dts = std::fs::read_to_string(ws.path().join("scripts/marklet-env.d.ts")).unwrap();
+    assert!(dts.contains("interface MarkletCtx"));
+    assert!(dts.contains(r#"declare module "marklet:std/schema""#));
+
+    // 2. `marklet check` catches SANDBOX_IMPORT_NOT_ALLOWED with runtime: host hint
+    let bad_chk = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(!bad_chk.status.success());
+    let bad_stdout = String::from_utf8_lossy(&bad_chk.stdout);
+    assert!(bad_stdout.contains("SANDBOX_IMPORT_NOT_ALLOWED"), "{bad_stdout}");
+    assert!(bad_stdout.contains("host"), "{bad_stdout}");
+
+    // 3. Remove bad_ts -> passes check cleanly
+    std::fs::write(
+        ws.path().join("config/tools.yaml"),
+        "tools:\n  - name: good_ts\n    type: ts\n    description: good tool\n    script: scripts/good.ts\n",
+    )
+    .unwrap();
+    let ok_chk = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        ok_chk.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok_chk.stdout),
+        String::from_utf8_lossy(&ok_chk.stderr)
+    );
+}

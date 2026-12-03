@@ -206,7 +206,7 @@ fn exec_list(
 
     let items: Vec<Value> = entries
         .into_iter()
-        .map(|(rel, size)| json!({ "path": rel, "size_bytes": size }))
+        .map(|(rel, size, _)| json!({ "path": rel, "size_bytes": size }))
         .collect();
     let payload = json!({
         "connection": conn.name,
@@ -221,7 +221,7 @@ fn collect_files_recursive(
     dir: &Path,
     include_set: &GlobSet,
     extra_glob: Option<&globset::GlobMatcher>,
-    out: &mut Vec<(String, u64)>,
+    out: &mut Vec<(String, u64, String)>,
 ) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
@@ -249,9 +249,188 @@ fn collect_files_recursive(
             {
                 continue;
             }
-            let size = fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
-            out.push((rel_str, size));
+            let meta = fs::metadata(&canon).ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified_at = meta
+                .and_then(|m| m.modified().ok())
+                .map(|t| {
+                    chrono::DateTime::<chrono::Utc>::from(t)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                })
+                .unwrap_or_default();
+            out.push((rel_str, size, modified_at));
         }
+    }
+}
+
+pub(crate) fn files_list_raw(
+    workspace_dir: &Path,
+    conn: &ConnectionConfig,
+    glob_opt: Option<&str>,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<Vec<(String, u64, String)>, String> {
+    let canon_root = resolve_canonical_root(workspace_dir, conn, resolver, redactor)?;
+    let include_set = build_include_globset(&conn.effective_include_globs())?;
+    let extra_glob = match glob_opt {
+        Some(pat) if !pat.trim().is_empty() => Some(
+            Glob::new(pat)
+                .map_err(|e| format!("invalid_glob: invalid glob '{pat}': {e}"))?
+                .compile_matcher(),
+        ),
+        _ => None,
+    };
+    let mut entries = Vec::new();
+    collect_files_recursive(
+        &canon_root,
+        &canon_root,
+        &include_set,
+        extra_glob.as_ref(),
+        &mut entries,
+    );
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
+fn read_with_root(
+    canon_root: &Path,
+    include_set: &GlobSet,
+    conn: &ConnectionConfig,
+    raw_path: &str,
+    sheet_arg: Option<&str>,
+    max_rows_opt: Option<usize>,
+    max_chars_opt: Option<usize>,
+    redactor: &SecretRedactor,
+) -> Result<(Value, String, Option<String>), String> {
+    let rel = validate_rel_path_components(raw_path)?;
+    if rel.as_os_str().is_empty() {
+        return Err("validation_error: path is required".to_string());
+    }
+    let canon_target = verify_containment_for_existing(canon_root, &rel, raw_path)?;
+    let rel_str = norm_rel_str(canon_target.strip_prefix(canon_root).unwrap_or(&rel));
+    if !include_set.is_match(&rel_str) {
+        return Err(format!(
+            "file_not_included: '{rel_str}' does not match connection include globs"
+        ));
+    }
+    let meta = fs::metadata(&canon_target).map_err(|e| format!("file_read_error: {e}"))?;
+    let max_bytes = conn.effective_max_file_bytes();
+    if meta.len() as usize > max_bytes {
+        return Err(format!(
+            "file_too_large: '{rel_str}' ({} bytes) exceeds max_file_bytes ({max_bytes})",
+            meta.len()
+        ));
+    }
+    let max_rows = max_rows_opt
+        .map(|n| n.clamp(1, MAX_SQL_MAX_ROWS))
+        .unwrap_or(DEFAULT_SQL_MAX_ROWS);
+    let max_chars = max_chars_opt
+        .map(|n| n.max(1))
+        .unwrap_or(DEFAULT_TEXT_READ_MAX_CHARS);
+    let ext = canon_target
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let payload = match ext.as_str() {
+        "csv" | "tsv" => read_delimited_table(&canon_target, ext == "tsv", max_rows, redactor)?,
+        "xlsx" | "xls" | "ods" | "xlsb" => {
+            read_spreadsheet(&canon_target, sheet_arg, max_rows, redactor)?
+        }
+        "json" => read_json_file(&canon_target, redactor)?,
+        _ => read_text_file(&canon_target, max_chars, redactor)?,
+    };
+    let sheet = payload
+        .get("sheet")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Ok((payload, rel_str, sheet))
+}
+
+pub(crate) fn files_read_raw(
+    workspace_dir: &Path,
+    conn: &ConnectionConfig,
+    raw_path: &str,
+    sheet_arg: Option<&str>,
+    max_rows_opt: Option<usize>,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<(Value, String, Option<String>), String> {
+    let canon_root = resolve_canonical_root(workspace_dir, conn, resolver, redactor)?;
+    let include_set = build_include_globset(&conn.effective_include_globs())?;
+    read_with_root(
+        &canon_root,
+        &include_set,
+        conn,
+        raw_path,
+        sheet_arg,
+        max_rows_opt,
+        None,
+        redactor,
+    )
+}
+
+fn write_with_root(
+    canon_root: &Path,
+    include_set: &GlobSet,
+    conn: &ConnectionConfig,
+    raw_path: &str,
+    content_val: &Value,
+) -> Result<(String, usize), String> {
+    if conn.access != ConnectionAccess::ReadWrite {
+        return Err(format!(
+            "connection_read_only: connection '{}' does not permit writes",
+            conn.name
+        ));
+    }
+    let rel = validate_rel_path_components(raw_path)?;
+    if rel.as_os_str().is_empty() {
+        return Err("validation_error: path is required".to_string());
+    }
+    let rel_str = norm_rel_str(&rel);
+    if !include_set.is_match(&rel_str) {
+        return Err(format!(
+            "file_not_included: '{rel_str}' does not match connection include globs"
+        ));
+    }
+    let dest = verify_containment_for_write(canon_root, &rel, raw_path)?;
+    let content_str = match content_val {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string_pretty(other)
+            .map_err(|e| format!("file_serialize_error: {e}"))?,
+    };
+    let max_bytes = conn.effective_max_file_bytes();
+    if content_str.len() > max_bytes {
+        return Err(format!(
+            "file_too_large: write content ({} bytes) exceeds max_file_bytes ({max_bytes})",
+            content_str.len()
+        ));
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("file_write_error: {e}"))?;
+    }
+    fs::write(&dest, content_str.as_bytes()).map_err(|e| format!("file_write_error: {e}"))?;
+    Ok((rel_str, content_str.len()))
+}
+
+pub(crate) fn files_write_raw(
+    workspace_dir: &Path,
+    conn: &ConnectionConfig,
+    raw_path: &str,
+    content_val: &Value,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<(String, usize), String> {
+    let canon_root = resolve_canonical_root(workspace_dir, conn, resolver, redactor)?;
+    let include_set = build_include_globset(&conn.effective_include_globs())?;
+    write_with_root(&canon_root, &include_set, conn, raw_path, content_val)
+}
+
+fn outcome_from_raw_err(err: String) -> ToolExecOutcome {
+    if let Some(msg) = err.strip_prefix("validation_error: ") {
+        ToolExecOutcome::ValidationError(msg.to_string())
+    } else {
+        ToolExecOutcome::Error(err)
     }
 }
 
@@ -263,75 +442,28 @@ fn exec_read(
     redactor: &SecretRedactor,
 ) -> ToolExecOutcome {
     let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let rel = match validate_rel_path_components(raw_path) {
-        Ok(r) if !r.as_os_str().is_empty() => r,
-        Ok(_) => return ToolExecOutcome::ValidationError("path is required".to_string()),
-        Err(e) => return ToolExecOutcome::Error(e),
-    };
-    let canon_target = match verify_containment_for_existing(canon_root, &rel, raw_path) {
-        Ok(p) => p,
-        Err(e) => return ToolExecOutcome::Error(e),
-    };
-    let rel_str = norm_rel_str(canon_target.strip_prefix(canon_root).unwrap_or(&rel));
-    if !include_set.is_match(&rel_str) {
-        return ToolExecOutcome::Error(format!(
-            "file_not_included: '{rel_str}' does not match connection include globs"
-        ));
-    }
-    let meta = match fs::metadata(&canon_target) {
-        Ok(m) => m,
-        Err(e) => return ToolExecOutcome::Error(format!("file_read_error: {e}")),
-    };
-    let max_bytes = conn.effective_max_file_bytes();
-    if meta.len() as usize > max_bytes {
-        return ToolExecOutcome::Error(format!(
-            "file_too_large: '{rel_str}' ({} bytes) exceeds max_file_bytes ({max_bytes})",
-            meta.len()
-        ));
-    }
-
+    let sheet_arg = args.get("sheet").and_then(|v| v.as_str());
     let max_rows = args
         .get("max_rows")
         .and_then(|v| v.as_u64())
-        .map(|n| (n as usize).clamp(1, MAX_SQL_MAX_ROWS))
-        .unwrap_or(DEFAULT_SQL_MAX_ROWS);
+        .map(|n| n as usize);
     let max_chars = args
         .get("max_chars")
         .and_then(|v| v.as_u64())
-        .map(|n| (n as usize).max(1))
-        .unwrap_or(DEFAULT_TEXT_READ_MAX_CHARS);
-    let ext = canon_target
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    let mut payload = match ext.as_str() {
-        "csv" | "tsv" => match read_delimited_table(&canon_target, ext == "tsv", max_rows, redactor) {
-            Ok(v) => v,
-            Err(e) => return ToolExecOutcome::Error(e),
-        },
-        "xlsx" | "xls" | "ods" | "xlsb" => {
-            let sheet_arg = args.get("sheet").and_then(|v| v.as_str());
-            match read_spreadsheet(&canon_target, sheet_arg, max_rows, redactor) {
-                Ok(v) => v,
-                Err(e) => return ToolExecOutcome::Error(e),
-            }
-        }
-        "json" => match read_json_file(&canon_target, redactor) {
-            Ok(v) => v,
-            Err(e) => return ToolExecOutcome::Error(e),
-        },
-        _ => match read_text_file(&canon_target, max_chars, redactor) {
-            Ok(v) => v,
-            Err(e) => return ToolExecOutcome::Error(e),
-        },
+        .map(|n| n as usize);
+    let (mut payload, rel_str, sheet) = match read_with_root(
+        canon_root,
+        include_set,
+        conn,
+        raw_path,
+        sheet_arg,
+        max_rows,
+        max_chars,
+        redactor,
+    ) {
+        Ok(v) => v,
+        Err(e) => return outcome_from_raw_err(e),
     };
-
-    let sheet = payload
-        .get("sheet")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
     let source_id = emit_source(SourceRecord {
         kind: "file".to_string(),
         connection: Some(conn.name.clone()),
@@ -351,60 +483,20 @@ fn exec_write(
     conn: &ConnectionConfig,
     args: &Value,
 ) -> ToolExecOutcome {
-    if conn.access != ConnectionAccess::ReadWrite {
-        return ToolExecOutcome::Error(format!(
-            "connection_read_only: connection '{}' does not permit writes",
-            conn.name
-        ));
-    }
     let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let rel = match validate_rel_path_components(raw_path) {
-        Ok(r) if !r.as_os_str().is_empty() => r,
-        Ok(_) => return ToolExecOutcome::ValidationError("path is required".to_string()),
-        Err(e) => return ToolExecOutcome::Error(e),
-    };
-    let rel_str = norm_rel_str(&rel);
-    if !include_set.is_match(&rel_str) {
-        return ToolExecOutcome::Error(format!(
-            "file_not_included: '{rel_str}' does not match connection include globs"
-        ));
-    }
-    let dest = match verify_containment_for_write(canon_root, &rel, raw_path) {
-        Ok(p) => p,
-        Err(e) => return ToolExecOutcome::Error(e),
-    };
     let Some(content_val) = args.get("content") else {
         return ToolExecOutcome::ValidationError("content is required".to_string());
     };
-    let content_str = match content_val {
-        Value::String(s) => s.clone(),
-        other => match serde_json::to_string_pretty(other) {
-            Ok(s) => s,
-            Err(e) => return ToolExecOutcome::Error(format!("file_serialize_error: {e}")),
-        },
-    };
-    let max_bytes = conn.effective_max_file_bytes();
-    if content_str.len() > max_bytes {
-        return ToolExecOutcome::Error(format!(
-            "file_too_large: write content ({} bytes) exceeds max_file_bytes ({max_bytes})",
-            content_str.len()
-        ));
+    match write_with_root(canon_root, include_set, conn, raw_path, content_val) {
+        Ok((rel_str, bytes_written)) => ToolExecOutcome::Success(
+            json!({
+                "path": rel_str,
+                "bytes_written": bytes_written,
+            })
+            .to_string(),
+        ),
+        Err(e) => outcome_from_raw_err(e),
     }
-    if let Some(parent) = dest.parent()
-        && let Err(e) = fs::create_dir_all(parent)
-    {
-        return ToolExecOutcome::Error(format!("file_write_error: {e}"));
-    }
-    if let Err(e) = fs::write(&dest, content_str.as_bytes()) {
-        return ToolExecOutcome::Error(format!("file_write_error: {e}"));
-    }
-    ToolExecOutcome::Success(
-        json!({
-            "path": rel_str,
-            "bytes_written": content_str.len(),
-        })
-        .to_string(),
-    )
 }
 
 pub fn test_files_connection(

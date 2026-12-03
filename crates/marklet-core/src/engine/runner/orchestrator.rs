@@ -121,6 +121,10 @@ pub async fn execute_workflow_run_with_origin(
     };
 
     let root_state_unset = !crate::registry::connections::is_run_state_active();
+    let state_run_id = run.trace_id.clone();
+    let state_workspace_id = run.workspace_id.clone();
+    let state_wf_name = run.workflow_name.clone();
+    let state_origin = Some(run.origin.clone());
     let run_future = Box::pin(execute_workflow_steps_loop(
         &params,
         run,
@@ -138,6 +142,11 @@ pub async fn execute_workflow_run_with_origin(
             source_scope: crate::registry::connections::SourceScope::new_root(),
             run_timezone,
             run_now,
+            run_id: state_run_id,
+            workspace_id: state_workspace_id,
+            workflow_name: state_wf_name,
+            origin: state_origin,
+            test_mode: current_test_sandbox().is_some(),
         };
         crate::registry::connections::ACTIVE_RUN_STATE
             .scope(state, run_future)

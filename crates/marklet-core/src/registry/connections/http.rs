@@ -233,36 +233,34 @@ pub async fn execute_connection_http_tool(
     ToolExecOutcome::Success(truncate_chars(&redacted, config.max_output_chars))
 }
 
-pub async fn execute_derived_http_request(
+pub(crate) struct HttpRawResponse {
+    pub(crate) status: u16,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) raw_text: String,
+    pub(crate) redacted_text: String,
+    pub(crate) parsed_json: Option<Value>,
+    pub(crate) method: String,
+    pub(crate) redacted_url: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_http_raw(
     client: &reqwest::Client,
     conn: &ConnectionConfig,
-    parameters_schema: &Value,
-    args: &Value,
+    method_str: &str,
+    path: &str,
+    query: Option<&serde_json::Map<String, Value>>,
+    headers_opt: Option<&serde_json::Map<String, Value>>,
+    body_opt: Option<&Value>,
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
-) -> ToolExecOutcome {
-    if let Err(err) = validate_tool_args(parameters_schema, args) {
-        return ToolExecOutcome::ValidationError(err);
-    }
+) -> Result<HttpRawResponse, String> {
     let raw_base = conn.base_url.as_deref().unwrap_or("");
-    let base_url = match resolve_connection_secret_str(raw_base, resolver, redactor) {
-        Ok(u) => u,
-        Err(e) => return ToolExecOutcome::Error(format!("connection_secret_error: {e}")),
-    };
-    let method_str = args
-        .get("method")
-        .and_then(|v| v.as_str())
-        .unwrap_or("GET");
-    let method = match validate_allowed_method(conn, method_str) {
-        Ok(m) => m,
-        Err(e) => return ToolExecOutcome::Error(e),
-    };
-    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let mut target_url = match join_connection_url(&base_url, path) {
-        Ok(u) => u,
-        Err(e) => return ToolExecOutcome::Error(e),
-    };
-    if let Some(qobj) = args.get("query").and_then(|v| v.as_object()) {
+    let base_url = resolve_connection_secret_str(raw_base, resolver, redactor)
+        .map_err(|e| format!("connection_secret_error: {e}"))?;
+    let method = validate_allowed_method(conn, method_str)?;
+    let mut target_url = join_connection_url(&base_url, path)?;
+    if let Some(qobj) = query {
         let mut pairs = target_url.query_pairs_mut();
         for (k, v) in qobj {
             let s = match v {
@@ -274,24 +272,21 @@ pub async fn execute_derived_http_request(
     }
 
     let mut caller_headers = Vec::new();
-    if let Some(hobj) = args.get("headers").and_then(|v| v.as_object()) {
+    if let Some(hobj) = headers_opt {
         for (k, v) in hobj {
             if let Some(vs) = v.as_str() {
                 caller_headers.push((k.clone(), vs.to_string()));
             }
         }
     }
-    let headers = match merge_headers(conn, &caller_headers, resolver, redactor) {
-        Ok(h) => h,
-        Err(e) => return ToolExecOutcome::Error(e),
-    };
+    let headers = merge_headers(conn, &caller_headers, resolver, redactor)?;
 
     let timeout = Duration::from_millis(conn.effective_timeout_ms().max(100));
     let mut req = client.request(method.clone(), target_url.clone()).timeout(timeout);
     for (k, v) in &headers {
         req = req.header(k.as_str(), v.as_str());
     }
-    if let Some(body) = args.get("body")
+    if let Some(body) = body_opt
         && !body.is_null()
     {
         match body {
@@ -300,40 +295,78 @@ pub async fn execute_derived_http_request(
         }
     }
 
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => return ToolExecOutcome::Error(format!("HTTP request failed: {e}")),
-    };
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("HTTP request failed: {e}"))?;
     let (status, resp_headers, bytes) =
-        match read_response_bounded(resp, conn.effective_max_response_bytes()).await {
-            Ok(v) => v,
-            Err(e) => return ToolExecOutcome::Error(e),
-        };
+        read_response_bounded(resp, conn.effective_max_response_bytes()).await?;
     let raw_text = String::from_utf8_lossy(&bytes).to_string();
-    let parsed_body = serde_json::from_str::<Value>(&raw_text)
-        .map(|v| redact_json_strings(v, redactor))
-        .unwrap_or_else(|_| Value::String(redactor.redact_str(&raw_text)));
+    let redacted_text = redactor.redact_str(&raw_text);
+    let parsed_json = serde_json::from_str::<Value>(&raw_text)
+        .ok()
+        .map(|v| redact_json_strings(v, redactor));
 
-    if !(200..300).contains(&status) {
+    Ok(HttpRawResponse {
+        status,
+        headers: resp_headers,
+        raw_text,
+        redacted_text,
+        parsed_json,
+        method: method.as_str().to_string(),
+        redacted_url: redactor.redact_str(target_url.as_str()),
+    })
+}
+
+pub async fn execute_derived_http_request(
+    client: &reqwest::Client,
+    conn: &ConnectionConfig,
+    parameters_schema: &Value,
+    args: &Value,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> ToolExecOutcome {
+    if let Err(err) = validate_tool_args(parameters_schema, args) {
+        return ToolExecOutcome::ValidationError(err);
+    }
+    let method_str = args.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let query = args.get("query").and_then(|v| v.as_object());
+    let headers = args.get("headers").and_then(|v| v.as_object());
+    let body = args.get("body");
+
+    let raw = match execute_http_raw(
+        client, conn, method_str, path, query, headers, body, resolver, redactor,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return ToolExecOutcome::Error(e),
+    };
+
+    if !(200..300).contains(&raw.status) {
         return ToolExecOutcome::Error(format!(
-            "ERROR (HTTP {status}): {}",
-            redactor.redact_str(raw_text.trim())
+            "ERROR (HTTP {}): {}",
+            raw.status,
+            redactor.redact_str(raw.raw_text.trim())
         ));
     }
 
-    let redacted_url = redactor.redact_str(target_url.as_str());
     let source_id = emit_source(SourceRecord {
         kind: "http".to_string(),
         connection: Some(conn.name.clone()),
-        method: Some(method.as_str().to_string()),
-        url: Some(redacted_url),
-        status: Some(status),
+        method: Some(raw.method),
+        url: Some(raw.redacted_url),
+        status: Some(raw.status),
         ..Default::default()
     });
+    let parsed_body = raw
+        .parsed_json
+        .unwrap_or(Value::String(raw.redacted_text));
 
     let payload = json!({
-        "status": status,
-        "headers": resp_headers,
+        "status": raw.status,
+        "headers": raw.headers,
         "body": parsed_body,
         "source_id": source_id,
     });

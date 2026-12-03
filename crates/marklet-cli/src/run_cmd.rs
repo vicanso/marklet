@@ -349,6 +349,7 @@ async fn run_offline_direct(
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).map_err(|e| e.to_string())?;
     let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry.attach_store(ws.id.clone(), store.clone()).await;
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;

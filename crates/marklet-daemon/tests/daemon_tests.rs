@@ -3447,3 +3447,108 @@ async fn daemon_connections_and_workspace_config_routes_roundtrip() {
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn daemon_types_generate_get_and_extended_tool_test_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let marklet_home = tmp.path().join("home");
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home,
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .unwrap();
+
+    // Configure an HTTP mock connection + TS tool using ctx.kv & ctx.conn & ctx.log
+    let ws = state.ensure_runtime("starter").await.unwrap();
+    let ws_path = std::path::Path::new(&ws.workspace.path);
+    std::fs::write(
+        ws_path.join("config/connections.yaml"),
+        "connections:\n  - name: local_files\n    kind: files\n    root: ./docs\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws_path.join("docs")).unwrap();
+    std::fs::write(ws_path.join("docs/note.txt"), "hello daemon").unwrap();
+    std::fs::write(
+        ws_path.join("config/tools.yaml"),
+        r#"tools:
+  - name: phase5b_probe
+    type: ts
+    description: phase 5b probe
+    connections: [local_files]
+    code: |
+      import * as text from "marklet:std/text";
+      export default async function (_input, ctx) {
+        ctx.log("probe-log");
+        const prev = await ctx.kv.get("hits");
+        const hits = (typeof prev === "number" ? prev : 0) + 1;
+        await ctx.kv.set("hits", hits, { ttl: "1h" });
+        const doc = await ctx.conn("local_files").read("note.txt");
+        return { hits, preview: text.escapeMarkdown(doc.content), sourceId: doc.sourceId };
+      }
+"#,
+    )
+    .unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    // 1. GET /api/v1/types/marklet-env.d.ts
+    let (get_st, get_raw) = state
+        .in_process_request("GET", "/api/v1/types/marklet-env.d.ts", None)
+        .await
+        .unwrap();
+    assert_eq!(get_st, 200, "{get_raw}");
+    let get_val: Value = serde_json::from_str(&get_raw).unwrap();
+    let dts = get_val["content"].as_str().unwrap();
+    assert!(dts.contains("interface MarkletCtx"), "{get_raw}");
+    assert!(dts.contains(r#"declare module "marklet:std/time""#));
+
+    // 2. POST /api/v1/workspaces/starter/types/generate writes scripts/marklet-env.d.ts
+    let (gen_st, gen_raw) = state
+        .in_process_request("POST", "/api/v1/workspaces/starter/types/generate", None)
+        .await
+        .unwrap();
+    assert_eq!(gen_st, 200, "{gen_raw}");
+    let gen_val: Value = serde_json::from_str(&gen_raw).unwrap();
+    assert_eq!(gen_val["content"].as_str().unwrap(), dts);
+    let written = std::fs::read_to_string(ws_path.join("scripts/marklet-env.d.ts")).unwrap();
+    assert_eq!(written, dts);
+
+    // 3. POST /tools/{tool_name}/test returns logs, duration_ms, connection_calls, and persists ctx.kv
+    let (t1_st, t1_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/tools/phase5b_probe/test",
+            Some(r#"{"args":{}}"#.to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(t1_st, 200, "{t1_raw}");
+    let t1_val: Value = serde_json::from_str(&t1_raw).unwrap();
+    assert_eq!(t1_val["ok"], true, "{t1_raw}");
+    assert_eq!(t1_val["logs"], json!(["probe-log"]));
+    assert!(t1_val["duration_ms"].as_u64().is_some());
+    assert_eq!(t1_val["connection_calls"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        t1_val["connection_calls"][0]["operation"],
+        "files.read"
+    );
+    let out1: Value = serde_json::from_str(t1_val["output"].as_str().unwrap()).unwrap();
+    assert_eq!(out1["hits"], 1);
+
+    let (t2_st, t2_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/tools/phase5b_probe/test",
+            Some(r#"{"args":{}}"#.to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(t2_st, 200, "{t2_raw}");
+    let t2_val: Value = serde_json::from_str(&t2_raw).unwrap();
+    let out2: Value = serde_json::from_str(t2_val["output"].as_str().unwrap()).unwrap();
+    assert_eq!(out2["hits"], 2);
+
+    state.shutdown().await;
+}

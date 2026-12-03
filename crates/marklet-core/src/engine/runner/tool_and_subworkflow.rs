@@ -462,14 +462,28 @@ async fn execute_single_tool(
     }
 
     let t0 = Instant::now();
+    let is_ts_tool = tool_info
+        .as_ref()
+        .is_some_and(|t| matches!(t.source, crate::registry::UnifiedToolSource::Ts { .. }));
+    let exec_fut = params.registry.execute_with_sources(
+        tool_name,
+        &effective_args,
+        &params.resolver,
+        &params.redactor,
+    );
+    tokio::pin!(exec_fut);
     let outcome_opt = tokio::select! {
-        _ = wait_cancelled(attempt_cancel) => None,
-        out = params.registry.execute_with_sources(
-            tool_name,
-            &effective_args,
-            &params.resolver,
-            &params.redactor,
-        ) => Some(out),
+        _ = wait_cancelled(attempt_cancel) => {
+            if is_ts_tool {
+                match tokio::time::timeout(std::time::Duration::from_millis(350), &mut exec_fut).await {
+                    Ok(out) => Some(out),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        }
+        out = &mut exec_fut => Some(out),
     };
     match outcome_opt {
         None => SingleToolExecResult {

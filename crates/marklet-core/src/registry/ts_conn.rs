@@ -1,0 +1,431 @@
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use rquickjs::{Ctx, Function, Result as QjsResult};
+use serde_json::{json, Map, Value};
+
+use crate::config::connections::{ConnectionConfig, ConnectionKind};
+use crate::config::secrets::{SecretRedactor, SecretResolver};
+use crate::config::workflow::parse_kv_ttl_ms;
+use crate::store::turso::tool_kv::{serialize_kv_value, validate_kv_key};
+use crate::store::turso::TursoStore;
+use crate::testing::TestSandbox;
+
+use super::connections::files::{files_list_raw, files_read_raw, files_write_raw};
+use super::connections::http::execute_http_raw;
+use super::connections::sql::execute_sql_raw;
+use super::connections::{
+    emit_connection_call_with_handle, emit_source_with_state, ConnectionCallRecord, RunTaskState,
+    SourceRecord,
+};
+
+#[derive(Clone)]
+pub struct SandboxBridgeDeps {
+    pub tool_name: String,
+    pub declared_connections: HashSet<String>,
+    pub connections: BTreeMap<String, ConnectionConfig>,
+    pub workspace_dir: PathBuf,
+    pub workspace_id: String,
+    pub http_client: reqwest::Client,
+    pub resolver: SecretResolver,
+    pub redactor: SecretRedactor,
+    pub store: Option<Arc<TursoStore>>,
+    pub test_sandbox: Option<Arc<TestSandbox>>,
+    pub run_state: Option<RunTaskState>,
+    pub call_sources: Option<Arc<Mutex<Vec<SourceRecord>>>>,
+    pub connection_calls: Option<Arc<Mutex<Vec<ConnectionCallRecord>>>>,
+    pub rt_handle: tokio::runtime::Handle,
+}
+
+fn ok_json(val: Value) -> String {
+    json!({ "ok": true, "data": val }).to_string()
+}
+
+fn err_json(msg: &str) -> String {
+    json!({ "ok": false, "error": msg }).to_string()
+}
+
+fn handle_conn_resolve(deps: &SandboxBridgeDeps, name: &str) -> String {
+    if !deps.declared_connections.contains(name) {
+        return err_json(&format!(
+            "connection_not_declared: connection `{name}` is not declared on tool `{}`",
+            deps.tool_name
+        ));
+    }
+    let Some(conn) = deps.connections.get(name) else {
+        return err_json(&format!(
+            "unknown_connection: connection `{name}` does not exist"
+        ));
+    };
+    ok_json(json!({ "kind": conn.kind.as_str() }))
+}
+
+fn handle_conn_call(
+    deps: &SandboxBridgeDeps,
+    name: &str,
+    op: &str,
+    req_json: &str,
+) -> String {
+    if !deps.declared_connections.contains(name) {
+        return err_json(&format!(
+            "connection_not_declared: connection `{name}` is not declared on tool `{}`",
+            deps.tool_name
+        ));
+    }
+    let Some(conn) = deps.connections.get(name) else {
+        return err_json(&format!(
+            "unknown_connection: connection `{name}` does not exist"
+        ));
+    };
+    let req: Value = match serde_json::from_str(req_json) {
+        Ok(v) => v,
+        Err(e) => return err_json(&format!("validation_error: invalid arguments JSON: {e}")),
+    };
+
+    let t0 = Instant::now();
+    match (conn.kind, op) {
+        (ConnectionKind::Http, "request") => {
+            let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+            let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let query = req.get("query").and_then(|v| v.as_object());
+            let headers = req.get("headers").and_then(|v| v.as_object());
+            let body = req.get("body");
+            let res = deps.rt_handle.block_on(execute_http_raw(
+                &deps.http_client,
+                conn,
+                method,
+                path,
+                query,
+                headers,
+                body,
+                &deps.resolver,
+                &deps.redactor,
+            ));
+            let raw = match res {
+                Ok(r) => r,
+                Err(e) => return err_json(&deps.redactor.redact_str(&e)),
+            };
+            let source_id = emit_source_with_state(
+                SourceRecord {
+                    kind: "http".to_string(),
+                    connection: Some(conn.name.clone()),
+                    method: Some(raw.method.clone()),
+                    url: Some(raw.redacted_url.clone()),
+                    status: Some(raw.status),
+                    ..Default::default()
+                },
+                deps.run_state.as_ref(),
+                deps.call_sources.as_ref(),
+            );
+            emit_connection_call_with_handle(
+                deps.connection_calls.as_ref(),
+                ConnectionCallRecord {
+                    connection: conn.name.clone(),
+                    operation: "http.request".to_string(),
+                    detail: Some(format!("{} {}", raw.method, raw.redacted_url)),
+                    source_id: Some(source_id.clone()),
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+            let mut obj = Map::new();
+            obj.insert("status".to_string(), Value::from(raw.status));
+            let hdr_map: Map<String, Value> = raw
+                .headers
+                .into_iter()
+                .map(|(k, v)| (k, Value::String(deps.redactor.redact_str(&v))))
+                .collect();
+            obj.insert("headers".to_string(), Value::Object(hdr_map));
+            obj.insert("body".to_string(), Value::String(raw.redacted_text));
+            if let Some(j) = raw.parsed_json {
+                obj.insert("json".to_string(), j);
+            }
+            obj.insert("sourceId".to_string(), Value::String(source_id));
+            ok_json(Value::Object(obj))
+        }
+        (ConnectionKind::Sql, "query") => {
+            let raw_sql = req.get("sql").and_then(|v| v.as_str()).unwrap_or("");
+            let params_val = req.get("params").cloned().unwrap_or(Value::Null);
+            let res = deps.rt_handle.block_on(execute_sql_raw(
+                conn,
+                raw_sql,
+                &params_val,
+                &deps.workspace_dir,
+                None,
+                &deps.resolver,
+                &deps.redactor,
+            ));
+            let out = match res {
+                Ok(o) => o,
+                Err(e) => return err_json(&deps.redactor.redact_str(&e)),
+            };
+            let source_id = emit_source_with_state(
+                SourceRecord {
+                    kind: "sql".to_string(),
+                    connection: Some(conn.name.clone()),
+                    statement: Some(out.redacted_statement.clone()),
+                    params: Some(out.redacted_params),
+                    row_count: Some(out.row_count),
+                    truncated: Some(out.truncated),
+                    limit_applied: Some(out.truncated),
+                    ..Default::default()
+                },
+                deps.run_state.as_ref(),
+                deps.call_sources.as_ref(),
+            );
+            emit_connection_call_with_handle(
+                deps.connection_calls.as_ref(),
+                ConnectionCallRecord {
+                    connection: conn.name.clone(),
+                    operation: "sql.query".to_string(),
+                    detail: Some(out.redacted_statement),
+                    source_id: Some(source_id.clone()),
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+            ok_json(json!({
+                "columns": out.columns,
+                "rows": out.rows,
+                "rowCount": out.row_count,
+                "truncated": out.truncated,
+                "sourceId": source_id,
+            }))
+        }
+        (ConnectionKind::Files, "list") => {
+            let glob_opt = req.get("glob").and_then(|v| v.as_str());
+            let entries = match files_list_raw(
+                &deps.workspace_dir,
+                conn,
+                glob_opt,
+                &deps.resolver,
+                &deps.redactor,
+            ) {
+                Ok(e) => e,
+                Err(e) => return err_json(&deps.redactor.redact_str(&e)),
+            };
+            emit_connection_call_with_handle(
+                deps.connection_calls.as_ref(),
+                ConnectionCallRecord {
+                    connection: conn.name.clone(),
+                    operation: "files.list".to_string(),
+                    detail: glob_opt.map(str::to_string),
+                    source_id: None,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+            let items: Vec<Value> = entries
+                .into_iter()
+                .map(|(path, size, modified_at)| {
+                    json!({ "path": path, "size": size, "modifiedAt": modified_at })
+                })
+                .collect();
+            ok_json(Value::Array(items))
+        }
+        (ConnectionKind::Files, "read") => {
+            let raw_path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let sheet_arg = req.get("sheet").and_then(|v| v.as_str());
+            let max_rows = req
+                .get("maxRows")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let (mut payload, rel_str, sheet) = match files_read_raw(
+                &deps.workspace_dir,
+                conn,
+                raw_path,
+                sheet_arg,
+                max_rows,
+                &deps.resolver,
+                &deps.redactor,
+            ) {
+                Ok(v) => v,
+                Err(e) => return err_json(&deps.redactor.redact_str(&e)),
+            };
+            let source_id = emit_source_with_state(
+                SourceRecord {
+                    kind: "file".to_string(),
+                    connection: Some(conn.name.clone()),
+                    path: Some(rel_str.clone()),
+                    sheet,
+                    ..Default::default()
+                },
+                deps.run_state.as_ref(),
+                deps.call_sources.as_ref(),
+            );
+            emit_connection_call_with_handle(
+                deps.connection_calls.as_ref(),
+                ConnectionCallRecord {
+                    connection: conn.name.clone(),
+                    operation: "files.read".to_string(),
+                    detail: Some(rel_str),
+                    source_id: Some(source_id.clone()),
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(rc) = obj.remove("row_count") {
+                    obj.insert("rowCount".to_string(), rc);
+                }
+                if obj.get("sheet").is_some_and(Value::is_null) {
+                    obj.remove("sheet");
+                }
+                obj.insert("sourceId".to_string(), Value::String(source_id));
+            }
+            ok_json(payload)
+        }
+        (ConnectionKind::Files, "write") => {
+            let raw_path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(content_val) = req.get("content") else {
+                return err_json("validation_error: content is required");
+            };
+            let (rel_str, bytes_written) = match files_write_raw(
+                &deps.workspace_dir,
+                conn,
+                raw_path,
+                content_val,
+                &deps.resolver,
+                &deps.redactor,
+            ) {
+                Ok(v) => v,
+                Err(e) => return err_json(&deps.redactor.redact_str(&e)),
+            };
+            emit_connection_call_with_handle(
+                deps.connection_calls.as_ref(),
+                ConnectionCallRecord {
+                    connection: conn.name.clone(),
+                    operation: "files.write".to_string(),
+                    detail: Some(rel_str),
+                    source_id: None,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+            ok_json(json!({ "bytesWritten": bytes_written }))
+        }
+        (ConnectionKind::Knowledge, "search") => err_json(
+            "knowledge_not_implemented: knowledge connection search is planned for a later phase",
+        ),
+        _ => err_json(&format!(
+            "connection_kind_mismatch: operation `{op}` is not supported on connection `{name}` (kind `{}`)",
+            conn.kind.as_str()
+        )),
+    }
+}
+
+fn handle_kv_get(deps: &SandboxBridgeDeps, key: &str) -> String {
+    if let Err(e) = validate_kv_key(key) {
+        return err_json(&e);
+    }
+    let res = if let Some(sb) = &deps.test_sandbox {
+        sb.kv_get(&deps.tool_name, key)
+    } else if let Some(store) = &deps.store {
+        deps.rt_handle
+            .block_on(store.kv_get(&deps.workspace_id, &deps.tool_name, key))
+    } else {
+        Err("kv_store_unavailable: TursoStore is not attached to ToolRegistry".to_string())
+    };
+    match res {
+        Ok(Some(v)) => ok_json(v),
+        Ok(None) => ok_json(Value::Null),
+        Err(e) => err_json(&deps.redactor.redact_str(&e)),
+    }
+}
+
+fn handle_kv_set(deps: &SandboxBridgeDeps, key: &str, value_json: &str, ttl: &str) -> String {
+    if let Err(e) = validate_kv_key(key) {
+        return err_json(&e);
+    }
+    let ttl_ms = match parse_kv_ttl_ms(ttl) {
+        Ok(ms) => ms,
+        Err(e) => return err_json(&e),
+    };
+    let val: Value = match serde_json::from_str(value_json) {
+        Ok(v) => v,
+        Err(e) => return err_json(&format!("kv_invalid_value: invalid JSON value: {e}")),
+    };
+    if let Err(e) = serialize_kv_value(&val) {
+        return err_json(&e);
+    }
+
+    let res = if let Some(sb) = &deps.test_sandbox {
+        sb.kv_set(&deps.tool_name, key, &val, ttl_ms)
+    } else if let Some(store) = &deps.store {
+        deps.rt_handle
+            .block_on(store.kv_set(&deps.workspace_id, &deps.tool_name, key, &val, ttl_ms))
+    } else {
+        Err("kv_store_unavailable: TursoStore is not attached to ToolRegistry".to_string())
+    };
+    match res {
+        Ok(()) => ok_json(Value::Null),
+        Err(e) => err_json(&deps.redactor.redact_str(&e)),
+    }
+}
+
+fn handle_kv_delete(deps: &SandboxBridgeDeps, key: &str) -> String {
+    if let Err(e) = validate_kv_key(key) {
+        return err_json(&e);
+    }
+    let res = if let Some(sb) = &deps.test_sandbox {
+        sb.kv_delete(&deps.tool_name, key)
+    } else if let Some(store) = &deps.store {
+        deps.rt_handle
+            .block_on(store.kv_delete(&deps.workspace_id, &deps.tool_name, key))
+    } else {
+        Err("kv_store_unavailable: TursoStore is not attached to ToolRegistry".to_string())
+    };
+    match res {
+        Ok(()) => ok_json(Value::Null),
+        Err(e) => err_json(&deps.redactor.redact_str(&e)),
+    }
+}
+
+/// Register native QuickJS bridges for `ctx.conn(name)` and `ctx.kv`.
+pub fn register_conn_kv_natives<'js>(
+    ctx: &Ctx<'js>,
+    deps: Arc<SandboxBridgeDeps>,
+) -> QjsResult<()> {
+    let g = ctx.globals();
+
+    let d1 = deps.clone();
+    g.set(
+        "__marklet_conn_resolve",
+        Function::new(ctx.clone(), move |name: String| -> String {
+            handle_conn_resolve(&d1, &name)
+        })?,
+    )?;
+
+    let d2 = deps.clone();
+    g.set(
+        "__marklet_conn_call",
+        Function::new(ctx.clone(), move |name: String, op: String, req_json: String| -> String {
+            handle_conn_call(&d2, &name, &op, &req_json)
+        })?,
+    )?;
+
+    let d3 = deps.clone();
+    g.set(
+        "__marklet_kv_get",
+        Function::new(ctx.clone(), move |key: String| -> String {
+            handle_kv_get(&d3, &key)
+        })?,
+    )?;
+
+    let d4 = deps.clone();
+    g.set(
+        "__marklet_kv_set",
+        Function::new(
+            ctx.clone(),
+            move |key: String, value_json: String, ttl: String| -> String {
+                handle_kv_set(&d4, &key, &value_json, &ttl)
+            },
+        )?,
+    )?;
+
+    g.set(
+        "__marklet_kv_delete",
+        Function::new(ctx.clone(), move |key: String| -> String {
+            handle_kv_delete(&deps, &key)
+        })?,
+    )?;
+
+    Ok(())
+}

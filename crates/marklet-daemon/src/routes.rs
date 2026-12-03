@@ -21,9 +21,10 @@ use connections::{
 
 use registry_and_secrets::{
     clear_default_model_route, delete_mcp_route, delete_model_route, delete_secret,
-    delete_tool_route, get_models, get_preferences_route, get_tools, get_tools_raw, list_secrets,
-    reconnect_mcp, save_models, save_preferences_route, save_sandbox_network_route, save_tools,
-    save_tools_raw, set_default_model_route, set_secret, test_model, test_tool, upsert_mcp_route,
+    delete_tool_route, generate_workspace_types, get_marklet_env_dts, get_models,
+    get_preferences_route, get_tools, get_tools_raw, list_secrets, reconnect_mcp, save_models,
+    save_preferences_route, save_sandbox_network_route, save_tools, save_tools_raw,
+    set_default_model_route, set_secret, test_model, test_tool, upsert_mcp_route,
     upsert_model_route, upsert_tool_route,
 };
 use runs_and_schedules::{
@@ -132,6 +133,14 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route(
             "/api/v1/workspaces/{id}/workspace-config",
             get(get_workspace_config_route).put(save_workspace_config_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/types/generate",
+            post(generate_workspace_types),
+        )
+        .route(
+            "/api/v1/types/marklet-env.d.ts",
+            get(get_marklet_env_dts),
         )
         .route(
             "/api/v1/workspaces/{id}/models",

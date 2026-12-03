@@ -5,24 +5,29 @@ edition.workspace = true
 
 [dependencies]
 async-trait = "0.1"
+base64 = "0.23"
 calamine = "0.39"
 chrono = { version = "0.4", features = ["serde"] }
 csv = "1"
 dotenvy = "0.15"
 futures = "0.3"
 genai = { version = "0.7", default-features = false, features = ["rustls-tls"] }
+getrandom = "0.4"
 globset = "0.4"
+hmac = "0.13"
 htmd = "0.7"
 jiff = { version = "1.0", features = ["serde"] }
 jsonschema = { version = "0.28", default-features = false }
-quickjs-jit = { version = "0.14.2", default-features = false, features = ["std"] }
+md-5 = "0.11"
+quickjs-jit = { version = "0.14.2", default-features = false, features = ["std", "loader"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+sha1 = "0.11"
 sha1_smol = "1.0"
-sha2 = "0.10"
+sha2 = "0.11"
 sqlparser = "0.64"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "mysql", "json", "chrono"] }
 thiserror = "2"

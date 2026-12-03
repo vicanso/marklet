@@ -17,8 +17,10 @@ use marklet_core::config::workflow::{
 };
 use marklet_core::config::workspace::{load_workspace_config_file, validate_workspace_config};
 use marklet_core::registry::ts::{
-    check_sandbox_ts_syntax, detect_ts_host_runtime, load_ts_source,
+    check_sandbox_bundle_syntax, detect_ts_host_runtime, load_ts_source,
 };
+use marklet_core::registry::ts_modules::{resolve_sandbox_bundle, TsEntry};
+use marklet_core::registry::ts_types::write_marklet_env_dts;
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::starter::default_marklet_home;
 use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
@@ -72,6 +74,17 @@ pub(super) async fn cmd_serve(
     tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
     state.shutdown().await;
     let _ = std::fs::remove_file(marklet_home.join("daemon.json"));
+    Ok(())
+}
+
+pub(super) fn cmd_types(workspace: Option<PathBuf>) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let ws_dir = resolve_cli_workspace_dir(&marklet_home, workspace, true)?;
+    if !ws_dir.exists() {
+        return Err(format!("Workspace `{}` does not exist", ws_dir.display()));
+    }
+    let out_path = write_marklet_env_dts(&ws_dir)?;
+    println!("Generated {}", out_path.display());
     Ok(())
 }
 
@@ -177,30 +190,44 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
         if tool.tool_type != ToolType::Ts {
             continue;
         }
-        match load_ts_source(tool, &ws_dir) {
-            Err(err) => {
-                total_errors += 1;
-                println!("ERR tools.yaml [TS_SCRIPT_MISSING] `{}`: {err}", tool.name);
-            }
-            Ok((src, path)) => {
-                let file_label = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| format!("{}.ts", tool.name));
-                match tool.runtime.unwrap_or_default() {
-                    TsRuntime::Sandbox => {
-                        if let Err(err) = check_sandbox_ts_syntax(&src, &file_label) {
+        match tool.runtime.unwrap_or_default() {
+            TsRuntime::Sandbox => {
+                let code_opt = tool.code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let entry = if let Some(code) = code_opt {
+                    TsEntry::Inline { code }
+                } else {
+                    if let Err(err) = load_ts_source(tool, &ws_dir) {
+                        total_errors += 1;
+                        println!("ERR tools.yaml [TS_SCRIPT_MISSING] `{}`: {err}", tool.name);
+                        continue;
+                    }
+                    TsEntry::Script {
+                        rel_path: tool.script.as_deref().unwrap_or(""),
+                    }
+                };
+                match resolve_sandbox_bundle(&tool.name, &ws_dir, entry) {
+                    Err(issue) => {
+                        total_errors += 1;
+                        println!("ERR tools.yaml [{}] {}", issue.code, issue.message);
+                    }
+                    Ok(bundle) => {
+                        if let Err(err) = check_sandbox_bundle_syntax(&bundle) {
                             total_errors += 1;
                             println!("ERR tools.yaml [TS_SANDBOX_SYNTAX] `{}`: {err}", tool.name);
                         }
                     }
-                    TsRuntime::Host => {
-                        if !warned_missing_host_rt {
-                            if let Err(err) = detect_ts_host_runtime() {
-                                warned_missing_host_rt = true;
-                                println!("WRN tools.yaml [TS_HOST_RUNTIME_MISSING] `{}`: {err}", tool.name);
-                            }
-                        }
+                }
+            }
+            TsRuntime::Host => {
+                if let Err(err) = load_ts_source(tool, &ws_dir) {
+                    total_errors += 1;
+                    println!("ERR tools.yaml [TS_SCRIPT_MISSING] `{}`: {err}", tool.name);
+                    continue;
+                }
+                if !warned_missing_host_rt {
+                    if let Err(err) = detect_ts_host_runtime() {
+                        warned_missing_host_rt = true;
+                        println!("WRN tools.yaml [TS_HOST_RUNTIME_MISSING] `{}`: {err}", tool.name);
                     }
                 }
             }
@@ -331,6 +358,9 @@ pub(super) async fn cmd_test(
     let resolver = Arc::new(SecretResolver::new(marklet_home, Some(&ws_path)));
     let redactor = Arc::new(SecretRedactor::new());
     let registry = Arc::new(ToolRegistry::new(ws_path.clone()));
+    registry
+        .attach_store(ws_rec.id.clone(), persistent_store.clone())
+        .await;
     registry
         .reload(&ws_path, &tools_file, &resolver, &redactor)
         .await;

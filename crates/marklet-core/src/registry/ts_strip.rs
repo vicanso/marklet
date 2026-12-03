@@ -4,6 +4,7 @@
 //! into strict-mode ES2023 JavaScript while preserving line numbers and rejecting external
 //! `import` statements that belong in `runtime: host`.
 
+mod imports;
 mod lexer;
 mod scanners;
 #[cfg(test)]
@@ -11,23 +12,45 @@ mod tests;
 
 use std::ops::Range;
 
+use imports::{handle_export_stmt, handle_import_stmt};
 use lexer::{tokenize, Tok, TokKind};
 use scanners::{
     find_matching_angle, find_matching_paren, is_arrow_or_method_params, is_dot_rhs, is_expr_end,
-    is_obj_key, is_statement_start, scan_declare_end, scan_export_brace_stmt,
-    scan_inline_type_expr, scan_interface_end, scan_statement_end, scan_type_alias_end,
-    strip_param_list_inner, strip_var_decl_types, try_strip_return_type,
+    is_obj_key, is_statement_start, scan_declare_end, scan_inline_type_expr, scan_interface_end,
+    scan_type_alias_end, strip_param_list_inner, strip_var_decl_types, try_strip_return_type,
 };
 
-/// Strip TypeScript annotations and rewrite module exports for in-process QuickJS execution.
+#[derive(Debug, Clone)]
+pub struct StrippedModule {
+    pub js: String,
+    pub imports: Vec<String>,
+}
+
+/// Strip TypeScript annotations and rewrite module exports for legacy inline script execution.
 pub fn strip_typescript_for_sandbox(source: &str) -> Result<String, String> {
     let toks = tokenize(source)?;
     let mut erasures: Vec<Range<usize>> = Vec::new();
     let mut replacements: Vec<(Range<usize>, String)> = Vec::new();
+    let mut imports: Vec<String> = Vec::new();
 
-    process_tokens(source, &toks, &mut erasures, &mut replacements)?;
+    process_tokens(source, &toks, false, &mut erasures, &mut replacements, &mut imports)?;
 
     Ok(apply_edits(source, &erasures, &replacements))
+}
+
+/// Strip TypeScript type syntax while preserving ES module `import` / `export` structure.
+pub fn strip_typescript_module(source: &str) -> Result<StrippedModule, String> {
+    let toks = tokenize(source)?;
+    let mut erasures: Vec<Range<usize>> = Vec::new();
+    let mut replacements: Vec<(Range<usize>, String)> = Vec::new();
+    let mut imports: Vec<String> = Vec::new();
+
+    process_tokens(source, &toks, true, &mut erasures, &mut replacements, &mut imports)?;
+
+    Ok(StrippedModule {
+        js: apply_edits(source, &erasures, &replacements),
+        imports,
+    })
 }
 
 fn apply_edits(source: &str, erasures: &[Range<usize>], replacements: &[(Range<usize>, String)]) -> String {
@@ -59,8 +82,10 @@ fn apply_edits(source: &str, erasures: &[Range<usize>], replacements: &[(Range<u
 fn process_tokens(
     src: &str,
     toks: &[Tok],
+    module_mode: bool,
     erasures: &mut Vec<Range<usize>>,
     replacements: &mut Vec<(Range<usize>, String)>,
+    imports: &mut Vec<String>,
 ) -> Result<(), String> {
     let len = toks.len();
     let mut i = 0usize;
@@ -106,77 +131,25 @@ fn process_tokens(
 
         // 1. Handle `import` / `export`
         if tok.kind == TokKind::Ident && word == "import" {
-            if stmt_start && i + 1 < len && toks[i + 1].kind == TokKind::Ident && toks[i + 1].text(src) == "type" {
-                let end_idx = scan_statement_end(src, toks, i);
-                erasures.push(tok.start..toks[end_idx].end);
-                i = end_idx + 1;
+            if let Some(next_i) = handle_import_stmt(
+                src,
+                toks,
+                i,
+                stmt_start,
+                module_mode,
+                erasures,
+                imports,
+            )? {
+                i = next_i;
                 continue;
-            }
-            if (i + 1 < len && toks[i + 1].kind == TokKind::LParen) || stmt_start {
-                return Err(
-                    "Sandbox TypeScript tools cannot import external modules; remove non-type imports or switch tool `runtime` to `host`."
-                        .to_string(),
-                );
             }
         }
 
         if tok.kind == TokKind::Ident && word == "export" && stmt_start && brace_depth == 0 {
-            if i + 1 < len && toks[i + 1].kind == TokKind::Ident {
-                let next_w = toks[i + 1].text(src);
-                if next_w == "default" {
-                    replacements.push((
-                        tok.start..toks[i + 1].end,
-                        "var __marklet_default__ =".to_string(),
-                    ));
-                    i += 2;
-                    continue;
-                }
-                if next_w == "type" {
-                    let end_idx = if i + 2 < len && toks[i + 2].kind == TokKind::LBrace {
-                        scan_export_brace_stmt(toks, i + 2)
-                    } else {
-                        scan_type_alias_end(toks, src, i + 1)
-                    };
-                    erasures.push(tok.start..toks[end_idx].end);
-                    i = end_idx + 1;
-                    continue;
-                }
-                if next_w == "interface" {
-                    if let Some(end_idx) = scan_interface_end(toks, i + 1) {
-                        erasures.push(tok.start..toks[end_idx].end);
-                        i = end_idx + 1;
-                        continue;
-                    }
-                }
-                // `export function` / `export async` / `export const` / `export let` / `export class`
-                erasures.push(tok.start..tok.end);
-                i += 1;
-                continue;
-            }
-            if i + 1 < len && toks[i + 1].kind == TokKind::LBrace {
-                let end_idx = scan_export_brace_stmt(toks, i + 1);
-                // Check for `export { fn as default }`
-                let mut default_ident: Option<String> = None;
-                for k in (i + 2)..end_idx {
-                    if toks[k].kind == TokKind::Ident
-                        && toks[k].text(src) == "default"
-                        && k >= i + 4
-                        && toks[k - 1].kind == TokKind::Ident
-                        && toks[k - 1].text(src) == "as"
-                        && toks[k - 2].kind == TokKind::Ident
-                    {
-                        default_ident = Some(toks[k - 2].text(src).to_string());
-                    }
-                }
-                if let Some(ident) = default_ident {
-                    replacements.push((
-                        tok.start..toks[end_idx].end,
-                        format!("var __marklet_default__ = {ident};"),
-                    ));
-                } else {
-                    erasures.push(tok.start..toks[end_idx].end);
-                }
-                i = end_idx + 1;
+            if let Some(next_i) =
+                handle_export_stmt(src, toks, i, module_mode, erasures, replacements, imports)
+            {
+                i = next_i;
                 continue;
             }
         }

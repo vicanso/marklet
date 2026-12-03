@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::config::workspace::WeekStart;
 
-fn days_since_week_start(w: Weekday, week_start: WeekStart) -> i64 {
+pub(crate) fn days_since_week_start(w: Weekday, week_start: WeekStart) -> i64 {
     let mon_zero = match w {
         Weekday::Monday => 0,
         Weekday::Tuesday => 1,
@@ -21,7 +21,7 @@ fn days_since_week_start(w: Weekday, week_start: WeekStart) -> i64 {
     }
 }
 
-fn midnight_zdt(d: Date, tz: &TimeZone) -> Result<ZonedDateTime, String> {
+pub(crate) fn midnight_zdt(d: Date, tz: &TimeZone) -> Result<ZonedDateTime, String> {
     d.to_zoned_datetime(tz.clone())
         .map_err(|e| format!("invalid date boundary in timezone: {e}"))
 }
@@ -30,16 +30,16 @@ fn date_bounds(start: Date, end: Date, tz: &TimeZone) -> Result<(ZonedDateTime, 
     Ok((midnight_zdt(start, tz)?, midnight_zdt(end, tz)?))
 }
 
-fn quarter_start_month(month: i8) -> i8 {
+pub(crate) fn quarter_start_month(month: i8) -> i8 {
     ((month - 1) / 3) * 3 + 1
 }
 
-/// Compute a half-open `[start, end)` zoned range for spec §4.7.3 keywords.
-pub(super) fn compute_time_range(
+/// Compute half-open `[start, end)` zoned bounds and label for spec §4.7.3 range keywords.
+pub(crate) fn compute_time_range_bounds(
     raw_keyword: &str,
     zdt: &ZonedDateTime,
     week_start: WeekStart,
-) -> Result<Value, String> {
+) -> Result<(ZonedDateTime, ZonedDateTime, String), String> {
     let label = raw_keyword.trim();
     if label.is_empty() {
         return Err("range cannot be empty".to_string());
@@ -138,6 +138,16 @@ pub(super) fn compute_time_range(
         }
     };
 
+    Ok((start, end, label.to_string()))
+}
+
+/// Compute a half-open `[start, end)` zoned range for spec §4.7.3 keywords.
+pub(super) fn compute_time_range(
+    raw_keyword: &str,
+    zdt: &ZonedDateTime,
+    week_start: WeekStart,
+) -> Result<Value, String> {
+    let (start, end, label) = compute_time_range_bounds(raw_keyword, zdt, week_start)?;
     Ok(json!({
         "start": start.to_string(),
         "end": end.to_string(),

@@ -12,6 +12,112 @@ use crate::registry::bash::{validate_tool_args, ToolExecOutcome};
 use super::sql_drivers::run_driver_query;
 use super::{emit_source, redact_json_strings, resolve_connection_secret_str, SourceRecord};
 
+pub(crate) struct SqlRawOutput {
+    pub(crate) columns: Vec<Value>,
+    pub(crate) rows: Value,
+    pub(crate) row_count: usize,
+    pub(crate) truncated: bool,
+    pub(crate) redacted_statement: String,
+    pub(crate) redacted_params: Value,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_sql_raw(
+    conn: &ConnectionConfig,
+    raw_query: &str,
+    params_val: &Value,
+    workspace_dir: &Path,
+    timeout_cap_ms: Option<u64>,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<SqlRawOutput, String> {
+    if conn.kind != ConnectionKind::Sql {
+        return Err(format!(
+            "connection_kind_mismatch: expected sql connection, got '{}'",
+            conn.kind.as_str()
+        ));
+    }
+    let driver = conn.driver.ok_or_else(|| {
+        format!("invalid_connection: sql connection '{}' has no driver", conn.name)
+    })?;
+    if raw_query.trim().is_empty() {
+        return Err("invalid_tool_config: SQL query must not be empty".to_string());
+    }
+    let allow_write = conn.access == ConnectionAccess::ReadWrite;
+    if let Err(err) = validate_sql_ast(raw_query, driver, allow_write) {
+        return match err {
+            SqlAstError::ParseError(m) => Err(format!("sql_parse_error: {m}")),
+            SqlAstError::WriteOnReadConnection(m) => {
+                Err(format!("sql_write_on_read_connection: {m}"))
+            }
+        };
+    }
+
+    let rewritten = scan_and_rewrite_sql(raw_query, driver);
+    let empty_map = serde_json::Map::new();
+    let args_obj = match params_val {
+        Value::Null => &empty_map,
+        Value::Object(map) => map,
+        _ => return Err("validation_error: SQL params must be a JSON object".to_string()),
+    };
+    let mut bind_values = Vec::new();
+    let bind_order = match driver {
+        SqlDriver::Postgres => &rewritten.unique_params,
+        SqlDriver::Sqlite | SqlDriver::Mysql => &rewritten.positional_params,
+    };
+    for name in bind_order {
+        let Some(val) = args_obj.get(name) else {
+            return Err(format!("validation_error: missing required SQL parameter ':{name}'"));
+        };
+        bind_values.push(val.clone());
+    }
+
+    let raw_url = conn.url.as_deref().unwrap_or("");
+    let resolved_url = resolve_connection_secret_str(raw_url, resolver, redactor)
+        .map_err(|e| format!("connection_secret_error: {e}"))?;
+    let max_rows = conn.effective_max_rows();
+    let stmt_timeout_ms = conn.effective_statement_timeout_ms();
+    let conn_timeout_ms = match timeout_cap_ms {
+        Some(cap) => conn.effective_timeout_ms().max(cap.min(conn.effective_timeout_ms())),
+        None => conn.effective_timeout_ms(),
+    };
+
+    let output = tokio::time::timeout(
+        Duration::from_millis(conn_timeout_ms),
+        run_driver_query(
+            driver,
+            workspace_dir,
+            &resolved_url,
+            &rewritten.rewritten,
+            &bind_values,
+            max_rows,
+            stmt_timeout_ms,
+            conn.access,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "sql_timeout: query on '{}' timed out after {conn_timeout_ms}ms",
+            conn.name
+        )
+    })?
+    .map_err(|e| redactor.redact_str(&e))?;
+
+    let redacted_rows = redact_json_strings(Value::Array(output.rows), redactor);
+    let redacted_params = redact_json_strings(params_val.clone(), redactor);
+    let row_count = redacted_rows.as_array().map(|a| a.len()).unwrap_or(0);
+
+    Ok(SqlRawOutput {
+        columns: output.columns,
+        rows: redacted_rows,
+        row_count,
+        truncated: output.truncated,
+        redacted_statement: redactor.redact_str(raw_query.trim()),
+        redacted_params,
+    })
+}
+
 pub async fn execute_sql_tool(
     config: &ToolConfig,
     conn_opt: Option<&ConnectionConfig>,
@@ -38,12 +144,6 @@ pub async fn execute_sql_tool(
             conn.kind.as_str()
         ));
     }
-    let Some(driver) = conn.driver else {
-        return ToolExecOutcome::Error(format!(
-            "invalid_connection: sql connection '{}' has no driver",
-            conn.name
-        ));
-    };
     let raw_query = config.query.as_deref().unwrap_or("");
     if raw_query.trim().is_empty() {
         return ToolExecOutcome::Error(format!(
@@ -58,92 +158,42 @@ pub async fn execute_sql_tool(
         ));
     }
 
-    let allow_write = conn.access == ConnectionAccess::ReadWrite;
-    if let Err(err) = validate_sql_ast(raw_query, driver, allow_write) {
-        return match err {
-            SqlAstError::ParseError(m) => ToolExecOutcome::Error(format!("sql_parse_error: {m}")),
-            SqlAstError::WriteOnReadConnection(m) => {
-                ToolExecOutcome::Error(format!("sql_write_on_read_connection: {m}"))
-            }
-        };
-    }
-
-    let rewritten = scan_and_rewrite_sql(raw_query, driver);
-    let Some(args_obj) = args.as_object() else {
-        return ToolExecOutcome::ValidationError(
-            "tool arguments must be a JSON object".to_string(),
-        );
-    };
-    let mut bind_values = Vec::new();
-    let bind_order = match driver {
-        SqlDriver::Postgres => &rewritten.unique_params,
-        SqlDriver::Sqlite | SqlDriver::Mysql => &rewritten.positional_params,
-    };
-    for name in bind_order {
-        let Some(val) = args_obj.get(name) else {
-            return ToolExecOutcome::ValidationError(format!(
-                "missing required SQL parameter ':{name}'"
-            ));
-        };
-        bind_values.push(val.clone());
-    }
-
-    let raw_url = conn.url.as_deref().unwrap_or("");
-    let resolved_url = match resolve_connection_secret_str(raw_url, resolver, redactor) {
-        Ok(u) => u,
-        Err(e) => return ToolExecOutcome::Error(format!("connection_secret_error: {e}")),
-    };
-    let max_rows = conn.effective_max_rows();
-    let stmt_timeout_ms = conn.effective_statement_timeout_ms();
-    let conn_timeout_ms = conn
-        .effective_timeout_ms()
-        .max(config.timeout_ms.min(conn.effective_timeout_ms()));
-
-    let exec_res = tokio::time::timeout(
-        Duration::from_millis(conn_timeout_ms),
-        run_driver_query(
-            driver,
-            workspace_dir,
-            &resolved_url,
-            &rewritten.rewritten,
-            &bind_values,
-            max_rows,
-            stmt_timeout_ms,
-            conn.access,
-        ),
+    let out = match execute_sql_raw(
+        conn,
+        raw_query,
+        args,
+        workspace_dir,
+        Some(config.timeout_ms),
+        resolver,
+        redactor,
     )
-    .await;
-
-    let output = match exec_res {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return ToolExecOutcome::Error(redactor.redact_str(&e)),
-        Err(_) => {
-            return ToolExecOutcome::Error(format!(
-                "sql_timeout: query on '{}' timed out after {conn_timeout_ms}ms",
-                conn.name
-            ));
+    .await
+    {
+        Ok(o) => o,
+        Err(e) if e.starts_with("validation_error: ") => {
+            return ToolExecOutcome::ValidationError(
+                e.trim_start_matches("validation_error: ").to_string(),
+            );
         }
+        Err(e) => return ToolExecOutcome::Error(e),
     };
 
-    let redacted_rows = redact_json_strings(Value::Array(output.rows), redactor);
-    let redacted_params = redact_json_strings(args.clone(), redactor);
-    let row_count = redacted_rows.as_array().map(|a| a.len()).unwrap_or(0);
     let source_id = emit_source(SourceRecord {
         kind: "sql".to_string(),
         connection: Some(conn.name.clone()),
-        statement: Some(redactor.redact_str(raw_query.trim())),
-        params: Some(redacted_params),
-        row_count: Some(row_count),
-        truncated: Some(output.truncated),
-        limit_applied: Some(output.truncated),
+        statement: Some(out.redacted_statement),
+        params: Some(out.redacted_params),
+        row_count: Some(out.row_count),
+        truncated: Some(out.truncated),
+        limit_applied: Some(out.truncated),
         ..Default::default()
     });
 
     let payload = json!({
-        "columns": output.columns,
-        "rows": redacted_rows,
-        "row_count": row_count,
-        "truncated": output.truncated,
+        "columns": out.columns,
+        "rows": out.rows,
+        "row_count": out.row_count,
+        "truncated": out.truncated,
         "source_id": source_id,
     });
     match serde_json::to_string(&payload) {

@@ -330,39 +330,48 @@ pub(super) async fn execute_action_with_retry(
             call_id_prefix.to_string()
         };
 
-        let mut attempt_run_delta = TokenUsage::default();
-        let res = match step_def.step_type {
-            StepType::Tool => {
-                execute_tool_attempt(
-                    params,
-                    run_seed,
-                    step_def,
-                    ctx,
-                    attempt_call_id,
-                    &attempt_cancel_opt,
-                )
-                .await
-            }
-            StepType::Llm => {
-                execute_llm_attempt(
-                    params,
-                    run_seed,
-                    &mut attempt_run_delta,
-                    step_def,
-                    ctx,
-                    model_name,
-                    &attempt_cancel_opt,
-                )
-                .await
-            }
-            StepType::Workflow => {
-                execute_workflow_attempt(params, run_seed, step_def, ctx, &attempt_cancel_opt)
-                    .await
-            }
-            StepType::Input | StepType::Branch | StepType::End => {
-                unreachable!("non-retryable step types handled before retry loop")
-            }
+        let step_exec_meta = crate::registry::connections::StepExecMeta {
+            step_id: step_def.id.clone(),
+            attempt,
+            cancel_token: attempt_cancel_opt.clone(),
         };
+        let mut attempt_run_delta = TokenUsage::default();
+        let res = crate::registry::connections::ACTIVE_STEP_EXEC_META
+            .scope(step_exec_meta, async {
+                match step_def.step_type {
+                    StepType::Tool => {
+                        execute_tool_attempt(
+                            params,
+                            run_seed,
+                            step_def,
+                            ctx,
+                            attempt_call_id,
+                            &attempt_cancel_opt,
+                        )
+                        .await
+                    }
+                    StepType::Llm => {
+                        execute_llm_attempt(
+                            params,
+                            run_seed,
+                            &mut attempt_run_delta,
+                            step_def,
+                            ctx,
+                            model_name,
+                            &attempt_cancel_opt,
+                        )
+                        .await
+                    }
+                    StepType::Workflow => {
+                        execute_workflow_attempt(params, run_seed, step_def, ctx, &attempt_cancel_opt)
+                            .await
+                    }
+                    StepType::Input | StepType::Branch | StepType::End => {
+                        unreachable!("non-retryable step types handled before retry loop")
+                    }
+                }
+            })
+            .await;
 
         if let Some(handle) = timeout_handle {
             handle.abort();

@@ -456,8 +456,13 @@ pub fn parse_token_budget(spec: &WorkflowTokenBudgetInput) -> Result<NormalizedT
     })
 }
 
-/// Parses a duration string (`<N>ms`, `<N>s`, `<N>m`, `<N>h`) and enforces `[min_ms, max_ms]`.
-pub fn parse_duration_ms(raw: &str, min_ms: u64, max_ms: u64) -> Result<(String, u64), String> {
+/// Parses a duration string (`<N>ms`, `<N>s`, `<N>m`, `<N>h`, and optional `<N>d`) and enforces `[min_ms, max_ms]`.
+fn parse_duration_ms_inner(
+    raw: &str,
+    min_ms: u64,
+    max_ms: u64,
+    allow_days: bool,
+) -> Result<(String, u64), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("duration cannot be empty".to_string());
@@ -471,10 +476,15 @@ pub fn parse_duration_ms(raw: &str, min_ms: u64, max_ms: u64) -> Result<(String,
         (s.trim(), 60_000u64)
     } else if let Some(s) = lower.strip_suffix('h') {
         (s.trim(), 3_600_000u64)
+    } else if allow_days && lower.ends_with('d') {
+        (lower[..lower.len() - 1].trim(), 86_400_000u64)
     } else {
-        return Err(format!(
-            "invalid duration `{trimmed}` (expected `<N>ms`, `<N>s`, `<N>m`, or `<N>h`)"
-        ));
+        let expected = if allow_days {
+            "`<N>ms`, `<N>s`, `<N>m`, `<N>h`, or `<N>d`"
+        } else {
+            "`<N>ms`, `<N>s`, `<N>m`, or `<N>h`"
+        };
+        return Err(format!("invalid duration `{trimmed}` (expected {expected})"));
     };
 
     let val = num_str.parse::<u64>().map_err(|_| {
@@ -496,6 +506,21 @@ pub fn parse_duration_ms(raw: &str, min_ms: u64, max_ms: u64) -> Result<(String,
         ));
     }
     Ok((lower, ms))
+}
+
+/// Parses a duration string (`<N>ms`, `<N>s`, `<N>m`, `<N>h`) and enforces `[min_ms, max_ms]`.
+pub fn parse_duration_ms(raw: &str, min_ms: u64, max_ms: u64) -> Result<(String, u64), String> {
+    parse_duration_ms_inner(raw, min_ms, max_ms, false)
+}
+
+/// Parses and validates a `ctx.kv.set` TTL (`1s`..=`30d`, supporting `ms`, `s`, `m`, `h`, `d`).
+pub fn parse_kv_ttl_ms(raw: &str) -> Result<u64, String> {
+    if raw.trim().is_empty() {
+        return Err("kv_ttl_required: opts.ttl is required".to_string());
+    }
+    parse_duration_ms_inner(raw, 1_000, 30 * 86_400_000, true)
+        .map(|(_, ms)| ms)
+        .map_err(|e| format!("kv_invalid_ttl: {e}"))
 }
 
 /// Parses and validates a step-level attempt timeout (`<N>ms`, `<N>s`, `<N>m`, `<N>h`, min 100ms, max 24h).

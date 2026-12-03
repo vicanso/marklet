@@ -9,7 +9,7 @@ use marklet_daemon::default_daemon_port;
 
 use commands::{
     cmd_approve, cmd_check, cmd_human_input, cmd_migrate_jobs, cmd_serve, cmd_sessions, cmd_test,
-    cmd_trace,
+    cmd_trace, cmd_types,
 };
 use run_cmd::cmd_run;
 
@@ -47,6 +47,11 @@ enum Commands {
     },
     /// Validate models.yaml, tools.yaml, and all workflows/*.md statically
     Check {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Generate TypeScript declarations (<workspace>/scripts/marklet-env.d.ts)
+    Types {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
@@ -117,6 +122,7 @@ async fn main() {
             json,
         } => cmd_run(workflow, input, session, workspace, no_interactive, json).await,
         Commands::Check { workspace } => cmd_check(workspace).await,
+        Commands::Types { workspace } => cmd_types(workspace),
         Commands::Test {
             workflow,
             workspace,

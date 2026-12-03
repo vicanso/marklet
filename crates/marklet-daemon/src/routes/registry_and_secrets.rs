@@ -1,6 +1,5 @@
 use std::path::Path as StdPath;
 use std::sync::Arc;
-use std::time::Instant;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -205,18 +204,50 @@ pub(super) async fn test_tool(
     } else {
         body.args
     };
-    let t0 = Instant::now();
-    let outcome = rt
+    let detailed = rt
         .registry
-        .execute(&tool_name, &args, &rt.resolver, &rt.redactor)
+        .execute_tool_detailed(&tool_name, &args, &rt.resolver, &rt.redactor, None)
         .await;
-    let ok = outcome.is_ok();
-    let output = rt.redactor.redact_str(&outcome.into_tool_content());
+    let ok = detailed.outcome.is_ok();
+    let output = rt.redactor.redact_str(&detailed.outcome.into_tool_content());
+    let logs: Vec<String> = detailed
+        .logs
+        .into_iter()
+        .map(|l| rt.redactor.redact_str(&l))
+        .collect();
     Ok(Json(json!({
         "ok": ok,
         "output": output,
-        "latency_ms": t0.elapsed().as_millis() as u64
+        "latency_ms": detailed.duration_ms,
+        "duration_ms": detailed.duration_ms,
+        "logs": logs,
+        "connection_calls": detailed.connection_calls,
+        "sources": detailed.sources,
     })))
+}
+
+pub(super) async fn generate_workspace_types(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let rt = state
+        .ensure_runtime(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    let ws_dir = StdPath::new(&rt.workspace.path);
+    let out_path = marklet_core::registry::ts_types::write_marklet_env_dts(ws_dir)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let content = marklet_core::registry::ts_types::generate_marklet_env_dts();
+    Ok(Json(json!({
+        "path": out_path.display().to_string(),
+        "content": content,
+    })))
+}
+
+pub(super) async fn get_marklet_env_dts() -> Json<Value> {
+    Json(json!({
+        "content": marklet_core::registry::ts_types::generate_marklet_env_dts(),
+    }))
 }
 
 pub(super) async fn get_models(

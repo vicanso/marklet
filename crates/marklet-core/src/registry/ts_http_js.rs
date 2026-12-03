@@ -364,11 +364,16 @@ pub const SANDBOX_FETCH_JS_PRELUDE: &str = r#"
     if (typeof global.__marklet_http_request !== "function") {
       throw new Error("sandbox HTTP bridge is not initialized");
     }
+    const opts = init && typeof init === "object" ? init : {};
+    if (opts.signal && opts.signal.aborted) {
+      throw opts.signal.reason !== undefined ? opts.signal.reason : Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+    }
     const url =
       input && typeof input === "object" && typeof input.url === "string"
         ? input.url
-        : String(input == null ? "" : input);
-    const opts = init && typeof init === "object" ? init : {};
+        : input && typeof input === "object" && typeof input.href === "string"
+          ? input.href
+          : String(input == null ? "" : input);
     const method = opts.method ? String(opts.method).toUpperCase() : "GET";
     const headers = new Headers(opts.headers || {});
     const encoded = encodeRequestBody(opts.body, headers);

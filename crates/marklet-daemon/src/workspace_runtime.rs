@@ -343,6 +343,9 @@ impl DaemonState {
 
         let registry = Arc::new(ToolRegistry::new(cfg.ws_dir.clone()));
         registry
+            .attach_store(workspace_id.to_string(), self.store.clone())
+            .await;
+        registry
             .load_local_and_seed_mcp(&cfg.ws_dir, &cfg.tools_file)
             .await;
 
@@ -452,6 +455,9 @@ impl DaemonState {
             .await;
 
         let registry = Arc::new(ToolRegistry::new(cfg.ws_dir.clone()));
+        registry
+            .attach_store(workspace_id.to_string(), self.store.clone())
+            .await;
         registry
             .reload_with_connections(
                 &cfg.ws_dir,

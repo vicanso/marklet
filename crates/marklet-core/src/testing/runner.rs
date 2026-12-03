@@ -757,6 +757,7 @@ pub async fn save_run_as_test_case(
         allow_real: Vec::new(),
         allow_real_llm: false,
         checkpoints: Vec::new(),
+        fixtures: crate::testing::TestFixtures::default(),
         mocks,
         expect: WorkflowTestExpectation {
             status: Some(detail.run.status.as_str().to_string()),

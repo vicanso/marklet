@@ -14,8 +14,20 @@ use serde_json::{json, Value};
 
 use crate::config::connections::{ConnectionAccess, ConnectionConfig, ConnectionKind};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
+use crate::engine::events::RunOrigin;
 
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionCallRecord {
+    pub connection: String,
+    pub operation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    pub duration_ms: u64,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceRecord {
@@ -89,6 +101,12 @@ pub enum SourceScope {
     Buffered(Arc<BufferedSourceRecorder>),
 }
 
+impl Default for SourceScope {
+    fn default() -> Self {
+        Self::new_root()
+    }
+}
+
 impl SourceScope {
     pub fn new_root() -> Self {
         Self::Direct(Arc::new(AtomicUsize::new(1)))
@@ -99,16 +117,34 @@ impl SourceScope {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RunTaskState {
     pub source_scope: SourceScope,
     pub run_timezone: String,
     pub run_now: String,
+    pub run_id: String,
+    pub workspace_id: String,
+    pub workflow_name: String,
+    pub origin: Option<RunOrigin>,
+    pub test_mode: bool,
 }
 
 tokio::task_local! {
     pub static ACTIVE_RUN_STATE: RunTaskState;
     pub static ACTIVE_CALL_SOURCES: Arc<Mutex<Vec<SourceRecord>>>;
+    pub static ACTIVE_CONNECTION_CALLS: Arc<Mutex<Vec<ConnectionCallRecord>>>;
+    pub static ACTIVE_STEP_EXEC_META: StepExecMeta;
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StepExecMeta {
+    pub step_id: String,
+    pub attempt: u32,
+    pub cancel_token: Option<tokio_util::sync::CancellationToken>,
+}
+
+pub fn current_step_exec_meta() -> Option<StepExecMeta> {
+    ACTIVE_STEP_EXEC_META.try_with(Clone::clone).ok()
 }
 
 pub fn current_run_time() -> Option<(String, String)> {
@@ -116,6 +152,18 @@ pub fn current_run_time() -> Option<(String, String)> {
         .try_with(|s| (s.run_timezone.clone(), s.run_now.clone()))
         .ok()
         .filter(|(tz, now)| !tz.is_empty() && !now.is_empty())
+}
+
+pub fn current_run_state() -> Option<RunTaskState> {
+    ACTIVE_RUN_STATE.try_with(Clone::clone).ok()
+}
+
+pub fn current_call_sources_handle() -> Option<Arc<Mutex<Vec<SourceRecord>>>> {
+    ACTIVE_CALL_SOURCES.try_with(Clone::clone).ok()
+}
+
+pub fn current_connection_calls_handle() -> Option<Arc<Mutex<Vec<ConnectionCallRecord>>>> {
+    ACTIVE_CONNECTION_CALLS.try_with(Clone::clone).ok()
 }
 
 pub fn is_run_state_active() -> bool {
@@ -129,40 +177,63 @@ pub fn with_buffered_source_scope<F>(
 where
     F: std::future::Future,
 {
-    let (run_timezone, run_now) = current_run_time().unwrap_or_default();
-    let state = RunTaskState {
-        source_scope: SourceScope::Buffered(buf),
-        run_timezone,
-        run_now,
-    };
+    let mut state = current_run_state().unwrap_or_default();
+    state.source_scope = SourceScope::Buffered(buf);
     ACTIVE_RUN_STATE.scope(state, Box::pin(fut))
 }
 
-pub fn emit_source(mut record: SourceRecord) -> String {
+pub fn emit_connection_call_with_handle(
+    handle: Option<&Arc<Mutex<Vec<ConnectionCallRecord>>>>,
+    record: ConnectionCallRecord,
+) {
+    if let Some(list) = handle {
+        if let Ok(mut guard) = list.lock() {
+            guard.push(record);
+        }
+        return;
+    }
+    let _ = ACTIVE_CONNECTION_CALLS.try_with(|list| {
+        if let Ok(mut guard) = list.lock() {
+            guard.push(record);
+        }
+    });
+}
+
+pub fn emit_source_with_state(
+    mut record: SourceRecord,
+    run_state: Option<&RunTaskState>,
+    call_sources: Option<&Arc<Mutex<Vec<SourceRecord>>>>,
+) -> String {
     if record.retrieved_at.trim().is_empty() {
         record.retrieved_at = jiff::Timestamp::now().to_string();
     }
-    let id = match ACTIVE_RUN_STATE.try_with(|state| match &state.source_scope {
-        SourceScope::Direct(counter) => {
-            format!("S{}", counter.fetch_add(1, Ordering::SeqCst))
-        }
-        SourceScope::Buffered(buf) => buf.record_placeholder(&mut record),
-    }) {
-        Ok(id) => id,
-        Err(_) => {
-            let fallback_seq = ACTIVE_CALL_SOURCES
-                .try_with(|list| list.lock().map(|g| g.len() + 1).unwrap_or(1))
+    let id = match run_state {
+        Some(state) => match &state.source_scope {
+            SourceScope::Direct(counter) => {
+                format!("S{}", counter.fetch_add(1, Ordering::SeqCst))
+            }
+            SourceScope::Buffered(buf) => buf.record_placeholder(&mut record),
+        },
+        None => {
+            let fallback_seq = call_sources
+                .and_then(|list| list.lock().map(|g| g.len() + 1).ok())
                 .unwrap_or(1);
             format!("S{fallback_seq}")
         }
     };
     record.id = id.clone();
-    let _ = ACTIVE_CALL_SOURCES.try_with(|list| {
-        if let Ok(mut guard) = list.lock() {
-            guard.push(record);
-        }
-    });
+    if let Some(list) = call_sources
+        && let Ok(mut guard) = list.lock()
+    {
+        guard.push(record);
+    }
     id
+}
+
+pub fn emit_source(record: SourceRecord) -> String {
+    let state = current_run_state();
+    let sources = current_call_sources_handle();
+    emit_source_with_state(record, state.as_ref(), sources.as_ref())
 }
 
 pub fn commit_buffered_sources(buf: &BufferedSourceRecorder) -> Vec<(String, String)> {

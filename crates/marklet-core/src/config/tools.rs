@@ -302,6 +302,21 @@ pub fn validate_tools_diagnostics(file: &ToolsYamlFile) -> Vec<ToolConfigDiagnos
     validate_tools_diagnostics_with_connections(file, &ConnectionsYamlFile::default())
 }
 
+pub fn validate_tools_diagnostics_with_workspace(
+    file: &ToolsYamlFile,
+    connections_file: &ConnectionsYamlFile,
+    workspace_dir: &Path,
+) -> Vec<ToolConfigDiagnostic> {
+    let mut diags = validate_tools_diagnostics_with_connections(file, connections_file);
+    for tool in &file.tools {
+        diags.extend(crate::registry::ts_modules::validate_ts_tool_imports(
+            tool,
+            workspace_dir,
+        ));
+    }
+    diags
+}
+
 pub fn validate_tools_diagnostics_with_connections(
     file: &ToolsYamlFile,
     connections_file: &ConnectionsYamlFile,
@@ -686,6 +701,22 @@ fn validate_tool_connection_diagnostics(
             }
         }
         ToolType::Bash => {}
+    }
+    if tool.tool_type != ToolType::Ts && !tool.connections.is_empty() {
+        push_err(
+            diags,
+            "INVALID_TOOL_CONFIG",
+            format!(
+                "Tool `{}` of type `{}` cannot declare `connections`; only `type: ts` supports `connections`",
+                tool.name,
+                match tool.tool_type {
+                    ToolType::Bash => "bash",
+                    ToolType::Http => "http",
+                    ToolType::Sql => "sql",
+                    ToolType::Ts => "ts",
+                }
+            ),
+        );
     }
 }
 

@@ -1,6 +1,7 @@
 mod approvals_and_stats;
 mod rows;
 mod runs_and_steps;
+pub mod tool_kv;
 #[cfg(test)]
 mod tests;
 
@@ -115,6 +116,17 @@ CREATE TABLE IF NOT EXISTS test_token_usage (
     started_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_test_tokens_ws_wf ON test_token_usage(workspace_id, workflow_name, started_at);
+
+CREATE TABLE IF NOT EXISTS tool_kv (
+    workspace_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, tool_name, key)
+);
+CREATE INDEX IF NOT EXISTS idx_tool_kv_expires ON tool_kv(expires_at);
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
