@@ -267,6 +267,9 @@ export function buildBranchOnChips(
     for (const f of fields) {
       add(`{{steps.${prev.id}.output.${f}}}`);
     }
+    if (prev.type === "tool" || prev.type === "llm") {
+      add(`{{steps.${prev.id}.meta.empty}}`);
+    }
     add(`{{steps.${prev.id}.output}}`);
   }
   for (const key of collectStateKeys(doc.steps, limit)) {
@@ -509,6 +512,13 @@ export function countStepAdvancedConfig(step: StepDefinition): number {
     if (
       (step.on && step.on.trim()) ||
       (step.cases && Object.keys(step.cases).length > 0)
+    ) {
+      count += 1;
+    }
+    if (
+      step.type === "workflow" &&
+      step.actor &&
+      (step.actor.id?.trim() || step.actor.display_name?.trim())
     ) {
       count += 1;
     }

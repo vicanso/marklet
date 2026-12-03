@@ -44,13 +44,14 @@ endif
 
 VERSION := $(shell sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
 
-.PHONY: help dev dev-isolated check test test-rust test-ui test-native build cli daemon bundle-app bundle bloat sync-version clean
+.PHONY: help dev dev-isolated example-db check test test-rust test-ui test-native build cli daemon bundle-app bundle bloat sync-version clean
 
 help:
 	@printf "Marklet Makefile (host target: %s, version: %s)\n\n" "$(TARGET)" "$(VERSION)"
 	@printf "Usage:\n"
 	@printf "  make dev             启动原生宿主热重载应用（使用隔离 dev DB: %s, 端口: %s）\n" "$(DEV_HOME)" "$(DEV_PORT)"
 	@printf "  make dev-isolated    使用临时隔离 MARKLET_HOME 启动热重载应用\n"
+	@printf "  make example-db      从 data/seed.sql 重新生成 examples/data-qa-workspace/data/orders.db\n"
 	@printf "  make check           依次运行 Rust 检查、NSH 类型检查及示例工作流静态校验\n"
 	@printf "  make test            依次运行全部 Rust 测试与隔离无头 UI 端到端测试\n"
 	@printf "  make test-rust       仅运行 Rust 工作区单元与集成测试 (cargo test)\n"
@@ -76,10 +77,15 @@ dev-isolated:
 	printf "Starting isolated Marklet dev session with MARKLET_HOME=%s\n" "$$TMP_HOME"; \
 	MARKLET_HOME="$$TMP_HOME" nsh dev $(NSH_DEV_ARGS)
 
+example-db:
+	@rm -f examples/data-qa-workspace/data/orders.db
+	sqlite3 examples/data-qa-workspace/data/orders.db < examples/data-qa-workspace/data/seed.sql
+
 check:
 	cargo check --workspace --tests $(CARGO_OFFLINE_FLAG)
 	nsh check -v
 	cargo run -p marklet-cli $(CARGO_OFFLINE_FLAG) -- check --workspace examples/starter-workspace
+	cargo run -p marklet-cli $(CARGO_OFFLINE_FLAG) -- check --workspace examples/data-qa-workspace
 	@if [ -d examples/composable-qa-workspace ]; then \
 		cargo run -p marklet-cli $(CARGO_OFFLINE_FLAG) -- check --workspace examples/composable-qa-workspace; \
 	fi

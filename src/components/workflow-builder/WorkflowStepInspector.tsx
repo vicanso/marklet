@@ -25,6 +25,7 @@ import { LlmAdvancedSection, LlmBasicSection } from "./inspector/LlmStepSection"
 import { StepModifiersSection } from "./inspector/StepModifiersSection";
 import {
   CaseMapDispatchSection,
+  SubworkflowActorSection,
   SubworkflowBasicSection,
   ToolBasicSection,
 } from "./inspector/ToolAndSubworkflowSection";
@@ -243,15 +244,21 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
             </If>
 
             <If when={props.step.type === "workflow"}>
-              <CaseMapDispatchSection
-                mode="workflow"
-                doc={props.doc}
-                step={props.step}
-                hydrateVersion={props.hydrateVersion}
-                tools={props.tools}
-                workflows={props.workflows}
-                onUpdateStep={props.onUpdateStep}
-              />
+              <View style={{ gap: 14 }}>
+                <SubworkflowActorSection
+                  step={props.step}
+                  onUpdateStep={props.onUpdateStep}
+                />
+                <CaseMapDispatchSection
+                  mode="workflow"
+                  doc={props.doc}
+                  step={props.step}
+                  hydrateVersion={props.hydrateVersion}
+                  tools={props.tools}
+                  workflows={props.workflows}
+                  onUpdateStep={props.onUpdateStep}
+                />
+              </View>
             </If>
 
             <StepModifiersSection

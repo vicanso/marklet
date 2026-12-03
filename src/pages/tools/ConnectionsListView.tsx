@@ -129,6 +129,9 @@ export function ConnectionsListView(props: {
                           <If when={conn().access === "read_write" && conn().require_approval_writes !== false}>
                             <Badge size="sm" variant="info" label={L("Approval on writes", "写入需审批")} />
                           </If>
+                          <If when={conn().kind === "sql" && Boolean(conn().adhoc?.enabled)}>
+                            <Badge size="sm" variant="accent" label={L("Ad-hoc SQL", "临时 SQL")} />
+                          </If>
                         </View>
                         <If when={Boolean(connectionSummary(conn()))}>
                           <Text style={{ fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>

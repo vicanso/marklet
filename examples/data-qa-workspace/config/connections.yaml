@@ -1,0 +1,33 @@
+connections:
+  - name: orders
+    kind: sql
+    driver: sqlite
+    url: "./data/orders.db"
+    access: read
+    max_rows: 100
+    statement_timeout_ms: 5000
+    description: "E-commerce orders, refunds, and customer tier SQLite database"
+    adhoc:
+      enabled: true
+      tables:
+        orders:
+          description: "Customer order records (excludes internal fraud notes)"
+          columns:
+            - order_id
+            - customer_name
+            - status
+            - total_cents
+            - channel
+            - created_at
+        refunds:
+          description: "After-sale refund cases linked by order_id"
+          columns:
+            - refund_id
+            - order_id
+            - reason
+            - amount_cents
+            - status
+            - requested_at
+        customers_summary:
+          description: "Customer loyalty tier summary"
+          columns: "*"

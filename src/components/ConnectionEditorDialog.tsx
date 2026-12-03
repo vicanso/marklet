@@ -1,11 +1,13 @@
 import { effect, Scroll, signal, Text, View } from "nsh";
 import { L } from "../lib/i18n";
-import { testWorkspaceConnection, upsertConnection } from "../store/appStore";
+import { introspectWorkspaceConnection, testWorkspaceConnection, upsertConnection } from "../store/appStore";
 import type {
   ConnectionAccess,
   ConnectionConfig,
   ConnectionKind,
   ConnectionTestResult,
+  IntrospectedTable,
+  SqlAdhocConfig,
   SqlDriver,
 } from "../store/types";
 import {
@@ -24,6 +26,7 @@ import {
 import { ConnectionAdvancedFields } from "./tool-editor/ConnectionAdvancedFields";
 import { ConnectionKindSpecificFields } from "./tool-editor/ConnectionBasicFields";
 import {
+  cloneSqlAdhocConfig,
   countConnectionAdvancedConfig,
   DEFAULT_CONN_TIMEOUT_MS,
   DEFAULT_FILES_MAX_BYTES,
@@ -60,6 +63,11 @@ export function ConnectionEditorDialog(props: {
   const includeText = signal("");
 
   const savedOriginalName = signal<string | undefined>(undefined);
+  const adhoc = signal<SqlAdhocConfig>({ enabled: false, tables: {} });
+  const introspectedTables = signal<IntrospectedTable[]>([]);
+  const introspectDialect = signal<string | null>(null);
+  const introspecting = signal(false);
+  const introspectError = signal<string | null>(null);
   const errorMsg = signal<string | null>(null);
   const saving = signal(false);
   const testing = signal(false);
@@ -70,6 +78,9 @@ export function ConnectionEditorDialog(props: {
     const init = props.initial;
     errorMsg.set(null);
     testResult.set(null);
+    introspectedTables.set([]);
+    introspectDialect.set(null);
+    introspectError.set(null);
     if (init) {
       savedOriginalName.set(init.name);
       kind.set(init.kind);
@@ -89,6 +100,7 @@ export function ConnectionEditorDialog(props: {
       headersText.set(formatConnectionHeaders(init.headers));
       allowedMethodsText.set((init.allowed_methods ?? []).join(", "));
       includeText.set((init.include ?? []).join("\n"));
+      adhoc.set(cloneSqlAdhocConfig(init.adhoc));
     } else {
       savedOriginalName.set(undefined);
       kind.set("http");
@@ -108,6 +120,7 @@ export function ConnectionEditorDialog(props: {
       headersText.set("");
       allowedMethodsText.set("");
       includeText.set("");
+      adhoc.set({ enabled: false, tables: {} });
     }
   });
 
@@ -130,6 +143,7 @@ export function ConnectionEditorDialog(props: {
       headersText: headersText(),
       allowedMethodsText: allowedMethodsText(),
       includeText: includeText(),
+      adhoc: kind() === "sql" ? adhoc() : undefined,
     });
 
   const handleSave = async () => {
@@ -175,6 +189,77 @@ export function ConnectionEditorDialog(props: {
       });
     } finally {
       testing.set(false);
+    }
+  };
+
+  const handleIntrospect = async () => {
+    if (introspecting() || saving() || testing()) return;
+    errorMsg.set(null);
+    introspectError.set(null);
+    const trimmedName = name().trim();
+    const trimmedUrl = sqlUrl().trim();
+    if (!trimmedName || !/^[a-z][a-z0-9_]{0,47}$/.test(trimmedName)) {
+      introspectError.set(
+        L(
+          "Enter a valid connection name before fetching schema.",
+          "拉取库表结构前请先输入有效的连接名称。",
+        ),
+      );
+      return;
+    }
+    if (!trimmedUrl) {
+      introspectError.set(
+        L(
+          "Enter a Database URL / Path before fetching schema.",
+          "拉取库表结构前请先填写数据库地址或路径。",
+        ),
+      );
+      return;
+    }
+    introspecting.set(true);
+    try {
+      const init = props.initial;
+      const needsUpsert =
+        !savedOriginalName() ||
+        savedOriginalName() !== trimmedName ||
+        init?.kind !== "sql" ||
+        (init?.driver ?? "sqlite") !== sqlDriver() ||
+        (init?.url ?? "") !== trimmedUrl;
+      if (needsUpsert) {
+        const { payload, error } = validateConnectionDraft({
+          kind: "sql",
+          name: trimmedName,
+          description: description(),
+          access: access(),
+          requireApprovalWrites: requireApprovalWrites(),
+          baseUrl: "",
+          sqlDriver: sqlDriver(),
+          sqlUrl: trimmedUrl,
+          filesRoot: "",
+          timeoutMs: timeoutMs(),
+          statementTimeoutMs: statementTimeoutMs(),
+          maxRows: maxRows(),
+          maxResponseBytes: maxResponseBytes(),
+          maxFileBytes: maxFileBytes(),
+          headersText: "",
+          allowedMethodsText: "",
+          includeText: "",
+          adhoc: init?.adhoc ?? undefined,
+        });
+        if (!payload) {
+          introspectError.set(error ?? L("Fix SQL connection fields before introspecting.", "请先修正 SQL 连接字段。"));
+          return;
+        }
+        await upsertConnection(payload, savedOriginalName());
+        savedOriginalName.set(payload.name);
+      }
+      const res = await introspectWorkspaceConnection(trimmedName);
+      introspectedTables.set(res.tables ?? []);
+      introspectDialect.set(res.dialect ?? null);
+    } catch (err) {
+      introspectError.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      introspecting.set(false);
     }
   };
 
@@ -278,16 +363,24 @@ export function ConnectionEditorDialog(props: {
 
             <ConnectionKindSpecificFields
               kind={kind()}
+              access={access()}
               baseUrl={baseUrl()}
               sqlDriver={sqlDriver()}
               sqlUrl={sqlUrl()}
               filesRoot={filesRoot()}
               requireApprovalWrites={requireApprovalWrites()}
+              adhoc={adhoc()}
+              introspectedTables={introspectedTables()}
+              introspectDialect={introspectDialect()}
+              introspecting={introspecting()}
+              introspectError={introspectError()}
               onBaseUrlChange={(v) => baseUrl.set(v)}
               onSqlDriverChange={(v) => sqlDriver.set(v)}
               onSqlUrlChange={(v) => sqlUrl.set(v)}
               onFilesRootChange={(v) => filesRoot.set(v)}
               onRequireApprovalWritesChange={(v) => requireApprovalWrites.set(v)}
+              onAdhocChange={(next) => adhoc.set(next)}
+              onIntrospect={handleIntrospect}
             />
 
             {/* Advanced Tier */}

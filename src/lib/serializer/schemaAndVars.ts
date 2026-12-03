@@ -30,6 +30,7 @@ export interface EditableWorkflowDoc {
   schedule: WorkflowScheduleModel | null;
   token_budget: WorkflowTokenBudget | null;
   triggers?: TriggerConfig[];
+  allowed_actors?: string[];
   input_schema: Record<string, unknown> | null;
   output_schema?: Record<string, unknown> | null;
   steps: StepDefinition[];

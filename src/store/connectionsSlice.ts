@@ -4,10 +4,12 @@ import { refreshTools } from "./registrySlice";
 import { refreshHealth } from "./schedulesAndSystemSlice";
 import { apiJson, getActiveWorkspaceId, storeSignals } from "./state";
 import type {
+  ActorsOverviewResponse,
   ConnectionConfig,
   ConnectionsOverviewResponse,
   ConnectionTestResult,
   GeneratedTypesResult,
+  SqlIntrospectResponse,
   WeekStart,
   WorkspaceTimeConfig,
 } from "./types";
@@ -105,6 +107,77 @@ export async function testWorkspaceConnection(
     ...res,
     latency_ms: res.latency_ms ?? Math.max(0, Date.now() - startedAt),
   };
+}
+
+export async function introspectWorkspaceConnection(
+  connectionName: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<SqlIntrospectResponse> {
+  return apiJson<SqlIntrospectResponse>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/connections/${encodeURIComponent(connectionName)}/introspect`,
+  );
+}
+
+function applyActorsOverview(res: ActorsOverviewResponse) {
+  storeSignals.actorGroups.set(res.groups ?? {});
+  storeSignals.actorsYamlDraft.set(res.raw_yaml ?? "");
+  storeSignals.actorDiagnostics.set(res.diagnostics ?? []);
+}
+
+export async function refreshActors(
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<ActorsOverviewResponse> {
+  const res = await apiJson<ActorsOverviewResponse>(
+    "GET",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/actors`,
+  );
+  applyActorsOverview(res);
+  return res;
+}
+
+export async function saveActorsGroups(
+  groups: Record<string, string[]>,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<ActorsOverviewResponse> {
+  const res = await apiJson<ActorsOverviewResponse>(
+    "PUT",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/actors`,
+    { groups },
+  );
+  applyActorsOverview(res);
+  await Promise.all([
+    refreshWorkflows(workspaceId),
+    refreshActiveWorkflowDiagnostics(workspaceId),
+    refreshHealth(),
+  ]);
+  pushToast({
+    title: L("Saved actor groups", "已保存执行主体分组"),
+    tone: "success",
+  });
+  return res;
+}
+
+export async function saveActorsYaml(
+  rawYaml: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<ActorsOverviewResponse> {
+  const res = await apiJson<ActorsOverviewResponse>(
+    "PUT",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/actors`,
+    { raw_yaml: rawYaml },
+  );
+  applyActorsOverview(res);
+  await Promise.all([
+    refreshWorkflows(workspaceId),
+    refreshActiveWorkflowDiagnostics(workspaceId),
+    refreshHealth(),
+  ]);
+  pushToast({
+    title: L("Saved actors.yaml", "已保存 actors.yaml"),
+    tone: "success",
+  });
+  return res;
 }
 
 export async function refreshWorkspaceConfig(workspaceId: string = getActiveWorkspaceId()) {

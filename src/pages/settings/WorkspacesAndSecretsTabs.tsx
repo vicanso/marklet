@@ -28,6 +28,7 @@ import {
   SettingsGroup,
   SettingsItem,
 } from "../../ui";
+import { ActorGroupsCard } from "./ActorGroupsCard";
 
 const COMMON_TIMEZONES = [
   "UTC",
@@ -230,6 +231,8 @@ export function WorkspacesSettingsTab() {
           </View>
         </SettingsItem>
       </SettingsGroup>
+
+      <ActorGroupsCard />
 
       <SettingsGroup title={L("Add workspace", "添加工作区")}>
         <SettingsItem first>

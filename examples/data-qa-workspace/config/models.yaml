@@ -1,0 +1,12 @@
+models:
+  mock-smart:
+    provider: mock
+    model_id: "mock-smart"
+    structured_output: json_schema
+
+  gpt-4o-mini:
+    provider: openai_compatible
+    base_url: "https://api.openai.com/v1"
+    api_key: "${OPENAI_API_KEY}"
+    model_id: "gpt-4o-mini"
+    structured_output: auto

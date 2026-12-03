@@ -41,6 +41,37 @@ export interface DaemonHealth {
   mcp_total: number;
 }
 
+export type ActorKind = "user" | "system";
+
+export interface Actor {
+  kind: ActorKind | string;
+  id: string;
+  display_name?: string | null;
+  groups?: string[];
+}
+
+export interface ActorMappingConfig {
+  id: string;
+  display_name?: string | null;
+}
+
+export interface ActorsConfigDiagnostic {
+  severity: DiagnosticSeverity;
+  code: string;
+  message: string;
+  group?: string | null;
+}
+
+export interface ActorsConfig {
+  groups: Record<string, string[]>;
+}
+
+export interface ActorsOverviewResponse {
+  groups: Record<string, string[]>;
+  raw_yaml: string;
+  diagnostics: ActorsConfigDiagnostic[];
+}
+
 export interface ToolCallTrace {
   call_id: string;
   tool_name: string;
@@ -52,6 +83,11 @@ export interface ToolCallTrace {
   latency_ms: number;
   require_approval: boolean;
   child_trace_id?: string | null;
+  sources?: SourceRecord[];
+  executed_sql?: string | null;
+  limit_applied?: boolean | null;
+  row_count?: number | null;
+  result_preview?: unknown;
 }
 
 export interface BranchDecision {
@@ -127,6 +163,7 @@ export interface RunRecord {
   workflow_name: string;
   source: string;
   origin?: RunOrigin | null;
+  actor?: Actor | null;
   parent_trace_id?: string | null;
   status: RunStatus;
   input_json: unknown;
@@ -258,6 +295,7 @@ export interface StepDefinition {
   type: "tool" | "llm" | "branch" | "workflow" | "input" | "end";
   tool?: string | null;
   workflow?: string | null;
+  actor?: ActorMappingConfig | null;
   foreach?: string | null;
   item_var?: string | null;
   concurrency?: number | null;
@@ -297,6 +335,7 @@ export interface TriggerConfig {
   events?: string[];
   debounce?: string | null;
   input?: Record<string, unknown>;
+  actor?: ActorMappingConfig | null;
 }
 
 export interface ParsedWorkflow {
@@ -313,6 +352,7 @@ export interface ParsedWorkflow {
   schedule?: WorkflowSchedule | null;
   token_budget?: WorkflowTokenBudget | null;
   triggers?: TriggerConfig[];
+  allowed_actors?: string[];
   input_schema?: unknown;
   output_schema?: unknown;
   steps: StepDefinition[];
@@ -421,6 +461,44 @@ export interface ToolConfig {
   source_file?: string | null;
 }
 
+export type AdhocColumnEntry =
+  | string
+  | {
+      name: string;
+      description?: string | null;
+    };
+
+export type AdhocColumnsConfig = "*" | AdhocColumnEntry[];
+
+export interface AdhocTableConfig {
+  description?: string | null;
+  columns?: AdhocColumnsConfig | null;
+}
+
+export interface SqlAdhocConfig {
+  enabled: boolean;
+  tables?: Record<string, AdhocTableConfig>;
+}
+
+export interface IntrospectedColumn {
+  name: string;
+  type: string;
+  description?: string | null;
+  missing?: boolean;
+}
+
+export interface IntrospectedTable {
+  name: string;
+  description?: string | null;
+  columns: IntrospectedColumn[];
+}
+
+export interface SqlIntrospectResponse {
+  connection?: string;
+  dialect: string;
+  tables: IntrospectedTable[];
+}
+
 export interface ConnectionConfig {
   name: string;
   kind: ConnectionKind;
@@ -437,6 +515,7 @@ export interface ConnectionConfig {
   url?: string | null;
   max_rows?: number | null;
   statement_timeout_ms?: number | null;
+  adhoc?: SqlAdhocConfig | null;
   root?: string | null;
   include?: string[];
   max_file_bytes?: number | null;

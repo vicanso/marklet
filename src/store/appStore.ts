@@ -14,6 +14,7 @@ import {
 import { pushToast } from "../ui";
 import {
   fetchMarkletEnvDts,
+  refreshActors,
   refreshConnections,
   refreshWorkspaceConfig,
 } from "./connectionsSlice";
@@ -60,6 +61,9 @@ export {
   closeRunDetail,
   closeWorkflowEditor,
   getActiveWorkspaceId,
+  getActorDiagnostics,
+  getActorGroups,
+  getActorsYamlDraft,
   getBootError,
   getConnectionDiagnostics,
   getConnectionFiles,
@@ -126,6 +130,7 @@ export {
   isTestsRunning,
   isWindowVisible,
   isWorkflowEditorOpen,
+  setActorsYamlDraft,
   setCommandPaletteOpen,
   setConnectionsYamlDraft,
   setGroupBySession,
@@ -142,8 +147,12 @@ export {
   deleteConnection,
   fetchMarkletEnvDts,
   generateWorkspaceTypes,
+  introspectWorkspaceConnection,
+  refreshActors,
   refreshConnections,
   refreshWorkspaceConfig,
+  saveActorsGroups,
+  saveActorsYaml,
   saveConnectionsYaml,
   saveWorkspaceConfig,
   testWorkspaceConnection,
@@ -252,6 +261,7 @@ async function loadWorkspaceResources(workspaceId: string) {
     refreshWorkspaceTests(workspaceId),
     refreshTools(workspaceId),
     refreshConnections(workspaceId).catch(() => {}),
+    refreshActors(workspaceId).catch(() => {}),
     refreshWorkspaceConfig(workspaceId).catch(() => {}),
     refreshModels(workspaceId),
     refreshSecrets(workspaceId),
@@ -385,6 +395,7 @@ export async function bootstrapApp() {
     storeSignals.booted.set(true);
     void Promise.allSettled([
       refreshConnections(resolvedWs),
+      refreshActors(resolvedWs),
       refreshWorkspaceConfig(resolvedWs),
       fetchMarkletEnvDts(),
       refreshWorkspaceTests(resolvedWs),

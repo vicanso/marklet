@@ -1,0 +1,10 @@
+groups:
+  support_team:
+    - "user:alice"
+    - "user:bob"
+  data_team:
+    - "user:charlie"
+    - "user:alice"
+  ops_webhooks:
+    - "webhook:zendesk"
+    - "webhook:shopify"

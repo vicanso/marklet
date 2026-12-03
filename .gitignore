@@ -1,4 +1,7 @@
 .nsh/
 target/
-examples/
+examples/*
+!examples/starter-workspace/
+!examples/data-qa-workspace/
+examples/data-qa-workspace/data/*.db
 

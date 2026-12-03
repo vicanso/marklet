@@ -744,3 +744,5 @@ export function CaseMapDispatchSection(props: CaseMapDispatchSectionProps) {
     </View>
   );
 }
+
+export { SubworkflowActorSection } from "./SubworkflowActorSection";

@@ -1,20 +1,35 @@
 import { Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import type { ConnectionKind, SqlDriver } from "../../store/types";
-import { alpha, cardEdge, colors, corner, Field, Input, Segmented, Switch } from "../../ui";
+import type {
+  ConnectionAccess,
+  ConnectionKind,
+  IntrospectedTable,
+  SqlAdhocConfig,
+  SqlDriver,
+} from "../../store/types";
+import { alpha, cardEdge, colors, corner, Field, Input, Segmented, Switch, tints } from "../../ui";
+import { SqlAdhocSchemaBrowser } from "./SqlAdhocSchemaBrowser";
 
 export function ConnectionKindSpecificFields(props: {
   kind: ConnectionKind;
+  access: ConnectionAccess;
   baseUrl: string;
   sqlDriver: SqlDriver;
   sqlUrl: string;
   filesRoot: string;
   requireApprovalWrites: boolean;
+  adhoc: SqlAdhocConfig;
+  introspectedTables: IntrospectedTable[];
+  introspectDialect: string | null;
+  introspecting: boolean;
+  introspectError: string | null;
   onBaseUrlChange: (v: string) => void;
   onSqlDriverChange: (v: SqlDriver) => void;
   onSqlUrlChange: (v: string) => void;
   onFilesRootChange: (v: string) => void;
   onRequireApprovalWritesChange: (v: boolean) => void;
+  onAdhocChange: (next: SqlAdhocConfig) => void;
+  onIntrospect: () => void;
 }) {
   return (
     <View style={{ gap: 12 }}>
@@ -65,6 +80,62 @@ export function ConnectionKindSpecificFields(props: {
               onChange={props.onSqlUrlChange}
             />
           </Field>
+
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: 12,
+              borderRadius: corner.field,
+              borderCurve: "continuous",
+              borderWidth: 1,
+              borderColor: props.adhoc.enabled ? alpha(colors.accent, 0.4) : cardEdge(),
+              backgroundColor: props.adhoc.enabled ? tints.accent : alpha(colors.text, 0.025),
+            }}
+          >
+            <View style={{ flex: 1, paddingRight: 12, gap: 3 }}>
+              <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
+                {L("Allow ad-hoc SQL", "允许临时 SQL")}
+              </Text>
+              <Text style={{ fontSize: 12, color: colors.muted }}>
+                {L(
+                  "Exposes .describe and .query on whitelisted tables/columns (Read-only only). Calling workflows must set allowed_actors.",
+                  "仅限只读连接：向 LLM 开放 .describe 与 .query 查询白名单库表；调用工作流必须配置 allowed_actors。",
+                )}
+              </Text>
+              <If when={props.adhoc.enabled && props.access !== "read"}>
+                <Text testID="conn-adhoc-readonly-warning" style={{ fontSize: 12, color: colors.danger }}>
+                  {L(
+                    "Access Mode must be Read-only before saving Ad-hoc SQL.",
+                    "保存临时 SQL 前，必须将上方的访问权限设为「只读」。",
+                  )}
+                </Text>
+              </If>
+            </View>
+            <Switch
+              testID="conn-adhoc-enabled-switch"
+              checked={props.adhoc.enabled}
+              onChange={(checked) =>
+                props.onAdhocChange({
+                  enabled: checked,
+                  tables: props.adhoc.tables ?? {},
+                })
+              }
+            />
+          </View>
+
+          <If when={props.adhoc.enabled}>
+            <SqlAdhocSchemaBrowser
+              adhoc={props.adhoc}
+              introspectedTables={props.introspectedTables}
+              dialect={props.introspectDialect}
+              introspecting={props.introspecting}
+              introspectError={props.introspectError}
+              onIntrospect={props.onIntrospect}
+              onChange={props.onAdhocChange}
+            />
+          </If>
         </View>
       </If>
 

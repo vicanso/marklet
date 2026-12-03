@@ -32,6 +32,7 @@ import {
 import { getPendingHumanInputs } from "../store/appStore";
 import { ApprovalCard } from "./ApprovalCard";
 import { HumanInputCard } from "./HumanInputCard";
+import { parseSqlRejectedError, RunActorBadge, SqlRejectedCallout } from "./SqlExecutionCard";
 import { StepTimeline } from "./StepTimeline";
 
 export { runStatusBadgeVariant, runStatusIndicator, runStatusLabel };
@@ -289,6 +290,7 @@ export function RunExecutionView(props: RunExecutionViewProps) {
                 label={runStatusLabel(props.detail.run.status)}
                 variant={runStatusBadgeVariant(props.detail.run.status)}
               />
+              <RunActorBadge actor={props.detail.run.actor} />
             </View>
 
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -368,6 +370,23 @@ export function RunExecutionView(props: RunExecutionViewProps) {
             {(apr) => <ResolvedApprovalSummary approval={apr()} />}
           </Each>
         </View>
+      </If>
+
+      {/* SQL policy violation callout at run level only if no step/tool call already displays it */}
+      <If
+        when={
+          Boolean(parseSqlRejectedError(props.detail.run.error)) &&
+          !props.detail.steps.some(
+            (s) =>
+              Boolean(parseSqlRejectedError(s.error)) ||
+              s.tool_calls.some((tc) => Boolean(parseSqlRejectedError(tc.output_summary))),
+          )
+        }
+      >
+        <SqlRejectedCallout
+          rejected={parseSqlRejectedError(props.detail.run.error)!}
+          testID="run-sql-rejected-callout"
+        />
       </If>
 
       {/* Final Output ABOVE Steps when completed or output/error/stream is present (never while waiting_approval) */}

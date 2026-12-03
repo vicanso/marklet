@@ -303,6 +303,7 @@ export function WorkflowTriggersSection(props: WorkflowTriggersSectionProps) {
                                     : ["create", "modify"],
                                 debounce: trig().debounce || "1s",
                                 secret: undefined,
+                                actor: undefined,
                               });
                             }
                           }}
@@ -347,6 +348,52 @@ export function WorkflowTriggersSection(props: WorkflowTriggersSectionProps) {
                             onChange={(val) => updateTriggerAt(idx(), { secret: val })}
                           />
                         </Field>
+                        <View style={{ flexDirection: "row", gap: 10 }}>
+                          <View style={{ flex: 1, minWidth: 0 }}>
+                            <Field label={L("Mapped Actor ID", "映射执行主体 ID")}>
+                              <Input
+                                testID={`wf-trigger-actor-id-${idx()}`}
+                                value={trig().actor?.id ?? ""}
+                                placeholder="webhook:shopify"
+                                onChange={(val) => {
+                                  const prev = trig().actor;
+                                  const nextDn = prev?.display_name ?? "";
+                                  updateTriggerAt(idx(), {
+                                    actor:
+                                      val.trim() || nextDn.trim()
+                                        ? {
+                                            id: val,
+                                            ...(nextDn ? { display_name: nextDn } : {}),
+                                          }
+                                        : undefined,
+                                  });
+                                }}
+                              />
+                            </Field>
+                          </View>
+                          <View style={{ flex: 1, minWidth: 0 }}>
+                            <Field label={L("Actor display name", "主体显示名称")}>
+                              <Input
+                                testID={`wf-trigger-actor-dn-${idx()}`}
+                                value={trig().actor?.display_name ?? ""}
+                                placeholder={L("Shopify Bot", "外部系统机器人")}
+                                onChange={(val) => {
+                                  const prev = trig().actor;
+                                  const nextId = prev?.id ?? "";
+                                  updateTriggerAt(idx(), {
+                                    actor:
+                                      nextId.trim() || val.trim()
+                                        ? {
+                                            id: nextId,
+                                            ...(val ? { display_name: val } : {}),
+                                          }
+                                        : undefined,
+                                  });
+                                }}
+                              />
+                            </Field>
+                          </View>
+                        </View>
                         <View
                           style={{
                             flexDirection: "row",

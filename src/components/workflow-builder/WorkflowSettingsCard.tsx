@@ -27,6 +27,7 @@ import {
   formatTokenBudgetLabel,
   type SelectOption,
 } from "./helpers";
+import { WorkflowAllowedActorsField } from "./WorkflowAllowedActorsField";
 import { WorkflowBudgetAndContractSection } from "./WorkflowBudgetAndContractSection";
 import { WorkflowTriggersSection } from "./WorkflowTriggersSection";
 
@@ -86,6 +87,8 @@ export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
                 </Field>
               </View>
             </View>
+
+            <WorkflowAllowedActorsField doc={props.doc} onUpdateDoc={props.onUpdateDoc} />
 
             <AdvancedSection
               testID="wf-settings-advanced"
@@ -186,6 +189,16 @@ export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
             {L("Workflow settings & schedule", "工作流配置与定时调度")}
           </Text>
           <Badge size="sm" variant="neutral" label={props.doc.model || L("default", "默认模型")} />
+          <If when={(props.doc.allowed_actors?.length ?? 0) > 0}>
+            <Badge
+              size="sm"
+              variant="info"
+              label={L(
+                `${props.doc.allowed_actors!.length} actor(s)`,
+                `${props.doc.allowed_actors!.length} 个允许主体`,
+              )}
+            />
+          </If>
           <If when={Boolean(props.doc.schedule?.enabled)}>
             <Badge size="sm" variant="info" label={formatScheduleBadgeLabel(props.doc.schedule!)} />
           </If>

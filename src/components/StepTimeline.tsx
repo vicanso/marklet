@@ -15,6 +15,12 @@ import {
   type IndicatorStatus,
   mono,
 } from "../ui";
+import {
+  isSqlToolTrace,
+  parseSqlRejectedError,
+  SqlExecutionCard,
+  SqlRejectedCallout,
+} from "./SqlExecutionCard";
 
 function stepIndicatorStatus(status: string): IndicatorStatus {
   switch (status) {
@@ -48,20 +54,24 @@ export interface StepTimelineProps {
   compact?: boolean;
 }
 
-/** Flat collapsible execution timeline; the last step starts expanded. */
+function stepHasSqlOrError(step: StepExecutionRecord): boolean {
+  return Boolean(step.error?.trim()) || step.tool_calls.some(isSqlToolTrace);
+}
+
+/** Flat collapsible execution timeline; the last step and SQL/errored steps start expanded. */
 export function StepTimeline(props: StepTimelineProps) {
   const toggled = signal<Record<string, boolean>>({});
   const reasoningOpen = signal<Record<string, boolean>>({});
 
-  const isExpanded = (stepId: string, index: number) => {
-    const manual = toggled()[stepId];
+  const isExpanded = (step: StepExecutionRecord, index: number) => {
+    const manual = toggled()[step.step_id];
     if (manual !== undefined) return manual;
-    return index === props.steps.length - 1;
+    return index === props.steps.length - 1 || stepHasSqlOrError(step);
   };
 
-  const toggle = (stepId: string, index: number) => {
-    const next = !isExpanded(stepId, index);
-    toggled.update((prev) => ({ ...prev, [stepId]: next }));
+  const toggle = (step: StepExecutionRecord, index: number) => {
+    const next = !isExpanded(step, index);
+    toggled.update((prev) => ({ ...prev, [step.step_id]: next }));
   };
 
   const isReasoningExpanded = (stepKey: string) => Boolean(reasoningOpen()[stepKey]);
@@ -73,7 +83,7 @@ export function StepTimeline(props: StepTimelineProps) {
     <View style={{ gap: 2 }}>
       <Each of={props.steps} key={(s) => `${s.step_index}:${s.step_id}`}>
         {(step, idx) => {
-          const open = () => isExpanded(step().step_id, idx());
+          const open = () => isExpanded(step(), idx());
           return (
             <View>
               <View
@@ -81,7 +91,7 @@ export function StepTimeline(props: StepTimelineProps) {
                 testID={`step-row-${step().step_id}`}
                 accessibilityLabel={L(`Step ${step().step_id}`, `步骤 ${step().step_id}`)}
                 accessibilityState={{ expanded: open() }}
-                onPress={() => toggle(step().step_id, idx())}
+                onPress={() => toggle(step(), idx())}
                 hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
                 style={{
                   minHeight: props.compact ? 32 : 36,
@@ -158,24 +168,31 @@ export function StepTimeline(props: StepTimelineProps) {
 
                   <Each of={step().tool_calls} key={(tc) => tc.call_id}>
                     {(tc) => (
-                      <View style={{ gap: 6 }}>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                          <Text style={{ fontFamily: mono, fontSize: 13, fontWeight: "500", color: colors.text }}>
-                            {tc().tool_name}
-                          </Text>
-                          <If when={tc().require_approval}>
-                            <Badge size="sm" variant="warn" label={L("approval", "需审批")} />
-                          </If>
-                          <View style={{ flex: 1 }} />
-                          <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                            {formatDuration(tc().latency_ms)}
-                          </Text>
-                        </View>
-                        <CodeBlock text={prettyJson(tc().arguments)} />
-                        <If when={Boolean(tc().output_summary)}>
-                          <CodeBlock text={tc().output_summary} />
-                        </If>
-                      </View>
+                      <If
+                        when={isSqlToolTrace(tc())}
+                        else={
+                          <View style={{ gap: 6 }}>
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                              <Text style={{ fontFamily: mono, fontSize: 13, fontWeight: "500", color: colors.text }}>
+                                {tc().tool_name}
+                              </Text>
+                              <If when={tc().require_approval}>
+                                <Badge size="sm" variant="warn" label={L("approval", "需审批")} />
+                              </If>
+                              <View style={{ flex: 1 }} />
+                              <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                                {formatDuration(tc().latency_ms)}
+                              </Text>
+                            </View>
+                            <CodeBlock text={prettyJson(tc().arguments)} />
+                            <If when={Boolean(tc().output_summary)}>
+                              <CodeBlock text={tc().output_summary} />
+                            </If>
+                          </View>
+                        }
+                      >
+                        <SqlExecutionCard call={tc()} />
+                      </If>
                     )}
                   </Each>
 
@@ -274,8 +291,24 @@ export function StepTimeline(props: StepTimelineProps) {
                     </View>
                   </If>
 
-                  <If when={Boolean(step().error)}>
-                    <Text style={{ fontSize: 13, color: colors.danger }}>{step().error!}</Text>
+                  <If
+                    when={
+                      Boolean(step().error) &&
+                      !(
+                        Boolean(parseSqlRejectedError(step().error)) &&
+                        step().tool_calls.some((tc) => Boolean(parseSqlRejectedError(tc.output_summary)))
+                      )
+                    }
+                  >
+                    <If
+                      when={Boolean(parseSqlRejectedError(step().error))}
+                      else={<Text style={{ fontSize: 13, color: colors.danger }}>{step().error!}</Text>}
+                    >
+                      <SqlRejectedCallout
+                        rejected={parseSqlRejectedError(step().error)!}
+                        testID={`step-sql-rejected-${step().step_id}`}
+                      />
+                    </If>
                   </If>
                 </View>
               </If>

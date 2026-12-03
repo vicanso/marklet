@@ -1,6 +1,7 @@
 import { Clipboard, List, Scroll, signal, Text, View } from "nsh";
 import { OnboardingBanner } from "../components/OnboardingBanner";
 import { computeEffectiveRunMetrics, RunExecutionView } from "../components/RunExecutionView";
+import { RunActorBadge } from "../components/SqlExecutionCard";
 import { L } from "../lib/i18n";
 import { getOnboardingDismissed, getUiDensity } from "../lib/preferences";
 import {
@@ -496,6 +497,7 @@ export function SessionsPage() {
                             : localizeOriginKind(detail()!.run.source, detail()!.run.origin)
                         }
                       />
+                      <RunActorBadge actor={detail()!.run.actor} testID="session-run-actor-badge" />
                       <Text style={{ fontFamily: mono, fontSize: 12.5, color: colors.faint }}>
                         {detail()!.run.trace_id}
                       </Text>

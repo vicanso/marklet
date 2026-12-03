@@ -1,5 +1,11 @@
 import { expect, open, test } from "nsh/test";
 import { computeEffectiveRunMetrics } from "./src/components/RunExecutionView";
+import { isSqlToolTrace, parseSqlRejectedError } from "./src/components/SqlExecutionCard";
+import {
+  cloneSqlAdhocConfig,
+  mergeIntrospectedAndAdhocTables,
+  validateConnectionDraft,
+} from "./src/components/tool-editor/connectionHelpers";
 import {
   rowsFromSchema,
   rowsToSchema,
@@ -14,6 +20,7 @@ import {
 } from "./src/components/WorkflowVisualBuilder";
 import {
   applyBranchThen,
+  buildBranchOnChips,
   countStepAdvancedConfig,
   inferClientToolParameters,
   resolveBranchCaseTail,
@@ -34,7 +41,7 @@ import {
   parsedToEditableDoc,
   serializeWorkflowMarkdown,
 } from "./src/lib/workflowSerializer";
-import type { ParsedWorkflow, RunDetail, UnifiedToolInfo } from "./src/store/types";
+import type { ParsedWorkflow, RunDetail, ToolCallTrace, UnifiedToolInfo } from "./src/store/types";
 
 test(
   "boots starter workspace and navigates across studio sections",
@@ -2489,6 +2496,373 @@ test(
   },
   45_000,
 );
+
+test("Phase 6B serializer, connectionHelpers, SQL trace parser, and step helpers round-trip cleanly", () => {
+  // 1. Round-trip allowed_actors, webhook triggers[].actor, and workflow step actor
+  const parsed: ParsedWorkflow = {
+    name: "refund_qa",
+    description: "Ad-hoc SQL QA",
+    model: "mock-smart",
+    max_tool_steps: 4,
+    max_workflow_steps: 3,
+    allowed_actors: ["group:support_team", "system:schedule"],
+    triggers: [
+      {
+        id: "zendesk_hook",
+        type: "webhook",
+        enabled: true,
+        secret: "env:HOOK_SECRET",
+        actor: { id: "webhook:zendesk", display_name: "Zendesk Bot" },
+      },
+    ],
+    steps: [
+      {
+        id: "fetch_orders",
+        type: "tool",
+        tool: "orders.query",
+        args: { sql: "SELECT order_id FROM orders" },
+      },
+      {
+        id: "escalate",
+        type: "workflow",
+        workflow: "notify_team",
+        actor: { id: "user:bob", display_name: "Bob Escalation" },
+      },
+    ],
+  };
+  const doc = parsedToEditableDoc(parsed, "# Body");
+  const md = serializeWorkflowMarkdown(doc);
+  expect(md).toContain("allowed_actors:");
+  expect(md).toContain('"group:support_team"');
+  expect(md).toContain('"system:schedule"');
+  expect(md).toContain('id: "webhook:zendesk"');
+  expect(md).toContain("display_name: Zendesk Bot");
+  expect(md).toContain('id: "user:bob"');
+  expect(md).toContain("display_name: Bob Escalation");
+  // Ensure tool steps never accidentally emit actor:
+  const toolBlock = md.split("- id: escalate")[0] ?? "";
+  expect(toolBlock).not.toContain('id: "user:bob"');
+
+  // Step advanced counter & meta.empty branch chips
+  expect(countStepAdvancedConfig(parsed.steps[1]!)).toBe(1);
+  const chips = buildBranchOnChips(doc, 1);
+  expect(chips.includes("{{steps.fetch_orders.meta.empty}}")).toBe(true);
+
+  // 2. connectionHelpers SQL adhoc validation & schema merge
+  const writeAdhoc = validateConnectionDraft({
+    kind: "sql",
+    name: "orders",
+    description: "",
+    access: "read_write",
+    requireApprovalWrites: true,
+    baseUrl: "",
+    sqlDriver: "sqlite",
+    sqlUrl: "./data/orders.db",
+    filesRoot: "",
+    timeoutMs: 15000,
+    statementTimeoutMs: 10000,
+    maxRows: 100,
+    maxResponseBytes: null,
+    maxFileBytes: null,
+    headersText: "",
+    allowedMethodsText: "",
+    includeText: "",
+    adhoc: { enabled: true, tables: { orders: { columns: ["order_id"] } } },
+  });
+  expect(writeAdhoc.error).toBeDefined();
+
+  const emptyAdhoc = validateConnectionDraft({
+    kind: "sql",
+    name: "orders",
+    description: "",
+    access: "read",
+    requireApprovalWrites: true,
+    baseUrl: "",
+    sqlDriver: "sqlite",
+    sqlUrl: "./data/orders.db",
+    filesRoot: "",
+    timeoutMs: 15000,
+    statementTimeoutMs: 10000,
+    maxRows: 100,
+    maxResponseBytes: null,
+    maxFileBytes: null,
+    headersText: "",
+    allowedMethodsText: "",
+    includeText: "",
+    adhoc: { enabled: true, tables: {} },
+  });
+  expect(emptyAdhoc.error).toBeDefined();
+
+  const validAdhoc = validateConnectionDraft({
+    kind: "sql",
+    name: "orders",
+    description: "",
+    access: "read",
+    requireApprovalWrites: true,
+    baseUrl: "",
+    sqlDriver: "sqlite",
+    sqlUrl: "./data/orders.db",
+    filesRoot: "",
+    timeoutMs: 15000,
+    statementTimeoutMs: 10000,
+    maxRows: 100,
+    maxResponseBytes: null,
+    maxFileBytes: null,
+    headersText: "",
+    allowedMethodsText: "",
+    includeText: "",
+    adhoc: cloneSqlAdhocConfig({
+      enabled: true,
+      tables: { orders: { columns: ["order_id", "total_cents"] } },
+    }),
+  });
+  expect(validAdhoc.payload?.adhoc?.enabled).toBe(true);
+  expect(validAdhoc.payload?.adhoc?.tables?.orders?.columns).toEqual(["order_id", "total_cents"]);
+
+  const merged = mergeIntrospectedAndAdhocTables(
+    [{ name: "orders", columns: [{ name: "order_id", type: "TEXT" }, { name: "secret_note", type: "TEXT" }] }],
+    { enabled: true, tables: { orders: { columns: ["order_id", "legacy_col"] } } },
+  );
+  expect(merged[0]?.columns.find((c) => c.name === "legacy_col")?.missing).toBe(true);
+
+  // 3. SQL error parsing & trace detection
+  const rejectedTable = parseSqlRejectedError(
+    "tool failed: sql_rejected: table_not_allowed: table 'audit_logs' is not whitelisted (allowed tables: orders)",
+  );
+  expect(rejectedTable?.rule).toBe("table_not_allowed");
+  expect(rejectedTable?.identifiers).toEqual(["audit_logs"]);
+  expect(rejectedTable?.allowedTables).toBe("orders");
+
+  const rejectedCol = parseSqlRejectedError(
+    "sql_rejected: column_not_allowed: column 'orders.secret_note' is not whitelisted (allowed tables: orders)",
+  );
+  expect(rejectedCol?.rule).toBe("column_not_allowed");
+  expect(rejectedCol?.identifiers).toEqual(["orders.secret_note"]);
+
+  const sqlTrace: ToolCallTrace = {
+    call_id: "c1",
+    tool_name: "orders.query",
+    arguments: { sql: "SELECT order_id FROM orders" },
+    output_summary: "",
+    status: "completed",
+    executed_sql: "SELECT order_id FROM orders LIMIT 10",
+    limit_applied: true,
+    row_count: 2,
+    result_preview: [{ order_id: "ORD-1" }],
+    latency_ms: 12,
+    require_approval: false,
+  };
+  expect(isSqlToolTrace(sqlTrace)).toBe(true);
+});
+
+test(
+  "Phase 6B E2E: Actor Groups, SQL Schema Browser /introspect, Workflow allowed_actors, SQL DataTable card & sql_rejected highlight",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    // 1. SettingsPage -> Workspaces -> Actor Groups card saves config/actors.yaml
+    await app.waitFor("id:nav-settings", { timeout: 15_000 });
+    await app.press("id:nav-settings");
+    await app.waitFor("id:settings-tab-workspaces", { timeout: 10_000 });
+    await app.press("id:settings-tab-workspaces");
+    await app.waitFor("id:actors-groups-card", { timeout: 10_000 });
+
+    await app.type("id:actors-new-group-name", "support_team");
+    await app.type("id:actors-new-group-members", "user:alice, user:bob");
+    await app.press("id:actors-add-group-btn");
+    await app.press("id:actors-save-btn");
+    await app.waitUntil(
+      () =>
+        app.texts().some(
+          (t) => t.includes("Saved actor groups") || t.includes("已保存执行主体分组"),
+        ),
+      { timeout: 10_000 },
+    );
+
+    await app.press("id:settings-tab-general");
+    await app.waitFor("id:lang-zh", { timeout: 10_000 });
+    await app.press("id:settings-tab-workspaces");
+    await app.waitFor("id:actors-group-name-0", { timeout: 10_000 });
+    expect(app.value("id:actors-group-name-0")).toBe("support_team");
+
+    // 2. Seed real SQLite database inside isolated workspace via bash tool
+    await app.press("id:nav-tools");
+    await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
+    await app.press("id:tools-tab-tools");
+    await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
+    await app.press("id:add-tool-btn");
+    await app.waitFor("id:tool-type-bash", { timeout: 10_000 });
+    await app.press("id:tool-type-bash");
+    await app.type("id:tool-name-input", "seed_qa_db");
+    await app.type("id:tool-desc-input", "Seed SQLite QA database");
+    await app.type("id:tool-command-input", "sh");
+    await app.type(
+      "id:tool-args-input",
+      "-c\nmkdir -p data && rm -f data/qa.db && sqlite3 data/qa.db \"CREATE TABLE orders (order_id TEXT PRIMARY KEY, total_cents INTEGER, secret_note TEXT); CREATE TABLE audit_logs (log_id INTEGER PRIMARY KEY); INSERT INTO orders VALUES ('ORD-1', 4200, 'vip'), ('ORD-2', 9900, 'std');\"",
+    );
+    await app.press("id:tool-save-btn");
+    await app.waitUntil(() => !app.shows("id:tool-editor-dialog"), { timeout: 10_000 });
+    await app.waitFor("id:tool-row-seed_qa_db", { timeout: 10_000 });
+    await app.press("id:tool-row-seed_qa_db");
+    await app.waitFor("id:execute-tool-test-btn", { timeout: 10_000 });
+    await app.press("id:execute-tool-test-btn");
+    await app.waitFor("id:tool-test-duration", { timeout: 10_000 });
+
+    // 3. ConnectionEditorDialog (SQL): Allow ad-hoc SQL Basic toggle + Schema Browser (/introspect)
+    await app.press("id:tools-tab-connections");
+    await app.waitFor("id:add-connection-btn", { timeout: 10_000 });
+    await app.press("id:add-connection-btn");
+    await app.waitFor("id:conn-kind-sql", { timeout: 10_000 });
+    await app.press("id:conn-kind-sql");
+    await app.type("id:conn-name-input", "qa_orders");
+    await app.type("id:conn-sql-url-input", "./data/qa.db");
+
+    // Basic tier ad-hoc switch visible before expanding Advanced
+    expect(app.shows("id:conn-adhoc-enabled-switch")).toBe(true);
+    await app.press("id:conn-adhoc-enabled-switch");
+    await app.waitFor("id:conn-adhoc-schema-browser", { timeout: 10_000 });
+    await app.waitFor("id:conn-adhoc-invisible-note", { timeout: 10_000 });
+
+    // Set max_rows = 1 in Advanced to verify LIMIT applied badge later
+    await app.press("id:conn-advanced-section");
+    await app.waitFor("id:conn-max-rows-input", { timeout: 10_000 });
+    await app.clear("id:conn-max-rows-input");
+    await app.type("id:conn-max-rows-input", "1");
+
+    // Fetch live SQLite schema via /introspect
+    await app.press("id:conn-adhoc-introspect-btn");
+    await app.waitFor("id:conn-adhoc-table-orders", { timeout: 10_000 });
+    expect(app.shows("id:conn-adhoc-table-audit_logs")).toBe(true);
+
+    // Enable orders table, then uncheck secret_note column so it stays invisible
+    await app.press("id:conn-adhoc-table-orders");
+    await app.waitFor("id:conn-adhoc-col-orders-secret_note", { timeout: 10_000 });
+    await app.press("id:conn-adhoc-col-orders-secret_note");
+
+    await app.press("id:conn-save-btn");
+    await app.waitUntil(() => !app.shows("id:conn-editor-dialog"), { timeout: 10_000 });
+    await app.waitFor("id:conn-row-qa_orders", { timeout: 10_000 });
+    expect(
+      app.texts().some((t) => t.includes("Ad-hoc SQL") || t.includes("临时 SQL")),
+    ).toBe(true);
+
+    // 4. WorkflowSettingsCard Basic allowed_actors + Webhook actor + Subworkflow actor UI
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+    await app.press("id:workflow-item-after_sale_qa");
+    await app.waitFor("id:wf-view-visual", { timeout: 10_000 });
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-settings-toggle", { timeout: 10_000 });
+    await app.press("id:wf-settings-toggle");
+    await app.waitFor("id:wf-allowed-actors-editor", { timeout: 10_000 });
+    await app.waitFor("id:wf-allowed-actor-chip-group_support_team", { timeout: 10_000 });
+    await app.press("id:wf-allowed-actor-chip-group_support_team");
+    await app.type("id:wf-allowed-actors-input", "user:charlie");
+    await app.press("id:wf-allowed-actors-add-btn");
+
+    if (!app.shows("id:wf-trigger-add-webhook")) {
+      await app.press("id:wf-settings-advanced");
+      await app.waitFor("id:wf-trigger-add-webhook", { timeout: 10_000 });
+    }
+    await app.press("id:wf-trigger-add-webhook");
+    await app.waitFor("id:wf-trigger-actor-id-0", { timeout: 10_000 });
+    await app.type("id:wf-trigger-actor-id-0", "webhook:zendesk");
+    await app.type("id:wf-trigger-actor-dn-0", "Zendesk Bot");
+
+    await app.press("id:wf-add-step-workflow");
+    await app.waitFor("id:wf-step-advanced", { timeout: 10_000 });
+    if (!app.shows("id:step-subwf-actor-id")) {
+      await app.press("id:wf-step-advanced");
+      await app.waitFor("id:step-subwf-actor-id", { timeout: 10_000 });
+    }
+    await app.type("id:step-subwf-actor-id", "user:bob");
+    await app.type("id:step-subwf-actor-display-name", "Bob");
+
+    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    const draftAfterBuilder = app.value("id:wf-markdown-editor");
+    expect(draftAfterBuilder).toContain("allowed_actors:");
+    expect(draftAfterBuilder).toContain("group:support_team");
+    expect(draftAfterBuilder).toContain("user:charlie");
+    expect(draftAfterBuilder).toContain("webhook:zendesk");
+    expect(draftAfterBuilder).toContain("user:bob");
+
+    // 5. Run live SQL ad-hoc query workflow -> verifies RunActorBadge + SQL DataTable Card + LIMIT applied
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:new-wf-name-input", { timeout: 10_000 });
+    await app.type("id:new-wf-name-input", "sql_preview_qa");
+    await app.press("id:create-workflow-submit-btn");
+    await app.waitUntil(() => !app.shows("id:new-workflow-dialog"), { timeout: 10_000 });
+
+    await app.waitFor("id:wf-view-editor", { timeout: 10_000 });
+    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    await app.clear("id:wf-markdown-editor");
+    await app.type(
+      "id:wf-markdown-editor",
+      [
+        "---",
+        "name: sql_preview_qa",
+        "model: mock-smart",
+        'allowed_actors: ["group:support_team"]',
+        'steps: [{ id: run_sql, type: tool, tool: qa_orders.query, args: { sql: "SELECT order_id, total_cents FROM orders ORDER BY order_id" } }]',
+        "---",
+        "",
+        "SQL preview check.",
+      ].join("\n"),
+    );
+    await app.press("id:save-workflow-btn");
+    await app.waitUntil(
+      () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+      { timeout: 10_000 },
+    );
+    await app.press("id:studio-run-workflow-btn");
+    await app.waitFor("id:run-actor-badge", { timeout: 10_000 });
+    await app.waitUntil(() => app.texts().some((t) => t.includes("ORD-1")), { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("qa_orders.query"))).toBe(true);
+    expect(
+      app.texts().some((t) => t.includes("1 rows") || t.includes("1 行")),
+    ).toBe(true);
+    expect(
+      app.texts().some((t) => t.includes("LIMIT applied") || t.includes("已自动限制行数")),
+    ).toBe(true);
+    expect(app.texts().some((t) => t.includes("Actor: local") || t.includes("主体: local"))).toBe(true);
+
+    // 6. Trigger real sql_rejected violation (unlisted column secret_note) -> highlights rule & offending identifier
+    await app.clear("id:wf-markdown-editor");
+    await app.type(
+      "id:wf-markdown-editor",
+      [
+        "---",
+        "name: sql_preview_qa",
+        "model: mock-smart",
+        'allowed_actors: ["group:support_team"]',
+        'steps: [{ id: run_bad_sql, type: tool, tool: qa_orders.query, args: { sql: "SELECT order_id, secret_note FROM orders" } }]',
+        "---",
+        "",
+        "SQL rejection check.",
+      ].join("\n"),
+    );
+    await app.press("id:save-workflow-btn");
+    await app.waitUntil(
+      () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+      { timeout: 10_000 },
+    );
+    await app.press("id:studio-run-workflow-btn");
+    await app.waitFor("id:sql-rejected-rule-badge", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("column_not_allowed"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("secret_note"))).toBe(true);
+    expect(app.shows("id:sql-rejected-ident-secret_note")).toBe(true);
+  },
+  90_000,
+);
+
 
 
 

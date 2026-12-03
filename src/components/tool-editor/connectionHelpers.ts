@@ -1,6 +1,16 @@
 import { L } from "../../lib/i18n";
 import { formatKeyValueLines, parseKeyValueLines } from "../../lib/shellSplit";
-import type { ConnectionAccess, ConnectionConfig, ConnectionKind, SqlDriver } from "../../store/types";
+import type {
+  AdhocColumnEntry,
+  AdhocTableConfig,
+  ConnectionAccess,
+  ConnectionConfig,
+  ConnectionKind,
+  IntrospectedColumn,
+  IntrospectedTable,
+  SqlAdhocConfig,
+  SqlDriver,
+} from "../../store/types";
 
 export const DEFAULT_CONN_TIMEOUT_MS = 15000;
 export const DEFAULT_SQL_STMT_TIMEOUT_MS = 10000;
@@ -86,6 +96,129 @@ export function extractSqlBindParams(query: string): string[] {
   return out;
 }
 
+export function extractAdhocColumnName(entry: AdhocColumnEntry): string {
+  return typeof entry === "string" ? entry : entry.name;
+}
+
+export function extractAdhocColumnDescription(entry: AdhocColumnEntry): string | undefined {
+  return typeof entry === "string" ? undefined : (entry.description ?? undefined);
+}
+
+export function cloneSqlAdhocConfig(adhoc?: SqlAdhocConfig | null): SqlAdhocConfig {
+  if (!adhoc) {
+    return { enabled: false, tables: {} };
+  }
+  const tables: Record<string, AdhocTableConfig> = {};
+  for (const [tableName, cfg] of Object.entries(adhoc.tables ?? {})) {
+    const trimmed = tableName.trim();
+    if (!trimmed) continue;
+    let columns: AdhocTableConfig["columns"];
+    if (cfg?.columns === "*") {
+      columns = "*";
+    } else if (Array.isArray(cfg?.columns)) {
+      columns = cfg.columns.map((entry) =>
+        typeof entry === "string"
+          ? entry
+          : { name: entry.name, ...(entry.description ? { description: entry.description } : {}) },
+      );
+    }
+    tables[trimmed] = {
+      ...(cfg?.description ? { description: cfg.description } : {}),
+      ...(columns !== undefined ? { columns } : {}),
+    };
+  }
+  return {
+    enabled: Boolean(adhoc.enabled),
+    tables,
+  };
+}
+
+export function mergeIntrospectedAndAdhocTables(
+  introspected: IntrospectedTable[],
+  adhoc?: SqlAdhocConfig | null,
+): IntrospectedTable[] {
+  const byName = new Map<string, IntrospectedTable>();
+  const order: string[] = [];
+
+  for (const tbl of introspected) {
+    const tableCfg = adhoc?.tables?.[tbl.name];
+    byName.set(tbl.name, {
+      name: tbl.name,
+      description: tableCfg?.description ?? tbl.description ?? null,
+      columns: tbl.columns.map((c) => {
+        const cfgCol =
+          Array.isArray(tableCfg?.columns)
+            ? tableCfg.columns.find((entry) => extractAdhocColumnName(entry) === c.name)
+            : undefined;
+        const cfgDesc = cfgCol ? extractAdhocColumnDescription(cfgCol) : undefined;
+        return {
+          ...c,
+          description: cfgDesc ?? c.description ?? null,
+        };
+      }),
+    });
+    order.push(tbl.name);
+  }
+
+  for (const [tableName, tableCfg] of Object.entries(adhoc?.tables ?? {})) {
+    const existing = byName.get(tableName);
+    const configuredCols: IntrospectedColumn[] = Array.isArray(tableCfg?.columns)
+      ? tableCfg.columns.map((entry) => ({
+          name: extractAdhocColumnName(entry),
+          type: "",
+          description: extractAdhocColumnDescription(entry) ?? null,
+          missing: introspected.length > 0,
+        }))
+      : [];
+
+    if (!existing) {
+      byName.set(tableName, {
+        name: tableName,
+        description: tableCfg?.description ?? null,
+        columns: configuredCols,
+      });
+      order.push(tableName);
+    } else if (Array.isArray(tableCfg?.columns)) {
+      const seen = new Set(existing.columns.map((c) => c.name));
+      for (const col of configuredCols) {
+        if (!seen.has(col.name)) {
+          existing.columns.push(col);
+          seen.add(col.name);
+        }
+      }
+    }
+  }
+
+  return order.map((name) => byName.get(name)!);
+}
+
+export function serializeCleanSqlAdhocConfig(adhoc?: SqlAdhocConfig | null): SqlAdhocConfig | undefined {
+  if (!adhoc) return undefined;
+  const cleanedTables: Record<string, AdhocTableConfig> = {};
+  for (const [tableName, cfg] of Object.entries(adhoc.tables ?? {})) {
+    const trimmed = tableName.trim();
+    if (!trimmed) continue;
+    const columns =
+      cfg?.columns === "*"
+        ? "*"
+        : Array.isArray(cfg?.columns) && cfg.columns.length > 0
+          ? cfg.columns
+          : "*";
+    cleanedTables[trimmed] = {
+      ...(cfg?.description?.trim() ? { description: cfg.description.trim() } : {}),
+      columns,
+    };
+  }
+  const hasTables = Object.keys(cleanedTables).length > 0;
+  if (!adhoc.enabled && !hasTables) {
+    return undefined;
+  }
+  return {
+    enabled: Boolean(adhoc.enabled),
+    tables: cleanedTables,
+  };
+}
+
 export function validateConnectionDraft(draft: {
   kind: ConnectionKind;
   name: string;
@@ -104,6 +237,7 @@ export function validateConnectionDraft(draft: {
   headersText: string;
   allowedMethodsText: string;
   includeText: string;
+  adhoc?: SqlAdhocConfig | null;
 }): { payload?: ConnectionConfig; error?: string } {
   const trimmedName = draft.name.trim();
   if (!trimmedName) {
@@ -128,6 +262,25 @@ export function validateConnectionDraft(draft: {
   if (draft.kind === "files" && !draft.filesRoot.trim()) {
     return { error: L("Root directory is required for Files connections.", "文件连接必须填写根目录路径。") };
   }
+  if (draft.kind === "sql" && draft.adhoc?.enabled) {
+    if (draft.access !== "read") {
+      return {
+        error: L(
+          "Ad-hoc SQL can only be enabled on Read-only connections.",
+          "仅「只读」访问权限的连接允许开启临时 SQL。",
+        ),
+      };
+    }
+    const tableKeys = Object.keys(draft.adhoc.tables ?? {}).filter((k) => k.trim().length > 0);
+    if (tableKeys.length === 0) {
+      return {
+        error: L(
+          "Select or add at least one allowed table in the Schema Browser before enabling Ad-hoc SQL.",
+          "开启临时 SQL 前，请先在库表浏览器中至少勾选或添加一张允许访问的数据表。",
+        ),
+      };
+    }
+  }
 
   const parsedTimeout =
     draft.timeoutMs !== null && Number.isFinite(draft.timeoutMs) && draft.timeoutMs >= 100
@@ -140,6 +293,7 @@ export function validateConnectionDraft(draft: {
       ? parseListInput(draft.allowedMethodsText).map((m) => m.toUpperCase())
       : [];
   const include = draft.kind === "files" ? parseListInput(draft.includeText) : [];
+  const adhocPayload = draft.kind === "sql" ? serializeCleanSqlAdhocConfig(draft.adhoc) : undefined;
 
   const payload: ConnectionConfig = {
     name: trimmedName,
@@ -171,6 +325,7 @@ export function validateConnectionDraft(draft: {
             draft.statementTimeoutMs !== null && draft.statementTimeoutMs >= 100
               ? Math.round(draft.statementTimeoutMs)
               : undefined,
+          ...(adhocPayload ? { adhoc: adhocPayload } : {}),
         }
       : {}),
     ...(draft.kind === "files"

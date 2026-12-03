@@ -3,7 +3,7 @@ import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { L } from "../lib/i18n";
 import { savePersistedSessionFilters } from "../lib/preferences";
 import { dismissToast, pushToast } from "../ui";
-import { refreshConnections, refreshWorkspaceConfig } from "./connectionsSlice";
+import { refreshActors, refreshConnections, refreshWorkspaceConfig } from "./connectionsSlice";
 import { refreshTools } from "./registrySlice";
 import {
   refreshHealth,
@@ -27,6 +27,7 @@ import {
   updateDockBadge,
 } from "./state";
 import type {
+  Actor,
   ApprovalRequestRecord,
   HumanInputRequestRecord,
   RunDetail,
@@ -127,6 +128,7 @@ export async function startWorkflowRun(opts: {
   input: Record<string, unknown>;
   sessionId?: string;
   source?: string;
+  actor?: Actor;
   switchToSessions?: boolean;
 }): Promise<RunRecord> {
   const wsId = opts.workspaceId ?? getActiveWorkspaceId();
@@ -136,6 +138,7 @@ export async function startWorkflowRun(opts: {
     input: opts.input,
     session_id: opts.sessionId || undefined,
     source: opts.source ?? "studio",
+    ...(opts.actor ? { actor: opts.actor } : {}),
   });
   storeSignals.workflowLiveTraceId.set(res.run.trace_id);
   storeSignals.selectedTraceId.set(res.run.trace_id);
@@ -406,6 +409,7 @@ export function handleIncomingEvent(evt: RunEvent) {
         void refreshWorkflows(evt.data.workspace_id);
         void refreshTools(evt.data.workspace_id);
         void refreshConnections(evt.data.workspace_id).catch(() => {});
+        void refreshActors(evt.data.workspace_id).catch(() => {});
         void refreshWorkspaceConfig(evt.data.workspace_id).catch(() => {});
         void refreshWorkspaceTests(evt.data.workspace_id);
         void refreshActiveWorkflowDiagnostics(evt.data.workspace_id);

@@ -144,6 +144,13 @@ export function parsedToEditableDoc(
       type: st.type,
       tool: st.tool ?? undefined,
       workflow: st.workflow ?? undefined,
+      actor:
+        st.type === "workflow" && st.actor && (st.actor.id || st.actor.display_name)
+          ? {
+              id: st.actor.id ?? "",
+              ...(st.actor.display_name ? { display_name: st.actor.display_name } : {}),
+            }
+          : undefined,
       foreach: isAction ? (st.foreach ?? undefined) : undefined,
       item_var: isAction ? (st.item_var ?? undefined) : undefined,
       concurrency:
@@ -196,6 +203,7 @@ export function parsedToEditableDoc(
     triggers: Array.isArray(parsed.triggers)
       ? (JSON.parse(JSON.stringify(parsed.triggers)) as TriggerConfig[])
       : [],
+    allowed_actors: Array.isArray(parsed.allowed_actors) ? [...parsed.allowed_actors] : [],
     input_schema: inputSchema,
     output_schema: outputSchema,
     steps,
@@ -318,6 +326,13 @@ function serializeStepYaml(step: StepDefinition): string[] {
         lines.push(...serializeStringMapYaml("cases", step.cases));
       }
     }
+    if (step.actor && (step.actor.id?.trim() || step.actor.display_name?.trim())) {
+      lines.push("    actor:");
+      lines.push(`      id: ${formatYamlScalar((step.actor.id ?? "").trim())}`);
+      if (step.actor.display_name && step.actor.display_name.trim()) {
+        lines.push(`      display_name: ${formatYamlScalar(step.actor.display_name.trim())}`);
+      }
+    }
     const args = step.args ?? {};
     if (Object.keys(args).length > 0) {
       lines.push(...serializeYamlKeyValue("    ", 4, "args", args));
@@ -405,6 +420,13 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
     fm.push(`model: ${formatYamlScalar(doc.model.trim())}`);
   }
 
+  const allowedActors = Array.isArray(doc.allowed_actors)
+    ? doc.allowed_actors.map((a) => a.trim()).filter(Boolean)
+    : [];
+  if (allowedActors.length > 0) {
+    fm.push(...serializeYamlKeyValue("", 0, "allowed_actors", allowedActors));
+  }
+
   const maxToolSteps = Math.max(1, Math.round(doc.max_tool_steps || 5));
   if (!doc.is_single_prompt || maxToolSteps !== 5) {
     fm.push(`max_tool_steps: ${maxToolSteps}`);
@@ -455,6 +477,19 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
       if (trig.enabled === false) obj.enabled = false;
       if (trig.type === "webhook" && trig.secret && trig.secret.trim()) {
         obj.secret = trig.secret.trim();
+      }
+      if (
+        trig.type === "webhook" &&
+        trig.actor &&
+        (trig.actor.id?.trim() || trig.actor.display_name?.trim())
+      ) {
+        const actorObj: Record<string, unknown> = {
+          id: (trig.actor.id ?? "").trim(),
+        };
+        if (trig.actor.display_name && trig.actor.display_name.trim()) {
+          actorObj.display_name = trig.actor.display_name.trim();
+        }
+        obj.actor = actorObj;
       }
       if (trig.type === "file_watch") {
         obj.paths = Array.isArray(trig.paths)

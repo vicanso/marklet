@@ -40,10 +40,10 @@ Every color in TSX comes strictly from `colors` / `tints` / `token()` (`theme.ts
 ## 4. Reading Column & Screen Hierarchy
 
 - **Sidebar (`src/components/Sidebar.tsx`)**: Workspace switcher dropdown menu, `New run (⌘N)`, primary navigation (`Runs`, `Workflows`, `Tools & Connections`), live `Needs approval` list, live `Running` list, collapsible `Recent` list, pinned `Local engine` footer + Language menu + Light/Dark switch + `Settings`.
-- **Runs (`src/pages/SessionsPage.tsx`)**: Grouped-by-day list view transitioning to a single centered `880pt` reading column run detail (`PageHeader` + pending/resolved `ApprovalCard`s + key/value `Input` + `StepTimeline` + streaming `MarkdownView` `Output` + sibling runs).
-- **Workflows (`src/pages/WorkflowsPage.tsx`)**: Clean workflow index opening into Editor / Split / Graph workbench (`CodeEditor` + `WorkflowGraphList` + `380pt` Test Runner drawer with live `ApprovalCard` & `StepTimeline`).
-- **Tools & Connections (`src/pages/ToolsMcpPage.tsx`)**: Four-tab workbench (`Connections` / `Tools` / `MCP` / `Network`) with declared Connection cards + health checks, read-only Built-in Tools alongside Custom SQL/HTTP/Bash/TS Tools & Connection Tools, `tools.yaml` / `connections.yaml` editing, `"Generate editor types"` action, MCP servers, and sandbox outbound host rules.
-- **Settings & UI Gallery (`src/pages/SettingsPage.tsx`, `src/pages/UiGalleryPage.tsx`)**: `720pt` grouped settings (`General` with reactive Appearance `system/light/dark` and Language `system/en/zh` choices, `Workspaces` including workspace `timezone` and `week_start`, `Models`, `Secrets`, `Engine`, `UI Gallery`).
+- **Runs (`src/pages/SessionsPage.tsx`, `src/components/RunExecutionView.tsx`)**: Grouped-by-day list view transitioning to a single centered `880pt` reading column run detail (`PageHeader` + run `Actor` badge + pending/resolved `ApprovalCard`s + key/value `Input` + `StepTimeline` with `DataTable`-backed SQL execution cards and highlighted `sql_rejected` errors + streaming `MarkdownView` `Output` + sibling runs).
+- **Workflows (`src/pages/WorkflowsPage.tsx`)**: Clean workflow index opening into Editor / Split / Graph workbench (`CodeEditor` + `WorkflowGraphList` + `WorkflowSettingsCard` with Basic `allowed_actors` quick-picks and Advanced `triggers[].actor` + `workflow` step `actor:` narrowing override + `380pt` Test Runner drawer with live `ApprovalCard` & `StepTimeline`).
+- **Tools & Connections (`src/pages/ToolsMcpPage.tsx`)**: Four-tab workbench (`Connections` / `Tools` / `MCP` / `Network`) with declared Connection cards + health checks + SQL `"Allow ad-hoc SQL"` & Schema Browser (`Checkbox` table/column allowlist from `/introspect`), read-only Built-in Tools alongside Custom SQL/HTTP/Bash/TS Tools & Connection Tools, `tools.yaml` / `connections.yaml` editing, `"Generate editor types"` action, MCP servers, and sandbox outbound host rules.
+- **Settings & UI Gallery (`src/pages/SettingsPage.tsx`, `src/pages/UiGalleryPage.tsx`)**: `720pt` grouped settings (`General` with reactive Appearance `system/light/dark` and Language `system/en/zh` choices, `Workspaces` including workspace `timezone`, `week_start`, and `Actor Groups` for `config/actors.yaml`, `Models`, `Secrets`, `Engine`, `UI Gallery`).
 
 ## 5. Motion Inventory
 
@@ -59,6 +59,8 @@ Every color in TSX comes strictly from `colors` / `tints` / `token()` (`theme.ts
 | `Popover` & `HoverCard` | `<PopIn>` `popIn()` (`150ms`) enter + `duration.quick` (`120ms`) fade/scale exit | Appears and dismisses immediately |
 | `Switch` & `Segmented` thumb | `follow()` spring (`motion.move`) and native `Tabs` thumb spring | Lands at target immediately (`reduceMotion()`) |
 | `MarkdownView` live streaming | Incremental block reuse (`options={{ streaming: true }}`), zero per-token animation | No motion |
+| `ToggleChip` (`allowed_actors` & Actor groups) | `duration.quick` (`120ms`) border/fill transition + `activeStyle` scale `press.control` (`0.96`) | Instant toggle, no scale |
+| `SqlExecutionCard` & `DataTable` preview | `Collapsible` `revealSpring: motion.control` for long SQL details + `DataTable` hover wash (`fill.ghostHover / 2`) | Instant expand & hover |
 
 ## 6. Progressive Disclosure
 
@@ -72,13 +74,13 @@ Marklet follows an **easy to start, possible to grow** authoring model: the Basi
 
 | Surface | Basic Tier (Always Visible) | Advanced Tier (`Advanced / 高级` Disclosure) |
 | --- | --- | --- |
-| **Workflow Settings** | `name`, `description`, `input_schema` | `model`, `output_schema`, `timeout`, `max_*` limits, `token_budget`, `schedule`, `triggers` |
+| **Workflow Settings** | `name`, `description`, `allowed_actors`, `input_schema` | `model`, `output_schema`, `timeout`, `max_*` limits, `token_budget`, `schedule`, `triggers` (incl. webhook `actor`) |
 | **`tool` Step** | Target `tool`, `args` | Case Map (`on` / `cases`), `foreach` / `concurrency`, `checkpoint_key`, `retry`, `timeout`, `on_error`, `parallel` |
 | **`llm` Step** | Prompt body, `output_schema` | `model` override, `temperature`, `tools` allow-list, `workflows`, `foreach`, `retry`, `timeout`, `on_error`, `parallel` |
-| **`workflow` Step** | Target `workflow`, `args` | Case Map (`on` / `cases`), `foreach` / `concurrency`, `checkpoint_key`, `retry`, `timeout`, `on_error`, `parallel` |
+| **`workflow` Step** | Target `workflow`, `args` | `actor` narrowing override, Case Map (`on` / `cases`), `foreach` / `concurrency`, `checkpoint_key`, `retry`, `timeout`, `on_error`, `parallel` |
 | **`branch` Step** | `on`, `cases`, per-case `"Then"` action | — |
 | **`input` Step** | `form_schema`, prompt body | `timeout`, `on_error` |
 | **All Steps (Shared)** | Step `id` | `next`, `terminal`, `set_state`, `append_context`, `max_visits` / `on_limit` |
 | **Tool Editor** | `type` (`bash`/`http`/`sql`/`ts`), `name`, `description`, command / `connection` / URL / `query` / script, `connections` bindings, `require_approval` | `timeout_ms`, `max_output_chars`, `cwd`, `env`, full `parameters` schema (overrides inferred `{{placeholders}}` / `:param`), `output_schema` |
-| **Connection Editor** | `kind` (`http`/`sql`/`files`), `name`, `description`, `access`, `base_url` / `driver` + `url` / `root`, `require_approval_writes`, `"Test connection"` | `timeout_ms`, `statement_timeout_ms`, `max_rows`, `max_response_bytes`, `max_file_bytes`, `headers`, `allowed_methods`, `include` globs |
+| **Connection Editor** | `kind` (`http`/`sql`/`files`), `name`, `description`, `access`, `base_url` / `driver` + `url` / `root`, `require_approval_writes`, `adhoc` (`"Allow ad-hoc SQL"` + Schema Browser), `"Test connection"` | `timeout_ms`, `statement_timeout_ms`, `max_rows`, `max_response_bytes`, `max_file_bytes`, `headers`, `allowed_methods`, `include` globs |
 

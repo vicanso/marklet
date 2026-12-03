@@ -3,6 +3,7 @@ import { isAvailable as desktopAvailable } from "nsh/desktop";
 import { MarkletNative } from "marklet-native";
 import { savePersistedSidebarOpen } from "../lib/preferences";
 import type {
+  ActorsConfigDiagnostic,
   AppSection,
   ApprovalRequestRecord,
   ConnectionConfig,
@@ -87,6 +88,9 @@ export const storeSignals = {
   connectionDiagnostics: signal<ConnectionConfigDiagnostic[]>([]),
   connectionFiles: signal<string[]>(["config/connections.yaml"]),
   connectionsYamlDraft: signal<string>(""),
+  actorGroups: signal<Record<string, string[]>>({}),
+  actorsYamlDraft: signal<string>(""),
+  actorDiagnostics: signal<ActorsConfigDiagnostic[]>([]),
   workspaceConfig: signal<WorkspaceTimeConfig | null>(null),
   markletEnvDts: signal<string>(""),
 
@@ -176,6 +180,9 @@ export const getConnections = () => storeSignals.connections();
 export const getConnectionDiagnostics = () => storeSignals.connectionDiagnostics();
 export const getConnectionFiles = () => storeSignals.connectionFiles();
 export const getConnectionsYamlDraft = () => storeSignals.connectionsYamlDraft();
+export const getActorGroups = () => storeSignals.actorGroups();
+export const getActorsYamlDraft = () => storeSignals.actorsYamlDraft();
+export const getActorDiagnostics = () => storeSignals.actorDiagnostics();
 export const getWorkspaceConfig = () => storeSignals.workspaceConfig();
 export const getMarkletEnvDts = () => storeSignals.markletEnvDts();
 
@@ -245,6 +252,10 @@ export function setToolsYamlDraft(content: string) {
 
 export function setConnectionsYamlDraft(content: string) {
   storeSignals.connectionsYamlDraft.set(content);
+}
+
+export function setActorsYamlDraft(content: string) {
+  storeSignals.actorsYamlDraft.set(content);
 }
 
 export function setModelsYamlDraft(content: string) {
