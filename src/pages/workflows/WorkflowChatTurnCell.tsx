@@ -26,7 +26,11 @@ export interface WorkflowChatTurnCellProps {
   runDetail?: RunDetail;
   savingTest: boolean;
   savedTest: boolean;
+  savingEval: boolean;
+  savedEval: boolean;
   onSaveAsTest: (runId: string) => void;
+  onAddToEval: (runId: string) => void;
+  onOpenEvals: () => void;
   onOpenRun: (runId: string) => void;
 }
 
@@ -154,12 +158,24 @@ export function WorkflowChatTurnCell(props: WorkflowChatTurnCellProps) {
           <Button
             size="sm"
             variant="outline"
-            icon="layers"
-            disabled={true}
-            tooltip={L("Available in Phase 9", "Phase 9 启用")}
+            icon={props.savedEval ? "check" : "layers"}
+            checked={props.savedEval}
+            loading={props.savingEval}
+            disabled={!isTerminalRunStatus(props.row.status)}
             label={L("Add to Eval Suite", "加入评测集")}
             testID={`wf-chat-add-eval-${props.index}`}
+            onPress={() => props.onAddToEval(props.row.runId)}
           />
+          <If when={props.savedEval}>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon="scale"
+              label={L("Open Evals", "查看评测")}
+              testID={`wf-chat-open-evals-${props.index}`}
+              onPress={() => props.onOpenEvals()}
+            />
+          </If>
           <Button
             size="sm"
             variant="ghost"

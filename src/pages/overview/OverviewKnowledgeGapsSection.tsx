@@ -1,0 +1,295 @@
+import { signal, Text, View } from "nsh";
+import { L, localizeActor } from "../../lib/i18n";
+import { since } from "../../lib/time";
+import {
+  dismissKnowledgeGap,
+  getActiveWorkspaceId,
+  getKnowledgeGaps,
+  isKnowledgeGapsLoading,
+  openRunDetail,
+  refreshKnowledgeGaps,
+  saveRunAsEvalCase,
+} from "../../store/appStore";
+import type { KnowledgeGapGroup, KnowledgeGapsResponse } from "../../store/types";
+import {
+  alpha,
+  Badge,
+  Button,
+  cardEdge,
+  colors,
+  corner,
+  Empty,
+  Icon,
+  IconButton,
+  SectionLabel,
+  tints,
+} from "../../ui";
+import { OverviewKnowledgeGapWriteModal } from "./OverviewKnowledgeGapWriteModal";
+
+export interface OverviewKnowledgeGapsSectionProps {
+  gapsOverride?: KnowledgeGapsResponse | null;
+}
+
+/** 30-day Knowledge Gaps aggregation panel with Add-to-Eval, Write-to-KB approval modal, and Dismiss actions. */
+export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSectionProps) {
+  const modalGap = signal<KnowledgeGapGroup | null>(null);
+  const addingEvalKey = signal<string | null>(null);
+  const addedEvalKeys = signal<Record<string, boolean>>({});
+  const dismissingKey = signal<string | null>(null);
+
+  const gapsData = (): KnowledgeGapsResponse | null =>
+    props.gapsOverride !== undefined ? props.gapsOverride : getKnowledgeGaps();
+
+  const gaps = () => gapsData()?.gaps ?? [];
+  const unresolvedDown = () => gapsData()?.total_unresolved_down ?? 0;
+
+  const handleAddToEval = async (gap: KnowledgeGapGroup) => {
+    const latestRun = gap.latest_runs[0];
+    if (!latestRun || addingEvalKey() === gap.group_key) return;
+    addingEvalKey.set(gap.group_key);
+    try {
+      await saveRunAsEvalCase(
+        latestRun.workflow_name,
+        latestRun.trace_id,
+        undefined,
+        getActiveWorkspaceId(),
+      );
+      addedEvalKeys.update((prev) => ({ ...prev, [gap.group_key]: true }));
+    } finally {
+      addingEvalKey.set(null);
+    }
+  };
+
+  const handleDismiss = async (gap: KnowledgeGapGroup) => {
+    if (dismissingKey() === gap.group_key) return;
+    dismissingKey.set(gap.group_key);
+    try {
+      await dismissKnowledgeGap(gap.group_key, getActiveWorkspaceId());
+    } finally {
+      dismissingKey.set(null);
+    }
+  };
+
+  return (
+    <View testID="overview-knowledge-gaps-section" style={{ gap: 10 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <SectionLabel title={L("Feedback & knowledge gaps", "反馈与知识缺口")} />
+          <Badge
+            size="sm"
+            variant="neutral"
+            label={L(`Last ${gapsData()?.days ?? 30}d`, `近 ${gapsData()?.days ?? 30} 天`)}
+          />
+          <If when={unresolvedDown() > 0}>
+            <Badge
+              size="sm"
+              variant="danger"
+              label={L(`${unresolvedDown()} unresolved`, `${unresolvedDown()} 条待处理`)}
+            />
+          </If>
+        </View>
+        <IconButton
+          icon="refresh"
+          size="sm"
+          label={L("Refresh knowledge gaps", "刷新知识缺口")}
+          testID="overview-gaps-refresh-btn"
+          disabled={isKnowledgeGapsLoading()}
+          onPress={() => void refreshKnowledgeGaps(getActiveWorkspaceId())}
+        />
+      </View>
+
+      <If when={gaps().length === 0}>
+        <View
+          testID="overview-knowledge-gaps-empty"
+          style={{
+            borderRadius: corner.field,
+            borderCurve: "continuous",
+            borderWidth: 1,
+            borderColor: cardEdge(),
+            backgroundColor: colors.surface,
+            padding: 18,
+          }}
+        >
+          <Empty
+            icon="book-check"
+            title={L("No open knowledge gaps", "暂无未解决的知识缺口")}
+            description={L(
+              "Empty knowledge searches, citation failures, and negative feedback from Studio or API runs are grouped here.",
+              "空知识检索、引用验证失败及负向反馈会自动汇总至此，支持一键加入评测或写入知识库。",
+            )}
+          />
+        </View>
+      </If>
+
+      <If when={gaps().length > 0}>
+        <View style={{ gap: 10 }}>
+          <Each of={gaps()} key={(g) => g.group_key}>
+            {(gap, idx) => {
+              const latestRun = () => gap().latest_runs[0];
+              return (
+                <View
+                  testID={`overview-gap-card-${idx()}`}
+                  style={{
+                    borderRadius: corner.field,
+                    borderCurve: "continuous",
+                    borderWidth: 1,
+                    borderColor: cardEdge(),
+                    backgroundColor: colors.surface,
+                    padding: 14,
+                    gap: 10,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "flex-start",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <View style={{ flex: 1, minWidth: 200, gap: 4 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Icon name="feedback-gap" size={14} tint={colors.warn} />
+                        <Text
+                          style={{
+                            fontSize: 13.5,
+                            fontWeight: "600",
+                            color: colors.text,
+                            flex: 1,
+                          }}
+                        >
+                          {gap().sample_question}
+                        </Text>
+                      </View>
+                      <If when={Boolean(latestRun())}>
+                        <Text style={{ fontSize: 12, color: colors.faint }}>
+                          {L(
+                            `${latestRun()!.workflow_name} · ${latestRun()!.actor.display_name || localizeActor(latestRun()!.actor.id)} · ${since(latestRun()!.started_at)}`,
+                            `${latestRun()!.workflow_name} · ${latestRun()!.actor.display_name || localizeActor(latestRun()!.actor.id)} · ${since(latestRun()!.started_at)}`,
+                          )}
+                        </Text>
+                      </If>
+                    </View>
+
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <Badge
+                        size="sm"
+                        variant="accent"
+                        label={L(`${gap().count}×`, `${gap().count} 次`)}
+                      />
+                      <If when={gap().signals.empty > 0}>
+                        <Badge
+                          size="sm"
+                          variant="neutral"
+                          label={L(`Empty ×${gap().signals.empty}`, `空检索 ×${gap().signals.empty}`)}
+                        />
+                      </If>
+                      <If when={gap().signals.citation > 0}>
+                        <Badge
+                          size="sm"
+                          variant="warn"
+                          label={L(`Citation ×${gap().signals.citation}`, `引用缺失 ×${gap().signals.citation}`)}
+                        />
+                      </If>
+                      <If when={gap().signals.down > 0}>
+                        <Badge
+                          size="sm"
+                          variant="danger"
+                          label={L(`Down ×${gap().signals.down}`, `负向 ×${gap().signals.down}`)}
+                        />
+                      </If>
+                    </View>
+                  </View>
+
+                  <If when={Boolean(gap().latest_correction)}>
+                    <View
+                      style={{
+                        padding: 10,
+                        borderRadius: corner.item,
+                        borderWidth: 1,
+                        borderColor: alpha(colors.info, 0.25),
+                        backgroundColor: tints.info,
+                        gap: 2,
+                      }}
+                    >
+                      <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.info }}>
+                        {L("Latest correction", "最新纠正建议")}
+                      </Text>
+                      <Text style={{ fontSize: 12.5, lineHeight: 18, color: colors.text }}>
+                        {gap().latest_correction!}
+                      </Text>
+                    </View>
+                  </If>
+
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        icon={addedEvalKeys()[gap().group_key] ? "check" : "layers"}
+                        checked={Boolean(addedEvalKeys()[gap().group_key])}
+                        loading={addingEvalKey() === gap().group_key}
+                        disabled={!latestRun() || addingEvalKey() === gap().group_key}
+                        label={L("Add to Eval Suite", "加入评测集")}
+                        testID={`overview-gap-add-eval-${idx()}`}
+                        onPress={() => void handleAddToEval(gap())}
+                      />
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon="book-check"
+                        label={L("Write correction to knowledge base", "写入纠正说明到知识库")}
+                        testID={`overview-gap-write-kb-${idx()}`}
+                        onPress={() => modalGap.set(gap())}
+                      />
+                      <If when={Boolean(latestRun())}>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon="activity"
+                          label={L("Trace", "查看详情")}
+                          testID={`overview-gap-trace-${idx()}`}
+                          onPress={() => void openRunDetail(latestRun()!.trace_id)}
+                        />
+                      </If>
+                    </View>
+
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon="close"
+                      loading={dismissingKey() === gap().group_key}
+                      disabled={dismissingKey() === gap().group_key}
+                      label={L("Dismiss", "忽略")}
+                      testID={`overview-gap-dismiss-${idx()}`}
+                      onPress={() => void handleDismiss(gap())}
+                    />
+                  </View>
+                </View>
+              );
+            }}
+          </Each>
+        </View>
+      </If>
+
+      <OverviewKnowledgeGapWriteModal gap={modalGap()} onClose={() => modalGap.set(null)} />
+    </View>
+  );
+}

@@ -4,6 +4,11 @@ import { L } from "../lib/i18n";
 import { savePersistedSessionFilters } from "../lib/preferences";
 import { dismissToast, pushToast } from "../ui";
 import { refreshActors, refreshConnections, refreshWorkspaceConfig } from "./connectionsSlice";
+import {
+  refreshKnowledgeGaps,
+  refreshRunFeedback,
+  refreshWorkspaceEvals,
+} from "./evalsAndFeedbackSlice";
 import { refreshTools } from "./registrySlice";
 import {
   refreshHealth,
@@ -105,6 +110,7 @@ export async function selectTrace(traceId: string) {
       `/api/v1/runs/${encodeURIComponent(traceId)}`,
     );
     storeSignals.selectedDetail.set(res.detail);
+    void refreshRunFeedback(res.detail.run.workspace_id, res.detail.run.trace_id);
   } catch {
     storeSignals.selectedDetail.set(null);
   }
@@ -117,6 +123,7 @@ export async function refreshWorkflowLiveDetail(traceId: string) {
       `/api/v1/runs/${encodeURIComponent(traceId)}`,
     );
     storeSignals.workflowLiveDetail.set(res.detail);
+    void refreshRunFeedback(res.detail.run.workspace_id, res.detail.run.trace_id);
   } catch {
     // ignore
   }
@@ -389,6 +396,9 @@ export function handleIncomingEvent(evt: RunEvent) {
       if ((r.total_tokens?.total_tokens ?? 0) > 0 && r.workspace_id === getActiveWorkspaceId()) {
         void refreshWorkflows(r.workspace_id);
       }
+      if (r.workspace_id === getActiveWorkspaceId() && r.origin?.kind !== "eval") {
+        void refreshKnowledgeGaps(r.workspace_id);
+      }
       refreshIfWatchingTrace(r.trace_id);
       storeSignals.conversationRevision.update((n) => n + 1);
       if (r.status === "failed") {
@@ -418,6 +428,8 @@ export function handleIncomingEvent(evt: RunEvent) {
         void refreshActors(evt.data.workspace_id).catch(() => {});
         void refreshWorkspaceConfig(evt.data.workspace_id).catch(() => {});
         void refreshWorkspaceTests(evt.data.workspace_id);
+        void refreshWorkspaceEvals(evt.data.workspace_id);
+        void refreshKnowledgeGaps(evt.data.workspace_id);
         void refreshActiveWorkflowDiagnostics(evt.data.workspace_id);
         void refreshSchedules(evt.data.workspace_id);
         void refreshServices(evt.data.workspace_id);

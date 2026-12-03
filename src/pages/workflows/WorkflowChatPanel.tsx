@@ -12,7 +12,9 @@ import {
   getWorkflowLiveDetail,
   openRunDetail,
   refreshWorkspaceTests,
+  saveRunAsEvalCase,
   saveRunAsTestCase,
+  setWorkflowPaneTab,
   startWorkflowRun,
 } from "../../store/appStore";
 import type { ConversationTurnView, RunDetail, WorkflowDetail } from "../../store/types";
@@ -49,6 +51,8 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
   const runDetailsById = signal<Record<string, RunDetail>>({});
   const savingTestByRunId = signal<Record<string, boolean>>({});
   const savedTestByRunId = signal<Record<string, boolean>>({});
+  const savingEvalByRunId = signal<Record<string, boolean>>({});
+  const savedEvalByRunId = signal<Record<string, boolean>>({});
   let turnsFetchSeq = 0;
   const inflightDetailIds = new Set<string>();
 
@@ -236,6 +240,24 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
     }
   };
 
+  const handleAddTurnToEval = async (runId: string) => {
+    const wf = canonicalWorkflow();
+    if (!wf || !runId || savingEvalByRunId()[runId]) return;
+    savingEvalByRunId.update((prev) => ({ ...prev, [runId]: true }));
+    try {
+      await saveRunAsEvalCase(wf, runId);
+      savedEvalByRunId.update((prev) => ({ ...prev, [runId]: true }));
+    } catch (err) {
+      pushToast({
+        title: L("Failed to add to eval suite", "加入评测集失败"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      savingEvalByRunId.update((prev) => ({ ...prev, [runId]: false }));
+    }
+  };
+
   return (
     <View testID="wf-chat-panel" style={{ flex: 1 }}>
       {/* Top conversation controls: key + new conversation + simulated Actor picker */}
@@ -350,7 +372,11 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
             runDetail={runDetailsById()[row().runId]}
             savingTest={Boolean(savingTestByRunId()[row().runId])}
             savedTest={Boolean(savedTestByRunId()[row().runId])}
+            savingEval={Boolean(savingEvalByRunId()[row().runId])}
+            savedEval={Boolean(savedEvalByRunId()[row().runId])}
             onSaveAsTest={(rid) => void handleSaveTurnAsTest(rid)}
+            onAddToEval={(rid) => void handleAddTurnToEval(rid)}
+            onOpenEvals={() => setWorkflowPaneTab("evals")}
             onOpenRun={(rid) => void openRunDetail(rid)}
           />
         )}

@@ -14,6 +14,7 @@ import {
   getWorkflows,
   isSidebarOpen,
   isStatsLoading,
+  refreshKnowledgeGaps,
   refreshSchedules,
   refreshServices,
   refreshStats,
@@ -45,6 +46,7 @@ import {
   OverviewModelBreakdownSection,
   OverviewWorkflowsAndSchedulesSection,
 } from "./overview/OverviewChartsAndTables";
+import { OverviewKnowledgeGapsSection } from "./overview/OverviewKnowledgeGapsSection";
 import {
   MetricCard,
   OverviewLiveActivitySection,
@@ -238,7 +240,14 @@ export function OverviewPage() {
             icon="refresh"
             label={L("Refresh dashboard", "刷新概览")}
             testID="overview-refresh-btn"
-            onPress={() => void Promise.all([refreshStats(), refreshSchedules(), refreshServices()])}
+            onPress={() =>
+              void Promise.all([
+                refreshStats(),
+                refreshSchedules(),
+                refreshServices(),
+                refreshKnowledgeGaps(),
+              ])
+            }
           />
           <Button
             variant="primary"
@@ -337,6 +346,8 @@ export function OverviewPage() {
             budgetByWorkflowName={budgetByWorkflowName()}
             scheduleStatuses={getScheduleStatuses()}
           />
+
+          <OverviewKnowledgeGapsSection />
         </Column>
       </Scroll>
     </View>

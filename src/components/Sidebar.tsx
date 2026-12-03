@@ -29,6 +29,7 @@ import {
   getServiceStatuses,
   getSessions,
   getStatsOverview,
+  getUnresolvedFeedbackCount,
   getWorkflows,
   getWorkspaces,
   isRunDetailOpen,
@@ -385,7 +386,7 @@ export function Sidebar() {
           >
             <Indicator
               status={
-                getPendingApprovalCount() > 0
+                getPendingAttentionCount() > 0
                   ? "waiting"
                   : liveRunningCount() > 0
                     ? "running"
@@ -393,7 +394,7 @@ export function Sidebar() {
               }
             />
             <Text style={{ flex: 1, fontSize: 12.5, color: colors.muted, numberOfLines: 1, fontVariant: ["tabular-nums"] }}>
-              {liveRunningCount() > 0 || getPendingApprovalCount() > 0
+              {liveRunningCount() > 0 || getPendingAttentionCount() > 0
                 ? L(
                     `${liveRunningCount()} running · ${getPendingAttentionCount()} pending`,
                     `${liveRunningCount()} 运行中 · ${getPendingAttentionCount()} 待处理`,
@@ -423,6 +424,9 @@ export function Sidebar() {
                   <Text style={{ fontSize: 12.5, color: colors.info, fontVariant: ["tabular-nums"] }}>
                     {String(liveRunningCount())}
                   </Text>
+                </If>
+                <If when={getUnresolvedFeedbackCount() > 0}>
+                  <Count value={getUnresolvedFeedbackCount()} />
                 </If>
               </>
             </SidebarRow>
@@ -639,6 +643,20 @@ export function Sidebar() {
                   </SidebarRow>
                 )}
               </Each>
+              <If when={getUnresolvedFeedbackCount() > 0}>
+                <SidebarRow
+                  onPress={() => selectSection("overview")}
+                  selected={activeSection() === "overview"}
+                  testID="side-unresolved-feedback"
+                  title={L("Unresolved feedback", "待处理负向反馈")}
+                >
+                  <>
+                    <Icon name="feedback-gap" size={14} tint={colors.danger} />
+                    <Text style={rowText()}>{L("Unresolved feedback", "待处理负向反馈")}</Text>
+                    <Count value={getUnresolvedFeedbackCount()} />
+                  </>
+                </SidebarRow>
+              </If>
             </>
           </If>
 

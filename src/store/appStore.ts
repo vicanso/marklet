@@ -18,6 +18,16 @@ import {
   refreshConnections,
   refreshWorkspaceConfig,
 } from "./connectionsSlice";
+import {
+  dismissKnowledgeGap,
+  refreshEvalResults,
+  refreshKnowledgeGaps,
+  refreshRunFeedback,
+  refreshWorkspaceEvals,
+  runWorkflowEvals,
+  saveRunAsEvalCase,
+  submitRunFeedback,
+} from "./evalsAndFeedbackSlice";
 import { refreshModels, refreshTools } from "./registrySlice";
 import {
   handleIncomingEvent,
@@ -73,6 +83,9 @@ export {
   getDaemonMode,
   getDaemonUrl,
   getDefaultModel,
+  getEvalRunsForWorkflow,
+  getFeedbackForRun,
+  getKnowledgeGaps,
   getKnowledgeIndexStatuses,
   getKnowledgeIndexStatusFor,
   getLastTestRunSummary,
@@ -86,6 +99,7 @@ export {
   getPendingApprovals,
   getPendingAttentionCount,
   getPendingHumanInputs,
+  getPendingRunWaitsCount,
   getRuns,
   getSandboxAllowedHosts,
   getSchedulesYamlDraft,
@@ -112,6 +126,7 @@ export {
   getToolConfigs,
   getTools,
   getToolsYamlDraft,
+  getUnresolvedFeedbackCount,
   getWorkflowDetail,
   getWorkflowDraft,
   getWorkflowLiveDetail,
@@ -120,12 +135,16 @@ export {
   getConversationRevision,
   getWorkflows,
   getWorkspaceConfig,
+  getWorkspaceEvalDiagnostics,
+  getWorkspaceEvalSuites,
   getWorkspaces,
   getWorkspaceTestDiagnostics,
   getWorkspaceTestSuites,
   isBooted,
   isCommandPaletteOpen,
+  isEvalsRunning,
   isGroupBySession,
+  isKnowledgeGapsLoading,
   isNewRunModalOpen,
   isRunDetailOpen,
   isSidebarOpen,
@@ -192,6 +211,16 @@ export {
   saveWorkflow,
   validateWorkflowDraft,
 } from "./workflowsAndTestsSlice";
+export {
+  dismissKnowledgeGap,
+  refreshEvalResults,
+  refreshKnowledgeGaps,
+  refreshRunFeedback,
+  refreshWorkspaceEvals,
+  runWorkflowEvals,
+  saveRunAsEvalCase,
+  submitRunFeedback,
+} from "./evalsAndFeedbackSlice";
 export {
   deleteMcpServer,
   deleteModel,
@@ -260,6 +289,7 @@ export function selectSection(next: AppSection) {
     void refreshStats();
     void refreshSchedules();
     void refreshServices();
+    void refreshKnowledgeGaps();
   } else if (next === "schedules") {
     void refreshSchedules();
     void refreshServices();
@@ -270,6 +300,8 @@ async function loadWorkspaceResources(workspaceId: string) {
   await Promise.all([
     refreshWorkflows(workspaceId),
     refreshWorkspaceTests(workspaceId),
+    refreshWorkspaceEvals(workspaceId),
+    refreshKnowledgeGaps(workspaceId),
     refreshTools(workspaceId),
     refreshConnections(workspaceId).catch(() => {}),
     refreshActors(workspaceId).catch(() => {}),
@@ -410,6 +442,8 @@ export async function bootstrapApp() {
       refreshWorkspaceConfig(resolvedWs),
       fetchMarkletEnvDts(),
       refreshWorkspaceTests(resolvedWs),
+      refreshWorkspaceEvals(resolvedWs),
+      refreshKnowledgeGaps(resolvedWs),
       refreshSecrets(resolvedWs),
       refreshSchedules(resolvedWs),
       refreshServices(resolvedWs),

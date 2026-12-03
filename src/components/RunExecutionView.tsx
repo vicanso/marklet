@@ -4,12 +4,18 @@ import {
   formatJsonPretty,
   formatTokenUsageParts,
   hasEditedArgsDiff,
+  isTerminalRunStatus,
   runStatusBadgeVariant,
   runStatusIndicator,
   runStatusLabel,
 } from "../lib/statusFormat";
 import { formatDuration } from "../lib/time";
-import type { ApprovalRequestRecord, RunDetail } from "../store/types";
+import type {
+  ApprovalRequestRecord,
+  FeedbackRating,
+  FeedbackRecord,
+  RunDetail,
+} from "../store/types";
 import {
   alpha,
   Badge,
@@ -34,6 +40,7 @@ import { ApprovalCard } from "./ApprovalCard";
 import { RunCitationChips } from "./CitationChips";
 import { ConversationTurnsAccordion } from "./ConversationTurnsAccordion";
 import { HumanInputCard } from "./HumanInputCard";
+import { RunFeedbackSection } from "./RunFeedbackSection";
 import { parseSqlRejectedError, RunActorBadge, SqlRejectedCallout } from "./SqlExecutionCard";
 import { StepTimeline } from "./StepTimeline";
 
@@ -219,6 +226,10 @@ export interface RunExecutionViewProps {
   conversationTurns?: import("../store/types").ConversationTurnView[];
   /** Optional handler when user opens a prior conversation turn's run detail. */
   onOpenTurnRun?: (traceId: string) => void;
+  /** Optional preloaded feedback entries (defaults to live store state). */
+  feedbackEntries?: FeedbackRecord[];
+  /** Optional feedback submit override for standalone tests/harnesses. */
+  onSubmitFeedback?: (rating: FeedbackRating, correction?: string) => Promise<void> | void;
 }
 
 export function RunExecutionView(props: RunExecutionViewProps) {
@@ -491,6 +502,18 @@ export function RunExecutionView(props: RunExecutionViewProps) {
             testIdPrefix="run-citation"
           />
         </View>
+      </If>
+
+      {/* Run Feedback 👍/👎 & correction form on completed/failed non-eval runs */}
+      <If when={isTerminalRunStatus(props.detail.run.status) && props.detail.run.origin?.kind !== "eval"}>
+        <RunFeedbackSection
+          traceId={props.detail.run.trace_id}
+          workspaceId={props.detail.run.workspace_id}
+          actor={props.detail.run.actor ?? undefined}
+          compact={props.compact}
+          entries={props.feedbackEntries}
+          onSubmitFeedback={props.onSubmitFeedback}
+        />
       </If>
     </View>
   );

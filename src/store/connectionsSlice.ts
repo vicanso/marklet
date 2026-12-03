@@ -1,5 +1,6 @@
 import { L } from "../lib/i18n";
 import { pushToast } from "../ui";
+import { refreshKnowledgeGaps } from "./evalsAndFeedbackSlice";
 import { refreshTools } from "./registrySlice";
 import { refreshHealth } from "./schedulesAndSystemSlice";
 import { apiJson, getActiveWorkspaceId, storeSignals } from "./state";
@@ -207,9 +208,19 @@ export async function upsertKnowledgeDocument(
     doc,
   );
   void fetchKnowledgeIndexStatus(connectionName, workspaceId).catch(() => {});
+  if (doc.resolve_gap_key || (doc.feedback_ids?.length ?? 0) > 0) {
+    void refreshKnowledgeGaps(workspaceId).catch(() => {});
+  }
+  const resolvedCount = res.resolved_feedback_count ?? 0;
   pushToast({
     title: L(`Saved document ${res.doc_id}`, `已写入文档 ${res.doc_id}`),
-    description: L(`${res.chunks_indexed} chunk(s) indexed`, `已索引 ${res.chunks_indexed} 个分块`),
+    description:
+      resolvedCount > 0
+        ? L(
+            `${res.chunks_indexed} chunk(s) indexed · ${resolvedCount} feedback resolved`,
+            `已索引 ${res.chunks_indexed} 个分块 · 已解决 ${resolvedCount} 条反馈`,
+          )
+        : L(`${res.chunks_indexed} chunk(s) indexed`, `已索引 ${res.chunks_indexed} 个分块`),
     tone: "success",
   });
   return res;

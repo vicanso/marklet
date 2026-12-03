@@ -595,12 +595,15 @@ export interface KnowledgeUpsertInput {
   title: string;
   content: string;
   source_url?: string | null;
+  resolve_gap_key?: string | null;
+  feedback_ids?: string[] | null;
 }
 
 export interface KnowledgeUpsertResult {
   doc_id: string;
   path: string;
   chunks_indexed: number;
+  resolved_feedback_count?: number;
 }
 
 export interface KnowledgeDeleteResult {
@@ -996,3 +999,5 @@ export interface SaveTestCaseResult {
   case_name: string;
   workflow_name: string;
 }
+
+export * from "./evalTypes";

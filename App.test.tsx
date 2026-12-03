@@ -5,6 +5,12 @@ import {
   resolveStepCitations,
 } from "./src/components/CitationChips";
 import { computeEffectiveRunMetrics } from "./src/components/RunExecutionView";
+import { buildGapDocDefaults } from "./src/pages/overview/OverviewKnowledgeGapWriteModal";
+import {
+  buildEvalCaseRows,
+  evalAssertionLabel,
+  evalDiffBadgeSpec,
+} from "./src/pages/workflows/WorkflowEvalsPanel";
 import { workflowUsesAdhocSqlQuery } from "./src/components/workflow-builder/WorkflowAllowedActorsField";
 import { isSqlToolTrace, parseSqlRejectedError } from "./src/components/SqlExecutionCard";
 import {
@@ -56,6 +62,8 @@ import {
   serializeWorkflowMarkdown,
 } from "./src/lib/workflowSerializer";
 import type {
+  EvalRunSummary,
+  EvalSuiteSummary,
   ModelConfig,
   ParsedWorkflow,
   RunDetail,
@@ -3375,7 +3383,7 @@ test("Phase 8B: serializer conversation round-trip, advanced counters, variable 
 });
 
 test(
-  "Phase 8B: ConversationRunHarness renders Queued badge/cancel, Accordion prior turns, and Chat List [S1] Citation Popover + disabled Add to Eval Suite",
+  "Phase 8B: ConversationRunHarness renders Queued badge/cancel, Accordion prior turns, and Chat List [S1] Citation Popover + enabled Add to Eval Suite",
   async () => {
     const app = await open("./src/components/ConversationRunHarness.tsx", {
       platform: "macos",
@@ -3418,9 +3426,10 @@ test(
     await app.keyboard.press("escape");
     await app.waitFor("id:wf-chat-citation-0-popover-content-S1", { state: "gone", timeout: 10_000 });
 
-    // Disabled "Add to Eval Suite" shows tooltip anchor and stays non-interactive
+    // Completed turn enables "Add to Eval Suite" and removes legacy Phase 9 placeholder tooltip
     await app.waitFor("id:wf-chat-add-eval-0", { timeout: 10_000 });
-    expect(app.shows("id:wf-chat-add-eval-0-tooltip-anchor")).toBe(true);
+    expect(app.shows("id:wf-chat-add-eval-0-tooltip-anchor")).toBe(false);
+    expect(app.shows("id:wf-chat-add-eval-1")).toBe(true);
   },
   35_000,
 );
@@ -3577,6 +3586,306 @@ test(
         return nextKey.length > 0 && nextKey !== initialConvKey;
       },
       { timeout: 10_000 },
+    );
+  },
+  90_000,
+);
+
+test("Phase 9B unit: eval case merger, diff badges, assertion labels, KB gap doc defaults, and eval run origin", () => {
+  expect(evalDiffBadgeSpec("regression").variant).toBe("danger");
+  expect(evalDiffBadgeSpec("fixed").variant).toBe("info");
+  expect(evalDiffBadgeSpec("unchanged_fail").variant).toBe("warn");
+  expect(evalDiffBadgeSpec("unchanged_pass").variant).toBe("neutral");
+  expect(evalDiffBadgeSpec("new").variant).toBe("accent");
+
+  expect(["Status", "状态"]).toContain(evalAssertionLabel("status"));
+  expect(["Citations", "引用"]).toContain(evalAssertionLabel("citations_include"));
+  expect(["SQL result", "SQL 结果"]).toContain(evalAssertionLabel("sql_result"));
+  expect(["Side-effect args", "副作用参数"]).toContain(evalAssertionLabel("side_effect_args"));
+  expect(["LLM Judge", "LLM 评审"]).toContain(evalAssertionLabel("judge"));
+
+  expect(["Eval", "评测"]).toContain(localizeOriginKind("eval", { kind: "eval" }));
+
+  const suite: EvalSuiteSummary = {
+    workflow: "refund_qa",
+    file_name: "refund_qa.eval.yaml",
+    concurrency: 1,
+    cases: [
+      { id: "c1", input: { question: "q1" }, expect: { status: "completed" } },
+      { id: "c2", input: { question: "q2" }, expect: { status: "completed" } },
+    ],
+  };
+  const run: EvalRunSummary = {
+    id: "r1",
+    workspace_id: "ws1",
+    workflow: "refund_qa",
+    passed: 1,
+    failed: 1,
+    total_cases: 2,
+    total_tokens: 120,
+    duration_ms: 80,
+    created_at: "2026-12-03T12:00:00Z",
+    cases: [
+      {
+        case_id: "c1",
+        passed: false,
+        diff_status: "regression",
+        failures: ["mismatch"],
+        assertions: [],
+        intercepted_calls: [],
+        total_tokens: 60,
+        duration_ms: 40,
+      },
+      {
+        case_id: "legacy_case",
+        passed: true,
+        diff_status: "unchanged_pass",
+        failures: [],
+        assertions: [],
+        intercepted_calls: [],
+        total_tokens: 60,
+        duration_ms: 40,
+      },
+    ],
+  };
+  const merged = buildEvalCaseRows(suite, run);
+  expect(merged.map((m) => m.caseId)).toEqual(["c1", "c2", "legacy_case"]);
+  expect(merged[0]?.result?.diff_status).toBe("regression");
+  expect(merged[1]?.result).toBeUndefined();
+  expect(merged[2]?.spec).toBeUndefined();
+
+  const defaults = buildGapDocDefaults({
+    group_key: "refund arrival sla",
+    sample_question: "When will refunds arrive?",
+    count: 2,
+    signals: { empty: 1, citation: 0, down: 1 },
+    latest_correction: "Approved refunds arrive in 1-3 business days.",
+    latest_runs: [],
+    feedback_ids: ["fb-1"],
+  });
+  expect(defaults.docId).toBe("gap-refund-arrival-sla");
+  expect(defaults.title).toBe("When will refunds arrive?");
+  expect(defaults.content).toContain("Approved refunds arrive in 1-3 business days.");
+});
+
+test(
+  "Phase 9B: EvalAndFeedbackHarness renders Evals regression/judge/SQL/citation/intercepted breakdowns, Run Feedback submission, and Knowledge Gaps card",
+  async () => {
+    const app = await open("./src/components/EvalAndFeedbackHarness.tsx", {
+      platform: "macos",
+      width: 1280,
+      height: 880,
+    });
+
+    // 1. Evals panel pass rate + Regression / Fixed badges + expanded breakdown
+    await app.waitFor("id:wf-evals-panel", { timeout: 10_000 });
+    await app.waitFor("id:wf-eval-pass-rate", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("50%"))).toBe(true);
+    expect(app.texts().some((t) => t === "Regression" || t === "回归")).toBe(true);
+    expect(app.texts().some((t) => t === "Fixed" || t === "已修复")).toBe(true);
+
+    await app.press("id:wf-eval-case-trigger-refund_eta_policy");
+    await app.waitFor("id:wf-eval-judge-refund_eta_policy", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("0.42 / 0.70"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("Missing explicit 1-3 business days timeline."))).toBe(true);
+    await app.waitFor("id:wf-eval-intercepted-refund_eta_policy", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("crm.issue_refund"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("Matched docs:refund_policy.md"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("ORD-2026001"))).toBe(true);
+
+    // 2. Run Feedback form submission (down + correction) -> list entry appears
+    await app.waitFor("id:run-feedback-down-btn", { timeout: 10_000 });
+    await app.press("id:run-feedback-down-btn");
+    await app.waitFor("id:run-feedback-correction-input", { timeout: 10_000 });
+    await app.type("id:run-feedback-correction-input", "Include refund_policy.md [S1] citation");
+    await app.press("id:run-feedback-submit-btn");
+    await app.waitFor("id:run-feedback-list", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("Include refund_policy.md [S1] citation"))).toBe(true);
+
+    // 3. Overview Knowledge Gaps section renders counts, signals, and latest correction
+    await app.waitFor("id:overview-knowledge-gaps-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-gap-card-0", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("海外订单怎么退税？"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("跨境订单请联系税务专员开具离境退税单。"))).toBe(true);
+    expect(app.shows("id:overview-gap-add-eval-0")).toBe(true);
+    expect(app.shows("id:overview-gap-write-kb-0")).toBe(true);
+    expect(app.shows("id:overview-gap-dismiss-0")).toBe(true);
+  },
+  35_000,
+);
+
+test(
+  "Phase 9B E2E: Chat Add to Eval Suite, Evals tab execution & regression badge, Run Feedback, Overview Knowledge Gaps + KB write modal + Dismiss, and Sidebar unresolved count",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 860,
+    });
+
+    const suffix = Date.now().toString(36);
+    const wfName = `p9_eval_wf_${suffix}`;
+
+    // 1. Add a read_write knowledge connection (`kb_corrections`) for human-approved gap remediation
+    await app.waitFor("id:nav-tools", { timeout: 15_000 });
+    await app.press("id:nav-tools");
+    await app.waitFor("id:tools-tab-connections", { timeout: 10_000 });
+    await app.press("id:tools-tab-connections");
+    await app.waitFor("id:add-connection-btn", { timeout: 10_000 });
+    await app.press("id:add-connection-btn");
+    await app.waitFor("id:conn-kind-knowledge", { timeout: 10_000 });
+    await app.press("id:conn-kind-knowledge");
+    await app.type("id:conn-name-input", "kb_corrections");
+    await app.press("id:conn-access-read_write");
+    await app.type("id:conn-kb-ingest-dir-input", "./knowledge/ingested");
+    await app.press("id:conn-save-btn");
+    await app.waitUntil(() => !app.shows("id:conn-editor-dialog"), { timeout: 15_000 });
+
+    // 2. Create conversation-enabled workflow and run one Chat turn
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:new-wf-name-input", { timeout: 10_000 });
+    await app.type("id:new-wf-name-input", wfName);
+    await app.press("id:create-workflow-submit-btn");
+    await app.waitUntil(() => !app.shows("id:create-workflow-submit-btn"), { timeout: 10_000 });
+
+    await app.waitFor("id:wf-view-editor", { timeout: 10_000 });
+    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    await app.clear("id:wf-markdown-editor");
+    await app.type(
+      "id:wf-markdown-editor",
+      [
+        "---",
+        `name: ${wfName}`,
+        "description: Phase 9 interactive eval and feedback workflow",
+        "model: mock-smart",
+        'conversation: { max_turns: 10, ttl: "24h" }',
+        'input_schema: { type: object, properties: { question: { type: string, title: Question, default: "When will my refund arrive?" } }, required: ["question"] }',
+        "---",
+        "",
+        "Answer refund SLA question cleanly: {{input.question}}",
+      ].join("\n"),
+    );
+    await app.press("id:save-workflow-btn");
+    await app.waitUntil(
+      () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+      { timeout: 10_000 },
+    );
+
+    // Send a multi-turn chat message and click enabled "Add to Eval Suite"
+    await app.waitFor("id:wf-pane-tab-chat", { timeout: 15_000 });
+    await app.press("id:wf-pane-tab-chat");
+    await app.waitFor("id:wf-chat-input", { timeout: 10_000 });
+    await app.type("id:wf-chat-input", "When does VIP refund arrive?");
+    await app.press("id:wf-chat-send-btn");
+    await app.waitFor("id:wf-chat-turn-0", { timeout: 15_000 });
+    await app.waitFor("id:wf-chat-add-eval-0", { timeout: 15_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("处理完成")),
+      { timeout: 15_000 },
+    );
+    await app.press("id:wf-chat-add-eval-0");
+    await app.waitFor("id:wf-chat-open-evals-0", { timeout: 15_000 });
+
+    // 3. Switch to "Evals" tab -> run Run 1 (pass, New) -> break workflow citations -> run Run 2 (fail, Regression!)
+    await app.press("id:wf-chat-open-evals-0");
+    await app.waitFor("id:wf-evals-panel", { timeout: 10_000 });
+    await app.waitFor("id:wf-run-evals-btn", { timeout: 10_000 });
+    await app.press("id:wf-run-evals-btn");
+    await app.waitFor("id:wf-eval-pass-rate", { timeout: 20_000 });
+    expect(app.texts().some((t) => t.includes("100%"))).toBe(true);
+    expect(app.texts().some((t) => t === "New" || t === "新增")).toBe(true);
+
+    // Update workflow to require citations without searching so Run 2 fails -> real backend Regression badge
+    await app.clear("id:wf-markdown-editor");
+    await app.type(
+      "id:wf-markdown-editor",
+      [
+        "---",
+        `name: ${wfName}`,
+        "description: Trigger citation_missing regression on second eval run",
+        "model: mock-smart",
+        "conversation: { max_turns: 10 }",
+        'input_schema: { type: object, properties: { question: { type: string, title: Question, default: "When will my refund arrive?" } }, required: ["question"] }',
+        "steps: [{ id: answer, type: llm, citations: required, terminal: true }]",
+        "---",
+        "",
+        "## answer",
+        "Cite policy for {{input.question}}",
+      ].join("\n"),
+    );
+    await app.press("id:save-workflow-btn");
+    await app.waitUntil(
+      () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+      { timeout: 10_000 },
+    );
+    await app.press("id:wf-run-evals-btn");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("0%")) && app.texts().some((t) => t === "Regression" || t === "回归"),
+      { timeout: 25_000 },
+    );
+
+    // 4. Open run detail via Runs -> submit 👎 Run Feedback -> verify list + Sidebar Needs attention unresolved count
+    await app.press("id:wf-pane-tab-chat");
+    await app.waitFor("id:wf-chat-open-run-0", { timeout: 10_000 });
+    await app.press("id:wf-chat-open-run-0");
+    await app.waitFor("id:run-feedback-down-btn", { timeout: 10_000 });
+    await app.press("id:run-feedback-down-btn");
+    await app.waitFor("id:run-feedback-correction-input", { timeout: 10_000 });
+    await app.type("id:run-feedback-correction-input", "VIP refunds settle within 1-3 business days.");
+    await app.press("id:run-feedback-submit-btn");
+    await app.waitFor("id:run-feedback-list", { timeout: 15_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("VIP refunds settle within 1-3 business days.")),
+      { timeout: 10_000 },
+    );
+
+    // Sidebar Needs attention shows unresolved feedback item -> clicking jumps to Overview Knowledge Gaps
+    await app.waitFor("id:side-approvals", { timeout: 10_000 });
+    await app.waitFor("id:side-unresolved-feedback", { timeout: 10_000 });
+    await app.press("id:side-unresolved-feedback");
+
+    // 5. Overview "Feedback & knowledge gaps" + Add to Eval Suite + KB Write Modal + verification of resolved feedback
+    await app.waitFor("id:overview-knowledge-gaps-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-gap-card-0", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("When does VIP refund arrive?"))).toBe(true);
+    await app.press("id:overview-gap-add-eval-0");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("eval suite") || t.includes("评测集")),
+      { timeout: 10_000 },
+    );
+    await app.press("id:overview-gap-write-kb-0");
+    await app.waitFor("id:overview-gap-write-modal", { timeout: 10_000 });
+    await app.waitFor("id:gap-write-doc-id-input", { timeout: 10_000 });
+    expect(app.value("id:gap-write-content-input")).toContain("VIP refunds settle within 1-3 business days.");
+    await app.press("id:gap-write-confirm-btn");
+    await app.waitUntil(() => !app.shows("id:overview-gap-write-modal"), { timeout: 15_000 });
+    await app.waitUntil(
+      () => !app.shows("id:side-unresolved-feedback"),
+      { timeout: 15_000 },
+    );
+
+    // 6. Verify Dismiss workflow on a fresh second negative feedback item
+    await app.press("id:nav-sessions");
+    await app.waitUntil(
+      () => app.texts().some((t) => t === wfName),
+      { timeout: 10_000 },
+    );
+    await app.press(`text:${wfName}`);
+    await app.waitFor("id:run-feedback-down-btn", { timeout: 10_000 });
+    await app.press("id:run-feedback-down-btn");
+    await app.waitFor("id:run-feedback-correction-input", { timeout: 10_000 });
+    await app.type("id:run-feedback-correction-input", "Duplicate SLA feedback to dismiss");
+    await app.press("id:run-feedback-submit-btn");
+    await app.waitFor("id:side-unresolved-feedback", { timeout: 15_000 });
+    await app.press("id:side-unresolved-feedback");
+    await app.waitFor("id:overview-gap-dismiss-0", { timeout: 10_000 });
+    await app.press("id:overview-gap-dismiss-0");
+    await app.waitUntil(
+      () => !app.shows("id:overview-gap-dismiss-0") && !app.shows("id:side-unresolved-feedback"),
+      { timeout: 15_000 },
     );
   },
   90_000,

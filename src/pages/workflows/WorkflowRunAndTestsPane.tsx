@@ -1,5 +1,6 @@
 import { effect, Scroll, signal, Text, View } from "nsh";
 import { WorkflowChatPanel } from "./WorkflowChatPanel";
+import { WorkflowEvalsPanel } from "./WorkflowEvalsPanel";
 import { RunExecutionView } from "../../components/RunExecutionView";
 import {
   buildPayloadFromSchemaValues,
@@ -16,14 +17,18 @@ import {
   getTestResultsByKey,
   getWorkflowDetail,
   getWorkflowPaneTab,
+  getWorkspaceEvalSuites,
   getWorkspaceTestDiagnostics,
   getWorkspaceTestSuites,
   isTestsRunning,
   openRunDetail,
+  refreshEvalResults,
+  refreshWorkspaceEvals,
   refreshWorkspaceTests,
   setWorkflowPaneTab,
 } from "../../store/appStore";
 import type {
+  EvalSuiteSummary,
   RunDetail,
   TestCaseResult,
   WorkflowTestCaseSummary,
@@ -101,6 +106,22 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
 
   const directTestCases = (): WorkflowTestCaseSummary[] => currentTestSuite()?.cases ?? [];
 
+  const currentEvalSuite = (): EvalSuiteSummary | null => {
+    const selected = getSelectedWorkflowName();
+    const canonical = currentWfCanonicalName();
+    const fileStem = getWorkflowDetail()?.file_name?.replace(/\.md$/, "");
+    return (
+      getWorkspaceEvalSuites().find(
+        (s) =>
+          (canonical && s.workflow === canonical) ||
+          (selected && s.workflow === selected) ||
+          (fileStem && s.file_name === `${fileStem}.eval.yaml`),
+      ) ?? null
+    );
+  };
+
+  const currentEvalCasesCount = () => currentEvalSuite()?.cases.length ?? 0;
+
   const lookupCaseResult = (wfName: string, caseName: string): TestCaseResult | undefined =>
     getTestResultsByKey()[`${wfName}::${caseName}`];
 
@@ -170,11 +191,22 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
                 count: directTestCases().length > 0 ? directTestCases().length : undefined,
                 testID: "wf-pane-tab-tests",
               },
+              {
+                value: "evals",
+                label: L("Evals", "评测"),
+                count: currentEvalCasesCount() > 0 ? currentEvalCasesCount() : undefined,
+                testID: "wf-pane-tab-evals",
+              },
             ]}
             onChange={(v) => {
               setWorkflowPaneTab(v);
               if (v === "tests") {
                 void refreshWorkspaceTests(getActiveWorkspaceId());
+              } else if (v === "evals") {
+                const wsId = getActiveWorkspaceId();
+                const wfName = currentWfCanonicalName();
+                void refreshWorkspaceEvals(wsId);
+                if (wfName) void refreshEvalResults(wfName, 20, wsId);
               }
             }}
           />
@@ -596,6 +628,12 @@ export function WorkflowRunAndTestsPane(props: WorkflowRunAndTestsPaneProps) {
                 </View>
               </If>
             </View>
+          </If>
+          <If when={getWorkflowPaneTab() === "evals"}>
+            <WorkflowEvalsPanel
+              workflowName={currentWfCanonicalName()}
+              fileStem={getWorkflowDetail()?.file_name?.replace(/\.md$/, "")}
+            />
           </If>
             </View>
           </Scroll>

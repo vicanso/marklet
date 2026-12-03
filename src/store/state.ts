@@ -9,7 +9,12 @@ import type {
   ConnectionConfig,
   ConnectionConfigDiagnostic,
   DaemonHealth,
+  EvalFileDiagnostic,
+  EvalRunSummary,
+  EvalSuiteSummary,
+  FeedbackRecord,
   HumanInputRequestRecord,
+  KnowledgeGapsResponse,
   KnowledgeIndexStatus,
   ManagedServiceConfig,
   ManagedServiceStatus,
@@ -69,13 +74,20 @@ export const storeSignals = {
   workflowDraft: signal<string>(""),
   workflowLiveTraceId: signal<string | null>(null),
   workflowLiveDetail: signal<RunDetail | null>(null),
-  workflowPaneTab: signal<"run" | "chat" | "tests">("run"),
+  workflowPaneTab: signal<"run" | "chat" | "tests" | "evals">("run"),
   conversationRevision: signal(0),
   workspaceTestSuites: signal<WorkflowTestSuiteSummary[]>([]),
   workspaceTestDiagnostics: signal<TestFileDiagnostic[]>([]),
   lastTestRunSummary: signal<RunTestsSummary | null>(null),
   testResultsByKey: signal<Record<string, TestCaseResult>>({}),
   testsRunning: signal<boolean>(false),
+  workspaceEvalSuites: signal<EvalSuiteSummary[]>([]),
+  workspaceEvalDiagnostics: signal<EvalFileDiagnostic[]>([]),
+  evalRunsByWorkflow: signal<Record<string, EvalRunSummary[]>>({}),
+  evalsRunning: signal<boolean>(false),
+  feedbackByRunId: signal<Record<string, FeedbackRecord[]>>({}),
+  knowledgeGaps: signal<KnowledgeGapsResponse | null>(null),
+  knowledgeGapsLoading: signal<boolean>(false),
 
   tools: signal<UnifiedToolInfo[]>([]),
   mcpServers: signal<McpServerStatus[]>([]),
@@ -150,9 +162,13 @@ export const getStreamingText = (traceId: string) =>
   storeSignals.streamingOutputs()[traceId] ?? "";
 export const getPendingApprovals = () => storeSignals.pendingApprovals();
 export const getPendingHumanInputs = () => storeSignals.pendingHumanInputs();
-export const getPendingAttentionCount = () =>
+export const getPendingRunWaitsCount = () =>
   storeSignals.pendingApprovals().length + storeSignals.pendingHumanInputs().length;
-export const getPendingApprovalCount = getPendingAttentionCount;
+export const getUnresolvedFeedbackCount = () =>
+  storeSignals.knowledgeGaps()?.total_unresolved_down ?? 0;
+export const getPendingAttentionCount = () =>
+  getPendingRunWaitsCount() + getUnresolvedFeedbackCount();
+export const getPendingApprovalCount = getPendingRunWaitsCount;
 
 export const getWorkflows = () => storeSignals.workflows();
 export const getSelectedWorkflowName = () => storeSignals.selectedWorkflowName();
@@ -162,7 +178,7 @@ export const getWorkflowLiveTraceId = () => storeSignals.workflowLiveTraceId();
 export const getWorkflowLiveDetail = () => storeSignals.workflowLiveDetail();
 export const getWorkflowPaneTab = () => storeSignals.workflowPaneTab();
 export const getConversationRevision = () => storeSignals.conversationRevision();
-export const setWorkflowPaneTab = (tab: "run" | "chat" | "tests") => {
+export const setWorkflowPaneTab = (tab: "run" | "chat" | "tests" | "evals") => {
   storeSignals.workflowPaneTab.set(tab);
 };
 export const getWorkspaceTestSuites = () => storeSignals.workspaceTestSuites();
@@ -170,6 +186,14 @@ export const getWorkspaceTestDiagnostics = () => storeSignals.workspaceTestDiagn
 export const getLastTestRunSummary = () => storeSignals.lastTestRunSummary();
 export const getTestResultsByKey = () => storeSignals.testResultsByKey();
 export const isTestsRunning = () => storeSignals.testsRunning();
+export const getWorkspaceEvalSuites = () => storeSignals.workspaceEvalSuites();
+export const getWorkspaceEvalDiagnostics = () => storeSignals.workspaceEvalDiagnostics();
+export const getEvalRunsForWorkflow = (workflow: string) =>
+  storeSignals.evalRunsByWorkflow()[workflow] ?? [];
+export const isEvalsRunning = () => storeSignals.evalsRunning();
+export const getFeedbackForRun = (runId: string) => storeSignals.feedbackByRunId()[runId] ?? [];
+export const getKnowledgeGaps = () => storeSignals.knowledgeGaps();
+export const isKnowledgeGapsLoading = () => storeSignals.knowledgeGapsLoading();
 
 export const getTools = () => storeSignals.tools();
 export const getMcpServers = () => storeSignals.mcpServers();

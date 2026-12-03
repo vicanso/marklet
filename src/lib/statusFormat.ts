@@ -155,6 +155,8 @@ export function localizeOriginKind(source: string, origin?: RunOrigin | null): s
       return "HTTP API";
     case "test":
       return L("Test", "测试");
+    case "eval":
+      return L("Eval", "评测");
     default:
       return localizeRunSource(kind);
   }
