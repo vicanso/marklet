@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { computeEffectiveRunMetrics } from "./src/components/RunExecutionView";
+import { workflowUsesAdhocSqlQuery } from "./src/components/workflow-builder/WorkflowAllowedActorsField";
 import { isSqlToolTrace, parseSqlRejectedError } from "./src/components/SqlExecutionCard";
 import {
   cloneSqlAdhocConfig,
@@ -2543,10 +2544,23 @@ test("Phase 6B serializer, connectionHelpers, SQL trace parser, and step helpers
   const toolBlock = md.split("- id: escalate")[0] ?? "";
   expect(toolBlock).not.toContain('id: "user:bob"');
 
-  // Step advanced counter & meta.empty branch chips
+  // Step advanced counter, meta.empty branch chips, and adhoc SQL detector (llm + tool + cases)
   expect(countStepAdvancedConfig(parsed.steps[1]!)).toBe(1);
   const chips = buildBranchOnChips(doc, 1);
   expect(chips.includes("{{steps.fetch_orders.meta.empty}}")).toBe(true);
+  expect(workflowUsesAdhocSqlQuery(doc)).toBe(true);
+  expect(
+    workflowUsesAdhocSqlQuery({
+      ...doc,
+      steps: [{ id: "route_sql", type: "tool", on: "{{input.mode}}", cases: { a: "orders.query" } }],
+    }),
+  ).toBe(true);
+  expect(
+    workflowUsesAdhocSqlQuery({
+      ...doc,
+      steps: [{ id: "plain_llm", type: "llm", tools: ["orders.describe"] }],
+    }),
+  ).toBe(false);
 
   // 2. connectionHelpers SQL adhoc validation & schema merge
   const writeAdhoc = validateConnectionDraft({
@@ -2759,6 +2773,10 @@ test(
     await app.waitFor("id:wf-settings-toggle", { timeout: 10_000 });
     await app.press("id:wf-settings-toggle");
     await app.waitFor("id:wf-allowed-actors-editor", { timeout: 10_000 });
+    expect(app.shows("id:wf-allowed-actor-chip-all")).toBe(true);
+    expect(app.shows("id:wf-allowed-actor-chip-system__")).toBe(true);
+    expect(app.texts().includes("group:*")).toBe(false);
+    expect(app.texts().includes("user:*")).toBe(false);
     await app.waitFor("id:wf-allowed-actor-chip-group_support_team", { timeout: 10_000 });
     await app.press("id:wf-allowed-actor-chip-group_support_team");
     await app.type("id:wf-allowed-actors-input", "user:charlie");

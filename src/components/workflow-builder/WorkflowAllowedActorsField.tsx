@@ -1,7 +1,7 @@
 import { signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
-import { getActorGroups } from "../../store/appStore";
+import { getActorGroups, getConnections } from "../../store/appStore";
 import {
   alpha,
   Button,
@@ -15,13 +15,34 @@ import {
   ToggleChipGroup,
 } from "../../ui";
 
-function workflowUsesAdhocSqlQuery(doc: EditableWorkflowDoc): boolean {
-  return doc.steps.some(
-    (s) =>
-      s.type === "llm" &&
-      Array.isArray(s.tools) &&
-      s.tools.some((t) => t.trim().endsWith(".query")),
+export function workflowUsesAdhocSqlQuery(doc: EditableWorkflowDoc): boolean {
+  const adhocSqlConns = new Set(
+    getConnections()
+      .filter((c) => c.kind === "sql" && c.adhoc?.enabled)
+      .map((c) => c.name),
   );
+  const matchesQuery = (ref?: string | null): boolean => {
+    const trimmed = ref?.trim() ?? "";
+    if (!trimmed) return false;
+    if (trimmed.endsWith(".query")) return true;
+    if (trimmed.endsWith(".*")) {
+      const connName = trimmed.slice(0, -2);
+      return adhocSqlConns.has(connName);
+    }
+    return false;
+  };
+  return doc.steps.some((s) => {
+    if (s.type === "llm") {
+      return Array.isArray(s.tools) && s.tools.some((t) => matchesQuery(t));
+    }
+    if (s.type === "tool") {
+      return (
+        matchesQuery(s.tool) ||
+        Object.values(s.cases ?? {}).some((target) => matchesQuery(target))
+      );
+    }
+    return false;
+  });
 }
 
 function normalizeEntries(list: string[] | undefined): string[] {
@@ -49,7 +70,7 @@ export function WorkflowAllowedActorsField(props: {
     const groupEntries = Object.keys(getActorGroups())
       .sort()
       .map((name) => `group:${name}`);
-    const builtIns = ["system:*", "system:schedule", "group:*", "user:*"];
+    const builtIns = ["*", "system:*", "system:schedule"];
     const seen = new Set<string>();
     const out: string[] = [];
     for (const v of [...groupEntries, ...builtIns]) {
@@ -96,8 +117,8 @@ export function WorkflowAllowedActorsField(props: {
     <Field
       label={L("Allowed Actors", "允许执行主体 (allowed_actors)")}
       description={L(
-        "Required for workflows calling SQL ad-hoc queries (.query). Supports user:*, group:<name>, system:*, and exact IDs.",
-        "调用临时 SQL (.query) 的工作流必须声明至少一项；支持 user:*、group:<组名>、system:* 与具体主体 ID。",
+        "Required for workflows calling SQL ad-hoc queries (.query). Supports *, group:<name>, system:*, user:<id>, and exact IDs.",
+        "调用临时 SQL (.query) 的工作流必须声明至少一项；支持 *、group:<组名>、system:*、user:<id> 与具体主体 ID。",
       )}
     >
       <View
@@ -125,7 +146,7 @@ export function WorkflowAllowedActorsField(props: {
           <Each of={quickPickValues()} key={(val) => val}>
             {(val) => (
               <ToggleChip
-                testID={`wf-allowed-actor-chip-${val().replace(/[^a-zA-Z0-9_-]/g, "_")}`}
+                testID={`wf-allowed-actor-chip-${val() === "*" ? "all" : val().replace(/[^a-zA-Z0-9_-]/g, "_")}`}
                 size="xs"
                 monospace
                 tone="info"
