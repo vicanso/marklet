@@ -55,7 +55,7 @@ export function Button(props: {
   expanded?: boolean;
   /** Whether the button opens a menu or popover (ARIA `aria-haspopup`). */
   hasPopup?: boolean;
-  onPress: () => void;
+  onPress?: () => void;
   testID?: string;
   accessibilityLabel?: string;
   accessibilityDescribedBy?: ViewRef | null;
@@ -134,7 +134,7 @@ export function Button(props: {
       selected={props.checked}
       expanded={props.expanded}
       hasPopup={props.hasPopup}
-      onPress={() => !idle() && props.onPress()}
+      onPress={() => !idle() && props.onPress?.()}
       onMouseEnter={() => over.set(true)}
       onMouseLeave={() => over.set(false)}
       hoverStyle={hover()}
@@ -208,7 +208,7 @@ export function IconButton(props: {
   hasPopup?: boolean;
   /** Show `label` as a tooltip on hover (default on with a pointer). */
   tooltip?: boolean;
-  onPress: () => void;
+  onPress?: () => void;
   testID?: string;
 }) {
   const primary = () => props.variant === "primary";
@@ -229,7 +229,7 @@ export function IconButton(props: {
       selected={props.selected}
       expanded={props.expanded}
       hasPopup={props.hasPopup}
-      onPress={() => !props.disabled && props.onPress()}
+      onPress={() => !props.disabled && props.onPress?.()}
       onMouseEnter={() => over.set(true)}
       onMouseLeave={() => over.set(false)}
       tooltip={showTip() ? <Tooltip label={props.label} shortcut={props.shortcut} /> : undefined}

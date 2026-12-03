@@ -40,10 +40,10 @@ export function popIn(side: PopupSide = "bottom", distance = 4): MotionSpec {
  * none, so the shadow stays in register with the moving panel); `side` is
  * the trigger's side it opens on.
  */
-export function PopIn(props: { side?: PopupSide; class?: string; style?: ViewStyle; children: JSX.Element }) {
+export function PopIn(props: { side?: PopupSide; testID?: string; class?: string; style?: ViewStyle; children: JSX.Element }) {
   const m = createMotion({ enter: popIn(props.side) });
   return (
-    <View class={props.class} style={[props.style ?? null, { transformOrigin: origins[props.side ?? "bottom"], ...m.style }]}>
+    <View testID={props.testID} class={props.class} style={[props.style ?? null, { transformOrigin: origins[props.side ?? "bottom"], ...m.style }]}>
       {props.children}
     </View>
   );

@@ -54,6 +54,9 @@ Every color in TSX comes strictly from `colors` / `tints` / `token()` (`theme.ts
 | Anchor popups, menus, dialogs | `popIn()` (`150ms`, `opacity [0, 1]`, `scale [0.96, 1]`, `4–8pt` slide from trigger edge, `cubic-bezier(0.16, 1, 0.3, 1)`) | Lands immediately (`createMotion`) |
 | `ApprovalCard` entrance | `<Appear>` (`duration.enter` `420ms` fade + `14pt` rise) | Appears immediately at rest |
 | `StepTimeline` chevron | `180ms` (`duration.settle`) `rotate` transition (`0deg` → `90deg`) | Instant toggle |
+| `Accordion` chevron & panel | `180ms` (`duration.settle`) chevron `rotate` (`0deg` → `90deg`) + `revealSpring: motion.control` | Instant rotation & collapse |
+| `Checkbox` indicator | `follow(motion.control)` check/minus mark scale/opacity + `duration.quick` (`120ms`) border/fill | Lands at target immediately (`reduceMotion()`) |
+| `Popover` & `HoverCard` | `<PopIn>` `popIn()` (`150ms`) enter + `duration.quick` (`120ms`) fade/scale exit | Appears and dismisses immediately |
 | `Switch` & `Segmented` thumb | `follow()` spring (`motion.move`) and native `Tabs` thumb spring | Lands at target immediately (`reduceMotion()`) |
 | `MarkdownView` live streaming | Incremental block reuse (`options={{ streaming: true }}`), zero per-token animation | No motion |
 

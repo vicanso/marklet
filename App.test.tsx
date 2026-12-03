@@ -2077,4 +2077,173 @@ test(
   60_000,
 );
 
+async function openUiGallery(app: Awaited<ReturnType<typeof open>>) {
+  await app.waitFor("id:nav-settings", { timeout: 15_000 });
+  await app.press("id:nav-settings");
+  await app.waitFor("id:settings-tab-general", { timeout: 10_000 });
+  if (!app.shows("id:settings-tab-gallery")) {
+    await app.waitFor("id:pref-dev-gallery-switch", { timeout: 10_000 });
+    await app.press("id:pref-dev-gallery-switch");
+    await app.waitFor("id:settings-tab-gallery", { timeout: 10_000 });
+  }
+  await app.press("id:settings-tab-gallery");
+  await app.waitFor("id:ui-gallery-root", { timeout: 10_000 });
+}
+
+test(
+  "ui-kit Checkbox, Popover, Accordion, DataTable, and Table work interactively and under reducedMotion",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+      reducedMotion: true,
+    });
+
+    await openUiGallery(app);
+
+    // 1. Checkbox: indeterminate -> checked -> unchecked, disabled guard
+    await app.waitFor("id:gallery-checkbox-all", { timeout: 10_000 });
+    expect(app.accessibility("id:gallery-checkbox-all")?.checked).toBe("mixed");
+    expect(app.accessibility("id:gallery-checkbox-a")?.checked).toBe("true");
+    expect(app.accessibility("id:gallery-checkbox-b")?.checked).toBe("false");
+    expect(app.enabled("id:gallery-checkbox-disabled")).toBe(false);
+    await expect(app.press("id:gallery-checkbox-disabled")).rejects.toMatchObject({
+      code: "ERR_NSH_TEST_DISABLED",
+    });
+
+    await app.press("id:gallery-checkbox-b");
+    await app.waitUntil(
+      () => app.accessibility("id:gallery-checkbox-all")?.checked === "true",
+      { timeout: 10_000 },
+    );
+    await app.press("id:gallery-checkbox-all");
+    await app.waitUntil(
+      () =>
+        app.accessibility("id:gallery-checkbox-all")?.checked === "false" &&
+        app.accessibility("id:gallery-checkbox-a")?.checked === "false" &&
+        app.accessibility("id:gallery-checkbox-b")?.checked === "false",
+      { timeout: 10_000 },
+    );
+
+    // 2. Popover: trigger opens, Escape dismisses, close button dismisses
+    await app.press("id:gallery-popover-trigger");
+    await app.waitFor("id:gallery-popover-content", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("Source S1"))).toBe(true);
+    await app.keyboard.press("escape");
+    await app.waitFor("id:gallery-popover-content", { state: "gone", timeout: 10_000 });
+
+    await app.press("id:gallery-popover-trigger");
+    await app.waitFor("id:gallery-popover-close", { timeout: 10_000 });
+    await app.press("id:gallery-popover-close");
+    await app.waitFor("id:gallery-popover-content", { state: "gone", timeout: 10_000 });
+
+    // 3. Accordion: defaultValue open, single-item switching, collapse toggle
+    await app.waitFor("id:gallery-acc-trigger-sql", { timeout: 10_000 });
+    expect(app.accessibility("id:gallery-acc-trigger-sql")?.expanded).toBe(true);
+    expect(app.accessibility("id:gallery-acc-trigger-kb")?.expanded).toBe(false);
+    expect(app.texts().some((t) => t.includes("orders (id, status, amount_cents)"))).toBe(true);
+
+    await app.press("id:gallery-acc-trigger-kb");
+    await app.waitUntil(
+      () =>
+        app.accessibility("id:gallery-acc-trigger-kb")?.expanded === true &&
+        app.accessibility("id:gallery-acc-trigger-sql")?.expanded === false &&
+        app.texts().some((t) => t.includes("14 documents")),
+      { timeout: 10_000 },
+    );
+
+    await app.press("id:gallery-acc-trigger-kb");
+    await app.waitUntil(
+      () => app.accessibility("id:gallery-acc-trigger-kb")?.expanded === false,
+      { timeout: 10_000 },
+    );
+
+    // 4. DataTable & Table: non-zero layout, bilingual empty fallback, simple Table cells
+    await app.waitFor("id:gallery-datatable", { timeout: 10_000 });
+    const dtBox = app.layout("id:gallery-datatable");
+    expect(dtBox).not.toBeNull();
+    expect(dtBox!.height).toBeGreaterThan(80);
+    expect(app.texts().some((t) => t.includes("policy_lookup"))).toBe(true);
+
+    await app.press("id:gallery-datatable-toggle-empty");
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "No data" || t === "暂无数据"),
+      { timeout: 10_000 },
+    );
+    await app.press("id:gallery-datatable-toggle-empty");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("policy_lookup")),
+      { timeout: 10_000 },
+    );
+
+    await app.waitFor("id:gallery-simple-table", { timeout: 10_000 });
+    const texts = app.texts();
+    expect(texts.some((t) => t.includes("citations_include"))).toBe(true);
+    expect(texts.some((t) => t.includes("0.95"))).toBe(true);
+    expect(
+      texts.some((t) => t.includes("Deterministic eval summary") || t.includes("确定性评测摘要")),
+    ).toBe(true);
+  },
+  30_000,
+);
+
+test(
+  "ui-kit primitives animate cleanly with default motion, support HoverCard and theme switches",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+      colorScheme: "light",
+    });
+
+    await openUiGallery(app);
+
+    // Popover with default motion (PopIn enter + exit)
+    await app.press("id:gallery-popover-trigger");
+    await app.waitFor("id:gallery-popover-content", { timeout: 10_000 });
+    await app.keyboard.press("escape");
+    await app.waitFor("id:gallery-popover-content", { state: "gone", timeout: 10_000 });
+
+    // HoverCard opens on pointer hover
+    await app.hover("id:gallery-hovercard-trigger");
+    await app.waitFor("id:gallery-hovercard-content", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("0.94 RRF"))).toBe(true);
+    await app.keyboard.press("escape");
+    await app.waitFor("id:gallery-hovercard-content", { state: "gone", timeout: 10_000 });
+
+    // DataTable row selection and sortable column button interaction
+    await app.press("text:policy_lookup");
+    await app.waitUntil(
+      () => {
+        const dt = app.accessibility("id:gallery-datatable");
+        return Boolean(dt?.children.some((row) => row.name.includes("policy_lookup") && row.selected));
+      },
+      { timeout: 10_000 },
+    );
+
+    await app.press("role:columnheader[Latency (ms)] >> role:button");
+    await app.waitUntil(
+      () => {
+        const list = app.texts();
+        const policyIdx = list.indexOf("policy_lookup");
+        const opsIdx = list.indexOf("ops_diagnose");
+        return policyIdx >= 0 && opsIdx >= 0 && policyIdx < opsIdx;
+      },
+      { timeout: 10_000 },
+    );
+
+    // Switch appearance light -> dark while gallery primitives remain mounted & interactive
+    await app.setColorScheme("dark");
+    await app.press("id:gallery-acc-trigger-kb");
+    await app.waitUntil(
+      () => app.accessibility("id:gallery-acc-trigger-kb")?.expanded === true,
+      { timeout: 10_000 },
+    );
+  },
+  30_000,
+);
+
+
 
