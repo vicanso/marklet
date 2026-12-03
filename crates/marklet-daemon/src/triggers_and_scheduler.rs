@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, StatusCode};
 use chrono::{Local, Utc};
+use marklet_core::config::actors::{Actor, ActorKind};
 use marklet_core::config::schedule::{
     cron_matches, effective_rule_input, evaluate_schedule_at, NormalizedSchedule, ScheduleKind,
 };
-use marklet_core::config::template::{render_tool_args, RunContext};
+use marklet_core::config::template::{render_string, render_tool_args, RunContext};
 use marklet_core::config::workflow::{
     collect_workspace_workflow_names, collect_workspace_workflows, parse_workflow_markdown,
     validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
@@ -116,6 +117,8 @@ impl DaemonState {
                                 workflow_contracts: Some(&wf_contracts),
                                 tool_output_schemas: Some(&tool_output_schemas),
                                 workspace_dir: Some(Path::new(&ws.path)),
+                                connections: Some(&rt.connections_file.connections),
+                                actors: Some(&rt.actors_file),
                             },
                         );
                         if diags.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
@@ -180,6 +183,7 @@ impl DaemonState {
                             session_id: None,
                             source: "schedule".to_string(),
                             origin: None,
+                            actor: None,
                         };
                         tokio::spawn(async move {
                             let _ = state_c.start_run(req).await;
@@ -219,6 +223,8 @@ impl DaemonState {
         let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
         let session_id = format!("sess_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let now = Utc::now().to_rfc3339();
+        let failed_actor = Actor::default_for_origin(source, Some(trigger_id))
+            .with_resolved_groups(&rt.actors_file);
         let rec = RunRecord {
             trace_id,
             session_id,
@@ -230,6 +236,7 @@ impl DaemonState {
                 kind: source.to_string(),
                 trigger_id: Some(trigger_id.to_string()),
             },
+            actor: failed_actor,
             parent_trace_id: None,
             status: RunStatus::Failed,
             input_json: rt.redactor.redact_json(&raw_input),
@@ -368,16 +375,68 @@ impl DaemonState {
             query_map.insert(k, Value::String(v));
         }
 
-        let candidate = if !trigger.input.is_empty() {
-            let mut extra_scope = serde_json::Map::new();
-            extra_scope.insert("body".to_string(), body_val.clone());
-            extra_scope.insert("headers".to_string(), Value::Object(headers_map));
-            extra_scope.insert("query".to_string(), Value::Object(query_map));
-            let ctx = RunContext {
-                extra_scope,
-                ..RunContext::default()
+        let mut extra_scope = serde_json::Map::new();
+        extra_scope.insert("body".to_string(), body_val.clone());
+        extra_scope.insert("headers".to_string(), Value::Object(headers_map));
+        extra_scope.insert("query".to_string(), Value::Object(query_map));
+        let trigger_ctx = RunContext {
+            extra_scope,
+            ..RunContext::default()
+        };
+
+        let mapped_actor = if let Some(actor_map) = &trigger.actor {
+            let rendered_id = match render_string(&actor_map.id, &trigger_ctx) {
+                Ok(s) => s.trim().to_string(),
+                Err(e) => {
+                    let msg = format!("invalid_trigger_input: failed to render webhook actor.id: {e}");
+                    let _ = self
+                        .record_trigger_failure(
+                            workspace_id,
+                            &workflow.name,
+                            trigger_id,
+                            "webhook",
+                            body_val,
+                            msg.clone(),
+                        )
+                        .await;
+                    return Err((StatusCode::UNPROCESSABLE_ENTITY, msg));
+                }
             };
-            match render_tool_args(&trigger.input, &ctx) {
+            if rendered_id.is_empty() {
+                let msg = format!(
+                    "invalid_trigger_input: webhook trigger `{trigger_id}` rendered empty actor.id"
+                );
+                let _ = self
+                    .record_trigger_failure(
+                        workspace_id,
+                        &workflow.name,
+                        trigger_id,
+                        "webhook",
+                        body_val,
+                        msg.clone(),
+                    )
+                    .await;
+                return Err((StatusCode::UNPROCESSABLE_ENTITY, msg));
+            }
+            let display_name = match &actor_map.display_name {
+                None => None,
+                Some(dn_tpl) => render_string(dn_tpl, &trigger_ctx)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            };
+            Some(Actor {
+                kind: ActorKind::User,
+                id: rendered_id,
+                display_name,
+                groups: Vec::new(),
+            })
+        } else {
+            None
+        };
+
+        let candidate = if !trigger.input.is_empty() {
+            match render_tool_args(&trigger.input, &trigger_ctx) {
                 Ok(v) => v,
                 Err(e) => {
                     let msg = format!("invalid_trigger_input: failed to render trigger input: {e}");
@@ -441,6 +500,7 @@ impl DaemonState {
                     kind: "webhook".to_string(),
                     trigger_id: Some(trigger_id.to_string()),
                 }),
+                actor: mapped_actor,
             })
             .await
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -763,6 +823,7 @@ impl DaemonState {
                     kind: "file_watch".to_string(),
                     trigger_id: Some(evt.trigger_id),
                 }),
+                actor: None,
             })
             .await;
     }

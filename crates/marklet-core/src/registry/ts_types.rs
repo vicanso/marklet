@@ -7,9 +7,10 @@ pub fn generate_marklet_env_dts() -> String {
 // Ambient declarations for Marklet TypeScript tools (`runtime: sandbox` and `runtime: host`).
 
 interface ActorView {
+  kind: "user" | "system";
   id: string;
   displayName?: string;
-  role?: string;
+  groups: string[];
 }
 
 interface ConversationView {

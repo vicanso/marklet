@@ -77,6 +77,22 @@ pub enum AdhocColumnEntry {
     },
 }
 
+impl AdhocColumnEntry {
+    pub fn name(&self) -> &str {
+        match self {
+            AdhocColumnEntry::Name(n) => n,
+            AdhocColumnEntry::Detailed { name, .. } => name,
+        }
+    }
+
+    pub fn description(&self) -> Option<&str> {
+        match self {
+            AdhocColumnEntry::Name(_) => None,
+            AdhocColumnEntry::Detailed { description, .. } => description.as_deref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum AdhocColumnsConfig {
@@ -92,12 +108,39 @@ pub struct AdhocTableConfig {
     pub columns: Option<AdhocColumnsConfig>,
 }
 
+impl AdhocTableConfig {
+    pub fn allows_all_columns(&self) -> bool {
+        matches!(&self.columns, Some(AdhocColumnsConfig::All(s)) if s.trim() == "*")
+    }
+
+    pub fn allowed_column_entries(&self) -> &[AdhocColumnEntry] {
+        match &self.columns {
+            Some(AdhocColumnsConfig::List(entries)) => entries,
+            _ => &[],
+        }
+    }
+
+    pub fn find_column(&self, col_name: &str) -> Option<&AdhocColumnEntry> {
+        self.allowed_column_entries()
+            .iter()
+            .find(|c| c.name().eq_ignore_ascii_case(col_name))
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SqlAdhocConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tables: BTreeMap<String, AdhocTableConfig>,
+}
+
+impl SqlAdhocConfig {
+    pub fn find_table(&self, name: &str) -> Option<(&String, &AdhocTableConfig)> {
+        self.tables
+            .iter()
+            .find(|(table_name, _)| table_name.eq_ignore_ascii_case(name))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -232,6 +275,11 @@ impl ConnectionConfig {
     }
     pub fn effective_max_file_bytes(&self) -> usize {
         self.max_file_bytes.unwrap_or(DEFAULT_FILES_MAX_BYTES)
+    }
+    pub fn is_adhoc_enabled(&self) -> bool {
+        self.kind == ConnectionKind::Sql
+            && self.access == ConnectionAccess::Read
+            && self.adhoc.as_ref().is_some_and(|a| a.enabled)
     }
 }
 

@@ -233,6 +233,8 @@ async fn run_wf(
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -1312,6 +1314,8 @@ steps:
             cancel_token: None,
             depth: 0,
             parent_trace_id: None,
+
+            actor: None,
         },
         None,
         sb_ro,
@@ -1372,6 +1376,8 @@ steps:
             cancel_token: None,
             depth: 0,
             parent_trace_id: None,
+
+            actor: None,
         },
         None,
         sb_wr,

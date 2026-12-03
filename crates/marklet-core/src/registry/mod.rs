@@ -90,6 +90,7 @@ pub struct ToolDetailedResult {
     pub logs: Vec<String>,
     pub connection_calls: Vec<ConnectionCallRecord>,
     pub duration_ms: u64,
+    pub sql_trace: Option<connections::sql_adhoc::SqlCallTraceMeta>,
 }
 
 pub struct ToolRegistry {
@@ -307,6 +308,22 @@ impl ToolRegistry {
         test_connection(&ws, &self.http_client, &conn, resolver, redactor).await
     }
 
+    pub async fn introspect_connection_by_name(
+        &self,
+        name: &str,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) -> Result<connections::sql_adhoc::SqlIntrospectResult, String> {
+        let conn = {
+            let guard = self.connections.read().await;
+            guard.connections.iter().find(|c| c.name == name).cloned()
+        }
+        .ok_or_else(|| format!("unknown_connection: connection '{name}' does not exist"))?;
+        let ws = self.workspace_dir.read().await.clone();
+        connections::sql_adhoc::introspect_live_sql_schema(&conn, None, &ws, resolver, redactor)
+            .await
+    }
+
     pub async fn execute(
         &self,
         name: &str,
@@ -352,12 +369,16 @@ impl ToolRegistry {
                 logs: Vec::new(),
                 connection_calls: Vec::new(),
                 duration_ms: 0,
+                sql_trace: None,
             };
         };
         let ws = self.workspace_dir.read().await.clone();
         let call_sources = Arc::new(Mutex::new(Vec::new()));
         let call_conns = Arc::new(Mutex::new(Vec::new()));
         let ts_logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sql_trace_ref: Arc<Mutex<Option<connections::sql_adhoc::SqlCallTraceMeta>>> =
+            Arc::new(Mutex::new(None));
+        let sql_trace_capture = sql_trace_ref.clone();
         let ts_logs_ref = ts_logs.clone();
         let sources_ref = call_sources.clone();
         let conns_ref = call_conns.clone();
@@ -437,6 +458,30 @@ impl ToolRegistry {
                                 resolver,
                                 redactor,
                             ),
+                            ConnectionToolOp::SqlDescribe => {
+                                connections::sql_adhoc::execute_adhoc_describe(
+                                    &derived.connection,
+                                    args,
+                                    &ws,
+                                    resolver,
+                                    redactor,
+                                )
+                                .await
+                            }
+                            ConnectionToolOp::SqlQuery => {
+                                let (out, meta) = connections::sql_adhoc::execute_adhoc_query(
+                                    &derived.connection,
+                                    args,
+                                    &ws,
+                                    resolver,
+                                    redactor,
+                                )
+                                .await;
+                                if let Ok(mut g) = sql_trace_capture.lock() {
+                                    *g = meta;
+                                }
+                                out
+                            }
                         },
                         ToolHandler::Builtin {
                             name: bname,
@@ -517,12 +562,14 @@ impl ToolRegistry {
         let sources = call_sources.lock().map(|g| g.clone()).unwrap_or_default();
         let connection_calls = call_conns.lock().map(|g| g.clone()).unwrap_or_default();
         let logs = ts_logs.lock().map(|g| g.clone()).unwrap_or_default();
+        let sql_trace = sql_trace_ref.lock().ok().and_then(|mut g| g.take());
         ToolDetailedResult {
             outcome,
             sources,
             logs,
             connection_calls,
             duration_ms: t0.elapsed().as_millis() as u64,
+            sql_trace,
         }
     }
 }

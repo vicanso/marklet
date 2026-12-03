@@ -110,6 +110,10 @@ async fn run_sqlite_query(
             .execute(&mut conn)
             .await
             .map_err(|e| format!("sqlite_pragma_error: {e}"))?;
+        sqlx::query("BEGIN")
+            .execute(&mut conn)
+            .await
+            .map_err(|e| format!("sqlite_tx_error: {e}"))?;
     }
     let deadline = Instant::now() + Duration::from_millis(stmt_timeout_ms);
     {
@@ -163,6 +167,9 @@ async fn run_sqlite_query(
             Err(_) => Vec::new(),
         },
     };
+    if read_only {
+        let _ = sqlx::query("ROLLBACK").execute(&mut conn).await;
+    }
     Ok(SqlQueryOutput {
         columns,
         rows: rows_json,

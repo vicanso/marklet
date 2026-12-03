@@ -201,6 +201,7 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         token_budget,
         token_budget_error,
         triggers: fm.triggers,
+        allowed_actors: fm.allowed_actors,
         input_schema: fm.input_schema,
         output_schema: fm.output_schema,
         steps,

@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS runs (
     latency_ms INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
     finished_at TEXT,
-    origin_json TEXT
+    origin_json TEXT,
+    actor_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at DESC);
@@ -242,6 +243,7 @@ impl TursoStore {
         ensure_column(&conn, "runs", "usage_estimated", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "runs", "parent_trace_id", "TEXT").await?;
         ensure_column(&conn, "runs", "origin_json", "TEXT").await?;
+        ensure_column(&conn, "runs", "actor_json", "TEXT").await?;
         ensure_column(&conn, "run_steps", "cached_prompt_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "usage_estimated", "INTEGER NOT NULL DEFAULT 0").await?;

@@ -1,0 +1,311 @@
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
+use sqlx::postgres::{PgConnectOptions, PgConnection};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{AssertSqlSafe, Connection, Row};
+
+use crate::config::connections::{
+    resolve_sqlite_target, ConnectionConfig, ConnectionKind, ResolvedSqliteTarget, SqlDriver,
+};
+use crate::config::secrets::{SecretRedactor, SecretResolver};
+
+use super::resolve_connection_secret_str;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IntrospectedColumn {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub data_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IntrospectedTable {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub columns: Vec<IntrospectedColumn>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SqlIntrospectResult {
+    pub dialect: String,
+    pub tables: Vec<IntrospectedTable>,
+}
+
+/// Introspects live database schema metadata (table and column names/types) without
+/// reading any row data. Filters out internal/system schemas automatically.
+pub async fn introspect_live_sql_schema(
+    conn: &ConnectionConfig,
+    table_filter: Option<&HashSet<String>>,
+    workspace_dir: &Path,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<SqlIntrospectResult, String> {
+    if conn.kind != ConnectionKind::Sql {
+        return Err(format!(
+            "connection_kind_mismatch: expected sql connection, got '{}'",
+            conn.kind.as_str()
+        ));
+    }
+    let driver = conn.driver.ok_or_else(|| {
+        format!("invalid_connection: sql connection '{}' has no driver", conn.name)
+    })?;
+    let raw_url = conn.url.as_deref().ok_or_else(|| {
+        format!("invalid_connection: sql connection '{}' has no url", conn.name)
+    })?;
+    let resolved_url = resolve_connection_secret_str(raw_url, resolver, redactor)
+        .map_err(|e| format!("connection_secret_error: {e}"))?;
+
+    let timeout_ms = conn.effective_timeout_ms();
+    let stmt_timeout_ms = conn.effective_statement_timeout_ms();
+    let fut = async {
+        match driver {
+            SqlDriver::Sqlite => {
+                introspect_sqlite(workspace_dir, &resolved_url, table_filter, stmt_timeout_ms).await
+            }
+            SqlDriver::Postgres => {
+                introspect_postgres(&resolved_url, table_filter, stmt_timeout_ms).await
+            }
+            SqlDriver::Mysql => introspect_mysql(&resolved_url, table_filter, stmt_timeout_ms).await,
+        }
+    };
+    let tables = tokio::time::timeout(Duration::from_millis(timeout_ms), fut)
+        .await
+        .map_err(|_| {
+            format!(
+                "sql_timeout: schema introspection on '{}' timed out after {timeout_ms}ms",
+                conn.name
+            )
+        })?
+        .map_err(|e| redactor.redact_str(&e))?;
+
+    Ok(SqlIntrospectResult {
+        dialect: driver.as_str().to_string(),
+        tables,
+    })
+}
+
+async fn introspect_sqlite(
+    workspace_dir: &Path,
+    resolved_url: &str,
+    table_filter: Option<&HashSet<String>>,
+    stmt_timeout_ms: u64,
+) -> Result<Vec<IntrospectedTable>, String> {
+    let target = resolve_sqlite_target(workspace_dir, resolved_url)?;
+    let opts = match target {
+        ResolvedSqliteTarget::Memory => {
+            SqliteConnectOptions::from_str(":memory:").map_err(|e| e.to_string())?
+        }
+        ResolvedSqliteTarget::File(path) => {
+            if !path.exists() {
+                return Err(format!(
+                    "sqlite_error: database file '{}' does not exist",
+                    path.display()
+                ));
+            }
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .read_only(true)
+                .busy_timeout(Duration::from_millis(stmt_timeout_ms))
+        }
+    };
+    let mut db = SqliteConnection::connect_with(&opts)
+        .await
+        .map_err(|e| format!("sqlite_connect_error: {e}"))?;
+    sqlx::query("PRAGMA query_only = ON;")
+        .execute(&mut db)
+        .await
+        .map_err(|e| format!("sqlite_pragma_error: {e}"))?;
+    sqlx::query("BEGIN")
+        .execute(&mut db)
+        .await
+        .map_err(|e| format!("sqlite_tx_error: {e}"))?;
+
+    let table_rows = sqlx::query(
+        "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .fetch_all(&mut db)
+    .await
+    .map_err(|e| format!("sql_execution_error: {e}"))?;
+
+    let mut out = Vec::new();
+    for row in table_rows {
+        let name: String = row
+            .try_get("name")
+            .map_err(|e| format!("sql_decode_error: {e}"))?;
+        if let Some(filter) = table_filter
+            && !filter.contains(&name.to_ascii_lowercase())
+        {
+            continue;
+        }
+        let escaped = name.replace('"', "\"\"");
+        let pragma_sql = format!("PRAGMA table_info(\"{escaped}\")");
+        let col_rows = sqlx::query(AssertSqlSafe(pragma_sql))
+            .fetch_all(&mut db)
+            .await
+            .map_err(|e| format!("sql_execution_error: {e}"))?;
+        let mut columns = Vec::with_capacity(col_rows.len());
+        for crow in col_rows {
+            let cname: String = crow.try_get("name").unwrap_or_default();
+            let ctype_raw: String = crow.try_get("type").unwrap_or_default();
+            let data_type = if ctype_raw.trim().is_empty() {
+                "ANY".to_string()
+            } else {
+                ctype_raw
+            };
+            columns.push(IntrospectedColumn {
+                name: cname,
+                data_type,
+                description: None,
+                missing: false,
+            });
+        }
+        out.push(IntrospectedTable {
+            name,
+            description: None,
+            columns,
+        });
+    }
+    let _ = sqlx::query("ROLLBACK").execute(&mut db).await;
+    Ok(out)
+}
+
+async fn introspect_postgres(
+    resolved_url: &str,
+    table_filter: Option<&HashSet<String>>,
+    stmt_timeout_ms: u64,
+) -> Result<Vec<IntrospectedTable>, String> {
+    let opts = PgConnectOptions::from_str(resolved_url)
+        .map_err(|e| format!("postgres_url_error: {e}"))?;
+    let mut db = PgConnection::connect_with(&opts)
+        .await
+        .map_err(|e| format!("postgres_connect_error: {e}"))?;
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| format!("postgres_tx_error: {e}"))?;
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("postgres_readonly_error: {e}"))?;
+    sqlx::query(AssertSqlSafe(format!(
+        "SET LOCAL statement_timeout = {stmt_timeout_ms}"
+    )))
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("postgres_timeout_error: {e}"))?;
+
+    let rows = sqlx::query(
+        "SELECT table_schema, table_name, column_name, data_type \
+         FROM information_schema.columns \
+         WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+           AND table_schema NOT LIKE 'pg_toast%' \
+           AND table_schema NOT LIKE 'pg_temp%' \
+         ORDER BY table_schema, table_name, ordinal_position",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| format!("sql_execution_error: {e}"))?;
+
+    let mut grouped: BTreeMap<String, Vec<IntrospectedColumn>> = BTreeMap::new();
+    for row in rows {
+        let schema: String = row.try_get("table_schema").unwrap_or_default();
+        let table: String = row.try_get("table_name").unwrap_or_default();
+        let cname: String = row.try_get("column_name").unwrap_or_default();
+        let dtype: String = row.try_get("data_type").unwrap_or_default();
+        let full = if schema == "public" {
+            table.clone()
+        } else {
+            format!("{schema}.{table}")
+        };
+        if let Some(filter) = table_filter
+            && !filter.contains(&full.to_ascii_lowercase())
+            && !(schema == "public" && filter.contains(&table.to_ascii_lowercase()))
+        {
+            continue;
+        }
+        grouped.entry(full).or_default().push(IntrospectedColumn {
+            name: cname,
+            data_type: dtype,
+            description: None,
+            missing: false,
+        });
+    }
+    let _ = tx.rollback().await;
+    Ok(grouped
+        .into_iter()
+        .map(|(name, columns)| IntrospectedTable {
+            name,
+            description: None,
+            columns,
+        })
+        .collect())
+}
+
+async fn introspect_mysql(
+    resolved_url: &str,
+    table_filter: Option<&HashSet<String>>,
+    stmt_timeout_ms: u64,
+) -> Result<Vec<IntrospectedTable>, String> {
+    let opts = MySqlConnectOptions::from_str(resolved_url)
+        .map_err(|e| format!("mysql_url_error: {e}"))?;
+    let mut db = MySqlConnection::connect_with(&opts)
+        .await
+        .map_err(|e| format!("mysql_connect_error: {e}"))?;
+    let _ = sqlx::query(AssertSqlSafe(format!(
+        "SET SESSION max_execution_time = {stmt_timeout_ms}"
+    )))
+    .execute(&mut db)
+    .await;
+    sqlx::query("START TRANSACTION READ ONLY")
+        .execute(&mut db)
+        .await
+        .map_err(|e| format!("mysql_tx_error: {e}"))?;
+
+    let rows = sqlx::query(
+        "SELECT table_name, column_name, column_type \
+         FROM information_schema.columns \
+         WHERE table_schema = DATABASE() \
+           AND table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') \
+         ORDER BY table_name, ordinal_position",
+    )
+    .fetch_all(&mut db)
+    .await
+    .map_err(|e| format!("sql_execution_error: {e}"))?;
+
+    let mut grouped: BTreeMap<String, Vec<IntrospectedColumn>> = BTreeMap::new();
+    for row in rows {
+        let table: String = row.try_get(0).unwrap_or_default();
+        let cname: String = row.try_get(1).unwrap_or_default();
+        let dtype: String = row.try_get(2).unwrap_or_default();
+        if let Some(filter) = table_filter
+            && !filter.contains(&table.to_ascii_lowercase())
+        {
+            continue;
+        }
+        grouped.entry(table).or_default().push(IntrospectedColumn {
+            name: cname,
+            data_type: dtype,
+            description: None,
+            missing: false,
+        });
+    }
+    let _ = sqlx::query("ROLLBACK").execute(&mut db).await;
+    Ok(grouped
+        .into_iter()
+        .map(|(name, columns)| IntrospectedTable {
+            name,
+            description: None,
+            columns,
+        })
+        .collect())
+}

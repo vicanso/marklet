@@ -3,16 +3,18 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::config::template::has_partial_syntax;
+use crate::config::actors::{load_actors_yaml, ActorsYamlFile};
+use crate::config::connections::{load_connections_yaml, ConnectionConfig};
 
 use super::types::{
-    compile_trigger_glob, DiagnosticSeverity, ParsedWorkflow, WorkflowDiagnostic,
-    BRANCH_EMPTY_CASE, BRANCH_NON_EMPTY_CASE,
+    DiagnosticSeverity, ParsedWorkflow, WorkflowDiagnostic, BRANCH_EMPTY_CASE,
+    BRANCH_NON_EMPTY_CASE,
 };
+use super::validate_actors::{validate_allowed_actors, validate_triggers};
 use super::validate_graph::validate_workflow_graph;
 use super::validate_steps::validate_steps_matrix_and_targets;
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct WorkflowValidationOptions<'a> {
     pub registered_tools: Option<&'a HashSet<String>>,
     pub approval_gated_tools: Option<&'a HashSet<String>>,
@@ -23,6 +25,8 @@ pub struct WorkflowValidationOptions<'a> {
     pub workflow_contracts: Option<&'a HashMap<String, ParsedWorkflow>>,
     pub tool_output_schemas: Option<&'a HashMap<String, Value>>,
     pub workspace_dir: Option<&'a Path>,
+    pub connections: Option<&'a [ConnectionConfig]>,
+    pub actors: Option<&'a ActorsYamlFile>,
 }
 
 pub(super) fn diag(
@@ -142,6 +146,8 @@ pub fn validate_workflow_with_context(
             workflow_contracts: None,
             tool_output_schemas: None,
             workspace_dir: None,
+            connections: None,
+            actors: None,
         },
     )
 }
@@ -150,6 +156,26 @@ pub fn validate_workflow_with_options(
     wf: &ParsedWorkflow,
     opts: &WorkflowValidationOptions<'_>,
 ) -> Vec<WorkflowDiagnostic> {
+    let loaded_actors = if opts.actors.is_none() {
+        opts.workspace_dir.and_then(|ws| load_actors_yaml(ws).ok())
+    } else {
+        None
+    };
+    let effective_actors = opts.actors.or(loaded_actors.as_ref());
+    let loaded_connections = if opts.connections.is_none() {
+        opts.workspace_dir.and_then(|ws| load_connections_yaml(ws).ok())
+    } else {
+        None
+    };
+    let effective_connections = opts
+        .connections
+        .or_else(|| loaded_connections.as_ref().map(|cf| cf.connections.as_slice()));
+    let resolved_opts = WorkflowValidationOptions {
+        connections: effective_connections,
+        actors: effective_actors,
+        ..*opts
+    };
+
     let default_model = opts.default_model.map(str::trim).filter(|s| !s.is_empty());
     let wf_model = wf.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let mut diags = Vec::new();
@@ -247,6 +273,7 @@ pub fn validate_workflow_with_options(
         }
     }
 
+    validate_allowed_actors(wf, &resolved_opts, &mut diags);
     validate_triggers(wf, &mut diags);
 
     if wf.steps.is_empty() {
@@ -260,11 +287,11 @@ pub fn validate_workflow_with_options(
     }
 
     let (step_index, branch_targets) =
-        validate_steps_matrix_and_targets(wf, opts, wf_model, default_model, &mut diags);
+        validate_steps_matrix_and_targets(wf, &resolved_opts, wf_model, default_model, &mut diags);
 
     validate_workflow_graph(
         wf,
-        opts,
+        &resolved_opts,
         wf_output_schema_valid,
         &step_index,
         &branch_targets,
@@ -274,102 +301,3 @@ pub fn validate_workflow_with_options(
     diags
 }
 
-fn validate_triggers(wf: &ParsedWorkflow, diags: &mut Vec<WorkflowDiagnostic>) {
-    if wf.triggers.is_empty() {
-        return;
-    }
-    let mut seen_trigger_ids: HashSet<String> = HashSet::new();
-    for trig in &wf.triggers {
-        let tid = trig.effective_id().to_string();
-        if !seen_trigger_ids.insert(tid.clone()) {
-            diags.push(diag(
-                3,
-                DiagnosticSeverity::Error,
-                "DUPLICATE_TRIGGER_ID",
-                format!("Duplicate trigger id `{tid}`"),
-            ));
-        }
-        for v in trig.input.values() {
-            let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
-            if has_partial_syntax(&s) {
-                diags.push(diag(
-                    3,
-                    DiagnosticSeverity::Error,
-                    "PARTIAL_NOT_ALLOWED_HERE",
-                    "Prompt partial syntax `{{> ...}}` is only allowed in prompt sections",
-                ));
-            }
-        }
-        match trig.trigger_type.trim() {
-            "webhook" => {
-                if trig
-                    .secret
-                    .as_deref()
-                    .map(str::trim)
-                    .is_none_or(|s| s.is_empty())
-                {
-                    diags.push(diag(
-                        3,
-                        DiagnosticSeverity::Error,
-                        "MISSING_WEBHOOK_SECRET",
-                        format!("Webhook trigger `{tid}` must specify a `secret`"),
-                    ));
-                }
-            }
-            "file_watch" => {
-                for ev in &trig.events {
-                    let norm = ev.trim().to_ascii_lowercase();
-                    if !matches!(norm.as_str(), "create" | "modify" | "delete") {
-                        diags.push(diag(
-                            3,
-                            DiagnosticSeverity::Error,
-                            "INVALID_TRIGGER",
-                            format!(
-                                "Trigger `{tid}` is invalid: unsupported event `{ev}` (expected create, modify, delete)"
-                            ),
-                        ));
-                    }
-                }
-                if let Err(reason) = trig.debounce_ms() {
-                    diags.push(diag(
-                        3,
-                        DiagnosticSeverity::Error,
-                        "INVALID_TRIGGER",
-                        format!("Trigger `{tid}` is invalid: {reason}"),
-                    ));
-                }
-                if trig.paths.is_empty() {
-                    diags.push(diag(
-                        3,
-                        DiagnosticSeverity::Error,
-                        "INVALID_TRIGGER_GLOB",
-                        format!(
-                            "File watch trigger `{tid}` has invalid path glob ``: paths cannot be empty"
-                        ),
-                    ));
-                } else {
-                    for raw_glob in &trig.paths {
-                        if let Err(err) = compile_trigger_glob(raw_glob) {
-                            diags.push(diag(
-                                3,
-                                DiagnosticSeverity::Error,
-                                "INVALID_TRIGGER_GLOB",
-                                format!(
-                                    "File watch trigger `{tid}` has invalid path glob `{raw_glob}`: {err}"
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-            other => {
-                diags.push(diag(
-                    3,
-                    DiagnosticSeverity::Error,
-                    "INVALID_TRIGGER",
-                    format!("Trigger `{tid}` is invalid: unknown trigger type `{other}`"),
-                ));
-            }
-        }
-    }
-}

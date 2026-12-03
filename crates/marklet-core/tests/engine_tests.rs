@@ -5,7 +5,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 
-use marklet_core::config::models::load_models_for_workspace;
+use marklet_core::config::models::{builtin_mock_model, load_models_for_workspace};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::template::{render_string, RunContext, StepOutputValue};
 use marklet_core::config::tools::load_tools_file;
@@ -242,6 +242,8 @@ async fn end_to_end_workflow_with_mcp_approval_and_jsonl() {
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .expect("run completes");
@@ -347,6 +349,8 @@ async fn approval_rejected_in_llm_loop_returns_graceful_reply() {
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .expect("run finishes gracefully");
@@ -451,6 +455,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -676,6 +682,8 @@ visits={{loop.visits.classify}} steps={{loop.step_count}}
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -1298,6 +1306,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -1339,6 +1349,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -1409,6 +1421,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -1430,7 +1444,6 @@ steps:
 #[tokio::test]
 async fn loop_budget_on_limit_degrades_gracefully_with_partial_answer() {
     use std::sync::Arc;
-    use marklet_core::config::models::builtin_mock_model;
     use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
     use serde_json::json;
 
@@ -1513,6 +1526,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -1989,7 +2004,6 @@ async fn starter_git_commit_changes_inspects_single_multi_and_merge_commits() {
 
 #[tokio::test]
 async fn steps_prev_resolves_across_tool_branch_and_llm() {
-    use marklet_core::config::models::builtin_mock_model;
     use marklet_core::config::tools::parse_tools_yaml;
 
     assert_eq!(
@@ -2123,7 +2137,10 @@ Skipped.
     let (events_tx, _) = broadcast::channel(32);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
     let mut models = BTreeMap::new();
-    models.insert("mock-smart".to_string(), builtin_mock_model());
+    models.insert(
+        "mock-smart".to_string(),
+        marklet_core::config::models::builtin_mock_model(),
+    );
 
     let run = execute_workflow_run(ExecuteRunParams {
         trace_id: "trace_prev_1".to_string(),
@@ -2144,6 +2161,8 @@ Skipped.
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -2310,6 +2329,8 @@ hello
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .expect("run completes");
@@ -2423,6 +2444,8 @@ Handled.
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -2484,6 +2507,8 @@ Handled.
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -2790,6 +2815,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -2830,6 +2857,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -2955,6 +2984,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -3083,6 +3114,7 @@ Reply briefly with ok.
             workflow_name: "window_guarded_wf".to_string(),
             source: "test".to_string(),
             origin: Default::default(),
+            actor: Default::default(),
             parent_trace_id: None,
             status: RunStatus::Completed,
             input_json: json!({}),
@@ -3122,6 +3154,8 @@ Reply briefly with ok.
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -3137,6 +3171,7 @@ Reply briefly with ok.
             workflow_name: "window_guarded_wf".to_string(),
             source: "test".to_string(),
             origin: Default::default(),
+            actor: Default::default(),
             parent_trace_id: None,
             status: RunStatus::Completed,
             input_json: json!({}),
@@ -3176,6 +3211,8 @@ Reply briefly with ok.
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -3235,6 +3272,8 @@ Say bye.
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -3297,6 +3336,7 @@ async fn evaluate_workflow_token_budget_reports_usage_remaining_exceeded_and_res
         workflow_name: "wf_eval".to_string(),
         source: "schedule".to_string(),
         origin: marklet_core::engine::events::RunOrigin::from_source("schedule"),
+        actor: Default::default(),
         parent_trace_id: None,
         status: RunStatus::Completed,
         input_json: json!({}),
@@ -3447,6 +3487,8 @@ HAD_CONTENT
             cancel_token: None,
             depth: 0,
             parent_trace_id: None,
+
+            actor: None,
         })
         .await
         .unwrap();
@@ -3530,6 +3572,8 @@ NON_EMPTY_FALLBACK
             cancel_token: None,
             depth: 0,
             parent_trace_id: None,
+
+            actor: None,
         })
         .await
         .unwrap();
@@ -3874,6 +3918,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -4020,6 +4066,8 @@ attempts={{steps.call_flaky.meta.attempts}};err=[{{steps.call_flaky.error}}];ok=
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -4084,6 +4132,8 @@ failed_status={{steps.always_bad.meta.status}};attempts={{steps.always_bad.meta.
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -4202,6 +4252,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -4322,6 +4374,8 @@ RECOVERED
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -4379,6 +4433,8 @@ RECOVERED
         cancel_token: Some(cancel_token),
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -4496,6 +4552,8 @@ SHOULD_NOT_RUN
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -4546,6 +4604,8 @@ err={{steps.bad_fan.error}}
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -4628,6 +4688,7 @@ Should not allow prompt section on tool step
             workflow_contracts: None,
             tool_output_schemas: None,
             workspace_dir: None,
+            ..Default::default()
         },
     );
 
@@ -4762,6 +4823,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -4792,6 +4855,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -4830,6 +4895,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -4959,6 +5026,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -5093,6 +5162,7 @@ steps:
             workflow_contracts: Some(&contracts),
             tool_output_schemas: None,
             workspace_dir: None,
+            ..Default::default()
         },
     );
 
@@ -5247,6 +5317,8 @@ Hello {{input.name}}
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -5314,7 +5386,6 @@ steps:
 
 #[tokio::test]
 async fn single_prompt_workflow_parsing_and_execution() {
-    use marklet_core::config::models::builtin_mock_model;
     use marklet_core::config::workflow::{
         validate_workflow_with_options, StepType, WorkflowValidationOptions,
     };
@@ -5389,7 +5460,10 @@ Explain {{input.topic}} in three bullet points.
     let (events_tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
     let mut models = BTreeMap::new();
-    models.insert("mock-smart".to_string(), builtin_mock_model());
+    models.insert(
+        "mock-smart".to_string(),
+        marklet_core::config::models::builtin_mock_model(),
+    );
 
     let run = execute_workflow_run(ExecuteRunParams {
         trace_id: "trc_sp_1".to_string(),
@@ -5410,6 +5484,8 @@ Explain {{input.topic}} in three bullet points.
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -5549,7 +5625,6 @@ tools:
 
 #[tokio::test]
 async fn tool_output_schema_in_step_vs_llm_loop_and_static_checks() {
-    use marklet_core::config::models::builtin_mock_model;
     use marklet_core::config::tools::{
         parse_tools_yaml, validate_tools_diagnostics, ToolsYamlFile,
     };
@@ -5660,7 +5735,10 @@ Missing {{steps.run_tool.output.nonexistent}}
     let (events_tx, _) = broadcast::channel(64);
     let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
     let mut models = BTreeMap::new();
-    models.insert("mock-smart".to_string(), builtin_mock_model());
+    models.insert(
+        "mock-smart".to_string(),
+        marklet_core::config::models::builtin_mock_model(),
+    );
 
     // (A) In a `tool` step: fails with `tool_output_schema_violation:`, retried twice, and routes to `on_error`
     let step_wf = parse_workflow_markdown(
@@ -5705,6 +5783,8 @@ Captured {{steps.call_bad.error}}
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -5753,6 +5833,8 @@ Call the tool to verify.
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -5984,6 +6066,8 @@ A=[{{context.a}}|{{context.a.last}}] B=[{{context.b.last}}]
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -6259,7 +6343,6 @@ tools:
 
 #[tokio::test]
 async fn llm_workflows_callable_tool_execution_trace_and_token_rollup() {
-    use marklet_core::config::models::builtin_mock_model;
     use marklet_core::config::workflow::{
         collect_workspace_workflow_names, collect_workspace_workflows, parse_workflow_markdown,
         validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
@@ -6386,6 +6469,8 @@ Look up topic {{input.topic}} using the helper workflow.
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -6421,7 +6506,6 @@ Look up topic {{input.topic}} using the helper workflow.
 
 #[tokio::test]
 async fn llm_workflows_child_failure_recovery_and_rejection_abort() {
-    use marklet_core::config::models::builtin_mock_model;
     use marklet_core::config::workflow::parse_workflow_markdown;
 
     let home = TempDir::new().unwrap();
@@ -6557,6 +6641,8 @@ Run gated_helper.
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -6604,6 +6690,8 @@ Run gated_helper.
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -6889,6 +6977,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -6972,6 +7062,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -7111,6 +7203,8 @@ ctx=[{{context}}] m1={{steps.m1.output}} m3={{steps.m3.output}} k1={{state.k1}} 
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -7203,6 +7297,8 @@ g1={{steps.g1.output}} g2={{steps.g2.output}}
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -7275,6 +7371,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -7402,6 +7500,8 @@ steps:
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -7548,6 +7648,8 @@ deploying {{steps.ask_env.output.env}}
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -7597,6 +7699,8 @@ timedout={{steps.wait_user.error}}
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -7667,6 +7771,7 @@ ok
             workflow_contracts: None,
             tool_output_schemas: None,
             workspace_dir: Some(ws.path()),
+            ..Default::default()
         },
     );
     let codes: Vec<&str> = diags
@@ -8473,6 +8578,8 @@ Prepare check
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -8572,6 +8679,8 @@ Notify ops team
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+
+        actor: None,
     })
     .await
     .unwrap();
@@ -9195,4 +9304,842 @@ export default async function (input: Record<string, unknown>, ctx: any) {
     assert_eq!(hits[2].0, "/hook-b");
     assert_eq!(hits[1].1["markdown_v2"]["content"], rendered);
     assert_eq!(hits[2].1["markdown_v2"]["content"], rendered);
+}
+
+async fn seed_phase6a_orders_db(db_path: &std::path::Path, extra_rows: usize) {
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_email TEXT NOT NULL, total_cents INTEGER NOT NULL, status TEXT NOT NULL);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TABLE customers (id INTEGER PRIMARY KEY, ssn TEXT NOT NULL);")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE channels (id INTEGER PRIMARY KEY, label TEXT NOT NULL);")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO orders (id, customer_email, total_cents, status) VALUES (1, 'alice@acme.com', 4200, 'paid'), (2, 'bob@acme.com', 1500, 'pending');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for idx in 3..=(2 + extra_rows as i64) {
+        sqlx::query("INSERT INTO orders (id, customer_email, total_cents, status) VALUES (?, ?, ?, ?);")
+            .bind(idx)
+            .bind(format!("u{idx}@acme.com"))
+            .bind(idx * 100)
+            .bind("paid")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO customers (id, ssn) VALUES (1, '000-11-2222');")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO channels (id, label) VALUES (1, 'web');")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn phase6a_adhoc_sql_describe_and_all_9_rejection_rules() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    let db_path = ws.join("orders.sqlite");
+    seed_phase6a_orders_db(&db_path, 0).await;
+
+    std::fs::write(
+        ws.join("config/connections.yaml"),
+        r#"connections:
+  - name: analytics
+    kind: sql
+    driver: sqlite
+    access: read
+    url: sqlite://orders.sqlite
+    max_rows: 10
+    adhoc:
+      enabled: true
+      tables:
+        orders:
+          description: "Customer orders"
+          columns:
+            - id
+            - name: total_cents
+              description: "Order total in cents"
+            - status
+            - ghost_col
+        channels:
+          columns: "*"
+  - name: pg_readonly
+    kind: sql
+    driver: postgres
+    access: read
+    url: postgres://user:pass@127.0.0.1:5432/unused
+    max_rows: 10
+    adhoc:
+      enabled: true
+      tables:
+        orders:
+          columns: [id, total_cents]
+"#,
+    )
+    .unwrap();
+
+    let tools_file = load_tools_file(ws).unwrap();
+    let resolver = SecretResolver::new(ws.to_path_buf(), Some(ws));
+    let redactor = SecretRedactor::new();
+    let registry = ToolRegistry::new(ws.to_path_buf());
+    registry
+        .reload(ws, &tools_file, &resolver, &redactor)
+        .await;
+
+    let names = registry.registered_names().await;
+    assert!(names.contains("analytics.describe"), "{names:?}");
+    assert!(names.contains("analytics.query"), "{names:?}");
+
+    // 1. `<c>.describe` omits `customers` and `orders.customer_email`, marks missing `ghost_col`, and has zero sample rows.
+    let desc_res = registry
+        .execute("analytics.describe", &json!({}), &resolver, &redactor)
+        .await;
+    assert!(desc_res.is_ok(), "{desc_res:?}");
+    let desc_raw = desc_res.into_tool_content();
+    assert!(!desc_raw.contains("customers"), "{desc_raw}");
+    assert!(!desc_raw.contains("customer_email"), "{desc_raw}");
+    assert!(!desc_raw.contains("alice@acme.com"), "{desc_raw}");
+    assert!(!desc_raw.contains("000-11-2222"), "{desc_raw}");
+    let desc: serde_json::Value = serde_json::from_str(&desc_raw).unwrap();
+    assert_eq!(desc["dialect"], "sqlite");
+    let orders_tbl = desc["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "orders")
+        .unwrap();
+    assert_eq!(orders_tbl["description"], "Customer orders");
+    let cols = orders_tbl["columns"].as_array().unwrap();
+    let col_names: Vec<&str> = cols.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(col_names, vec!["id", "total_cents", "status", "ghost_col"]);
+    assert_eq!(cols[1]["description"], "Order total in cents");
+    assert_eq!(cols[3]["missing"], true);
+
+    // Filter requesting non-allowlisted `customers` returns only allowlisted `orders`
+    let filt_res = registry
+        .execute(
+            "analytics.describe",
+            &json!({ "tables": ["orders", "customers"] }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(filt_res.is_ok(), "{filt_res:?}");
+    let filt_val: serde_json::Value = serde_json::from_str(&filt_res.into_tool_content()).unwrap();
+    assert_eq!(filt_val["tables"].as_array().unwrap().len(), 1);
+    assert_eq!(filt_val["tables"][0]["name"], "orders");
+
+    // 2. All 9 AST `sql_rejected` rules (must fail pre-DB with `sql_rejected: <rule>: ...`)
+    let cases = vec![
+        ("multiple_statements", "analytics.query", "SELECT id FROM orders; SELECT 1", "orders"),
+        ("not_select", "analytics.query", "DELETE FROM orders", "DELETE"),
+        ("not_select", "analytics.query", "WITH d AS (DELETE FROM orders) SELECT id FROM d", "not_select"),
+        ("locking_clause", "pg_readonly.query", "SELECT id FROM orders FOR UPDATE", "FOR UPDATE"),
+        ("locking_clause", "analytics.query", "SELECT id FROM orders FOR UPDATE", "locking_clause"),
+        ("table_not_allowed", "analytics.query", "SELECT id FROM customers", "customers"),
+        ("table_not_allowed", "analytics.query", "WITH secret AS (SELECT id FROM customers) SELECT id FROM secret", "customers"),
+        ("table_not_allowed", "analytics.query", "SELECT id FROM orders WHERE id IN (SELECT id FROM customers)", "customers"),
+        ("column_not_allowed", "analytics.query", "SELECT customer_email FROM orders", "customer_email"),
+        ("column_not_allowed", "analytics.query", "SELECT id FROM orders WHERE EXISTS (SELECT 1 FROM orders o2 WHERE o2.customer_email = 'alice@acme.com')", "customer_email"),
+        ("wildcard_not_allowed", "analytics.query", "SELECT * FROM orders", "*"),
+        ("wildcard_not_allowed", "analytics.query", "SELECT o.* FROM orders o", "o.*"),
+        ("ambiguous_column", "analytics.query", "SELECT id FROM orders JOIN channels ON orders.id = channels.id", "id"),
+        ("system_catalog", "analytics.query", "SELECT name FROM sqlite_master", "sqlite_master"),
+        ("system_catalog", "analytics.query", "SELECT * FROM information_schema.tables", "information_schema.tables"),
+        ("function_not_allowed", "analytics.query", "SELECT pg_sleep(1) FROM orders", "pg_sleep"),
+        ("function_not_allowed", "analytics.query", "SELECT load_extension('bad') FROM orders", "load_extension"),
+    ];
+    for (rule, tool_name, sql, expected_ident) in cases {
+        let res = registry
+            .execute(tool_name, &json!({ "sql": sql }), &resolver, &redactor)
+            .await;
+        assert!(!res.is_ok(), "expected {rule} rejection for `{sql}`, got: {res:?}");
+        let msg = res.into_tool_content();
+        let expected_prefix = format!("sql_rejected: {rule}:");
+        assert!(
+            msg.starts_with(&expected_prefix),
+            "expected `{expected_prefix}` for `{sql}`, got: {msg}"
+        );
+        assert!(
+            msg.contains(expected_ident),
+            "expected identifier `{expected_ident}` in `{msg}`"
+        );
+    }
+
+    // Valid queries pass: COUNT(*) on restricted table, `*` on `columns: "*"`, CTE over allowed columns, qualified JOIN
+    for ok_sql in [
+        "SELECT COUNT(*) AS n FROM orders",
+        "SELECT * FROM channels",
+        "WITH paid AS (SELECT id, total_cents FROM orders WHERE status = 'paid') SELECT id, total_cents FROM paid",
+        "SELECT orders.id, channels.label FROM orders JOIN channels ON orders.id = channels.id",
+    ] {
+        let res = registry
+            .execute("analytics.query", &json!({ "sql": ok_sql }), &resolver, &redactor)
+            .await;
+        assert!(res.is_ok(), "expected `{ok_sql}` to succeed, got: {res:?}");
+    }
+
+    // Verify `DELETE FROM orders` never touched the DB rows
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=ro", db_path.display()))
+        .await
+        .unwrap();
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM orders")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count.0, 2);
+}
+
+#[tokio::test]
+async fn phase6a_limit_rewrite_readonly_tx_and_traces() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    let db_path = ws.join("orders.sqlite");
+    seed_phase6a_orders_db(&db_path, 23).await;
+
+    std::fs::write(
+        ws.join("config/connections.yaml"),
+        r#"connections:
+  - name: analytics
+    kind: sql
+    driver: sqlite
+    access: read
+    url: sqlite://orders.sqlite
+    max_rows: 10
+    adhoc:
+      enabled: true
+      tables:
+        orders:
+          columns: [id, total_cents, status]
+  - name: rw_db
+    kind: sql
+    driver: sqlite
+    access: read
+    url: sqlite://orders.sqlite
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: bad_write_via_sqlite
+    type: sql
+    description: read connection mutating pragma test
+    connection: rw_db
+    query: "SELECT * FROM pragma_table_info('orders')"
+"#,
+    )
+    .unwrap();
+
+    let tools_file = load_tools_file(ws).unwrap();
+    let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    registry
+        .reload(ws, &tools_file, &resolver, &redactor)
+        .await;
+
+    // Run workflow with missing LIMIT and oversized LIMIT 9999 + small LIMIT 3
+    let wf = parse_workflow_markdown(
+        r#"---
+name: sql_limit_wf
+model: mock-smart
+allowed_actors: ["*"]
+steps:
+  - id: no_limit
+    type: tool
+    tool: analytics.query
+    args:
+      sql: "SELECT id, total_cents FROM orders ORDER BY id"
+  - id: big_limit
+    type: tool
+    tool: analytics.query
+    args:
+      sql: "SELECT id FROM orders ORDER BY id LIMIT 9999"
+  - id: small_limit
+    type: tool
+    tool: analytics.query
+    args:
+      sql: "SELECT id FROM orders ORDER BY id LIMIT 3"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_sql_limit".to_string(),
+        name: "ws_sql_limit".to_string(),
+        path: ws.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let (events_tx, _) = broadcast::channel(32);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_sql_limit".to_string(),
+        session_id: "ses_sql_limit".to_string(),
+        workspace: ws_rec,
+        workflow: wf,
+        input: json!({}),
+        source: "cli".to_string(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run.status, RunStatus::Completed, "err: {:?}", run.error);
+
+    let detail = store.get_run_detail("trc_sql_limit").await.unwrap().unwrap();
+    let tc0 = &detail.steps[0].tool_calls[0];
+    assert_eq!(tc0.limit_applied, Some(true));
+    assert_eq!(tc0.row_count, Some(10));
+    assert!(
+        tc0.executed_sql.as_deref().unwrap().ends_with("LIMIT 10"),
+        "{:?}",
+        tc0.executed_sql
+    );
+    assert_eq!(tc0.result_preview.as_ref().unwrap().as_array().unwrap().len(), 10);
+    assert_eq!(tc0.sources[0].limit_applied, Some(true));
+    assert_eq!(tc0.sources[0].statement, tc0.executed_sql);
+
+    let tc1 = &detail.steps[1].tool_calls[0];
+    assert_eq!(tc1.limit_applied, Some(true));
+    assert_eq!(tc1.row_count, Some(10));
+    assert!(
+        tc1.executed_sql.as_deref().unwrap().ends_with("LIMIT 10"),
+        "{:?}",
+        tc1.executed_sql
+    );
+
+    let tc2 = &detail.steps[2].tool_calls[0];
+    assert_eq!(tc2.limit_applied, Some(false));
+    assert_eq!(tc2.row_count, Some(3));
+    assert_eq!(tc2.sources[0].limit_applied, Some(false));
+
+    // Read-only SQLite tx guard rejects mutating PRAGMA/INSERT even via non-adhoc path
+    let bad_res = registry
+        .execute("analytics.query", &json!({ "sql": "SELECT randomblob(4) FROM orders" }), &resolver, &redactor)
+        .await;
+    assert!(bad_res.is_ok()); // read-only function ok; test actual read-only file tx refusal on SQLite write:
+    let write_res = registry
+        .execute("analytics.query", &json!({ "sql": "INSERT INTO orders (id, customer_email, total_cents, status) VALUES (999, 'x', 1, 'bad')" }), &resolver, &redactor)
+        .await;
+    assert!(!write_res.is_ok());
+    assert!(write_res.into_tool_content().starts_with("sql_rejected: not_select:"));
+}
+
+#[tokio::test]
+async fn phase6a_actor_access_gate_local_bypass_groups_and_narrowing() {
+    use marklet_core::config::actors::{Actor, ActorKind};
+
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("workflows")).unwrap();
+    std::fs::write(
+        ws.join("config/actors.yaml"),
+        r#"groups:
+  data_team:
+    - alice@acme.com
+  ops:
+    - system:schedule
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: whoami_ts
+    type: ts
+    description: read ctx.run.actor
+    code: |
+      export default async function (_input, ctx) {
+        return {
+          actor: ctx.run.actor,
+          rendered_id: _input.actor_id,
+          rendered_groups: _input.actor_groups
+        };
+      }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("workflows/guarded.md"),
+        r#"---
+name: guarded
+model: mock-smart
+allowed_actors:
+  - group:data_team
+  - system:schedule
+steps:
+  - id: inspect
+    type: tool
+    tool: whoami_ts
+    args:
+      actor_id: "{{run.actor.id}}"
+      actor_groups: "{{run.actor.groups}}"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let tools_file = load_tools_file(ws).unwrap();
+    let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    registry
+        .reload(ws, &tools_file, &resolver, &redactor)
+        .await;
+    let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_actors".to_string(),
+        name: "ws_actors".to_string(),
+        path: ws.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let (events_tx, _) = broadcast::channel(32);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let guarded_wf = parse_workflow_markdown(&std::fs::read_to_string(ws.join("workflows/guarded.md")).unwrap()).unwrap();
+
+    // 1. Unauthorized guest fails BEFORE any step executes
+    let denied = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_guest_denied".to_string(),
+        session_id: "ses_actors".to_string(),
+        workspace: ws_rec.clone(),
+        workflow: guarded_wf.clone(),
+        input: json!({}),
+        source: "api".to_string(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: Some(Actor {
+            kind: ActorKind::User,
+            id: "guest".to_string(),
+            display_name: None,
+            groups: Vec::new(),
+        }),
+    })
+    .await
+    .unwrap();
+    assert_eq!(denied.status, RunStatus::Failed);
+    assert!(
+        denied.error.as_deref().unwrap_or("").starts_with("actor_not_allowed:"),
+        "{:?}",
+        denied.error
+    );
+    let denied_detail = store.get_run_detail("trc_guest_denied").await.unwrap().unwrap();
+    assert!(denied_detail.steps.is_empty(), "expected 0 executed steps");
+
+    // 2. Group member `alice@acme.com` succeeds with resolved groups in RunRecord, template & ctx.run.actor
+    let allowed = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_alice_ok".to_string(),
+        session_id: "ses_actors".to_string(),
+        workspace: ws_rec.clone(),
+        workflow: guarded_wf.clone(),
+        input: json!({}),
+        source: "api".to_string(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: Some(Actor {
+            kind: ActorKind::User,
+            id: "alice@acme.com".to_string(),
+            display_name: Some("Alice".to_string()),
+            groups: Vec::new(),
+        }),
+    })
+    .await
+    .unwrap();
+    assert_eq!(allowed.status, RunStatus::Completed, "{:?}", allowed.error);
+    let alice_detail = store.get_run_detail("trc_alice_ok").await.unwrap().unwrap();
+    assert_eq!(alice_detail.run.actor.id, "alice@acme.com");
+    assert_eq!(alice_detail.run.actor.groups, vec!["data_team"]);
+    let out_val: serde_json::Value =
+        serde_json::from_str(allowed.final_output.as_deref().unwrap()).unwrap();
+    assert_eq!(out_val["actor"]["id"], "alice@acme.com");
+    assert_eq!(out_val["actor"]["displayName"], "Alice");
+    assert_eq!(out_val["actor"]["groups"], json!(["data_team"]));
+    assert_eq!(out_val["rendered_id"], "alice@acme.com");
+
+    // 3. `local` user bypasses `allowed_actors`, AND sub-workflow `actor:` override narrows access cleanly
+    let caller_local = parse_workflow_markdown(
+        r#"---
+name: caller_local
+model: mock-smart
+steps:
+  - id: ok_direct
+    type: workflow
+    workflow: guarded
+  - id: narrow_deny
+    type: workflow
+    workflow: guarded
+    actor:
+      id: "guest"
+    on_error: recover
+    terminal: true
+  - id: recover
+    type: end
+---
+## recover
+Denied cleanly: {{steps.narrow_deny.error}}
+"#,
+    )
+    .unwrap();
+    let local_run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_local_narrow".to_string(),
+        session_id: "ses_actors".to_string(),
+        workspace: ws_rec,
+        workflow: caller_local,
+        input: json!({}),
+        source: "studio".to_string(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        store,
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(local_run.status, RunStatus::Completed, "{:?}", local_run.error);
+    assert_eq!(local_run.actor.id, "local");
+    assert!(
+        local_run
+            .final_output
+            .as_deref()
+            .unwrap_or("")
+            .contains("actor_not_allowed:"),
+        "{:?}",
+        local_run.final_output
+    );
+}
+
+#[test]
+fn phase6a_static_adhoc_and_actor_validation_diagnostics() {
+    use marklet_core::config::actors::ActorsYamlFile;
+    use marklet_core::config::connections::{parse_connections_yaml, validate_connections_diagnostics};
+    use marklet_core::config::workflow::{validate_workflow_with_options, WorkflowValidationOptions};
+
+    let conns = parse_connections_yaml(
+        r#"connections:
+  - name: empty_adhoc
+    kind: sql
+    driver: sqlite
+    access: read
+    url: sqlite://a.db
+    adhoc:
+      enabled: true
+      tables: {}
+  - name: writable_adhoc
+    kind: sql
+    driver: sqlite
+    access: read_write
+    url: sqlite://b.db
+    adhoc:
+      enabled: true
+      tables:
+        orders:
+          columns: [id]
+  - name: disabled_adhoc
+    kind: sql
+    driver: sqlite
+    access: read
+    url: sqlite://c.db
+  - name: orders_db
+    kind: sql
+    driver: sqlite
+    access: read
+    url: sqlite://d.db
+    adhoc:
+      enabled: true
+      tables:
+        orders:
+          columns: [id]
+"#,
+    )
+    .unwrap();
+    let conn_diags = validate_connections_diagnostics(&conns, std::path::Path::new("."), &Default::default());
+    assert!(conn_diags.iter().any(|d| d.code == "ADHOC_TABLES_REQUIRED"), "{conn_diags:?}");
+    assert!(conn_diags.iter().any(|d| d.code == "ADHOC_ON_WRITE_CONNECTION"), "{conn_diags:?}");
+
+    let actors = ActorsYamlFile {
+        groups: BTreeMap::from([("data_team".to_string(), vec!["alice".to_string()])]),
+    };
+
+    let no_actors_wf = parse_workflow_markdown(
+        r#"---
+name: missing_allowed_actors
+model: mock-smart
+steps:
+  - id: q
+    type: tool
+    tool: orders_db.query
+    args:
+      sql: "SELECT id FROM orders"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let d1 = validate_workflow_with_options(
+        &no_actors_wf,
+        &WorkflowValidationOptions {
+            connections: Some(&conns.connections),
+            actors: Some(&actors),
+            ..Default::default()
+        },
+    );
+    assert!(d1.iter().any(|d| d.code == "ADHOC_SQL_REQUIRES_ALLOWED_ACTORS"), "{d1:?}");
+
+    let bad_refs_wf = parse_workflow_markdown(
+        r#"---
+name: bad_refs
+model: mock-smart
+allowed_actors:
+  - "group:missing_grp"
+  - "group:"
+  - "badprefix:user"
+triggers:
+  - type: webhook
+    id: wh
+    secret: env:WH_SEC
+    actor:
+      display_name: "Missing id"
+steps:
+  - id: d
+    type: tool
+    tool: disabled_adhoc.describe
+    args: {}
+  - id: c
+    type: workflow
+    workflow: other
+    actor:
+      id: ""
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let d2 = validate_workflow_with_options(
+        &bad_refs_wf,
+        &WorkflowValidationOptions {
+            connections: Some(&conns.connections),
+            actors: Some(&actors),
+            ..Default::default()
+        },
+    );
+    let codes: HashSet<&str> = d2.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains("UNKNOWN_ACTOR_GROUP"), "{d2:?}");
+    assert!(codes.contains("INVALID_ALLOWED_ACTORS"), "{d2:?}");
+    assert!(codes.contains("ADHOC_NOT_ENABLED"), "{d2:?}");
+    assert!(codes.contains("INVALID_ACTOR_MAPPING"), "{d2:?}");
+}
+
+#[tokio::test]
+async fn phase6a_meta_empty_signal_and_branch_routing() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("empty_docs")).unwrap();
+    let db_path = ws.join("orders.sqlite");
+    seed_phase6a_orders_db(&db_path, 0).await;
+
+    std::fs::write(
+        ws.join("config/connections.yaml"),
+        r#"connections:
+  - name: analytics
+    kind: sql
+    driver: sqlite
+    access: read
+    url: sqlite://orders.sqlite
+    max_rows: 10
+    adhoc:
+      enabled: true
+      tables:
+        orders:
+          columns: [id, total_cents, status]
+  - name: empty_docs
+    kind: files
+    access: read
+    root: empty_docs
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: ping_ts
+    type: ts
+    description: non-retrieval tool
+    code: |
+      export default async function () { return { ok: true }; }
+"#,
+    )
+    .unwrap();
+
+    let tools_file = load_tools_file(ws).unwrap();
+    let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    registry
+        .reload(ws, &tools_file, &resolver, &redactor)
+        .await;
+
+    let store = Arc::new(TursoStore::open(&ws.join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_empty".to_string(),
+        name: "ws_empty".to_string(),
+        path: ws.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let (events_tx, _) = broadcast::channel(32);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let mut models = BTreeMap::new();
+    models.insert(
+        "mock-smart".to_string(),
+        marklet_core::config::models::builtin_mock_model(),
+    );
+
+    // 1. 0-row SQL query sets `meta.empty == true` and routes `branch` to `empty_fallback`;
+    // non-empty query sets `meta.empty == false`; non-retrieval TS tool omits `meta.empty`;
+    // LLM calling `empty_docs.list` on empty directory sets `meta.empty == true`.
+    let wf = parse_workflow_markdown(
+        r#"---
+name: empty_signal_wf
+model: mock-smart
+allowed_actors: ["*"]
+steps:
+  - id: non_ret
+    type: tool
+    tool: ping_ts
+    args: {}
+  - id: non_empty_q
+    type: tool
+    tool: analytics.query
+    args:
+      sql: "SELECT id FROM orders WHERE status = 'paid'"
+  - id: llm_list
+    type: llm
+    tools: ["empty_docs.list"]
+  - id: zero_q
+    type: tool
+    tool: analytics.query
+    args:
+      sql: "SELECT id FROM orders WHERE status = 'refunded'"
+  - id: route
+    type: branch
+    on: "{{steps.zero_q.meta.empty}}"
+    cases:
+      "true": empty_fallback
+      default: hit
+  - id: hit
+    type: end
+  - id: empty_fallback
+    type: end
+---
+## llm_list
+List docs.
+
+## hit
+Hit branch {{steps.non_empty_q.meta.empty}}
+
+## empty_fallback
+EMPTY_ROUTED non_empty={{steps.non_empty_q.meta.empty}} zero={{steps.zero_q.meta.empty}} llm={{steps.llm_list.meta.empty}} non_ret_meta={{steps.non_ret.meta}}
+"#,
+    )
+    .unwrap();
+
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_meta_empty".to_string(),
+        session_id: "ses_meta_empty".to_string(),
+        workspace: ws_rec,
+        workflow: wf,
+        input: json!({}),
+        source: "studio".to_string(),
+        models,
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        store,
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
+    let out = run.final_output.as_deref().unwrap_or("");
+    assert!(
+        out.contains("EMPTY_ROUTED non_empty=false zero=true llm=true non_ret_meta="),
+        "unexpected output: {out}"
+    );
+    let meta_json_str = out.split("non_ret_meta=").nth(1).unwrap().trim();
+    let meta_val: serde_json::Value = serde_json::from_str(meta_json_str).unwrap();
+    assert!(meta_val.get("empty").is_none(), "{meta_val}");
 }

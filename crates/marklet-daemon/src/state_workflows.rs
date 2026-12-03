@@ -81,6 +81,8 @@ impl DaemonState {
                             workflow_contracts: Some(&wf_contracts),
                             tool_output_schemas: Some(&tool_output_schemas),
                             workspace_dir: Some(ws_path),
+                            connections: Some(&rt.connections_file.connections),
+                            actors: Some(&rt.actors_file),
                         },
                     );
                     let error_count = diags
@@ -196,6 +198,8 @@ impl DaemonState {
                         workflow_contracts: Some(&wf_contracts),
                         tool_output_schemas: Some(&tool_output_schemas),
                         workspace_dir: Some(ws_path),
+                        connections: Some(&rt.connections_file.connections),
+                        actors: Some(&rt.actors_file),
                     },
                 );
                 let tctx = TestValidationContext {

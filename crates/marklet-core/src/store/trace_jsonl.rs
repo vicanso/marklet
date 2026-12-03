@@ -67,6 +67,14 @@ pub fn append_step_trace(
                     cloned
                 })
                 .collect(),
+            executed_sql: tc.executed_sql.as_deref().map(|s| redactor.redact_str(s)),
+            limit_applied: tc.limit_applied,
+            row_count: tc.row_count,
+            result_preview: tc
+                .result_preview
+                .as_ref()
+                .map(|v| redactor.redact_json(v)),
+            retrieval_empty: None,
         })
         .collect();
 
@@ -147,6 +155,7 @@ mod tests {
                     sheet: Some("sheet-super-secret-val".to_string()),
                     title: Some("Title super-secret-val".to_string()),
                 }],
+                ..Default::default()
             }],
             branch_decision: None,
             token_usage: TokenUsage::default(),

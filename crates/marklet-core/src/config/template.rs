@@ -102,11 +102,19 @@ pub struct RunContext {
     pub run_timezone: String,
     #[serde(default)]
     pub run_now: String,
+    #[serde(default)]
+    pub actor: Option<crate::config::actors::Actor>,
     #[serde(skip)]
     pub extra_scope: serde_json::Map<String, Value>,
 }
 
 impl RunContext {
+    pub fn effective_actor(&self) -> crate::config::actors::Actor {
+        self.actor
+            .clone()
+            .unwrap_or_else(crate::config::actors::Actor::local)
+    }
+
     pub fn effective_run_timezone(&self) -> String {
         if !self.run_timezone.is_empty() {
             return self.run_timezone.clone();
@@ -348,10 +356,18 @@ pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
     if trimmed == "run.now" {
         return Some(Value::String(ctx.effective_run_now()));
     }
+    if trimmed == "run.actor" {
+        return serde_json::to_value(ctx.effective_actor()).ok();
+    }
+    if let Some(rest) = trimmed.strip_prefix("run.actor.") {
+        let actor_val = serde_json::to_value(ctx.effective_actor()).ok()?;
+        return navigate_json(&actor_val, rest);
+    }
     if trimmed == "run" {
         return Some(serde_json::json!({
             "timezone": ctx.effective_run_timezone(),
             "now": ctx.effective_run_now(),
+            "actor": ctx.effective_actor(),
         }));
     }
     if trimmed == "input" {

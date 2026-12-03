@@ -111,6 +111,28 @@ impl DaemonState {
             .clone()
             .unwrap_or_else(|| RunOrigin::from_source(&req.source));
 
+        let requested_actor = match req.actor {
+            None => None,
+            Some(mut a) => {
+                a.id = a.id.trim().to_string();
+                if a.id.is_empty() {
+                    return Err("invalid_actor: actor.id must not be empty".to_string());
+                }
+                a.display_name = a
+                    .display_name
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                Some(a.with_resolved_groups(&rt.actors_file))
+            }
+        };
+        let preview_actor = requested_actor.clone().unwrap_or_else(|| {
+            marklet_core::config::actors::Actor::default_for_origin(
+                &run_origin.kind,
+                run_origin.trigger_id.as_deref().or(Some(&req.source)),
+            )
+            .with_resolved_groups(&rt.actors_file)
+        });
+
         let initial_preview = RunRecord {
             trace_id: trace_id.clone(),
             session_id: session_id.clone(),
@@ -119,6 +141,7 @@ impl DaemonState {
             workflow_name: workflow.name.clone(),
             source: req.source.clone(),
             origin: run_origin.clone(),
+            actor: preview_actor,
             parent_trace_id: None,
             status: RunStatus::Running,
             input_json: rt.redactor.redact_json(&input),
@@ -157,6 +180,7 @@ impl DaemonState {
             cancel_token: Some(cancel_token),
             depth: 0,
             parent_trace_id: None,
+            actor: requested_actor,
         };
 
         state_c.active_runs.fetch_add(1, Ordering::Relaxed);

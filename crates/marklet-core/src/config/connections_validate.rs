@@ -4,8 +4,8 @@ use std::path::{Component, Path, PathBuf};
 use reqwest::Url;
 
 use super::connections::{
-    ConnectionAccess, ConnectionConfig, ConnectionConfigDiagnostic, ConnectionKind,
-    ConnectionsYamlFile, SqlDriver, MAX_SQL_MAX_ROWS, MIN_TIMEOUT_MS,
+    AdhocColumnsConfig, ConnectionAccess, ConnectionConfig, ConnectionConfigDiagnostic,
+    ConnectionKind, ConnectionsYamlFile, SqlDriver, MAX_SQL_MAX_ROWS, MIN_TIMEOUT_MS,
 };
 use super::workflow::DiagnosticSeverity;
 
@@ -221,6 +221,15 @@ fn validate_kind_specific_fields(
             diags,
         );
     }
+    if conn.kind != ConnectionKind::Sql && conn.adhoc.as_ref().is_some_and(|a| a.enabled) {
+        push_diag(
+            conn,
+            DiagnosticSeverity::Error,
+            "INVALID_CONNECTION",
+            "adhoc SQL queries can only be enabled on 'sql' connections",
+            diags,
+        );
+    }
     match conn.kind {
         ConnectionKind::Http => validate_http_fields(conn, diags),
         ConnectionKind::Sql => validate_sql_fields(conn, workspace_dir, diags),
@@ -359,6 +368,64 @@ fn validate_sql_fields(
             format!("statement_timeout_ms must be >= {MIN_TIMEOUT_MS} (got {st})"),
             diags,
         );
+    }
+    if let Some(adhoc) = &conn.adhoc {
+        if adhoc.enabled && conn.access == ConnectionAccess::ReadWrite {
+            push_diag(
+                conn,
+                DiagnosticSeverity::Error,
+                "ADHOC_ON_WRITE_CONNECTION",
+                "adhoc SQL queries are only supported on 'access: read' connections",
+                diags,
+            );
+        }
+        if adhoc.enabled && adhoc.tables.is_empty() {
+            push_diag(
+                conn,
+                DiagnosticSeverity::Error,
+                "ADHOC_TABLES_REQUIRED",
+                "adhoc.enabled: true requires at least one table in adhoc.tables",
+                diags,
+            );
+        }
+        for (table_name, table_cfg) in &adhoc.tables {
+            if table_name.trim().is_empty() {
+                push_diag(
+                    conn,
+                    DiagnosticSeverity::Error,
+                    "INVALID_CONNECTION",
+                    "adhoc.tables contains an empty table name",
+                    diags,
+                );
+            }
+            match &table_cfg.columns {
+                Some(AdhocColumnsConfig::All(s)) if s.trim() != "*" => push_diag(
+                    conn,
+                    DiagnosticSeverity::Error,
+                    "INVALID_CONNECTION",
+                    format!(
+                        "adhoc.tables.{table_name}.columns must be '*' or a list of column names (got '{s}')"
+                    ),
+                    diags,
+                ),
+                Some(AdhocColumnsConfig::List(entries)) => {
+                    for entry in entries {
+                        if entry.name().trim().is_empty() {
+                            push_diag(
+                                conn,
+                                DiagnosticSeverity::Error,
+                                "INVALID_CONNECTION",
+                                format!(
+                                    "adhoc.tables.{table_name}.columns contains an empty column name"
+                                ),
+                                diags,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 

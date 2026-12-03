@@ -96,6 +96,7 @@ impl TursoStore {
         let conn = self.conn.lock().await;
         let input_str = serde_json::to_string(&run.input_json).unwrap_or_else(|_| "{}".into());
         let origin_str = serde_json::to_string(&run.origin).ok();
+        let actor_str = serde_json::to_string(&run.actor).ok();
         let p = vec![
             Value::from(run.trace_id.as_str()),
             Value::from(run.session_id.as_str()),
@@ -118,10 +119,11 @@ impl TursoStore {
             Value::from(run.finished_at.as_deref()),
             Value::from(run.parent_trace_id.as_deref()),
             Value::from(origin_str),
+            Value::from(actor_str),
         ];
         conn.execute(
-            "INSERT INTO runs (trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, latency_ms, started_at, finished_at, parent_trace_id, origin_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            "INSERT INTO runs (trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, latency_ms, started_at, finished_at, parent_trace_id, origin_json, actor_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             p,
         )
         .await

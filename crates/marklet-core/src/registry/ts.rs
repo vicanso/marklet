@@ -374,6 +374,22 @@ pub(super) fn build_run_ctx_value(
         }
         None => json!({ "kind": "direct" }),
     };
+    let actor_val = run_state
+        .and_then(|s| s.actor.as_ref())
+        .map(|a| {
+            let mut m = serde_json::Map::new();
+            m.insert("kind".to_string(), Value::String(a.kind.as_str().to_string()));
+            m.insert("id".to_string(), Value::String(a.id.clone()));
+            if let Some(dn) = &a.display_name {
+                m.insert("displayName".to_string(), Value::String(dn.clone()));
+            }
+            m.insert(
+                "groups".to_string(),
+                Value::Array(a.groups.iter().cloned().map(Value::String).collect()),
+            );
+            Value::Object(m)
+        })
+        .unwrap_or(Value::Null);
     json!({
         "runId": run_state.map(|s| s.run_id.as_str()).filter(|s| !s.is_empty()).unwrap_or("direct"),
         "workflow": run_state.map(|s| s.workflow_name.as_str()).unwrap_or(""),
@@ -383,7 +399,7 @@ pub(super) fn build_run_ctx_value(
         "timezone": timezone,
         "now": now,
         "testMode": run_state.map(|s| s.test_mode).unwrap_or(false) || has_test_sandbox,
-        "actor": Value::Null,
+        "actor": actor_val,
         "conversation": Value::Null,
     })
 }

@@ -14,9 +14,9 @@ use tower_http::cors::CorsLayer;
 use crate::DaemonState;
 
 use connections::{
-    delete_connection_route, get_connections_route, get_workspace_config_route,
-    save_connections_route, save_workspace_config_route, test_connection_route,
-    upsert_connection_route,
+    delete_connection_route, get_actors_route, get_connections_route, get_workspace_config_route,
+    introspect_connection_route, save_actors_route, save_connections_route,
+    save_workspace_config_route, test_connection_route, upsert_connection_route,
 };
 
 use registry_and_secrets::{
@@ -129,6 +129,14 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route(
             "/api/v1/workspaces/{id}/connections/{name}/test",
             post(test_connection_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/connections/{name}/introspect",
+            post(introspect_connection_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/actors",
+            get(get_actors_route).put(save_actors_route),
         )
         .route(
             "/api/v1/workspaces/{id}/workspace-config",

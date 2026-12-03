@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use marklet_core::config::actors::{load_actors_yaml, ActorsYamlFile};
 use marklet_core::config::connections::{load_connections_yaml, ConnectionsYamlFile};
 use marklet_core::config::models::{
     load_default_model_for_workspace, load_models_for_workspace, ModelConfig,
@@ -34,6 +35,7 @@ pub struct WorkspaceRuntime {
     pub workspace: WorkspaceRecord,
     pub tools_file: ToolsYamlFile,
     pub connections_file: ConnectionsYamlFile,
+    pub actors_file: ActorsYamlFile,
     pub workspace_config: WorkspaceConfig,
     pub schedules_file: SchedulesYamlFile,
     pub registry: Arc<ToolRegistry>,
@@ -51,6 +53,7 @@ struct LoadedWorkspaceConfigs {
     redactor: Arc<SecretRedactor>,
     tools_file: ToolsYamlFile,
     connections_file: ConnectionsYamlFile,
+    actors_file: ActorsYamlFile,
     workspace_config: WorkspaceConfig,
     schedules_file: SchedulesYamlFile,
     models: BTreeMap<String, ModelConfig>,
@@ -293,6 +296,7 @@ impl DaemonState {
         let redactor = Arc::new(SecretRedactor::new());
         let tools_file = load_tools_file(&ws_dir).map_err(|e| e.to_string())?;
         let connections_file = load_connections_yaml(&ws_dir).unwrap_or_default();
+        let actors_file = load_actors_yaml(&ws_dir).unwrap_or_default();
         let workspace_config = load_workspace_config(&ws_dir).unwrap_or_default();
         register_connection_secrets(&connections_file.connections, &resolver, &redactor);
         let schedules_file = load_schedules_file(&ws_dir).map_err(|e| e.to_string())?;
@@ -307,6 +311,7 @@ impl DaemonState {
             redactor,
             tools_file,
             connections_file,
+            actors_file,
             workspace_config,
             schedules_file,
             models,
@@ -353,6 +358,7 @@ impl DaemonState {
             workspace: cfg.ws,
             tools_file: cfg.tools_file,
             connections_file: cfg.connections_file,
+            actors_file: cfg.actors_file,
             workspace_config: cfg.workspace_config,
             schedules_file: cfg.schedules_file,
             registry,
@@ -473,6 +479,7 @@ impl DaemonState {
             workspace: cfg.ws,
             tools_file: cfg.tools_file,
             connections_file: cfg.connections_file,
+            actors_file: cfg.actors_file,
             workspace_config: cfg.workspace_config,
             schedules_file: cfg.schedules_file,
             registry,

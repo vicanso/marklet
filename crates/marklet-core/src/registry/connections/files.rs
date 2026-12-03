@@ -161,8 +161,10 @@ pub fn execute_files_tool(
         super::ConnectionToolOp::FilesWrite => {
             exec_write(&canon_root, &include_set, conn, args)
         }
-        super::ConnectionToolOp::HttpRequest => {
-            ToolExecOutcome::Error("internal error: http op dispatched to files".to_string())
+        super::ConnectionToolOp::HttpRequest
+        | super::ConnectionToolOp::SqlDescribe
+        | super::ConnectionToolOp::SqlQuery => {
+            ToolExecOutcome::Error("internal error: non-file op dispatched to files".to_string())
         }
     }
 }

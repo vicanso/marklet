@@ -15,8 +15,8 @@ use crate::testing::{TestMockOutcome, TestSandbox};
 
 use super::super::events::{RunRecord, RunStatus, ToolCallTrace};
 use super::budget_and_input::{
-    current_test_sandbox, is_test_isolation_error, validate_tool_output_against_schema,
-    ExecuteRunParams,
+    classify_retrieval_empty, current_test_sandbox, is_test_isolation_error,
+    validate_tool_output_against_schema, ExecuteRunParams,
 };
 use super::control_and_state::{AttemptOutcome, AttemptResult};
 use super::orchestrator::execute_workflow_run;
@@ -240,6 +240,7 @@ pub(super) async fn execute_llm_tool_call(
                 require_approval: false,
                 child_trace_id: None,
                 sources: Vec::new(),
+                ..Default::default()
             },
             TokenUsage::default(),
             None,
@@ -265,6 +266,7 @@ pub(super) async fn execute_llm_tool_call(
                     require_approval: false,
                     child_trace_id: None,
                     sources: Vec::new(),
+                    ..Default::default()
                 },
                 TokenUsage::default(),
                 None,
@@ -334,6 +336,7 @@ async fn execute_llm_callable_workflow(
                 require_approval: false,
                 child_trace_id: None,
                 sources: Vec::new(),
+                ..Default::default()
             },
             TokenUsage::default(),
             None,
@@ -378,6 +381,7 @@ async fn execute_llm_callable_workflow(
                     require_approval: false,
                     child_trace_id: None,
                     sources: Vec::new(),
+                    ..Default::default()
                 },
                 TokenUsage::default(),
                 None,
@@ -405,6 +409,7 @@ async fn execute_llm_callable_workflow(
         cancel_token: attempt_cancel.clone(),
         depth: params.depth + 1,
         parent_trace_id: Some(run.trace_id.clone()),
+        actor: Some(run.actor.clone()),
     };
 
     match Box::pin(execute_workflow_run(child_params)).await {
@@ -425,6 +430,7 @@ async fn execute_llm_callable_workflow(
                     require_approval: false,
                     child_trace_id: None,
                     sources: Vec::new(),
+                    ..Default::default()
                 },
                 TokenUsage::default(),
                 None,
@@ -453,6 +459,7 @@ async fn execute_llm_callable_workflow(
                             require_approval: false,
                             child_trace_id: Some(cid),
                             sources: Vec::new(),
+                            ..Default::default()
                         },
                         wf_tokens,
                         None,
@@ -479,6 +486,7 @@ async fn execute_llm_callable_workflow(
                             require_approval: false,
                             child_trace_id: Some(cid),
                             sources: Vec::new(),
+                            ..Default::default()
                         },
                         wf_tokens,
                         Some((child_run.status, err_msg)),
@@ -504,6 +512,7 @@ async fn execute_llm_callable_workflow(
                             require_approval: false,
                             child_trace_id: Some(cid),
                             sources: Vec::new(),
+                            ..Default::default()
                         },
                         wf_tokens,
                         fatal_isolation,
@@ -558,6 +567,8 @@ async fn execute_llm_registered_tool(
                     }
                 }
             }
+            let retrieval_empty =
+                classify_retrieval_empty(&tc.function.name, tool_info.as_ref(), ok, &text);
             return (
                 tc.id.clone(),
                 text.clone(),
@@ -573,6 +584,8 @@ async fn execute_llm_registered_tool(
                     require_approval: req_approval,
                     child_trace_id: None,
                     sources: Vec::new(),
+                    retrieval_empty,
+                    ..Default::default()
                 },
                 TokenUsage::default(),
                 None,
@@ -598,6 +611,7 @@ async fn execute_llm_registered_tool(
                     require_approval: true,
                     child_trace_id: None,
                     sources: Vec::new(),
+                    ..Default::default()
                 },
                 TokenUsage::default(),
                 Some((RunStatus::Failed, Some(err_msg))),
@@ -624,6 +638,7 @@ async fn execute_llm_registered_tool(
                     require_approval: false,
                     child_trace_id: None,
                     sources: Vec::new(),
+                    ..Default::default()
                 },
                 TokenUsage::default(),
                 Some((RunStatus::Failed, Some(err_msg))),
@@ -674,6 +689,7 @@ async fn execute_llm_registered_tool(
                     require_approval: true,
                     child_trace_id: None,
                     sources: Vec::new(),
+                    ..Default::default()
                 },
                 TokenUsage::default(),
                 None,
@@ -685,15 +701,19 @@ async fn execute_llm_registered_tool(
         }
     }
 
-    let (outcome, sources) = params
+    let detailed = params
         .registry
-        .execute_with_sources(
+        .execute_tool_detailed(
             &tc.function.name,
             &effective_args,
             &params.resolver,
             &params.redactor,
+            None,
         )
         .await;
+    let outcome = detailed.outcome;
+    let sources = detailed.sources;
+    let sql_trace = detailed.sql_trace;
     let mut ok = outcome.is_ok();
     let mut text = params.redactor.redact_str(&outcome.into_tool_content());
     if ok {
@@ -706,6 +726,12 @@ async fn execute_llm_registered_tool(
             }
         }
     }
+    let retrieval_empty =
+        classify_retrieval_empty(&tc.function.name, tool_info.as_ref(), ok, &text);
+    let (executed_sql, limit_applied, row_count, result_preview) = match sql_trace {
+        Some(st) => (st.executed_sql, st.limit_applied, st.row_count, st.result_preview),
+        None => (None, None, None, None),
+    };
     (
         tc.id.clone(),
         text.clone(),
@@ -721,6 +747,11 @@ async fn execute_llm_registered_tool(
             require_approval: req_approval,
             child_trace_id: None,
             sources: if ok { sources } else { Vec::new() },
+            executed_sql,
+            limit_applied,
+            row_count,
+            result_preview,
+            retrieval_empty,
         },
         TokenUsage::default(),
         None,

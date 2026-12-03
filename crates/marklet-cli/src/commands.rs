@@ -2,6 +2,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use marklet_core::config::actors::{
+    load_actors_yaml, validate_actors_diagnostics, ActorsYamlFile, ACTORS_YAML_REL_PATH,
+};
 use marklet_core::config::connections::{
     load_connections_yaml, validate_connections_diagnostics, ConnectionsYamlFile,
 };
@@ -166,6 +169,28 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
         }
     };
 
+    let actors_file = match load_actors_yaml(&ws_dir) {
+        Err(err) => {
+            total_errors += 1;
+            println!("ERR {ACTORS_YAML_REL_PATH} [INVALID_ACTORS_CONFIG] {err}");
+            ActorsYamlFile::default()
+        }
+        Ok(af) => {
+            for d in validate_actors_diagnostics(&af) {
+                let tag = match d.severity {
+                    DiagnosticSeverity::Error => {
+                        total_errors += 1;
+                        "ERR"
+                    }
+                    DiagnosticSeverity::Warning => "WRN",
+                    DiagnosticSeverity::Info => "INF",
+                };
+                println!("{tag} {ACTORS_YAML_REL_PATH} [{}] {}", d.code, d.message);
+            }
+            af
+        }
+    };
+
     for d in validate_tools_diagnostics_with_connections(&tools_file, &connections_file) {
         let tag = match d.severity {
             DiagnosticSeverity::Error => {
@@ -258,6 +283,8 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
                         workflow_contracts: Some(&wf_contracts),
                         tool_output_schemas: Some(&tool_output_schemas),
                         workspace_dir: Some(&ws_dir),
+                        connections: Some(&connections_file.connections),
+                        actors: Some(&actors_file),
                     },
                 );
                 if diags.is_empty() {

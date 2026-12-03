@@ -70,6 +70,18 @@ pub async fn execute_workflow_run_with_origin(
     };
 
     let ws_path = Path::new(&params.workspace.path);
+    let effective_origin = origin.unwrap_or_else(|| RunOrigin::from_source(&params.source));
+    let actors_file = crate::config::actors::load_actors_yaml(ws_path)?;
+    let base_actor = params.actor.clone().unwrap_or_else(|| {
+        crate::config::actors::Actor::default_for_origin(
+            &effective_origin.kind,
+            effective_origin
+                .trigger_id
+                .as_deref()
+                .or(Some(&params.source)),
+        )
+    });
+    let resolved_actor = base_actor.with_resolved_groups(&actors_file);
 
     let run = RunRecord {
         trace_id: params.trace_id.clone(),
@@ -78,7 +90,8 @@ pub async fn execute_workflow_run_with_origin(
         workspace_name: params.workspace.name.clone(),
         workflow_name: params.workflow.name.clone(),
         source: params.source.clone(),
-        origin: origin.unwrap_or_else(|| RunOrigin::from_source(&params.source)),
+        origin: effective_origin,
+        actor: resolved_actor.clone(),
         parent_trace_id: params.parent_trace_id.clone(),
         status: RunStatus::Running,
         input_json: params.redactor.redact_json(&resolved_input),
@@ -117,10 +130,10 @@ pub async fn execute_workflow_run_with_origin(
         input: resolved_input,
         run_timezone: run_timezone.clone(),
         run_now: run_now.clone(),
+        actor: Some(resolved_actor.clone()),
         ..RunContext::default()
     };
 
-    let root_state_unset = !crate::registry::connections::is_run_state_active();
     let state_run_id = run.trace_id.clone();
     let state_workspace_id = run.workspace_id.clone();
     let state_wf_name = run.workflow_name.clone();
@@ -137,23 +150,27 @@ pub async fn execute_workflow_run_with_origin(
         &watchdog_handle,
     ));
 
-    if root_state_unset {
-        let state = crate::registry::connections::RunTaskState {
+    let mut state = crate::registry::connections::current_run_state().unwrap_or_else(|| {
+        crate::registry::connections::RunTaskState {
             source_scope: crate::registry::connections::SourceScope::new_root(),
-            run_timezone,
-            run_now,
-            run_id: state_run_id,
-            workspace_id: state_workspace_id,
-            workflow_name: state_wf_name,
-            origin: state_origin,
-            test_mode: current_test_sandbox().is_some(),
-        };
-        crate::registry::connections::ACTIVE_RUN_STATE
-            .scope(state, run_future)
-            .await
-    } else {
-        run_future.await
+            ..Default::default()
+        }
+    });
+    if state.run_timezone.is_empty() {
+        state.run_timezone = run_timezone;
     }
+    if state.run_now.is_empty() {
+        state.run_now = run_now;
+    }
+    state.run_id = state_run_id;
+    state.workspace_id = state_workspace_id;
+    state.workflow_name = state_wf_name;
+    state.origin = state_origin;
+    state.actor = Some(resolved_actor);
+    state.test_mode = state.test_mode || current_test_sandbox().is_some();
+    crate::registry::connections::ACTIVE_RUN_STATE
+        .scope(state, run_future)
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -174,7 +191,17 @@ async fn execute_workflow_steps_loop(
     let mut run_error: Option<String> = None;
     let mut terminal_status = RunStatus::Completed;
 
-    if let Some(budget) = &params.workflow.token_budget {
+    if let Err(msg) = crate::config::actors::check_actor_allowed(
+        &params.workflow.allowed_actors,
+        &run.actor,
+    ) {
+        terminal_status = RunStatus::Failed;
+        run_error = Some(msg);
+    }
+
+    if run_error.is_none()
+        && let Some(budget) = &params.workflow.token_budget
+    {
         let sb_opt = current_test_sandbox();
         let budget_store = match &sb_opt {
             Some(sb) if sb.allow_real_llm => sb.persistent_store.as_ref(),
@@ -562,6 +589,7 @@ fn capture_sandbox_root_context(run: &RunRecord, ctx: &RunContext) {
         "run": {
             "timezone": ctx.effective_run_timezone(),
             "now": ctx.effective_run_now(),
+            "actor": ctx.effective_actor(),
         },
     }));
 }

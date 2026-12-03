@@ -103,6 +103,7 @@ async fn migrates_legacy_db_and_preserves_granular_usage() {
         workflow_name: "wf_new".to_string(),
         source: "studio".to_string(),
         origin: RunOrigin::from_source("studio"),
+        actor: crate::config::actors::Actor::local(),
         parent_trace_id: Some("trc_legacy".to_string()),
         status: RunStatus::Running,
         input_json: serde_json::json!({"q": "hi"}),

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -11,6 +12,13 @@ use serde_json::Value;
 use crate::DaemonState;
 
 use super::api_err;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum SaveActorsBody {
+    Raw { raw_yaml: String },
+    Structured { groups: BTreeMap<String, Vec<String>> },
+}
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -97,6 +105,46 @@ pub(super) async fn test_connection_route(
         .test_workspace_connection(&id, &name)
         .await
         .map_err(|(code, msg)| api_err(code, msg))?;
+    Ok(Json(payload))
+}
+
+pub(super) async fn introspect_connection_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let payload = state
+        .introspect_workspace_connection(&id, &name)
+        .await
+        .map_err(|(code, msg)| api_err(code, msg))?;
+    Ok(Json(payload))
+}
+
+pub(super) async fn get_actors_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let payload = state
+        .get_workspace_actors(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(payload))
+}
+
+pub(super) async fn save_actors_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<SaveActorsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let payload = match body {
+        SaveActorsBody::Raw { raw_yaml } => state
+            .save_workspace_actors_raw(&id, &raw_yaml)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?,
+        SaveActorsBody::Structured { groups } => state
+            .save_workspace_actors_groups(&id, groups)
+            .await
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?,
+    };
     Ok(Json(payload))
 }
 

@@ -1240,6 +1240,7 @@ Reply ok.
             workflow_name: "budget_guard".to_string(),
             source: "schedule".to_string(),
             origin: marklet_core::engine::events::RunOrigin::from_source("schedule"),
+            actor: Default::default(),
             parent_trace_id: None,
             status: RunStatus::Completed,
             input_json: json!({}),
@@ -1268,6 +1269,7 @@ Reply ok.
             session_id: None,
             source: "http".to_string(),
             origin: None,
+            actor: None,
         })
         .await
         .expect_err("expected start_run to block over-budget workflow");
@@ -1366,6 +1368,7 @@ Shorthand body untouched.
         workflow_name: "polled_support".to_string(),
         source: source.to_string(),
         origin: marklet_core::engine::events::RunOrigin::from_source(source),
+        actor: Default::default(),
         parent_trace_id: None,
         status,
         input_json: json!({ "channel": "support-vip" }),
@@ -3549,6 +3552,310 @@ async fn daemon_types_generate_get_and_extended_tool_test_route() {
     let t2_val: Value = serde_json::from_str(&t2_raw).unwrap();
     let out2: Value = serde_json::from_str(t2_val["output"].as_str().unwrap()).unwrap();
     assert_eq!(out2["hits"], 2);
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase6a_daemon_introspect_actors_runs_and_webhook_actor() {
+    use marklet_core::config::connections::{
+        ConnectionAccess, ConnectionConfig, ConnectionKind, SqlDriver,
+    };
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::config::tools::ToolConfig;
+    use marklet_core::registry::connections::sql::execute_sql_tool;
+
+    let home = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("MARKLET_HOME", home.path());
+    }
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .unwrap();
+
+    let starter = state.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_path = std::path::PathBuf::from(&starter.path);
+
+    // Seed SQLite DB inside workspace using read_write SQL tool helper (pure Rust, zero row leaks via /introspect)
+    let rw_conn = ConnectionConfig {
+        name: "seed_rw".to_string(),
+        kind: ConnectionKind::Sql,
+        access: ConnectionAccess::ReadWrite,
+        driver: Some(SqlDriver::Sqlite),
+        url: Some("sqlite://analytics.sqlite".to_string()),
+        require_approval_writes: None,
+        description: None,
+        base_url: None,
+        headers: Default::default(),
+        allowed_methods: Vec::new(),
+        max_response_bytes: None,
+        timeout_ms: None,
+        allowed_hosts: Vec::new(),
+        max_rows: None,
+        statement_timeout_ms: None,
+        adhoc: None,
+        root: None,
+        include: Vec::new(),
+        max_file_bytes: None,
+        sources: Vec::new(),
+        ingest_dir: None,
+        embedding_model: None,
+        chunk: None,
+        source_file: None,
+    };
+    let resolver = SecretResolver::new(home.path().to_path_buf(), Some(&ws_path));
+    let redactor = SecretRedactor::new();
+    for sql in [
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, email TEXT NOT NULL, total_cents INTEGER NOT NULL);",
+        "CREATE TABLE secrets_tbl (id INTEGER PRIMARY KEY, api_token TEXT NOT NULL);",
+        "INSERT INTO orders (id, email, total_cents) VALUES (1, 'sensitive@acme.com', 9900);",
+        "INSERT INTO secrets_tbl (id, api_token) VALUES (1, 'super-secret-row-val');",
+    ] {
+        let tcfg: ToolConfig = serde_json::from_value(json!({
+            "name": "seed",
+            "type": "sql",
+            "description": "seed",
+            "connection": "seed_rw",
+            "query": sql,
+        }))
+        .unwrap();
+        let out = execute_sql_tool(
+            &tcfg,
+            Some(&rw_conn),
+            &json!({}),
+            &ws_path,
+            &resolver,
+            &redactor,
+        )
+        .await;
+        assert!(out.is_ok(), "{out:?}");
+    }
+
+    std::fs::write(
+        ws_path.join("config/connections.yaml"),
+        r#"connections:
+  - name: analytics
+    kind: sql
+    driver: sqlite
+    access: read
+    url: sqlite://analytics.sqlite
+    max_rows: 10
+    adhoc:
+      enabled: true
+      tables:
+        orders:
+          columns: [id, total_cents]
+  - name: local_files
+    kind: files
+    access: read
+    root: .
+"#,
+    )
+    .unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    // 1. POST /introspect returns all user tables/columns (UI browser) with ZERO row values and excludes sqlite_*
+    let (in_st, in_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/connections/analytics/introspect",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(in_st, 200, "{in_raw}");
+    assert!(!in_raw.contains("sensitive@acme.com"), "{in_raw}");
+    assert!(!in_raw.contains("super-secret-row-val"), "{in_raw}");
+    assert!(!in_raw.contains("sqlite_"), "{in_raw}");
+    let in_val: Value = serde_json::from_str(&in_raw).unwrap();
+    assert_eq!(in_val["dialect"], "sqlite");
+    let tbl_names: Vec<&str> = in_val["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(tbl_names.contains(&"orders") && tbl_names.contains(&"secrets_tbl"), "{tbl_names:?}");
+
+    let (non_sql_st, _) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/connections/local_files/introspect",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(non_sql_st, 400);
+
+    // 2. GET/PUT /actors
+    let (ga_st, ga_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/actors", None)
+        .await
+        .unwrap();
+    assert_eq!(ga_st, 200, "{ga_raw}");
+    let (pa_st, pa_raw) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/actors",
+            Some(json!({ "groups": { "data_team": ["alice@acme.com"] } }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pa_st, 200, "{pa_raw}");
+    let pa_val: Value = serde_json::from_str(&pa_raw).unwrap();
+    assert_eq!(pa_val["groups"]["data_team"], json!(["alice@acme.com"]));
+
+    // 3. Create guarded workflow with webhook actor mapping
+    std::fs::write(
+        ws_path.join("workflows/wh_actor_wf.md"),
+        r#"---
+name: wh_actor_wf
+model: mock-smart
+allowed_actors:
+  - group:data_team
+triggers:
+  - type: webhook
+    id: hook1
+    secret: literal-wh-sec
+    actor:
+      id: "{{body.user}}"
+      display_name: "{{body.name}}"
+    input:
+      msg: "{{body.msg}}"
+steps:
+  - id: q
+    type: tool
+    tool: analytics.query
+    args:
+      sql: "SELECT id, total_cents FROM orders"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    // 4. POST /api/v1/runs with unauthorized actor -> fails with actor_not_allowed and 0 steps
+    let (r1_st, r1_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "wh_actor_wf",
+                    "input": {},
+                    "actor": { "kind": "user", "id": "guest" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1_st, 202, "{r1_raw}");
+    let r1_val: Value = serde_json::from_str(&r1_raw).unwrap();
+    let trc1 = r1_val["run"]["trace_id"].as_str().unwrap().to_string();
+    let mut run1_detail = Value::Null;
+    for _ in 0..40 {
+        let (det_st, det_raw) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{trc1}"), None)
+            .await
+            .unwrap();
+        if det_st == 200 {
+            let det: Value = serde_json::from_str(&det_raw).unwrap();
+            let d = &det["detail"];
+            if d["run"]["status"].as_str().is_some_and(|s| s != "running") {
+                run1_detail = d.clone();
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(run1_detail["run"]["status"], "failed", "{run1_detail}");
+    assert!(
+        run1_detail["run"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("actor_not_allowed:"),
+        "{run1_detail}"
+    );
+    assert_eq!(run1_detail["steps"].as_array().unwrap().len(), 0);
+
+    // 5. Webhook with valid actor mapping succeeds and sets RunRecord.actor
+    let mut ok_headers = axum::http::HeaderMap::new();
+    ok_headers.insert("x-marklet-secret", "literal-wh-sec".parse().unwrap());
+    ok_headers.insert("content-type", "application/json".parse().unwrap());
+    let wh_trc = state
+        .dispatch_webhook_trigger(
+            "starter",
+            "wh_actor_wf",
+            "hook1",
+            &ok_headers,
+            Default::default(),
+            br#"{"user":"alice@acme.com","name":"Alice","msg":"hi"}"#,
+        )
+        .await
+        .unwrap();
+    let mut wh_detail = Value::Null;
+    for _ in 0..40 {
+        let (det_st, det_raw) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{wh_trc}"), None)
+            .await
+            .unwrap();
+        if det_st == 200 {
+            let det: Value = serde_json::from_str(&det_raw).unwrap();
+            let d = &det["detail"];
+            if d["run"]["status"].as_str().is_some_and(|s| s != "running") {
+                wh_detail = d.clone();
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(wh_detail["run"]["status"], "completed", "{wh_detail}");
+    assert_eq!(wh_detail["run"]["actor"]["id"], "alice@acme.com");
+    assert_eq!(wh_detail["run"]["actor"]["display_name"], "Alice");
+    assert_eq!(wh_detail["run"]["actor"]["groups"], json!(["data_team"]));
+
+    // 6. Webhook rendering empty actor.id returns 422 AND persists failed RunRecord (`invalid_trigger_input: ...`)
+    let before_runs = state
+        .store
+        .list_runs(Some("starter"), None, None, 50)
+        .await
+        .unwrap()
+        .len();
+    let bad_res = state
+        .dispatch_webhook_trigger(
+            "starter",
+            "wh_actor_wf",
+            "hook1",
+            &ok_headers,
+            Default::default(),
+            br#"{"user":"   ","msg":"hi"}"#,
+        )
+        .await;
+    assert_eq!(bad_res.as_ref().err().map(|(c, _)| c.as_u16()), Some(422), "{bad_res:?}");
+    let after_runs = state
+        .store
+        .list_runs(Some("starter"), None, None, 50)
+        .await
+        .unwrap();
+    assert_eq!(after_runs.len(), before_runs + 1);
+    let newest = &after_runs[0];
+    assert_eq!(newest.status, RunStatus::Failed);
+    assert!(
+        newest
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("invalid_trigger_input:"),
+        "{:?}",
+        newest.error
+    );
 
     state.shutdown().await;
 }

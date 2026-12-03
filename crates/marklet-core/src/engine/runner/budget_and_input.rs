@@ -6,10 +6,11 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::actors::Actor;
 use crate::config::models::ModelConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::workflow::{NormalizedTokenBudget, ParsedWorkflow, StepDefinition, TokenBudgetStatus};
-use crate::registry::ToolRegistry;
+use crate::registry::{ToolRegistry, UnifiedToolInfo, UnifiedToolSource};
 use crate::store::turso::{TursoStore, WorkspaceRecord};
 use crate::testing::TestSandbox;
 
@@ -64,6 +65,114 @@ pub struct ExecuteRunParams {
     pub cancel_token: Option<CancellationToken>,
     pub depth: usize,
     pub parent_trace_id: Option<String>,
+    pub actor: Option<Actor>,
+}
+
+fn is_json_value_empty(val: &Value) -> bool {
+    match val {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(m) => m.is_empty(),
+        _ => false,
+    }
+}
+
+pub(super) fn classify_retrieval_empty(
+    tool_name: &str,
+    tool_info: Option<&UnifiedToolInfo>,
+    ok: bool,
+    content: &str,
+) -> Option<bool> {
+    if !ok {
+        return None;
+    }
+    let trimmed = tool_name.trim();
+    let is_sql = tool_info.is_some_and(|t| matches!(t.source, UnifiedToolSource::Sql { .. }))
+        || (trimmed.ends_with(".query")
+            && tool_info.is_none_or(|t| matches!(t.source, UnifiedToolSource::Connection { .. })));
+    if is_sql {
+        let parsed = serde_json::from_str::<Value>(content).ok()?;
+        let empty = parsed.get("row_count").and_then(|v| v.as_u64()) == Some(0)
+            || parsed
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .is_some_and(Vec::is_empty);
+        return Some(empty);
+    }
+
+    let is_conn =
+        tool_info.is_none_or(|t| matches!(t.source, UnifiedToolSource::Connection { .. }));
+    if is_conn && trimmed.ends_with(".list") {
+        let parsed = serde_json::from_str::<Value>(content).ok()?;
+        let empty = parsed.get("count").and_then(|v| v.as_u64()) == Some(0)
+            || parsed
+                .get("entries")
+                .and_then(|v| v.as_array())
+                .is_some_and(Vec::is_empty);
+        return Some(empty);
+    }
+
+    if is_conn && trimmed.ends_with(".read") {
+        let Ok(parsed) = serde_json::from_str::<Value>(content) else {
+            return Some(content.trim().is_empty());
+        };
+        let empty = match parsed.get("kind").and_then(|v| v.as_str()) {
+            Some("table") => {
+                parsed.get("row_count").and_then(|v| v.as_u64()) == Some(0)
+                    || parsed
+                        .get("rows")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(Vec::is_empty)
+            }
+            Some("text") => parsed
+                .get("content")
+                .and_then(|v| v.as_str())
+                .is_none_or(|s| s.trim().is_empty()),
+            Some("json") => is_json_value_empty(parsed.get("value").unwrap_or(&Value::Null)),
+            _ => {
+                if let Some(rc) = parsed.get("row_count").and_then(|v| v.as_u64()) {
+                    rc == 0
+                } else if let Some(rows) = parsed.get("rows").and_then(|v| v.as_array()) {
+                    rows.is_empty()
+                } else if let Some(txt) = parsed.get("content").and_then(|v| v.as_str()) {
+                    txt.trim().is_empty()
+                } else {
+                    is_json_value_empty(&parsed)
+                }
+            }
+        };
+        return Some(empty);
+    }
+
+    if trimmed == "builtin.web_fetch" {
+        let parsed = serde_json::from_str::<Value>(content).ok()?;
+        let empty = parsed
+            .get("markdown")
+            .and_then(|v| v.as_str())
+            .is_none_or(|s| s.trim().is_empty());
+        return Some(empty);
+    }
+
+    if is_conn && trimmed.ends_with(".search") {
+        let parsed = serde_json::from_str::<Value>(content).ok()?;
+        let empty = parsed.get("count").and_then(|v| v.as_u64()) == Some(0)
+            || parsed
+                .get("hits")
+                .and_then(|v| v.as_array())
+                .is_some_and(Vec::is_empty)
+            || parsed
+                .get("results")
+                .and_then(|v| v.as_array())
+                .is_some_and(Vec::is_empty)
+            || parsed
+                .get("items")
+                .and_then(|v| v.as_array())
+                .is_some_and(Vec::is_empty);
+        return Some(empty);
+    }
+
+    None
 }
 
 pub(super) fn validate_tool_output_against_schema(

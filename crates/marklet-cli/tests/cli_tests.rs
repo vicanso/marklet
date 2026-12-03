@@ -323,3 +323,99 @@ fn cli_types_command_and_sandbox_import_checks() {
         String::from_utf8_lossy(&ok_chk.stderr)
     );
 }
+
+#[test]
+fn phase6a_marklet_check_offline_without_sql_db_and_actors() {
+    let home = TempDirGuard::new("marklet_p6a_home");
+    let ws = TempDirGuard::new("marklet_p6a_ws");
+    std::fs::create_dir_all(ws.path().join("workflows")).unwrap();
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::write(
+        ws.path().join("config/models.yaml"),
+        "default: mock-smart\nmodels:\n  mock-smart:\n    provider: mock\n    model_id: mock-smart\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("config/actors.yaml"),
+        "groups:\n  finance:\n    - alice@acme.com\n",
+    )
+    .unwrap();
+    // Deliberately point at nonexistent data/orders.db!
+    std::fs::write(
+        ws.path().join("config/connections.yaml"),
+        r#"connections:
+  - name: orders
+    kind: sql
+    driver: sqlite
+    access: read
+    url: sqlite://data/orders.db
+    adhoc:
+      enabled: true
+      tables:
+        orders:
+          columns: [id, total_cents]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("workflows/data_qa.md"),
+        r#"---
+name: data_qa
+model: mock-smart
+allowed_actors:
+  - group:finance
+steps:
+  - id: q
+    type: tool
+    tool: orders.query
+    args:
+      sql: "SELECT id FROM orders"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_marklet");
+    assert!(!ws.path().join("data/orders.db").exists());
+
+    let ok_chk = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        ok_chk.status.success(),
+        "expected offline check pass without DB file:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok_chk.stdout),
+        String::from_utf8_lossy(&ok_chk.stderr)
+    );
+
+    // Removing allowed_actors fails with ADHOC_SQL_REQUIRES_ALLOWED_ACTORS
+    std::fs::write(
+        ws.path().join("workflows/data_qa.md"),
+        r#"---
+name: data_qa
+model: mock-smart
+steps:
+  - id: q
+    type: tool
+    tool: orders.query
+    args:
+      sql: "SELECT id FROM orders"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let bad_chk = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(!bad_chk.status.success());
+    let stdout = String::from_utf8_lossy(&bad_chk.stdout);
+    assert!(stdout.contains("ADHOC_SQL_REQUIRES_ALLOWED_ACTORS"), "{stdout}");
+}

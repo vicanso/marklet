@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use marklet_core::config::actors::Actor;
 use marklet_core::config::models::{ModelConfig, ModelProviderKind, PricingCurrency};
 use marklet_core::config::schedule::{NormalizedScheduleRule, ScheduleFirePreview};
 use marklet_core::config::schedules::ManagedServiceConfig;
@@ -224,6 +225,8 @@ pub struct StartRunRequest {
     pub source: String,
     #[serde(default)]
     pub origin: Option<RunOrigin>,
+    #[serde(default)]
+    pub actor: Option<Actor>,
 }
 
 fn default_source() -> String {

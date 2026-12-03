@@ -257,6 +257,7 @@ async fn evaluate_and_run_case(
             cancel_token: None,
             depth: 0,
             parent_trace_id: None,
+            actor: None,
         },
         Some(RunOrigin {
             kind: "test".to_string(),

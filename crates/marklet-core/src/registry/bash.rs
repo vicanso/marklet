@@ -25,7 +25,11 @@ impl ToolExecOutcome {
         match self {
             ToolExecOutcome::Success(s) => s,
             ToolExecOutcome::Error(e) => {
-                if e.starts_with("ERROR") || e.starts_with("APPROVAL_DENIED") {
+                if e.starts_with("ERROR")
+                    || e.starts_with("APPROVAL_DENIED")
+                    || e.starts_with("sql_rejected:")
+                    || e.starts_with("adhoc_not_enabled:")
+                {
                     e
                 } else {
                     format!("ERROR: {e}")

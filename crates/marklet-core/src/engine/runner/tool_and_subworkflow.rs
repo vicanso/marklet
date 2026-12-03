@@ -13,8 +13,8 @@ use crate::testing::TestMockOutcome;
 
 use super::super::events::{BranchDecision, RunRecord, RunStatus, ToolCallTrace};
 use super::budget_and_input::{
-    current_test_sandbox, is_test_isolation_error, validate_tool_output_against_schema,
-    wait_cancelled, ExecuteRunParams,
+    classify_retrieval_empty, current_test_sandbox, is_test_isolation_error,
+    validate_tool_output_against_schema, wait_cancelled, ExecuteRunParams,
 };
 use super::control_and_state::{AttemptOutcome, AttemptResult};
 use super::orchestrator::execute_workflow_run;
@@ -120,15 +120,23 @@ pub(super) async fn execute_tool_attempt(
             output_text: single.content,
             output_json: None,
         },
-        _ if single.is_validation_error || single.is_fatal_isolation => AttemptOutcome::FatalFailure {
-            error: single.error.unwrap_or_else(|| "Invalid tool arguments".to_string()),
-            input_summary: Some(summary),
-            output_text: single.content,
-            output_json: None,
-            branch_decision,
-            reasoning_text: None,
-            child_meta: None,
-        },
+        _ if single.is_validation_error
+            || single.is_fatal_isolation
+            || single
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("sql_rejected:") || e.starts_with("adhoc_not_enabled:")) =>
+        {
+            AttemptOutcome::FatalFailure {
+                error: single.error.unwrap_or_else(|| "Invalid tool arguments".to_string()),
+                input_summary: Some(summary),
+                output_text: single.content,
+                output_json: None,
+                branch_decision,
+                reasoning_text: None,
+                child_meta: None,
+            }
+        }
         _ => AttemptOutcome::RetryableFailure {
             error: single.error.unwrap_or_else(|| "Tool execution failed".to_string()),
             input_summary: Some(summary),
@@ -213,10 +221,9 @@ pub(super) async fn execute_workflow_attempt(
                     output_text: child_out,
                     output_json: parsed_inner,
                 },
-                _ if child_run
-                    .error
-                    .as_deref()
-                    .is_some_and(is_test_isolation_error) =>
+                _ if child_run.error.as_deref().is_some_and(|e| {
+                    is_test_isolation_error(e) || e.starts_with("actor_not_allowed:")
+                }) =>
                 {
                     AttemptOutcome::FatalFailure {
                         error: child_run.error.unwrap_or_default(),
@@ -305,6 +312,8 @@ async fn execute_single_tool(
                     }
                 }
             }
+            let retrieval_empty =
+                classify_retrieval_empty(tool_name, tool_info.as_ref(), ok, &content);
             return SingleToolExecResult {
                 status: if ok {
                     RunStatus::Completed
@@ -324,6 +333,8 @@ async fn execute_single_tool(
                     require_approval: requires_approval,
                     child_trace_id: None,
                     sources: Vec::new(),
+                    retrieval_empty,
+                    ..Default::default()
                 }),
                 content,
                 parsed_json,
@@ -354,6 +365,7 @@ async fn execute_single_tool(
                     require_approval: true,
                     child_trace_id: None,
                     sources: Vec::new(),
+                    ..Default::default()
                 }),
                 is_validation_error: false,
                 is_fatal_isolation: true,
@@ -382,6 +394,7 @@ async fn execute_single_tool(
                     require_approval: false,
                     child_trace_id: None,
                     sources: Vec::new(),
+                    ..Default::default()
                 }),
                 is_validation_error: false,
                 is_fatal_isolation: true,
@@ -448,6 +461,7 @@ async fn execute_single_tool(
                             require_approval: true,
                             child_trace_id: None,
                             sources: Vec::new(),
+                            ..Default::default()
                         }),
                         is_validation_error: false,
                         is_fatal_isolation: false,
@@ -465,11 +479,12 @@ async fn execute_single_tool(
     let is_ts_tool = tool_info
         .as_ref()
         .is_some_and(|t| matches!(t.source, crate::registry::UnifiedToolSource::Ts { .. }));
-    let exec_fut = params.registry.execute_with_sources(
+    let exec_fut = params.registry.execute_tool_detailed(
         tool_name,
         &effective_args,
         &params.resolver,
         &params.redactor,
+        attempt_cancel.clone(),
     );
     tokio::pin!(exec_fut);
     let outcome_opt = tokio::select! {
@@ -495,8 +510,11 @@ async fn execute_single_tool(
             is_validation_error: false,
             is_fatal_isolation: false,
         },
-        Some((outcome, sources)) => {
+        Some(detailed) => {
             let t_ms = t0.elapsed().as_millis() as u64;
+            let outcome = detailed.outcome;
+            let sources = detailed.sources;
+            let sql_trace = detailed.sql_trace;
             let mut ok = outcome.is_ok();
             let is_validation_error = matches!(outcome, ToolExecOutcome::ValidationError(_));
             let mut content = params.redactor.redact_str(&outcome.into_tool_content());
@@ -519,6 +537,12 @@ async fn execute_single_tool(
                     }
                 }
             }
+            let retrieval_empty =
+                classify_retrieval_empty(tool_name, tool_info.as_ref(), ok, &content);
+            let (executed_sql, limit_applied, row_count, result_preview) = match sql_trace {
+                Some(st) => (st.executed_sql, st.limit_applied, st.row_count, st.result_preview),
+                None => (None, None, None, None),
+            };
             SingleToolExecResult {
                 status: if ok {
                     RunStatus::Completed
@@ -538,6 +562,11 @@ async fn execute_single_tool(
                     require_approval: requires_approval,
                     child_trace_id: None,
                     sources: if ok { sources } else { Vec::new() },
+                    executed_sql,
+                    limit_applied,
+                    row_count,
+                    result_preview,
+                    retrieval_empty,
                 }),
                 content,
                 parsed_json,
@@ -560,8 +589,70 @@ async fn execute_single_subworkflow(
     let ws_path = Path::new(&params.workspace.path);
     let child_wf = load_workspace_workflow(ws_path, &target_wf_name)?;
     let child_trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+    let child_actor = match &step_def.actor {
+        None => parent_run.actor.clone(),
+        Some(actor_map) => {
+            let rendered_id = render_string(&actor_map.id, ctx).map_err(|e| e.to_string())?;
+            let trimmed_id = rendered_id.trim().to_string();
+            if trimmed_id.is_empty() {
+                return Err(format!(
+                    "invalid_actor_mapping: workflow step `{}` actor.id rendered empty",
+                    step_def.id
+                ));
+            }
+            let display_name = match &actor_map.display_name {
+                None => None,
+                Some(dn_tpl) => {
+                    let r = render_string(dn_tpl, ctx).map_err(|e| e.to_string())?;
+                    let t = r.trim().to_string();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t)
+                    }
+                }
+            };
+            crate::config::actors::Actor {
+                kind: crate::config::actors::ActorKind::User,
+                id: trimmed_id,
+                display_name,
+                groups: Vec::new(),
+            }
+        }
+    };
 
     if let Some(sb) = current_test_sandbox() {
+        let actors_file = crate::config::actors::load_actors_yaml(ws_path)?;
+        let resolved_child_actor = child_actor.clone().with_resolved_groups(&actors_file);
+        if let Err(err) = crate::config::actors::check_actor_allowed(
+            &child_wf.allowed_actors,
+            &resolved_child_actor,
+        ) {
+            let now = Utc::now().to_rfc3339();
+            return Ok((
+                RunRecord {
+                    trace_id: child_trace_id,
+                    session_id: parent_run.session_id.clone(),
+                    workspace_id: params.workspace.id.clone(),
+                    workspace_name: params.workspace.name.clone(),
+                    workflow_name: child_wf.name.clone(),
+                    source: format!("subworkflow:{}", parent_run.workflow_name),
+                    origin: parent_run.origin.clone(),
+                    actor: resolved_child_actor,
+                    parent_trace_id: Some(parent_run.trace_id.clone()),
+                    status: RunStatus::Failed,
+                    input_json: child_input,
+                    final_output: None,
+                    error: Some(err),
+                    total_tokens: TokenUsage::default(),
+                    latency_ms: 0,
+                    started_at: now.clone(),
+                    finished_at: Some(now),
+                },
+                on_val,
+                matched_case,
+            ));
+        }
         if let Some(mock_outcome) = sb.next_workflow_mock(&target_wf_name) {
             let now = Utc::now().to_rfc3339();
             match mock_outcome {
@@ -575,6 +666,7 @@ async fn execute_single_subworkflow(
                             workflow_name: child_wf.name.clone(),
                             source: format!("subworkflow:{}", parent_run.workflow_name),
                             origin: parent_run.origin.clone(),
+                            actor: resolved_child_actor,
                             parent_trace_id: Some(parent_run.trace_id.clone()),
                             status: RunStatus::Failed,
                             input_json: child_input,
@@ -629,6 +721,7 @@ async fn execute_single_subworkflow(
                             workflow_name: child_wf.name.clone(),
                             source: format!("subworkflow:{}", parent_run.workflow_name),
                             origin: parent_run.origin.clone(),
+                            actor: resolved_child_actor,
                             parent_trace_id: Some(parent_run.trace_id.clone()),
                             status,
                             input_json: child_input,
@@ -666,6 +759,7 @@ async fn execute_single_subworkflow(
         cancel_token: attempt_cancel.clone(),
         depth: params.depth + 1,
         parent_trace_id: Some(parent_run.trace_id.clone()),
+        actor: Some(child_actor),
     };
 
     let child_run = Box::pin(execute_workflow_run(child_params)).await?;

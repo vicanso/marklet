@@ -2,6 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
+use crate::config::connections::ConnectionKind;
+use crate::config::template::has_partial_syntax;
+
 use super::inference::tool_pattern_matches;
 use super::types::{
     parse_step_timeout, DiagnosticSeverity, ParsedWorkflow, StepDefinition, StepType,
@@ -10,6 +13,33 @@ use super::types::{
 use super::validate_core::{
     diag, is_offline_configured_mcp_server, mcp_unavailable_diag, WorkflowValidationOptions,
 };
+
+fn adhoc_not_enabled_diag(
+    line: u32,
+    step_id: &str,
+    tool_name: &str,
+    opts: &WorkflowValidationOptions<'_>,
+) -> Option<WorkflowDiagnostic> {
+    let (conn_name, method) = tool_name.trim().split_once('.')?;
+    if !matches!(method, "query" | "describe") {
+        return None;
+    }
+    let conns = opts.connections?;
+    let conn = conns
+        .iter()
+        .find(|c| c.name == conn_name && c.kind == ConnectionKind::Sql)?;
+    if conn.is_adhoc_enabled() {
+        return None;
+    }
+    Some(diag(
+        line,
+        DiagnosticSeverity::Error,
+        "ADHOC_NOT_ENABLED",
+        format!(
+            "Step `{step_id}` references `{tool_name}`, but connection `{conn_name}` does not have `adhoc.enabled: true` on `access: read`"
+        ),
+    ))
+}
 
 fn validate_case_map_targets<'a>(
     step: &'a StepDefinition,
@@ -268,6 +298,9 @@ fn validate_step_field_matrix(
     if step.workflow.is_some() && step.step_type != StepType::Workflow {
         diags.push(disallow_diag("workflow"));
     }
+    if step.actor.is_some() && step.step_type != StepType::Workflow {
+        diags.push(disallow_diag("actor"));
+    }
     if !step.args.is_empty() && !matches!(step.step_type, StepType::Tool | StepType::Workflow) {
         diags.push(disallow_diag("args"));
     }
@@ -477,6 +510,10 @@ fn validate_step_type_specific(
                 diags,
             );
             for tool_name in candidate_tools {
+                if let Some(d) = adhoc_not_enabled_diag(line, &step.id, tool_name, opts) {
+                    diags.push(d);
+                    continue;
+                }
                 if let Some(tools) = opts.registered_tools {
                     if !tools.contains(tool_name) {
                         if let Some((prefix, _)) = tool_name.split_once('.').filter(|(p, _)| {
@@ -540,42 +577,47 @@ fn validate_step_type_specific(
                     ));
                 }
             }
-            if let Some(tools) = opts.registered_tools {
-                for t in &step.tools {
-                    let trimmed = t.trim();
-                    if trimmed == "*" {
-                        continue;
-                    }
-                    if let Some(prefix) = trimmed.strip_suffix(".*") {
-                        if prefix.is_empty() || !tools.iter().any(|reg| tool_pattern_matches(trimmed, reg)) {
-                            if !prefix.is_empty()
-                                && is_offline_configured_mcp_server(prefix, tools, opts.configured_mcp_servers)
-                            {
-                                diags.push(mcp_unavailable_diag(line, &step.id, prefix, t));
-                            } else {
-                                diags.push(diag(
-                                    line,
-                                    DiagnosticSeverity::Error,
-                                    "UNKNOWN_ALLOWED_TOOL",
-                                    format!("Step `{}` wildcard `{t}` matched no registered tools", step.id),
-                                ));
-                            }
-                        }
-                        continue;
-                    }
-                    if !tools.contains(trimmed) {
-                        if let Some((prefix, _)) = trimmed.split_once('.').filter(|(p, _)| {
-                            is_offline_configured_mcp_server(p, tools, opts.configured_mcp_servers)
-                        }) {
+            for t in &step.tools {
+                let trimmed = t.trim();
+                if let Some(d) = adhoc_not_enabled_diag(line, &step.id, trimmed, opts) {
+                    diags.push(d);
+                    continue;
+                }
+                let Some(tools) = opts.registered_tools else {
+                    continue;
+                };
+                if trimmed == "*" {
+                    continue;
+                }
+                if let Some(prefix) = trimmed.strip_suffix(".*") {
+                    if prefix.is_empty() || !tools.iter().any(|reg| tool_pattern_matches(trimmed, reg)) {
+                        if !prefix.is_empty()
+                            && is_offline_configured_mcp_server(prefix, tools, opts.configured_mcp_servers)
+                        {
                             diags.push(mcp_unavailable_diag(line, &step.id, prefix, t));
                         } else {
                             diags.push(diag(
                                 line,
                                 DiagnosticSeverity::Error,
                                 "UNKNOWN_ALLOWED_TOOL",
-                                format!("Step `{}` whitelists unregistered tool `{t}`", step.id),
+                                format!("Step `{}` wildcard `{t}` matched no registered tools", step.id),
                             ));
                         }
+                    }
+                    continue;
+                }
+                if !tools.contains(trimmed) {
+                    if let Some((prefix, _)) = trimmed.split_once('.').filter(|(p, _)| {
+                        is_offline_configured_mcp_server(p, tools, opts.configured_mcp_servers)
+                    }) {
+                        diags.push(mcp_unavailable_diag(line, &step.id, prefix, t));
+                    } else {
+                        diags.push(diag(
+                            line,
+                            DiagnosticSeverity::Error,
+                            "UNKNOWN_ALLOWED_TOOL",
+                            format!("Step `{}` whitelists unregistered tool `{t}`", step.id),
+                        ));
                     }
                 }
             }
@@ -681,6 +723,29 @@ fn validate_step_type_specific(
             }
         }
         StepType::Workflow => {
+            if let Some(actor_map) = &step.actor {
+                if actor_map.id.trim().is_empty() {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "INVALID_ACTOR_MAPPING",
+                        format!("Workflow step `{}` `actor.id` must be non-empty", step.id),
+                    ));
+                }
+                if has_partial_syntax(&actor_map.id)
+                    || actor_map
+                        .display_name
+                        .as_deref()
+                        .is_some_and(has_partial_syntax)
+                {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "PARTIAL_NOT_ALLOWED_HERE",
+                        "Prompt partial syntax `{{> ...}}` is only allowed in prompt sections",
+                    ));
+                }
+            }
             let static_wf = step.workflow.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let candidate_wfs = validate_case_map_targets(
                 step,

@@ -747,6 +747,8 @@ steps:
             cancel_token: None,
             depth: 0,
             parent_trace_id: None,
+
+            actor: None,
         },
         None,
         sb,
@@ -819,6 +821,8 @@ steps:
             cancel_token: None,
             depth: 0,
             parent_trace_id: None,
+
+            actor: None,
         },
         Some(RunOrigin {
             kind: "manual".to_string(),

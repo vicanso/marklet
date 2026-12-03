@@ -1,11 +1,15 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use axum::http::StatusCode;
+use marklet_core::config::actors::{
+    load_actors_yaml, parse_actors_yaml, save_actors_yaml, validate_actors_diagnostics,
+    ActorsYamlFile, ACTORS_YAML_REL_PATH,
+};
 use marklet_core::config::connections::{
     delete_connection_item, list_connection_yaml_files, load_connections_yaml,
     parse_connections_yaml, save_connections_main_yaml, upsert_connection_item,
-    validate_connections_diagnostics, ConnectionConfig, ConnectionsYamlFile,
+    validate_connections_diagnostics, ConnectionConfig, ConnectionKind, ConnectionsYamlFile,
     CONNECTIONS_YAML_REL_PATH,
 };
 use marklet_core::config::workflow::DiagnosticSeverity;
@@ -196,6 +200,128 @@ impl DaemonState {
                 "message": e,
             })),
         }
+    }
+
+    pub async fn introspect_workspace_connection(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> Result<Value, (StatusCode, String)> {
+        let rt = self
+            .ensure_runtime(workspace_id)
+            .await
+            .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+        let conn = rt
+            .connections_file
+            .connections
+            .iter()
+            .find(|c| c.name == name)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("unknown_connection: connection '{name}' not found"),
+                )
+            })?;
+        if conn.kind != ConnectionKind::Sql {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "connection_kind_mismatch: introspection requires a sql connection (got '{}')",
+                    conn.kind.as_str()
+                ),
+            ));
+        }
+        let res = rt
+            .registry
+            .introspect_connection_by_name(name, &rt.resolver, &rt.redactor)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        Ok(json!({
+            "connection": name,
+            "dialect": res.dialect,
+            "tables": res.tables,
+        }))
+    }
+
+    pub async fn get_workspace_actors(&self, workspace_id: &str) -> Result<Value, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_path = Path::new(&rt.workspace.path);
+        let file = load_actors_yaml(ws_path).unwrap_or_else(|_| rt.actors_file.clone());
+        let raw_yaml = std::fs::read_to_string(ws_path.join(ACTORS_YAML_REL_PATH)).unwrap_or_default();
+        let diagnostics = validate_actors_diagnostics(&file);
+        Ok(json!({
+            "groups": file.groups,
+            "raw_yaml": raw_yaml,
+            "diagnostics": diagnostics,
+        }))
+    }
+
+    async fn finish_actors_save(
+        &self,
+        workspace_id: &str,
+        ws_dir: &Path,
+        file: ActorsYamlFile,
+        raw_override: Option<&str>,
+    ) -> Result<Value, String> {
+        let diags = validate_actors_diagnostics(&file);
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::Error)
+            .collect();
+        if !errors.is_empty() {
+            return Err(errors
+                .iter()
+                .map(|d| format!("[{}] {}", d.code, d.message))
+                .collect::<Vec<_>>()
+                .join("; "));
+        }
+        if let Some(raw_yaml) = raw_override {
+            let dest = ws_dir.join(ACTORS_YAML_REL_PATH);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&dest, raw_yaml)
+                .map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
+        } else {
+            save_actors_yaml(ws_dir, &file)?;
+        }
+        let _ = self.reload_workspace(workspace_id).await?;
+        let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+            workspace_id: workspace_id.to_string(),
+        });
+        let raw_yaml = raw_override.map(str::to_string).unwrap_or_else(|| {
+            std::fs::read_to_string(ws_dir.join(ACTORS_YAML_REL_PATH)).unwrap_or_default()
+        });
+        Ok(json!({
+            "groups": file.groups,
+            "raw_yaml": raw_yaml,
+            "diagnostics": diags,
+        }))
+    }
+
+    pub async fn save_workspace_actors_raw(
+        &self,
+        workspace_id: &str,
+        raw_yaml: &str,
+    ) -> Result<Value, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_dir = Path::new(&rt.workspace.path);
+        let file = parse_actors_yaml(raw_yaml)?;
+        self.finish_actors_save(workspace_id, ws_dir, file, Some(raw_yaml))
+            .await
+    }
+
+    pub async fn save_workspace_actors_groups(
+        &self,
+        workspace_id: &str,
+        groups: BTreeMap<String, Vec<String>>,
+    ) -> Result<Value, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_dir = Path::new(&rt.workspace.path);
+        self.finish_actors_save(workspace_id, ws_dir, ActorsYamlFile { groups }, None)
+            .await
     }
 
     pub async fn get_workspace_time_config(&self, workspace_id: &str) -> Result<Value, String> {

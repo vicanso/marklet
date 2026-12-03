@@ -67,6 +67,7 @@ pub(super) struct AttemptResult {
 }
 
 pub(super) fn build_step_meta(
+    step_type: &str,
     status: RunStatus,
     attempts: u32,
     duration_ms: u64,
@@ -83,6 +84,15 @@ pub(super) fn build_step_meta(
         "duration_ms": duration_ms,
         "sources": sources,
     });
+    if matches!(step_type, "tool" | "llm") {
+        let flags: Vec<bool> = tool_calls
+            .iter()
+            .filter_map(|tc| tc.retrieval_empty)
+            .collect();
+        if !flags.is_empty() {
+            obj["empty"] = Value::Bool(flags.iter().all(|is_empty| *is_empty));
+        }
+    }
     if let Some((wf_name, child_trace_id)) = child_meta {
         obj["workflow"] = Value::String(wf_name.clone());
         obj["trace_id"] = Value::String(child_trace_id.clone());
@@ -292,6 +302,7 @@ pub(super) async fn record_and_publish_step_finish(
     ctx.record_step_meta(
         step_id.to_string(),
         build_step_meta(
+            &step_record.step_type,
             step_record.status,
             step_record.attempts,
             step_record.latency_ms,
@@ -579,5 +590,61 @@ pub(super) fn append_evidence_entry(
                 only.text = format!("{}...[truncated]", truncate_chars(&only.text, avail));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_step_meta;
+    use crate::engine::events::{RunStatus, ToolCallTrace};
+
+    #[test]
+    fn llm_step_meta_empty_aggregates_multiple_retrieval_calls() {
+        let empty_call = ToolCallTrace {
+            retrieval_empty: Some(true),
+            ..Default::default()
+        };
+        let non_empty_call = ToolCallTrace {
+            retrieval_empty: Some(false),
+            ..Default::default()
+        };
+        let non_retrieval_call = ToolCallTrace::default();
+
+        // All retrieval calls empty -> empty == true
+        let meta_all_empty = build_step_meta(
+            "llm",
+            RunStatus::Completed,
+            1,
+            5,
+            None,
+            &[empty_call.clone(), non_retrieval_call.clone(), empty_call.clone()],
+        );
+        assert_eq!(meta_all_empty.get("empty"), Some(&serde_json::Value::Bool(true)));
+
+        // At least one non-empty retrieval -> empty == false
+        let meta_mixed = build_step_meta(
+            "llm",
+            RunStatus::Completed,
+            1,
+            5,
+            None,
+            &[empty_call, non_empty_call],
+        );
+        assert_eq!(meta_mixed.get("empty"), Some(&serde_json::Value::Bool(false)));
+
+        // Zero retrieval calls -> empty omitted
+        let meta_none = build_step_meta(
+            "llm",
+            RunStatus::Completed,
+            1,
+            5,
+            None,
+            &[non_retrieval_call.clone()],
+        );
+        assert!(meta_none.get("empty").is_none());
+
+        // Non-retrieval step types omit empty even if calls exist
+        let meta_wf = build_step_meta("workflow", RunStatus::Completed, 1, 5, None, &[]);
+        assert!(meta_wf.get("empty").is_none());
     }
 }

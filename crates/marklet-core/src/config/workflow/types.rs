@@ -84,6 +84,14 @@ impl<'de> Deserialize<'de> for RetryPolicy {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorMappingConfig {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StepDefinition {
     pub id: String,
@@ -93,6 +101,8 @@ pub struct StepDefinition {
     pub tool: Option<String>,
     #[serde(default)]
     pub workflow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<ActorMappingConfig>,
     #[serde(default, rename = "workflow_on", skip_serializing)]
     pub legacy_workflow_on: Option<String>,
     #[serde(default, rename = "workflow_cases", skip_serializing)]
@@ -167,6 +177,8 @@ pub struct TriggerConfig {
     pub debounce: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub input: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<ActorMappingConfig>,
 }
 
 impl TriggerConfig {
@@ -342,6 +354,8 @@ pub struct WorkflowFrontmatter {
     pub token_budget: Option<WorkflowTokenBudgetInput>,
     #[serde(default)]
     pub triggers: Vec<TriggerConfig>,
+    #[serde(default)]
+    pub allowed_actors: Vec<String>,
     #[serde(default)]
     pub input_schema: Option<Value>,
     #[serde(default)]
@@ -586,6 +600,8 @@ pub struct ParsedWorkflow {
     pub token_budget_error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triggers: Vec<TriggerConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_actors: Vec<String>,
     pub input_schema: Option<Value>,
     #[serde(default)]
     pub output_schema: Option<Value>,

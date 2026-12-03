@@ -71,7 +71,7 @@ impl ApprovalStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolCallTrace {
     pub call_id: String,
     pub tool_name: String,
@@ -88,6 +88,16 @@ pub struct ToolCallTrace {
     pub child_trace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<crate::registry::connections::SourceRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_sql: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_applied: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_preview: Option<Value>,
+    #[serde(skip)]
+    pub retrieval_empty: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +220,8 @@ pub struct RunRecord {
     pub source: String,
     #[serde(default)]
     pub origin: RunOrigin,
+    #[serde(default)]
+    pub actor: crate::config::actors::Actor,
     #[serde(default)]
     pub parent_trace_id: Option<String>,
     pub status: RunStatus,

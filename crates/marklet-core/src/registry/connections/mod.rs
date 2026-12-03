@@ -2,6 +2,12 @@ pub mod files;
 mod files_formats;
 pub mod http;
 pub mod sql;
+pub mod sql_adhoc;
+mod sql_adhoc_ast;
+mod sql_adhoc_cols;
+mod sql_adhoc_expr;
+mod sql_adhoc_tables;
+mod sql_introspect;
 mod sql_decode;
 mod sql_drivers;
 
@@ -12,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::config::actors::Actor;
 use crate::config::connections::{ConnectionAccess, ConnectionConfig, ConnectionKind};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::engine::events::RunOrigin;
@@ -126,6 +133,7 @@ pub struct RunTaskState {
     pub workspace_id: String,
     pub workflow_name: String,
     pub origin: Option<RunOrigin>,
+    pub actor: Option<Actor>,
     pub test_mode: bool,
 }
 
@@ -337,6 +345,8 @@ pub enum ConnectionToolOp {
     FilesList,
     FilesRead,
     FilesWrite,
+    SqlDescribe,
+    SqlQuery,
 }
 
 #[derive(Debug, Clone)]
@@ -445,7 +455,37 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                     });
                 }
             }
-            ConnectionKind::Sql | ConnectionKind::Knowledge => {}
+            ConnectionKind::Sql => {
+                if conn.is_adhoc_enabled() {
+                    out.push(DerivedConnectionTool {
+                        name: format!("{}.describe", conn.name),
+                        description: format!(
+                            "Inspect allowlisted SQL schema metadata (no row data) for '{}' connection",
+                            conn.name
+                        ),
+                        parameters: sql_adhoc::describe_input_schema(),
+                        require_approval: false,
+                        timeout_ms,
+                        max_output_chars: 65_536,
+                        connection: conn.clone(),
+                        op: ConnectionToolOp::SqlDescribe,
+                    });
+                    out.push(DerivedConnectionTool {
+                        name: format!("{}.query", conn.name),
+                        description: format!(
+                            "Execute a guarded read-only SELECT SQL query on '{}' connection",
+                            conn.name
+                        ),
+                        parameters: sql_adhoc::query_input_schema(),
+                        require_approval: false,
+                        timeout_ms,
+                        max_output_chars: 131_072,
+                        connection: conn.clone(),
+                        op: ConnectionToolOp::SqlQuery,
+                    });
+                }
+            }
+            ConnectionKind::Knowledge => {}
         }
     }
     out

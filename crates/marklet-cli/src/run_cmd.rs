@@ -473,6 +473,7 @@ async fn run_offline_direct(
         cancel_token: None,
         depth: 0,
         parent_trace_id: None,
+        actor: None,
     })
     .await?;
 
