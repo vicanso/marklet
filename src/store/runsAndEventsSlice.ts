@@ -3,6 +3,7 @@ import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { L } from "../lib/i18n";
 import { savePersistedSessionFilters } from "../lib/preferences";
 import { dismissToast, pushToast } from "../ui";
+import { refreshConnections, refreshWorkspaceConfig } from "./connectionsSlice";
 import { refreshTools } from "./registrySlice";
 import {
   refreshHealth,
@@ -403,6 +404,9 @@ export function handleIncomingEvent(evt: RunEvent) {
     case "workspace_changed": {
       if (evt.data.workspace_id === getActiveWorkspaceId()) {
         void refreshWorkflows(evt.data.workspace_id);
+        void refreshTools(evt.data.workspace_id);
+        void refreshConnections(evt.data.workspace_id).catch(() => {});
+        void refreshWorkspaceConfig(evt.data.workspace_id).catch(() => {});
         void refreshWorkspaceTests(evt.data.workspace_id);
         void refreshActiveWorkflowDiagnostics(evt.data.workspace_id);
         void refreshSchedules(evt.data.workspace_id);

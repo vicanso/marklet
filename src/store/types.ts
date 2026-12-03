@@ -357,13 +357,20 @@ export interface WorkflowDetail {
 }
 
 export type TsRuntime = "sandbox" | "host";
+export type ConnectionKind = "http" | "sql" | "files" | "knowledge";
+export type ConnectionAccess = "read" | "read_write";
+export type SqlDriver = "sqlite" | "postgres" | "mysql";
+export type WeekStart = "monday" | "sunday";
 
 export type UnifiedToolSource =
   | "bash"
   | "http"
+  | "builtin"
+  | { sql: { connection: string } }
   | { ts: { runtime: TsRuntime } }
+  | { connection: { connection: string; kind: ConnectionKind } }
   | { mcp: { server: string } }
-  | { workflow: string };
+  | { workflow: { workflow: string } | string };
 
 export interface UnifiedToolInfo {
   name: string;
@@ -389,7 +396,7 @@ export interface McpServerStatus {
 export interface ToolConfig {
   name: string;
   display_name?: string | null;
-  type: "bash" | "http" | "ts";
+  type: "bash" | "http" | "ts" | "sql";
   description: string;
   command?: string | null;
   args?: string[];
@@ -399,16 +406,122 @@ export interface ToolConfig {
   code?: string | null;
   env?: Record<string, string>;
   allowed_hosts?: string[];
+  connections?: string[];
+  connection?: string | null;
   url?: string | null;
   method?: string | null;
   headers?: Record<string, string>;
   body?: unknown;
+  query?: string | null;
   timeout_ms: number;
   max_output_chars: number;
   require_approval: boolean;
   parameters?: Record<string, unknown> | null;
   output_schema?: Record<string, unknown> | null;
   source_file?: string | null;
+}
+
+export interface ConnectionConfig {
+  name: string;
+  kind: ConnectionKind;
+  access: ConnectionAccess;
+  require_approval_writes?: boolean | null;
+  description?: string | null;
+  base_url?: string | null;
+  headers?: Record<string, string>;
+  allowed_methods?: string[];
+  max_response_bytes?: number | null;
+  timeout_ms?: number | null;
+  allowed_hosts?: string[];
+  driver?: SqlDriver | null;
+  url?: string | null;
+  max_rows?: number | null;
+  statement_timeout_ms?: number | null;
+  root?: string | null;
+  include?: string[];
+  max_file_bytes?: number | null;
+}
+
+export interface ConnectionConfigDiagnostic {
+  code: string;
+  severity: "error" | "warning" | "info";
+  message: string;
+  connection?: string | null;
+  field?: string | null;
+}
+
+export interface ConnectionsOverviewResponse {
+  connections: ConnectionConfig[];
+  diagnostics: ConnectionConfigDiagnostic[];
+  files: string[];
+  raw_yaml: string;
+}
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  kind?: string;
+  status?: number;
+  driver?: string;
+  root?: string;
+  connection?: string;
+  message?: string;
+  latency_ms?: number;
+}
+
+export interface WorkspaceConfigDiagnostic {
+  code: string;
+  severity: "error" | "warning" | "info";
+  message: string;
+  field?: string | null;
+}
+
+export interface WorkspaceTimeConfig {
+  timezone: string;
+  week_start: WeekStart;
+  configured_timezone?: string | null;
+  configured_week_start?: string | null;
+  diagnostics: WorkspaceConfigDiagnostic[];
+}
+
+export interface ConnectionCallRecord {
+  connection: string;
+  operation: string;
+  detail?: string | null;
+  source_id?: string | null;
+  duration_ms: number;
+}
+
+export interface SourceRecord {
+  id: string;
+  kind: string;
+  connection?: string | null;
+  retrieved_at: string;
+  statement?: string | null;
+  params?: unknown;
+  row_count?: number | null;
+  truncated?: boolean | null;
+  limit_applied?: boolean | null;
+  method?: string | null;
+  url?: string | null;
+  status?: number | null;
+  path?: string | null;
+  sheet?: string | null;
+  title?: string | null;
+}
+
+export interface ToolTestResult {
+  ok: boolean;
+  output: string;
+  latency_ms: number;
+  duration_ms?: number;
+  logs?: string[];
+  connection_calls?: ConnectionCallRecord[];
+  sources?: SourceRecord[];
+}
+
+export interface GeneratedTypesResult {
+  path: string;
+  content: string;
 }
 
 export interface McpServerConfig {

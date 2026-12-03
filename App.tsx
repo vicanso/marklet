@@ -90,7 +90,7 @@ function WorkbenchShell() {
         shortcut: "mod+4",
         keywords: ["schedule", "cron", "script", "timer", "service", "daemon", "background", "startup", "定时", "脚本", "任务", "随启", "常驻", "服务"],
       },
-      { id: "nav:tools", label: L("Go to Tools & MCP", "前往工具与 MCP"), group: navGroup, shortcut: "mod+5" },
+      { id: "nav:tools", label: L("Go to Tools & Connections", "前往工具与连接"), group: navGroup, shortcut: "mod+5" },
       { id: "nav:settings", label: L("Go to Settings", "前往设置"), group: navGroup, shortcut: "mod+6" },
       {
         id: "nav:customize",
@@ -388,7 +388,7 @@ function App() {
               },
             },
             { label: L("Tasks & Services", "任务与服务"), shortcut: "mod+4", onSelect: () => selectSection("schedules") },
-            { label: L("Tools & MCP", "工具与 MCP"), shortcut: "mod+5", onSelect: () => selectSection("tools") },
+            { label: L("Tools & Connections", "工具与连接"), shortcut: "mod+5", onSelect: () => selectSection("tools") },
           ],
         },
         {

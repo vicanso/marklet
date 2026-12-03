@@ -1,30 +1,31 @@
-import { effect, Scroll, signal, Text, View } from "nsh";
+import { effect, Scroll, signal, View } from "nsh";
 import { L } from "../lib/i18n";
 import {
-  extractTemplateParams,
-  formatKeyValueLines,
-  parseKeyValueLines,
   splitCommandLine,
   suggestToolNameFromCommand,
 } from "../lib/shellSplit";
-import { getSandboxAllowedHosts, upsertTool } from "../store/appStore";
-import type { ToolConfig } from "../store/types";
 import {
-  AdvancedSection,
-  alpha,
-  Button,
-  cardEdge,
-  colors,
-  corner,
-  Field,
-  Input,
-  ModalDialog,
-  NumberField,
-  Segmented,
-  SelectField,
-  Switch,
-  Textarea,
-} from "../ui";
+  fetchMarkletEnvDts,
+  getConnections,
+  getMarkletEnvDts,
+  getSandboxAllowedHosts,
+  upsertTool,
+} from "../store/appStore";
+import type { ToolConfig } from "../store/types";
+import { AdvancedSection, ModalDialog } from "../ui";
+import {
+  resolveInitialToolDraft,
+  ToolApprovalSwitchRow,
+  ToolDialogFooter,
+  ToolExecutionLimitsFields,
+  ToolTypeSegmented,
+} from "./tool-editor/ToolApprovalAndLimits";
+import { ToolBashBasicFields, ToolIdentityFields } from "./tool-editor/ToolBashFields";
+import {
+  buildValidatedToolPayload,
+  detectToolTemplateParams,
+  switchToolParamSchemaMode,
+} from "./tool-editor/toolPayloadHelpers";
 import {
   allocateParamRow,
   type ParamRow,
@@ -35,11 +36,8 @@ import {
   type ToolParamType,
   ToolSchemaBuilderSection,
 } from "./tool-editor/ToolSchemaBuilder";
-import {
-  parseAllowedHostsText,
-  ToolTsAdvancedFields,
-  ToolTsBasicFields,
-} from "./tool-editor/ToolTsFields";
+import { ToolHttpBasicFields, ToolSqlBasicFields } from "./tool-editor/ToolSqlAndHttpFields";
+import { ToolTsAdvancedFields, ToolTsBasicFields } from "./tool-editor/ToolTsFields";
 import { countToolAdvancedConfig, inferClientToolParameters } from "./workflow-builder/helpers";
 
 export {
@@ -51,20 +49,12 @@ export {
   type ToolParamType,
 };
 
-const HTTP_METHODS = [
-  { value: "GET", title: "GET" },
-  { value: "POST", title: "POST" },
-  { value: "PUT", title: "PUT" },
-  { value: "PATCH", title: "PATCH" },
-  { value: "DELETE", title: "DELETE" },
-];
-
 export function ToolEditorDialog(props: {
   open: boolean;
   initial: ToolConfig | null;
   onOpenChange: (open: boolean) => void;
 }) {
-  const toolType = signal<"bash" | "http" | "ts">("bash");
+  const toolType = signal<ToolConfig["type"]>("bash");
   const displayName = signal("");
   const name = signal("");
   const description = signal("");
@@ -74,111 +64,75 @@ export function ToolEditorDialog(props: {
   const argsText = signal("");
   const cwd = signal("");
 
+  const httpConnection = signal<string | null>(null);
   const method = signal<string | null>("GET");
   const url = signal("");
   const headersText = signal("");
   const bodyText = signal("");
 
+  const sqlConnection = signal<string | null>(null);
+  const sqlQuery = signal("");
+
   const tsRuntime = signal<"sandbox" | "host">("sandbox");
   const tsSourceMode = signal<"script" | "code">("script");
   const tsScript = signal("");
-  const tsCode = signal(
-    "export default async function (input: Record<string, unknown>, ctx) {\n  return { ok: true, input };\n}\n",
-  );
+  const tsCode = signal("");
+  const tsConnections = signal<string[]>([]);
   const tsEnvText = signal("");
   const tsAllowedHostsText = signal("");
-
   const paramMode = signal<"form" | "json">("form");
   const hasExplicitParams = signal(false);
   const baseSchema = signal<Record<string, unknown> | null>(null);
   const params = signal<ParamRow[]>([]);
-  const schemaText = signal('{\n  "type": "object",\n  "properties": {},\n  "additionalProperties": false\n}');
+  const schemaText = signal(
+    '{\n  "type": "object",\n  "properties": {},\n  "additionalProperties": false\n}',
+  );
   const outputSchemaText = signal("");
-
   const timeoutMs = signal<number | null>(10000);
   const maxOutputChars = signal<number | null>(8000);
   const requireApproval = signal(false);
-
   const errorMsg = signal<string | null>(null);
   const saving = signal(false);
 
+  const sqlConnections = () => getConnections().filter((c) => c.kind === "sql");
+  const httpConnections = () => getConnections().filter((c) => c.kind === "http");
+
   effect(() => {
     if (!props.open) return;
-    const init = props.initial;
+    void fetchMarkletEnvDts();
     errorMsg.set(null);
     quickCommand.set("");
-
-    if (init) {
-      toolType.set(init.type === "http" ? "http" : init.type === "ts" ? "ts" : "bash");
-      displayName.set(init.display_name ?? "");
-      name.set(init.name);
-      description.set(init.description ?? "");
-      command.set(init.command ?? "");
-      argsText.set((init.args ?? []).join("\n"));
-      cwd.set(init.cwd ?? "");
-      method.set(init.method ?? "GET");
-      url.set(init.url ?? "");
-      headersText.set(formatKeyValueLines(init.headers, ":"));
-      bodyText.set(init.body !== undefined && init.body !== null ? JSON.stringify(init.body, null, 2) : "");
-      tsRuntime.set(init.runtime === "host" ? "host" : "sandbox");
-      const hasInline = Boolean(init.code && init.code.trim());
-      tsSourceMode.set(hasInline ? "code" : "script");
-      tsScript.set(init.script ?? "");
-      tsCode.set(
-        init.code ??
-          "export default async function (input: Record<string, unknown>, ctx) {\n  return { ok: true, input };\n}\n",
-      );
-      tsEnvText.set(formatKeyValueLines(init.env, "="));
-      tsAllowedHostsText.set((init.allowed_hosts ?? []).join("\n"));
-      const explicitSchema =
-        init.parameters && typeof init.parameters === "object" ? init.parameters : null;
-      hasExplicitParams.set(Boolean(explicitSchema));
-      const schemaObj = (explicitSchema ?? { type: "object", properties: {}, additionalProperties: false }) as Record<
-        string,
-        unknown
-      >;
-      baseSchema.set(schemaObj);
-      paramMode.set(schemaRequiresJsonMode(schemaObj) ? "json" : "form");
-      params.set(rowsFromSchema(schemaObj));
-      schemaText.set(JSON.stringify(schemaObj, null, 2));
-      outputSchemaText.set(
-        init.output_schema && typeof init.output_schema === "object"
-          ? JSON.stringify(init.output_schema, null, 2)
-          : "",
-      );
-      timeoutMs.set(init.timeout_ms ?? 10000);
-      maxOutputChars.set(init.max_output_chars ?? 8000);
-      requireApproval.set(Boolean(init.require_approval));
-    } else {
-      toolType.set("bash");
-      displayName.set("");
-      name.set("");
-      description.set("");
-      command.set("");
-      argsText.set("");
-      cwd.set("");
-      method.set("GET");
-      url.set("");
-      headersText.set("");
-      bodyText.set("");
-      tsRuntime.set("sandbox");
-      tsSourceMode.set("script");
-      tsScript.set("");
-      tsCode.set(
-        "export default async function (input: Record<string, unknown>, ctx) {\n  return { ok: true, input };\n}\n",
-      );
-      tsEnvText.set("");
-      tsAllowedHostsText.set("");
-      hasExplicitParams.set(false);
-      baseSchema.set(null);
-      paramMode.set("form");
-      params.set([]);
-      schemaText.set('{\n  "type": "object",\n  "properties": {},\n  "additionalProperties": false\n}');
-      outputSchemaText.set("");
-      timeoutMs.set(10000);
-      maxOutputChars.set(8000);
-      requireApproval.set(false);
-    }
+    const next = resolveInitialToolDraft(props.initial, sqlConnections()[0]?.name ?? null);
+    toolType.set(next.toolType);
+    displayName.set(next.displayName);
+    name.set(next.name);
+    description.set(next.description);
+    command.set(next.command);
+    argsText.set(next.argsText);
+    cwd.set(next.cwd);
+    httpConnection.set(next.httpConnection);
+    method.set(next.method);
+    url.set(next.url);
+    headersText.set(next.headersText);
+    bodyText.set(next.bodyText);
+    sqlConnection.set(next.sqlConnection);
+    sqlQuery.set(next.sqlQuery);
+    tsRuntime.set(next.tsRuntime);
+    tsSourceMode.set(next.tsSourceMode);
+    tsScript.set(next.tsScript);
+    tsCode.set(next.tsCode);
+    tsConnections.set(next.tsConnections);
+    tsEnvText.set(next.tsEnvText);
+    tsAllowedHostsText.set(next.tsAllowedHostsText);
+    hasExplicitParams.set(next.hasExplicitParams);
+    baseSchema.set(next.schemaObj);
+    paramMode.set(schemaRequiresJsonMode(next.schemaObj) ? "json" : "form");
+    params.set(rowsFromSchema(next.schemaObj));
+    schemaText.set(JSON.stringify(next.schemaObj, null, 2));
+    outputSchemaText.set(next.outputSchemaText);
+    timeoutMs.set(next.timeoutMs);
+    maxOutputChars.set(next.maxOutputChars);
+    requireApproval.set(next.requireApproval);
   });
 
   const handleParseQuickCommand = () => {
@@ -195,13 +149,16 @@ export function ToolEditorDialog(props: {
   };
 
   const detectedTemplateParams = () =>
-    extractTemplateParams(
-      toolType() === "bash"
-        ? [command(), argsText(), cwd()]
-        : toolType() === "http"
-          ? [url(), headersText(), bodyText()]
-          : [],
-    );
+    detectToolTemplateParams({
+      toolType: toolType(),
+      command: command(),
+      argsText: argsText(),
+      cwd: cwd(),
+      url: url(),
+      headersText: headersText(),
+      bodyText: bodyText(),
+      sqlQuery: sqlQuery(),
+    });
 
   const missingTemplateParams = () => {
     const existing = new Set(params().map((r) => r.name.trim()).filter(Boolean));
@@ -218,26 +175,21 @@ export function ToolEditorDialog(props: {
   const handleSwitchParamMode = (nextMode: "form" | "json") => {
     if (nextMode === paramMode()) return;
     errorMsg.set(null);
-    if (nextMode === "json") {
-      hasExplicitParams.set(true);
-      schemaText.set(JSON.stringify(rowsToSchema(params(), baseSchema()), null, 2));
-      paramMode.set("json");
+    const res = switchToolParamSchemaMode({
+      nextMode,
+      params: params(),
+      baseSchema: baseSchema(),
+      schemaText: schemaText(),
+    });
+    if (res.error) {
+      errorMsg.set(res.error);
       return;
     }
-    try {
-      const parsed = JSON.parse(schemaText()) as Record<string, unknown>;
-      hasExplicitParams.set(true);
-      baseSchema.set(parsed);
-      params.set(rowsFromSchema(parsed));
-      paramMode.set("form");
-    } catch (err) {
-      errorMsg.set(
-        L(
-          `Invalid parameters JSON schema: ${err instanceof Error ? err.message : String(err)}`,
-          `参数 JSON Schema 格式错误：${err instanceof Error ? err.message : String(err)}`,
-        ),
-      );
-    }
+    hasExplicitParams.set(true);
+    if (res.schemaText !== undefined) schemaText.set(res.schemaText);
+    if (res.baseSchema !== undefined) baseSchema.set(res.baseSchema);
+    if (res.params !== undefined) params.set(res.params);
+    paramMode.set(res.mode);
   };
 
   const updateParamRow = (id: number, patch: Partial<ParamRow>) => {
@@ -248,129 +200,40 @@ export function ToolEditorDialog(props: {
   const handleSave = async () => {
     if (saving()) return;
     errorMsg.set(null);
-
-    const toolName = name().trim();
-    if (!toolName) {
-      errorMsg.set(L("Tool name is required.", "请输入工具名称。"));
-      return;
-    }
-    if (!/^[a-z0-9_.-]+$/.test(toolName)) {
-      errorMsg.set(
-        L(
-          "Tool name may only contain lowercase letters, digits, _, ., and -.",
-          "工具名称仅支持小写字母、数字、下划线、点号与连字符。",
-        ),
-      );
-      return;
-    }
-
-    let parameters: Record<string, unknown> | undefined;
-    if (paramMode() === "json") {
-      try {
-        parameters = JSON.parse(schemaText()) as Record<string, unknown>;
-      } catch (err) {
-        errorMsg.set(
-          L(
-            `Invalid parameters JSON schema: ${err instanceof Error ? err.message : String(err)}`,
-            `参数 JSON Schema 格式无效：${err instanceof Error ? err.message : String(err)}`,
-          ),
-        );
-        return;
-      }
-    } else if (params().length > 0 || hasExplicitParams()) {
-      parameters = rowsToSchema(params(), baseSchema());
-    }
-
-    let outputSchema: Record<string, unknown> | undefined;
-    const rawOutSchema = outputSchemaText().trim();
-    if (rawOutSchema) {
-      try {
-        const parsedOut = JSON.parse(rawOutSchema) as unknown;
-        if (!parsedOut || typeof parsedOut !== "object" || Array.isArray(parsedOut)) {
-          throw new Error("must be a JSON object");
-        }
-        outputSchema = parsedOut as Record<string, unknown>;
-      } catch (err) {
-        errorMsg.set(
-          L(
-            `Invalid output_schema JSON: ${err instanceof Error ? err.message : String(err)}`,
-            `output_schema JSON 格式无效：${err instanceof Error ? err.message : String(err)}`,
-          ),
-        );
-        return;
-      }
-    }
-
-    let parsedBody: unknown = undefined;
-    if (toolType() === "http" && bodyText().trim()) {
-      try {
-        parsedBody = JSON.parse(bodyText());
-      } catch {
-        parsedBody = bodyText();
-      }
-    }
-
-    const parsedTimeout = timeoutMs();
-    const parsedMaxChars = maxOutputChars();
-
-    const currentType = toolType();
-    const isTs = currentType === "ts";
-    const parsedTsEnv = isTs ? parseKeyValueLines(tsEnvText(), "=") : undefined;
-    const parsedTsAllowedHosts =
-      isTs && tsRuntime() === "sandbox"
-        ? parseAllowedHostsText(tsAllowedHostsText())
-        : undefined;
-
-    const payload: ToolConfig = {
-      name: toolName,
-      display_name: displayName().trim() || undefined,
-      type: currentType,
-      description: description().trim(),
-      command: currentType === "bash" ? command().trim() || undefined : undefined,
-      args:
-        currentType === "bash"
-          ? argsText()
-              .split(/\r?\n/)
-              .map((line) => line.trimEnd())
-              .filter((line) => line.length > 0)
-          : undefined,
-      cwd:
-        (currentType === "bash" || (isTs && tsRuntime() === "host")) && cwd().trim()
-          ? cwd().trim()
-          : undefined,
-      runtime: isTs ? tsRuntime() : undefined,
-      script: isTs && tsSourceMode() === "script" ? tsScript().trim() || undefined : undefined,
-      code: isTs && tsSourceMode() === "code" ? (tsCode().trim() ? tsCode() : undefined) : undefined,
-      env: parsedTsEnv && Object.keys(parsedTsEnv).length > 0 ? parsedTsEnv : undefined,
-      allowed_hosts:
-        parsedTsAllowedHosts && parsedTsAllowedHosts.length > 0
-          ? parsedTsAllowedHosts
-          : undefined,
-      url: currentType === "http" ? url().trim() || undefined : undefined,
-      method: currentType === "http" ? (method() ?? "GET") : undefined,
-      headers: currentType === "http" ? parseKeyValueLines(headersText(), ":") : undefined,
-      body: currentType === "http" ? parsedBody : undefined,
-      timeout_ms: parsedTimeout !== null && Number.isFinite(parsedTimeout) && parsedTimeout >= 100 ? Math.round(parsedTimeout) : 10000,
-      max_output_chars: parsedMaxChars !== null && Number.isFinite(parsedMaxChars) && parsedMaxChars > 0 ? Math.round(parsedMaxChars) : 8000,
-      require_approval: requireApproval(),
-      parameters,
-      output_schema: outputSchema,
-    };
-
-    if (payload.type === "bash" && !payload.command) {
-      errorMsg.set(L("Executable command is required for Bash tools.", "Bash 工具必须填写可执行命令。"));
-      return;
-    }
-    if (payload.type === "http" && !payload.url) {
-      errorMsg.set(L("Request URL is required for HTTP tools.", "HTTP 工具必须填写请求 URL。"));
-      return;
-    }
-    if (payload.type === "ts" && !payload.script && !payload.code) {
-      errorMsg.set(
-        tsSourceMode() === "script"
-          ? L("Script file path is required for TypeScript tools.", "请填写 TypeScript 脚本路径。")
-          : L("Inline TypeScript code is required.", "请填写内联 TypeScript 代码。"),
-      );
+    const { payload, error } = buildValidatedToolPayload({
+      toolType: toolType(),
+      displayName: displayName(),
+      name: name(),
+      description: description(),
+      command: command(),
+      argsText: argsText(),
+      cwd: cwd(),
+      httpConnection: httpConnection(),
+      method: method(),
+      url: url(),
+      headersText: headersText(),
+      bodyText: bodyText(),
+      sqlConnection: sqlConnection(),
+      sqlQuery: sqlQuery(),
+      tsRuntime: tsRuntime(),
+      tsSourceMode: tsSourceMode(),
+      tsScript: tsScript(),
+      tsCode: tsCode(),
+      tsConnections: tsConnections(),
+      tsEnvText: tsEnvText(),
+      tsAllowedHostsText: tsAllowedHostsText(),
+      paramMode: paramMode(),
+      hasExplicitParams: hasExplicitParams(),
+      baseSchema: baseSchema(),
+      params: params(),
+      schemaText: schemaText(),
+      outputSchemaText: outputSchemaText(),
+      timeoutMs: timeoutMs(),
+      maxOutputChars: maxOutputChars(),
+      requireApproval: requireApproval(),
+    });
+    if (!payload) {
+      errorMsg.set(error ?? L("Invalid tool configuration.", "工具配置无效。"));
       return;
     }
 
@@ -409,6 +272,7 @@ export function ToolEditorDialog(props: {
         url: url(),
         headersText: headersText(),
         bodyText: bodyText(),
+        queryText: sqlQuery(),
       }),
       null,
       2,
@@ -419,162 +283,75 @@ export function ToolEditorDialog(props: {
       open={props.open}
       testID="tool-editor-dialog"
       width={620}
-      title={props.initial ? L(`Edit Tool: ${props.initial.name}`, `编辑工具：${props.initial.name}`) : L("New Tool", "新建工具")}
+      title={
+        props.initial
+          ? L(`Edit Tool: ${props.initial.name}`, `编辑工具：${props.initial.name}`)
+          : L("New Tool", "新建工具")
+      }
       description={L(
-        "Configure a Bash command, HTTP endpoint, or TypeScript tool and save straight into config/tools.yaml.",
-        "配置本地命令行、HTTP 接口或 TypeScript 工具，保存后将自动写入 config/tools.yaml 并立即生效。",
+        "Configure a Bash, HTTP, SQL, or TypeScript tool and save straight into config/tools.yaml.",
+        "配置本地命令、HTTP 接口、SQL 查询或 TypeScript 工具，保存后立即写入 config/tools.yaml 并生效。",
       )}
       onOpenChange={(open) => props.onOpenChange(open)}
     >
       <View style={{ gap: 14 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <Segmented
-            size="small"
-            value={toolType()}
-            options={[
-              { value: "bash", label: L("Bash", "本地命令"), testID: "tool-type-bash" },
-              { value: "http", label: "HTTP", testID: "tool-type-http" },
-              { value: "ts", label: "TypeScript", testID: "tool-type-ts" },
-            ]}
-            onChange={(v) => toolType.set(v)}
-          />
-        </View>
+        <ToolTypeSegmented
+          value={toolType()}
+          onChange={(v) => {
+            toolType.set(v);
+            if (v === "sql" && !sqlConnection()) {
+              sqlConnection.set(sqlConnections()[0]?.name ?? null);
+            }
+          }}
+        />
 
         <Scroll style={{ maxHeight: 490 }}>
           <View style={{ gap: 12, paddingRight: 4 }}>
-            {/* Basic Tier */}
-            <View style={{ flexDirection: "row", gap: 10 }}>
-              <View style={{ flex: 1 }}>
-                <Field label={L("Display Name (optional)", "显示名称（可选）")}>
-                  <Input
-                    testID="tool-display-name-input"
-                    value={displayName()}
-                    placeholder={L("e.g. Query Service Logs", "例如：查询服务日志")}
-                    onChange={(val) => displayName.set(val)}
-                  />
-                </Field>
-              </View>
-              <View style={{ flex: 1 }}>
-                <Field label={L("Tool ID", "工具标识 (ID)")} required>
-                  <Input
-                    testID="tool-name-input"
-                    value={name()}
-                    placeholder="query_logs"
-                    onChange={(val) => name.set(val)}
-                  />
-                </Field>
-              </View>
-            </View>
-
-            <Field label={L("Description", "功能说明")}>
-              <Input
-                testID="tool-desc-input"
-                value={description()}
-                placeholder={L("What this tool does and when the workflow should call it", "描述工具用途，供工作流与大模型理解何时调用")}
-                onChange={(val) => description.set(val)}
-              />
-            </Field>
+            <ToolIdentityFields
+              displayName={displayName()}
+              name={name()}
+              description={description()}
+              onDisplayNameChange={(val) => displayName.set(val)}
+              onNameChange={(val) => name.set(val)}
+              onDescriptionChange={(val) => description.set(val)}
+            />
 
             <If when={toolType() === "bash"}>
-              <View style={{ gap: 10 }}>
-                <Field
-                  label={L("Quick Parse Full Command", "快速解析完整命令行")}
-                  description={L(
-                    "Paste a full CLI command with quoted arguments, then click Parse.",
-                    "粘贴完整命令（支持带空格和引号的参数），点击「解析填充」即可自动拆分。",
-                  )}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    <Input
-                      testID="tool-quick-cmd-input"
-                      value={quickCommand()}
-                      placeholder={L(
-                        'my-cli "quoted arg" --json --limit {{limit}}',
-                        'my-cli "含空格参数" --json --limit {{limit}}',
-                      )}
-                      onChange={(val) => quickCommand.set(val)}
-                      onSubmit={handleParseQuickCommand}
-                      style={{ flex: 1 }}
-                    />
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      label={L("Parse", "解析填充")}
-                      testID="tool-parse-cmd-btn"
-                      onPress={handleParseQuickCommand}
-                    />
-                  </View>
-                </Field>
-
-                <Field label={L("Executable Command", "可执行命令")} required>
-                  <Input
-                    testID="tool-command-input"
-                    value={command()}
-                    placeholder="/usr/local/bin/my-cli"
-                    onChange={(val) => command.set(val)}
-                  />
-                </Field>
-
-                <Field
-                  label={L("Arguments (one per line)", "命令参数（每行一个参数）")}
-                  description={L(
-                    "Use {{param}} or {{param?}} for dynamic variables.",
-                    "含空格参数无需引号；动态传参请写成 {{param}} 或可选 {{param?}}。",
-                  )}
-                >
-                  <Textarea
-                    testID="tool-args-input"
-                    value={argsText()}
-                    monospace
-                    minHeight={78}
-                    placeholder={"--format\njson\n--limit\n{{limit}}"}
-                    onChange={(val) => argsText.set(val)}
-                  />
-                </Field>
-              </View>
+              <ToolBashBasicFields
+                quickCommand={quickCommand()}
+                command={command()}
+                argsText={argsText()}
+                onQuickCommandChange={(v) => quickCommand.set(v)}
+                onParseQuickCommand={handleParseQuickCommand}
+                onCommandChange={(v) => command.set(v)}
+                onArgsTextChange={(v) => argsText.set(v)}
+              />
             </If>
 
             <If when={toolType() === "http"}>
-              <View style={{ gap: 12 }}>
-                <View style={{ flexDirection: "row", gap: 10 }}>
-                  <View style={{ width: 120 }}>
-                    <Field label={L("Method", "请求方法")}>
-                      <SelectField
-                        value={method()}
-                        items={HTTP_METHODS}
-                        onChange={(val) => method.set(val)}
-                      />
-                    </Field>
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Field label={L("Endpoint URL", "请求地址 (URL)")} required>
-                      <Input
-                        value={url()}
-                        placeholder="https://api.example.com/v1/orders/{{order_id}}"
-                        onChange={(val) => url.set(val)}
-                      />
-                    </Field>
-                  </View>
-                </View>
-                <Field label={L("Headers (Header: Value per line)", "请求头（每行一条 Header: Value）")}>
-                  <Textarea
-                    value={headersText()}
-                    monospace
-                    minHeight={64}
-                    placeholder="Authorization: Bearer {{secret.API_TOKEN}}"
-                    onChange={(val) => headersText.set(val)}
-                  />
-                </Field>
-                <Field label={L("Request Body JSON (optional)", "请求体 JSON（可选）")}>
-                  <Textarea
-                    value={bodyText()}
-                    monospace
-                    minHeight={68}
-                    placeholder={'{\n  "query": "{{question}}"\n}'}
-                    onChange={(val) => bodyText.set(val)}
-                  />
-                </Field>
-              </View>
+              <ToolHttpBasicFields
+                httpConnection={httpConnection()}
+                httpConnections={httpConnections()}
+                method={method()}
+                url={url()}
+                headersText={headersText()}
+                bodyText={bodyText()}
+                onHttpConnectionChange={(v) => httpConnection.set(v)}
+                onMethodChange={(v) => method.set(v)}
+                onUrlChange={(v) => url.set(v)}
+                onHeadersTextChange={(v) => headersText.set(v)}
+                onBodyTextChange={(v) => bodyText.set(v)}
+              />
+            </If>
+
+            <If when={toolType() === "sql"}>
+              <ToolSqlBasicFields
+                sqlConnection={sqlConnection()}
+                query={sqlQuery()}
+                sqlConnections={sqlConnections()}
+                onSqlConnectionChange={(v) => sqlConnection.set(v)}
+                onQueryChange={(v) => sqlQuery.set(v)}
+              />
             </If>
 
             <If when={toolType() === "ts"}>
@@ -583,62 +360,36 @@ export function ToolEditorDialog(props: {
                 sourceMode={tsSourceMode()}
                 script={tsScript()}
                 code={tsCode()}
+                selectedConnections={tsConnections()}
+                workspaceConnections={getConnections()}
+                typeDefinitions={getMarkletEnvDts()}
                 onRuntimeChange={(v) => tsRuntime.set(v)}
                 onSourceModeChange={(v) => tsSourceMode.set(v)}
                 onScriptChange={(v) => tsScript.set(v)}
                 onCodeChange={(v) => tsCode.set(v)}
+                onToggleConnection={(connName, checked) =>
+                  tsConnections.update((prev) =>
+                    checked
+                      ? prev.includes(connName)
+                        ? prev
+                        : [...prev, connName]
+                      : prev.filter((c) => c !== connName),
+                  )
+                }
               />
             </If>
 
-            {/* Human approval toggle is always in Basic tier (never hidden) */}
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                padding: 12,
-                borderRadius: corner.field,
-                borderCurve: "continuous",
-                borderWidth: 1,
-                borderColor: cardEdge(),
-                backgroundColor: alpha(colors.text, 0.025),
-              }}
-            >
-              <View style={{ flex: 1, paddingRight: 12, gap: 2 }}>
-                <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
-                  {L("Require human approval", "执行前需要人工审批")}
-                </Text>
-                <Text style={{ fontSize: 12, color: colors.muted }}>
-                  {L(
-                    "Pause the run and ask for confirmation before running this tool.",
-                    "开启后每次调用此工具都会先暂停并等待人工批准。",
-                  )}
-                </Text>
-              </View>
-              <Switch
-                testID="tool-require-approval-switch"
-                checked={requireApproval()}
-                onChange={(val) => requireApproval.set(val)}
-              />
-            </View>
+            <ToolApprovalSwitchRow
+              checked={requireApproval()}
+              onChange={(val) => requireApproval.set(val)}
+            />
 
-            {/* Advanced Tier */}
             <AdvancedSection
               testID="tool-advanced-section"
               configuredCount={toolAdvancedCount()}
               resetKey={`${props.open ? 1 : 0}:${props.initial?.name ?? "__new__"}`}
             >
               <View style={{ gap: 14 }}>
-                <If when={toolType() === "bash" || (toolType() === "ts" && tsRuntime() === "host")}>
-                  <Field label={L("Working Directory (optional)", "工作目录（可选）")}>
-                    <Input
-                      value={cwd()}
-                      placeholder={L("Workspace root", "默认当前工作区目录")}
-                      onChange={(val) => cwd.set(val)}
-                    />
-                  </Field>
-                </If>
-
                 <If when={toolType() === "ts"}>
                   <ToolTsAdvancedFields
                     runtime={tsRuntime()}
@@ -662,7 +413,9 @@ export function ToolEditorDialog(props: {
                   onSyncTemplateParams={handleSyncTemplateParams}
                   onSchemaTextChange={(val) => schemaText.set(val)}
                   onUpdateParamRow={updateParamRow}
-                  onRemoveParamRow={(id) => params.update((prev) => prev.filter((p) => p.id !== id))}
+                  onRemoveParamRow={(id) =>
+                    params.update((prev) => prev.filter((p) => p.id !== id))
+                  }
                   onAddParamRow={() => {
                     hasExplicitParams.set(true);
                     params.update((prev) => [...prev, allocateParamRow()]);
@@ -670,50 +423,26 @@ export function ToolEditorDialog(props: {
                   onOutputSchemaTextChange={(val) => outputSchemaText.set(val)}
                 />
 
-                {/* Execution limits */}
-                <View style={{ flexDirection: "row", gap: 16, flexWrap: "wrap" }}>
-                  <Field label={L("Timeout (ms)", "超时时间 (ms)")}>
-                    <NumberField
-                      allowEmpty
-                      value={timeoutMs()}
-                      min={100}
-                      step={1000}
-                      suffix="ms"
-                      placeholder="10000"
-                      onChange={(val) => timeoutMs.set(val)}
-                    />
-                  </Field>
-                  <Field label={L("Max output chars", "最大输出字符数")}>
-                    <NumberField
-                      allowEmpty
-                      value={maxOutputChars()}
-                      min={100}
-                      step={1000}
-                      placeholder="8000"
-                      onChange={(val) => maxOutputChars.set(val)}
-                    />
-                  </Field>
-                </View>
+                <ToolExecutionLimitsFields
+                  showCwd={toolType() === "bash" || (toolType() === "ts" && tsRuntime() === "host")}
+                  cwd={cwd()}
+                  onCwdChange={(val) => cwd.set(val)}
+                  timeoutMs={timeoutMs()}
+                  maxOutputChars={maxOutputChars()}
+                  onTimeoutChange={(val) => timeoutMs.set(val)}
+                  onMaxOutputCharsChange={(val) => maxOutputChars.set(val)}
+                />
               </View>
             </AdvancedSection>
           </View>
         </Scroll>
 
-        <If when={Boolean(errorMsg())}>
-          <Text style={{ fontSize: 12.5, color: colors.danger }}>{errorMsg()!}</Text>
-        </If>
-
-        <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-          <Button variant="ghost" label={L("Cancel", "取消")} onPress={() => props.onOpenChange(false)} />
-          <Button
-            variant="primary"
-            icon="save"
-            label={L("Save Tool", "保存工具")}
-            loading={saving()}
-            testID="tool-save-btn"
-            onPress={() => void handleSave()}
-          />
-        </View>
+        <ToolDialogFooter
+          errorMsg={errorMsg()}
+          saving={saving()}
+          onCancel={() => props.onOpenChange(false)}
+          onSave={() => void handleSave()}
+        />
       </View>
     </ModalDialog>
   );

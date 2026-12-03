@@ -12,6 +12,11 @@ import {
   setPrefsStorageNamespace,
 } from "../lib/preferences";
 import { pushToast } from "../ui";
+import {
+  fetchMarkletEnvDts,
+  refreshConnections,
+  refreshWorkspaceConfig,
+} from "./connectionsSlice";
 import { refreshModels, refreshTools } from "./registrySlice";
 import {
   handleIncomingEvent,
@@ -56,12 +61,17 @@ export {
   closeWorkflowEditor,
   getActiveWorkspaceId,
   getBootError,
+  getConnectionDiagnostics,
+  getConnectionFiles,
+  getConnections,
+  getConnectionsYamlDraft,
   getDaemonHealth,
   getDaemonMode,
   getDaemonUrl,
   getDefaultModel,
   getLastTestRunSummary,
   getManagedServices,
+  getMarkletEnvDts,
   getMcpServerConfigs,
   getMcpServers,
   getModels,
@@ -102,6 +112,7 @@ export {
   getWorkflowLiveTraceId,
   getWorkflowPaneTab,
   getWorkflows,
+  getWorkspaceConfig,
   getWorkspaces,
   getWorkspaceTestDiagnostics,
   getWorkspaceTestSuites,
@@ -116,6 +127,7 @@ export {
   isWindowVisible,
   isWorkflowEditorOpen,
   setCommandPaletteOpen,
+  setConnectionsYamlDraft,
   setGroupBySession,
   setModelsYamlDraft,
   setNewRunModalOpen,
@@ -126,6 +138,17 @@ export {
   setWorkflowDraft,
   setWorkflowPaneTab,
 } from "./state";
+export {
+  deleteConnection,
+  fetchMarkletEnvDts,
+  generateWorkspaceTypes,
+  refreshConnections,
+  refreshWorkspaceConfig,
+  saveConnectionsYaml,
+  saveWorkspaceConfig,
+  testWorkspaceConnection,
+  upsertConnection,
+} from "./connectionsSlice";
 export {
   cancelRun,
   decideApproval,
@@ -228,6 +251,8 @@ async function loadWorkspaceResources(workspaceId: string) {
     refreshWorkflows(workspaceId),
     refreshWorkspaceTests(workspaceId),
     refreshTools(workspaceId),
+    refreshConnections(workspaceId).catch(() => {}),
+    refreshWorkspaceConfig(workspaceId).catch(() => {}),
     refreshModels(workspaceId),
     refreshSecrets(workspaceId),
     refreshSchedules(workspaceId),
@@ -359,6 +384,9 @@ export async function bootstrapApp() {
     ]);
     storeSignals.booted.set(true);
     void Promise.allSettled([
+      refreshConnections(resolvedWs),
+      refreshWorkspaceConfig(resolvedWs),
+      fetchMarkletEnvDts(),
       refreshWorkspaceTests(resolvedWs),
       refreshSecrets(resolvedWs),
       refreshSchedules(resolvedWs),

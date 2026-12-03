@@ -10,9 +10,9 @@ import { corner, duration, fill } from "./tokens";
 export const cardEdge = () => alpha(colors.text, 0.07);
 
 /** A titled group of settings items on one card. */
-export function SettingsGroup(props: { title: string; hint?: string; children: JSX.Element }) {
+export function SettingsGroup(props: { title: string; hint?: string; testID?: string; children: JSX.Element }) {
   return (
-    <View style={{ gap: 8 }}>
+    <View testID={props.testID} style={{ gap: 8 }}>
       <View style={{ gap: 3, paddingHorizontal: 2 }}>
         <Text style={{ fontSize: 15, fontWeight: "600", color: colors.text }}>{props.title}</Text>
         {props.hint ? <Text style={{ fontSize: 13.5, lineHeight: 20, color: colors.muted }}>{props.hint}</Text> : null}

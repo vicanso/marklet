@@ -1,30 +1,88 @@
-import { signal, Text, View } from "nsh";
+import { effect, signal, Text, View } from "nsh";
 import { L, localizeSecretSource } from "../../lib/i18n";
 import {
   getActiveWorkspaceId,
   getSecrets,
+  getWorkspaceConfig,
   getWorkspaces,
   pickAndAddWorkspace,
   registerWorkspacePath,
   removeSecret,
   removeWorkspace,
+  saveWorkspaceConfig,
   selectWorkspace,
 } from "../../store/appStore";
+import type { WeekStart } from "../../store/types";
 import {
   Badge,
   Button,
   colors,
   confirmDestructiveAction,
+  Field,
   Indicator,
   Input,
   mono,
   pushToast,
+  Segmented,
+  SelectField,
   SettingsGroup,
   SettingsItem,
 } from "../../ui";
 
+const COMMON_TIMEZONES = [
+  "UTC",
+  "America/New_York",
+  "America/Chicago",
+  "America/Los_Angeles",
+  "Europe/London",
+  "Europe/Berlin",
+  "Asia/Shanghai",
+  "Asia/Tokyo",
+  "Asia/Singapore",
+  "Australia/Sydney",
+];
+
 export function WorkspacesSettingsTab() {
   const manualPath = signal("");
+  const tzDraft = signal("UTC");
+  const weekStartDraft = signal<WeekStart>("monday");
+  const savingTimeConfig = signal(false);
+  const timeConfigError = signal<string | null>(null);
+
+  effect(() => {
+    const cfg = getWorkspaceConfig();
+    if (!cfg) return;
+    tzDraft.set(cfg.configured_timezone ?? cfg.timezone ?? "UTC");
+    weekStartDraft.set(cfg.week_start === "sunday" ? "sunday" : "monday");
+  });
+
+  const timezoneSelectItems = () => {
+    const cur = tzDraft().trim();
+    const set = new Set(COMMON_TIMEZONES);
+    if (cur && !set.has(cur)) set.add(cur);
+    return Array.from(set).map((tz) => ({ value: tz, title: tz }));
+  };
+
+  const handleSaveTimeConfig = async () => {
+    if (savingTimeConfig()) return;
+    timeConfigError.set(null);
+    const trimmedTz = tzDraft().trim();
+    if (!trimmedTz) {
+      timeConfigError.set(L("Timezone cannot be empty.", "请填写有效的 IANA 时区名称。"));
+      return;
+    }
+    savingTimeConfig.set(true);
+    try {
+      await saveWorkspaceConfig({
+        timezone: trimmedTz,
+        week_start: weekStartDraft(),
+      });
+    } catch (err) {
+      timeConfigError.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      savingTimeConfig.set(false);
+    }
+  };
 
   const handleAddManualWorkspace = async () => {
     const p = manualPath().trim();
@@ -104,6 +162,73 @@ export function WorkspacesSettingsTab() {
             </SettingsItem>
           )}
         </Each>
+      </SettingsGroup>
+
+      <SettingsGroup
+        testID="workspace-time-settings"
+        title={L("Workspace Time & Calendar", "工作区时区与周起始日")}
+        hint={L(
+          "Sets default IANA timezone and week_start in config/workspace.yaml for relative dates and workflows.",
+          "配置 config/workspace.yaml 中的默认 IANA 时区与每周起始日（周一/周日），供日期库与工作流使用。",
+        )}
+      >
+        <SettingsItem first>
+          <View style={{ gap: 12 }}>
+            <View style={{ flexDirection: "row", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
+              <View style={{ flex: 1, minWidth: 200 }}>
+                <Field label={L("Quick select IANA timezone", "常用时区")}>
+                  <SelectField
+                    testID="ws-timezone-preset-select"
+                    value={tzDraft().trim() || null}
+                    items={timezoneSelectItems()}
+                    onChange={(val) => {
+                      if (val) tzDraft.set(val);
+                    }}
+                  />
+                </Field>
+              </View>
+              <View style={{ flex: 1, minWidth: 200 }}>
+                <Field label={L("Custom IANA timezone", "时区标识符 (IANA)")}>
+                  <Input
+                    testID="ws-timezone-input"
+                    value={tzDraft()}
+                    placeholder="Asia/Shanghai"
+                    onChange={(val) => tzDraft.set(val)}
+                  />
+                </Field>
+              </View>
+            </View>
+
+            <View style={{ flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+              <Field label={L("Week starts on", "每周第一天")}>
+                <Segmented
+                  size="small"
+                  value={weekStartDraft()}
+                  options={[
+                    { value: "monday", label: L("Monday", "周一"), testID: "ws-week-start-monday" },
+                    { value: "sunday", label: L("Sunday", "周日"), testID: "ws-week-start-sunday" },
+                  ]}
+                  onChange={(v) => weekStartDraft.set(v)}
+                />
+              </Field>
+              <Button
+                size="sm"
+                variant="primary"
+                icon="save"
+                label={L("Save Time Settings", "保存时区设置")}
+                loading={savingTimeConfig()}
+                testID="ws-time-save-btn"
+                onPress={() => void handleSaveTimeConfig()}
+              />
+            </View>
+
+            <If when={Boolean(timeConfigError())}>
+              <Text testID="ws-time-error" style={{ fontSize: 12.5, color: colors.danger }}>
+                {timeConfigError()!}
+              </Text>
+            </If>
+          </View>
+        </SettingsItem>
       </SettingsGroup>
 
       <SettingsGroup title={L("Add workspace", "添加工作区")}>

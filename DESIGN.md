@@ -39,11 +39,11 @@ Every color in TSX comes strictly from `colors` / `tints` / `token()` (`theme.ts
 
 ## 4. Reading Column & Screen Hierarchy
 
-- **Sidebar (`src/components/Sidebar.tsx`)**: Workspace switcher dropdown menu, `New run (⌘N)`, primary navigation (`Runs`, `Workflows`, `Tools & MCP`), live `Needs approval` list, live `Running` list, collapsible `Recent` list, pinned `Local engine` footer + Language menu + Light/Dark switch + `Settings`.
+- **Sidebar (`src/components/Sidebar.tsx`)**: Workspace switcher dropdown menu, `New run (⌘N)`, primary navigation (`Runs`, `Workflows`, `Tools & Connections`), live `Needs approval` list, live `Running` list, collapsible `Recent` list, pinned `Local engine` footer + Language menu + Light/Dark switch + `Settings`.
 - **Runs (`src/pages/SessionsPage.tsx`)**: Grouped-by-day list view transitioning to a single centered `880pt` reading column run detail (`PageHeader` + pending/resolved `ApprovalCard`s + key/value `Input` + `StepTimeline` + streaming `MarkdownView` `Output` + sibling runs).
 - **Workflows (`src/pages/WorkflowsPage.tsx`)**: Clean workflow index opening into Editor / Split / Graph workbench (`CodeEditor` + `WorkflowGraphList` + `380pt` Test Runner drawer with live `ApprovalCard` & `StepTimeline`).
-- **Tools & MCP (`src/pages/ToolsMcpPage.tsx`)**: Flat `SettingsGroup` lists for persistent MCP servers and unified tools with inline schema & JSON test execution, plus `tools.yaml` editor tab.
-- **Settings & UI Gallery (`src/pages/SettingsPage.tsx`, `src/pages/UiGalleryPage.tsx`)**: `720pt` grouped settings (`General` with reactive Appearance `system/light/dark` and Language `system/en/zh` choices, `Workspaces`, `Models`, `Secrets`, `Engine`, `UI Gallery`).
+- **Tools & Connections (`src/pages/ToolsMcpPage.tsx`)**: Four-tab workbench (`Connections` / `Tools` / `MCP` / `Network`) with declared Connection cards + health checks, read-only Built-in Tools alongside Custom SQL/HTTP/Bash/TS Tools & Connection Tools, `tools.yaml` / `connections.yaml` editing, `"Generate editor types"` action, MCP servers, and sandbox outbound host rules.
+- **Settings & UI Gallery (`src/pages/SettingsPage.tsx`, `src/pages/UiGalleryPage.tsx`)**: `720pt` grouped settings (`General` with reactive Appearance `system/light/dark` and Language `system/en/zh` choices, `Workspaces` including workspace `timezone` and `week_start`, `Models`, `Secrets`, `Engine`, `UI Gallery`).
 
 ## 5. Motion Inventory
 
@@ -64,9 +64,9 @@ Every color in TSX comes strictly from `colors` / `tints` / `token()` (`theme.ts
 
 Marklet follows an **easy to start, possible to grow** authoring model: the Basic tier of every editing surface must be fully self-sufficient for authoring and running a complete first Workflow without opening any Advanced section.
 
-- **Two-Tier Per-Section Disclosure**: Each editing surface (`WorkflowStepInspector`, `WorkflowSettingsCard`, `ToolEditorDialog`) keeps its Basic fields always visible and places Advanced fields behind a local `"Advanced"` (`"高级"`) disclosure toggle. There is no global expert/beginner mode switch.
-- **Auto-Expand on Non-Default Configuration**: Whenever any field inside an Advanced section differs from its default value, that section opens automatically and displays `"N configured"` (`"已配置 N 项"`) in its disclosure header so hidden behavior cannot go unnoticed when opening an existing Workflow or tool.
-- **Safety Options Stay Visible**: Safety-critical controls (such as `require_approval` on a tool) remain in the Basic tier and are never tucked under an Advanced disclosure.
+- **Two-Tier Per-Section Disclosure**: Each editing surface (`WorkflowStepInspector`, `WorkflowSettingsCard`, `ToolEditorDialog`, `ConnectionEditorDialog`) keeps its Basic fields always visible and places Advanced fields behind a local `"Advanced"` (`"高级"`) disclosure toggle. There is no global expert/beginner mode switch.
+- **Auto-Expand on Non-Default Configuration**: Whenever any field inside an Advanced section differs from its default value, that section opens automatically and displays `"N configured"` (`"已配置 N 项"`) in its disclosure header so hidden behavior cannot go unnoticed when opening an existing Workflow, tool, or connection.
+- **Safety Options Stay Visible**: Safety-critical controls (such as `require_approval` on a tool and `require_approval_writes` on a connection) remain in the Basic tier and are never tucked under an Advanced disclosure.
 - **No Hidden Required Fixes**: The Basic tier must never depend on editing hidden Advanced fields to satisfy validation. On a `branch` step, each case provides a Basic `"Then: end run / continue to X"` control (persisted back as `terminal: true` or `next` on the last step of that branch chain), and any static diagnostic pointing at an Advanced field provides a one-click quick fix.
 - **Single-Prompt Workflows**: A `.md` Workflow declaring neither `steps` nor `##` prompt sections is treated as a single `llm` step whose prompt is the Markdown body; the editor provides a `"Convert to multi-step"` action when the author is ready to expand it.
 
@@ -79,5 +79,6 @@ Marklet follows an **easy to start, possible to grow** authoring model: the Basi
 | **`branch` Step** | `on`, `cases`, per-case `"Then"` action | — |
 | **`input` Step** | `form_schema`, prompt body | `timeout`, `on_error` |
 | **All Steps (Shared)** | Step `id` | `next`, `terminal`, `set_state`, `append_context`, `max_visits` / `on_limit` |
-| **Tool Editor** | `type`, `name`, `description`, command / URL / script, `require_approval` | `timeout_ms`, `max_output_chars`, `cwd`, `env`, full `parameters` schema (overrides inferred `{{placeholders}}`), `output_schema` |
+| **Tool Editor** | `type` (`bash`/`http`/`sql`/`ts`), `name`, `description`, command / `connection` / URL / `query` / script, `connections` bindings, `require_approval` | `timeout_ms`, `max_output_chars`, `cwd`, `env`, full `parameters` schema (overrides inferred `{{placeholders}}` / `:param`), `output_schema` |
+| **Connection Editor** | `kind` (`http`/`sql`/`files`), `name`, `description`, `access`, `base_url` / `driver` + `url` / `root`, `require_approval_writes`, `"Test connection"` | `timeout_ms`, `statement_timeout_ms`, `max_rows`, `max_response_bytes`, `max_file_bytes`, `headers`, `allowed_methods`, `include` globs |
 

@@ -77,6 +77,44 @@ function dedupeStrings(items: string[]): string[] {
   return out;
 }
 
+export function isBuiltinTool(t: UnifiedToolInfo): boolean {
+  return t.source === "builtin";
+}
+
+export function connectionNameOfTool(t: UnifiedToolInfo): string | null {
+  return typeof t.source === "object" && t.source && "connection" in t.source
+    ? t.source.connection.connection
+    : null;
+}
+
+export function isCustomWorkspaceTool(t: UnifiedToolInfo): boolean {
+  if (t.source === "bash" || t.source === "http") return true;
+  if (typeof t.source === "object" && t.source) {
+    return "ts" in t.source || "sql" in t.source;
+  }
+  return false;
+}
+
+export function groupConnectionTools(
+  tools: UnifiedToolInfo[],
+): Array<{ connection: string; kind?: string; tools: UnifiedToolInfo[] }> {
+  const grouped = new Map<string, { kind?: string; tools: UnifiedToolInfo[] }>();
+  for (const t of tools) {
+    const conn = connectionNameOfTool(t);
+    if (!conn) continue;
+    const kind =
+      typeof t.source === "object" && t.source && "connection" in t.source
+        ? t.source.connection.kind
+        : undefined;
+    const entry = grouped.get(conn) ?? { kind, tools: [] };
+    entry.tools.push(t);
+    grouped.set(conn, entry);
+  }
+  return Array.from(grouped.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([connection, entry]) => ({ connection, kind: entry.kind, tools: entry.tools }));
+}
+
 export function mcpServerOfTool(t: UnifiedToolInfo): string | null {
   return typeof t.source === "object" && t.source && "mcp" in t.source ? t.source.mcp.server : null;
 }
@@ -279,37 +317,47 @@ export function parseToolArgInput(
   return { value: rawText };
 }
 
-/** Preview inferred JSON Schema for bash/http/ts tools omitting explicit `parameters`. */
+/** Preview inferred JSON Schema for bash/http/sql/ts tools omitting explicit `parameters`. */
 export function inferClientToolParameters(opts: {
-  toolType: "bash" | "http" | "ts";
+  toolType: "bash" | "http" | "ts" | "sql";
   argsLines: string[];
   url: string;
   headersText: string;
   bodyText: string;
+  queryText?: string;
 }): Record<string, unknown> {
   if (opts.toolType === "ts") {
     return { type: "object" };
   }
-  const sources: string[] = [];
-  if (opts.toolType === "bash") {
-    sources.push(...opts.argsLines);
-  } else {
-    sources.push(opts.url, opts.headersText, opts.bodyText);
-  }
   const order: string[] = [];
   const reqMap = new Map<string, boolean>();
-  const re = /\{\{\s*([A-Za-z0-9_.-]+)(\?)?\s*\}\}/g;
-  for (const src of sources) {
-    for (const m of src.matchAll(re)) {
-      const rawName = m[1].startsWith("input.") ? m[1].slice(6) : m[1];
-      const name = rawName.split(".")[0]?.trim() ?? "";
+  if (opts.toolType === "sql") {
+    const query = opts.queryText ?? "";
+    const sqlRe = /(^|[^:]):([A-Za-z_][A-Za-z0-9_]*)/g;
+    for (const m of query.matchAll(sqlRe)) {
+      const name = m[2]?.trim() ?? "";
       if (!name) continue;
-      const isReq = !m[2];
       if (!reqMap.has(name)) {
         order.push(name);
-        reqMap.set(name, isReq);
-      } else if (isReq) {
         reqMap.set(name, true);
+      }
+    }
+  } else {
+    const sources: string[] =
+      opts.toolType === "bash" ? [...opts.argsLines] : [opts.url, opts.headersText, opts.bodyText];
+    const re = /\{\{\s*([A-Za-z0-9_.-]+)(\?)?\s*\}\}/g;
+    for (const src of sources) {
+      for (const m of src.matchAll(re)) {
+        const rawName = m[1].startsWith("input.") ? m[1].slice(6) : m[1];
+        const name = rawName.split(".")[0]?.trim() ?? "";
+        if (!name) continue;
+        const isReq = !m[2];
+        if (!reqMap.has(name)) {
+          order.push(name);
+          reqMap.set(name, isReq);
+        } else if (isReq) {
+          reqMap.set(name, true);
+        }
       }
     }
   }

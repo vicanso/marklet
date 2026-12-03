@@ -12,7 +12,6 @@ import {
   alpha,
   Badge,
   Button,
-  cardEdge,
   colors,
   corner,
   duration,
@@ -31,12 +30,8 @@ import {
   buildStepModelOptions,
   buildVariableChips,
   DEFAULT_OUTPUT_SCHEMA_TEMPLATE,
-  groupMcpTools,
-  isToolAllowedByWhitelist,
-  mcpServerOfTool,
-  toggleMcpWildcardInWhitelist,
-  toggleToolInWhitelist,
 } from "../helpers";
+import { LlmAllowedToolsPicker } from "./LlmAllowedToolsPicker";
 
 export interface VariableChipStripProps {
   label: string;
@@ -299,47 +294,6 @@ export interface LlmAdvancedSectionProps {
 export function LlmAdvancedSection(props: LlmAdvancedSectionProps) {
   const stepModelOptions = () =>
     buildStepModelOptions(props.models, props.secrets, props.doc.model);
-  const localAllowedTools = (): UnifiedToolInfo[] =>
-    props.tools.filter((t) => mcpServerOfTool(t) === null);
-  const mcpAllowedToolGroups = () => groupMcpTools(props.tools);
-
-  const toggleAllowedTool = (
-    toolName: string,
-    mcpServer: string | null = null,
-    serverToolNames: string[] = [],
-  ) => {
-    const allNames = props.tools.map((t) => t.name);
-    props.onUpdateStep((s) => ({
-      ...s,
-      tools: toggleToolInWhitelist(s.tools, toolName, mcpServer, serverToolNames, allNames),
-    }));
-  };
-
-  const toggleMcpWildcard = (mcpServer: string, serverToolNames: string[]) => {
-    props.onUpdateStep((s) => ({
-      ...s,
-      tools: toggleMcpWildcardInWhitelist(s.tools, mcpServer, serverToolNames),
-    }));
-  };
-
-  const renderAllowedToolChip = (
-    tool: () => UnifiedToolInfo,
-    mcpServer: string | null,
-    serverToolNames: () => string[],
-    displayLabel: () => string,
-  ) => (
-    <ToggleChip
-      showCheck
-      monospace
-      testID={`wf-tool-pill-${tool().name}`}
-      accessibilityLabel={tool().name}
-      pressed={isToolAllowedByWhitelist(props.step.tools, tool().name, mcpServer)}
-      label={displayLabel()}
-      trailingIcon={tool().require_approval ? "shield" : undefined}
-      trailingTint={colors.warn}
-      onChange={() => toggleAllowedTool(tool().name, mcpServer, serverToolNames())}
-    />
-  );
 
   const callableWorkflowNames = () => {
     const set = new Set<string>(props.step.workflows ?? []);
@@ -390,192 +344,66 @@ export function LlmAdvancedSection(props: LlmAdvancedSectionProps) {
         </View>
       </View>
 
-      <Field
-        label={L("Allowed tools (whitelist)", "允许调用的工具（白名单）")}
-        description={L(
-          "Click pills to allow this LLM step to invoke specific tools, or toggle `<mcp>.*` for an entire MCP server.",
-          "点击切换工具白名单；支持对整个 MCP 服务一键开启 `<mcp>.*` 通配权限。",
-        )}
-      >
-        <If
-          when={props.tools.length > 0}
-          else={
-            <Text style={{ fontSize: 12.5, color: colors.faint }}>
-              {L("No tools registered in this workspace.", "当前工作区尚未配置工具。")}
-            </Text>
-          }
-        >
-          <View style={{ gap: 10 }}>
-            <If when={(props.step.tools ?? []).includes("*")}>
-              <ToggleChipGroup>
-                <ToggleChip
-                  showCheck
-                  monospace
-                  testID="wf-tool-wildcard-all"
-                  accessibilityLabel="*"
-                  pressed
-                  label={L("All tools (*)", "全部工具 (*)")}
-                  onChange={() =>
-                    props.onUpdateStep((s) => ({
-                      ...s,
-                      tools: (s.tools ?? []).filter((t) => t !== "*"),
-                    }))
-                  }
-                />
-              </ToggleChipGroup>
-            </If>
-
-            <If when={localAllowedTools().length > 0}>
-              <View style={{ gap: 6 }}>
-                <If when={mcpAllowedToolGroups().length > 0}>
-                  <Text style={{ fontSize: 11.5, fontWeight: "500", color: colors.muted }}>
-                    {L("Local tools", "本地工具")}
-                  </Text>
-                </If>
-                <ToggleChipGroup>
-                  <Each of={localAllowedTools()} key={(t) => t.name}>
-                    {(tool) => renderAllowedToolChip(tool, null, () => [], () => tool().name)}
-                  </Each>
-                </ToggleChipGroup>
-              </View>
-            </If>
-
-            <Each of={mcpAllowedToolGroups()} key={(g) => g.server}>
-              {(group) => {
-                const serverNames = () => group().tools.map((t) => t.name);
-                const hasWildcard = () =>
-                  (props.step.tools ?? []).includes(`${group().server}.*`);
-                const selectedCount = () =>
-                  group().tools.filter((t) =>
-                    isToolAllowedByWhitelist(props.step.tools, t.name, group().server),
-                  ).length;
-                return (
-                  <View
-                    style={{
-                      padding: 8,
-                      gap: 8,
-                      borderRadius: corner.control,
-                      borderCurve: "continuous",
-                      borderWidth: 1,
-                      borderColor: hasWildcard() ? alpha(colors.info, 0.4) : cardEdge(),
-                      backgroundColor: alpha(colors.text, 0.02),
-                    }}
-                  >
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        <Badge size="sm" variant="neutral" label="MCP" />
-                        <Text
-                          style={{
-                            fontFamily: mono,
-                            fontSize: 12.5,
-                            fontWeight: "600",
-                            color: colors.text,
-                          }}
-                        >
-                          {group().server}
-                        </Text>
-                        <Text
-                          style={{
-                            fontSize: 11.5,
-                            fontVariant: ["tabular-nums"],
-                            color: colors.faint,
-                          }}
-                        >
-                          {`${selectedCount()}/${group().tools.length}`}
-                        </Text>
-                      </View>
-                      <ToggleChip
-                        size="xs"
-                        showCheck
-                        monospace
-                        testID={`wf-mcp-wildcard-${group().server}`}
-                        accessibilityLabel={`${group().server}.*`}
-                        pressed={hasWildcard()}
-                        label={
-                          hasWildcard()
-                            ? L(`${group().server}.* (All)`, `${group().server}.*（全部）`)
-                            : L(`Allow all (${group().server}.*)`, `允许全部 (${group().server}.*)`)
-                        }
-                        onChange={() => toggleMcpWildcard(group().server, serverNames())}
-                      />
-                    </View>
-
-                    <ToggleChipGroup>
-                      <Each of={group().tools} key={(t) => t.name}>
-                        {(tool) =>
-                          renderAllowedToolChip(tool, group().server, serverNames, () => {
-                            const prefix = `${group().server}.`;
-                            const fullName = tool().name;
-                            return fullName.startsWith(prefix)
-                              ? fullName.slice(prefix.length)
-                              : fullName;
-                          })
-                        }
-                      </Each>
-                    </ToggleChipGroup>
-                  </View>
-                );
-              }}
-            </Each>
-          </View>
-        </If>
-      </Field>
+      <LlmAllowedToolsPicker
+        tools={props.tools}
+        whitelist={props.step.tools}
+        onUpdateTools={(nextTools) =>
+          props.onUpdateStep((s) => ({
+            ...s,
+            tools: nextTools,
+          }))
+        }
+      />
 
       {/* Callable Workflows as Tools (Phase 2 workflows:) */}
-      <Field
-        label={L("Callable workflows (workflows)", "可作为工具调用的工作流 (workflows)")}
-        description={L(
-          "Only workflows declaring description, input_schema, and output_schema can be called by an LLM.",
-          "仅显示同时声明了 description、input_schema 和 output_schema 的可复用工作流。",
-        )}
-      >
-        <If
-          when={callableWorkflowNames().length > 0}
-          else={
-            <Text style={{ fontSize: 12.5, color: colors.faint }}>
-              {L(
-                "No callable workflows in this workspace yet.",
-                "当前工作区暂无满足契约（描述+输入/输出 Schema）的工作流。",
-              )}
-            </Text>
-          }
+      <View testID="wf-tools-group-workflows">
+        <Field
+          label={L("Workflows (callable)", "工作流（可作为工具调用）")}
+          description={L(
+            "Only workflows declaring description, input_schema, and output_schema can be called by an LLM.",
+            "仅显示同时声明了 description、input_schema 和 output_schema 的可复用工作流。",
+          )}
         >
-          <ToggleChipGroup>
-            <Each of={callableWorkflowNames()} key={(name) => name}>
-              {(wfName) => (
-                <ToggleChip
-                  showCheck
-                  monospace
-                  testID={`wf-step-callable-wf-${wfName()}`}
-                  accessibilityLabel={wfName()}
-                  pressed={(props.step.workflows ?? []).includes(wfName())}
-                  label={`wf.${wfName()}`}
-                  onChange={() =>
-                    props.onUpdateStep((s) => {
-                      const prev = s.workflows ?? [];
-                      const next = prev.includes(wfName())
-                        ? prev.filter((x) => x !== wfName())
-                        : [...prev, wfName()];
-                      return {
-                        ...s,
-                        workflows: next.length > 0 ? next : undefined,
-                      };
-                    })
-                  }
-                />
-              )}
-            </Each>
-          </ToggleChipGroup>
-        </If>
-      </Field>
+          <If
+            when={callableWorkflowNames().length > 0}
+            else={
+              <Text style={{ fontSize: 12.5, color: colors.faint }}>
+                {L(
+                  "No callable workflows in this workspace yet.",
+                  "当前工作区暂无满足契约（描述+输入/输出 Schema）的工作流。",
+                )}
+              </Text>
+            }
+          >
+            <ToggleChipGroup>
+              <Each of={callableWorkflowNames()} key={(name) => name}>
+                {(wfName) => (
+                  <ToggleChip
+                    showCheck
+                    monospace
+                    testID={`wf-step-callable-wf-${wfName()}`}
+                    accessibilityLabel={wfName()}
+                    pressed={(props.step.workflows ?? []).includes(wfName())}
+                    label={`wf.${wfName()}`}
+                    onChange={() =>
+                      props.onUpdateStep((s) => {
+                        const prev = s.workflows ?? [];
+                        const next = prev.includes(wfName())
+                          ? prev.filter((x) => x !== wfName())
+                          : [...prev, wfName()];
+                        return {
+                          ...s,
+                          workflows: next.length > 0 ? next : undefined,
+                        };
+                      })
+                    }
+                  />
+                )}
+              </Each>
+            </ToggleChipGroup>
+          </If>
+        </Field>
+      </View>
     </View>
   );
 }

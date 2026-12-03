@@ -1,10 +1,19 @@
 import { Text, token, View, type ViewStyle } from "nsh";
-import { DiffView, Editor as BaseEditor, type EditorDiagnostic, TextView as BaseTextView } from "nsh/base";
+import {
+  DiffView,
+  Editor as BaseEditor,
+  type EditorDiagnostic,
+  type EditorRef,
+  TextView as BaseTextView,
+} from "nsh/base";
 import { cardEdge } from "./settings";
 import { alpha, colors, mono, tints } from "./theme";
 import { corner } from "./tokens";
+import { resolveTsCompletions } from "./tsCompletions";
 
-/** Borderless code editor sitting flush on the page canvas. */
+export { parseMarkletEnvDts, resolveTsCompletions } from "./tsCompletions";
+
+/** Borderless code editor sitting flush on the page canvas, with optional TypeScript completions. */
 export function CodeEditor(props: {
   value: string;
   onChange?: (value: string) => void;
@@ -13,29 +22,65 @@ export function CodeEditor(props: {
   diagnostics?: EditorDiagnostic[];
   fontSize?: number;
   minHeight?: number;
+  minRows?: number;
+  maxRows?: number;
+  placeholder?: string;
+  accessibilityLabel?: string;
+  backgroundColor?: string;
+  completion?: boolean;
+  typeDefinitions?: string;
+  connectionOptions?: Array<{ name: string; kind?: string }>;
   flex?: boolean;
   testID?: string;
 }) {
+  let editorRef: EditorRef | null = null;
   const editorFontSize = () => props.fontSize ?? 13;
+  const isTsLanguage = () => props.language === "typescript" || props.language === "ts";
+  const completionEnabled = () => (props.completion ?? isTsLanguage()) && !props.readonly;
+  const surfaceBg = () => props.backgroundColor ?? colors.background;
+
   return (
     <BaseEditor
+      ref={(ref) => {
+        editorRef = ref;
+      }}
       testID={props.testID}
       value={props.value}
       language={props.language ?? "markdown"}
       readOnly={props.readonly}
+      placeholder={props.placeholder}
+      accessibilityLabel={props.accessibilityLabel}
       diagnostics={props.diagnostics}
       fontFamily={mono}
       fontSize={editorFontSize()}
       lineHeight={Math.round(editorFontSize() * 1.54)}
       softWrap
+      minRows={props.minRows}
+      maxRows={props.maxRows}
+      completion={completionEnabled()}
+      completionTriggerCharacters={completionEnabled() ? [".", '"', "'", ":"] : undefined}
+      onCompletionRequest={
+        completionEnabled()
+          ? (req) => {
+              if (!editorRef) return;
+              const items = resolveTsCompletions({
+                code: props.value,
+                offset: req.offset,
+                dtsText: props.typeDefinitions ?? "",
+                connectionOptions: props.connectionOptions,
+              });
+              editorRef.presentCompletions(req.id, items, false);
+            }
+          : undefined
+      }
       onChange={props.onChange ? ({ value }) => props.onChange?.(value) : undefined}
       style={{
         flex: props.flex ? 1 : undefined,
         minHeight: props.minHeight,
-        backgroundColor: colors.background,
+        backgroundColor: surfaceBg(),
       }}
       styles={{
-        gutter: { backgroundColor: colors.background, paddingHorizontal: 8 },
+        gutter: { backgroundColor: surfaceBg(), paddingHorizontal: 8 },
         lineNumber: { color: colors.faint },
         activeLineNumber: { color: colors.muted },
         line: { color: colors.text },

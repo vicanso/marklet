@@ -661,7 +661,13 @@ export function createDefaultStep(
   }
 
   if (kind === "tool") {
-    const firstTool = tools[0];
+    const isBuiltin = (src: UnifiedToolInfo["source"]) => src === "builtin";
+    const isConnection = (src: UnifiedToolInfo["source"]) =>
+      typeof src === "object" && src !== null && "connection" in src;
+    const firstTool =
+      tools.find((t) => !isBuiltin(t.source) && !isConnection(t.source)) ??
+      tools.find((t) => !isBuiltin(t.source)) ??
+      tools[0];
     const id = createUniqueStepId(firstTool ? `call_${firstTool.name}` : "tool_step", existingIds);
     const args: Record<string, unknown> = {};
     if (firstTool) {

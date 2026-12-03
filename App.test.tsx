@@ -28,6 +28,7 @@ import {
 } from "./src/lib/statusFormat";
 import { formatLocalClock } from "./src/lib/time";
 import { createDefaultStep } from "./src/lib/workflowTemplates";
+import { resolveTsCompletions } from "./src/ui/tsCompletions";
 import {
   convertToMultiStep,
   parsedToEditableDoc,
@@ -56,10 +57,20 @@ test(
     expect(app.texts().some((t) => t.includes("ops_diagnose"))).toBe(true);
 
     await app.press("id:nav-tools");
+    await app.waitFor("id:tools-tab-connections", { timeout: 10_000 });
+    expect(app.shows("id:tools-tab-tools")).toBe(true);
+    expect(app.shows("id:tools-tab-mcp")).toBe(true);
+    expect(app.shows("id:tools-tab-network")).toBe(true);
+
+    await app.press("id:tools-tab-tools");
     await app.waitUntil(
-      () =>
-        app.texts().some((t) => t.includes("query_order_db")) &&
-        app.texts().some((t) => t.includes("crm")),
+      () => app.texts().some((t) => t.includes("query_order_db")),
+      { timeout: 10_000 },
+    );
+
+    await app.press("id:tools-tab-mcp");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("crm")),
       { timeout: 10_000 },
     );
 
@@ -262,7 +273,7 @@ test(
 );
 
 test(
-  "creates and edits a bash tool via the Tools & MCP visual dialog",
+  "creates and edits a bash tool via the Tools & Connections visual dialog",
   async () => {
     const app = await open("./App.tsx", {
       platform: "macos",
@@ -272,6 +283,8 @@ test(
 
     await app.waitFor("id:nav-tools", { timeout: 15_000 });
     await app.press("id:nav-tools");
+    await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
+    await app.press("id:tools-tab-tools");
     await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
 
     await app.press("id:add-tool-btn");
@@ -734,6 +747,8 @@ test(
 
     await app.waitFor("id:nav-tools", { timeout: 15_000 });
     await app.press("id:nav-tools");
+    await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
+    await app.press("id:tools-tab-tools");
     await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
 
     await app.press("id:add-tool-btn");
@@ -1646,9 +1661,11 @@ test(
 
     await app.waitFor("id:nav-tools", { timeout: 15_000 });
     await app.press("id:nav-tools");
+    await app.waitFor("id:tools-tab-network", { timeout: 10_000 });
+    await app.press("id:tools-tab-network");
     await app.waitFor("id:sandbox-allowed-hosts-input", { timeout: 10_000 });
 
-    // 1. Save workspace-wide sandbox HTTP allowlist in Tools & MCP
+    // 1. Save workspace-wide sandbox HTTP allowlist in Tools & Connections -> Network
     await app.clear("id:sandbox-allowed-hosts-input");
     await app.type("id:sandbox-allowed-hosts-input", "api.github.com\n*.weixin.qq.com");
     await app.press("id:save-sandbox-hosts-btn");
@@ -1660,6 +1677,8 @@ test(
     );
 
     // 2. Create a runtime: sandbox TS tool with env + narrowed allowed_hosts
+    await app.press("id:tools-tab-tools");
+    await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
     await app.press("id:add-tool-btn");
     await app.waitFor("id:tool-type-ts", { timeout: 10_000 });
     await app.press("id:tool-type-ts");
@@ -1702,15 +1721,21 @@ test(
 
     await app.waitFor("id:nav-tools", { timeout: 15_000 });
     await app.press("id:nav-tools");
+
+    // Filter Tools list to Local only so MCP tools are hidden there
+    await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
+    await app.press("id:tools-tab-tools");
+    await app.waitFor("id:tools-filter-local", { timeout: 10_000 });
+    await app.press("id:tools-filter-local");
+    await app.waitUntil(() => !app.shows("id:tool-row-crm.issue_refund"), { timeout: 10_000 });
+
+    // Switch to MCP tab, verify server row starts collapsed and expands all 4 tools
+    await app.press("id:tools-tab-mcp");
     await app.waitFor("id:mcp-row-crm", { timeout: 10_000 });
     await app.waitUntil(
       () => app.texts().some((t) => t.includes("4 tools") || t.includes("4 个工具")),
       { timeout: 10_000 },
     );
-
-    // Filter lower Tools list to Local only so MCP tools are hidden below, and confirm MCP panel starts collapsed
-    await app.press("id:tools-filter-local");
-    await app.waitUntil(() => !app.shows("id:tool-row-crm.issue_refund"), { timeout: 10_000 });
     expect(app.shows("id:mcp-tools-panel-crm")).toBe(false);
 
     // Expand crm MCP server row and verify all 4 discovered tools render inline
@@ -1722,12 +1747,14 @@ test(
     await app.waitFor("id:mcp-tool-item-crm.restart_service", { timeout: 10_000 });
     expect(app.texts().some((t) => t.includes("Execute a full or partial refund"))).toBe(true);
 
-    // Clicking Test jumps directly into the tool tester and clears conflicting Local filter
+    // Clicking Test jumps directly into the Tools tab tester and clears conflicting Local filter
     await app.press("id:mcp-inspect-tool-crm.issue_refund");
     await app.waitFor("id:tool-row-crm.issue_refund", { timeout: 10_000 });
     await app.waitFor("id:execute-tool-test-btn", { timeout: 10_000 });
 
-    // Click crm server row again to collapse its tools list
+    // Switch back to MCP tab and click crm server row again to collapse its tools list
+    await app.press("id:tools-tab-mcp");
+    await app.waitFor("id:mcp-row-crm", { timeout: 10_000 });
     await app.press("id:mcp-row-crm");
     await app.waitUntil(() => !app.shows("id:mcp-tools-panel-crm"), { timeout: 10_000 });
   },
@@ -2019,6 +2046,8 @@ test(
     );
 
     await app1.press("id:nav-tools");
+    await app1.waitFor("id:tools-tab-tools", { timeout: 10_000 });
+    await app1.press("id:tools-tab-tools");
     await app1.waitFor("id:tools-filter-mcp", { timeout: 10_000 });
     await app1.press("id:tools-filter-mcp");
 
@@ -2243,6 +2272,222 @@ test(
     );
   },
   30_000,
+);
+
+test(
+  "Tools & Connections 4-tab workbench, read-only Built-in group, and Generate editor types",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-tools", { timeout: 15_000 });
+    expect(
+      app.texts().some((t) => t === "Tools & Connections" || t === "工具与连接"),
+    ).toBe(true);
+
+    await app.press("id:nav-tools");
+    await app.waitFor("id:tools-tab-connections", { timeout: 10_000 });
+    expect(app.shows("id:tools-tab-tools")).toBe(true);
+    expect(app.shows("id:tools-tab-mcp")).toBe(true);
+    expect(app.shows("id:tools-tab-network")).toBe(true);
+
+    await app.press("id:tools-tab-tools");
+    await app.waitFor("id:tools-builtin-group", { timeout: 10_000 });
+    await app.waitFor("id:tool-row-builtin.calc", { timeout: 10_000 });
+    await app.waitFor("id:tool-row-builtin.now", { timeout: 10_000 });
+    expect(app.shows("id:edit-tool-builtin.calc")).toBe(false);
+    expect(app.shows("id:delete-tool-builtin.calc")).toBe(false);
+
+    // Execute built-in tool calc from the read-only group
+    await app.press("id:tool-row-builtin.calc");
+    await app.waitFor("id:execute-tool-test-btn", { timeout: 10_000 });
+
+    // Generate editor types (scripts/marklet-env.d.ts) and verify TS completion helper
+    await app.waitFor("id:generate-types-btn", { timeout: 10_000 });
+    await app.press("id:generate-types-btn");
+    await app.waitUntil(
+      () =>
+        app.texts().some(
+          (t) =>
+            t.includes("Generated editor types") ||
+            t.includes("已生成编辑器类型声明") ||
+            t.includes("marklet-env.d.ts"),
+        ),
+      { timeout: 10_000 },
+    );
+
+    const ctxItems = resolveTsCompletions({
+      code: "ctx.",
+      offset: 4,
+      dtsText: "",
+      connectionOptions: [{ name: "orders_db", kind: "sql" }],
+    });
+    expect(ctxItems.some((item) => item.label === "conn")).toBe(true);
+    expect(ctxItems.some((item) => item.label === "log")).toBe(true);
+
+    const connNames = resolveTsCompletions({
+      code: 'ctx.conn("',
+      offset: 10,
+      dtsText: "",
+      connectionOptions: [{ name: "orders_db", kind: "sql" }],
+    });
+    expect(connNames.some((item) => item.label === "orders_db")).toBe(true);
+  },
+  45_000,
+);
+
+test(
+  "ConnectionEditorDialog creates, tests, and round-trips Basic/Advanced connection fields",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-tools", { timeout: 15_000 });
+    await app.press("id:nav-tools");
+    await app.waitFor("id:add-connection-btn", { timeout: 10_000 });
+    await app.press("id:add-connection-btn");
+    await app.waitFor("id:conn-editor-dialog", { timeout: 10_000 });
+
+    // Safety control stays visible in Basic tier
+    expect(app.shows("id:conn-require-approval-writes-switch")).toBe(true);
+
+    // 1. Create an HTTP connection with custom Advanced timeout & headers
+    await app.type("id:conn-name-input", "orders_api");
+    await app.type("id:conn-desc-input", "Orders REST API");
+    await app.type("id:conn-base-url-input", "https://httpbin.org");
+
+    await app.press("id:conn-advanced-section");
+    await app.waitFor("id:conn-timeout-input", { timeout: 10_000 });
+    await app.clear("id:conn-timeout-input");
+    await app.type("id:conn-timeout-input", "8000");
+    await app.type("id:conn-headers-input", "X-Env: test");
+    await app.type("id:conn-allowed-methods-input", "GET, HEAD");
+    await app.press("id:conn-save-btn");
+    await app.waitUntil(() => !app.shows("id:conn-editor-dialog"), { timeout: 10_000 });
+    await app.waitFor("id:conn-row-orders_api", { timeout: 10_000 });
+
+    // Re-open HTTP connection and verify Advanced section auto-expands with non-default fields
+    await app.press("id:edit-conn-orders_api");
+    await app.waitFor("id:conn-timeout-input", { timeout: 10_000 });
+    expect(app.value("id:conn-headers-input")).toBe("X-Env: test");
+    expect(app.value("id:conn-allowed-methods-input")).toBe("GET, HEAD");
+    await app.press("id:conn-cancel-btn");
+    await app.waitUntil(() => !app.shows("id:conn-editor-dialog"), { timeout: 10_000 });
+
+    // 2. Create a SQLite :memory: SQL connection and run Test connection in-dialog
+    await app.press("id:add-connection-btn");
+    await app.waitFor("id:conn-kind-sql", { timeout: 10_000 });
+    await app.press("id:conn-kind-sql");
+    await app.type("id:conn-name-input", "local_sql");
+    await app.type("id:conn-sql-url-input", ":memory:");
+    await app.press("id:conn-test-btn");
+    await app.waitFor("id:conn-test-result", { timeout: 10_000 });
+    expect(
+      app.texts().some((t) => t.includes("Connected") || t.includes("连接成功") || t.includes("connected")),
+    ).toBe(true);
+    await app.press("id:conn-save-btn");
+    await app.waitUntil(() => !app.shows("id:conn-editor-dialog"), { timeout: 10_000 });
+    await app.waitFor("id:conn-row-local_sql", { timeout: 10_000 });
+
+    // 3. ToolEditorDialog supports type: sql and sandbox TS connections + ctx.log output
+    await app.press("id:tools-tab-tools");
+    await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
+    await app.press("id:add-tool-btn");
+    await app.waitFor("id:tool-type-sql", { timeout: 10_000 });
+    await app.press("id:tool-type-sql");
+    await app.type("id:tool-name-input", "sql_ping");
+    await app.type("id:tool-desc-input", "Run parameterized SQL ping");
+    await app.type("id:tool-sql-query-input", "SELECT :num AS ok");
+    await app.press("id:tool-save-btn");
+    await app.waitUntil(() => !app.shows("id:tool-editor-dialog"), { timeout: 10_000 });
+    await app.waitFor("id:tool-row-sql_ping", { timeout: 10_000 });
+
+    // Create sandbox TS tool binding local_sql via Checkbox and printing ctx.log
+    await app.press("id:add-tool-btn");
+    await app.waitFor("id:tool-type-ts", { timeout: 10_000 });
+    await app.press("id:tool-type-ts");
+    await app.type("id:tool-name-input", "ts_log_probe");
+    await app.press("id:tool-ts-source-code");
+    await app.waitFor("id:tool-ts-conn-local_sql", { timeout: 10_000 });
+    await app.press("id:tool-ts-conn-local_sql");
+    await app.clear("id:tool-ts-code-input");
+    await app.type(
+      "id:tool-ts-code-input",
+      'export default async (_input: unknown, ctx: any) => [ctx.log("probe-log-line"), await ctx.conn("local_sql").query("SELECT 1 AS n")];\n',
+    );
+    await app.press("id:tool-save-btn");
+    await app.waitUntil(() => !app.shows("id:tool-editor-dialog"), { timeout: 10_000 });
+
+    await app.waitFor("id:tool-row-ts_log_probe", { timeout: 10_000 });
+    await app.press("id:tool-row-ts_log_probe");
+    await app.waitFor("id:execute-tool-test-btn", { timeout: 10_000 });
+    await app.press("id:execute-tool-test-btn");
+    await app.waitFor("id:tool-test-logs", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("probe-log-line"))).toBe(true);
+    await app.waitFor("id:tool-test-connection-calls", { timeout: 10_000 });
+    expect(app.shows("id:tool-test-duration")).toBe(true);
+  },
+  60_000,
+);
+
+test(
+  "LlmStepSection groups tools picker and SettingsPage persists workspace timezone & week_start",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    // 1. Verify grouped tools picker on LLM step in Workflow Visual Builder
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+    await app.press("id:workflow-item-after_sale_qa");
+    await app.waitFor("id:wf-view-visual", { timeout: 10_000 });
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-step-node-analyze_intent", { timeout: 10_000 });
+    await app.press("id:wf-step-node-analyze_intent");
+    await app.waitFor("id:wf-tools-group-builtin", { timeout: 10_000 });
+    expect(app.shows("id:wf-tools-group-connections")).toBe(true);
+    expect(app.shows("id:wf-tools-group-custom")).toBe(true);
+    expect(app.shows("id:wf-tools-group-mcp")).toBe(true);
+    expect(app.shows("id:wf-tools-group-workflows")).toBe(true);
+
+    // 2. Configure workspace timezone & week_start in SettingsPage -> Workspaces
+    await app.press("id:nav-settings");
+    await app.waitFor("id:settings-tab-workspaces", { timeout: 10_000 });
+    await app.press("id:settings-tab-workspaces");
+    await app.waitFor("id:workspace-time-settings", { timeout: 10_000 });
+
+    await app.clear("id:ws-timezone-input");
+    await app.type("id:ws-timezone-input", "Asia/Tokyo");
+    await app.press("id:ws-week-start-sunday");
+    await app.press("id:ws-time-save-btn");
+    await app.waitUntil(
+      () =>
+        app.texts().some(
+          (t) =>
+            t.includes("Saved workspace timezone") ||
+            t.includes("已保存工作区时区"),
+        ),
+      { timeout: 10_000 },
+    );
+
+    // Switch away and back to confirm persisted state
+    await app.press("id:settings-tab-general");
+    await app.waitFor("id:lang-zh", { timeout: 10_000 });
+    await app.press("id:settings-tab-workspaces");
+    await app.waitFor("id:ws-timezone-input", { timeout: 10_000 });
+    expect(app.value("id:ws-timezone-input")).toBe("Asia/Tokyo");
+  },
+  45_000,
 );
 
 

@@ -5,6 +5,8 @@ import { savePersistedSidebarOpen } from "../lib/preferences";
 import type {
   AppSection,
   ApprovalRequestRecord,
+  ConnectionConfig,
+  ConnectionConfigDiagnostic,
   DaemonHealth,
   HumanInputRequestRecord,
   ManagedServiceConfig,
@@ -29,6 +31,7 @@ import type {
   WorkflowSummary,
   WorkflowTestSuiteSummary,
   WorkspaceRecord,
+  WorkspaceTimeConfig,
 } from "./types";
 
 export type SettingsTab = "general" | "workspaces" | "models" | "secrets" | "engine" | "gallery";
@@ -79,6 +82,13 @@ export const storeSignals = {
   toolConfigFiles: signal<string[]>(["config/tools.yaml"]),
   selectedToolsFile: signal<string>("config/tools.yaml"),
   toolsYamlDraft: signal<string>(""),
+
+  connections: signal<ConnectionConfig[]>([]),
+  connectionDiagnostics: signal<ConnectionConfigDiagnostic[]>([]),
+  connectionFiles: signal<string[]>(["config/connections.yaml"]),
+  connectionsYamlDraft: signal<string>(""),
+  workspaceConfig: signal<WorkspaceTimeConfig | null>(null),
+  markletEnvDts: signal<string>(""),
 
   models: signal<ModelConfig[]>([]),
   defaultModel: signal<string | null>(null),
@@ -162,6 +172,13 @@ export const getToolConfigFiles = () => storeSignals.toolConfigFiles();
 export const getSelectedToolsFile = () => storeSignals.selectedToolsFile();
 export const getToolsYamlDraft = () => storeSignals.toolsYamlDraft();
 
+export const getConnections = () => storeSignals.connections();
+export const getConnectionDiagnostics = () => storeSignals.connectionDiagnostics();
+export const getConnectionFiles = () => storeSignals.connectionFiles();
+export const getConnectionsYamlDraft = () => storeSignals.connectionsYamlDraft();
+export const getWorkspaceConfig = () => storeSignals.workspaceConfig();
+export const getMarkletEnvDts = () => storeSignals.markletEnvDts();
+
 export const getModels = () => storeSignals.models();
 export const getDefaultModel = () => storeSignals.defaultModel();
 export const getModelsYamlDraft = () => storeSignals.modelsYamlDraft();
@@ -224,6 +241,10 @@ export function setWorkflowDraft(content: string) {
 
 export function setToolsYamlDraft(content: string) {
   storeSignals.toolsYamlDraft.set(content);
+}
+
+export function setConnectionsYamlDraft(content: string) {
+  storeSignals.connectionsYamlDraft.set(content);
 }
 
 export function setModelsYamlDraft(content: string) {

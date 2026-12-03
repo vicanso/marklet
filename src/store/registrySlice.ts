@@ -7,6 +7,7 @@ import type {
   McpServerStatus,
   ModelConfig,
   ToolConfig,
+  ToolTestResult,
   UnifiedToolInfo,
 } from "./types";
 import { refreshActiveWorkflowDiagnostics, refreshWorkflows } from "./workflowsAndTestsSlice";
@@ -77,7 +78,7 @@ export async function saveToolsYaml(
     storeSignals.toolsYamlDraft.set(rawYaml);
   }
   await Promise.all([refreshWorkflows(workspaceId), refreshHealth()]);
-  pushToast({ title: L("Reloaded tools & MCP pool", "已重载工具与 MCP 服务池"), tone: "success" });
+  pushToast({ title: L("Reloaded tools & connections", "已重载工具与连接"), tone: "success" });
 }
 
 export async function saveSandboxAllowedHosts(
@@ -194,7 +195,7 @@ export async function testToolExecution(
   toolName: string,
   args: unknown,
   workspaceId: string = getActiveWorkspaceId(),
-): Promise<{ ok: boolean; output: string; latency_ms: number }> {
+): Promise<ToolTestResult> {
   return apiJson(
     "POST",
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tools/${encodeURIComponent(toolName)}/test`,

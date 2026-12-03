@@ -500,7 +500,7 @@ export function Sidebar() {
               onPress={() => selectSection("tools")}
               selected={activeSection() === "tools"}
               testID="nav-tools"
-              title={L("Tools & MCP", "工具与 MCP")}
+              title={L("Tools & Connections", "工具与连接")}
             >
               <>
                 <Icon
@@ -509,7 +509,7 @@ export function Sidebar() {
                   tint={activeSection() === "tools" ? colors.text : colors.muted}
                 />
                 <Text style={{ ...rowText(), fontWeight: activeSection() === "tools" ? "600" : "400" }}>
-                  {L("Tools & MCP", "工具与 MCP")}
+                  {L("Tools & Connections", "工具与连接")}
                 </Text>
                 <If when={Boolean(mcpSummary())}>
                   <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>

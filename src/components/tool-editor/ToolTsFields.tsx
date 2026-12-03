@@ -1,7 +1,12 @@
 import { Text, View } from "nsh";
 import { L } from "../../lib/i18n";
+import type { ConnectionConfig } from "../../store/types";
 import {
+  cardEdge,
+  Checkbox,
+  CodeEditor,
   colors,
+  corner,
   Field,
   Input,
   Segmented,
@@ -27,11 +32,19 @@ export function ToolTsBasicFields(props: {
   sourceMode: "script" | "code";
   script: string;
   code: string;
+  selectedConnections: string[];
+  workspaceConnections: ConnectionConfig[];
+  typeDefinitions?: string;
   onRuntimeChange: (v: "sandbox" | "host") => void;
   onSourceModeChange: (v: "script" | "code") => void;
   onScriptChange: (v: string) => void;
   onCodeChange: (v: string) => void;
+  onToggleConnection: (connName: string, checked: boolean) => void;
 }) {
+  const toggleConn = (connName: string, checked: boolean) => {
+    props.onToggleConnection(connName, checked);
+  };
+
   return (
     <View style={{ gap: 12 }}>
       <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 10, flexWrap: "wrap" }}>
@@ -39,8 +52,8 @@ export function ToolTsBasicFields(props: {
           <Field
             label={L("Execution Runtime", "执行运行时")}
             description={L(
-              "Sandbox uses QuickJS with allowlisted HTTP fetch & ctx.env; Host runs Bun/Node with local APIs.",
-              "Sandbox 为内嵌 QuickJS 沙箱（支持白名单 fetch 与 ctx.env）；Host 调用本地 Bun/Node 进程。",
+              "Sandbox uses QuickJS with ctx.conn bindings & allowlisted fetch; Host runs Bun/Node with local APIs.",
+              "Sandbox 为内嵌 QuickJS 沙箱（支持 ctx.conn 连接授权与白名单 fetch）；Host 调用本地 Bun/Node 进程。",
             )}
           >
             <Segmented
@@ -95,15 +108,38 @@ export function ToolTsBasicFields(props: {
               "Inline TypeScript (export default async function)",
               "内联 TypeScript 代码（导出 export default）",
             )}
+            description={L(
+              "Supports Marklet API completions from marklet-env.d.ts (ctx.conn, ctx.log, marklet:std/*).",
+              "内置 marklet-env.d.ts 类型补全（支持 ctx.conn、ctx.log 与 marklet:std/* 标准库）。",
+            )}
             required
           >
-            <Textarea
-              testID="tool-ts-code-input"
-              value={props.code}
-              monospace
-              minHeight={130}
-              onChange={props.onCodeChange}
-            />
+            <View
+              style={{
+                borderRadius: corner.field,
+                borderCurve: "continuous",
+                borderWidth: 1,
+                borderColor: cardEdge(),
+                overflow: "hidden",
+                backgroundColor: colors.field,
+              }}
+            >
+              <CodeEditor
+                testID="tool-ts-code-input"
+                language="typescript"
+                value={props.code}
+                minHeight={150}
+                backgroundColor={colors.field}
+                completion
+                typeDefinitions={props.typeDefinitions}
+                connectionOptions={props.workspaceConnections.map((c) => ({
+                  name: c.name,
+                  kind: c.kind,
+                }))}
+                accessibilityLabel={L("Inline TypeScript code", "内联 TypeScript 代码")}
+                onChange={props.onCodeChange}
+              />
+            </View>
           </Field>
         }
       >
@@ -121,6 +157,43 @@ export function ToolTsBasicFields(props: {
             placeholder="./scripts/my_tool.ts"
             onChange={props.onScriptChange}
           />
+        </Field>
+      </If>
+
+      <If when={props.runtime === "sandbox"}>
+        <Field
+          label={L("Allowed Connections (ctx.conn bindings)", "授权连接（ctx.conn 可访问列表）")}
+          description={L(
+            "Only checked connections are accessible via ctx.conn(name) inside this sandboxed tool.",
+            "只有勾选的工作区连接才能在此沙箱工具中通过 ctx.conn(name) 调用。",
+          )}
+        >
+          <If
+            when={props.workspaceConnections.length > 0}
+            else={
+              <Text style={{ fontSize: 12, color: colors.muted }}>
+                {L(
+                  "No workspace connections declared yet. Add connections in Tools & Connections → Connections.",
+                  "当前工作区尚无声明的连接，可在「工具与连接 → 连接」中添加。",
+                )}
+              </Text>
+            }
+          >
+            <View style={{ gap: 8, paddingTop: 2 }}>
+              <Each of={props.workspaceConnections} key={(c) => c.name}>
+                {(conn) => (
+                  <Checkbox
+                    testID={`tool-ts-conn-${conn().name}`}
+                    size="sm"
+                    checked={props.selectedConnections.includes(conn().name)}
+                    label={conn().name}
+                    description={`${conn().kind.toUpperCase()} · ${conn().access === "read_write" ? L("read_write", "读写") : L("read", "只读")}`}
+                    onCheckedChange={(checked) => toggleConn(conn().name, checked)}
+                  />
+                )}
+              </Each>
+            </View>
+          </If>
         </Field>
       </If>
     </View>
@@ -191,8 +264,8 @@ export function ToolTsAdvancedFields(props: {
             else={
               <Text style={{ fontSize: 12, color: colors.warn }}>
                 {L(
-                  "Workspace sandbox allowlist is currently empty; outbound fetch is blocked until configured in Tools & MCP.",
-                  "当前工作区沙箱域名白名单为空，外网 fetch 将被默认拒绝，请先在「工具与 MCP」页配置。",
+                  "Workspace sandbox allowlist is currently empty; outbound fetch is blocked until configured in Tools & Connections.",
+                  "当前工作区沙箱域名白名单为空，外网 fetch 将被默认拒绝，请先在「工具与连接」页配置。",
                 )}
               </Text>
             }
