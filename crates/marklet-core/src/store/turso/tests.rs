@@ -127,6 +127,7 @@ async fn migrates_legacy_db_and_preserves_granular_usage() {
         output_text: String::new(),
         output_json: None,
         tool_calls: Vec::new(),
+        citations: Vec::new(),
         branch_decision: None,
         token_usage: TokenUsage::default(),
         reasoning_text: None,

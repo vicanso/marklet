@@ -179,6 +179,11 @@ impl TursoStore {
             .output_json
             .as_ref()
             .and_then(|v| serde_json::to_string(v).ok());
+        let citations_str = if step.citations.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&step.citations).ok()
+        };
         let p = vec![
             Value::from(step.trace_id.as_str()),
             Value::from(step.step_index as i64),
@@ -204,10 +209,11 @@ impl TursoStore {
             Value::from(step.started_at.as_str()),
             Value::from(step.finished_at.as_deref()),
             Value::from(step.parallel_group.as_deref()),
+            Value::from(citations_str),
         ];
         conn.execute(
-            "INSERT INTO run_steps (trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts, latency_ms, error, started_at, finished_at, parallel_group)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+            "INSERT INTO run_steps (trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts, latency_ms, error, started_at, finished_at, parallel_group, citations_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             p,
         )
         .await
@@ -227,6 +233,11 @@ impl TursoStore {
             .output_json
             .as_ref()
             .and_then(|v| serde_json::to_string(v).ok());
+        let citations_str = if step.citations.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&step.citations).ok()
+        };
         let p = vec![
             Value::from(step.id),
             Value::from(step.status.as_str()),
@@ -246,9 +257,10 @@ impl TursoStore {
             Value::from(if step.token_usage.estimated { 1i64 } else { 0i64 }),
             Value::from(step.reasoning_text.as_deref()),
             Value::from(step.attempts.max(1) as i64),
+            Value::from(citations_str),
         ];
         conn.execute(
-            "UPDATE run_steps SET status = ?2, input_summary = ?13, output_text = ?3, output_json = ?4, tool_calls_json = ?5, branch_decision_json = ?6, prompt_tokens = ?7, completion_tokens = ?8, total_tokens = ?9, cached_prompt_tokens = ?14, reasoning_tokens = ?15, usage_estimated = ?16, reasoning_text = ?17, attempts = ?18, latency_ms = ?10, error = ?11, finished_at = ?12 WHERE id = ?1",
+            "UPDATE run_steps SET status = ?2, input_summary = ?13, output_text = ?3, output_json = ?4, tool_calls_json = ?5, branch_decision_json = ?6, prompt_tokens = ?7, completion_tokens = ?8, total_tokens = ?9, cached_prompt_tokens = ?14, reasoning_tokens = ?15, usage_estimated = ?16, reasoning_text = ?17, attempts = ?18, latency_ms = ?10, error = ?11, finished_at = ?12, citations_json = ?19 WHERE id = ?1",
             p,
         )
         .await

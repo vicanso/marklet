@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::connections::ConnectionConfig;
+use crate::config::models::ModelConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::{ToolConfig, TsRuntime};
 use crate::config::workspace::{capture_run_time_metadata, load_workspace_config, WorkspaceConfig};
@@ -32,6 +33,8 @@ pub struct TsHostRuntime {
 #[derive(Clone, Default)]
 pub struct TsExecContext {
     pub workspace_id: String,
+    pub marklet_home: Option<PathBuf>,
+    pub models: BTreeMap<String, ModelConfig>,
     pub workspace_config: WorkspaceConfig,
     pub connections: BTreeMap<String, ConnectionConfig>,
     pub store: Option<Arc<TursoStore>>,

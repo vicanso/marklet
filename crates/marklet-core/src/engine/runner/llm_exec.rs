@@ -15,6 +15,7 @@ use super::budget_and_input::{
     check_workflow_token_budget, current_test_sandbox, is_cancelled, is_test_isolation_error,
     resolve_step_llm_model, wait_cancelled, ExecuteRunParams,
 };
+use super::citations::{verify_step_citations, CITATION_SYSTEM_PROMPT};
 use super::control_and_state::{AttemptOutcome, AttemptResult};
 use super::llm_tools::{
     build_mocked_llm_attempt_result, collect_llm_step_tools, execute_llm_tool_call,
@@ -75,6 +76,7 @@ pub(super) async fn execute_llm_attempt(
                     child_meta: None,
                 },
                 tool_calls: Vec::new(),
+                citations: Vec::new(),
                 token_usage: TokenUsage::default(),
             };
         }
@@ -98,6 +100,7 @@ pub(super) async fn execute_llm_attempt(
                 child_meta: None,
             },
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             token_usage: TokenUsage::default(),
         };
     };
@@ -115,6 +118,7 @@ pub(super) async fn execute_llm_attempt(
                     child_meta: None,
                 },
                 tool_calls: Vec::new(),
+                citations: Vec::new(),
                 token_usage: TokenUsage::default(),
             };
         }
@@ -130,6 +134,7 @@ pub(super) async fn execute_llm_attempt(
                     child_meta: None,
                 },
                 tool_calls: Vec::new(),
+                citations: Vec::new(),
                 token_usage: TokenUsage::default(),
             };
         }
@@ -154,6 +159,7 @@ pub(super) async fn execute_llm_attempt(
                     child_meta: None,
                 },
                 tool_calls: Vec::new(),
+                citations: Vec::new(),
                 token_usage: TokenUsage::default(),
             };
         }
@@ -173,6 +179,7 @@ pub(super) async fn execute_llm_attempt(
                     child_meta: None,
                 },
                 tool_calls: Vec::new(),
+                citations: Vec::new(),
                 token_usage: TokenUsage::default(),
             };
         }
@@ -185,7 +192,11 @@ pub(super) async fn execute_llm_attempt(
             0.3
         }
     });
-    let mut messages = vec![ChatMessage::user(rendered_prompt)];
+    let mut messages = Vec::new();
+    if step_def.citations.is_some() {
+        messages.push(ChatMessage::system(CITATION_SYSTEM_PROMPT));
+    }
+    messages.push(ChatMessage::user(rendered_prompt));
     let mut final_text = String::new();
     let mut step_failed: Option<String> = None;
     let mut step_cancelled = false;
@@ -376,6 +387,7 @@ pub(super) async fn execute_llm_attempt(
         Some(params.redactor.redact_str(&reasoning_parts.join("\n\n")))
     };
 
+    let mut step_citations = Vec::new();
     let outcome = if let Some((st, err)) = aborted_outcome {
         if st == RunStatus::Failed && err.as_deref().is_some_and(is_test_isolation_error) {
             AttemptOutcome::FatalFailure {
@@ -422,20 +434,43 @@ pub(super) async fn execute_llm_attempt(
         }
     } else {
         let parsed_json = serde_json::from_str::<Value>(&final_text).ok();
-        AttemptOutcome::Completed {
-            output_text: final_text,
-            output_json: parsed_json,
-            ctx_parsed: None,
-            input_summary: Some(input_summary),
-            branch_decision: None,
-            reasoning_text,
-            child_meta: None,
+        match verify_step_citations(
+            step_def,
+            &final_text,
+            parsed_json.as_ref(),
+            &attempt_tool_calls,
+        ) {
+            Ok(cits) => {
+                step_citations = cits;
+                AttemptOutcome::Completed {
+                    output_text: final_text,
+                    output_json: parsed_json,
+                    ctx_parsed: None,
+                    input_summary: Some(input_summary),
+                    branch_decision: None,
+                    reasoning_text,
+                    child_meta: None,
+                }
+            }
+            Err((err_msg, cits)) => {
+                step_citations = cits;
+                AttemptOutcome::RetryableFailure {
+                    error: err_msg,
+                    input_summary: Some(input_summary),
+                    output_text: final_text,
+                    output_json: parsed_json,
+                    branch_decision: None,
+                    reasoning_text,
+                    child_meta: None,
+                }
+            }
         }
     };
 
     AttemptResult {
         outcome,
         tool_calls: attempt_tool_calls,
+        citations: step_citations,
         token_usage: attempt_usage,
     }
 }

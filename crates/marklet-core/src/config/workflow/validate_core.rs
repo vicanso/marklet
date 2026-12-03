@@ -5,6 +5,9 @@ use serde_json::Value;
 
 use crate::config::actors::{load_actors_yaml, ActorsYamlFile};
 use crate::config::connections::{load_connections_yaml, ConnectionConfig};
+use crate::config::models::{
+    load_models_for_workspace, validate_default_model_is_chat, ModelConfig, ModelKind,
+};
 
 use super::types::{
     DiagnosticSeverity, ParsedWorkflow, WorkflowDiagnostic, BRANCH_EMPTY_CASE,
@@ -19,6 +22,7 @@ pub struct WorkflowValidationOptions<'a> {
     pub registered_tools: Option<&'a HashSet<String>>,
     pub approval_gated_tools: Option<&'a HashSet<String>>,
     pub registered_models: Option<&'a HashSet<String>>,
+    pub model_configs: Option<&'a BTreeMap<String, ModelConfig>>,
     pub default_model: Option<&'a str>,
     pub available_workflows: Option<&'a HashSet<String>>,
     pub configured_mcp_servers: Option<&'a HashSet<String>>,
@@ -140,6 +144,7 @@ pub fn validate_workflow_with_context(
             registered_tools,
             approval_gated_tools: None,
             registered_models,
+            model_configs: None,
             default_model: None,
             available_workflows,
             configured_mcp_servers,
@@ -170,7 +175,15 @@ pub fn validate_workflow_with_options(
     let effective_connections = opts
         .connections
         .or_else(|| loaded_connections.as_ref().map(|cf| cf.connections.as_slice()));
+    let loaded_models = if opts.model_configs.is_none() {
+        opts.workspace_dir
+            .and_then(|ws| load_models_for_workspace(ws, Some(ws)).ok())
+    } else {
+        None
+    };
+    let effective_model_configs = opts.model_configs.or(loaded_models.as_ref());
     let resolved_opts = WorkflowValidationOptions {
+        model_configs: effective_model_configs,
         connections: effective_connections,
         actors: effective_actors,
         ..*opts
@@ -235,6 +248,16 @@ pub fn validate_workflow_with_options(
             ));
         }
     }
+    if let Some(cfgs) = effective_model_configs {
+        if let Some(msg) = validate_default_model_is_chat(default_model, cfgs) {
+            diags.push(diag(
+                2,
+                DiagnosticSeverity::Error,
+                "INVALID_DEFAULT_MODEL_KIND",
+                msg,
+            ));
+        }
+    }
 
     if let (Some(wm), Some(models)) = (wf_model, opts.registered_models) {
         if !models.contains(wm) {
@@ -243,6 +266,16 @@ pub fn validate_workflow_with_options(
                 DiagnosticSeverity::Error,
                 "UNKNOWN_MODEL",
                 format!("Default model `{wm}` is not registered in models.yaml"),
+            ));
+        }
+    }
+    if let (Some(wm), Some(cfgs)) = (wf_model, effective_model_configs) {
+        if cfgs.get(wm).is_some_and(|m| m.kind == ModelKind::Embedding) {
+            diags.push(diag(
+                2,
+                DiagnosticSeverity::Error,
+                "INVALID_STEP_MODEL_KIND",
+                format!("Workflow/step model `{wm}` must have `kind: chat`, not `embedding`"),
             ));
         }
     }

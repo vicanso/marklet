@@ -7,7 +7,9 @@ use super::workflow::DiagnosticSeverity;
 
 pub use super::connections_validate::{
     expand_tilde_path, has_parent_escape, has_secret_reference, is_valid_connection_name,
-    resolve_sqlite_target, validate_connections_diagnostics, ResolvedSqliteTarget,
+    resolve_sqlite_target, validate_connections_diagnostics,
+    validate_connections_diagnostics_with_models, ResolvedSqliteTarget,
+    MAX_KNOWLEDGE_CHUNK_CHARS, MIN_KNOWLEDGE_CHUNK_CHARS,
 };
 
 pub const CONNECTIONS_YAML_REL_PATH: &str = "config/connections.yaml";
@@ -281,6 +283,47 @@ impl ConnectionConfig {
             && self.access == ConnectionAccess::Read
             && self.adhoc.as_ref().is_some_and(|a| a.enabled)
     }
+
+    pub fn effective_chunk_config(&self) -> KnowledgeChunkConfig {
+        self.chunk.clone().unwrap_or_default()
+    }
+
+    pub fn effective_ingest_dir(&self) -> Option<String> {
+        if let Some(dir) = self
+            .ingest_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(dir.to_string());
+        }
+        let first = self
+            .sources
+            .iter()
+            .map(|s| s.path.trim())
+            .find(|s| !s.is_empty())?;
+        Some(
+            Path::new(first)
+                .join("_ingested")
+                .to_string_lossy()
+                .to_string(),
+        )
+    }
+}
+
+/// Resolves a workspace-relative or `~/`-expanded directory path cleanly.
+pub fn resolve_workspace_or_tilde_path(
+    workspace_dir: &Path,
+    raw: &str,
+) -> Result<PathBuf, String> {
+    let expanded = expand_tilde_path(raw.trim())?;
+    if expanded.is_absolute() {
+        return Ok(expanded);
+    }
+    if has_parent_escape(raw.trim()) {
+        return Err(format!("relative path '{raw}' escapes workspace via '..'"));
+    }
+    Ok(workspace_dir.join(expanded))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

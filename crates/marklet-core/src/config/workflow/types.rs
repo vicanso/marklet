@@ -153,6 +153,15 @@ pub struct StepDefinition {
     pub append_context: bool,
     #[serde(default)]
     pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citations: Option<CitationMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CitationMode {
+    Required,
+    Optional,
 }
 
 fn default_trigger_enabled() -> bool {

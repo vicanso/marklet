@@ -1,13 +1,18 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use reqwest::Url;
 
 use super::connections::{
-    AdhocColumnsConfig, ConnectionAccess, ConnectionConfig, ConnectionConfigDiagnostic,
-    ConnectionKind, ConnectionsYamlFile, SqlDriver, MAX_SQL_MAX_ROWS, MIN_TIMEOUT_MS,
+    resolve_workspace_or_tilde_path, AdhocColumnsConfig, ConnectionAccess, ConnectionConfig,
+    ConnectionConfigDiagnostic, ConnectionKind, ConnectionsYamlFile, SqlDriver, MAX_SQL_MAX_ROWS,
+    MIN_TIMEOUT_MS,
 };
+use super::models::{ModelConfig, ModelKind};
 use super::workflow::DiagnosticSeverity;
+
+pub const MIN_KNOWLEDGE_CHUNK_CHARS: usize = 200;
+pub const MAX_KNOWLEDGE_CHUNK_CHARS: usize = 8000;
 
 pub fn is_valid_connection_name(name: &str) -> bool {
     let b = name.as_bytes();
@@ -152,6 +157,15 @@ pub fn validate_connections_diagnostics(
     workspace_dir: &Path,
     mcp_server_names: &BTreeSet<String>,
 ) -> Vec<ConnectionConfigDiagnostic> {
+    validate_connections_diagnostics_with_models(file, workspace_dir, mcp_server_names, None)
+}
+
+pub fn validate_connections_diagnostics_with_models(
+    file: &ConnectionsYamlFile,
+    workspace_dir: &Path,
+    mcp_server_names: &BTreeSet<String>,
+    models: Option<&BTreeMap<String, ModelConfig>>,
+) -> Vec<ConnectionConfigDiagnostic> {
     let mut diags = Vec::new();
     let mut seen = BTreeSet::new();
     for conn in &file.connections {
@@ -200,7 +214,7 @@ pub fn validate_connections_diagnostics(
                 &mut diags,
             );
         }
-        validate_kind_specific_fields(conn, workspace_dir, &mut diags);
+        validate_kind_specific_fields(conn, workspace_dir, models, &mut diags);
     }
     diags
 }
@@ -208,6 +222,7 @@ pub fn validate_connections_diagnostics(
 fn validate_kind_specific_fields(
     conn: &ConnectionConfig,
     workspace_dir: &Path,
+    models: Option<&BTreeMap<String, ModelConfig>>,
     diags: &mut Vec<ConnectionConfigDiagnostic>,
 ) {
     if let Some(ms) = conn.timeout_ms
@@ -234,19 +249,7 @@ fn validate_kind_specific_fields(
         ConnectionKind::Http => validate_http_fields(conn, diags),
         ConnectionKind::Sql => validate_sql_fields(conn, workspace_dir, diags),
         ConnectionKind::Files => validate_files_fields(conn, diags),
-        ConnectionKind::Knowledge => {
-            if let Some(c) = &conn.chunk
-                && c.max_chars == 0
-            {
-                push_diag(
-                    conn,
-                    DiagnosticSeverity::Error,
-                    "INVALID_CONNECTION",
-                    "knowledge chunk.max_chars must be > 0",
-                    diags,
-                );
-            }
-        }
+        ConnectionKind::Knowledge => validate_knowledge_fields(conn, workspace_dir, models, diags),
     }
 }
 
@@ -476,5 +479,113 @@ fn validate_files_fields(conn: &ConnectionConfig, diags: &mut Vec<ConnectionConf
             "max_file_bytes must be > 0",
             diags,
         );
+    }
+}
+
+fn validate_knowledge_fields(
+    conn: &ConnectionConfig,
+    workspace_dir: &Path,
+    models: Option<&BTreeMap<String, ModelConfig>>,
+    diags: &mut Vec<ConnectionConfigDiagnostic>,
+) {
+    let push_source_err = |reason: String, diags: &mut Vec<ConnectionConfigDiagnostic>| {
+        push_diag(
+            conn,
+            DiagnosticSeverity::Error,
+            "INVALID_KNOWLEDGE_SOURCE",
+            format!(
+                "Knowledge connection `{}` source configuration is invalid: {reason}",
+                conn.name
+            ),
+            diags,
+        );
+    };
+
+    if conn.sources.is_empty() {
+        push_source_err("`sources` must contain at least one source".to_string(), diags);
+    }
+    for (idx, src) in conn.sources.iter().enumerate() {
+        let raw_path = src.path.trim();
+        if raw_path.is_empty() {
+            push_source_err(format!("sources[{idx}].path must not be empty"), diags);
+        } else if !has_secret_reference(raw_path) {
+            match resolve_workspace_or_tilde_path(workspace_dir, raw_path) {
+                Err(msg) => push_source_err(format!("sources[{idx}].path '{raw_path}': {msg}"), diags),
+                Ok(resolved) if resolved.exists() && !resolved.is_dir() => push_source_err(
+                    format!("sources[{idx}].path '{raw_path}' is not a directory"),
+                    diags,
+                ),
+                Ok(_) => {}
+            }
+        }
+        for pat in &src.include {
+            if let Err(e) = globset::Glob::new(pat) {
+                push_source_err(
+                    format!("sources[{idx}].include invalid glob '{pat}': {e}"),
+                    diags,
+                );
+            }
+        }
+    }
+
+    if let Some(raw_ingest) = &conn.ingest_dir {
+        let trimmed = raw_ingest.trim();
+        if trimmed.is_empty() {
+            push_source_err("`ingest_dir` must not be empty when specified".to_string(), diags);
+        } else if !has_secret_reference(trimmed) {
+            match resolve_workspace_or_tilde_path(workspace_dir, trimmed) {
+                Err(msg) => push_source_err(format!("ingest_dir '{trimmed}': {msg}"), diags),
+                Ok(resolved) if resolved.exists() && !resolved.is_dir() => push_source_err(
+                    format!("ingest_dir '{trimmed}' is not a directory"),
+                    diags,
+                ),
+                Ok(_) => {}
+            }
+        }
+    }
+
+    if let Some(c) = &conn.chunk {
+        if !(MIN_KNOWLEDGE_CHUNK_CHARS..=MAX_KNOWLEDGE_CHUNK_CHARS).contains(&c.max_chars) {
+            push_source_err(
+                format!(
+                    "chunk.max_chars must be within {MIN_KNOWLEDGE_CHUNK_CHARS}..={MAX_KNOWLEDGE_CHUNK_CHARS} (got {})",
+                    c.max_chars
+                ),
+                diags,
+            );
+        } else if c.overlap_chars >= c.max_chars {
+            push_source_err(
+                format!(
+                    "chunk.overlap_chars ({}) must be less than chunk.max_chars ({})",
+                    c.overlap_chars, c.max_chars
+                ),
+                diags,
+            );
+        }
+    }
+
+    if let Some(raw_model) = &conn.embedding_model {
+        let model_name = raw_model.trim();
+        let valid = if model_name.is_empty() {
+            false
+        } else if let Some(model_map) = models {
+            model_map
+                .get(model_name)
+                .is_some_and(|m| m.kind == ModelKind::Embedding)
+        } else {
+            true
+        };
+        if !valid {
+            push_diag(
+                conn,
+                DiagnosticSeverity::Error,
+                "UNKNOWN_EMBEDDING_MODEL",
+                format!(
+                    "Knowledge connection `{}` references unknown or non-embedding model `{}`",
+                    conn.name, model_name
+                ),
+                diags,
+            );
+        }
     }
 }

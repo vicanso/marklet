@@ -348,14 +348,18 @@ async fn run_offline_direct(
     let resolver = Arc::new(SecretResolver::new(marklet_home.to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
     let tools_file = load_tools_file(&ws_dir).map_err(|e| e.to_string())?;
-    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
-    registry.attach_store(ws.id.clone(), store.clone()).await;
-    registry
-        .reload(&ws_dir, &tools_file, &resolver, &redactor)
-        .await;
     let models = load_models_for_workspace(marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
     let default_model =
         load_default_model_for_workspace(marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry.attach_store(ws.id.clone(), store.clone()).await;
+    registry
+        .attach_marklet_home(marklet_home.to_path_buf())
+        .await;
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    registry.attach_models(models.clone()).await;
 
     let wf_path = ws_dir.join("workflows").join(format!("{workflow_name}.md"));
     let raw = std::fs::read_to_string(&wf_path)

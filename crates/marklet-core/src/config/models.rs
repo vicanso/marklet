@@ -44,8 +44,18 @@ pub enum StructuredOutputMode {
     Prompt,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelKind {
+    #[default]
+    Chat,
+    Embedding,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelConfigEntry {
+    #[serde(default)]
+    pub kind: ModelKind,
     #[serde(default)]
     pub provider: ModelProviderKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +76,8 @@ pub struct ModelConfigEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub name: String,
+    #[serde(default)]
+    pub kind: ModelKind,
     #[serde(default)]
     pub provider: ModelProviderKind,
     #[serde(default)]
@@ -216,6 +228,7 @@ pub fn is_valid_model_name(name: &str) -> bool {
 
 pub fn config_to_entry(config: &ModelConfig) -> ModelConfigEntry {
     ModelConfigEntry {
+        kind: config.kind,
         provider: config.provider,
         base_url: config.base_url.clone(),
         api_key: config.api_key.clone(),
@@ -230,6 +243,7 @@ pub fn config_to_entry(config: &ModelConfig) -> ModelConfigEntry {
 pub fn builtin_mock_model() -> ModelConfig {
     ModelConfig {
         name: "mock-smart".to_string(),
+        kind: ModelKind::Chat,
         provider: ModelProviderKind::Mock,
         base_url: None,
         api_key: None,
@@ -238,6 +252,22 @@ pub fn builtin_mock_model() -> ModelConfig {
         temperature: Some(0.0),
         headers: BTreeMap::new(),
         pricing: None,
+    }
+}
+
+/// Validates that `default_model`, if registered in `models`, has `kind: chat` rather than `embedding`.
+pub fn validate_default_model_is_chat(
+    default_model: Option<&str>,
+    models: &BTreeMap<String, ModelConfig>,
+) -> Option<String> {
+    let dm = default_model.map(str::trim).filter(|s| !s.is_empty())?;
+    let cfg = models.get(dm)?;
+    if cfg.kind == ModelKind::Embedding {
+        Some(format!(
+            "Workspace default model `{dm}` must have `kind: chat`, not `embedding`"
+        ))
+    } else {
+        None
     }
 }
 
@@ -308,6 +338,7 @@ pub fn load_default_model_for_workspace(
 fn entry_to_config(name: String, entry: ModelConfigEntry) -> ModelConfig {
     ModelConfig {
         name,
+        kind: entry.kind,
         provider: entry.provider,
         base_url: entry.base_url,
         api_key: entry.api_key,

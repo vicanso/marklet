@@ -2,15 +2,15 @@ use serde_json::Value as JsonValue;
 use turso::{params, Connection, Row, Value};
 
 use crate::engine::events::{
-    ApprovalRequestRecord, ApprovalStatus, RunOrigin, RunRecord, RunStatus, StepExecutionRecord,
-    ToolCallTrace,
+    ApprovalRequestRecord, ApprovalStatus, CitationRecord, RunOrigin, RunRecord, RunStatus,
+    StepExecutionRecord, ToolCallTrace,
 };
 use crate::llm::TokenUsage;
 
 use super::WorkspaceRecord;
 
 pub(super) const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, parent_trace_id, origin_json, actor_json";
-pub(super) const STEP_SELECT_COLS: &str = "id, trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, latency_ms, error, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts, parallel_group";
+pub(super) const STEP_SELECT_COLS: &str = "id, trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, latency_ms, error, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts, parallel_group, citations_json";
 pub(super) const APPROVAL_SELECT_COLS: &str = "approval_id, trace_id, session_id, workspace_id, workflow_name, step_id, tool_name, arguments_json, status, reason, decided_by, created_at, decided_at, expires_at, edited_args_json";
 
 pub(super) struct StepTokenRollup {
@@ -202,6 +202,7 @@ pub(super) fn row_to_step(row: &Row) -> Result<StepExecutionRecord, String> {
     let out_json_str = row_opt_str(row, 9)?;
     let tc_str = row_str(row, 10)?;
     let branch_str = row_opt_str(row, 11)?;
+    let citations_str = row_opt_str(row, 25)?;
     Ok(StepExecutionRecord {
         id: row_i64(row, 0)?,
         trace_id: row_str(row, 1)?,
@@ -214,6 +215,9 @@ pub(super) fn row_to_step(row: &Row) -> Result<StepExecutionRecord, String> {
         output_text: row_str(row, 8)?,
         output_json: out_json_str.and_then(|s| serde_json::from_str(&s).ok()),
         tool_calls: serde_json::from_str::<Vec<ToolCallTrace>>(&tc_str).unwrap_or_default(),
+        citations: citations_str
+            .and_then(|s| serde_json::from_str::<Vec<CitationRecord>>(&s).ok())
+            .unwrap_or_default(),
         branch_decision: branch_str.and_then(|s| serde_json::from_str(&s).ok()),
         token_usage: TokenUsage {
             prompt_tokens: row_i64(row, 12)? as u64,

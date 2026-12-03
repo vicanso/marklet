@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::llm::TokenUsage;
+use crate::registry::connections::SourceRecord;
 use crate::registry::mcp::McpServerStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +147,18 @@ fn default_attempts() -> u32 {
     1
 }
 
+fn default_citation_valid() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CitationRecord {
+    pub id: String,
+    pub source: SourceRecord,
+    #[serde(default = "default_citation_valid")]
+    pub valid: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepExecutionRecord {
     pub id: i64,
@@ -159,6 +172,8 @@ pub struct StepExecutionRecord {
     pub output_text: String,
     pub output_json: Option<Value>,
     pub tool_calls: Vec<ToolCallTrace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<CitationRecord>,
     pub branch_decision: Option<BranchDecision>,
     pub token_usage: TokenUsage,
     #[serde(default)]

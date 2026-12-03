@@ -1,6 +1,7 @@
 pub mod files;
 mod files_formats;
 pub mod http;
+pub mod knowledge;
 pub mod sql;
 pub mod sql_adhoc;
 mod sql_adhoc_ast;
@@ -36,7 +37,7 @@ pub struct ConnectionCallRecord {
     pub duration_ms: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SourceRecord {
     pub id: String,
     pub kind: String,
@@ -66,6 +67,16 @@ pub struct SourceRecord {
     pub sheet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -127,6 +138,7 @@ impl SourceScope {
 #[derive(Debug, Clone, Default)]
 pub struct RunTaskState {
     pub source_scope: SourceScope,
+    pub run_sources: Option<Arc<Mutex<Vec<SourceRecord>>>>,
     pub run_timezone: String,
     pub run_now: String,
     pub run_id: String,
@@ -215,21 +227,29 @@ pub fn emit_source_with_state(
     if record.retrieved_at.trim().is_empty() {
         record.retrieved_at = jiff::Timestamp::now().to_string();
     }
-    let id = match run_state {
+    let (id, record_root_source) = match run_state {
         Some(state) => match &state.source_scope {
-            SourceScope::Direct(counter) => {
-                format!("S{}", counter.fetch_add(1, Ordering::SeqCst))
-            }
-            SourceScope::Buffered(buf) => buf.record_placeholder(&mut record),
+            SourceScope::Direct(counter) => (
+                format!("S{}", counter.fetch_add(1, Ordering::SeqCst)),
+                true,
+            ),
+            SourceScope::Buffered(buf) => (buf.record_placeholder(&mut record), false),
         },
         None => {
             let fallback_seq = call_sources
                 .and_then(|list| list.lock().map(|g| g.len() + 1).ok())
                 .unwrap_or(1);
-            format!("S{fallback_seq}")
+            (format!("S{fallback_seq}"), false)
         }
     };
     record.id = id.clone();
+    if record_root_source
+        && let Some(state) = run_state
+        && let Some(root_list) = &state.run_sources
+        && let Ok(mut guard) = root_list.lock()
+    {
+        guard.push(record.clone());
+    }
     if let Some(list) = call_sources
         && let Ok(mut guard) = list.lock()
     {
@@ -253,7 +273,14 @@ pub fn commit_buffered_sources(buf: &BufferedSourceRecorder) -> Vec<(String, Str
     for (placeholder, mut rec) in entries {
         let new_id = match ACTIVE_RUN_STATE.try_with(|state| match &state.source_scope {
             SourceScope::Direct(counter) => {
-                format!("S{}", counter.fetch_add(1, Ordering::SeqCst))
+                let assigned = format!("S{}", counter.fetch_add(1, Ordering::SeqCst));
+                rec.id = assigned.clone();
+                if let Some(root_list) = &state.run_sources
+                    && let Ok(mut guard) = root_list.lock()
+                {
+                    guard.push(rec.clone());
+                }
+                assigned
             }
             SourceScope::Buffered(parent) => parent.record_placeholder(&mut rec),
         }) {
@@ -347,6 +374,9 @@ pub enum ConnectionToolOp {
     FilesWrite,
     SqlDescribe,
     SqlQuery,
+    KnowledgeSearch,
+    KnowledgeUpsert,
+    KnowledgeDelete,
 }
 
 #[derive(Debug, Clone)]
@@ -485,7 +515,49 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                     });
                 }
             }
-            ConnectionKind::Knowledge => {}
+            ConnectionKind::Knowledge => {
+                out.push(DerivedConnectionTool {
+                    name: format!("{}.search", conn.name),
+                    description: format!(
+                        "Search indexed knowledge documents in '{}' using hybrid BM25 + vector retrieval",
+                        conn.name
+                    ),
+                    parameters: knowledge::search_input_schema(),
+                    require_approval: false,
+                    timeout_ms,
+                    max_output_chars: 65_536,
+                    connection: conn.clone(),
+                    op: ConnectionToolOp::KnowledgeSearch,
+                });
+                if conn.access == ConnectionAccess::ReadWrite {
+                    out.push(DerivedConnectionTool {
+                        name: format!("{}.upsert", conn.name),
+                        description: format!(
+                            "Create or update a Markdown knowledge document in '{}'",
+                            conn.name
+                        ),
+                        parameters: knowledge::upsert_input_schema(),
+                        require_approval: conn.effective_require_approval_writes(),
+                        timeout_ms,
+                        max_output_chars: 16_384,
+                        connection: conn.clone(),
+                        op: ConnectionToolOp::KnowledgeUpsert,
+                    });
+                    out.push(DerivedConnectionTool {
+                        name: format!("{}.delete", conn.name),
+                        description: format!(
+                            "Delete an ingested knowledge document from '{}'",
+                            conn.name
+                        ),
+                        parameters: knowledge::delete_input_schema(),
+                        require_approval: conn.effective_require_approval_writes(),
+                        timeout_ms,
+                        max_output_chars: 16_384,
+                        connection: conn.clone(),
+                        op: ConnectionToolOp::KnowledgeDelete,
+                    });
+                }
+            }
         }
     }
     out
@@ -498,14 +570,33 @@ pub async fn test_connection(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> Result<Value, String> {
+    let empty_models = std::collections::BTreeMap::new();
+    test_connection_with_models(
+        workspace_dir,
+        http_client,
+        conn,
+        &empty_models,
+        resolver,
+        redactor,
+    )
+    .await
+}
+
+pub async fn test_connection_with_models(
+    workspace_dir: &Path,
+    http_client: &reqwest::Client,
+    conn: &ConnectionConfig,
+    models: &std::collections::BTreeMap<String, crate::config::models::ModelConfig>,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<Value, String> {
     match conn.kind {
         ConnectionKind::Http => http::test_http_connection(http_client, conn, resolver, redactor).await,
         ConnectionKind::Sql => sql::test_sql_connection(workspace_dir, conn, resolver, redactor).await,
         ConnectionKind::Files => files::test_files_connection(workspace_dir, conn, resolver, redactor),
-        ConnectionKind::Knowledge => Ok(json!({
-            "ok": true,
-            "kind": "knowledge",
-            "message": "knowledge connection configuration valid"
-        })),
+        ConnectionKind::Knowledge => {
+            knowledge::test_knowledge_connection(workspace_dir, conn, models, resolver, redactor)
+                .await
+        }
     }
 }

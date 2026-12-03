@@ -3,13 +3,15 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::config::connections::ConnectionKind;
+use crate::config::models::ModelKind;
 use crate::config::template::has_partial_syntax;
 
 use super::inference::tool_pattern_matches;
 use super::types::{
-    parse_step_timeout, DiagnosticSeverity, ParsedWorkflow, StepDefinition, StepType,
-    WorkflowDiagnostic, BRANCH_EMPTY_CASE, BRANCH_NON_EMPTY_CASE, END_TARGET_ID,
+    parse_step_timeout, CitationMode, DiagnosticSeverity, ParsedWorkflow, StepDefinition,
+    StepType, WorkflowDiagnostic, BRANCH_EMPTY_CASE, BRANCH_NON_EMPTY_CASE, END_TARGET_ID,
 };
+use super::validate_citations::step_has_available_sources;
 use super::validate_core::{
     diag, is_offline_configured_mcp_server, mcp_unavailable_diag, WorkflowValidationOptions,
 };
@@ -327,6 +329,9 @@ fn validate_step_field_matrix(
     if step.output_schema.is_some() && step.step_type != StepType::Llm {
         diags.push(disallow_diag("output_schema"));
     }
+    if step.citations.is_some() && step.step_type != StepType::Llm {
+        diags.push(disallow_diag("citations"));
+    }
     if step.form_schema.is_some() && step.step_type != StepType::Input {
         diags.push(disallow_diag("form_schema"));
     }
@@ -461,6 +466,21 @@ fn validate_step_field_matrix(
                 ));
             }
         }
+        if let Some(cfgs) = opts.model_configs {
+            if cfgs
+                .get(model_name)
+                .is_some_and(|m| m.kind == ModelKind::Embedding)
+            {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Error,
+                    "INVALID_STEP_MODEL_KIND",
+                    format!(
+                        "Workflow/step model `{model_name}` must have `kind: chat`, not `embedding`"
+                    ),
+                ));
+            }
+        }
     }
 
     if step.step_type == StepType::Llm {
@@ -576,6 +596,19 @@ fn validate_step_type_specific(
                         format!("Step `{}` has invalid `output_schema`: {err}", step.id),
                     ));
                 }
+            }
+            if step.citations == Some(CitationMode::Required)
+                && !step_has_available_sources(wf, &step.id, step_index, opts)
+            {
+                diags.push(diag(
+                    line,
+                    DiagnosticSeverity::Warning,
+                    "CITATIONS_WITHOUT_SOURCES",
+                    format!(
+                        "Step `{}` sets `citations: required` but neither declares source-producing tools nor follows a source-producing step",
+                        step.id
+                    ),
+                ));
             }
             for t in &step.tools {
                 let trimmed = t.trim();

@@ -153,9 +153,13 @@ pub async fn execute_workflow_run_with_origin(
     let mut state = crate::registry::connections::current_run_state().unwrap_or_else(|| {
         crate::registry::connections::RunTaskState {
             source_scope: crate::registry::connections::SourceScope::new_root(),
+            run_sources: Some(Arc::new(std::sync::Mutex::new(Vec::new()))),
             ..Default::default()
         }
     });
+    if state.run_sources.is_none() {
+        state.run_sources = Some(Arc::new(std::sync::Mutex::new(Vec::new())));
+    }
     if state.run_timezone.is_empty() {
         state.run_timezone = run_timezone;
     }

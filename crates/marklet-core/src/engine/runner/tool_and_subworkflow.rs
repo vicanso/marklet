@@ -51,6 +51,7 @@ pub(super) async fn execute_tool_attempt(
                     child_meta: None,
                 },
                 tool_calls: Vec::new(),
+                citations: Vec::new(),
                 token_usage: TokenUsage::default(),
             };
         }
@@ -78,6 +79,7 @@ pub(super) async fn execute_tool_attempt(
                     child_meta: None,
                 },
                 tool_calls: Vec::new(),
+                citations: Vec::new(),
                 token_usage: TokenUsage::default(),
             };
         }
@@ -151,6 +153,7 @@ pub(super) async fn execute_tool_attempt(
     AttemptResult {
         outcome,
         tool_calls,
+        citations: Vec::new(),
         token_usage: TokenUsage::default(),
     }
 }
@@ -174,6 +177,7 @@ pub(super) async fn execute_workflow_attempt(
                 child_meta: None,
             },
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             token_usage: TokenUsage::default(),
         },
         Ok((child_run, on_val, matched_case)) => {
@@ -255,6 +259,7 @@ pub(super) async fn execute_workflow_attempt(
             AttemptResult {
                 outcome,
                 tool_calls: Vec::new(),
+                citations: Vec::new(),
                 token_usage: TokenUsage::default(),
             }
         }

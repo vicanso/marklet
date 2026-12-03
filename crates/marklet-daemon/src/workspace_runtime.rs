@@ -107,6 +107,7 @@ impl DaemonState {
         let services = Arc::new(ServiceManager::new(events_tx.clone()));
 
         let (trigger_watcher_tx, trigger_watcher_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (knowledge_watcher_tx, knowledge_watcher_rx) = tokio::sync::mpsc::unbounded_channel();
         let state = Arc::new(Self {
             marklet_home: config.marklet_home.clone(),
             store,
@@ -129,6 +130,10 @@ impl DaemonState {
             trigger_watcher_tx,
             trigger_watcher_rx: std::sync::Mutex::new(Some(trigger_watcher_rx)),
             trigger_watcher_started: AtomicBool::new(false),
+            _knowledge_watcher_stop: RwLock::new(None),
+            knowledge_watcher_tx,
+            knowledge_watcher_rx: std::sync::Mutex::new(Some(knowledge_watcher_rx)),
+            knowledge_watcher_started: AtomicBool::new(false),
             _scheduler_stop: RwLock::new(None),
         });
 
@@ -142,6 +147,7 @@ impl DaemonState {
 
         state.start_file_watcher().await;
         state.start_trigger_watcher().await;
+        state.start_knowledge_watcher().await;
         if std::env::var("MARKLET_DISABLE_SCHEDULER").ok().as_deref() != Some("1") {
             state.start_scheduler().await;
         }
@@ -169,6 +175,13 @@ impl DaemonState {
         {
             let mut trig_stop = self._trigger_watcher_stop.write().await;
             if let Some(tx) = trig_stop.take() {
+                let _ = tx.send(());
+            }
+        }
+        self.knowledge_watcher_started.store(false, Ordering::SeqCst);
+        {
+            let mut kb_stop = self._knowledge_watcher_stop.write().await;
+            if let Some(tx) = kb_stop.take() {
                 let _ = tx.send(());
             }
         }
@@ -351,6 +364,10 @@ impl DaemonState {
             .attach_store(workspace_id.to_string(), self.store.clone())
             .await;
         registry
+            .attach_marklet_home(self.marklet_home.clone())
+            .await;
+        registry.attach_models(cfg.models.clone()).await;
+        registry
             .load_local_and_seed_mcp(&cfg.ws_dir, &cfg.tools_file)
             .await;
 
@@ -374,6 +391,7 @@ impl DaemonState {
             let mut guard = self.runtimes.write().await;
             guard.insert(workspace_id.to_string(), rt.clone());
         }
+        self.spawn_workspace_knowledge_indexing(workspace_id.to_string(), rt.clone());
         let _ = self.events_tx.send(RunEvent::McpStatusChanged {
             workspace_id: workspace_id.to_string(),
             servers,
@@ -465,6 +483,9 @@ impl DaemonState {
             .attach_store(workspace_id.to_string(), self.store.clone())
             .await;
         registry
+            .attach_marklet_home(self.marklet_home.clone())
+            .await;
+        registry
             .reload_with_connections(
                 &cfg.ws_dir,
                 &cfg.tools_file,
@@ -474,6 +495,7 @@ impl DaemonState {
                 &cfg.redactor,
             )
             .await;
+        registry.attach_models(cfg.models.clone()).await;
 
         let rt = Arc::new(WorkspaceRuntime {
             workspace: cfg.ws,
@@ -505,7 +527,9 @@ impl DaemonState {
             self.spawn_mcp_reconnect_if_needed(workspace_id.to_string(), rt.clone());
         }
 
+        self.spawn_workspace_knowledge_indexing(workspace_id.to_string(), rt.clone());
         self.refresh_trigger_watchers().await;
+        self.refresh_knowledge_watchers().await;
         Ok(rt)
     }
 

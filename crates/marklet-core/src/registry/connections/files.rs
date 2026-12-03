@@ -163,7 +163,10 @@ pub fn execute_files_tool(
         }
         super::ConnectionToolOp::HttpRequest
         | super::ConnectionToolOp::SqlDescribe
-        | super::ConnectionToolOp::SqlQuery => {
+        | super::ConnectionToolOp::SqlQuery
+        | super::ConnectionToolOp::KnowledgeSearch
+        | super::ConnectionToolOp::KnowledgeUpsert
+        | super::ConnectionToolOp::KnowledgeDelete => {
             ToolExecOutcome::Error("internal error: non-file op dispatched to files".to_string())
         }
     }

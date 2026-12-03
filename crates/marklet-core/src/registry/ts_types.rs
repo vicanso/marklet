@@ -73,8 +73,26 @@ interface FilesConn {
 interface KnowledgeConn {
   search(
     query: string,
-    opts?: { topK?: number },
-  ): Promise<Array<{ path: string; chunk: string; score: number; sourceId: string }>>;
+    opts?: { topK?: number; pathPrefix?: string },
+  ): Promise<{
+    hits: Array<{
+      sourceId: string;
+      docId: string;
+      path: string;
+      title: string;
+      chunkId: string;
+      score: number;
+      updatedAt: string;
+      snippet: string;
+    }>;
+  }>;
+  upsert(doc: {
+    docId: string;
+    title: string;
+    content: string;
+    sourceUrl?: string;
+  }): Promise<{ docId: string; path: string; chunksIndexed: number }>;
+  delete(docId: string): Promise<{ deleted: boolean }>;
 }
 
 interface MarkletRunInfo {

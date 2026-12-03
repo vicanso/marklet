@@ -2,6 +2,7 @@ mod inference;
 mod parser;
 mod types;
 mod validate_actors;
+mod validate_citations;
 mod validate_core;
 mod validate_graph;
 mod validate_steps;
@@ -14,10 +15,10 @@ pub use parser::parse_workflow_markdown;
 pub use types::{
     compile_trigger_glob, expand_tilde_path, parse_duration_ms, parse_kv_ttl_ms,
     parse_step_timeout, parse_token_budget, parse_workflow_timeout, ActorMappingConfig,
-    DiagnosticSeverity, InferredInputField, NormalizedTokenBudget, ParsedWorkflow, PromptSection,
-    RetryPolicy, StepDefinition, StepType, TokenBudgetStatus, TriggerConfig, TriggerGlobRegex,
-    WorkflowDiagnostic, WorkflowFrontmatter, WorkflowTokenBudgetInput, BRANCH_EMPTY_CASE,
-    BRANCH_NON_EMPTY_CASE, END_TARGET_ID,
+    CitationMode, DiagnosticSeverity, InferredInputField, NormalizedTokenBudget, ParsedWorkflow,
+    PromptSection, RetryPolicy, StepDefinition, StepType, TokenBudgetStatus, TriggerConfig,
+    TriggerGlobRegex, WorkflowDiagnostic, WorkflowFrontmatter, WorkflowTokenBudgetInput,
+    BRANCH_EMPTY_CASE, BRANCH_NON_EMPTY_CASE, END_TARGET_ID,
 };
 pub use validate_core::{
     resolve_case_map, validate_workflow, validate_workflow_with_context,

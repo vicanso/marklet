@@ -6,8 +6,9 @@ use axum::http::StatusCode;
 use axum::Json;
 use marklet_core::config::connections::ConnectionConfig;
 use marklet_core::config::workspace::WorkspaceConfigFile;
+use marklet_core::registry::connections::knowledge::KnowledgeUpsertInput;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::DaemonState;
 
@@ -169,4 +170,95 @@ pub(super) async fn save_workspace_config_route(
         .await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(payload))
+}
+
+#[derive(Deserialize)]
+pub(super) struct SearchPreviewBody {
+    query: String,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    path_prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct KnowledgeUpsertBody {
+    #[serde(alias = "docId")]
+    doc_id: String,
+    title: String,
+    content: String,
+    #[serde(default, alias = "sourceUrl")]
+    source_url: Option<String>,
+}
+
+pub(super) async fn get_knowledge_index_status_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let status = state
+        .get_knowledge_index_status(&id, &name)
+        .await
+        .map_err(|(code, msg)| api_err(code, msg))?;
+    Ok(Json(json!(status)))
+}
+
+pub(super) async fn reindex_knowledge_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let status = state
+        .reindex_knowledge_connection(&id, &name)
+        .await
+        .map_err(|(code, msg)| api_err(code, msg))?;
+    Ok(Json(json!(status)))
+}
+
+pub(super) async fn search_knowledge_preview_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name)): Path<(String, String)>,
+    Json(body): Json<SearchPreviewBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let res = state
+        .search_knowledge_preview(
+            &id,
+            &name,
+            &body.query,
+            body.top_k,
+            body.path_prefix.as_deref(),
+        )
+        .await
+        .map_err(|(code, msg)| api_err(code, msg))?;
+    Ok(Json(json!(res)))
+}
+
+pub(super) async fn upsert_knowledge_doc_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name)): Path<(String, String)>,
+    Json(body): Json<KnowledgeUpsertBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let res = state
+        .upsert_knowledge_doc(
+            &id,
+            &name,
+            KnowledgeUpsertInput {
+                doc_id: body.doc_id,
+                title: body.title,
+                content: body.content,
+                source_url: body.source_url,
+            },
+        )
+        .await
+        .map_err(|(code, msg)| api_err(code, msg))?;
+    Ok(Json(json!(res)))
+}
+
+pub(super) async fn delete_knowledge_doc_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name, doc_id)): Path<(String, String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let res = state
+        .delete_knowledge_doc(&id, &name, &doc_id)
+        .await
+        .map_err(|(code, msg)| api_err(code, msg))?;
+    Ok(Json(json!(res)))
 }

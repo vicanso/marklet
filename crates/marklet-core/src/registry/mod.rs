@@ -9,6 +9,7 @@ pub mod mcp;
 pub mod mcp_demo;
 pub mod ts;
 pub mod ts_conn;
+mod ts_conn_knowledge;
 mod ts_globals;
 mod ts_globals_js;
 mod ts_host;
@@ -36,6 +37,7 @@ use tokio::sync::RwLock;
 use crate::config::connections::{
     load_connections_yaml, ConnectionKind, ConnectionsYamlFile,
 };
+use crate::config::models::{load_models_for_workspace, ModelConfig};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::{ToolsYamlFile, TsRuntime};
 use crate::config::workspace::{load_workspace_config, WorkspaceConfig};
@@ -44,13 +46,14 @@ use self::bash::{execute_bash_tool, validate_tool_args, ToolExecOutcome};
 use self::builtins::execute_builtin_tool;
 use self::catalog::{build_registered_map, RegisteredTool, ToolHandler};
 use self::connections::{
-    current_run_state, current_step_exec_meta, test_connection, ConnectionCallRecord,
+    current_run_state, current_step_exec_meta, test_connection_with_models, ConnectionCallRecord,
     ConnectionToolOp, SourceRecord, ACTIVE_CALL_SOURCES, ACTIVE_CONNECTION_CALLS,
 };
 use self::http::execute_http_tool;
 use self::mcp::{McpPool, McpServerStatus};
 use self::ts::{execute_ts_tool_with_context, TsExecContext};
 use crate::engine::runner::current_test_sandbox;
+use crate::store::starter::default_marklet_home;
 use crate::store::turso::TursoStore;
 
 pub use self::catalog::register_connection_secrets;
@@ -96,6 +99,8 @@ pub struct ToolDetailedResult {
 pub struct ToolRegistry {
     workspace_dir: RwLock<PathBuf>,
     workspace_id: RwLock<String>,
+    marklet_home: RwLock<Option<PathBuf>>,
+    models: RwLock<BTreeMap<String, ModelConfig>>,
     tools: RwLock<BTreeMap<String, RegisteredTool>>,
     connections: RwLock<ConnectionsYamlFile>,
     workspace_config: RwLock<WorkspaceConfig>,
@@ -110,6 +115,8 @@ impl ToolRegistry {
         Self {
             workspace_dir: RwLock::new(workspace_dir),
             workspace_id: RwLock::new(String::new()),
+            marklet_home: RwLock::new(None),
+            models: RwLock::new(BTreeMap::new()),
             tools: RwLock::new(BTreeMap::new()),
             connections: RwLock::new(ConnectionsYamlFile::default()),
             workspace_config: RwLock::new(WorkspaceConfig::default()),
@@ -123,6 +130,45 @@ impl ToolRegistry {
     pub async fn attach_store(&self, workspace_id: String, store: Arc<TursoStore>) {
         *self.workspace_id.write().await = workspace_id;
         *self.store.write().await = Some(store);
+    }
+
+    pub async fn attach_marklet_home(&self, marklet_home: PathBuf) {
+        *self.marklet_home.write().await = Some(marklet_home);
+    }
+
+    pub async fn attach_models(&self, models: BTreeMap<String, ModelConfig>) {
+        *self.models.write().await = models;
+    }
+
+    async fn effective_marklet_home(&self) -> PathBuf {
+        self.marklet_home
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(default_marklet_home)
+    }
+
+    async fn effective_workspace_id(&self, ws: &Path) -> String {
+        let existing = self.workspace_id.read().await.clone();
+        if !existing.trim().is_empty() {
+            return existing;
+        }
+        use sha2::{Digest, Sha256};
+        let canon = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+        let digest = Sha256::digest(canon.to_string_lossy().as_bytes());
+        format!(
+            "ws_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+        )
+    }
+
+    async fn effective_models(&self, ws: &Path) -> BTreeMap<String, ModelConfig> {
+        let cached = self.models.read().await.clone();
+        if !cached.is_empty() {
+            return cached;
+        }
+        let home = self.effective_marklet_home().await;
+        load_models_for_workspace(&home, Some(ws)).unwrap_or_default()
     }
 
     pub fn mcp_pool(&self) -> Arc<McpPool> {
@@ -199,6 +245,10 @@ impl ToolRegistry {
             &connections.connections,
             self.mcp_pool.all_discovered_tools().await,
         );
+        let marklet_home = self.effective_marklet_home().await;
+        if let Ok(loaded_models) = load_models_for_workspace(&marklet_home, Some(workspace_dir)) {
+            *self.models.write().await = loaded_models;
+        }
         *self.connections.write().await = connections;
         *self.workspace_config.write().await = ws_cfg;
         *self.tools.write().await = next;
@@ -305,7 +355,9 @@ impl ToolRegistry {
         }
         .ok_or_else(|| format!("unknown_connection: connection '{name}' does not exist"))?;
         let ws = self.workspace_dir.read().await.clone();
-        test_connection(&ws, &self.http_client, &conn, resolver, redactor).await
+        let models = self.effective_models(&ws).await;
+        test_connection_with_models(&ws, &self.http_client, &conn, &models, resolver, redactor)
+            .await
     }
 
     pub async fn introspect_connection_by_name(
@@ -482,6 +534,25 @@ impl ToolRegistry {
                                 }
                                 out
                             }
+                            ConnectionToolOp::KnowledgeSearch
+                            | ConnectionToolOp::KnowledgeUpsert
+                            | ConnectionToolOp::KnowledgeDelete => {
+                                let marklet_home = self.effective_marklet_home().await;
+                                let ws_id = self.effective_workspace_id(&ws).await;
+                                let models = self.effective_models(&ws).await;
+                                connections::knowledge::execute_knowledge_tool(
+                                    &derived.op,
+                                    &derived.connection,
+                                    args.clone(),
+                                    &marklet_home,
+                                    &ws_id,
+                                    &ws,
+                                    &models,
+                                    resolver,
+                                    redactor,
+                                )
+                                .await
+                            }
                         },
                         ToolHandler::Builtin {
                             name: bname,
@@ -502,7 +573,9 @@ impl ToolRegistry {
                         ToolHandler::Ts(cfg) => {
                             let ws_allowed_hosts = self.sandbox_allowed_hosts.read().await.clone();
                             let ws_cfg = self.workspace_config.read().await.clone();
-                            let ws_id = self.workspace_id.read().await.clone();
+                            let ws_id = self.effective_workspace_id(&ws).await;
+                            let marklet_home = self.effective_marklet_home().await;
+                            let models = self.effective_models(&ws).await;
                             let store = self.store.read().await.clone();
                             let conn_map = self
                                 .connections
@@ -525,6 +598,8 @@ impl ToolRegistry {
                                 None,
                                 TsExecContext {
                                     workspace_id: ws_id,
+                                    marklet_home: Some(marklet_home),
+                                    models,
                                     workspace_config: ws_cfg,
                                     connections: conn_map,
                                     store,

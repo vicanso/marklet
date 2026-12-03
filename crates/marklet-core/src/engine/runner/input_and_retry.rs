@@ -11,7 +11,7 @@ use crate::llm::TokenUsage;
 use crate::testing::TestMockOutcome;
 
 use super::super::approval::HumanInputOutcome;
-use super::super::events::{RunRecord, RunStatus, ToolCallTrace};
+use super::super::events::{CitationRecord, RunRecord, RunStatus, ToolCallTrace};
 use super::budget_and_input::{
     current_test_sandbox, is_cancelled, wait_cancelled, ExecuteRunParams,
 };
@@ -245,12 +245,20 @@ pub(super) async fn execute_action_with_retry(
     ctx: &RunContext,
     model_name: Option<&str>,
     call_id_prefix: &str,
-) -> (AttemptOutcome, u32, Vec<ToolCallTrace>, TokenUsage, TokenUsage) {
+) -> (
+    AttemptOutcome,
+    u32,
+    Vec<ToolCallTrace>,
+    Vec<CitationRecord>,
+    TokenUsage,
+    TokenUsage,
+) {
     if step_def.step_type == StepType::Input {
         let outcome = execute_input_step(params, run_seed, step_def, ctx).await;
         return (
             outcome,
             1,
+            Vec::new(),
             Vec::new(),
             TokenUsage::default(),
             TokenUsage::default(),
@@ -295,6 +303,7 @@ pub(super) async fn execute_action_with_retry(
                 },
                 attempts_done.max(1),
                 all_tool_calls,
+                Vec::new(),
                 total_usage,
                 total_run_delta,
             );
@@ -378,6 +387,7 @@ pub(super) async fn execute_action_with_retry(
         }
 
         all_tool_calls.extend(res.tool_calls);
+        let attempt_citations = res.citations;
         total_usage.add(&res.token_usage);
         total_run_delta.add(&attempt_run_delta);
 
@@ -422,6 +432,7 @@ pub(super) async fn execute_action_with_retry(
                     outcome,
                     attempts_done,
                     all_tool_calls,
+                    attempt_citations,
                     total_usage,
                     total_run_delta,
                 );
@@ -432,6 +443,7 @@ pub(super) async fn execute_action_with_retry(
                         outcome,
                         attempts_done,
                         all_tool_calls,
+                        attempt_citations,
                         total_usage,
                         total_run_delta,
                     );
@@ -455,6 +467,7 @@ pub(super) async fn execute_action_with_retry(
                             },
                             attempts_done,
                             all_tool_calls,
+                            Vec::new(),
                             total_usage,
                             total_run_delta,
                         );

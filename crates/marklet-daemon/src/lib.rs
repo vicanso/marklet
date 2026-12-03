@@ -2,6 +2,7 @@ pub mod routes;
 pub mod services;
 
 mod file_watch_matcher;
+mod knowledge_ops;
 mod state_connections;
 mod state_registry;
 mod state_runs_and_services;
@@ -61,6 +62,12 @@ pub struct DaemonState {
     pub(crate) trigger_watcher_rx:
         std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>>>,
     pub(crate) trigger_watcher_started: AtomicBool,
+    pub(crate) _knowledge_watcher_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
+    pub(crate) knowledge_watcher_tx:
+        tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+    pub(crate) knowledge_watcher_rx:
+        std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>>>,
+    pub(crate) knowledge_watcher_started: AtomicBool,
     pub(crate) _scheduler_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 

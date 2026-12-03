@@ -6,9 +6,12 @@ use marklet_core::config::actors::{
     load_actors_yaml, validate_actors_diagnostics, ActorsYamlFile, ACTORS_YAML_REL_PATH,
 };
 use marklet_core::config::connections::{
-    load_connections_yaml, validate_connections_diagnostics, ConnectionsYamlFile,
+    load_connections_yaml, validate_connections_diagnostics_with_models, ConnectionKind,
+    ConnectionsYamlFile,
 };
-use marklet_core::config::models::{load_default_model_for_workspace, load_models_for_workspace};
+use marklet_core::config::models::{
+    load_default_model_for_workspace, load_models_for_workspace, validate_default_model_is_chat,
+};
 use marklet_core::config::schedules::{check_deprecated_scheduled_jobs, migrate_scheduled_jobs};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::tools::{
@@ -23,6 +26,7 @@ use marklet_core::registry::ts::{
     check_sandbox_bundle_syntax, detect_ts_host_runtime, load_ts_source,
 };
 use marklet_core::registry::ts_modules::{resolve_sandbox_bundle, TsEntry};
+use marklet_core::registry::connections::knowledge::{reindex_connection, IndexStatus};
 use marklet_core::registry::ts_types::write_marklet_env_dts;
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::starter::default_marklet_home;
@@ -99,12 +103,14 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
     let models = load_models_for_workspace(&marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
     let default_model = load_default_model_for_workspace(&marklet_home, Some(&ws_dir))
         .map_err(|e| e.to_string())?;
-    let resolver = SecretResolver::new(marklet_home, Some(&ws_dir));
+    let resolver = SecretResolver::new(marklet_home.clone(), Some(&ws_dir));
     let redactor = SecretRedactor::new();
     let registry = ToolRegistry::new(ws_dir.clone());
+    registry.attach_marklet_home(marklet_home).await;
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
+    registry.attach_models(models.clone()).await;
 
     let reg_tools = registry.registered_names().await;
     let approval_tools = registry.approval_gated_names().await;
@@ -150,7 +156,7 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
         Ok(cf) => {
             let mcp_set: std::collections::BTreeSet<String> =
                 configured_mcp.iter().cloned().collect();
-            for d in validate_connections_diagnostics(&cf, &ws_dir, &mcp_set) {
+            for d in validate_connections_diagnostics_with_models(&cf, &ws_dir, &mcp_set, Some(&models)) {
                 let tag = match d.severity {
                     DiagnosticSeverity::Error => {
                         total_errors += 1;
@@ -208,6 +214,9 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
             println!(
                 "ERR models.yaml [UNKNOWN_DEFAULT_MODEL] Workspace default model `{dm}` is not registered in models.yaml"
             );
+        } else if let Some(msg) = validate_default_model_is_chat(Some(dm), &models) {
+            total_errors += 1;
+            println!("ERR models.yaml [INVALID_DEFAULT_MODEL_KIND] {msg}");
         }
     }
     let mut warned_missing_host_rt = false;
@@ -277,6 +286,7 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
                         registered_tools: Some(&reg_tools),
                         approval_gated_tools: Some(&approval_tools),
                         registered_models: Some(&reg_models),
+                        model_configs: Some(&models),
                         default_model: default_model.as_deref(),
                         available_workflows: Some(&avail_wfs),
                         configured_mcp_servers: Some(&configured_mcp),
@@ -382,15 +392,17 @@ pub(super) async fn cmd_test(
         load_models_for_workspace(&marklet_home, Some(&ws_path)).map_err(|e| e.to_string())?;
     let default_model = load_default_model_for_workspace(&marklet_home, Some(&ws_path))
         .map_err(|e| e.to_string())?;
-    let resolver = Arc::new(SecretResolver::new(marklet_home, Some(&ws_path)));
+    let resolver = Arc::new(SecretResolver::new(marklet_home.clone(), Some(&ws_path)));
     let redactor = Arc::new(SecretRedactor::new());
     let registry = Arc::new(ToolRegistry::new(ws_path.clone()));
     registry
         .attach_store(ws_rec.id.clone(), persistent_store.clone())
         .await;
+    registry.attach_marklet_home(marklet_home).await;
     registry
         .reload(&ws_path, &tools_file, &resolver, &redactor)
         .await;
+    registry.attach_models(models.clone()).await;
 
     let summary = run_workspace_tests(RunWorkspaceTestsOptions {
         workspace: ws_rec,
@@ -581,4 +593,154 @@ pub(super) fn cmd_migrate_jobs(workspace: Option<PathBuf>) -> Result<(), String>
         );
     }
     Ok(())
+}
+
+pub(super) async fn cmd_index(
+    connection: Option<String>,
+    workspace: Option<PathBuf>,
+) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let raw_ws = resolve_cli_workspace_dir(&marklet_home, workspace, true)?;
+    if !raw_ws.exists() {
+        return Err(format!("Workspace `{}` does not exist", raw_ws.display()));
+    }
+    let ws_dir = raw_ws.canonicalize().unwrap_or(raw_ws);
+    let canon = ws_dir.to_string_lossy().to_string();
+
+    let connections_file = load_connections_yaml(&ws_dir)?;
+    let targets: Vec<_> = match connection.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(target) => {
+            let conn = connections_file
+                .connections
+                .iter()
+                .find(|c| c.name == target)
+                .ok_or_else(|| {
+                    format!("connection `{target}` not found in config/connections.yaml")
+                })?;
+            if conn.kind != ConnectionKind::Knowledge {
+                return Err(format!(
+                    "connection `{target}` is `{}` (expected `knowledge`)",
+                    conn.kind.as_str()
+                ));
+            }
+            vec![conn.clone()]
+        }
+        None => connections_file
+            .connections
+            .iter()
+            .filter(|c| c.kind == ConnectionKind::Knowledge)
+            .cloned()
+            .collect(),
+    };
+
+    if targets.is_empty() {
+        println!(
+            "No knowledge connections configured in {}.",
+            ws_dir.display()
+        );
+        return Ok(());
+    }
+
+    if let Some(daemon) = discover_healthy_daemon(&marklet_home).await {
+        let client = reqwest::Client::new();
+        let list: Vec<serde_json::Value> = client
+            .get(format!("{}/api/v1/workspaces", daemon.url))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        let ws_id = if let Some(found) = list
+            .iter()
+            .find(|w| w["path"].as_str() == Some(canon.as_str()))
+        {
+            found["id"]
+                .as_str()
+                .ok_or_else(|| "daemon returned workspace without id".to_string())?
+                .to_string()
+        } else {
+            let reg: serde_json::Value = client
+                .post(format!("{}/api/v1/workspaces", daemon.url))
+                .json(&json!({ "path": canon, "seed_if_empty": false }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?
+                .json()
+                .await
+                .map_err(|e| e.to_string())?;
+            reg["workspace"]["id"]
+                .as_str()
+                .ok_or_else(|| format!("failed to register workspace `{}` with daemon", ws_dir.display()))?
+                .to_string()
+        };
+
+        for conn in &targets {
+            let resp = client
+                .post(format!(
+                    "{}/api/v1/workspaces/{}/connections/{}/reindex",
+                    daemon.url, ws_id, conn.name
+                ))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                return Err(format!("daemon reindex failed for `{}`: {txt}", conn.name));
+            }
+            let status: IndexStatus = resp.json().await.map_err(|e| e.to_string())?;
+            print_index_summary(&conn.name, &status);
+        }
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(&marklet_home).map_err(|e| e.to_string())?;
+    let store = Arc::new(TursoStore::open(&marklet_home.join("state.db")).await?);
+    let ws_id = if let Some(existing) = store.get_workspace_by_path(&canon).await? {
+        existing.id
+    } else {
+        let rec = WorkspaceRecord {
+            id: format!("cli-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]),
+            name: ws_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("workspace")
+                .to_string(),
+            path: canon,
+            created_at: String::new(),
+        };
+        store.upsert_workspace(&rec).await?;
+        rec.id
+    };
+    let models = load_models_for_workspace(&marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
+    let resolver = SecretResolver::new(marklet_home.clone(), Some(&ws_dir));
+    let redactor = SecretRedactor::new();
+
+    for conn in &targets {
+        let status = reindex_connection(
+            &marklet_home,
+            &ws_id,
+            &ws_dir,
+            conn,
+            &models,
+            &resolver,
+            &redactor,
+        )
+        .await?;
+        print_index_summary(&conn.name, &status);
+    }
+    Ok(())
+}
+
+fn print_index_summary(conn_name: &str, status: &IndexStatus) {
+    println!(
+        "Indexed `{conn_name}`: state={}, docs={}, chunks={}, failures={}",
+        status.state,
+        status.doc_count,
+        status.chunk_count,
+        status.failures.len()
+    );
+    for failure in &status.failures {
+        eprintln!("  failure [{}]: {}", failure.path, failure.error);
+    }
 }

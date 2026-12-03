@@ -9,9 +9,10 @@ use marklet_core::config::actors::{
 use marklet_core::config::connections::{
     delete_connection_item, list_connection_yaml_files, load_connections_yaml,
     parse_connections_yaml, save_connections_main_yaml, upsert_connection_item,
-    validate_connections_diagnostics, ConnectionConfig, ConnectionKind, ConnectionsYamlFile,
-    CONNECTIONS_YAML_REL_PATH,
+    validate_connections_diagnostics_with_models, ConnectionConfig, ConnectionKind,
+    ConnectionsYamlFile, CONNECTIONS_YAML_REL_PATH,
 };
+use marklet_core::config::models::ModelConfig;
 use marklet_core::config::workflow::DiagnosticSeverity;
 use marklet_core::config::workspace::{
     load_workspace_config_file, resolve_workspace_config, save_workspace_config_file,
@@ -36,7 +37,12 @@ impl DaemonState {
         let ws_path = Path::new(&rt.workspace.path);
         let merged = load_connections_yaml(ws_path).unwrap_or_else(|_| rt.connections_file.clone());
         let mcp_names = Self::mcp_server_name_set(rt);
-        let diags = validate_connections_diagnostics(&merged, ws_path, &mcp_names);
+        let diags = validate_connections_diagnostics_with_models(
+            &merged,
+            ws_path,
+            &mcp_names,
+            Some(&rt.models),
+        );
         let raw_yaml = std::fs::read_to_string(ws_path.join(CONNECTIONS_YAML_REL_PATH))
             .unwrap_or_default();
         let files: Vec<String> = list_connection_yaml_files(ws_path)
@@ -64,8 +70,10 @@ impl DaemonState {
         ws_dir: &Path,
         merged: &ConnectionsYamlFile,
         mcp_names: &BTreeSet<String>,
+        models: &BTreeMap<String, ModelConfig>,
     ) -> Result<(), String> {
-        let diags = validate_connections_diagnostics(merged, ws_dir, mcp_names);
+        let diags =
+            validate_connections_diagnostics_with_models(merged, ws_dir, mcp_names, Some(models));
         if let Some(err) = diags
             .into_iter()
             .find(|d| d.severity == DiagnosticSeverity::Error)
@@ -106,7 +114,12 @@ impl DaemonState {
                 combined.connections.push(c);
             }
         }
-        Self::check_merged_connections(ws_dir, &combined, &Self::mcp_server_name_set(&rt))?;
+        Self::check_merged_connections(
+            ws_dir,
+            &combined,
+            &Self::mcp_server_name_set(&rt),
+            &rt.models,
+        )?;
         save_connections_main_yaml(ws_dir, &connections)?;
         let next_rt = self.reload_workspace(workspace_id).await?;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
@@ -140,6 +153,7 @@ impl DaemonState {
                 connections: candidate,
             },
             &Self::mcp_server_name_set(&rt),
+            &rt.models,
         )?;
         if let Some(orig) = original_name.map(str::trim).filter(|s| !s.is_empty())
             && orig != conn.name

@@ -76,7 +76,8 @@ CREATE TABLE IF NOT EXISTS run_steps (
     error TEXT,
     started_at TEXT NOT NULL,
     finished_at TEXT,
-    parallel_group TEXT
+    parallel_group TEXT,
+    citations_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_steps_trace ON run_steps(trace_id, step_index);
 
@@ -250,6 +251,7 @@ impl TursoStore {
         ensure_column(&conn, "run_steps", "reasoning_text", "TEXT").await?;
         ensure_column(&conn, "run_steps", "attempts", "INTEGER NOT NULL DEFAULT 1").await?;
         ensure_column(&conn, "run_steps", "parallel_group", "TEXT").await?;
+        ensure_column(&conn, "run_steps", "citations_json", "TEXT").await?;
         ensure_column(&conn, "approvals", "edited_args_json", "TEXT").await?;
 
         Ok(Self {

@@ -111,6 +111,7 @@ impl DaemonState {
                                 registered_tools: Some(&reg_tools),
                                 approval_gated_tools: Some(&approval_tools),
                                 registered_models: Some(&reg_models),
+                                model_configs: Some(&rt.models),
                                 default_model: rt.default_model.as_deref(),
                                 available_workflows: Some(&avail_wfs),
                                 configured_mcp_servers: Some(&configured_mcp),

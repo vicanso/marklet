@@ -7,6 +7,7 @@ use rquickjs::{Ctx, Function, Result as QjsResult};
 use serde_json::{json, Map, Value};
 
 use crate::config::connections::{ConnectionConfig, ConnectionKind};
+use crate::config::models::ModelConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::workflow::parse_kv_ttl_ms;
 use crate::store::turso::tool_kv::{serialize_kv_value, validate_kv_key};
@@ -20,6 +21,7 @@ use super::connections::{
     emit_connection_call_with_handle, emit_source_with_state, ConnectionCallRecord, RunTaskState,
     SourceRecord,
 };
+use super::ts_conn_knowledge::handle_knowledge_conn_call;
 
 #[derive(Clone)]
 pub struct SandboxBridgeDeps {
@@ -28,6 +30,8 @@ pub struct SandboxBridgeDeps {
     pub connections: BTreeMap<String, ConnectionConfig>,
     pub workspace_dir: PathBuf,
     pub workspace_id: String,
+    pub marklet_home: PathBuf,
+    pub models: BTreeMap<String, ModelConfig>,
     pub http_client: reqwest::Client,
     pub resolver: SecretResolver,
     pub redactor: SecretRedactor,
@@ -301,9 +305,15 @@ fn handle_conn_call(
             );
             ok_json(json!({ "bytesWritten": bytes_written }))
         }
-        (ConnectionKind::Knowledge, "search") => err_json(
-            "knowledge_not_implemented: knowledge connection search is planned for a later phase",
-        ),
+        (ConnectionKind::Knowledge, method) => {
+            if let Some(out) = handle_knowledge_conn_call(deps, conn, method, &req, t0) {
+                return out;
+            }
+            err_json(&format!(
+                "connection_kind_mismatch: operation `{op}` is not supported on connection `{name}` (kind `{}`)",
+                conn.kind.as_str()
+            ))
+        }
         _ => err_json(&format!(
             "connection_kind_mismatch: operation `{op}` is not supported on connection `{name}` (kind `{}`)",
             conn.kind.as_str()

@@ -64,6 +64,10 @@ pub fn append_step_trace(
                     cloned.path = cloned.path.map(|p| redactor.redact_str(&p));
                     cloned.sheet = cloned.sheet.map(|sh| redactor.redact_str(&sh));
                     cloned.title = cloned.title.map(|t| redactor.redact_str(&t));
+                    cloned.doc_id = cloned.doc_id.map(|d| redactor.redact_str(&d));
+                    cloned.chunk_id = cloned.chunk_id.map(|c| redactor.redact_str(&c));
+                    cloned.snippet = cloned.snippet.map(|sn| redactor.redact_str(&sn));
+                    cloned.updated_at = cloned.updated_at.map(|u| redactor.redact_str(&u));
                     cloned
                 })
                 .collect(),
@@ -127,6 +131,7 @@ mod tests {
             input_summary: "ok".to_string(),
             output_text: "ok".to_string(),
             output_json: None,
+            citations: Vec::new(),
             tool_calls: vec![ToolCallTrace {
                 call_id: "c1".to_string(),
                 tool_name: "db_q".to_string(),
@@ -154,6 +159,7 @@ mod tests {
                     path: Some("dir/super-secret-val.csv".to_string()),
                     sheet: Some("sheet-super-secret-val".to_string()),
                     title: Some("Title super-secret-val".to_string()),
+                    ..Default::default()
                 }],
                 ..Default::default()
             }],

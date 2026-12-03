@@ -18,6 +18,7 @@ use super::budget_and_input::{
     classify_retrieval_empty, current_test_sandbox, is_test_isolation_error,
     validate_tool_output_against_schema, ExecuteRunParams,
 };
+use super::citations::verify_step_citations;
 use super::control_and_state::{AttemptOutcome, AttemptResult};
 use super::orchestrator::execute_workflow_run;
 use super::tool_and_subworkflow::load_workspace_workflow;
@@ -48,6 +49,7 @@ pub(super) fn build_mocked_llm_attempt_result(
                 child_meta: None,
             },
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             token_usage: TokenUsage::default(),
         },
         TestMockOutcome::Output(val) => {
@@ -73,6 +75,7 @@ pub(super) fn build_mocked_llm_attempt_result(
                                 child_meta: None,
                             },
                             tool_calls: Vec::new(),
+                            citations: Vec::new(),
                             token_usage: TokenUsage::default(),
                         };
                     }
@@ -92,6 +95,7 @@ pub(super) fn build_mocked_llm_attempt_result(
                                     child_meta: None,
                                 },
                                 tool_calls: Vec::new(),
+                                citations: Vec::new(),
                                 token_usage: TokenUsage::default(),
                             };
                         }
@@ -116,6 +120,7 @@ pub(super) fn build_mocked_llm_attempt_result(
                                         child_meta: None,
                                     },
                                     tool_calls: Vec::new(),
+                                    citations: Vec::new(),
                                     token_usage: TokenUsage::default(),
                                 };
                             }
@@ -126,17 +131,41 @@ pub(super) fn build_mocked_llm_attempt_result(
             } else {
                 serde_json::from_str::<Value>(&text).ok()
             };
+            let outcome_and_citations = match verify_step_citations(
+                step_def,
+                &text,
+                parsed_json.as_ref(),
+                &[],
+            ) {
+                Ok(cits) => (
+                    AttemptOutcome::Completed {
+                        output_text: text,
+                        output_json: parsed_json,
+                        ctx_parsed: None,
+                        input_summary: Some(input_summary),
+                        branch_decision: None,
+                        reasoning_text: None,
+                        child_meta: None,
+                    },
+                    cits,
+                ),
+                Err((err_msg, cits)) => (
+                    AttemptOutcome::RetryableFailure {
+                        error: err_msg,
+                        input_summary: Some(input_summary),
+                        output_text: text,
+                        output_json: parsed_json,
+                        branch_decision: None,
+                        reasoning_text: None,
+                        child_meta: None,
+                    },
+                    cits,
+                ),
+            };
             AttemptResult {
-                outcome: AttemptOutcome::Completed {
-                    output_text: text,
-                    output_json: parsed_json,
-                    ctx_parsed: None,
-                    input_summary: Some(input_summary),
-                    branch_decision: None,
-                    reasoning_text: None,
-                    child_meta: None,
-                },
+                outcome: outcome_and_citations.0,
                 tool_calls: Vec::new(),
+                citations: outcome_and_citations.1,
                 token_usage: TokenUsage::default(),
             }
         }

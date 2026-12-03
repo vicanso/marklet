@@ -56,7 +56,14 @@ pub(super) fn build_sandbox_bootstrap(
     if (info.kind === "knowledge") {{
       return Object.freeze({{
         async search(query, opts) {{
-          return unwrapBridge(global.__marklet_conn_call(name, "search", JSON.stringify({{ query: String(query ?? ""), ...(opts || {{}}) }})));
+          const o = opts && typeof opts === "object" ? opts : {{}};
+          return unwrapBridge(global.__marklet_conn_call(name, "search", JSON.stringify({{ query: String(query ?? ""), topK: o.topK ?? null, pathPrefix: o.pathPrefix ?? null }})));
+        }},
+        async upsert(doc) {{
+          return unwrapBridge(global.__marklet_conn_call(name, "upsert", JSON.stringify(doc ?? {{}})));
+        }},
+        async delete(docId) {{
+          return unwrapBridge(global.__marklet_conn_call(name, "delete", JSON.stringify({{ docId: String(docId ?? "") }})));
         }},
       }});
     }}

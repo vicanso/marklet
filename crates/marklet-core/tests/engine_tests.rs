@@ -829,6 +829,7 @@ fn openai_responses_models_yaml_roundtrip_and_build_provider() {
     let entry = &reparsed.models["gateway-llm"];
     let cfg = ModelConfig {
         name: "gateway-llm".to_string(),
+        kind: Default::default(),
         provider: entry.provider,
         base_url: entry.base_url.clone(),
         api_key: entry.api_key.clone(),

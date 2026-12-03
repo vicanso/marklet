@@ -14,10 +14,11 @@ use genai::{Client, Headers, ModelIden, ServiceTarget};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::config::models::{ModelConfig, ModelProviderKind};
+use crate::config::models::{ModelConfig, ModelKind, ModelProviderKind};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::registry::UnifiedToolInfo;
 
+use super::embeddings::{embed_gemini_genai, embed_openai_http};
 use super::{
     FunctionCallSpec, LlmCompletionRequest, LlmCompletionResponse, LlmError, LlmProvider,
     ResponseFormatChoice, TokenUsage, ToolCallRequest,
@@ -26,6 +27,7 @@ use super::{
 pub struct GenAiProvider {
     client: Client,
     http_client: reqwest::Client,
+    model_kind: ModelKind,
     provider_kind: ModelProviderKind,
     adapter_kind: AdapterKind,
     endpoint_url: String,
@@ -95,6 +97,7 @@ impl GenAiProvider {
         Ok(Self {
             client,
             http_client,
+            model_kind: model.kind,
             provider_kind: model.provider,
             adapter_kind,
             endpoint_url,
@@ -274,6 +277,28 @@ impl GenAiProvider {
 #[async_trait]
 impl LlmProvider for GenAiProvider {
     async fn test_connection(&self) -> Result<String, LlmError> {
+        if self.model_kind == ModelKind::Embedding {
+            if self.provider_kind == ModelProviderKind::Gemini
+                && self.api_key.trim().is_empty()
+                && self.headers.is_empty()
+            {
+                return Err(LlmError::Config(format!(
+                    "API key is required for Gemini model `{}`",
+                    self.model_id
+                )));
+            }
+            let vecs = self.embed(&["ping".to_string()]).await?;
+            let dim = vecs.first().map_or(0, Vec::len);
+            return Ok(format!(
+                "Connected embedding endpoint {} ({}, dim={dim})",
+                match self.provider_kind {
+                    ModelProviderKind::Gemini => "Gemini",
+                    _ => self.endpoint_url.trim_end_matches('/'),
+                },
+                self.model_id
+            ));
+        }
+
         if matches!(
             self.provider_kind,
             ModelProviderKind::OpenAiCompatible | ModelProviderKind::OpenAiResponses
@@ -368,6 +393,40 @@ impl LlmProvider for GenAiProvider {
                     .await
             }
             Err(err) => Err(err),
+        }
+    }
+
+    async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
+        match self.provider_kind {
+            ModelProviderKind::OpenAiCompatible
+            | ModelProviderKind::OpenAiResponses
+            | ModelProviderKind::Mock => {
+                embed_openai_http(
+                    &self.http_client,
+                    &self.endpoint_url,
+                    &self.api_key,
+                    &self.model_id,
+                    &self.headers,
+                    &self.redactor,
+                    inputs,
+                )
+                .await
+            }
+            ModelProviderKind::Gemini => {
+                embed_gemini_genai(
+                    &self.client,
+                    &self.endpoint_url,
+                    &self.api_key,
+                    &self.model_id,
+                    &self.headers,
+                    &self.redactor,
+                    inputs,
+                )
+                .await
+            }
+            ModelProviderKind::Anthropic => Err(LlmError::Config(
+                "Anthropic provider does not support embeddings".to_string(),
+            )),
         }
     }
 }
@@ -670,7 +729,7 @@ fn should_retry_compatible(err: &LlmError) -> bool {
     }
 }
 
-fn map_genai_error(err: genai::Error, redactor: &SecretRedactor) -> LlmError {
+pub(super) fn map_genai_error(err: genai::Error, redactor: &SecretRedactor) -> LlmError {
     match &err {
         genai::Error::WebModelCall { webc_error, .. }
         | genai::Error::WebAdapterCall { webc_error, .. } => {

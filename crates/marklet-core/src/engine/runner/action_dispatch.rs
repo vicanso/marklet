@@ -11,7 +11,7 @@ use crate::config::template::{RunContext, StepOutputValue};
 use crate::config::workflow::{StepDefinition, StepType};
 use crate::llm::TokenUsage;
 
-use super::super::events::{BranchDecision, RunRecord, RunStatus, ToolCallTrace};
+use super::super::events::{BranchDecision, CitationRecord, RunRecord, RunStatus, ToolCallTrace};
 use super::budget_and_input::{is_cancelled, ExecuteRunParams};
 use super::control_and_state::{
     eval_optional_checkpoint, eval_set_state_entries, resolve_foreach_items, step_type_label,
@@ -34,6 +34,7 @@ pub(super) struct ActionStepOutcome {
     pub(super) reasoning_text: Option<String>,
     pub(super) child_meta: Option<(String, String)>,
     pub(super) tool_calls: Vec<ToolCallTrace>,
+    pub(super) citations: Vec<CitationRecord>,
     pub(super) token_usage: TokenUsage,
     pub(super) run_token_delta: TokenUsage,
     pub(super) attempts: u32,
@@ -135,7 +136,7 @@ async fn execute_foreach_item(
 
     let item_timer = Instant::now();
     let call_id = format!("step_{step_idx}_{item_idx}");
-    let (outcome, item_attempts, calls, usage, run_delta) = execute_action_with_retry(
+    let (outcome, item_attempts, calls, _citations, usage, run_delta) = execute_action_with_retry(
         params,
         run_seed,
         step_def,
@@ -284,6 +285,7 @@ pub(super) async fn execute_action_step_core(
     let mut reasoning_text: Option<String> = None;
     let mut child_meta: Option<(String, String)> = None;
     let mut tool_calls: Vec<ToolCallTrace> = Vec::new();
+    let mut citations: Vec<CitationRecord> = Vec::new();
     let mut token_usage = TokenUsage::default();
     let mut run_token_delta = TokenUsage::default();
     let mut attempts = 1u32;
@@ -557,7 +559,7 @@ pub(super) async fn execute_action_step_core(
             }
             Ok(ck) => {
                 let call_id = format!("step_{step_idx}");
-                let (outcome, attempts_used, calls, usage, run_delta) = execute_action_with_retry(
+                let (outcome, attempts_used, calls, step_citations, usage, run_delta) = execute_action_with_retry(
                     params,
                     run_seed,
                     step_def,
@@ -568,6 +570,7 @@ pub(super) async fn execute_action_step_core(
                 .await;
                 attempts = attempts_used;
                 tool_calls = calls;
+                citations = step_citations;
                 token_usage.add(&usage);
                 run_token_delta.add(&run_delta);
 
@@ -709,6 +712,7 @@ pub(super) async fn execute_action_step_core(
         reasoning_text,
         child_meta,
         tool_calls,
+        citations,
         token_usage,
         run_token_delta,
         attempts,

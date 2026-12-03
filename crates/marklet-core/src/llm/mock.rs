@@ -3,8 +3,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::config::models::ModelConfig;
+use crate::config::models::{ModelConfig, ModelKind};
 
+use super::embeddings::deterministic_hash_embedding;
 use super::{
     FunctionCallSpec, LlmCompletionRequest, LlmCompletionResponse, LlmError, LlmProvider,
     TokenUsage, ToolCallRequest,
@@ -23,7 +24,20 @@ impl MockSmartProvider {
 #[async_trait]
 impl LlmProvider for MockSmartProvider {
     async fn test_connection(&self) -> Result<String, LlmError> {
+        if self.model.kind == ModelKind::Embedding {
+            return Ok(
+                "Built-in deterministic mock embedding provider ready (zero API key required)"
+                    .to_string(),
+            );
+        }
         Ok("Built-in deterministic mock provider ready (zero API key required)".to_string())
+    }
+
+    async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
+        Ok(inputs
+            .iter()
+            .map(|text| deterministic_hash_embedding(text))
+            .collect())
     }
 
     async fn complete(

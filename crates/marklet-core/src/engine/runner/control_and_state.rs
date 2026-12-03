@@ -15,7 +15,8 @@ use crate::registry::bash::truncate_chars;
 use crate::store::trace_jsonl::append_step_trace;
 
 use super::super::events::{
-    BranchDecision, RunEvent, RunRecord, RunStatus, StepExecutionRecord, ToolCallTrace,
+    BranchDecision, CitationRecord, RunEvent, RunRecord, RunStatus, StepExecutionRecord,
+    ToolCallTrace,
 };
 use super::action_dispatch::ActionStepOutcome;
 use super::budget_and_input::{current_test_sandbox, ExecuteRunParams};
@@ -63,6 +64,7 @@ pub(super) enum AttemptOutcome {
 pub(super) struct AttemptResult {
     pub(super) outcome: AttemptOutcome,
     pub(super) tool_calls: Vec<ToolCallTrace>,
+    pub(super) citations: Vec<CitationRecord>,
     pub(super) token_usage: TokenUsage,
 }
 
@@ -73,6 +75,7 @@ pub(super) fn build_step_meta(
     duration_ms: u64,
     child_meta: Option<&(String, String)>,
     tool_calls: &[ToolCallTrace],
+    citations: &[CitationRecord],
 ) -> Value {
     let sources: Vec<crate::registry::connections::SourceRecord> = tool_calls
         .iter()
@@ -83,6 +86,7 @@ pub(super) fn build_step_meta(
         "attempts": attempts,
         "duration_ms": duration_ms,
         "sources": sources,
+        "citations": citations,
     });
     if matches!(step_type, "tool" | "llm") {
         let flags: Vec<bool> = tool_calls
@@ -274,6 +278,7 @@ pub(super) fn build_initial_step_record(
         output_text: String::new(),
         output_json: None,
         tool_calls: Vec::new(),
+        citations: Vec::new(),
         branch_decision: None,
         token_usage: TokenUsage::default(),
         reasoning_text: None,
@@ -308,6 +313,7 @@ pub(super) async fn record_and_publish_step_finish(
             step_record.latency_ms,
             child_meta,
             &step_record.tool_calls,
+            &step_record.citations,
         ),
     );
 
@@ -452,6 +458,7 @@ pub(super) fn apply_action_outcome_to_record(
     step_record.output_text = out.output_text.clone();
     step_record.output_json = out.output_json.clone();
     step_record.tool_calls = out.tool_calls;
+    step_record.citations = out.citations;
     step_record.branch_decision = out.branch_decision;
     step_record.token_usage = out.token_usage;
     step_record.reasoning_text = out.reasoning_text;
@@ -618,6 +625,7 @@ mod tests {
             5,
             None,
             &[empty_call.clone(), non_retrieval_call.clone(), empty_call.clone()],
+            &[],
         );
         assert_eq!(meta_all_empty.get("empty"), Some(&serde_json::Value::Bool(true)));
 
@@ -629,6 +637,7 @@ mod tests {
             5,
             None,
             &[empty_call, non_empty_call],
+            &[],
         );
         assert_eq!(meta_mixed.get("empty"), Some(&serde_json::Value::Bool(false)));
 
@@ -640,11 +649,12 @@ mod tests {
             5,
             None,
             &[non_retrieval_call.clone()],
+            &[],
         );
         assert!(meta_none.get("empty").is_none());
 
         // Non-retrieval step types omit empty even if calls exist
-        let meta_wf = build_step_meta("workflow", RunStatus::Completed, 1, 5, None, &[]);
+        let meta_wf = build_step_meta("workflow", RunStatus::Completed, 1, 5, None, &[], &[]);
         assert!(meta_wf.get("empty").is_none());
     }
 }

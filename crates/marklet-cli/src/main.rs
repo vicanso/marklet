@@ -8,8 +8,8 @@ use marklet_core::registry::mcp::run_demo_mcp_stdio_server;
 use marklet_daemon::default_daemon_port;
 
 use commands::{
-    cmd_approve, cmd_check, cmd_human_input, cmd_migrate_jobs, cmd_serve, cmd_sessions, cmd_test,
-    cmd_trace, cmd_types,
+    cmd_approve, cmd_check, cmd_human_input, cmd_index, cmd_migrate_jobs, cmd_serve,
+    cmd_sessions, cmd_test, cmd_trace, cmd_types,
 };
 use run_cmd::cmd_run;
 
@@ -100,6 +100,13 @@ enum Commands {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
+    /// Build or refresh Knowledge Base indexes for a workspace
+    Index {
+        #[arg(long)]
+        connection: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     /// Run the built-in CRM & Ops stdio MCP demo server
     McpDemo,
 }
@@ -143,6 +150,10 @@ async fn main() {
         } => cmd_approve(&approval_id, !reject, reason, args).await,
         Commands::Input { request_id, json } => cmd_human_input(&request_id, &json).await,
         Commands::MigrateJobs { workspace } => cmd_migrate_jobs(workspace),
+        Commands::Index {
+            connection,
+            workspace,
+        } => cmd_index(connection, workspace).await,
         Commands::McpDemo => run_demo_mcp_stdio_server().await,
     };
 

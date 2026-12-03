@@ -1,5 +1,6 @@
 mod action_dispatch;
 mod budget_and_input;
+mod citations;
 mod control_and_state;
 mod input_and_retry;
 mod llm_exec;

@@ -419,3 +419,123 @@ steps:
     let stdout = String::from_utf8_lossy(&bad_chk.stdout);
     assert!(stdout.contains("ADHOC_SQL_REQUIRES_ALLOWED_ACTORS"), "{stdout}");
 }
+
+#[test]
+fn phase7a_cli_index_and_model_kind_check() {
+    let home = TempDirGuard::new("marklet_p7_home");
+    let ws = TempDirGuard::new("marklet_p7_ws");
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::create_dir_all(ws.path().join("docs")).unwrap();
+    std::fs::create_dir_all(ws.path().join("workflows")).unwrap();
+
+    std::fs::write(
+        ws.path().join("docs/guide.md"),
+        "---\ntitle: Deployment Guide\n---\n\nDeploy daemon safely using systemd.\n",
+    )
+    .unwrap();
+    std::fs::write(ws.path().join("docs/bad.pdf"), b"%PDF-1.4\nbroken").unwrap();
+    std::fs::write(
+        ws.path().join("config/connections.yaml"),
+        r#"
+connections:
+  - name: docs
+    kind: knowledge
+    sources:
+      - path: ./docs
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("config/models.yaml"),
+        r#"
+default: chat_m
+models:
+  chat_m:
+    provider: mock
+    model_id: mock-smart
+  embedder:
+    kind: embedding
+    provider: mock
+    model_id: mock-embed
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("workflows/qa.md"),
+        r#"---
+name: qa
+steps:
+  - id: find
+    type: tool
+    tool: docs.search
+    args:
+      query: "systemd"
+  - id: ans
+    type: llm
+    citations: required
+    terminal: true
+---
+## ans
+Use {{steps.find.output}}
+"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_marklet");
+
+    // 1. `marklet check` passes cleanly for valid KB + citations workflow
+    let ok_chk = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        ok_chk.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok_chk.stdout),
+        String::from_utf8_lossy(&ok_chk.stderr)
+    );
+
+    // 2. `marklet index --connection docs --workspace <ws>` builds index offline and logs bad.pdf
+    let idx_out = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["index", "--connection", "docs", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        idx_out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&idx_out.stdout),
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+    let idx_stdout = String::from_utf8_lossy(&idx_out.stdout);
+    let idx_stderr = String::from_utf8_lossy(&idx_out.stderr);
+    assert!(idx_stdout.contains("Indexed `docs`: state=idle, docs=1"), "{idx_stdout}");
+    assert!(idx_stderr.contains("bad.pdf"), "{idx_stderr}");
+    assert!(home.path().join("indexes").exists());
+
+    // 3. `models.yaml` default pointing to embedding -> INVALID_DEFAULT_MODEL_KIND
+    std::fs::write(
+        ws.path().join("config/models.yaml"),
+        r#"
+default: embedder
+models:
+  embedder:
+    kind: embedding
+    provider: mock
+    model_id: mock-embed
+"#,
+    )
+    .unwrap();
+    let bad_chk = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(!bad_chk.status.success());
+    let bad_stdout = String::from_utf8_lossy(&bad_chk.stdout);
+    assert!(bad_stdout.contains("INVALID_DEFAULT_MODEL_KIND"), "{bad_stdout}");
+}

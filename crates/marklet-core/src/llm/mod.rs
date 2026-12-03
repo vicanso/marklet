@@ -1,3 +1,4 @@
+mod embeddings;
 pub mod genai_adapter;
 pub mod mock;
 
@@ -6,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::config::models::{ModelConfig, ModelProviderKind, StructuredOutputMode};
+use crate::config::models::{ModelConfig, ModelKind, ModelProviderKind, StructuredOutputMode};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::registry::UnifiedToolInfo;
 
@@ -135,6 +136,8 @@ pub trait LlmProvider: Send + Sync {
         &self,
         req: LlmCompletionRequest,
     ) -> Result<LlmCompletionResponse, LlmError>;
+
+    async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, LlmError>;
 }
 
 pub fn build_provider(
@@ -142,6 +145,19 @@ pub fn build_provider(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> Result<Box<dyn LlmProvider>, LlmError> {
+    if model.kind == ModelKind::Embedding {
+        return match model.provider {
+            ModelProviderKind::Mock => Ok(Box::new(mock::MockSmartProvider::new(model.clone()))),
+            ModelProviderKind::OpenAiCompatible
+            | ModelProviderKind::OpenAiResponses
+            | ModelProviderKind::Anthropic
+            | ModelProviderKind::Gemini => Ok(Box::new(genai_adapter::GenAiProvider::new(
+                model.clone(),
+                resolver,
+                redactor,
+            )?)),
+        };
+    }
     match model.provider {
         ModelProviderKind::Mock => Ok(Box::new(mock::MockSmartProvider::new(model.clone()))),
         ModelProviderKind::OpenAiCompatible
