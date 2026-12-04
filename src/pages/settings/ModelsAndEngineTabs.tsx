@@ -13,8 +13,11 @@ import {
   getDefaultModel,
   getModels,
   getModelsYamlDraft,
+  getSandboxAllowedHosts,
   getSecrets,
+  refreshTools,
   saveModelsYaml,
+  saveSandboxAllowedHosts,
   setDefaultModel,
   setModelsYamlDraft,
   testModelConnectivity,
@@ -35,6 +38,7 @@ import {
   SettingsGroup,
   SettingsItem,
 } from "../../ui";
+import { SandboxNetworkCard } from "../tools/SandboxNetworkCard";
 
 export function ModelsSettingsTab(props: {
   onNewModel: () => void;
@@ -313,6 +317,25 @@ export function ModelsSettingsTab(props: {
 }
 
 export function EngineSettingsTab() {
+  const savingSandboxHosts = signal(false);
+  void refreshTools().catch(() => {});
+
+  const handleSaveSandboxHosts = async (hosts: string[]) => {
+    if (savingSandboxHosts()) return;
+    savingSandboxHosts.set(true);
+    try {
+      await saveSandboxAllowedHosts(hosts);
+    } catch (err) {
+      pushToast({
+        title: L("Invalid sandbox host pattern", "沙箱域名规则无效"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      savingSandboxHosts.set(false);
+    }
+  };
+
   const isInProcess = () =>
     getDaemonMode() === "in_process" || !getDaemonUrl().startsWith("http");
 
@@ -413,6 +436,13 @@ export function EngineSettingsTab() {
           </SettingsItem>
         </>
       </SettingsGroup>
+
+      <SandboxNetworkCard
+        testID="settings-engine-network-card"
+        allowedHosts={getSandboxAllowedHosts()}
+        saving={savingSandboxHosts()}
+        onSave={(hosts) => void handleSaveSandboxHosts(hosts)}
+      />
 
       <SettingsGroup
         title={L("CLI & HTTP examples", "CLI 与 HTTP 调用示例")}

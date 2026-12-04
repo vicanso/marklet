@@ -13,17 +13,17 @@ export function stepTypeLabel(
 ): string {
   switch (type) {
     case "llm":
-      return L("LLM", "模型推理");
+      return L("LLM Step", "AI 处理");
     case "tool":
-      return L("Tool", "工具调用");
+      return L("Tool Step", "调用工具");
     case "branch":
       return L("Branch", "条件分支");
     case "workflow":
-      return L("Sub-workflow", "子工作流");
+      return L("Workflow Step", "调用工作流");
     case "input":
-      return L("Human Input", "人工输入");
+      return L("Human Input Step", "人工输入");
     case "end":
-      return L("End (0 tok)", "静态结束");
+      return L("End", "结束运行");
   }
 }
 
@@ -123,6 +123,7 @@ export function budgetBadgeVariant(status: TokenBudgetStatus): "danger" | "warn"
 export function formatBudgetBadgeLabel(status: TokenBudgetStatus): string {
   const used = formatTokenCount(status.used_tokens);
   const hasMax = typeof status.max_tokens === "number" && status.max_tokens > 0;
+  const prefix = status.inherited && !status.exceeded ? L("Default · ", "默认 · ") : "";
   if (status.exceeded) {
     if (hasMax) {
       const cap = formatTokenCount(status.max_tokens!);
@@ -133,12 +134,12 @@ export function formatBudgetBadgeLabel(status: TokenBudgetStatus): string {
   if (hasMax) {
     const cap = formatTokenCount(status.max_tokens!);
     const pct = budgetUtilizationPct(status);
-    return pct !== null ? `${used}/${cap} (${pct}%)` : `${used}/${cap}`;
+    return pct !== null ? `${prefix}${used}/${cap} (${pct}%)` : `${prefix}${used}/${cap}`;
   }
   if (typeof status.max_run_tokens === "number" && status.max_run_tokens > 0) {
-    return `${formatTokenCount(status.max_run_tokens)}/${L("run", "次")}`;
+    return `${prefix}${formatTokenCount(status.max_run_tokens)}/${L("run", "次")}`;
   }
-  return `${used} / ${status.window}`;
+  return `${prefix}${used} / ${status.window}`;
 }
 
 /** Relative hint for when a rolling token budget window frees up. */

@@ -11,7 +11,8 @@ use crate::engine::events::{RunRecord, StepExecutionRecord};
 
 use super::evals_and_feedback::{row_to_feedback, FeedbackRecord};
 use super::rows::{
-    preview_input, query_all, row_str, row_to_run, row_to_step, RUN_SELECT_COLS, STEP_SELECT_COLS,
+    collect_descendant_trace_ids, preview_input, query_all, row_str, row_to_run, row_to_step,
+    RUN_SELECT_COLS, STEP_SELECT_COLS,
 };
 use super::sqlite_shim::params;
 use super::TursoStore;
@@ -141,9 +142,15 @@ impl TursoStore {
         );
         let all_runs = query_all(&conn, &run_sql, params![workspace_id], row_to_run).await?;
 
+        let excluded_ids = collect_descendant_trace_ids(&all_runs, |r| {
+            r.origin.is_isolated()
+                || r.origin.kind == "test"
+                || r.source.eq_ignore_ascii_case("eval")
+                || r.source.eq_ignore_ascii_case("debug")
+        });
         let non_eval_runs: Vec<RunRecord> = all_runs
             .into_iter()
-            .filter(|r| !r.origin.is_eval() && r.origin.kind != "test")
+            .filter(|r| !excluded_ids.contains(&r.trace_id))
             .collect();
         let non_eval_ids: std::collections::HashSet<String> =
             non_eval_runs.iter().map(|r| r.trace_id.clone()).collect();

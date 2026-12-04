@@ -363,7 +363,7 @@ pub fn validate_eval_file_with_context(
                 {
                     let errs: Vec<String> = validator
                         .iter_errors(val)
-                        .map(|e| format!("{} ({})", e, e.instance_path))
+                        .map(|e| format!("{} ({})", e, e.instance_path()))
                         .collect();
                     if !errs.is_empty() {
                         push_err(

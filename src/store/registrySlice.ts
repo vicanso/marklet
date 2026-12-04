@@ -18,6 +18,8 @@ interface ToolsOverviewResponse {
   tool_configs?: ToolConfig[];
   mcp_server_configs?: McpServerConfig[];
   sandbox_allowed_hosts?: string[];
+  tool_used_by?: Record<string, string[]>;
+  mcp_used_by?: Record<string, string[]>;
   raw_yaml: string;
   files?: string[];
 }
@@ -28,6 +30,8 @@ function applyToolsOverview(res: ToolsOverviewResponse) {
   if (res.tool_configs) storeSignals.toolConfigs.set(res.tool_configs);
   if (res.mcp_server_configs) storeSignals.mcpServerConfigs.set(res.mcp_server_configs);
   storeSignals.sandboxAllowedHosts.set(res.sandbox_allowed_hosts ?? []);
+  storeSignals.toolUsedBy.set(res.tool_used_by ?? {});
+  storeSignals.mcpUsedBy.set(res.mcp_used_by ?? {});
   const nextFiles = res.files && res.files.length > 0 ? res.files : ["config/tools.yaml"];
   storeSignals.toolConfigFiles.set(nextFiles);
   if (!nextFiles.includes(getSelectedToolsFile())) {

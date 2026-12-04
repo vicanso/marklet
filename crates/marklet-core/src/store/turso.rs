@@ -25,6 +25,8 @@ pub use evals_and_feedback::{
     FeedbackRecord,
 };
 pub use knowledge_gaps::{KnowledgeGapGroup, KnowledgeGapRunRef, KnowledgeGapSignals};
+pub use rows::preview_input as preview_run_input;
+pub use runs_and_steps::RunListFilter;
 use rows::ensure_column;
 use sqlite_shim::Connection;
 

@@ -1,7 +1,8 @@
 import { effect, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
-import type { TokenBudgetStatus } from "../../store/types";
+import { getWorkspaceConfig } from "../../store/appStore";
+import type { TokenBudgetStatus, WorkflowTokenBudget } from "../../store/types";
 import {
   Badge,
   Button,
@@ -23,17 +24,19 @@ import {
   formatTokenBudgetLabel,
   TOKEN_WINDOW_PRESETS,
 } from "./helpers";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inspector/inlineDiagnostics";
+import { InlineFieldDiagnosticCallout } from "./inspector/InlineFieldDiagnosticCallout";
 
-export interface WorkflowBudgetAndContractSectionProps {
+export interface WorkflowOutputSchemaSectionProps {
   doc: EditableWorkflowDoc;
-  budgetStatus?: TokenBudgetStatus | null;
+  defaultOpen?: boolean;
+  fieldDiagnostic?: FieldDiagnosticSummary;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
   onUpdateDoc: (updater: (prev: EditableWorkflowDoc) => EditableWorkflowDoc) => void;
 }
 
-export function WorkflowBudgetAndContractSection(
-  props: WorkflowBudgetAndContractSectionProps,
-) {
-  const wfOutputSchemaOpen = signal(Boolean(props.doc.output_schema));
+export function WorkflowOutputSchemaSection(props: WorkflowOutputSchemaSectionProps) {
+  const wfOutputSchemaOpen = signal(Boolean(props.defaultOpen || props.doc.output_schema));
   const wfOutputSchemaDraft = signal(
     props.doc.output_schema && typeof props.doc.output_schema === "object"
       ? JSON.stringify(props.doc.output_schema, null, 2)
@@ -50,168 +53,241 @@ export function WorkflowBudgetAndContractSection(
       wfOutputSchemaDraft.set(
         schema && typeof schema === "object" ? JSON.stringify(schema, null, 2) : "",
       );
-      wfOutputSchemaOpen.set(Boolean(schema));
+      wfOutputSchemaOpen.set(Boolean(props.defaultOpen || schema));
       wfOutputSchemaError.set(null);
     }
   });
 
   return (
-    <>
-      {/* Workflow-level Output Schema */}
-      <View style={{ gap: 8 }}>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
-        >
-          <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
-            {L("Workflow output_schema (JSON)", "工作流输出契约 output_schema (JSON)")}
-          </Text>
-          <View style={{ flexDirection: "row", gap: 6 }}>
+    <View style={{ gap: 8 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+        }}
+      >
+        <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
+          {L("Workflow output_schema (JSON)", "工作流输出契约 output_schema (JSON)")}
+        </Text>
+        <View style={{ flexDirection: "row", gap: 6 }}>
+          <Button
+            size="sm"
+            variant="ghost"
+            label={
+              wfOutputSchemaOpen()
+                ? L("Hide schema", "收起定义")
+                : props.doc.output_schema
+                  ? L("Edit schema", "编辑定义")
+                  : L("Add output schema", "添加输出契约")
+            }
+            onPress={() => wfOutputSchemaOpen.set(!wfOutputSchemaOpen())}
+          />
+          <If when={!props.doc.output_schema}>
+            <Button
+              size="sm"
+              variant="outline"
+              label={L("Insert schema", "填充模板")}
+              onPress={() => {
+                wfOutputSchemaDraft.set(DEFAULT_OUTPUT_SCHEMA_TEMPLATE);
+                wfOutputSchemaError.set(null);
+                wfOutputSchemaOpen.set(true);
+                props.onUpdateDoc((prev) => ({
+                  ...prev,
+                  output_schema: JSON.parse(DEFAULT_OUTPUT_SCHEMA_TEMPLATE),
+                }));
+              }}
+            />
+          </If>
+          <If when={Boolean(props.doc.output_schema)}>
             <Button
               size="sm"
               variant="ghost"
-              label={
-                wfOutputSchemaOpen()
-                  ? L("Hide schema", "收起定义")
-                  : props.doc.output_schema
-                    ? L("Edit schema", "编辑定义")
-                    : L("Add output schema", "添加输出契约")
-              }
-              onPress={() => wfOutputSchemaOpen.set(!wfOutputSchemaOpen())}
-            />
-            <If when={!props.doc.output_schema}>
-              <Button
-                size="sm"
-                variant="outline"
-                label={L("Insert schema", "填充模板")}
-                onPress={() => {
-                  wfOutputSchemaDraft.set(DEFAULT_OUTPUT_SCHEMA_TEMPLATE);
-                  wfOutputSchemaError.set(null);
-                  wfOutputSchemaOpen.set(true);
-                  props.onUpdateDoc((prev) => ({
-                    ...prev,
-                    output_schema: JSON.parse(DEFAULT_OUTPUT_SCHEMA_TEMPLATE),
-                  }));
-                }}
-              />
-            </If>
-            <If when={Boolean(props.doc.output_schema)}>
-              <Button
-                size="sm"
-                variant="ghost"
-                label={L("Clear", "清除")}
-                onPress={() => {
-                  wfOutputSchemaDraft.set("");
-                  wfOutputSchemaError.set(null);
-                  props.onUpdateDoc((prev) => ({ ...prev, output_schema: null }));
-                }}
-              />
-            </If>
-          </View>
-        </View>
-        <If when={wfOutputSchemaOpen()}>
-          <Field
-            label={L("JSON Schema", "JSON Schema 定义")}
-            error={wfOutputSchemaError() ?? undefined}
-          >
-            <Textarea
-              testID="wf-setting-output-schema"
-              monospace
-              minHeight={110}
-              value={wfOutputSchemaDraft()}
-              placeholder={DEFAULT_OUTPUT_SCHEMA_TEMPLATE}
-              onChange={(val) => {
-                wfOutputSchemaDraft.set(val);
-                const trimmed = val.trim();
-                if (!trimmed) {
-                  wfOutputSchemaError.set(null);
-                  props.onUpdateDoc((prev) => ({ ...prev, output_schema: null }));
-                  return;
-                }
-                try {
-                  const parsed = JSON.parse(trimmed);
-                  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-                    wfOutputSchemaError.set(L("Must be a JSON object", "必须是 JSON 对象"));
-                    return;
-                  }
-                  wfOutputSchemaError.set(null);
-                  props.onUpdateDoc((prev) => ({ ...prev, output_schema: parsed }));
-                } catch (err) {
-                  wfOutputSchemaError.set(
-                    err instanceof Error ? err.message : L("Invalid JSON", "JSON 格式无效"),
-                  );
-                }
+              label={L("Clear", "清除")}
+              onPress={() => {
+                wfOutputSchemaDraft.set("");
+                wfOutputSchemaError.set(null);
+                props.onUpdateDoc((prev) => ({ ...prev, output_schema: null }));
               }}
             />
-          </Field>
-        </If>
+          </If>
+        </View>
       </View>
-
-      <Separator />
-
-      {/* Token Budget Guardrail Editor */}
-      <View style={{ gap: 10 }}>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-          }}
+      <If when={wfOutputSchemaOpen()}>
+        <Field
+          label={L("JSON Schema", "JSON Schema 定义")}
+          error={wfOutputSchemaError() ?? undefined}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Icon name="shield" size={14} tint={colors.muted} />
-            <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>
-              {L("Token budget", "Token 熔断预算")}
-            </Text>
-            <If when={Boolean(props.doc.token_budget)}>
+          <Textarea
+            testID="wf-setting-output-schema"
+            monospace
+            minHeight={110}
+            value={wfOutputSchemaDraft()}
+            placeholder={DEFAULT_OUTPUT_SCHEMA_TEMPLATE}
+            onChange={(val) => {
+              wfOutputSchemaDraft.set(val);
+              const trimmed = val.trim();
+              if (!trimmed) {
+                wfOutputSchemaError.set(null);
+                props.onUpdateDoc((prev) => ({ ...prev, output_schema: null }));
+                return;
+              }
+              try {
+                const parsed = JSON.parse(trimmed);
+                if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                  wfOutputSchemaError.set(L("Must be a JSON object", "必须是 JSON 对象"));
+                  return;
+                }
+                wfOutputSchemaError.set(null);
+                props.onUpdateDoc((prev) => ({ ...prev, output_schema: parsed }));
+              } catch (err) {
+                wfOutputSchemaError.set(
+                  err instanceof Error ? err.message : L("Invalid JSON", "JSON 格式无效"),
+                );
+              }
+            }}
+          />
+        </Field>
+      </If>
+      <InlineFieldDiagnosticCallout
+        summary={props.fieldDiagnostic}
+        onApplyQuickFix={props.onApplyQuickFix}
+        testIDPrefix="wf-diag-output-schema"
+      />
+    </View>
+  );
+}
+
+export interface WorkflowTokenBudgetSectionProps {
+  doc: EditableWorkflowDoc;
+  budgetStatus?: TokenBudgetStatus | null;
+  fieldDiagnostic?: FieldDiagnosticSummary;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
+  onUpdateDoc: (updater: (prev: EditableWorkflowDoc) => EditableWorkflowDoc) => void;
+}
+
+export function WorkflowTokenBudgetSection(props: WorkflowTokenBudgetSectionProps) {
+  return (
+    <View style={{ gap: 10 }}>
+      <InlineFieldDiagnosticCallout
+        summary={props.fieldDiagnostic}
+        onApplyQuickFix={props.onApplyQuickFix}
+        testIDPrefix="wf-diag-token-budget"
+      />
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Icon name="shield" size={14} tint={colors.muted} />
+          <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>
+            {L("Token budget", "Token 熔断预算")}
+          </Text>
+            <If
+              when={Boolean(props.doc.token_budget)}
+              else={
+                <If when={Boolean(props.budgetStatus?.inherited)}>
+                  <Badge size="sm" variant="neutral" label={L("Workspace default", "工作区默认")} />
+                </If>
+              }
+            >
               <Badge
                 size="sm"
                 variant={props.doc.token_budget!.enabled ? "warn" : "neutral"}
                 label={
                   props.doc.token_budget!.enabled
                     ? formatTokenBudgetLabel(props.doc.token_budget!)
-                    : L("Paused", "已暂停")
+                    : L("Disabled", "已关闭")
                 }
               />
             </If>
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            <If when={Boolean(props.doc.token_budget)}>
+            <If
+              when={Boolean(props.doc.token_budget)}
+              else={
+                <If when={Boolean(props.budgetStatus?.inherited)}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    testID="wf-token-budget-customize-btn"
+                    label={L("Customize", "自定义覆盖")}
+                    onPress={() => {
+                      const wsDef = getWorkspaceConfig()?.default_token_budget;
+                      const overrideSeed: WorkflowTokenBudget = {
+                        enabled: true,
+                        window: wsDef?.window || "1h",
+                        max_tokens: wsDef?.max_tokens ?? 2000000,
+                        max_run_tokens: wsDef?.max_run_tokens ?? 300000,
+                      };
+                      props.onUpdateDoc((prev) => ({ ...prev, token_budget: overrideSeed }));
+                    }}
+                  />
+                </If>
+              }
+            >
               <Button
                 size="sm"
                 variant="ghost"
-                label={L("Clear", "移除")}
+                testID="wf-token-budget-clear-btn"
+                label={L("Use default", "恢复工作区默认")}
                 onPress={() => props.onUpdateDoc((prev) => ({ ...prev, token_budget: null }))}
               />
             </If>
             <Switch
               testID="wf-token-budget-toggle"
               label={L("Enable token budget", "启用 Token 熔断")}
-              checked={Boolean(props.doc.token_budget?.enabled)}
+              checked={Boolean(
+                props.doc.token_budget
+                  ? props.doc.token_budget.enabled
+                  : props.budgetStatus?.inherited,
+              )}
               onChange={(checked) => {
                 props.onUpdateDoc((prev) => {
+                  const wsDef = getWorkspaceConfig()?.default_token_budget;
                   if (checked) {
+                    const existing = prev.token_budget;
+                    const hasCaps =
+                      (existing?.max_tokens ?? null) !== null ||
+                      (existing?.max_run_tokens ?? null) !== null;
+                    if (existing && hasCaps) {
+                      return { ...prev, token_budget: { ...existing, enabled: true } };
+                    }
+                    if (!hasCaps && existing && props.budgetStatus?.inherited === false) {
+                      return {
+                        ...prev,
+                        token_budget: {
+                          enabled: true,
+                          window: wsDef?.window || "1h",
+                          max_tokens: wsDef?.max_tokens ?? 2000000,
+                          max_run_tokens: wsDef?.max_run_tokens ?? 300000,
+                        },
+                      };
+                    }
                     return {
                       ...prev,
-                      token_budget: prev.token_budget
-                        ? { ...prev.token_budget, enabled: true }
-                        : {
-                            enabled: true,
-                            window: "1h",
-                            max_tokens: 200000,
-                            max_run_tokens: null,
-                          },
+                      token_budget: {
+                        enabled: true,
+                        window: wsDef?.window || "1h",
+                        max_tokens: wsDef?.max_tokens ?? 2000000,
+                        max_run_tokens: wsDef?.max_run_tokens ?? 300000,
+                      },
                     };
                   }
                   return {
                     ...prev,
                     token_budget: prev.token_budget
                       ? { ...prev.token_budget, enabled: false }
-                      : null,
+                      : {
+                          enabled: false,
+                          window: wsDef?.window || "1h",
+                          max_tokens: null,
+                          max_run_tokens: null,
+                        },
                   };
                 });
               }}
@@ -349,7 +425,28 @@ export function WorkflowBudgetAndContractSection(
             </Text>
           </View>
         </If>
-      </View>
+    </View>
+  );
+}
+
+export interface WorkflowBudgetAndContractSectionProps {
+  doc: EditableWorkflowDoc;
+  budgetStatus?: TokenBudgetStatus | null;
+  onUpdateDoc: (updater: (prev: EditableWorkflowDoc) => EditableWorkflowDoc) => void;
+}
+
+export function WorkflowBudgetAndContractSection(
+  props: WorkflowBudgetAndContractSectionProps,
+) {
+  return (
+    <>
+      <WorkflowOutputSchemaSection doc={props.doc} onUpdateDoc={props.onUpdateDoc} />
+      <Separator />
+      <WorkflowTokenBudgetSection
+        doc={props.doc}
+        budgetStatus={props.budgetStatus}
+        onUpdateDoc={props.onUpdateDoc}
+      />
     </>
   );
 }

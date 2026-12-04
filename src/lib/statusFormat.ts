@@ -1,6 +1,6 @@
 import type { PricingCurrency, RunOrigin, RunStatus, ServiceRunState, TokenUsage } from "../store/types";
 import type { BadgeVariant, IndicatorStatus } from "../ui";
-import { L, localizeRunSource } from "./i18n";
+import { L } from "./i18n";
 
 export function runStatusIndicator(status?: RunStatus | null): IndicatorStatus {
   switch (status) {
@@ -140,25 +140,33 @@ export function formatCompactTokens(n: number): string {
   return formatIntComma(n);
 }
 
-/** Localize a run's trigger origin/source label concisely. */
+/** Localize a run's RunOrigin kind (with legacy `source` fallback) into canonical bilingual labels. */
 export function localizeOriginKind(source: string, origin?: RunOrigin | null): string {
-  const kind = (origin?.kind || source || "").trim();
+  const kind = (origin?.kind || source || "").trim().toLowerCase();
   switch (kind) {
-    case "schedule":
-      return localizeRunSource("schedule");
-    case "studio":
     case "manual":
-      return localizeRunSource("studio");
-    case "cli":
-      return "CLI";
+    case "studio":
+      return L("Manual", "手动");
+    case "debug":
+      return L("Debug", "调试");
+    case "schedule":
+      return L("Schedule", "定时");
+    case "webhook":
+      return "Webhook";
+    case "file_watch":
+      return L("File watch", "文件监听");
+    case "api":
     case "http":
-      return "HTTP API";
-    case "test":
-      return L("Test", "测试");
+    case "cli":
+      return "API/CLI";
+    case "workflow_call":
+      return L("Workflow call", "上游调用");
     case "eval":
       return L("Eval", "评测");
+    case "test":
+      return L("Test", "测试");
     default:
-      return localizeRunSource(kind);
+      return (origin?.kind || source || "").trim() || L("Manual", "手动");
   }
 }
 

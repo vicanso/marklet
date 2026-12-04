@@ -19,6 +19,8 @@ import {
   Switch,
 } from "../../ui";
 import { INPUT_TYPE_OPTIONS } from "./helpers";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inspector/inlineDiagnostics";
+import { InlineFieldDiagnosticCallout } from "./inspector/InlineFieldDiagnosticCallout";
 
 export interface WorkflowInputSchemaCardProps {
   open: boolean;
@@ -30,6 +32,8 @@ export interface WorkflowInputSchemaCardProps {
   onUpdateEnumDraft: (idx: number, val: string) => void;
   onScanInputs: () => void;
   onAddInputRow: () => void;
+  fieldDiagnostic?: FieldDiagnosticSummary;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
 }
 
 export function WorkflowInputSchemaCard(props: WorkflowInputSchemaCardProps) {
@@ -57,6 +61,11 @@ export function WorkflowInputSchemaCard(props: WorkflowInputSchemaCardProps) {
               gap: 10,
             }}
           >
+          <InlineFieldDiagnosticCallout
+            summary={props.fieldDiagnostic}
+            onApplyQuickFix={props.onApplyQuickFix}
+            testIDPrefix="wf-diag-input-schema"
+          />
           <If
             when={props.inputRows.length > 0}
             else={

@@ -31,6 +31,8 @@ import {
   rowsToCases,
 } from "../helpers";
 import { VariableChipStrip } from "./LlmStepSection";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inlineDiagnostics";
+import { InlineFieldDiagnosticCallout } from "./InlineFieldDiagnosticCallout";
 
 export interface ControlStepsSectionProps {
   doc: EditableWorkflowDoc;
@@ -38,6 +40,8 @@ export interface ControlStepsSectionProps {
   stepIndex: number;
   hydrateVersion: number;
   inputRows: InputFieldSchemaRow[];
+  fieldDiagnostics?: Record<string, FieldDiagnosticSummary>;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
   onUpdateDoc: (updater: (prev: EditableWorkflowDoc) => EditableWorkflowDoc) => void;
   onUpdateStep: (updater: (step: StepDefinition) => StepDefinition) => void;
 }
@@ -128,6 +132,11 @@ export function ControlStepsSection(props: ControlStepsSectionProps) {
                 }
               }}
             />
+            <InlineFieldDiagnosticCallout
+              summary={props.fieldDiagnostics?.form_schema}
+              onApplyQuickFix={props.onApplyQuickFix}
+              testIDPrefix="wf-diag-step-form-schema"
+            />
           </Field>
 
           <Field label={L(`Prompt (## ${props.step.id}, optional)`, `提示说明 (## ${props.step.id}，可选)`)}>
@@ -147,6 +156,11 @@ export function ControlStepsSection(props: ControlStepsSectionProps) {
                   prompts: { ...prev.prompts, [sid]: val },
                 }));
               }}
+            />
+            <InlineFieldDiagnosticCallout
+              summary={props.fieldDiagnostics?.prompt}
+              onApplyQuickFix={props.onApplyQuickFix}
+              testIDPrefix="wf-diag-step-input-prompt"
             />
           </Field>
         </View>
@@ -168,7 +182,7 @@ export function ControlStepsSection(props: ControlStepsSectionProps) {
             <Text style={{ fontSize: 12.5, lineHeight: 18, color: colors.muted }}>
               {L(
                 "Zero-token static exit: does not call any LLM (0ms model latency, 0 tokens). Optionally write a static or {{variable}} response below; leave blank to keep upstream output.",
-                "0 Token 静态结束节点：不调用任何大模型（0 模型耗时、0 Token）。可在下方填写固定或带 {{变量}} 的返回文案，留空则沿用上一步输出并立即结束流程。",
+                "0 Token 固定输出节点：不调用任何大模型（0 模型耗时、0 Token）。可在下方填写固定或带 {{变量}} 的返回文案，留空则沿用上一步输出并立即结束流程。",
               )}
             </Text>
           </View>
@@ -197,6 +211,11 @@ export function ControlStepsSection(props: ControlStepsSectionProps) {
                 }));
               }}
             />
+            <InlineFieldDiagnosticCallout
+              summary={props.fieldDiagnostics?.prompt}
+              onApplyQuickFix={props.onApplyQuickFix}
+              testIDPrefix="wf-diag-step-end-prompt"
+            />
           </View>
         </View>
       </If>
@@ -217,6 +236,11 @@ export function ControlStepsSection(props: ControlStepsSectionProps) {
                 value={props.step.on ?? ""}
                 placeholder="{{steps.analyze_intent.output.intent}}"
                 onChange={(val) => props.onUpdateStep((s) => ({ ...s, on: val }))}
+              />
+              <InlineFieldDiagnosticCallout
+                summary={props.fieldDiagnostics?.on}
+                onApplyQuickFix={props.onApplyQuickFix}
+                testIDPrefix="wf-diag-step-branch-on"
               />
             </Field>
 
@@ -480,6 +504,11 @@ export function ControlStepsSection(props: ControlStepsSectionProps) {
               }}
             </Each>
           </View>
+          <InlineFieldDiagnosticCallout
+            summary={props.fieldDiagnostics?.cases ?? props.fieldDiagnostics?.then}
+            onApplyQuickFix={props.onApplyQuickFix}
+            testIDPrefix="wf-diag-step-branch-cases"
+          />
         </View>
       </If>
     </>

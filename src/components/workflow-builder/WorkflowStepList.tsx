@@ -1,5 +1,6 @@
-import { Text, View } from "nsh";
+import { computed, createAnimatedValue, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
+import { stepTypeLabel } from "../../lib/workflowI18n";
 import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../lib/workflowSerializer";
 import type {
   ModelConfig,
@@ -13,18 +14,27 @@ import type {
 import {
   alpha,
   Badge,
-  Button,
   cardEdge,
   colors,
   corner,
   duration,
   fill,
+  focusRing,
   Icon,
   IconButton,
   mono,
   press,
   tints,
 } from "../../ui";
+import {
+  computeDropTargetIndex,
+  computeFlowGeometry,
+  LoopBudgetBanner,
+  RailGapGutter,
+  RailStepGutter,
+  stepDisplayLabel,
+} from "../workflow-flow";
+import { FlowInsertionSlot } from "../workflow-flow/StepInsertPicker";
 import { buildStepSummary, resolveWorkflowDiagnostics } from "./helpers";
 import { WorkflowStepInspector } from "./WorkflowStepInspector";
 
@@ -53,7 +63,16 @@ export interface WorkflowStepListProps {
   onUpdateSelectedStep: (updater: (step: StepDefinition) => StepDefinition) => void;
 }
 
+/**
+ * Legacy step list wrapper updated for Phase 10: removes the 6 header `+ <type>` buttons
+ * in favor of unified per-slot `StepInsertPicker` triggers, flow rail tracks, and author-friendly badges.
+ */
 export function WorkflowStepList(props: WorkflowStepListProps) {
+  const rowHeights = new Map<string, number>();
+  const draggingStepId = signal<string | null>(null);
+
+  const geometry = computed(() => computeFlowGeometry(props.doc.steps));
+
   const stepDiagsMap = () => {
     const map = new Map<string, WorkflowDiagnostic[]>();
     const resolved = resolveWorkflowDiagnostics(props.diagnostics ?? [], props.parsed);
@@ -64,6 +83,36 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
       map.set(item.stepId, list);
     }
     return map;
+  };
+
+  const handleInsertAt = (
+    insertIndex: number,
+    created: { steps: StepDefinition[]; prompts: Record<string, string>; selectId: string },
+  ) => {
+    props.onUpdateDoc((prev) => {
+      const nextSteps = [...prev.steps];
+      nextSteps.splice(insertIndex, 0, ...created.steps);
+      return {
+        ...prev,
+        is_single_prompt: false,
+        steps: nextSteps,
+        prompts: { ...prev.prompts, ...created.prompts },
+      };
+    });
+    if (created.selectId !== props.selectedStepId) {
+      props.onSelectStepToggle(created.selectId);
+    }
+  };
+
+  const handleReorder = (fromIndex: number, toIndex: number) => {
+    if (fromIndex === toIndex || toIndex < 0 || toIndex >= props.doc.steps.length) return;
+    props.onUpdateDoc((prev) => {
+      const nextSteps = [...prev.steps];
+      const [moved] = nextSteps.splice(fromIndex, 1);
+      if (!moved) return prev;
+      nextSteps.splice(toIndex, 0, moved);
+      return { ...prev, steps: nextSteps };
+    });
   };
 
   return (
@@ -96,344 +145,390 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
           </Text>
           <Badge size="sm" variant="neutral" label={`${props.doc.steps.length}`} />
         </View>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 6,
-            flexShrink: 0,
-            flexWrap: "wrap",
-          }}
-        >
-          <Button
-            size="sm"
-            variant="outline"
-            icon="bot"
-            label={L("+ LLM", "+ LLM")}
-            testID="wf-add-step-llm"
-            onPress={() => props.onAddStep("llm")}
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            icon="tools"
-            label={L("+ Tool", "+ 工具")}
-            testID="wf-add-step-tool"
-            onPress={() => props.onAddStep("tool")}
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            icon="workflow"
-            label={L("+ Subflow", "+ 子流")}
-            testID="wf-add-step-workflow"
-            onPress={() => props.onAddStep("workflow")}
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            icon="branch"
-            label={L("+ Branch", "+ 分支")}
-            testID="wf-add-step-branch"
-            onPress={() => props.onAddStep("branch")}
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            icon="edit"
-            label={L("+ Input", "+ 输入")}
-            testID="wf-add-step-input"
-            onPress={() => props.onAddStep("input")}
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            icon="stop-circle"
-            label={L("+ End", "+ 静态结束")}
-            testID="wf-add-step-end"
-            onPress={() => props.onAddStep("end")}
-          />
-        </View>
       </View>
 
-      <View style={{ padding: 10, gap: 4 }}>
-        <Each of={props.doc.steps} key={(s) => s.id}>
-          {(st, idx) => {
-            const isSelected = () => props.selectedStepId === st().id;
-            const isExpanded = () => isSelected() && props.inspectorExpanded;
-            const stepSummary = () => buildStepSummary(st(), props.doc);
-            const stepDiags = () => stepDiagsMap().get(st().id) ?? [];
-            const errCount = () => stepDiags().filter((d) => d.severity === "error").length;
-            const warnCount = () => stepDiags().filter((d) => d.severity === "warning").length;
+      <View style={{ padding: 10, gap: 0 }}>
+        <If
+          when={props.doc.steps.length > 0}
+          else={
+            <FlowInsertionSlot
+              insertIndex={0}
+              variant="empty"
+              doc={props.doc}
+              tools={props.tools}
+              workflows={props.workflows}
+              onInsert={handleInsertAt}
+            />
+          }
+        >
+          <>
+            <FlowInsertionSlot
+              insertIndex={0}
+              variant="between"
+              doc={props.doc}
+              tools={props.tools}
+              workflows={props.workflows}
+              onInsert={handleInsertAt}
+            />
+            <Each of={geometry().nodes} key={(n) => n.step.id}>
+              {(nodeAccessor, idx) => {
+                const mountedId = nodeAccessor().step.id;
+                const dragY = createAnimatedValue(0);
+                const st = () => nodeAccessor().step;
+                const node = () => nodeAccessor();
+                const isSelected = () => props.selectedStepId === st().id;
+                const isExpanded = () => isSelected() && props.inspectorExpanded;
+                const isDragging = () => draggingStepId() === st().id;
+                const stepSummary = () => buildStepSummary(st(), props.doc);
+                const stepDiags = () => stepDiagsMap().get(st().id) ?? [];
+                const errCount = () => stepDiags().filter((d) => d.severity === "error").length;
+                const warnCount = () => stepDiags().filter((d) => d.severity === "warning").length;
+                const setStateCount = () =>
+                  st().set_state ? Object.keys(st().set_state!).length : 0;
 
-            return (
-              <View
-                style={{
-                  borderRadius: corner.item,
-                  borderCurve: "continuous",
-                  borderWidth: 1,
-                  borderColor: isSelected()
-                    ? alpha(colors.info, 0.45)
-                    : errCount() > 0
-                      ? alpha(colors.danger, 0.45)
-                      : warnCount() > 0
-                        ? alpha(colors.warn, 0.4)
-                        : "transparent",
-                  backgroundColor: isExpanded()
-                    ? colors.surface
-                    : isSelected()
-                      ? tints.info
-                      : colors.inset,
-                  overflow: "hidden",
-                  transitionProperty: "background-color, border-color",
-                  transitionDuration: duration.quick,
-                }}
-              >
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    paddingHorizontal: 8,
-                    paddingVertical: 6,
-                    backgroundColor: isSelected() ? tints.info : "transparent",
-                    borderBottomWidth: isExpanded() ? 1 : 0,
-                    borderBottomColor: alpha(colors.info, 0.25),
-                  }}
-                >
-                  {/* Selectable body — sibling to IconButtons (never nested!) */}
-                  <View
-                    role="button"
-                    testID={`wf-step-node-${st().id}`}
-                    accessibilityLabel={st().id}
-                    accessibilityState={{ selected: isSelected(), expanded: isExpanded() }}
-                    onPress={() => props.onSelectStepToggle(st().id)}
-                    hoverStyle={
-                      isSelected()
-                        ? undefined
-                        : { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
-                    }
-                    activeStyle={{ transform: [{ scale: press.row }] }}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 8,
-                      paddingVertical: 2,
-                      paddingHorizontal: 4,
-                      borderRadius: corner.icon,
-                    }}
-                  >
-                    <Icon
-                      name={isExpanded() ? "chevron-down" : "chevron"}
-                      size={12}
-                      tint={isSelected() ? colors.info : colors.faint}
-                    />
-                    <Text
-                      style={{
-                        width: 18,
-                        fontSize: 11.5,
-                        fontFamily: mono,
-                        color: colors.faint,
-                        fontVariant: ["tabular-nums"],
-                        textAlign: "right",
-                      }}
-                    >
-                      {String(idx() + 1)}
-                    </Text>
-                    <Badge
-                      size="sm"
-                      label={st().type}
-                      variant={
-                        st().type === "branch"
-                          ? "info"
-                          : st().type === "workflow"
-                            ? "accent"
-                            : "neutral"
-                      }
-                    />
-                    <Text
-                      style={{
-                        fontFamily: mono,
-                        fontSize: 13.5,
-                        fontWeight: isSelected() ? "600" : "500",
-                        color: colors.text,
-                        numberOfLines: 1,
-                      }}
-                    >
-                      {st().id}
-                    </Text>
-                    <If when={errCount() > 0}>
-                      <View testID={`wf-step-err-badge-${st().id}`}>
-                        <Badge
-                          size="sm"
-                          variant="danger"
-                          label={L(`${errCount()} error`, `${errCount()} 处错误`)}
-                        />
-                      </View>
-                    </If>
-                    <If when={errCount() === 0 && warnCount() > 0}>
-                      <View testID={`wf-step-warn-badge-${st().id}`}>
-                        <Badge
-                          size="sm"
-                          variant="warn"
-                          label={L(`${warnCount()} warn`, `${warnCount()} 处警告`)}
-                        />
-                      </View>
-                    </If>
-                    <If when={Boolean(stepSummary())}>
-                      <Text
-                        style={{
-                          flexShrink: 1,
-                          minWidth: 0,
-                          fontSize: 12,
-                          color: colors.muted,
-                          numberOfLines: 1,
-                        }}
-                      >
-                        {stepSummary()}
-                      </Text>
-                    </If>
-                    <View style={{ flex: 1 }} />
-                    <If
-                      when={Boolean(
-                        st().set_state && Object.keys(st().set_state!).length > 0,
-                      )}
-                    >
-                      <Badge
-                        size="sm"
-                        variant="info"
-                        label={`state×${Object.keys(st().set_state!).length}`}
-                      />
-                    </If>
-                    <If when={typeof st().max_visits === "number" && st().max_visits! > 0}>
-                      <Badge
-                        size="sm"
-                        variant="warn"
-                        label={L(`≤${st().max_visits}×`, `≤${st().max_visits}轮`)}
-                      />
-                    </If>
-                    <If when={Boolean(st().foreach && st().foreach!.trim())}>
-                      <Badge size="sm" variant="neutral" label="foreach" />
-                    </If>
-                    <If when={Boolean(st().parallel && st().parallel!.trim())}>
-                      <Badge size="sm" variant="info" label={`∥ ${st().parallel!.trim()}`} />
-                    </If>
-                    <If when={Boolean(st().append_context)}>
-                      <Badge size="sm" variant="neutral" label={L("+ctx", "+上下文")} />
-                    </If>
-                    <If when={Boolean(st().terminal)}>
-                      <Badge size="sm" variant="accent" label={L("terminal", "终点")} />
-                    </If>
-                    <If when={Boolean(st().next)}>
-                      <Text
-                        style={{
-                          fontFamily: mono,
-                          fontSize: 11.5,
-                          color: colors.faint,
-                          numberOfLines: 1,
-                        }}
-                      >
-                        {`→ ${st().next}`}
-                      </Text>
-                    </If>
-                  </View>
-
-                  {/* Reorder / Duplicate / Delete sibling actions */}
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 2,
-                      flexShrink: 0,
-                    }}
-                  >
-                    <IconButton
-                      icon="arrow-up"
-                      size="sm"
-                      label={L("Move up", "上移")}
-                      testID={`wf-step-up-${st().id}`}
-                      disabled={idx() === 0}
-                      onPress={() => props.onMoveStep(idx(), -1)}
-                    />
-                    <IconButton
-                      icon="arrow-down"
-                      size="sm"
-                      label={L("Move down", "下移")}
-                      testID={`wf-step-down-${st().id}`}
-                      disabled={idx() >= props.doc.steps.length - 1}
-                      onPress={() => props.onMoveStep(idx(), 1)}
-                    />
-                    <IconButton
-                      icon="copy"
-                      size="sm"
-                      label={L("Duplicate step", "复制步骤")}
-                      testID={`wf-step-dup-${st().id}`}
-                      onPress={() => props.onDuplicateStep(idx())}
-                    />
-                    <IconButton
-                      icon="trash"
-                      size="sm"
-                      label={L("Delete step", "删除步骤")}
-                      testID={`wf-step-del-${st().id}`}
-                      disabled={props.doc.steps.length <= 1}
-                      onPress={() => props.onDeleteStep(idx())}
-                    />
-                  </View>
-                </View>
-
-                {/* Inline Step Inspector directly underneath the selected step */}
-                <If when={isExpanded()}>
+                return (
                   <>
-                    <If when={stepDiags().length > 0}>
+                    <View style={{ flexDirection: "row", alignItems: "stretch" }}>
+                      <RailStepGutter
+                        geometry={geometry()}
+                        stepIndex={idx()}
+                        selected={isSelected()}
+                        hasError={errCount() > 0}
+                        overlay={null}
+                      />
+
                       <View
-                        testID={`wf-step-diag-strip-${st().id}`}
+                        onLayout={({ bounds }) => {
+                          const sid = nodeAccessor()?.step?.id ?? mountedId;
+                          if (sid) rowHeights.set(sid, bounds.size.height);
+                        }}
                         style={{
-                          paddingHorizontal: 12,
-                          paddingVertical: 8,
-                          backgroundColor: errCount() > 0 ? tints.danger : tints.warn,
-                          borderBottomWidth: 1,
-                          borderBottomColor: cardEdge(),
-                          gap: 3,
+                          flex: 1,
+                          minWidth: 0,
+                          borderRadius: corner.item,
+                          borderCurve: "continuous",
+                          borderWidth: 1,
+                          borderColor: isSelected()
+                            ? alpha(colors.info, 0.45)
+                            : errCount() > 0
+                              ? alpha(colors.danger, 0.45)
+                              : warnCount() > 0
+                                ? alpha(colors.warn, 0.4)
+                                : cardEdge(),
+                          backgroundColor: isExpanded()
+                            ? colors.surface
+                            : isSelected()
+                              ? tints.info
+                              : colors.inset,
+                          overflow: "hidden",
+                          opacity: isDragging() ? 0.92 : 1,
+                          transform: [{ translateY: dragY }],
+                          transitionProperty: "background-color, border-color",
+                          transitionDuration: duration.quick,
                         }}
                       >
-                        <Each of={stepDiags()} key={(d, i) => `${d.line}:${d.code}:${i}`}>
-                          {(diag) => (
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 4,
+                            paddingHorizontal: 8,
+                            paddingVertical: 6,
+                            backgroundColor: isSelected() ? tints.info : "transparent",
+                            borderBottomWidth: isExpanded() ? 1 : 0,
+                            borderBottomColor: alpha(colors.info, 0.25),
+                          }}
+                        >
+                          <View
+                            testID={`wf-step-drag-${st().id}`}
+                            accessibilityLabel={L("Drag to reorder step", "拖动调整步骤顺序")}
+                            pan={{ y: dragY }}
+                            panActivation={{ activeOffsetY: 3 }}
+                            onPanStart={() => draggingStepId.set(st().id)}
+                            onPanEnd={(e) => {
+                              const from = idx();
+                              draggingStepId.set(null);
+                              dragY.set(0);
+                              if (!e.cancelled) {
+                                const heights = props.doc.steps.map(
+                                  (s) => rowHeights.get(s.id) ?? 56,
+                                );
+                                const to = computeDropTargetIndex(from, e.translation.y, heights, 24);
+                                handleReorder(from, to);
+                              }
+                            }}
+                            hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
+                            style={{
+                              width: 18,
+                              height: 24,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              borderRadius: corner.icon,
+                              cursor: isDragging() ? "grabbing" : "grab",
+                              flexShrink: 0,
+                            }}
+                          >
+                            <Icon name="sliders" size={11} tint={colors.faint} />
+                          </View>
+
+                          {/* Selectable body — sibling to IconButtons (never nested!) */}
+                          <View
+                            role="button"
+                            testID={`wf-step-node-${st().id}`}
+                            accessibilityLabel={stepDisplayLabel(st())}
+                            accessibilityState={{ selected: isSelected(), expanded: isExpanded() }}
+                            onPress={() => props.onSelectStepToggle(st().id)}
+                            hoverStyle={
+                              isSelected()
+                                ? undefined
+                                : { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
+                            }
+                            activeStyle={{ transform: [{ scale: press.row }] }}
+                            focusStyle={focusRing()}
+                            style={{
+                              flex: 1,
+                              minWidth: 0,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 7,
+                              paddingVertical: 2,
+                              paddingHorizontal: 4,
+                              borderRadius: corner.icon,
+                            }}
+                          >
+                            <Icon
+                              name={isExpanded() ? "chevron-down" : "chevron"}
+                              size={12}
+                              tint={isSelected() ? colors.info : colors.faint}
+                            />
+                            <Badge
+                              size="sm"
+                              label={stepTypeLabel(st().type)}
+                              variant={
+                                st().type === "branch"
+                                  ? "info"
+                                  : st().type === "workflow"
+                                    ? "accent"
+                                    : "neutral"
+                              }
+                            />
                             <Text
                               style={{
-                                fontFamily: mono,
-                                fontSize: 12,
-                                color: diag().severity === "error" ? colors.danger : colors.text,
+                                fontSize: 13.5,
+                                fontWeight: isSelected() ? "600" : "500",
+                                color: colors.text,
+                                numberOfLines: 1,
                               }}
                             >
-                              {`[${diag().code}] ${diag().message}`}
+                              {stepDisplayLabel(st())}
                             </Text>
-                          )}
-                        </Each>
+                            <If when={Boolean(st().title?.trim())}>
+                              <Text
+                                style={{
+                                  fontFamily: mono,
+                                  fontSize: 11.5,
+                                  color: colors.faint,
+                                  numberOfLines: 1,
+                                }}
+                              >
+                                {st().id}
+                              </Text>
+                            </If>
+                            <If when={errCount() > 0}>
+                              <View
+                                testID={`wf-step-err-badge-${st().id}`}
+                                style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                              >
+                                <View
+                                  style={{
+                                    width: 7,
+                                    height: 7,
+                                    borderRadius: 3.5,
+                                    backgroundColor: colors.danger,
+                                  }}
+                                />
+                                <Badge
+                                  size="sm"
+                                  variant="danger"
+                                  label={L(`${errCount()} error`, `${errCount()} 处错误`)}
+                                />
+                              </View>
+                            </If>
+                            <If when={errCount() === 0 && warnCount() > 0}>
+                              <View testID={`wf-step-warn-badge-${st().id}`}>
+                                <Badge
+                                  size="sm"
+                                  variant="warn"
+                                  label={L(`${warnCount()} warn`, `${warnCount()} 处警告`)}
+                                />
+                              </View>
+                            </If>
+                            <If when={Boolean(stepSummary())}>
+                              <Text
+                                style={{
+                                  flexShrink: 1,
+                                  minWidth: 0,
+                                  fontSize: 12,
+                                  color: colors.muted,
+                                  numberOfLines: 1,
+                                }}
+                              >
+                                {stepSummary()}
+                              </Text>
+                            </If>
+                            <View style={{ flex: 1 }} />
+                            <If when={setStateCount() > 0}>
+                              <Badge
+                                size="sm"
+                                variant="info"
+                                label={L("Sets state", "写入状态")}
+                              />
+                            </If>
+                            <If when={Boolean(node().loopBudget)}>
+                              <LoopBudgetBanner
+                                labelEn={node().loopBudget!.labelEn}
+                                labelZh={node().loopBudget!.labelZh}
+                              />
+                            </If>
+                            <If when={node().isFanOut}>
+                              <Badge
+                                size="sm"
+                                variant="info"
+                                label={L("Run per item", "对每一项执行")}
+                              />
+                            </If>
+                            <If when={Boolean(st().parallel && st().parallel!.trim())}>
+                              <Badge
+                                size="sm"
+                                variant="info"
+                                label={L(
+                                  `Parallel · ${st().parallel!.trim()}`,
+                                  `并行 · ${st().parallel!.trim()}`,
+                                )}
+                              />
+                            </If>
+                            <If when={Boolean(st().append_context)}>
+                              <Badge
+                                size="sm"
+                                variant="neutral"
+                                label={L("Saves context", "记录上下文")}
+                              />
+                            </If>
+                            <If when={node().isTerminal}>
+                              <Badge
+                                size="sm"
+                                variant="accent"
+                                label={L("Ends run", "运行终点")}
+                              />
+                            </If>
+                          </View>
+
+                          {/* Reorder / Duplicate / Delete sibling actions */}
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 2,
+                              flexShrink: 0,
+                            }}
+                          >
+                            <IconButton
+                              icon="arrow-up"
+                              size="sm"
+                              label={L("Move up", "上移")}
+                              testID={`wf-step-up-${st().id}`}
+                              disabled={idx() === 0}
+                              onPress={() => props.onMoveStep(idx(), -1)}
+                            />
+                            <IconButton
+                              icon="arrow-down"
+                              size="sm"
+                              label={L("Move down", "下移")}
+                              testID={`wf-step-down-${st().id}`}
+                              disabled={idx() >= props.doc.steps.length - 1}
+                              onPress={() => props.onMoveStep(idx(), 1)}
+                            />
+                            <IconButton
+                              icon="copy"
+                              size="sm"
+                              label={L("Duplicate step", "复制步骤")}
+                              testID={`wf-step-dup-${st().id}`}
+                              onPress={() => props.onDuplicateStep(idx())}
+                            />
+                            <IconButton
+                              icon="trash"
+                              size="sm"
+                              label={L("Delete step", "删除步骤")}
+                              testID={`wf-step-del-${st().id}`}
+                              disabled={props.doc.steps.length <= 1}
+                              onPress={() => props.onDeleteStep(idx())}
+                            />
+                          </View>
+                        </View>
+
+                        {/* Inline Step Inspector directly underneath the selected step */}
+                        <If when={isExpanded()}>
+                          <>
+                            <If when={stepDiags().length > 0}>
+                              <View
+                                testID={`wf-step-diag-strip-${st().id}`}
+                                style={{
+                                  paddingHorizontal: 12,
+                                  paddingVertical: 8,
+                                  backgroundColor: errCount() > 0 ? tints.danger : tints.warn,
+                                  borderBottomWidth: 1,
+                                  borderBottomColor: cardEdge(),
+                                  gap: 3,
+                                }}
+                              >
+                                <Each of={stepDiags()} key={(d, i) => `${d.line}:${d.code}:${i}`}>
+                                  {(diag) => (
+                                    <Text
+                                      style={{
+                                        fontFamily: mono,
+                                        fontSize: 12,
+                                        color: diag().severity === "error" ? colors.danger : colors.text,
+                                      }}
+                                    >
+                                      {`[${diag().code}] ${diag().message}`}
+                                    </Text>
+                                  )}
+                                </Each>
+                              </View>
+                            </If>
+                            <WorkflowStepInspector
+                              doc={props.doc}
+                              step={st()}
+                              stepIndex={idx()}
+                              hydrateVersion={props.hydrateVersion}
+                              inputRows={props.inputRows}
+                              models={props.models}
+                              secrets={props.secrets}
+                              tools={props.tools}
+                              workflows={props.workflows}
+                              onCollapse={() => props.onCollapseInspector()}
+                              onRenameStep={(oldId, nextId) => props.onRenameStep(oldId, nextId)}
+                              onUpdateDoc={(updater) => props.onUpdateDoc(updater)}
+                              onUpdateStep={(updater) => props.onUpdateSelectedStep(updater)}
+                            />
+                          </>
+                        </If>
                       </View>
-                    </If>
-                    <WorkflowStepInspector
+                    </View>
+                    <FlowInsertionSlot
+                      insertIndex={idx() + 1}
+                      variant={idx() === props.doc.steps.length - 1 ? "end" : "between"}
                       doc={props.doc}
-                      step={st()}
-                      stepIndex={idx()}
-                      hydrateVersion={props.hydrateVersion}
-                      inputRows={props.inputRows}
-                      models={props.models}
-                      secrets={props.secrets}
                       tools={props.tools}
                       workflows={props.workflows}
-                      onCollapse={() => props.onCollapseInspector()}
-                      onRenameStep={(oldId, nextId) => props.onRenameStep(oldId, nextId)}
-                      onUpdateDoc={(updater) => props.onUpdateDoc(updater)}
-                      onUpdateStep={(updater) => props.onUpdateSelectedStep(updater)}
+                      onInsert={handleInsertAt}
                     />
                   </>
-                </If>
-              </View>
-            );
-          }}
-        </Each>
+                );
+              }}
+            </Each>
+          </>
+        </If>
       </View>
     </View>
   );

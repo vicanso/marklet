@@ -1,6 +1,7 @@
 import { L } from "../../lib/i18n";
 import {
   deleteConnection,
+  deleteManagedService,
   deleteMcpServer,
   deleteTool,
   getMcpServerConfigs,
@@ -18,6 +19,8 @@ import {
   sourceLabel,
 } from "./toolRegistryUtils";
 
+export type ToolsRegistryFilter = "all" | "builtin" | "custom" | "connection" | "mcp";
+
 export function buildInitialToolTestDraft(schema: unknown): {
   formValues: Record<string, string>;
   rawJson: string;
@@ -30,20 +33,18 @@ export function buildInitialToolTestDraft(schema: unknown): {
   };
 }
 
-export function isLocalOrConnToolSource(src: UnifiedToolSource): boolean {
-  return (
-    src === "bash" ||
-    src === "http" ||
-    src === "builtin" ||
-    (typeof src === "object" &&
-      Boolean(src) &&
-      ("ts" in src || "sql" in src || "connection" in src))
-  );
+export function classifyToolSource(src: UnifiedToolSource): Exclude<ToolsRegistryFilter, "all"> {
+  if (src === "builtin") return "builtin";
+  if (typeof src === "object" && src) {
+    if ("connection" in src) return "connection";
+    if ("mcp" in src) return "mcp";
+  }
+  return "custom";
 }
 
 export function filterWorkspaceTools(
   allTools: UnifiedToolInfo[],
-  mode: string,
+  mode: ToolsRegistryFilter | string,
   searchQuery: string,
 ) {
   const q = searchQuery.trim().toLowerCase();
@@ -54,16 +55,37 @@ export function filterWorkspaceTools(
     t.description.toLowerCase().includes(q) ||
     sourceLabel(t.source).toLowerCase().includes(q);
 
-  const builtinTools = allTools.filter((t) => isBuiltinToolSource(t.source) && matches(t));
-  const nonBuiltinTools = allTools.filter((t) => !isBuiltinToolSource(t.source));
-  const localToolsCount = nonBuiltinTools.filter((t) => isLocalOrConnToolSource(t.source)).length;
-  const mcpToolsCount = nonBuiltinTools.filter((t) => !isLocalOrConnToolSource(t.source)).length;
-  const filteredTools = nonBuiltinTools.filter((t) => {
-    if (mode === "local" && !isLocalOrConnToolSource(t.source)) return false;
-    if (mode === "mcp" && isLocalOrConnToolSource(t.source)) return false;
-    return matches(t);
-  });
-  return { builtinTools, nonBuiltinTools, localToolsCount, mcpToolsCount, filteredTools };
+  const allCount = allTools.length;
+  const builtinAll = allTools.filter((t) => isBuiltinToolSource(t.source));
+  const nonBuiltinAll = allTools.filter((t) => !isBuiltinToolSource(t.source));
+  const builtinCount = builtinAll.length;
+  const customCount = nonBuiltinAll.filter((t) => classifyToolSource(t.source) === "custom").length;
+  const connectionCount = nonBuiltinAll.filter(
+    (t) => classifyToolSource(t.source) === "connection",
+  ).length;
+  const mcpCount = nonBuiltinAll.filter((t) => classifyToolSource(t.source) === "mcp").length;
+
+  const builtinTools =
+    mode === "all" || mode === "builtin" ? builtinAll.filter(matches) : [];
+  const filteredTools =
+    mode === "builtin"
+      ? []
+      : nonBuiltinAll.filter((t) => {
+          if (mode === "custom" && classifyToolSource(t.source) !== "custom") return false;
+          if (mode === "connection" && classifyToolSource(t.source) !== "connection") return false;
+          if (mode === "mcp" && classifyToolSource(t.source) !== "mcp") return false;
+          return matches(t);
+        });
+
+  return {
+    allCount,
+    builtinCount,
+    customCount,
+    connectionCount,
+    mcpCount,
+    builtinTools,
+    filteredTools,
+  };
 }
 
 export function convertToolTestInputs(
@@ -157,6 +179,29 @@ export async function confirmAndDeleteMcp(serverName: string): Promise<boolean> 
   } catch (err) {
     pushToast({
       title: L(`Failed to remove ${serverName}`, `删除 MCP 服务 ${serverName} 失败`),
+      description: err instanceof Error ? err.message : String(err),
+      tone: "danger",
+    });
+    return false;
+  }
+}
+
+export async function confirmAndDeleteService(serviceId: string): Promise<boolean> {
+  const confirmed = await confirmDestructiveAction({
+    title: L(`Delete background service "${serviceId}"?`, `删除后台服务“${serviceId}”？`),
+    description: L(
+      "Stops any running process for this service immediately and removes it from config/schedules.yaml.",
+      "将立即停止该服务的运行进程组，并从 config/schedules.yaml 中移除配置。",
+    ),
+    confirmLabel: L("Delete", "删除"),
+  });
+  if (!confirmed) return false;
+  try {
+    await deleteManagedService(serviceId);
+    return true;
+  } catch (err) {
+    pushToast({
+      title: L("Failed to delete service", "删除服务失败"),
       description: err instanceof Error ? err.message : String(err),
       tone: "danger",
     });

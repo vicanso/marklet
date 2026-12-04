@@ -10,6 +10,7 @@ import {
   corner,
   duration,
   fill,
+  focusRing,
   Icon,
   IconButton,
   Indicator,
@@ -20,7 +21,7 @@ import {
   Spinner,
   Switch,
 } from "../../ui";
-import { extractSchemaFields, mcpServerNameOf } from "./ToolsRegistryView";
+import { extractSchemaFields, mcpServerNameOf } from "./toolRegistryUtils";
 
 function mcpIndicator(state: string): IndicatorStatus {
   switch (state) {
@@ -55,9 +56,13 @@ function buildServerToolsList(srv: McpServerStatus, allTools: UnifiedToolInfo[])
 export function McpServersCard(props: {
   mcpServers: McpServerStatus[];
   tools: UnifiedToolInfo[];
+  searchQuery?: string;
+  mcpUsedBy: Record<string, string[]>;
+  toolUsedBy: Record<string, string[]>;
   expandedMcpName: string | null;
   reconnecting: string | null;
   togglingApproval: string | null;
+  onAddMcp?: () => void;
   onToggleMcp: (name: string) => void;
   onEditMcp: (name: string) => void;
   onDeleteMcp: (name: string) => void;
@@ -65,23 +70,64 @@ export function McpServersCard(props: {
   onToggleMcpApproval: (serverName: string, toolName: string, checked: boolean) => void;
   onInspectMcpTool: (toolName: string) => void;
 }) {
+  const visibleServers = () => {
+    const q = (props.searchQuery ?? "").trim().toLowerCase();
+    if (!q) return props.mcpServers;
+    return props.mcpServers.filter((srv) => {
+      if (
+        srv.name.toLowerCase().includes(q) ||
+        srv.transport.toLowerCase().includes(q) ||
+        (srv.last_error ?? "").toLowerCase().includes(q)
+      ) {
+        return true;
+      }
+      const srvTools = buildServerToolsList(srv, props.tools);
+      return srvTools.some(
+        (t) => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q),
+      );
+    });
+  };
+
   return (
     <SettingsGroup
+      testID="tools-mcp-servers-group"
       title={L("MCP servers", "MCP 服务")}
       hint={L(
-        "Persistent stdio / streamable HTTP connections shared by every run. Click a server to view its tools.",
-        "所有工作流运行共享的持久化 stdio / streamable HTTP 长连接，点击服务行可展开查看其全部工具。",
+        "Persistent stdio / streamable HTTP connections shared across runs. Expand a server to inspect tools or toggle approvals.",
+        "所有运行共享的持久化 stdio / streamable HTTP 连接，点击服务行可展开查看其工具并配置人工审批。",
       )}
     >
       <>
-        <If when={props.mcpServers.length === 0}>
+        <If when={visibleServers().length === 0}>
           <SettingsItem first>
-            <Text style={{ fontSize: 13.5, color: colors.faint }}>
-              {L("No MCP servers declared in config/tools.yaml", "config/tools.yaml 中尚未声明 MCP 服务")}
-            </Text>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <Text style={{ fontSize: 13.5, color: colors.faint }}>
+                {props.mcpServers.length === 0
+                  ? L("No MCP servers declared in config/tools.yaml.", "config/tools.yaml 中尚未声明 MCP 服务。")
+                  : L("No MCP servers match the current search.", "没有匹配当前搜索条件的 MCP 服务。")}
+              </Text>
+              <If when={props.mcpServers.length === 0 && Boolean(props.onAddMcp)}>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon="plug"
+                  label={L("Add MCP server", "添加 MCP 服务")}
+                  testID="mcp-empty-add-btn"
+                  onPress={() => props.onAddMcp?.()}
+                />
+              </If>
+            </View>
           </SettingsItem>
         </If>
-        <Each of={props.mcpServers} key={(s) => s.name}>
+        <Each of={visibleServers()} key={(s) => s.name}>
           {(srv, idx) => {
             const expanded = () => props.expandedMcpName === srv().name;
             const serverTools = () => buildServerToolsList(srv(), props.tools);
@@ -98,6 +144,7 @@ export function McpServersCard(props: {
                       )}
                       onPress={() => props.onToggleMcp(srv().name)}
                       hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+                      focusVisibleStyle={focusRing()}
                       style={{
                         flex: 1,
                         minWidth: 0,
@@ -122,6 +169,16 @@ export function McpServersCard(props: {
                         {srv().name}
                       </Text>
                       <Badge size="sm" label={srv().transport} variant="neutral" />
+                      <If when={(props.mcpUsedBy[srv().name]?.length ?? 0) > 0}>
+                        <Badge
+                          size="sm"
+                          variant="info"
+                          label={L(
+                            `Used in ${props.mcpUsedBy[srv().name]?.length ?? 0}`,
+                            `${props.mcpUsedBy[srv().name]?.length ?? 0} 个工作流使用`,
+                          )}
+                        />
+                      </If>
                       <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
                         {srv().state === "connecting"
                           ? L("Connecting…", "连接中…")
@@ -130,14 +187,14 @@ export function McpServersCard(props: {
                     </View>
                     <IconButton
                       icon="edit"
-                      label={L("Edit MCP", "编辑服务")}
+                      label={L("Edit MCP server", "编辑 MCP 服务")}
                       size="sm"
                       testID={`edit-mcp-${srv().name}`}
                       onPress={() => props.onEditMcp(srv().name)}
                     />
                     <IconButton
                       icon="trash"
-                      label={L("Remove MCP", "移除服务")}
+                      label={L("Remove MCP server", "移除 MCP 服务")}
                       size="sm"
                       testID={`delete-mcp-${srv().name}`}
                       onPress={() => props.onDeleteMcp(srv().name)}
@@ -150,6 +207,7 @@ export function McpServersCard(props: {
                         icon="refresh"
                         label={L("Reconnect", "重新连接")}
                         size="sm"
+                        testID={`mcp-reconnect-${srv().name}`}
                         onPress={() => props.onReconnectMcp(srv().name)}
                       />
                     </If>
@@ -211,6 +269,7 @@ export function McpServersCard(props: {
                                 accessibilityLabel={tool().name}
                                 onPress={() => props.onInspectMcpTool(tool().name)}
                                 hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+                                focusVisibleStyle={focusRing()}
                                 style={{
                                   flex: 1,
                                   minWidth: 0,
@@ -244,6 +303,9 @@ export function McpServersCard(props: {
                                   </If>
                                   <If when={tool().require_approval}>
                                     <Badge size="sm" variant="warn" label={L("Approval", "需审批")} />
+                                  </If>
+                                  <If when={(props.toolUsedBy[tool().name]?.length ?? 0) > 0}>
+                                    <Badge size="sm" variant="info" label={L("In use", "已使用")} />
                                   </If>
                                 </View>
                                 <If when={Boolean(tool().description)}>

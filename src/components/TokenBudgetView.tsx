@@ -83,8 +83,17 @@ export function TokenBudgetMeter(props: TokenBudgetMeterProps) {
           gap: props.compact ? 6 : 8,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            rowGap: 4,
+            columnGap: 8,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
             <Icon
               name={props.status!.exceeded ? "alert" : "activity"}
               size={14}
@@ -92,6 +101,8 @@ export function TokenBudgetMeter(props: TokenBudgetMeterProps) {
             />
             <Text
               style={{
+                flexShrink: 1,
+                minWidth: 0,
                 fontSize: props.compact ? 12 : 12.5,
                 fontWeight: "600",
                 color: props.status!.exceeded ? colors.danger : colors.text,
@@ -103,7 +114,12 @@ export function TokenBudgetMeter(props: TokenBudgetMeterProps) {
                 : L(`Token budget (${props.status!.window})`, `Token 预算（${props.status!.window}）`)}
             </Text>
           </View>
-          <TokenBudgetBadge status={props.status} size="sm" />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <If when={Boolean(props.status?.inherited)}>
+              <Badge size="sm" variant="neutral" label={L("Workspace default", "工作区默认")} />
+            </If>
+            <TokenBudgetBadge status={props.status} size="sm" />
+          </View>
         </View>
 
         <If when={typeof props.status!.max_tokens === "number" && props.status!.max_tokens > 0}>

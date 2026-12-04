@@ -133,7 +133,7 @@ impl Default for UserPreferencesFile {
             stats_range: "7d".to_string(),
             stats_scope: "workspace".to_string(),
             schedules_filter: "all".to_string(),
-            tools_source_filter: "all".to_string(),
+            tools_source_filter: "used".to_string(),
             quick_run_presets: Vec::new(),
             custom_templates: Vec::new(),
             extra: BTreeMap::new(),
@@ -199,8 +199,8 @@ impl UserPreferencesFile {
         );
         normalize_enum(
             &mut self.tools_source_filter,
-            &["all", "local", "mcp"],
-            "all",
+            &["used", "all", "local", "mcp"],
+            "used",
         );
 
         for preset in &mut self.quick_run_presets {

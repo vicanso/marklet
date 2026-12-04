@@ -20,6 +20,8 @@ import {
   apiJson,
   getActiveWorkspaceId,
   getPendingAttentionCount,
+  getRunsIncludeDebug,
+  getRunsOriginFilter,
   getScheduleStatuses,
   getSelectedTraceId,
   getSessionHideEmpty,
@@ -37,6 +39,7 @@ import type {
   HumanInputRequestRecord,
   RunDetail,
   RunEvent,
+  RunOrigin,
   RunRecord,
   SessionSummary,
 } from "./types";
@@ -48,16 +51,39 @@ import {
 
 let notificationPermissionAsked = false;
 
+function recordLiveRun(run: RunRecord) {
+  storeSignals.liveRunRecords.update((prev) => ({
+    ...prev,
+    [run.trace_id]: run,
+  }));
+}
+
+export async function setRunsOriginFilter(
+  origin: string,
+  opts?: { includeDebug?: boolean },
+) {
+  const normalized = origin.trim() || "all";
+  storeSignals.runsOriginFilter.set(normalized);
+  if (opts?.includeDebug !== undefined) {
+    storeSignals.runsIncludeDebug.set(opts.includeDebug);
+  }
+  await refreshSessions();
+}
+
 export async function setSessionFilters(opts: {
   workspaceId?: string;
   status?: string;
   source?: string;
+  origin?: string;
+  includeDebug?: boolean;
   hideEmpty?: boolean;
   q?: string;
 }) {
   if (opts.workspaceId !== undefined) storeSignals.sessionWorkspaceFilter.set(opts.workspaceId);
   if (opts.status !== undefined) storeSignals.sessionStatusFilter.set(opts.status);
   if (opts.source !== undefined) storeSignals.sessionSourceFilter.set(opts.source);
+  if (opts.origin !== undefined) storeSignals.runsOriginFilter.set(opts.origin.trim() || "all");
+  if (opts.includeDebug !== undefined) storeSignals.runsIncludeDebug.set(opts.includeDebug);
   if (opts.hideEmpty !== undefined) storeSignals.sessionHideEmpty.set(opts.hideEmpty);
   if (opts.q !== undefined) storeSignals.sessionSearchQuery.set(opts.q);
   if (
@@ -81,11 +107,24 @@ export async function refreshSessions() {
   const ws = getSessionWorkspaceFilter();
   const st = getSessionStatusFilter();
   const src = getSessionSourceFilter();
+  const origin = getRunsOriginFilter().trim();
+  const includeDebug =
+    getRunsIncludeDebug() ||
+    origin
+      .split(",")
+      .map((item) => item.trim().toLowerCase())
+      .includes("debug");
   const hideEmpty = getSessionHideEmpty();
   const q = getSessionSearchQuery().trim();
   if (ws && ws !== "all") params.push(`workspace_id=${encodeURIComponent(ws)}`);
   if (st && st !== "all") params.push(`status=${encodeURIComponent(st)}`);
-  if (src && src !== "all") params.push(`source=${encodeURIComponent(src)}`);
+  if (origin && origin !== "all") {
+    params.push(`origin=${encodeURIComponent(origin)}`);
+  } else if (src && src !== "all") {
+    params.push(`source=${encodeURIComponent(src)}`);
+  }
+  params.push(`include_debug=${includeDebug ? "true" : "false"}`);
+  params.push("top_level=true");
   if (hideEmpty) params.push("hide_empty=true");
   if (q) params.push(`q=${encodeURIComponent(q)}`);
   const qs = params.length > 0 ? `?${params.join("&")}` : "";
@@ -110,6 +149,7 @@ export async function selectTrace(traceId: string) {
       `/api/v1/runs/${encodeURIComponent(traceId)}`,
     );
     storeSignals.selectedDetail.set(res.detail);
+    recordLiveRun(res.detail.run);
     void refreshRunFeedback(res.detail.run.workspace_id, res.detail.run.trace_id);
   } catch {
     storeSignals.selectedDetail.set(null);
@@ -123,6 +163,7 @@ export async function refreshWorkflowLiveDetail(traceId: string) {
       `/api/v1/runs/${encodeURIComponent(traceId)}`,
     );
     storeSignals.workflowLiveDetail.set(res.detail);
+    recordLiveRun(res.detail.run);
     void refreshRunFeedback(res.detail.run.workspace_id, res.detail.run.trace_id);
   } catch {
     // ignore
@@ -133,24 +174,35 @@ export async function startWorkflowRun(opts: {
   workspaceId?: string;
   workflowName: string;
   input: Record<string, unknown>;
+  /** @deprecated Internal compatibility field; user-supplied session IDs are retired. */
   sessionId?: string;
   source?: string;
+  origin?: string | RunOrigin;
   actor?: Actor;
   conversation?: { key: string };
   switchToSessions?: boolean;
 }): Promise<RunRecord> {
   const wsId = opts.workspaceId ?? getActiveWorkspaceId();
+  const originPayload =
+    typeof opts.origin === "string"
+      ? opts.origin.trim()
+        ? { kind: opts.origin.trim() }
+        : undefined
+      : opts.origin;
+  const trimmedSessionId = opts.sessionId?.trim();
   const res = await apiJson<{ run: RunRecord }>("POST", "/api/v1/runs", {
     workspace_id: wsId,
     workflow_name: opts.workflowName,
     input: opts.input,
-    session_id: opts.sessionId || undefined,
+    ...(trimmedSessionId ? { session_id: trimmedSessionId } : {}),
     source: opts.source ?? "studio",
+    ...(originPayload ? { origin: originPayload } : {}),
     ...(opts.actor ? { actor: opts.actor } : {}),
     ...(opts.conversation ? { conversation: opts.conversation } : {}),
   });
   storeSignals.workflowLiveTraceId.set(res.run.trace_id);
   storeSignals.selectedTraceId.set(res.run.trace_id);
+  recordLiveRun(res.run);
   if (opts.switchToSessions) {
     storeSignals.section.set("sessions");
     storeSignals.runDetailOpen.set(true);
@@ -161,10 +213,11 @@ export async function startWorkflowRun(opts: {
 }
 
 export async function cancelRun(traceId: string): Promise<void> {
-  await apiJson<{ run: RunRecord }>(
+  const res = await apiJson<{ run: RunRecord }>(
     "POST",
     `/api/v1/runs/${encodeURIComponent(traceId)}/cancel`,
   );
+  recordLiveRun(res.run);
   await Promise.all([refreshSessions(), refreshApprovals(), refreshHealth(), refreshStats()]);
   if (getSelectedTraceId() === traceId) {
     await selectTrace(traceId);
@@ -257,7 +310,7 @@ async function notifyPendingApproval(apr: ApprovalRequestRecord) {
   pushToast({
     id: `apr_${apr.approval_id}`,
     title: L(`Approval needed: ${apr.tool_name}`, `等待审批：${apr.tool_name}`),
-    description: `${apr.workflow_name} (${apr.session_id})`,
+    description: `${apr.workflow_name} · ${apr.step_id}`,
     tone: "warning",
     timeoutMs: 8000,
   });
@@ -298,11 +351,15 @@ export function handleIncomingEvent(evt: RunEvent) {
   switch (evt.event) {
     case "run_started": {
       const r = evt.data.run;
+      recordLiveRun(r);
       storeSignals.streamingOutputs.update((prev) => ({ ...prev, [r.trace_id]: "" }));
       void refreshSessions();
       void refreshHealth();
       void refreshStats();
-      if (getSelectedTraceId() === r.trace_id || !getSelectedTraceId()) {
+      if (
+        getSelectedTraceId() === r.trace_id ||
+        (!getSelectedTraceId() && r.origin?.kind !== "debug" && r.origin?.kind !== "eval")
+      ) {
         void selectTrace(r.trace_id);
       }
       refreshIfWatchingTrace(r.trace_id);
@@ -318,7 +375,7 @@ export function handleIncomingEvent(evt: RunEvent) {
                   `External ${r.source.toUpperCase()} run started`,
                   `外部 ${r.source.toUpperCase()} 运行已启动`,
                 ),
-          description: `${r.workflow_name} (${r.session_id})`,
+          description: `${r.workflow_name} (${r.trace_id})`,
           tone: "info",
         });
       }
@@ -383,6 +440,7 @@ export function handleIncomingEvent(evt: RunEvent) {
     }
     case "run_finished": {
       const r = evt.data.run;
+      recordLiveRun(r);
       void refreshSessions();
       void refreshHealth();
       void refreshStats();
@@ -396,7 +454,11 @@ export function handleIncomingEvent(evt: RunEvent) {
       if ((r.total_tokens?.total_tokens ?? 0) > 0 && r.workspace_id === getActiveWorkspaceId()) {
         void refreshWorkflows(r.workspace_id);
       }
-      if (r.workspace_id === getActiveWorkspaceId() && r.origin?.kind !== "eval") {
+      if (
+        r.workspace_id === getActiveWorkspaceId() &&
+        r.origin?.kind !== "eval" &&
+        r.origin?.kind !== "debug"
+      ) {
         void refreshKnowledgeGaps(r.workspace_id);
       }
       refreshIfWatchingTrace(r.trace_id);

@@ -28,7 +28,9 @@ use marklet_core::config::workflow::{
     WorkflowValidationOptions,
 };
 use marklet_core::config::workspace::{
-    load_workspace_config, validate_workspace_config, WeekStart, WorkspaceConfigFile,
+    load_workspace_config, resolve_effective_token_budget, validate_workspace_config, WeekStart,
+    WorkspaceConfigFile, DEFAULT_WORKSPACE_TOKEN_BUDGET_MAX_RUN_TOKENS,
+    DEFAULT_WORKSPACE_TOKEN_BUDGET_MAX_TOKENS,
 };
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::RunStatus;
@@ -248,25 +250,74 @@ fn workspace_config_validation_and_defaults() {
     let default_cfg = load_workspace_config(dir.path()).unwrap();
     assert!(!default_cfg.timezone.is_empty());
     assert_eq!(default_cfg.week_start, WeekStart::Monday);
+    assert!(default_cfg.default_token_budget.enabled);
+    assert_eq!(default_cfg.default_token_budget.window, "1h");
+    assert_eq!(
+        default_cfg.default_token_budget.max_tokens,
+        Some(DEFAULT_WORKSPACE_TOKEN_BUDGET_MAX_TOKENS)
+    );
+    assert_eq!(
+        default_cfg.default_token_budget.max_run_tokens,
+        Some(DEFAULT_WORKSPACE_TOKEN_BUDGET_MAX_RUN_TOKENS)
+    );
 
     let bad = WorkspaceConfigFile {
         timezone: Some("Mars/Olympus_Mons".to_string()),
         week_start: Some("tuesday".to_string()),
+        default_token_budget: Some(marklet_core::config::workflow::WorkflowTokenBudgetInput {
+            enabled: true,
+            window: Some("5s".to_string()),
+            max_tokens: Some(0),
+            max_run_tokens: None,
+        }),
     };
     let diags = validate_workspace_config(&bad);
     let codes: Vec<_> = diags.iter().map(|d| d.code.as_str()).collect();
     assert!(codes.contains(&"INVALID_TIMEZONE"), "{diags:?}");
     assert!(codes.contains(&"INVALID_WEEK_START"), "{diags:?}");
+    assert!(codes.contains(&"INVALID_DEFAULT_TOKEN_BUDGET"), "{diags:?}");
 
     std::fs::create_dir_all(dir.path().join("config")).unwrap();
     std::fs::write(
         dir.path().join("config/workspace.yaml"),
-        "timezone: America/New_York\nweek_start: sunday\n",
+        "timezone: America/New_York\nweek_start: sunday\ndefault_token_budget:\n  enabled: true\n  window: \"30m\"\n  max_tokens: 500000\n  max_run_tokens: 80000\n",
     )
     .unwrap();
     let ok = load_workspace_config(dir.path()).unwrap();
     assert_eq!(ok.timezone, "America/New_York");
     assert_eq!(ok.week_start, WeekStart::Sunday);
+    assert!(ok.default_token_budget.enabled);
+    assert_eq!(ok.default_token_budget.window, "30m");
+    assert_eq!(ok.default_token_budget.max_tokens, Some(500_000));
+    assert_eq!(ok.default_token_budget.max_run_tokens, Some(80_000));
+
+    let wf_no_budget = marklet_core::config::workflow::parse_workflow_markdown(
+        "---\nname: wf_inherit\nsteps:\n  - id: ask\n    type: llm\n    terminal: true\n---\n\n## ask\nhi\n",
+    )
+    .unwrap();
+    let (eff_inherit, is_inh) = resolve_effective_token_budget(&wf_no_budget, &ok).unwrap();
+    assert!(is_inh);
+    assert_eq!(eff_inherit.max_tokens, Some(500_000));
+
+    let wf_explicit = marklet_core::config::workflow::parse_workflow_markdown(
+        "---\nname: wf_explicit\ntoken_budget:\n  window: \"2h\"\n  max_tokens: 9000000\nsteps:\n  - id: ask\n    type: llm\n    terminal: true\n---\n\n## ask\nhi\n",
+    )
+    .unwrap();
+    let (eff_explicit, is_inh_exp) = resolve_effective_token_budget(&wf_explicit, &ok).unwrap();
+    assert!(!is_inh_exp);
+    assert_eq!(eff_explicit.max_tokens, Some(9_000_000));
+
+    let wf_opt_out = marklet_core::config::workflow::parse_workflow_markdown(
+        "---\nname: wf_opt_out\ntoken_budget:\n  enabled: false\nsteps:\n  - id: ask\n    type: llm\n    terminal: true\n---\n\n## ask\nhi\n",
+    )
+    .unwrap();
+    let (eff_opt_out, is_inh_opt) = resolve_effective_token_budget(&wf_opt_out, &ok).unwrap();
+    assert!(!is_inh_opt);
+    assert!(!eff_opt_out.enabled);
+
+    let mut disabled_ws = ok.clone();
+    disabled_ws.default_token_budget.enabled = false;
+    assert!(resolve_effective_token_budget(&wf_no_budget, &disabled_ws).is_none());
 }
 
 #[tokio::test]
@@ -1020,8 +1071,8 @@ async fn builtin_tools_and_web_fetch_allowlist_and_wire_names() {
         assert!(r_out.is_ok(), "{kw}: {r_out:?}");
         let r_val: Value = serde_json::from_str(&r_out.into_tool_content()).unwrap();
         assert_eq!(r_val["range"]["label"], kw);
-        let start_zdt: jiff::Zoned = r_val["range"]["start"].as_str().unwrap().parse().unwrap();
-        let end_zdt: jiff::Zoned = r_val["range"]["end"].as_str().unwrap().parse().unwrap();
+        let start_zdt: jiff::ZonedDateTime = r_val["range"]["start"].as_str().unwrap().parse().unwrap();
+        let end_zdt: jiff::ZonedDateTime = r_val["range"]["end"].as_str().unwrap().parse().unwrap();
         assert!(start_zdt < end_zdt, "{kw}: {start_zdt} !< {end_zdt}");
     }
     let bad_range = registry

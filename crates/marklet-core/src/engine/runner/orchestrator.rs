@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::template::RunContext;
 use crate::config::workflow::{ConversationPolicy, StepType, END_TARGET_ID};
+use crate::config::workspace::resolve_effective_token_budget;
 use crate::llm::TokenUsage;
 
 use super::super::conversation::{
@@ -52,13 +53,25 @@ pub async fn execute_workflow_run_with_ticket(
 
     let ws_path = Path::new(&params.workspace.path);
     let eb_opt = current_eval_sandbox();
-    let effective_origin = if eb_opt.is_some() {
-        RunOrigin {
+    let effective_origin = match origin {
+        Some(o) if eb_opt.is_some() && o.kind == "workflow_call" => o,
+        Some(o) if eb_opt.is_some() => RunOrigin {
             kind: "eval".to_string(),
-            trigger_id: origin.and_then(|o| o.trigger_id),
+            trigger_id: o.trigger_id,
+        },
+        Some(o) => o,
+        None if eb_opt.is_some() => {
+            let derived = RunOrigin::from_source(&params.source);
+            if derived.kind == "workflow_call" {
+                derived
+            } else {
+                RunOrigin {
+                    kind: "eval".to_string(),
+                    trigger_id: None,
+                }
+            }
         }
-    } else {
-        origin.unwrap_or_else(|| RunOrigin::from_source(&params.source))
+        None => RunOrigin::from_source(&params.source),
     };
     let actors_file = crate::config::actors::load_actors_yaml(ws_path)?;
     let base_actor = params.actor.clone().unwrap_or_else(|| {
@@ -382,24 +395,27 @@ async fn execute_workflow_steps_loop(
                 terminal_status = RunStatus::Failed;
                 run_error = Some(msg);
             }
-        } else if let Some(budget) = &params.workflow.token_budget {
-            let sb_opt = current_test_sandbox();
-            let budget_store = match &sb_opt {
-                Some(sb) if sb.allow_real_llm => sb.persistent_store.as_ref(),
-                _ => params.store.as_ref(),
-            };
-            if let Err(msg) = check_workflow_token_budget(
-                budget_store,
-                &run.workspace_id,
-                &run.workflow_name,
-                budget,
-                Some(&run.trace_id),
-                run.total_tokens.total_tokens,
-            )
-            .await
-            {
-                terminal_status = RunStatus::Failed;
-                run_error = Some(msg);
+        } else {
+            let ws_cfg = params.registry.workspace_config().await;
+            if let Some((budget, _)) = resolve_effective_token_budget(&params.workflow, &ws_cfg) {
+                let sb_opt = current_test_sandbox();
+                let budget_store = match &sb_opt {
+                    Some(sb) if sb.allow_real_llm => sb.persistent_store.as_ref(),
+                    _ => params.store.as_ref(),
+                };
+                if let Err(msg) = check_workflow_token_budget(
+                    budget_store,
+                    &run.workspace_id,
+                    &run.workflow_name,
+                    budget,
+                    Some(&run.trace_id),
+                    run.total_tokens.total_tokens,
+                )
+                .await
+                {
+                    terminal_status = RunStatus::Failed;
+                    run_error = Some(msg);
+                }
             }
         }
     }
@@ -783,7 +799,7 @@ fn validate_workflow_output_contract(
     };
     let errors: Vec<String> = validator
         .iter_errors(&parsed)
-        .map(|e| format!("{} ({})", e, e.instance_path))
+        .map(|e| format!("{} ({})", e, e.instance_path()))
         .collect();
     if errors.is_empty() {
         None

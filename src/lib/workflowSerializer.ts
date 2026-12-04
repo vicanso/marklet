@@ -46,6 +46,10 @@ export {
   isChatModel,
   isModelReady,
   pickDefaultReadyModel,
+  validateStepId,
+  generateStepId,
+  renameStepIdAndReferences,
+  deriveWorkflowSlug,
 } from "./serializer/schemaAndVars";
 
 /** Fallback parser for `## <step_id>` sections from raw Markdown body. */
@@ -142,6 +146,7 @@ export function parsedToEditableDoc(
     const isAction = st.type !== "branch" && st.type !== "end";
     return {
       id: st.id,
+      ...(st.title && st.title.trim() ? { title: st.title } : {}),
       type: st.type,
       tool: st.tool ?? undefined,
       workflow: st.workflow ?? undefined,
@@ -197,6 +202,7 @@ export function parsedToEditableDoc(
 
   return {
     name: parsed.name ?? "",
+    ...(parsed.title && parsed.title.trim() ? { title: parsed.title } : {}),
     description: parsed.description ?? "",
     model: parsed.model ?? "",
     is_single_prompt: Boolean(parsed.is_single_prompt),
@@ -291,10 +297,11 @@ function serializeScheduleFrontmatter(schedule: WorkflowScheduleModel): string[]
 }
 
 function serializeStepYaml(step: StepDefinition): string[] {
-  const lines: string[] = [
-    `  - id: ${formatYamlScalar(step.id)}`,
-    `    type: ${step.type}`,
-  ];
+  const lines: string[] = [`  - id: ${formatYamlScalar(step.id)}`];
+  if (step.title && step.title.trim()) {
+    lines.push(`    title: ${formatYamlScalar(step.title.trim())}`);
+  }
+  lines.push(`    type: ${step.type}`);
   const isAction = step.type !== "branch" && step.type !== "end";
 
   if (step.type === "tool") {
@@ -435,6 +442,10 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
 
   fm.push(`name: ${formatYamlScalar(doc.name.trim() || "untitled_workflow")}`);
 
+  if (doc.title && doc.title.trim()) {
+    fm.push(`title: ${formatYamlScalar(doc.title.trim())}`);
+  }
+
   if (doc.description.trim()) {
     fm.push(`description: ${formatYamlScalar(doc.description.trim())}`);
   }
@@ -502,6 +513,9 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
       fm.push(`  window: ${formatYamlScalar(winExpr)}`);
       if (maxWin !== null) fm.push(`  max_tokens: ${maxWin}`);
       if (maxRun !== null) fm.push(`  max_run_tokens: ${maxRun}`);
+    } else if (doc.token_budget.enabled === false) {
+      fm.push("token_budget:");
+      fm.push("  enabled: false");
     }
   }
 

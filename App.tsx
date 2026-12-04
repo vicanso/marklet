@@ -11,7 +11,6 @@ import {
   setCustomizeTabActive,
 } from "./src/lib/preferences";
 import { OverviewPage } from "./src/pages/OverviewPage";
-import { SchedulesPage } from "./src/pages/SchedulesPage";
 import { SessionsPage } from "./src/pages/SessionsPage";
 import { SettingsPage } from "./src/pages/SettingsPage";
 import { ToolsMcpPage } from "./src/pages/ToolsMcpPage";
@@ -36,7 +35,9 @@ import {
   setCommandPaletteOpen,
   setNewRunModalOpen,
   setSidebarOpen,
+  setToolsTab,
   setWindowVisible,
+  setWorkflowDirectoryFilter,
   startWorkflowRun,
 } from "./src/store/appStore";
 import {
@@ -67,9 +68,15 @@ function WorkbenchShell() {
       selectSection("workflows");
       closeWorkflowEditor();
     },
-    "mod+4": () => selectSection("schedules"),
-    "mod+5": () => selectSection("tools"),
-    "mod+6": () => selectSection("settings"),
+    "mod+4": () => selectSection("tools"),
+    "mod+5": () => {
+      setCustomizeTabActive(false);
+      selectSection("settings");
+    },
+    "mod+,": () => {
+      setCustomizeTabActive(false);
+      selectSection("settings");
+    },
     "mod+n": () => setNewRunModalOpen(true),
   });
 
@@ -84,14 +91,19 @@ function WorkbenchShell() {
       { id: "nav:sessions", label: L("Go to Runs", "前往运行记录"), group: navGroup, shortcut: "mod+2" },
       { id: "nav:workflows", label: L("Go to Workflows", "前往工作流"), group: navGroup, shortcut: "mod+3" },
       {
-        id: "nav:schedules",
-        label: L("Go to Tasks & Services", "前往任务与服务"),
+        id: "nav:workflows-autorun",
+        label: L("Go to Auto-run Workflows", "前往自动运行工作流"),
         group: navGroup,
-        shortcut: "mod+4",
-        keywords: ["schedule", "cron", "script", "timer", "service", "daemon", "background", "startup", "定时", "脚本", "任务", "随启", "常驻", "服务"],
+        keywords: ["schedule", "cron", "timer", "webhook", "file_watch", "autorun", "定时", "自动运行", "触发器"],
       },
-      { id: "nav:tools", label: L("Go to Tools & Connections", "前往工具与连接"), group: navGroup, shortcut: "mod+5" },
-      { id: "nav:settings", label: L("Go to Settings", "前往设置"), group: navGroup, shortcut: "mod+6" },
+      { id: "nav:tools", label: L("Go to Tools & Connections", "前往工具与连接"), group: navGroup, shortcut: "mod+4" },
+      {
+        id: "nav:tools-services",
+        label: L("Go to Background Services", "前往后台服务"),
+        group: navGroup,
+        keywords: ["service", "daemon", "background", "常驻", "服务", "后台服务"],
+      },
+      { id: "nav:settings", label: L("Go to Settings", "前往设置"), group: navGroup, shortcut: "mod+5" },
       {
         id: "nav:customize",
         label: L("Customize Marklet…", "自定义偏好设置…"),
@@ -134,11 +146,12 @@ function WorkbenchShell() {
       });
     }
     for (const wf of getWorkflows()) {
+      const displayTitle = ((wf as { title?: string | null }).title ?? "").trim() || wf.name;
       items.push({
         id: `wf:${wf.name}`,
-        label: L(`Edit workflow: ${wf.name}`, `编辑工作流：${wf.name}`),
+        label: L(`Edit workflow: ${displayTitle}`, `编辑工作流：${displayTitle}`),
         group: wfGroup,
-        keywords: [wf.description ?? "", wf.model ?? ""],
+        keywords: [wf.name, wf.description ?? "", wf.model ?? ""],
       });
     }
     for (const sess of getSessions().slice(0, 15)) {
@@ -161,9 +174,14 @@ function WorkbenchShell() {
     } else if (id === "nav:workflows") {
       selectSection("workflows");
       closeWorkflowEditor();
-    } else if (id === "nav:schedules") {
-      selectSection("schedules");
+    } else if (id === "nav:workflows-autorun") {
+      setWorkflowDirectoryFilter("autorun");
+      selectSection("workflows");
+      closeWorkflowEditor();
     } else if (id === "nav:tools") {
+      selectSection("tools");
+    } else if (id === "nav:tools-services") {
+      setToolsTab("services");
       selectSection("tools");
     } else if (id === "nav:settings") {
       setCustomizeTabActive(false);
@@ -192,6 +210,7 @@ function WorkbenchShell() {
           workflowName: preset.workflow,
           input: preset.input,
           source: "studio",
+          origin: "manual",
           switchToSessions: true,
         }).catch((err) => {
           pushToast({
@@ -270,9 +289,6 @@ function WorkbenchShell() {
             <If when={activeSection() === "workflows"}>
               <WorkflowsPage />
             </If>
-            <If when={activeSection() === "schedules"}>
-              <SchedulesPage />
-            </If>
             <If when={activeSection() === "tools"}>
               <ToolsMcpPage />
             </If>
@@ -335,7 +351,14 @@ function App() {
           submenu: [
             { role: "about" },
             { type: "separator" },
-            { label: L("Settings…", "设置…"), shortcut: "mod+,", onSelect: () => selectSection("settings") },
+            {
+              label: L("Settings…", "设置…"),
+              shortcut: "mod+,",
+              onSelect: () => {
+                setCustomizeTabActive(false);
+                selectSection("settings");
+              },
+            },
             {
               label: L("Appearance", "外观"),
               submenu: [
@@ -387,8 +410,7 @@ function App() {
                 closeWorkflowEditor();
               },
             },
-            { label: L("Tasks & Services", "任务与服务"), shortcut: "mod+4", onSelect: () => selectSection("schedules") },
-            { label: L("Tools & Connections", "工具与连接"), shortcut: "mod+5", onSelect: () => selectSection("tools") },
+            { label: L("Tools & Connections", "工具与连接"), shortcut: "mod+4", onSelect: () => selectSection("tools") },
           ],
         },
         {

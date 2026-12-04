@@ -1,25 +1,14 @@
 import { signal, Text, View } from "nsh";
 import { Bar, Grid, Plot, PlotAxis } from "nsh/base/plot";
-import { TokenBudgetAlertBanner, TokenBudgetBadge } from "../../components/TokenBudgetView";
+import { TokenBudgetBadge } from "../../components/TokenBudgetView";
 import { L } from "../../lib/i18n";
 import { formatProviderLabel } from "../../lib/modelI18n";
-import {
-  formatCompactTokens,
-  formatMoney,
-  runStatusIndicator,
-  runStatusLabel,
-} from "../../lib/statusFormat";
-import { formatDuration, formatUpcoming, since } from "../../lib/time";
-import {
-  openRunDetail,
-  openWorkflowEditor,
-  selectSection,
-  setSettingsTab,
-} from "../../store/appStore";
+import { formatCompactTokens, formatMoney } from "../../lib/statusFormat";
+import { formatDuration } from "../../lib/time";
+import { openWorkflowEditor, selectSection, setSettingsTab } from "../../store/appStore";
 import type {
   DailyStatsPoint,
   ModelUsageStats,
-  ScheduleStatusItem,
   TokenBudgetStatus,
   WorkflowUsageStats,
 } from "../../store/types";
@@ -28,7 +17,6 @@ import {
   Badge,
   Button,
   colors,
-  Indicator,
   mono,
   SettingsGroup,
   SettingsItem,
@@ -208,163 +196,63 @@ export function OverviewModelBreakdownSection(props: { modelRows: ModelUsageStat
   );
 }
 
-export function OverviewWorkflowsAndSchedulesSection(props: {
+export function OverviewTopWorkflowsSection(props: {
   workflowRows: WorkflowUsageStats[];
   budgetByWorkflowName: Record<string, TokenBudgetStatus>;
-  scheduleStatuses: ScheduleStatusItem[];
 }) {
   return (
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
-      <SettingsGroup
-        testID="overview-workflows-section"
-        compactTitle
-        style={{ flex: 1, minWidth: 320 }}
-        title={L("Top Workflows", "按工作流统计")}
-        cardStyle={{ backgroundColor: alpha(colors.text, 0.02) }}
+    <SettingsGroup
+      testID="overview-workflows-section"
+      compactTitle
+      title={L("Top Workflows", "按工作流统计")}
+      cardStyle={{ backgroundColor: alpha(colors.text, 0.02) }}
+    >
+      <If
+        when={props.workflowRows.length > 0}
+        else={<EmptyCardRow message={L("No workflow runs recorded yet.", "暂无工作流运行统计。")} />}
       >
-        <If
-          when={props.workflowRows.length > 0}
-          else={<EmptyCardRow message={L("No workflow runs recorded yet.", "暂无工作流运行统计。")} />}
-        >
-          <View>
-            <Each of={props.workflowRows} key={(w) => `${w.workspace_id}:${w.workflow_name}`}>
-              {(wf, idx) => {
-                const wfBudget = () => props.budgetByWorkflowName[wf().workflow_name] ?? null;
-                return (
-                  <SettingsItem
-                    compact
-                    first={idx() === 0}
-                    onPress={() => {
-                      if (wf().workflow_name.startsWith("job:")) {
-                        selectSection("schedules");
-                      } else {
-                        void openWorkflowEditor(wf().workflow_name);
-                      }
-                    }}
-                    style={{ flexDirection: "row", alignItems: "center" }}
-                  >
-                    <>
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                          <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
-                            {wf().workflow_name}
-                          </Text>
-                          <TokenBudgetBadge status={wfBudget()} size="sm" />
-                        </View>
-                        <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                          {L(
-                            `${wf().runs} runs · ${wf().completed} ok · avg ${formatDuration(wf().avg_latency_ms)}`,
-                            `${wf().runs} 次运行 · ${wf().completed} 成功 · 均耗时 ${formatDuration(wf().avg_latency_ms)}`,
-                          )}
+        <View>
+          <Each of={props.workflowRows} key={(w) => `${w.workspace_id}:${w.workflow_name}`}>
+            {(wf, idx) => {
+              const wfBudget = () => props.budgetByWorkflowName[wf().workflow_name] ?? null;
+              return (
+                <SettingsItem
+                  compact
+                  first={idx() === 0}
+                  onPress={() => {
+                    if (wf().workflow_name.startsWith("job:")) {
+                      selectSection("workflows");
+                    } else {
+                      void openWorkflowEditor(wf().workflow_name);
+                    }
+                  }}
+                  style={{ flexDirection: "row", alignItems: "center" }}
+                >
+                  <>
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                        <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
+                          {wf().workflow_name}
                         </Text>
+                        <TokenBudgetBadge status={wfBudget()} size="sm" />
                       </View>
-                      <Text style={{ fontSize: 13, fontWeight: "500", color: colors.muted, fontVariant: ["tabular-nums"] }}>
-                        {`${formatCompactTokens(wf().total_tokens.total_tokens)} tok`}
+                      <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                        {L(
+                          `${wf().runs} runs · ${wf().completed} ok · avg ${formatDuration(wf().avg_latency_ms)}`,
+                          `${wf().runs} 次运行 · ${wf().completed} 成功 · 均耗时 ${formatDuration(wf().avg_latency_ms)}`,
+                        )}
                       </Text>
-                    </>
-                  </SettingsItem>
-                );
-              }}
-            </Each>
-          </View>
-        </If>
-      </SettingsGroup>
-
-      <SettingsGroup
-        testID="overview-schedules-section"
-        compactTitle
-        style={{ flex: 1, minWidth: 320 }}
-        title={L("Scheduled Workflows", "定时任务健康度")}
-        cardStyle={{ backgroundColor: alpha(colors.text, 0.02) }}
-      >
-        <If
-          when={props.scheduleStatuses.length > 0}
-          else={
-            <EmptyCardRow
-              message={L(
-                "No schedules configured yet. Enable `schedule` in Workflow Studio.",
-                "暂无定时工作流；可在工作流可视化编辑器中一键开启定时触发。",
-              )}
-            />
-          }
-        >
-          <View>
-            <Each
-              of={props.scheduleStatuses}
-              key={(s) => `${s.workspace_id}:${s.kind ?? "workflow"}:${s.item_id ?? s.workflow_name}`}
-            >
-              {(sched, idx) => {
-                const budget = () => sched().token_budget_status ?? null;
-                const tripped = () => Boolean(budget()?.enabled && budget()?.exceeded);
-                return (
-                  <SettingsItem
-                    compact
-                    first={idx() === 0}
-                    onPress={() => {
-                      const tid = sched().last_trace_id;
-                      if (tid) {
-                        void openRunDetail(tid);
-                      } else {
-                        void openWorkflowEditor(sched().workflow_name);
-                      }
-                    }}
-                    style={{ flexDirection: "row", alignItems: "center" }}
-                  >
-                    <>
-                      <Indicator
-                        status={
-                          tripped()
-                            ? "error"
-                            : sched().enabled
-                              ? sched().last_run_status
-                                ? runStatusIndicator(sched().last_run_status)
-                                : "online"
-                              : "idle"
-                        }
-                      />
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                          <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
-                            {sched().display_name ?? sched().workflow_name}
-                          </Text>
-                          <Badge size="sm" variant="neutral" label={sched().expression} />
-                          <If when={sched().enabled && Boolean(sched().in_silent_window)}>
-                            <Badge size="sm" variant="neutral" label={L("Silent window", "静默时段")} />
-                          </If>
-                          <If when={sched().enabled && !sched().in_silent_window && Boolean(sched().active_rule_label)}>
-                            <Badge
-                              size="sm"
-                              variant="neutral"
-                              label={L(`Active: ${sched().active_rule_label!}`, `命中：${sched().active_rule_label!}`)}
-                            />
-                          </If>
-                          <TokenBudgetBadge status={budget()} size="sm" />
-                        </View>
-                        <TokenBudgetAlertBanner
-                          status={budget()}
-                          skipReason={sched().last_skip_reason}
-                          compact
-                        />
-                        <Text style={{ fontSize: 12, color: colors.faint }}>
-                          {sched().last_run_at
-                            ? L(
-                                `Last: ${runStatusLabel(sched().last_run_status)} (${since(sched().last_run_at)})`,
-                                `上次：${runStatusLabel(sched().last_run_status)}（${since(sched().last_run_at)}）`,
-                              )
-                            : L("No scheduled runs yet", "尚未触发过定时运行")}
-                        </Text>
-                      </View>
-                      <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>
-                        {formatUpcoming(sched().next_run_at, sched().enabled)}
-                      </Text>
-                    </>
-                  </SettingsItem>
-                );
-              }}
-            </Each>
-          </View>
-        </If>
-      </SettingsGroup>
-    </View>
+                    </View>
+                    <Text style={{ fontSize: 13, fontWeight: "500", color: colors.muted, fontVariant: ["tabular-nums"] }}>
+                      {`${formatCompactTokens(wf().total_tokens.total_tokens)} tok`}
+                    </Text>
+                  </>
+                </SettingsItem>
+              );
+            }}
+          </Each>
+        </View>
+      </If>
+    </SettingsGroup>
   );
 }

@@ -19,15 +19,21 @@ import {
   mono,
   Separator,
 } from "../../ui";
-import { countStepAdvancedConfig } from "./helpers";
+import { countStepAdvancedConfig, validateStepId } from "./helpers";
 import { ControlStepsSection } from "./inspector/ControlStepsSection";
+import {
+  type DiagnosticQuickFix,
+  type FieldDiagnosticSummary,
+  hasFieldErrors,
+} from "./inspector/inlineDiagnostics";
+import { InlineFieldDiagnosticCallout } from "./inspector/InlineFieldDiagnosticCallout";
 import { LlmAdvancedSection, LlmBasicSection } from "./inspector/LlmStepSection";
 import { StepModifiersSection } from "./inspector/StepModifiersSection";
 import {
   CaseMapDispatchSection,
   SubworkflowActorSection,
-  SubworkflowConversationSection,
   SubworkflowBasicSection,
+  SubworkflowConversationSection,
   ToolBasicSection,
 } from "./inspector/ToolAndSubworkflowSection";
 
@@ -36,30 +42,46 @@ export interface WorkflowStepInspectorProps {
   step: StepDefinition;
   stepIndex: number;
   hydrateVersion: number;
+  focusSeq?: number;
   inputRows: InputFieldSchemaRow[];
   models: ModelConfig[];
   secrets: SecretInfo[];
   tools: UnifiedToolInfo[];
   workflows?: WorkflowSummary[];
-  onCollapse: () => void;
+  embedded?: boolean;
+  fieldDiagnostics?: Record<string, FieldDiagnosticSummary>;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
+  onCollapse?: () => void;
   onRenameStep: (oldId: string, nextId: string) => void;
   onUpdateDoc: (updater: (prev: EditableWorkflowDoc) => EditableWorkflowDoc) => void;
   onUpdateStep: (updater: (step: StepDefinition) => StepDefinition) => void;
 }
+
+const STEP_ADVANCED_DIAG_KEYS = [
+  "model",
+  "tools",
+  "workflows",
+  "next",
+  "on_error",
+  "max_visits",
+  "on_limit",
+  "retry",
+  "timeout",
+  "foreach",
+  "concurrency",
+  "parallel",
+] as const;
 
 export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
   const stepIdDraft = signal("");
   const stepIdError = signal<string | null>(null);
 
   let lastSyncedStepId: string | null = null;
-  let lastSyncedVersion = -1;
 
   effect(() => {
     const sid = props.step.id;
-    const ver = props.hydrateVersion;
-    if (sid === lastSyncedStepId && ver === lastSyncedVersion) return;
+    if (sid === lastSyncedStepId) return;
     lastSyncedStepId = sid;
-    lastSyncedVersion = ver;
     untracked(() => {
       stepIdDraft.set(props.step.id);
       stepIdError.set(null);
@@ -69,94 +91,128 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
   const handleRenameStep = () => {
     const curStep = props.step;
     const nextId = stepIdDraft().trim();
-    if (!nextId) {
-      stepIdError.set(L("Step ID cannot be empty", "步骤 ID 不能为空"));
-      return;
-    }
-    if (!/^[A-Za-z0-9_.-]+$/.test(nextId)) {
-      stepIdError.set(L("Use letters, numbers, _, - or .", "仅支持字母、数字、_、- 或 ."));
-      return;
-    }
-    if (nextId === curStep.id) {
-      stepIdError.set(null);
-      return;
-    }
-    if (props.doc.steps.some((s) => s.id === nextId)) {
-      stepIdError.set(L(`Step ID "${nextId}" already exists`, `步骤 ID "${nextId}" 已存在`));
+    const validationErr = validateStepId(
+      nextId,
+      props.doc.steps.map((s) => s.id),
+      curStep.id,
+    );
+    if (validationErr) {
+      stepIdError.set(validationErr);
       return;
     }
     stepIdError.set(null);
+    if (nextId === curStep.id) return;
     props.onRenameStep(curStep.id, nextId);
+  };
+
+  const diags = () => props.fieldDiagnostics ?? {};
+  const hasAdvancedDiag = () => {
+    const map = diags();
+    if (hasFieldErrors(map, STEP_ADVANCED_DIAG_KEYS)) return true;
+    if (props.step.type === "tool" || props.step.type === "workflow") {
+      return hasFieldErrors(map, ["on", "cases"]);
+    }
+    return false;
   };
 
   return (
     <View
       testID="wf-step-inspector"
       style={{
-        padding: 14,
+        padding: props.embedded ? 0 : 14,
         gap: 14,
-        backgroundColor: colors.surface,
+        backgroundColor: props.embedded ? "transparent" : colors.surface,
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Badge
-          variant={props.step.type === "branch" ? "info" : "neutral"}
-          label={stepTypeLabel(props.step.type)}
-        />
-        <Text style={{ fontFamily: mono, fontSize: 14, fontWeight: "600", color: colors.text }}>
-          {props.step.id}
-        </Text>
-        <View style={{ flex: 1 }} />
-        <Text style={{ fontSize: 12, color: colors.faint }}>
-          {L("Step inspector", "步骤配置")}
-        </Text>
-        <Button
-          size="sm"
-          variant="ghost"
-          icon="chevron-up"
-          label={L("Collapse", "收起")}
-          testID="wf-inspector-collapse-btn"
-          onPress={() => props.onCollapse()}
-        />
-      </View>
-
-      {/* Shared Basic Tier: Step ID */}
-      <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
-        <View style={{ flex: 1, minWidth: 180 }}>
-          <Field
-            label={L("Step ID", "步骤标识")}
-            description={
-              stepIdDraft().trim() !== props.step.id
-                ? L("Press Enter or click Rename to apply.", "按回车或点击右侧「重命名」按钮生效。")
-                : undefined
-            }
-            error={stepIdError() ?? undefined}
-          >
-            <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <Input
-                  testID="wf-inspector-step-id"
-                  value={stepIdDraft()}
-                  placeholder="step_id"
-                  onChange={(val) => {
-                    stepIdDraft.set(val);
-                    stepIdError.set(null);
-                  }}
-                  onSubmit={handleRenameStep}
-                />
-              </View>
-              <If when={stepIdDraft().trim() !== props.step.id}>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  label={L("Rename", "重命名")}
-                  testID="wf-inspector-rename-btn"
-                  onPress={handleRenameStep}
-                />
-              </If>
-            </View>
-          </Field>
+      <If when={!props.embedded}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Badge
+            variant={props.step.type === "branch" ? "info" : "neutral"}
+            label={stepTypeLabel(props.step.type)}
+          />
+          <Text style={{ fontFamily: mono, fontSize: 14, fontWeight: "600", color: colors.text }}>
+            {props.step.title?.trim() || props.step.id}
+          </Text>
+          <View style={{ flex: 1 }} />
+          <Text style={{ fontSize: 12, color: colors.faint }}>
+            {L("Step inspector", "步骤配置")}
+          </Text>
+          <If when={Boolean(props.onCollapse)}>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon="chevron-up"
+              label={L("Collapse", "收起")}
+              testID="wf-inspector-collapse-btn"
+              onPress={() => props.onCollapse?.()}
+            />
+          </If>
         </View>
+      </If>
+
+      <InlineFieldDiagnosticCallout
+        summary={diags().disallowed_fields ?? diags().general}
+        onApplyQuickFix={props.onApplyQuickFix}
+        testIDPrefix="wf-diag-step-general"
+      />
+
+      {/* Shared Basic Tier: Optional Title + Stable Step ID */}
+      <View style={{ gap: 10 }}>
+        <Field label={L("Title (optional)", "步骤名称（可选）")}>
+          <Input
+            testID="wf-step-title-input"
+            value={props.step.title ?? ""}
+            placeholder={props.step.id}
+            onChange={(val) =>
+              props.onUpdateStep((s) => ({
+                ...s,
+                title: val ? val : undefined,
+              }))
+            }
+          />
+        </Field>
+
+        <Field
+          label={L("Step ID", "步骤标识 (id)")}
+          description={
+            stepIdDraft().trim() !== props.step.id
+              ? L(
+                  "Press Enter or click Rename to update step ID and all references.",
+                  "按回车或点击「重命名」，将同步更新所有下游引用。",
+                )
+              : undefined
+          }
+          error={stepIdError() ?? undefined}
+        >
+          <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Input
+                testID="wf-step-id-input"
+                value={stepIdDraft()}
+                placeholder="step_id"
+                onChange={(val) => {
+                  stepIdDraft.set(val);
+                  stepIdError.set(null);
+                }}
+                onSubmit={handleRenameStep}
+              />
+            </View>
+            <If when={stepIdDraft().trim() !== props.step.id}>
+              <Button
+                size="sm"
+                variant="primary"
+                label={L("Rename", "重命名")}
+                testID="wf-inspector-rename-btn"
+                onPress={handleRenameStep}
+              />
+            </If>
+          </View>
+        </Field>
+        <InlineFieldDiagnosticCallout
+          summary={diags().id}
+          onApplyQuickFix={props.onApplyQuickFix}
+          testIDPrefix="wf-diag-step-id"
+        />
       </View>
 
       <Separator />
@@ -168,6 +224,8 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
           stepIndex={props.stepIndex}
           hydrateVersion={props.hydrateVersion}
           inputRows={props.inputRows}
+          fieldDiagnostics={diags()}
+          onApplyQuickFix={props.onApplyQuickFix}
           onUpdateDoc={props.onUpdateDoc}
           onUpdateStep={props.onUpdateStep}
         />
@@ -180,6 +238,8 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
           stepIndex={props.stepIndex}
           hydrateVersion={props.hydrateVersion}
           tools={props.tools}
+          fieldDiagnostics={diags()}
+          onApplyQuickFix={props.onApplyQuickFix}
           onUpdateStep={props.onUpdateStep}
         />
       </If>
@@ -190,6 +250,8 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
           step={props.step}
           hydrateVersion={props.hydrateVersion}
           workflows={props.workflows}
+          fieldDiagnostics={diags()}
+          onApplyQuickFix={props.onApplyQuickFix}
           onUpdateStep={props.onUpdateStep}
         />
       </If>
@@ -207,6 +269,8 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
           stepIndex={props.stepIndex}
           hydrateVersion={props.hydrateVersion}
           inputRows={props.inputRows}
+          fieldDiagnostics={diags()}
+          onApplyQuickFix={props.onApplyQuickFix}
           onUpdateDoc={props.onUpdateDoc}
           onUpdateStep={props.onUpdateStep}
         />
@@ -217,7 +281,8 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
         <AdvancedSection
           testID="wf-step-advanced"
           configuredCount={countStepAdvancedConfig(props.step)}
-          resetKey={`${props.doc.name}:${props.step.id}`}
+          defaultExpanded={hasAdvancedDiag() ? true : undefined}
+          resetKey={`${props.doc.name}:${props.step.id}:${hasAdvancedDiag() ? `diag-${props.focusSeq ?? 0}` : 0}`}
         >
           <View style={{ gap: 14 }}>
             <If when={props.step.type === "llm"}>
@@ -228,6 +293,8 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                 secrets={props.secrets}
                 tools={props.tools}
                 workflows={props.workflows}
+                fieldDiagnostics={diags()}
+                onApplyQuickFix={props.onApplyQuickFix}
                 onUpdateStep={props.onUpdateStep}
               />
             </If>
@@ -240,6 +307,8 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                 hydrateVersion={props.hydrateVersion}
                 tools={props.tools}
                 workflows={props.workflows}
+                fieldDiagnostics={diags()}
+                onApplyQuickFix={props.onApplyQuickFix}
                 onUpdateStep={props.onUpdateStep}
               />
             </If>
@@ -261,6 +330,8 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
                   hydrateVersion={props.hydrateVersion}
                   tools={props.tools}
                   workflows={props.workflows}
+                  fieldDiagnostics={diags()}
+                  onApplyQuickFix={props.onApplyQuickFix}
                   onUpdateStep={props.onUpdateStep}
                 />
               </View>
@@ -270,6 +341,8 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
               doc={props.doc}
               step={props.step}
               hydrateVersion={props.hydrateVersion}
+              fieldDiagnostics={diags()}
+              onApplyQuickFix={props.onApplyQuickFix}
               onUpdateStep={props.onUpdateStep}
             />
           </View>

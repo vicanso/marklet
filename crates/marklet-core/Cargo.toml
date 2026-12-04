@@ -4,39 +4,39 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-async-trait = "0.1"
-base64 = "0.23"
-calamine = "0.39"
-chrono = { version = "0.4", features = ["serde"] }
-csv = "1"
-dotenvy = "0.15"
-futures = "0.3"
-genai = { version = "0.7", default-features = false, features = ["system-proxy"] }
-getrandom = "0.4"
-globset = "0.4"
-hmac = "0.13"
-htmd = "0.7"
-hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http1", "http2", "tls12", "logging"] }
-jiff = { version = "0.2", default-features = false, features = ["std", "serde", "tz-system", "tz-fat", "tzdb-bundle-platform", "tzdb-zoneinfo", "tzdb-concatenated"] }
-jsonschema = { version = "0.28", default-features = false }
-md-5 = "0.11"
-pdf-extract = "0.12"
-quickjs-jit = { version = "0.14.2", default-features = false, features = ["std", "loader"] }
-regex = "1"
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls-no-provider", "http2", "gzip", "charset", "system-proxy"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_yaml = "0.9"
-sha1 = "0.11"
-sha2 = "0.11"
-sqlparser = "0.64"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "mysql", "json", "chrono"] }
-thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-tokio-util = "0.7"
-uuid = { version = "1", features = ["v4"] }
+async-trait.workspace = true
+base64.workspace = true
+calamine.workspace = true
+chrono.workspace = true
+csv.workspace = true
+dotenvy.workspace = true
+futures.workspace = true
+genai.workspace = true
+getrandom.workspace = true
+globset.workspace = true
+hmac.workspace = true
+htmd.workspace = true
+hyper-rustls.workspace = true
+jiff.workspace = true
+jsonschema.workspace = true
+md-5.workspace = true
+pdf-extract.workspace = true
+quickjs-jit.workspace = true
+regex.workspace = true
+reqwest = { workspace = true, features = ["http2", "gzip", "charset", "system-proxy"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+sqlparser.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process"] }
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true

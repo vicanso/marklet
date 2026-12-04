@@ -1,11 +1,16 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { effect, reduceMotion, Scroll, signal, Text, View } from "nsh";
+import { MarkletNative } from "marklet-native";
 import { OnboardingBanner } from "../components/OnboardingBanner";
 import { L } from "../lib/i18n";
 import { getOnboardingDismissed, getUiDensity } from "../lib/preferences";
 import { formatCompactTokens, formatMoney } from "../lib/statusFormat";
 import { formatDuration } from "../lib/time";
 import {
-  cancelRun,
+  closeWorkflowEditor,
+  getActiveWorkspaceId,
+  getPendingApprovals,
+  getPendingHumanInputs,
+  getRuns,
   getScheduleStatuses,
   getServiceStatuses,
   getStatsOverview,
@@ -14,27 +19,42 @@ import {
   getWorkflows,
   isSidebarOpen,
   isStatsLoading,
+  refreshApprovals,
+  refreshHumanInputs,
   refreshKnowledgeGaps,
   refreshSchedules,
   refreshServices,
   refreshStats,
   restartManagedService,
+  selectSection,
   setNewRunModalOpen,
   setSidebarOpen,
   setStatsRange,
   setStatsScope,
-  startManagedService,
+  setToolsTab,
+  setWorkflowDirectoryFilter,
 } from "../store/appStore";
 import type {
+  ApprovalRequestRecord,
   ManagedServiceStatus,
+  RunOrigin,
+  RunRecord,
   StatsRange,
   StatsScope,
   TokenBudgetStatus,
 } from "../store/types";
 import {
+  alpha,
   Button,
+  cardEdge,
+  Collapsible,
   colors,
   Column,
+  corner,
+  DisclosureButton,
+  duration,
+  fill,
+  Icon,
   IconButton,
   PageBar,
   PageHeader,
@@ -44,31 +64,102 @@ import {
 import {
   OverviewDailyTrendSection,
   OverviewModelBreakdownSection,
-  OverviewWorkflowsAndSchedulesSection,
+  OverviewTopWorkflowsSection,
 } from "./overview/OverviewChartsAndTables";
 import { OverviewKnowledgeGapsSection } from "./overview/OverviewKnowledgeGapsSection";
 import {
   MetricCard,
-  OverviewLiveActivitySection,
-  OverviewServicesSection,
+  OverviewAutorunHealthSection,
+  OverviewNeedsMeSection,
+  OverviewServiceAlertBanner,
 } from "./overview/OverviewLiveSections";
 
+const AUTORUN_ORIGINS = new Set(["schedule", "webhook", "file_watch"]);
+
+function isExcludedOverviewOrigin(source?: string | null, origin?: RunOrigin | null): boolean {
+  const kind = (origin?.kind || source || "").trim().toLowerCase();
+  return kind === "debug" || kind === "eval";
+}
+
+function isAutorunOrigin(source?: string | null, origin?: RunOrigin | null): boolean {
+  if (isExcludedOverviewOrigin(source, origin)) return false;
+  const kind = (origin?.kind || (source === "schedule" ? "schedule" : "")).trim().toLowerCase();
+  return AUTORUN_ORIGINS.has(kind);
+}
+
 export function OverviewPage() {
-  const cancellingTraceId = signal<string | null>(null);
   const serviceActionId = signal<string | null>(null);
+  const usageCostOpen = signal(false);
+  const fetchedAutoRuns = signal<RunRecord[]>([]);
+
+  let runsReqSeq = 0;
+  const loadRecentRuns = async () => {
+    const seq = ++runsReqSeq;
+    try {
+      const ws = getStatsScope() === "workspace" ? getActiveWorkspaceId() : "all";
+      const params = ["limit=50"];
+      if (ws && ws !== "all") params.push(`workspace_id=${encodeURIComponent(ws)}`);
+      const raw = await MarkletNative.request("GET", `/api/v1/sessions?${params.join("&")}`, null);
+      if (seq !== runsReqSeq) return;
+      const res = JSON.parse(raw) as { runs?: RunRecord[] };
+      fetchedAutoRuns.set(res.runs ?? []);
+    } catch {
+      // Fall back cleanly to store runs if endpoint is unavailable
+    }
+  };
+
+  effect(() => {
+    void getActiveWorkspaceId();
+    void getStatsScope();
+    void loadRecentRuns();
+  });
 
   const stats = () => getStatsOverview();
   const compact = () => getUiDensity() === "compact";
-  const activeRuns = () => stats()?.active_runs ?? [];
-  const pendingApprovals = () => stats()?.pending_approvals ?? [];
+  const scopeMatches = (workspaceId: string) =>
+    getStatsScope() !== "workspace" || workspaceId === getActiveWorkspaceId();
+
+  const pendingApprovals = (): ApprovalRequestRecord[] => {
+    const map = new Map<string, ApprovalRequestRecord>();
+    for (const apr of stats()?.pending_approvals ?? []) {
+      if (scopeMatches(apr.workspace_id)) map.set(apr.approval_id, apr);
+    }
+    for (const apr of getPendingApprovals()) {
+      if (scopeMatches(apr.workspace_id) && !map.has(apr.approval_id)) {
+        map.set(apr.approval_id, apr);
+      }
+    }
+    return Array.from(map.values());
+  };
+
+  const pendingHumanInputs = () =>
+    getPendingHumanInputs().filter((req) => scopeMatches(req.workspace_id));
+
+  const autoRuns = (): RunRecord[] => {
+    const map = new Map<string, RunRecord>();
+    for (const r of fetchedAutoRuns()) {
+      if (scopeMatches(r.workspace_id) && isAutorunOrigin(r.source, r.origin)) {
+        map.set(r.trace_id, r);
+      }
+    }
+    for (const r of getRuns()) {
+      if (scopeMatches(r.workspace_id) && isAutorunOrigin(r.source, r.origin) && !map.has(r.trace_id)) {
+        map.set(r.trace_id, r);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.started_at.localeCompare(a.started_at));
+  };
+
+  const scopedScheduleStatuses = () =>
+    getScheduleStatuses().filter((s) => scopeMatches(s.workspace_id));
+
   const dailyPoints = () => (stats()?.daily ?? []).slice(-14);
   const modelRows = () => stats()?.by_model ?? [];
   const workflowRows = () => stats()?.by_workflow ?? [];
+
   const services = () => getServiceStatuses();
-  const runningServiceCount = () =>
-    services().filter((s) => s.state === "running" || s.state === "starting").length;
-  const crashedServiceCount = () =>
-    services().filter((s) => s.state === "crashed").length;
+  const crashedServices = () => services().filter((s) => s.state === "crashed");
+  const crashedServiceCount = () => crashedServices().length;
 
   const budgetByWorkflowName = () => {
     const map: Record<string, TokenBudgetStatus> = {};
@@ -164,48 +255,48 @@ export function OverviewPage() {
 
   const showOnboarding = () => !getOnboardingDismissed() && (stats()?.total_runs ?? 0) === 0;
 
-  const handleCancel = async (traceId: string) => {
-    if (cancellingTraceId()) return;
-    cancellingTraceId.set(traceId);
-    try {
-      await cancelRun(traceId);
-    } catch (err) {
-      pushToast({
-        title: L("Failed to cancel run", "中止运行失败"),
-        description: err instanceof Error ? err.message : String(err),
-        tone: "danger",
-      });
-    } finally {
-      cancellingTraceId.set(null);
-    }
-  };
-
-  const handleServiceAction = async (svc: ManagedServiceStatus, action: "start" | "restart") => {
+  const handleRestartService = async (svc: ManagedServiceStatus) => {
     if (serviceActionId()) return;
     serviceActionId.set(svc.id);
     try {
-      if (action === "start") {
-        await startManagedService(svc.id, svc.workspace_id);
-      } else {
-        await restartManagedService(svc.id, svc.workspace_id);
-      }
+      await restartManagedService(svc.id, svc.workspace_id);
       pushToast({
-        title:
-          action === "start"
-            ? L(`Started service ${svc.name || svc.id}`, `已启动服务 ${svc.name || svc.id}`)
-            : L(`Restarted service ${svc.name || svc.id}`, `已重启服务 ${svc.name || svc.id}`),
+        title: L(`Restarted service ${svc.name || svc.id}`, `已重启服务 ${svc.name || svc.id}`),
         tone: "success",
         timeoutMs: 2500,
       });
     } catch (err) {
       pushToast({
-        title: L("Service operation failed", "服务操作失败"),
+        title: L("Service operation failed", "后台服务操作失败"),
         description: err instanceof Error ? err.message : String(err),
         tone: "danger",
       });
     } finally {
       serviceActionId.set(null);
     }
+  };
+
+  const handleManageServices = () => {
+    setToolsTab("services");
+    selectSection("tools");
+  };
+
+  const handleManageAutorun = () => {
+    setWorkflowDirectoryFilter("autorun");
+    selectSection("workflows");
+    closeWorkflowEditor();
+  };
+
+  const handleRefreshOverview = () => {
+    void Promise.all([
+      refreshStats(),
+      refreshSchedules(),
+      refreshServices(),
+      refreshKnowledgeGaps(),
+      refreshApprovals(),
+      refreshHumanInputs(),
+      loadRecentRuns(),
+    ]);
   };
 
   return (
@@ -238,16 +329,9 @@ export function OverviewPage() {
           />
           <IconButton
             icon="refresh"
-            label={L("Refresh dashboard", "刷新概览")}
+            label={L("Refresh overview", "刷新概览")}
             testID="overview-refresh-btn"
-            onPress={() =>
-              void Promise.all([
-                refreshStats(),
-                refreshSchedules(),
-                refreshServices(),
-                refreshKnowledgeGaps(),
-              ])
-            }
+            onPress={handleRefreshOverview}
           />
           <Button
             variant="primary"
@@ -276,78 +360,152 @@ export function OverviewPage() {
               </View>
               <Text style={{ fontSize: 13.5, color: colors.muted }}>
                 {L(
-                  "Live session activity, token & cost analytics, and scheduled workflow health.",
-                  "实时掌握会话运行状态、多模型 Token 与费用消耗及定时任务健康度。",
+                  "Pending reviews, workflow quality, automated run health, and workspace usage.",
+                  "集中处理待办审批、反馈与知识缺口、自动运行健康度及用量统计。",
                 )}
               </Text>
             </>
           </PageHeader>
 
+          {/* 1. Conditional Abnormal Background Service Alert (only when crashedServiceCount() > 0) */}
+          <OverviewServiceAlertBanner
+            crashedServices={crashedServices()}
+            serviceActionId={serviceActionId()}
+            onRestartService={(svc) => void handleRestartService(svc)}
+            onManageServices={handleManageServices}
+          />
+
+          {/* 2. Conditional Onboarding Banner */}
           <If when={showOnboarding()}>
             <OnboardingBanner />
           </If>
 
-          <OverviewLiveActivitySection
-            activeRuns={activeRuns()}
+          {/* 3. Needs me */}
+          <OverviewNeedsMeSection
             pendingApprovals={pendingApprovals()}
-            cancellingTraceId={cancellingTraceId()}
-            onCancelRun={(tid) => void handleCancel(tid)}
+            pendingHumanInputs={pendingHumanInputs()}
           />
 
-          <OverviewServicesSection
-            services={services()}
-            runningServiceCount={runningServiceCount()}
-            crashedServiceCount={crashedServiceCount()}
-            serviceActionId={serviceActionId()}
-            onServiceAction={(svc, action) => void handleServiceAction(svc, action)}
-          />
-
-          <View testID="overview-kpi-strip" style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-            <MetricCard
-              testID="overview-kpi-runs"
-              label={L("Workflow Runs", "运行次数")}
-              value={String(stats()?.total_runs ?? 0)}
-              sub={successRateLabel()}
-            />
-            <MetricCard
-              testID="overview-kpi-tokens"
-              label={L("Total Tokens", "Token 总消耗")}
-              value={formatCompactTokens(stats()?.tokens.total_tokens ?? 0)}
-              sub={tokenSubLabel()}
-              badge={stats()?.tokens.estimated ? L("~Est.", "~含估算") : undefined}
-              badgeVariant="warn"
-            />
-            <MetricCard
-              testID="overview-kpi-cost"
-              label={L("Estimated Cost", "估算费用")}
-              value={costDisplay().main}
-              sub={costDisplay().sub}
-            />
-            <MetricCard
-              testID="overview-kpi-latency"
-              label={L("Avg Latency", "平均耗时")}
-              value={formatDuration(stats()?.avg_latency_ms ?? 0)}
-              sub={L(
-                `${stats()?.cancelled_runs ?? 0} cancelled · ${stats()?.failed_runs ?? 0} failed`,
-                `${stats()?.cancelled_runs ?? 0} 已取消 · ${stats()?.failed_runs ?? 0} 失败`,
-              )}
-            />
-          </View>
-
-          <OverviewDailyTrendSection
-            dailyPoints={dailyPoints()}
-            maxDailyTokens={maxDailyTokens()}
-          />
-
-          <OverviewModelBreakdownSection modelRows={modelRows()} />
-
-          <OverviewWorkflowsAndSchedulesSection
-            workflowRows={workflowRows()}
-            budgetByWorkflowName={budgetByWorkflowName()}
-            scheduleStatuses={getScheduleStatuses()}
-          />
-
+          {/* 4. Quality (30-day Feedback & Knowledge Gaps) */}
           <OverviewKnowledgeGapsSection />
+
+          {/* 5. Auto-run health */}
+          <OverviewAutorunHealthSection
+            autoRuns={autoRuns()}
+            scheduleStatuses={scopedScheduleStatuses()}
+            onManageAutorun={handleManageAutorun}
+          />
+
+          {/* 6. Usage & cost (collapsed by default) */}
+          <View
+            testID="overview-usage-cost-section"
+            style={{
+              borderRadius: corner.field + 2,
+              borderCurve: "continuous",
+              borderWidth: 1,
+              borderColor: cardEdge(),
+              backgroundColor: colors.surface,
+              overflow: "hidden",
+            }}
+          >
+            <Collapsible
+              open={usageCostOpen()}
+              reveal={!reduceMotion()}
+              content={
+                <View
+                  style={{
+                    padding: 14,
+                    borderTopWidth: 1,
+                    borderTopColor: cardEdge(),
+                    gap: 16,
+                  }}
+                >
+                  <View testID="overview-kpi-strip" style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
+                    <MetricCard
+                      testID="overview-kpi-runs"
+                      label={L("Workflow Runs", "运行次数")}
+                      value={String(stats()?.total_runs ?? 0)}
+                      sub={successRateLabel()}
+                    />
+                    <MetricCard
+                      testID="overview-kpi-tokens"
+                      label={L("Total Tokens", "Token 总消耗")}
+                      value={formatCompactTokens(stats()?.tokens.total_tokens ?? 0)}
+                      sub={tokenSubLabel()}
+                      badge={stats()?.tokens.estimated ? L("~Est.", "~含估算") : undefined}
+                      badgeVariant="warn"
+                    />
+                    <MetricCard
+                      testID="overview-kpi-cost"
+                      label={L("Estimated Cost", "估算费用")}
+                      value={costDisplay().main}
+                      sub={costDisplay().sub}
+                    />
+                    <MetricCard
+                      testID="overview-kpi-latency"
+                      label={L("Avg Latency", "平均耗时")}
+                      value={formatDuration(stats()?.avg_latency_ms ?? 0)}
+                      sub={L(
+                        `${stats()?.cancelled_runs ?? 0} cancelled · ${stats()?.failed_runs ?? 0} failed`,
+                        `${stats()?.cancelled_runs ?? 0} 已取消 · ${stats()?.failed_runs ?? 0} 失败`,
+                      )}
+                    />
+                  </View>
+
+                  <OverviewDailyTrendSection
+                    dailyPoints={dailyPoints()}
+                    maxDailyTokens={maxDailyTokens()}
+                  />
+
+                  <OverviewModelBreakdownSection modelRows={modelRows()} />
+
+                  <OverviewTopWorkflowsSection
+                    workflowRows={workflowRows()}
+                    budgetByWorkflowName={budgetByWorkflowName()}
+                  />
+                </View>
+              }
+            >
+              <DisclosureButton
+                testID="overview-usage-cost-toggle"
+                expanded={usageCostOpen()}
+                accessibilityLabel={L("Usage & cost", "用量与费用")}
+                onPress={() => usageCostOpen.set(!usageCostOpen())}
+                hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  paddingHorizontal: 14,
+                  paddingVertical: 12,
+                  transitionProperty: reduceMotion() ? "none" : "background-color",
+                  transitionDuration: reduceMotion() ? 0 : duration.quick,
+                }}
+              >
+                <Icon name="coins" size={15} tint={colors.muted} />
+                <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
+                  {L("Usage & cost", "用量与费用")}
+                </Text>
+                <View style={{ flex: 1 }} />
+                <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>
+                  {[
+                    L(`${stats()?.total_runs ?? 0} runs`, `${stats()?.total_runs ?? 0} 次运行`),
+                    `${formatCompactTokens(stats()?.tokens.total_tokens ?? 0)} tok`,
+                    costDisplay().main,
+                  ].join(" · ")}
+                </Text>
+                <View
+                  style={{
+                    transform: [{ rotate: usageCostOpen() ? "90deg" : "0deg" }],
+                    transitionProperty: reduceMotion() ? "none" : "transform",
+                    transitionDuration: reduceMotion() ? 0 : duration.settle,
+                  }}
+                >
+                  <Icon name="chevron" size={14} tint={colors.faint} />
+                </View>
+              </DisclosureButton>
+            </Collapsible>
+          </View>
         </Column>
       </Scroll>
     </View>

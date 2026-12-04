@@ -123,8 +123,7 @@ async fn run_via_daemon(
                     if !json_output && !printed_run_header {
                         printed_run_header = true;
                         eprintln!(
-                            "[marklet] session={} trace={} workflow={} status={}",
-                            run.session_id,
+                            "[marklet] trace={} workflow={} status={}",
                             run.trace_id,
                             run.workflow_name,
                             run.status.as_str()

@@ -123,6 +123,8 @@ pub struct ConversationPolicy {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StepDefinition {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(rename = "type")]
     pub step_type: StepType,
     #[serde(default)]
@@ -375,6 +377,8 @@ pub fn compile_trigger_glob(raw_pattern: &str) -> Result<Regex, String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowFrontmatter {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -451,6 +455,8 @@ pub struct TokenBudgetStatus {
     pub exceeded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
+    #[serde(default)]
+    pub inherited: bool,
 }
 
 /// Parses and validates workflow `token_budget` window and token caps.
@@ -461,7 +467,7 @@ pub fn parse_token_budget(spec: &WorkflowTokenBudgetInput) -> Result<NormalizedT
     if matches!(spec.max_run_tokens, Some(0)) {
         return Err("token_budget.max_run_tokens must be greater than 0".to_string());
     }
-    if spec.max_tokens.is_none() && spec.max_run_tokens.is_none() {
+    if spec.enabled && spec.max_tokens.is_none() && spec.max_run_tokens.is_none() {
         return Err("token_budget must specify max_tokens and/or max_run_tokens".to_string());
     }
 
@@ -665,6 +671,8 @@ pub struct PromptSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedWorkflow {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub description: Option<String>,
     pub model: Option<String>,
     #[serde(default)]

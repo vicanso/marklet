@@ -85,10 +85,10 @@ export function WorkflowConversationSection(props: WorkflowConversationSectionPr
               </Field>
             </View>
             <View style={{ flex: 1, minWidth: 0 }}>
-              <Field label={L("Idle TTL", "会话过期 (TTL)")}>
+              <Field label={L("Idle TTL", "对话过期 (TTL)")}>
                 <Input
                   testID="wf-setting-conversation-ttl"
-                  accessibilityLabel={L("Conversation idle TTL", "会话空闲过期时间")}
+                  accessibilityLabel={L("Conversation idle TTL", "对话空闲过期时间")}
                   value={ttlValue()}
                   placeholder="24h"
                   onChange={(val) => updatePolicy({ ttl: val })}

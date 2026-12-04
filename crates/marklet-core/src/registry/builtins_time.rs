@@ -1,6 +1,6 @@
 use jiff::civil::{date, Date, Weekday};
 use jiff::tz::TimeZone;
-use jiff::{ToSpan, Zoned};
+use jiff::{ToSpan, ZonedDateTime};
 use serde_json::{json, Value};
 
 use crate::config::workspace::WeekStart;
@@ -21,12 +21,12 @@ pub(crate) fn days_since_week_start(w: Weekday, week_start: WeekStart) -> i64 {
     }
 }
 
-pub(crate) fn midnight_zdt(d: Date, tz: &TimeZone) -> Result<Zoned, String> {
-    d.to_zoned(tz.clone())
+pub(crate) fn midnight_zdt(d: Date, tz: &TimeZone) -> Result<ZonedDateTime, String> {
+    d.to_zoned_datetime(tz.clone())
         .map_err(|e| format!("invalid date boundary in timezone: {e}"))
 }
 
-fn date_bounds(start: Date, end: Date, tz: &TimeZone) -> Result<(Zoned, Zoned), String> {
+fn date_bounds(start: Date, end: Date, tz: &TimeZone) -> Result<(ZonedDateTime, ZonedDateTime), String> {
     Ok((midnight_zdt(start, tz)?, midnight_zdt(end, tz)?))
 }
 
@@ -37,9 +37,9 @@ pub(crate) fn quarter_start_month(month: i8) -> i8 {
 /// Compute half-open `[start, end)` zoned bounds and label for spec §4.7.3 range keywords.
 pub(crate) fn compute_time_range_bounds(
     raw_keyword: &str,
-    zdt: &Zoned,
+    zdt: &ZonedDateTime,
     week_start: WeekStart,
-) -> Result<(Zoned, Zoned, String), String> {
+) -> Result<(ZonedDateTime, ZonedDateTime, String), String> {
     let label = raw_keyword.trim();
     if label.is_empty() {
         return Err("range cannot be empty".to_string());
@@ -144,7 +144,7 @@ pub(crate) fn compute_time_range_bounds(
 /// Compute a half-open `[start, end)` zoned range for spec §4.7.3 keywords.
 pub(super) fn compute_time_range(
     raw_keyword: &str,
-    zdt: &Zoned,
+    zdt: &ZonedDateTime,
     week_start: WeekStart,
 ) -> Result<Value, String> {
     let (start, end, label) = compute_time_range_bounds(raw_keyword, zdt, week_start)?;

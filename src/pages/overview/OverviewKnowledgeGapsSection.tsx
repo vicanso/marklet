@@ -21,7 +21,6 @@ import {
   Empty,
   Icon,
   IconButton,
-  SectionLabel,
   tints,
 } from "../../ui";
 import { OverviewKnowledgeGapWriteModal } from "./OverviewKnowledgeGapWriteModal";
@@ -81,8 +80,13 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
           flexWrap: "wrap",
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <SectionLabel title={L("Feedback & knowledge gaps", "反馈与知识缺口")} />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <Text style={{ fontSize: 13, fontWeight: "600", color: colors.muted }}>
+            {L("Quality", "质量")}
+          </Text>
+          <Text style={{ fontSize: 12.5, color: colors.faint }}>
+            {L("Feedback & knowledge gaps", "反馈与知识缺口")}
+          </Text>
           <Badge
             size="sm"
             variant="neutral"

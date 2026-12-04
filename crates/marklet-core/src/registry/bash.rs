@@ -49,7 +49,7 @@ pub fn validate_tool_args(schema: &Value, args: &Value) -> Result<(), String> {
         .map_err(|e| format!("invalid tool parameter schema: {e}"))?;
     let errors: Vec<String> = validator
         .iter_errors(args)
-        .map(|err| format!("{} ({})", err, err.instance_path))
+        .map(|err| format!("{} ({})", err, err.instance_path()))
         .collect();
     if errors.is_empty() {
         Ok(())

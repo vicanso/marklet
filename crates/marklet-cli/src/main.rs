@@ -9,7 +9,7 @@ use marklet_core::registry::mcp::run_demo_mcp_stdio_server;
 use marklet_daemon::default_daemon_port;
 
 use commands::{
-    cmd_approve, cmd_check, cmd_human_input, cmd_index, cmd_migrate_jobs, cmd_serve,
+    cmd_approve, cmd_check, cmd_human_input, cmd_index, cmd_migrate_jobs, cmd_runs, cmd_serve,
     cmd_sessions, cmd_test, cmd_trace, cmd_types,
 };
 use eval_cmd::cmd_eval;
@@ -38,7 +38,7 @@ enum Commands {
         workflow: String,
         #[arg(long, default_value = "{}")]
         input: String,
-        #[arg(long)]
+        #[arg(long, hide = true)]
         session: Option<String>,
         #[arg(long)]
         workspace: Option<String>,
@@ -83,12 +83,30 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// List recent sessions recorded in the local store
+    /// List recent top-level runs recorded in the local store
+    Runs {
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long)]
+        include_debug: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Deprecated alias for `marklet runs`
+    #[command(hide = true)]
     Sessions {
         #[arg(long)]
         workspace: Option<String>,
         #[arg(long)]
         status: Option<String>,
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long)]
+        include_debug: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -162,11 +180,20 @@ async fn main() {
             model,
             json,
         } => cmd_eval(workflow, workspace, case, model, json).await,
+        Commands::Runs {
+            workspace,
+            status,
+            origin,
+            include_debug,
+            limit,
+        } => cmd_runs(workspace, status, origin, include_debug, limit).await,
         Commands::Sessions {
             workspace,
             status,
+            origin,
+            include_debug,
             limit,
-        } => cmd_sessions(workspace, status, limit).await,
+        } => cmd_sessions(workspace, status, origin, include_debug, limit).await,
         Commands::Trace { trace_id } => cmd_trace(&trace_id).await,
         Commands::Approve {
             approval_id,

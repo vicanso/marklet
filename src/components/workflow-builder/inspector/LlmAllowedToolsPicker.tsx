@@ -126,9 +126,14 @@ function WildcardToolGroupCard(props: {
   );
 }
 
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inlineDiagnostics";
+import { InlineFieldDiagnosticCallout } from "./InlineFieldDiagnosticCallout";
+
 export function LlmAllowedToolsPicker(props: {
   tools: UnifiedToolInfo[];
   whitelist: string[] | undefined;
+  fieldDiagnostic?: FieldDiagnosticSummary;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
   onUpdateTools: (nextTools: string[] | undefined) => void;
 }) {
   const builtinTools = () => props.tools.filter(isBuiltinTool);
@@ -271,6 +276,11 @@ export function LlmAllowedToolsPicker(props: {
           </If>
         </View>
       </If>
+      <InlineFieldDiagnosticCallout
+        summary={props.fieldDiagnostic}
+        onApplyQuickFix={props.onApplyQuickFix}
+        testIDPrefix="wf-diag-step-tools"
+      />
     </Field>
   );
 }

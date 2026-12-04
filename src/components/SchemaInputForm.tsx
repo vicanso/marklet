@@ -87,6 +87,46 @@ export function initSchemaFormValues(
   return out;
 }
 
+/**
+ * Reconciles active form values when a workflow's schema changes: fills new fields, updates
+ * unedited fields whose schema default changed, preserves user edits, and drops removed unedited
+ * schema fields.
+ */
+export function reconcileSchemaFormValues(
+  current: Record<string, string>,
+  prevDefaults: Record<string, string>,
+  nextDefaults: Record<string, string>,
+  fields: InferredInputField[],
+): { values: Record<string, string>; changed: boolean } {
+  let changed = false;
+  const values: Record<string, string> = { ...current };
+  const validNames = new Set(fields.map((f) => f.name));
+
+  for (const f of fields) {
+    const nextVal = nextDefaults[f.name] ?? "";
+    if (!(f.name in values)) {
+      values[f.name] = nextVal;
+      changed = true;
+    } else if (
+      f.name in prevDefaults &&
+      prevDefaults[f.name] !== nextVal &&
+      values[f.name] === prevDefaults[f.name]
+    ) {
+      values[f.name] = nextVal;
+      changed = true;
+    }
+  }
+
+  for (const key of Object.keys(values)) {
+    if (!validNames.has(key) && key in prevDefaults && values[key] === prevDefaults[key]) {
+      delete values[key];
+      changed = true;
+    }
+  }
+
+  return { values, changed };
+}
+
 /** Coerce string-keyed form values into a typed JSON payload matching `fields`. */
 export function buildPayloadFromSchemaValues(
   fields: InferredInputField[],

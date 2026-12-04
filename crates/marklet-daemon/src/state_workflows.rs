@@ -7,6 +7,7 @@ use marklet_core::config::workflow::{
     parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity, ParsedWorkflow,
     TokenBudgetStatus, WorkflowValidationOptions,
 };
+use marklet_core::config::workspace::{resolve_effective_token_budget, WorkspaceConfig};
 use marklet_core::engine::events::RunEvent;
 use marklet_core::engine::runner::evaluate_workflow_token_budget;
 use marklet_core::testing::{
@@ -24,10 +25,11 @@ impl DaemonState {
     pub(crate) async fn compute_token_budget_status(
         &self,
         workspace_id: &str,
+        ws_config: &WorkspaceConfig,
         parsed: &ParsedWorkflow,
     ) -> Option<TokenBudgetStatus> {
-        let budget = parsed.token_budget.as_ref()?;
-        evaluate_workflow_token_budget(
+        let (budget, inherited) = resolve_effective_token_budget(parsed, ws_config)?;
+        let mut status = evaluate_workflow_token_budget(
             &self.store,
             workspace_id,
             &parsed.name,
@@ -36,7 +38,9 @@ impl DaemonState {
             0,
         )
         .await
-        .ok()
+        .ok()?;
+        status.inherited = inherited;
+        Some(status)
     }
 
     /// Lists all workflows in `workspace_id` with diagnostics, inferred inputs, and budget state.
@@ -100,7 +104,7 @@ impl DaemonState {
                         enabled: s.enabled,
                     });
                     let token_budget_status = self
-                        .compute_token_budget_status(workspace_id, &parsed)
+                        .compute_token_budget_status(workspace_id, &rt.workspace_config, &parsed)
                         .await;
                     let callable_as_tool = parsed
                         .description
@@ -110,6 +114,7 @@ impl DaemonState {
                         && parsed.output_schema.is_some();
                     list.push(WorkflowSummary {
                         name: parsed.name,
+                        title: parsed.title,
                         file_name,
                         description: parsed.description,
                         model: parsed.model,
@@ -125,6 +130,7 @@ impl DaemonState {
                 Err(diags) => {
                     list.push(WorkflowSummary {
                         name: fallback_name,
+                        title: None,
                         file_name,
                         description: Some("Syntax error in Markdown frontmatter".to_string()),
                         model: None,
@@ -223,10 +229,11 @@ impl DaemonState {
                 }
                 let inputs = infer_input_fields_with_workspace(&parsed, Some(ws_path));
                 let token_budget_status = self
-                    .compute_token_budget_status(&rt.workspace.id, &parsed)
+                    .compute_token_budget_status(&rt.workspace.id, &rt.workspace_config, &parsed)
                     .await;
                 WorkflowDetail {
                     name: parsed.name.clone(),
+                    title: parsed.title.clone(),
                     file_name: file_name.to_string(),
                     raw_markdown: raw.to_string(),
                     parsed: Some(parsed),
@@ -237,6 +244,7 @@ impl DaemonState {
             }
             Err(diagnostics) => WorkflowDetail {
                 name: fallback_name.to_string(),
+                title: None,
                 file_name: file_name.to_string(),
                 raw_markdown: raw.to_string(),
                 parsed: None,

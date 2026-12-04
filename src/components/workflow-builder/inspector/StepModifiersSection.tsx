@@ -13,11 +13,15 @@ import {
   Switch,
 } from "../../../ui";
 import { buildNextStepOptions, buildOnLimitOptions } from "../helpers";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inlineDiagnostics";
+import { InlineFieldDiagnosticCallout } from "./InlineFieldDiagnosticCallout";
 
 export interface StepModifiersSectionProps {
   doc: EditableWorkflowDoc;
   step: StepDefinition;
   hydrateVersion: number;
+  fieldDiagnostics?: Record<string, FieldDiagnosticSummary>;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
   onUpdateStep: (updater: (step: StepDefinition) => StepDefinition) => void;
 }
 
@@ -88,6 +92,11 @@ export function StepModifiersSection(props: StepModifiersSectionProps) {
                   }
                 />
               </Field>
+              <InlineFieldDiagnosticCallout
+                summary={props.fieldDiagnostics?.foreach}
+                onApplyQuickFix={props.onApplyQuickFix}
+                testIDPrefix="wf-diag-step-foreach"
+              />
             </View>
             <View style={{ flex: 1, minWidth: 110 }}>
               <Field label={L("Item variable (item_var)", "迭代变量名")}>
@@ -141,6 +150,11 @@ export function StepModifiersSection(props: StepModifiersSectionProps) {
                   }
                 />
               </Field>
+              <InlineFieldDiagnosticCallout
+                summary={props.fieldDiagnostics?.concurrency}
+                onApplyQuickFix={props.onApplyQuickFix}
+                testIDPrefix="wf-diag-step-concurrency"
+              />
             </View>
             <View style={{ flex: 1, minWidth: 160 }}>
               <Field label={L("Parallel group (parallel)", "并行组名 (parallel)")}>
@@ -156,6 +170,11 @@ export function StepModifiersSection(props: StepModifiersSectionProps) {
                   }
                 />
               </Field>
+              <InlineFieldDiagnosticCallout
+                summary={props.fieldDiagnostics?.parallel}
+                onApplyQuickFix={props.onApplyQuickFix}
+                testIDPrefix="wf-diag-step-parallel"
+              />
             </View>
           </View>
         </View>
@@ -177,6 +196,11 @@ export function StepModifiersSection(props: StepModifiersSectionProps) {
               }
             />
           </Field>
+          <InlineFieldDiagnosticCallout
+            summary={props.fieldDiagnostics?.timeout}
+            onApplyQuickFix={props.onApplyQuickFix}
+            testIDPrefix="wf-diag-step-timeout"
+          />
         </View>
         <If when={props.step.type !== "input"}>
           <View style={{ flex: 1, minWidth: 110 }}>
@@ -241,6 +265,11 @@ export function StepModifiersSection(props: StepModifiersSectionProps) {
               }
             />
           </Field>
+          <InlineFieldDiagnosticCallout
+            summary={props.fieldDiagnostics?.on_error ?? props.fieldDiagnostics?.retry}
+            onApplyQuickFix={props.onApplyQuickFix}
+            testIDPrefix="wf-diag-step-on-error"
+          />
         </View>
       </View>
 
@@ -258,6 +287,11 @@ export function StepModifiersSection(props: StepModifiersSectionProps) {
           }
         />
       </Field>
+      <InlineFieldDiagnosticCallout
+        summary={props.fieldDiagnostics?.next ?? props.fieldDiagnostics?.terminal}
+        onApplyQuickFix={props.onApplyQuickFix}
+        testIDPrefix="wf-diag-step-next"
+      />
 
       <View style={{ flexDirection: "row", alignItems: "center", gap: 20, flexWrap: "wrap" }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -314,6 +348,11 @@ export function StepModifiersSection(props: StepModifiersSectionProps) {
               }}
             />
           </Field>
+          <InlineFieldDiagnosticCallout
+            summary={props.fieldDiagnostics?.max_visits ?? props.fieldDiagnostics?.on_limit}
+            onApplyQuickFix={props.onApplyQuickFix}
+            testIDPrefix="wf-diag-step-max-visits"
+          />
         </View>
         <If when={typeof props.step.max_visits === "number"}>
           <View style={{ flex: 1, minWidth: 180 }}>

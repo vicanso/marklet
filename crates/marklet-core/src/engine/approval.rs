@@ -51,7 +51,7 @@ pub fn validate_value_against_schema(
         .map_err(|e| format!("invalid JSON schema for {label}: {e}"))?;
     let errors: Vec<String> = validator
         .iter_errors(instance)
-        .map(|e| format!("{} ({})", e, e.instance_path))
+        .map(|e| format!("{} ({})", e, e.instance_path()))
         .collect();
     if errors.is_empty() {
         Ok(())

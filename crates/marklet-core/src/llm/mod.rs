@@ -336,7 +336,7 @@ fn parse_and_validate_json(
         .map_err(|e| format!("invalid JSON: {e} (content: {cleaned})"))?;
     let errors: Vec<String> = validator
         .iter_errors(&parsed)
-        .map(|err| format!("{} ({})", err, err.instance_path))
+        .map(|err| format!("{} ({})", err, err.instance_path()))
         .collect();
     if errors.is_empty() {
         Ok(parsed)

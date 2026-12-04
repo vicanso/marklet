@@ -11,6 +11,53 @@ resolver = "2"
 version = "0.1.0"
 edition = "2024"
 
+[workspace.dependencies]
+# Internal workspace crates
+marklet-core = { path = "crates/marklet-core" }
+marklet-daemon = { path = "crates/marklet-daemon" }
+
+# External crates
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.23"
+calamine = "0.39"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+dotenvy = "0.15"
+futures = "0.3"
+genai = { version = "0.7", default-features = false, features = ["system-proxy"] }
+getrandom = "0.4"
+globset = "0.4"
+hmac = "0.13"
+htmd = "0.7"
+hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http1", "http2", "tls12", "logging"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "serde", "tz-system", "tz-fat", "tzdb-bundle-platform", "tzdb-zoneinfo", "tzdb-concatenated"] }
+jsonschema = { version = "0.64", default-features = false }
+md-5 = "0.11"
+notify = "9"
+pdf-extract = "0.12"
+quickjs-jit = { version = "0.14.2", default-features = false, features = ["std", "loader"] }
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha1 = "0.11"
+sha2 = "0.11"
+sqlparser = "0.64"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "mysql", "json", "chrono"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = "0.7"
+tower = "0.5"
+tower-http = { version = "0.7", features = ["cors"] }
+uuid = { version = "1", features = ["v4"] }
+
 [profile.release]
 opt-level = "s"
 codegen-units = 1

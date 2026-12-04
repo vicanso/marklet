@@ -901,3 +901,197 @@ cases:
     let reg_v: serde_json::Value = serde_json::from_slice(&reg_eval.stdout).unwrap();
     assert_eq!(reg_v["results"][0]["diff_status"], "regression", "{reg_v}");
 }
+
+#[test]
+fn phase10_p2_cli_runs_and_deprecated_sessions_alias() {
+    use marklet_core::config::actors::Actor;
+    use marklet_core::engine::events::{RunOrigin, RunRecord, RunStatus};
+    use marklet_core::llm::TokenUsage;
+    use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
+
+    let bin = env!("CARGO_BIN_EXE_marklet");
+    let home = TempDirGuard::new("marklet_cli_runs_home");
+    let ws = TempDirGuard::new("marklet_cli_runs_ws");
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::create_dir_all(ws.path().join("workflows")).unwrap();
+    std::fs::write(ws.path().join("config/tools.yaml"), "tools: []\n").unwrap();
+    std::fs::write(
+        ws.path().join("workflows/echo_cli.md"),
+        "---\nname: echo_cli\nsteps:\n  - id: out\n    type: end\n---\n## out\nok\n",
+    )
+    .unwrap();
+
+    // 1. Run workflow via CLI -> persisted with origin.kind = "api"
+    let run_out = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args([
+            "run",
+            "echo_cli",
+            "--workspace",
+            &ws.path().display().to_string(),
+            "--input",
+            r#"{"q":"cli-api-run"}"#,
+            "--no-interactive",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let cli_run_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    let cli_trace = cli_run_json["trace_id"].as_str().unwrap().to_string();
+    let ws_id = cli_run_json["workspace_id"].as_str().unwrap().to_string();
+    assert_eq!(cli_run_json["origin"]["kind"], "api");
+
+    // 2. Seed schedule root, workflow_call child, debug root, and eval root into state.db
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let store = TursoStore::open(&home.path().join("state.db")).await.unwrap();
+        let ws_rec = WorkspaceRecord {
+            id: ws_id.clone(),
+            name: "cli_ws".to_string(),
+            path: ws.path().canonicalize().unwrap().to_string_lossy().to_string(),
+            created_at: "2026-12-04T10:00:00Z".to_string(),
+        };
+        store.upsert_workspace(&ws_rec).await.unwrap();
+        let mk = |trace_id: &str,
+                  source: &str,
+                  origin_kind: &str,
+                  parent: Option<&str>,
+                  ts: &str| RunRecord {
+            trace_id: trace_id.to_string(),
+            session_id: format!("sess_{trace_id}"),
+            workspace_id: ws_id.clone(),
+            workspace_name: "cli_ws".to_string(),
+            workflow_name: "echo_cli".to_string(),
+            source: source.to_string(),
+            origin: RunOrigin {
+                kind: origin_kind.to_string(),
+                trigger_id: None,
+            },
+            actor: Actor::local(),
+            parent_trace_id: parent.map(str::to_string),
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Completed,
+            input_json: serde_json::json!({ "q": trace_id }),
+            final_output: Some("ok".to_string()),
+            error: None,
+            total_tokens: TokenUsage::default(),
+            latency_ms: 5,
+            started_at: ts.to_string(),
+            finished_at: Some(ts.to_string()),
+        };
+        store
+            .insert_run(&mk(
+                "trc_cli_sched",
+                "schedule",
+                "schedule",
+                None,
+                "2026-12-04T10:01:00Z",
+            ))
+            .await
+            .unwrap();
+        store
+            .insert_run(&mk(
+                "trc_cli_child",
+                "subworkflow:echo_cli",
+                "workflow_call",
+                Some("trc_cli_sched"),
+                "2026-12-04T10:01:05Z",
+            ))
+            .await
+            .unwrap();
+        store
+            .insert_run(&mk(
+                "trc_cli_debug",
+                "debug",
+                "debug",
+                None,
+                "2026-12-04T10:02:00Z",
+            ))
+            .await
+            .unwrap();
+        store
+            .insert_run(&mk(
+                "trc_cli_eval",
+                "eval",
+                "eval",
+                None,
+                "2026-12-04T10:03:00Z",
+            ))
+            .await
+            .unwrap();
+    });
+
+    // 3. `marklet runs` and `marklet sessions` produce identical stdout; `sessions` prints deprecation warning
+    let out_runs = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["runs", "--workspace", &ws_id])
+        .output()
+        .unwrap();
+    assert!(
+        out_runs.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_runs.stderr)
+    );
+    let runs_stdout = String::from_utf8_lossy(&out_runs.stdout);
+    assert!(out_runs.stderr.is_empty(), "{:?}", String::from_utf8_lossy(&out_runs.stderr));
+    assert!(!runs_stdout.contains("SESSION"), "{runs_stdout}");
+    assert!(runs_stdout.contains(&cli_trace), "{runs_stdout}");
+    assert!(runs_stdout.contains("trc_cli_sched"), "{runs_stdout}");
+    assert!(!runs_stdout.contains("trc_cli_child"), "{runs_stdout}");
+    assert!(!runs_stdout.contains("trc_cli_debug"), "{runs_stdout}");
+    assert!(!runs_stdout.contains("trc_cli_eval"), "{runs_stdout}");
+
+    let out_sessions = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["sessions", "--workspace", &ws_id])
+        .output()
+        .unwrap();
+    assert!(out_sessions.status.success());
+    assert_eq!(out_sessions.stdout, out_runs.stdout);
+    let sess_stderr = String::from_utf8_lossy(&out_sessions.stderr);
+    assert!(
+        sess_stderr.contains("warning: 'marklet sessions' is deprecated; use 'marklet runs' instead."),
+        "{sess_stderr}"
+    );
+
+    // 4. --origin and --include-debug filters
+    let out_dbg_only = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["runs", "--workspace", &ws_id, "--origin", "debug"])
+        .output()
+        .unwrap();
+    assert!(out_dbg_only.status.success());
+    let dbg_stdout = String::from_utf8_lossy(&out_dbg_only.stdout);
+    assert!(dbg_stdout.contains("trc_cli_debug"), "{dbg_stdout}");
+    assert!(!dbg_stdout.contains(&cli_trace), "{dbg_stdout}");
+    assert!(!dbg_stdout.contains("trc_cli_sched"), "{dbg_stdout}");
+
+    let out_inc_dbg = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["runs", "--workspace", &ws_id, "--include-debug"])
+        .output()
+        .unwrap();
+    assert!(out_inc_dbg.status.success());
+    let inc_dbg_stdout = String::from_utf8_lossy(&out_inc_dbg.stdout);
+    assert!(inc_dbg_stdout.contains("trc_cli_debug"), "{inc_dbg_stdout}");
+    assert!(inc_dbg_stdout.contains(&cli_trace), "{inc_dbg_stdout}");
+    assert!(inc_dbg_stdout.contains("trc_cli_sched"), "{inc_dbg_stdout}");
+    assert!(!inc_dbg_stdout.contains("trc_cli_eval"), "{inc_dbg_stdout}");
+
+    let out_api_only = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["runs", "--workspace", &ws.path().display().to_string(), "--origin", "api"])
+        .output()
+        .unwrap();
+    assert!(out_api_only.status.success());
+    let api_stdout = String::from_utf8_lossy(&out_api_only.stdout);
+    assert!(api_stdout.contains(&cli_trace), "{api_stdout}");
+    assert!(!api_stdout.contains("trc_cli_sched"), "{api_stdout}");
+}

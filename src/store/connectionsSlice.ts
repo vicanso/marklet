@@ -2,7 +2,7 @@ import { L } from "../lib/i18n";
 import { pushToast } from "../ui";
 import { refreshKnowledgeGaps } from "./evalsAndFeedbackSlice";
 import { refreshTools } from "./registrySlice";
-import { refreshHealth } from "./schedulesAndSystemSlice";
+import { refreshHealth, refreshSchedules } from "./schedulesAndSystemSlice";
 import { apiJson, getActiveWorkspaceId, storeSignals } from "./state";
 import type {
   ActorsOverviewResponse,
@@ -17,6 +17,7 @@ import type {
   KnowledgeUpsertResult,
   SqlIntrospectResponse,
   WeekStart,
+  WorkflowTokenBudget,
   WorkspaceTimeConfig,
 } from "./types";
 import { refreshActiveWorkflowDiagnostics, refreshWorkflows } from "./workflowsAndTestsSlice";
@@ -316,7 +317,11 @@ export async function refreshWorkspaceConfig(workspaceId: string = getActiveWork
 }
 
 export async function saveWorkspaceConfig(
-  update: { timezone?: string | null; week_start?: WeekStart | null },
+  update: {
+    timezone?: string | null;
+    week_start?: WeekStart | null;
+    default_token_budget?: WorkflowTokenBudget | null;
+  },
   workspaceId: string = getActiveWorkspaceId(),
 ): Promise<WorkspaceTimeConfig> {
   const res = await apiJson<WorkspaceTimeConfig>(
@@ -325,9 +330,13 @@ export async function saveWorkspaceConfig(
     update,
   );
   storeSignals.workspaceConfig.set(res);
-  await Promise.all([refreshWorkflows(workspaceId), refreshHealth()]);
+  await Promise.all([
+    refreshWorkflows(workspaceId),
+    refreshSchedules(workspaceId),
+    refreshHealth(),
+  ]);
   pushToast({
-    title: L("Saved workspace timezone & calendar", "已保存工作区时区与周起始日"),
+    title: L("Saved workspace timezone & settings", "已保存工作区时区与设置"),
     tone: "success",
   });
   return res;

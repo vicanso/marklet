@@ -230,6 +230,7 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
 
     Ok(ParsedWorkflow {
         name: fm.name,
+        title: fm.title,
         description: fm.description,
         model,
         is_single_prompt,

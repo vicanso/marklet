@@ -1,4 +1,4 @@
-import { Text, View } from "nsh";
+import { reduceMotion, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import {
   cleanSingleLinePreview,
@@ -10,7 +10,7 @@ import {
   runStatusLabel,
 } from "../../lib/statusFormat";
 import { formatDuration, formatLocalClock, since } from "../../lib/time";
-import type { SessionSummary } from "../../store/types";
+import type { Actor, RunOrigin, RunRecord, RunStatus, SessionSummary, TokenUsage } from "../../store/types";
 import {
   alpha,
   Badge,
@@ -19,35 +19,121 @@ import {
   duration,
   fill,
   Indicator,
+  mono,
   press,
   Separator,
 } from "../../ui";
+import { RunActorBadge } from "../../components/SqlExecutionCard";
 
 export interface SessionListRowProps {
-  session: SessionSummary;
+  /** Top-level Run record (preferred). */
+  run?: RunRecord;
+  /** Legacy summary input kept for standalone harness compatibility. */
+  session?: SessionSummary;
+  /** Resolved workflow display title when available. */
+  workflowTitle?: string | null;
+  /** Pending approval / human-input count for this run. */
+  pendingAttentionCount?: number;
   compact: boolean;
   showTopSeparator: boolean;
+  testID?: string;
   onOpen: (traceId: string) => void;
 }
 
-/** Single session/run record row showing previews, localized origin, token breakdown, latency, and timestamp. */
+/** Extract a concise single-line input preview from `RunRecord.input_json`. */
+export function summarizeRunInputPreview(inputJson: unknown): string {
+  if (inputJson === null || inputJson === undefined) return "";
+  if (typeof inputJson === "string") return cleanSingleLinePreview(inputJson);
+  if (typeof inputJson === "object" && !Array.isArray(inputJson)) {
+    const obj = inputJson as Record<string, unknown>;
+    for (const val of Object.values(obj)) {
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (trimmed && !/^https?:\/\//i.test(trimmed)) {
+          return cleanSingleLinePreview(trimmed).slice(0, 120);
+        }
+      }
+    }
+    const entries = Object.entries(obj).slice(0, 2);
+    if (entries.length > 0) {
+      return cleanSingleLinePreview(
+        entries
+          .map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`)
+          .join(", "),
+      ).slice(0, 120);
+    }
+    return "";
+  }
+  try {
+    return cleanSingleLinePreview(JSON.stringify(inputJson)).slice(0, 120);
+  } catch {
+    return cleanSingleLinePreview(String(inputJson)).slice(0, 120);
+  }
+}
+
+/** Single top-level Run row showing title, Run Origin, Actor, preview, token breakdown, latency, and timestamp. */
 export function SessionListRow(props: SessionListRowProps) {
-  const s = () => props.session;
+  const traceId = () => props.run?.trace_id ?? props.session?.latest_trace_id ?? "";
+  const workflowName = () => props.run?.workflow_name ?? props.session?.workflow_name ?? "";
+  const resolvedTitle = () => {
+    const t = props.workflowTitle?.trim();
+    return t && t.length > 0 ? t : workflowName();
+  };
+  const showSecondaryName = () => {
+    const t = props.workflowTitle?.trim();
+    return Boolean(t && t.length > 0 && t !== workflowName());
+  };
+  const status = (): RunStatus => props.run?.status ?? props.session?.status ?? "completed";
+  const source = () => props.run?.source ?? props.session?.source ?? "manual";
+  const origin = (): RunOrigin | null | undefined => props.run?.origin ?? props.session?.origin;
+  const actor = (): Actor | null | undefined => props.run?.actor ?? null;
+  const conversationKey = () => props.run?.conversation_key?.trim() || "";
+  const totalTokens = (): TokenUsage =>
+    props.run?.total_tokens ??
+    props.session?.total_tokens ?? {
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      total_tokens: 0,
+    };
+  const latencyMs = () => props.run?.latency_ms ?? props.session?.latency_ms ?? 0;
+  const displayTime = () =>
+    props.run
+      ? props.run.finished_at || props.run.started_at
+      : props.session?.updated_at ?? "";
+
+  const pendingApprovals = () =>
+    props.pendingAttentionCount ?? props.session?.pending_approvals ?? 0;
+
+  const originLabel = () => {
+    const base = localizeOriginKind(source(), origin());
+    const trig = origin()?.trigger_id?.trim();
+    return trig ? `${base}:${trig}` : base;
+  };
+
+  const inputPreview = () =>
+    props.run
+      ? summarizeRunInputPreview(props.run.input_json)
+      : cleanSingleLinePreview(props.session?.input_preview);
+
+  const outputPreview = () =>
+    props.run
+      ? cleanSingleLinePreview(props.run.final_output ?? props.run.error)
+      : cleanSingleLinePreview(props.session?.output_preview);
 
   const previewText = () => {
-    const inText = cleanSingleLinePreview(s().input_preview);
-    const outText = cleanSingleLinePreview(s().output_preview);
+    const inText = inputPreview();
+    const outText = outputPreview();
     if (inText && outText && inText !== outText) {
       return `${inText} → ${outText}`;
     }
-    return inText || outText || s().session_id;
+    return inText || outText || traceId();
   };
 
   const hasErrorPreview = () =>
-    s().status === "failed" && Boolean(cleanSingleLinePreview(s().output_preview));
+    (status() === "failed" || status() === "rejected") && Boolean(outputPreview());
 
   const tokenBreakdownMeta = () => {
-    const tok = s().total_tokens;
+    const tok = totalTokens();
     const parts: string[] = [];
     if ((tok?.total_tokens ?? 0) > 0 || (tok?.prompt_tokens ?? 0) > 0 || (tok?.completion_tokens ?? 0) > 0) {
       parts.push(
@@ -65,21 +151,27 @@ export function SessionListRow(props: SessionListRowProps) {
         ),
       );
     }
-    const clock = formatLocalClock(s().updated_at, true);
-    const rel = since(s().updated_at);
+    const clock = formatLocalClock(displayTime(), true);
+    const rel = since(displayTime());
     if (clock) parts.push(clock);
     if (rel) parts.push(rel);
     return parts.join(" · ");
   };
 
+  const rowTestID = () =>
+    props.testID ??
+    (props.run
+      ? `run-row-${props.run.trace_id}`
+      : `session-row-${props.session?.session_id ?? traceId()}`);
+
   return (
     <View
       role="button"
-      testID={`session-row-${s().session_id}`}
-      accessibilityLabel={`${s().workflow_name} ${runStatusLabel(s().status)} ${previewText()}`}
-      onPress={() => props.onOpen(s().latest_trace_id)}
+      testID={rowTestID()}
+      accessibilityLabel={`${resolvedTitle()} ${runStatusLabel(status())} ${previewText()}`}
+      onPress={() => props.onOpen(traceId())}
       hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-      activeStyle={{ transform: [{ scale: press.row }] }}
+      activeStyle={reduceMotion() ? undefined : { transform: [{ scale: press.row }] }}
       style={{
         position: "relative",
         minHeight: props.compact ? 48 : 58,
@@ -98,7 +190,7 @@ export function SessionListRow(props: SessionListRowProps) {
       <If when={props.showTopSeparator}>
         <Separator top inset={28} />
       </If>
-      <Indicator status={runStatusIndicator(s().status)} />
+      <Indicator status={runStatusIndicator(status())} />
       <View style={{ flex: 1, minWidth: 0, gap: props.compact ? 2 : 4 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <Text
@@ -109,30 +201,57 @@ export function SessionListRow(props: SessionListRowProps) {
               numberOfLines: 1,
             }}
           >
-            {s().workflow_name}
+            {resolvedTitle()}
           </Text>
+          <If when={showSecondaryName()}>
+            <Text
+              style={{
+                fontFamily: mono,
+                fontSize: 11.5,
+                color: colors.faint,
+                numberOfLines: 1,
+              }}
+            >
+              {workflowName()}
+            </Text>
+          </If>
           <Badge
             size="sm"
-            variant={runStatusBadgeVariant(s().status)}
-            label={runStatusLabel(s().status)}
+            variant={runStatusBadgeVariant(status())}
+            label={runStatusLabel(status())}
           />
           <Badge
             size="sm"
             variant="neutral"
-            label={localizeOriginKind(s().source, s().origin)}
+            label={originLabel()}
           />
-          <If when={s().pending_approvals > 0}>
-            <Badge
-              size="sm"
-              variant="warn"
-              label={L(`${s().pending_approvals} approval`, `${s().pending_approvals} 待审批`)}
-            />
-          </If>
-          <If when={s().run_count > 1}>
+          <RunActorBadge
+            actor={actor()}
+            testID={props.run ? `run-row-actor-${props.run.trace_id}` : undefined}
+          />
+          <If when={Boolean(conversationKey())}>
             <Badge
               size="sm"
               variant="neutral"
-              label={L(`${s().run_count} runs`, `${s().run_count} 次`)}
+              label={`${L("Conv", "对话")}: ${conversationKey()}`}
+            />
+          </If>
+          <If when={pendingApprovals() > 0}>
+            <Badge
+              size="sm"
+              variant="warn"
+              label={
+                status() === "waiting_input"
+                  ? L("Input needed", "待人工输入")
+                  : L(`${pendingApprovals()} approval`, `${pendingApprovals()} 待审批`)
+              }
+            />
+          </If>
+          <If when={!props.run && Boolean(props.session && props.session.run_count > 1)}>
+            <Badge
+              size="sm"
+              variant="neutral"
+              label={L(`${props.session!.run_count} runs`, `${props.session!.run_count} 次`)}
             />
           </If>
         </View>
@@ -152,22 +271,22 @@ export function SessionListRow(props: SessionListRowProps) {
           <Text
             style={{
               fontSize: 13,
-              fontWeight: (s().total_tokens?.total_tokens ?? 0) > 0 ? "600" : "400",
-              color: (s().total_tokens?.total_tokens ?? 0) > 0 ? colors.text : colors.faint,
+              fontWeight: (totalTokens()?.total_tokens ?? 0) > 0 ? "600" : "400",
+              color: (totalTokens()?.total_tokens ?? 0) > 0 ? colors.text : colors.faint,
               fontVariant: ["tabular-nums"],
             }}
           >
-            {`${s().total_tokens?.estimated ? "~" : ""}${formatIntComma(s().total_tokens?.total_tokens)} tok`}
+            {`${totalTokens()?.estimated ? "~" : ""}${formatIntComma(totalTokens()?.total_tokens)} tok`}
           </Text>
           <Text style={{ fontSize: 12, color: colors.faint }}>·</Text>
           <Text
             style={{
               fontSize: 12.5,
-              color: (s().total_tokens?.total_tokens ?? 0) > 0 ? colors.muted : colors.faint,
+              color: (totalTokens()?.total_tokens ?? 0) > 0 ? colors.muted : colors.faint,
               fontVariant: ["tabular-nums"],
             }}
           >
-            {formatDuration(s().latency_ms)}
+            {formatDuration(latencyMs())}
           </Text>
         </View>
         <Text

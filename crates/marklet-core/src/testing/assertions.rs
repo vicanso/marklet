@@ -580,7 +580,7 @@ pub(super) fn evaluate_case_expectations(
                         (Ok(parsed), Ok(validator)) => {
                             let errs: Vec<String> = validator
                                 .iter_errors(&parsed)
-                                .map(|e| format!("{} ({})", e, e.instance_path))
+                                .map(|e| format!("{} ({})", e, e.instance_path()))
                                 .collect();
                             if errs.is_empty() {
                                 None

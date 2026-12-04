@@ -13,6 +13,7 @@ use marklet_core::config::schedule::{
 use marklet_core::config::schedules::ManagedServiceConfig;
 use marklet_core::engine::approval::{ApprovalDecision, DecideError};
 use marklet_core::engine::events::RunEvent;
+use marklet_core::store::turso::RunListFilter;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_stream::wrappers::BroadcastStream;
@@ -22,21 +23,43 @@ use crate::{DaemonState, ManagedServicesOverview, StartRunRequest};
 
 use super::api_err;
 
-fn deserialize_query_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_query_bool_with_default<'de, D>(
+    deserializer: D,
+    default: bool,
+) -> Result<bool, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let raw = Option::<String>::deserialize(deserializer)?;
     let Some(s) = raw else {
-        return Ok(false);
+        return Ok(default);
     };
     match s.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" => Ok(true),
-        "false" | "0" | "no" | "" => Ok(false),
+        "false" | "0" | "no" => Ok(false),
+        "" => Ok(default),
         other => Err(serde::de::Error::custom(format!(
             "invalid boolean query param `{other}`"
         ))),
     }
+}
+
+fn deserialize_query_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_query_bool_with_default(deserializer, false)
+}
+
+fn deserialize_query_bool_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_query_bool_with_default(deserializer, true)
 }
 
 #[derive(Deserialize)]
@@ -44,6 +67,11 @@ pub(super) struct SessionsQuery {
     workspace_id: Option<String>,
     status: Option<String>,
     source: Option<String>,
+    origin: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_query_bool")]
+    include_debug: bool,
+    #[serde(default = "default_true", deserialize_with = "deserialize_query_bool_default_true")]
+    top_level: bool,
     #[serde(default, deserialize_with = "deserialize_query_bool")]
     hide_empty: bool,
     q: Option<String>,
@@ -54,28 +82,25 @@ pub(super) async fn list_sessions(
     State(state): State<Arc<DaemonState>>,
     Query(q): Query<SessionsQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let filter = RunListFilter {
+        workspace_id: q.workspace_id.as_deref(),
+        status: q.status.as_deref(),
+        source: q.source.as_deref(),
+        origin: q.origin.as_deref(),
+        include_debug: q.include_debug,
+        top_level: q.top_level,
+        hide_empty: q.hide_empty,
+        query: q.q.as_deref(),
+        limit: q.limit.unwrap_or(100),
+    };
     let sessions = state
         .store
-        .list_session_summaries_filtered(
-            q.workspace_id.as_deref(),
-            q.status.as_deref(),
-            q.source.as_deref(),
-            q.hide_empty,
-            q.q.as_deref(),
-            q.limit.unwrap_or(100),
-        )
+        .list_session_summaries_with_filter(&filter)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let runs = state
         .store
-        .list_runs_filtered(
-            q.workspace_id.as_deref(),
-            q.status.as_deref(),
-            q.source.as_deref(),
-            q.hide_empty,
-            q.q.as_deref(),
-            q.limit.unwrap_or(100),
-        )
+        .list_runs_with_filter(&filter)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({

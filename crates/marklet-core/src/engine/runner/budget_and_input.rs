@@ -207,7 +207,7 @@ pub(super) fn validate_tool_output_against_schema(
     })?;
     let errors: Vec<String> = validator
         .iter_errors(&parsed)
-        .map(|err| format!("{} ({})", err, err.instance_path))
+        .map(|err| format!("{} ({})", err, err.instance_path()))
         .collect();
     if errors.is_empty() {
         Ok(parsed)
@@ -296,7 +296,7 @@ pub fn validate_run_input(workflow: &ParsedWorkflow, input: &Value) -> Result<()
         jsonschema::validator_for(schema).map_err(|e| format!("invalid input_schema: {e}"))?;
     let errors: Vec<String> = validator
         .iter_errors(input)
-        .map(|err| format!("{} ({})", err, err.instance_path))
+        .map(|err| format!("{} ({})", err, err.instance_path()))
         .collect();
     if errors.is_empty() {
         Ok(())
@@ -359,6 +359,7 @@ pub async fn evaluate_workflow_token_budget(
         utilization_pct,
         exceeded: window_exceeded || run_exceeded,
         resets_at,
+        inherited: false,
     })
 }
 

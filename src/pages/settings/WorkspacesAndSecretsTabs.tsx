@@ -1,5 +1,6 @@
 import { effect, signal, Text, View } from "nsh";
 import { L, localizeSecretSource } from "../../lib/i18n";
+import { TOKEN_WINDOW_PRESETS } from "../../components/workflow-builder/helpers";
 import {
   getActiveWorkspaceId,
   getSecrets,
@@ -12,21 +13,26 @@ import {
   saveWorkspaceConfig,
   selectWorkspace,
 } from "../../store/appStore";
-import type { WeekStart } from "../../store/types";
+import type { WeekStart, WorkflowTokenBudget } from "../../store/types";
 import {
   Badge,
   Button,
   colors,
   confirmDestructiveAction,
+  corner,
   Field,
   Indicator,
   Input,
   mono,
+  NumberField,
   pushToast,
   Segmented,
   SelectField,
   SettingsGroup,
   SettingsItem,
+  Switch,
+  ToggleChip,
+  ToggleChipGroup,
 } from "../../ui";
 import { ActorGroupsCard } from "./ActorGroupsCard";
 
@@ -47,14 +53,48 @@ export function WorkspacesSettingsTab() {
   const manualPath = signal("");
   const tzDraft = signal("UTC");
   const weekStartDraft = signal<WeekStart>("monday");
+  const budgetEnabled = signal(true);
+  const budgetWindow = signal("1h");
+  const budgetMaxTokens = signal<number | null>(2000000);
+  const budgetMaxRunTokens = signal<number | null>(300000);
   const savingTimeConfig = signal(false);
   const timeConfigError = signal<string | null>(null);
+  const savingBudgetConfig = signal(false);
+  const budgetConfigError = signal<string | null>(null);
 
   effect(() => {
     const cfg = getWorkspaceConfig();
     if (!cfg) return;
     tzDraft.set(cfg.configured_timezone ?? cfg.timezone ?? "UTC");
     weekStartDraft.set(cfg.week_start === "sunday" ? "sunday" : "monday");
+    const defBudget = cfg.default_token_budget;
+    if (defBudget) {
+      budgetEnabled.set(defBudget.enabled !== false);
+      budgetWindow.set((defBudget.window || "1h").trim() || "1h");
+      budgetMaxTokens.set(
+        typeof defBudget.max_tokens === "number" && defBudget.max_tokens > 0
+          ? defBudget.max_tokens
+          : null,
+      );
+      budgetMaxRunTokens.set(
+        typeof defBudget.max_run_tokens === "number" && defBudget.max_run_tokens > 0
+          ? defBudget.max_run_tokens
+          : null,
+      );
+    }
+  });
+
+  const buildDefaultTokenBudgetPayload = (): WorkflowTokenBudget => ({
+    enabled: budgetEnabled(),
+    window: budgetWindow().trim() || "1h",
+    max_tokens:
+      budgetMaxTokens() !== null && budgetMaxTokens()! > 0
+        ? Math.round(budgetMaxTokens()!)
+        : null,
+    max_run_tokens:
+      budgetMaxRunTokens() !== null && budgetMaxRunTokens()! > 0
+        ? Math.round(budgetMaxRunTokens()!)
+        : null,
   });
 
   const timezoneSelectItems = () => {
@@ -77,11 +117,40 @@ export function WorkspacesSettingsTab() {
       await saveWorkspaceConfig({
         timezone: trimmedTz,
         week_start: weekStartDraft(),
+        default_token_budget: getWorkspaceConfig()?.configured_default_token_budget ?? buildDefaultTokenBudgetPayload(),
       });
     } catch (err) {
       timeConfigError.set(err instanceof Error ? err.message : String(err));
     } finally {
       savingTimeConfig.set(false);
+    }
+  };
+
+  const handleSaveBudgetConfig = async () => {
+    if (savingBudgetConfig()) return;
+    budgetConfigError.set(null);
+    const payload = buildDefaultTokenBudgetPayload();
+    if (payload.enabled && payload.max_tokens === null && payload.max_run_tokens === null) {
+      budgetConfigError.set(
+        L(
+          "Specify max tokens and/or per-run cap, or disable the default budget.",
+          "启用工作区默认熔断时，请至少填写窗口上限或单次运行上限。",
+        ),
+      );
+      return;
+    }
+    savingBudgetConfig.set(true);
+    try {
+      const cfg = getWorkspaceConfig();
+      await saveWorkspaceConfig({
+        timezone: cfg?.configured_timezone ?? cfg?.timezone ?? (tzDraft().trim() || null),
+        week_start: (cfg?.configured_week_start as WeekStart | undefined) ?? weekStartDraft(),
+        default_token_budget: payload,
+      });
+    } catch (err) {
+      budgetConfigError.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      savingBudgetConfig.set(false);
     }
   };
 
@@ -226,6 +295,146 @@ export function WorkspacesSettingsTab() {
             <If when={Boolean(timeConfigError())}>
               <Text testID="ws-time-error" style={{ fontSize: 12.5, color: colors.danger }}>
                 {timeConfigError()!}
+              </Text>
+            </If>
+          </View>
+        </SettingsItem>
+      </SettingsGroup>
+
+      <SettingsGroup
+        testID="workspace-budget-settings"
+        title={L("Default Token Budget", "工作区默认 Token 熔断预算")}
+        hint={L(
+          "Fallback token guardrail in config/workspace.yaml for workflows without explicit token_budget. Individual workflows can override or disable it.",
+          "为未单独声明 token_budget 的工作流设置工作区级安全兜底阈值（保存于 config/workspace.yaml）；单个工作流仍可覆盖或显式关闭。",
+        )}
+      >
+        <SettingsItem first>
+          <View style={{ gap: 12 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+              }}
+            >
+              <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
+                {L("Enable fallback token guardrail", "启用工作区默认 Token 熔断")}
+              </Text>
+              <Switch
+                testID="ws-budget-enabled-switch"
+                label={L("Enable fallback token guardrail", "启用工作区默认 Token 熔断")}
+                checked={budgetEnabled()}
+                onChange={(checked) => budgetEnabled.set(checked)}
+              />
+            </View>
+
+            <View
+              style={{
+                padding: 12,
+                borderRadius: corner.item,
+                borderCurve: "continuous",
+                backgroundColor: colors.inset,
+                gap: 10,
+              }}
+            >
+              <ToggleChipGroup>
+                <Each of={[...TOKEN_WINDOW_PRESETS]} key={(p) => p}>
+                  {(preset) => (
+                    <ToggleChip
+                      label={preset()}
+                      pressed={budgetWindow().trim() === preset()}
+                      onChange={() => budgetWindow.set(preset())}
+                    />
+                  )}
+                </Each>
+              </ToggleChipGroup>
+
+              <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
+                <View style={{ flex: 1, minWidth: 140 }}>
+                  <Field
+                    label={L("Time window", "统计时间窗口")}
+                    description={L("e.g. 10m, 1h, 24h, 7d", "如 10m、1h、24h、7d")}
+                  >
+                    <Input
+                      testID="ws-budget-window-input"
+                      value={budgetWindow()}
+                      placeholder="1h"
+                      onChange={(val) => budgetWindow.set(val)}
+                    />
+                  </Field>
+                </View>
+                <View style={{ flex: 1, minWidth: 160 }}>
+                  <Field
+                    label={L("Max tokens (window)", "默认窗口上限")}
+                    description={L("Default 2,000,000", "默认 2,000,000")}
+                  >
+                    <NumberField
+                      allowEmpty
+                      testID="ws-budget-max-tokens-input"
+                      value={budgetMaxTokens()}
+                      min={1}
+                      step={10000}
+                      width={150}
+                      placeholder="2000000"
+                      onChange={(val) =>
+                        budgetMaxTokens.set(val !== null && val > 0 ? Math.round(val) : null)
+                      }
+                    />
+                  </Field>
+                </View>
+                <View style={{ flex: 1, minWidth: 160 }}>
+                  <Field
+                    label={L("Max tokens (per run)", "默认单次运行上限")}
+                    description={L("Default 300,000", "默认 300,000")}
+                  >
+                    <NumberField
+                      allowEmpty
+                      testID="ws-budget-max-run-tokens-input"
+                      value={budgetMaxRunTokens()}
+                      min={1}
+                      step={10000}
+                      width={150}
+                      placeholder="300000"
+                      onChange={(val) =>
+                        budgetMaxRunTokens.set(val !== null && val > 0 ? Math.round(val) : null)
+                      }
+                    />
+                  </Field>
+                </View>
+              </View>
+            </View>
+
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+            >
+              <Text style={{ fontSize: 12, color: colors.muted, flex: 1, minWidth: 200 }}>
+                {L(
+                  "Applies only to workflows that do not declare their own `token_budget`.",
+                  "仅对未单独声明 `token_budget` 的工作流生效；纯工具无 LLM 工作流消耗为 0 不会触发。",
+                )}
+              </Text>
+              <Button
+                size="sm"
+                variant="primary"
+                icon="save"
+                label={L("Save Budget Settings", "保存默认预算")}
+                loading={savingBudgetConfig()}
+                testID="ws-budget-save-btn"
+                onPress={() => void handleSaveBudgetConfig()}
+              />
+            </View>
+
+            <If when={Boolean(budgetConfigError())}>
+              <Text testID="ws-budget-error" style={{ fontSize: 12.5, color: colors.danger }}>
+                {budgetConfigError()!}
               </Text>
             </If>
           </View>

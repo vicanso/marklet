@@ -13,7 +13,7 @@ use crate::registry::bash::truncate_chars;
 use crate::registry::{UnifiedToolInfo, UnifiedToolSource};
 use crate::testing::{TestMockOutcome, TestSandbox};
 
-use super::super::events::{RunRecord, RunStatus, ToolCallTrace};
+use super::super::events::{RunOrigin, RunRecord, RunStatus, ToolCallTrace};
 use super::budget_and_input::{
     classify_retrieval_empty, current_test_sandbox, is_test_isolation_error,
     maybe_intercept_eval_tool, maybe_record_eval_sql_rows, validate_tool_output_against_schema,
@@ -21,7 +21,7 @@ use super::budget_and_input::{
 };
 use super::citations::verify_step_citations;
 use super::control_and_state::{AttemptOutcome, AttemptResult};
-use super::orchestrator::execute_workflow_run;
+use super::orchestrator::execute_workflow_run_with_origin;
 use super::tool_and_subworkflow::load_workspace_workflow;
 
 pub(super) type LlmToolCallResult = (
@@ -103,7 +103,7 @@ pub(super) fn build_mocked_llm_attempt_result(
                         Ok(validator) => {
                             let errs: Vec<String> = validator
                                 .iter_errors(&parsed)
-                                .map(|e| format!("{} ({})", e, e.instance_path))
+                                .map(|e| format!("{} ({})", e, e.instance_path()))
                                 .collect();
                             if !errs.is_empty() {
                                 return AttemptResult {
@@ -447,7 +447,15 @@ async fn execute_llm_callable_workflow(
         conversation_key: None,
     };
 
-    match Box::pin(execute_workflow_run(child_params)).await {
+    match Box::pin(execute_workflow_run_with_origin(
+        child_params,
+        Some(RunOrigin {
+            kind: "workflow_call".to_string(),
+            trigger_id: None,
+        }),
+    ))
+    .await
+    {
         Err(err) => {
             let msg = format!("ERROR: {err}");
             (

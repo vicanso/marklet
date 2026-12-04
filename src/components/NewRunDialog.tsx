@@ -15,12 +15,9 @@ import {
   alpha,
   Button,
   cardEdge,
-  Collapsible,
   colors,
   corner,
-  DisclosureButton,
   Field,
-  Icon,
   Input,
   ModalDialog,
   pushToast,
@@ -41,8 +38,6 @@ export function NewRunDialog() {
   const mode = signal<"form" | "json">("form");
   const fieldValues = signal<Record<string, string>>({});
   const rawJson = signal("{}");
-  const sessionId = signal("");
-  const advancedOpen = signal(false);
   const savingPresetOpen = signal(false);
   const presetTitle = signal("");
   const presetPinned = signal(true);
@@ -54,7 +49,6 @@ export function NewRunDialog() {
   effect(() => {
     if (!isNewRunModalOpen()) {
       savingPresetOpen.set(false);
-      advancedOpen.set(false);
       selectedPresetId.set(null);
       pendingPresetInput.set(null);
       return;
@@ -185,8 +179,8 @@ export function NewRunDialog() {
         workspaceId: getActiveWorkspaceId(),
         workflowName: wfName,
         input: payload,
-        sessionId: sessionId().trim() || undefined,
         source: "studio",
+        origin: "manual",
         switchToSessions: true,
       });
       setNewRunModalOpen(false);
@@ -202,10 +196,13 @@ export function NewRunDialog() {
   };
 
   const workflowOptions = () =>
-    getWorkflows().map((w) => ({
-      value: w.name,
-      title: w.description ? `${w.name} — ${w.description}` : w.name,
-    }));
+    getWorkflows().map((w) => {
+      const displayTitle = ((w as { title?: string | null }).title ?? "").trim() || w.name;
+      return {
+        value: w.name,
+        title: w.description ? `${displayTitle} — ${w.description}` : displayTitle,
+      };
+    });
 
   const presetOptions = () =>
     getQuickRunPresets().map((p) => ({
@@ -300,44 +297,6 @@ export function NewRunDialog() {
             />
           </Scroll>
         </If>
-
-        {/* Secondary collapsible Advanced options (session_id) */}
-        <Collapsible
-          open={advancedOpen()}
-          style={{ gap: 8 }}
-          content={
-            <Field
-              label={L("Session Group ID (optional)", "会话分组 ID（可选）")}
-              description={L("Leave empty to create a new session automatically.", "留空将自动新建会话分组。")}
-            >
-              <Input
-                value={sessionId()}
-                placeholder={L("e.g. ticket_8842", "例如 ticket_8842")}
-                onChange={(val) => sessionId.set(val)}
-              />
-            </Field>
-          }
-        >
-          <DisclosureButton
-            testID="new-run-advanced-toggle"
-            expanded={advancedOpen()}
-            accessibilityLabel={L("Advanced options", "高级选项")}
-            onPress={() => advancedOpen.set(!advancedOpen())}
-            hoverStyle={{ opacity: 0.8 }}
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 6,
-              alignSelf: "flex-start",
-              paddingVertical: 2,
-            }}
-          >
-            <Icon name={advancedOpen() ? "chevron-down" : "chevron"} size={13} tint={colors.faint} />
-            <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.muted }}>
-              {L("Advanced options", "高级选项")}
-            </Text>
-          </DisclosureButton>
-        </Collapsible>
 
         {/* Inline Save as Preset bar */}
         <If when={savingPresetOpen()}>

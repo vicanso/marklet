@@ -1,4 +1,4 @@
-export type AppSection = "overview" | "sessions" | "workflows" | "schedules" | "tools" | "settings" | "gallery";
+export type AppSection = "overview" | "sessions" | "workflows" | "tools" | "settings" | "gallery";
 
 export type RunStatus =
   | "queued"
@@ -161,7 +161,16 @@ export interface StepExecutionRecord {
 }
 
 export interface RunOrigin {
-  kind: "manual" | "schedule" | "webhook" | "file_watch" | "api" | string;
+  kind:
+    | "manual"
+    | "debug"
+    | "schedule"
+    | "webhook"
+    | "file_watch"
+    | "api"
+    | "workflow_call"
+    | "eval"
+    | string;
   trigger_id?: string | null;
 }
 
@@ -211,6 +220,7 @@ export interface RunDetail {
   steps: StepExecutionRecord[];
   approvals: ApprovalRequestRecord[];
   sibling_runs: RunRecord[];
+  child_runs?: RunRecord[];
 }
 
 export interface InferredInputField {
@@ -295,6 +305,7 @@ export interface TokenBudgetStatus {
   utilization_pct?: number | null;
   exceeded: boolean;
   resets_at?: string | null;
+  inherited?: boolean;
 }
 
 export interface StepRetryPolicy {
@@ -304,6 +315,7 @@ export interface StepRetryPolicy {
 
 export interface StepDefinition {
   id: string;
+  title?: string | null;
   type: "tool" | "llm" | "branch" | "workflow" | "input" | "end";
   tool?: string | null;
   workflow?: string | null;
@@ -390,6 +402,7 @@ export interface ConversationResponse {
 
 export interface ParsedWorkflow {
   name: string;
+  title?: string | null;
   description?: string | null;
   model?: string | null;
   is_single_prompt?: boolean;
@@ -426,6 +439,7 @@ export interface WorkflowDiagnostic {
 
 export interface WorkflowSummary {
   name: string;
+  title?: string | null;
   file_name: string;
   description?: string | null;
   model?: string | null;
@@ -674,6 +688,8 @@ export interface WorkspaceTimeConfig {
   week_start: WeekStart;
   configured_timezone?: string | null;
   configured_week_start?: string | null;
+  default_token_budget?: WorkflowTokenBudget | null;
+  configured_default_token_budget?: WorkflowTokenBudget | null;
   diagnostics: WorkspaceConfigDiagnostic[];
 }
 

@@ -15,6 +15,7 @@ use marklet_core::config::schedules::{
     parse_schedules_yaml, serialize_schedules_yaml, ManagedServiceConfig,
 };
 use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity};
+use marklet_core::config::workspace::{load_workspace_config, resolve_effective_token_budget};
 use marklet_core::engine::conversation::QueuedRunTicket;
 use marklet_core::engine::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
 use marklet_core::engine::runner::{
@@ -87,7 +88,7 @@ impl DaemonState {
         let input = apply_input_defaults(&workflow, &raw_input);
         validate_run_input(&workflow, &input)?;
 
-        if let Some(budget) = &workflow.token_budget {
+        if let Some((budget, _)) = resolve_effective_token_budget(&workflow, &rt.workspace_config) {
             check_workflow_token_budget(
                 &self.store,
                 &rt.workspace.id,
@@ -612,8 +613,10 @@ impl DaemonState {
                 }
             }
 
-            let wf_dir = Path::new(&ws.path).join("workflows");
+            let ws_path = Path::new(&ws.path);
+            let wf_dir = ws_path.join("workflows");
             if wf_dir.exists() {
+                let ws_config = load_workspace_config(ws_path).unwrap_or_default();
                 if let Ok(entries) = std::fs::read_dir(&wf_dir) {
                     for entry in entries.flatten() {
                         if entry.path().extension().and_then(|x| x.to_str()) != Some("md") {
@@ -655,7 +658,7 @@ impl DaemonState {
                         };
                         let next_run_at = upcoming_runs.first().map(|f| f.fire_at.clone());
                         let token_budget_status = self
-                            .compute_token_budget_status(&ws.id, &parsed)
+                            .compute_token_budget_status(&ws.id, &ws_config, &parsed)
                             .await;
                         let effective_base = match eval.rule_index {
                             Some(idx) => effective_rule_input(sched, idx),

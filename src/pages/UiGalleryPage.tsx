@@ -186,7 +186,7 @@ export function UiGalleryPage() {
           </Field>
           <SearchField
             value={searchVal()}
-            placeholder={L("Filter tools or sessions…", "筛选工具或会话…")}
+            placeholder={L("Filter tools or items…", "筛选工具或组件…")}
             onChange={(val) => searchVal.set(val)}
             onSubmit={() => pushToast({ title: L(`Searched: ${searchVal()}`, `已搜索：${searchVal()}`), tone: "info" })}
             onClear={() => searchVal.set("")}

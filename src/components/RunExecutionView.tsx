@@ -1,5 +1,6 @@
 import { type JSX, signal, Text, View } from "nsh";
 import { L, localizeActor } from "../lib/i18n";
+import type { EditableWorkflowDoc } from "../lib/serializer/schemaAndVars";
 import {
   formatJsonPretty,
   formatTokenUsageParts,
@@ -10,11 +11,23 @@ import {
   runStatusLabel,
 } from "../lib/statusFormat";
 import { formatDuration } from "../lib/time";
+import { parsedToEditableDoc } from "../lib/workflowSerializer";
+import {
+  getPendingHumanInputs,
+  getWorkflowDetail,
+  getWorkflows,
+  openRunDetail,
+} from "../store/appStore";
+import { apiJson } from "../store/state";
 import type {
   ApprovalRequestRecord,
   FeedbackRating,
   FeedbackRecord,
+  ParsedWorkflow,
   RunDetail,
+  StepDefinition,
+  WorkflowDetail,
+  WorkflowSummary,
 } from "../store/types";
 import {
   alpha,
@@ -35,14 +48,19 @@ import {
   MarkdownView,
   SectionLabel,
 } from "../ui";
-import { getPendingHumanInputs } from "../store/appStore";
 import { ApprovalCard } from "./ApprovalCard";
 import { RunCitationChips } from "./CitationChips";
 import { ConversationTurnsAccordion } from "./ConversationTurnsAccordion";
 import { HumanInputCard } from "./HumanInputCard";
 import { RunFeedbackSection } from "./RunFeedbackSection";
 import { parseSqlRejectedError, RunActorBadge, SqlRejectedCallout } from "./SqlExecutionCard";
-import { StepTimeline } from "./StepTimeline";
+import {
+  ExpandedStepTraceBody,
+  normalizeStepType,
+  stepHasSqlOrError,
+  StepTimeline,
+} from "./StepTimeline";
+import { WorkflowFlowCanvas } from "./workflow-flow";
 
 export { runStatusBadgeVariant, runStatusIndicator, runStatusLabel };
 
@@ -117,8 +135,124 @@ export function computeEffectiveRunMetrics(detail: RunDetail): EffectiveRunMetri
   };
 }
 
-/** Compact 1-line expandable summary for already-resolved tool approval requests. */
-export function ResolvedApprovalSummary(props: { approval: ApprovalRequestRecord }) {
+function inferStepDefinitionFromTrace(
+  rec: RunDetail["steps"][number],
+  detail: RunDetail,
+  nextStepId: string | null,
+): StepDefinition {
+  const type = normalizeStepType(rec.step_type);
+  let workflow: string | null = null;
+  if (type === "workflow") {
+    const fromBranch = rec.branch_decision?.target_step_id?.trim();
+    const fromSummary = /workflow\s+`([^`]+)`/.exec(rec.input_summary)?.[1]?.trim();
+    const fromChild = (detail.child_runs ?? []).find((c) =>
+      rec.tool_calls.some((tc) => tc.child_trace_id === c.trace_id),
+    )?.workflow_name;
+    workflow = fromBranch || fromSummary || fromChild || null;
+  }
+
+  let cases: Record<string, string> | undefined;
+  let on: string | null = null;
+  if (type === "branch" && rec.branch_decision) {
+    on = rec.branch_decision.on_value || null;
+    if (rec.branch_decision.matched_case && rec.branch_decision.target_step_id) {
+      cases = { [rec.branch_decision.matched_case]: rec.branch_decision.target_step_id };
+    }
+  }
+
+  return {
+    id: rec.step_id,
+    type,
+    workflow,
+    on,
+    cases,
+    next: type === "branch" || type === "end" ? null : nextStepId,
+    terminal: type === "end" || (!nextStepId && detail.run.status === "completed"),
+  };
+}
+
+/** Synthesize a clean read-only `EditableWorkflowDoc` from recorded `RunDetail.steps` when a workflow is deleted or not yet loaded. */
+export function buildFallbackWorkflowDoc(detail: RunDetail): EditableWorkflowDoc {
+  const sorted = [...detail.steps].sort((a, b) => a.step_index - b.step_index);
+  const uniqueOrder: RunDetail["steps"][number][] = [];
+  const seen = new Set<string>();
+  for (const s of sorted) {
+    if (!seen.has(s.step_id)) {
+      seen.add(s.step_id);
+      uniqueOrder.push(s);
+    } else {
+      // Keep latest execution trace metadata while preserving first-seen node position.
+      const idx = uniqueOrder.findIndex((item) => item.step_id === s.step_id);
+      if (idx >= 0) uniqueOrder[idx] = s;
+    }
+  }
+
+  const singlePromptOnly =
+    uniqueOrder.length === 1 &&
+    uniqueOrder[0].step_id === "main" &&
+    normalizeStepType(uniqueOrder[0].step_type) === "llm";
+
+  const steps: StepDefinition[] = uniqueOrder.map((rec, i) =>
+    inferStepDefinitionFromTrace(
+      rec,
+      detail,
+      i + 1 < uniqueOrder.length ? uniqueOrder[i + 1].step_id : null,
+    ),
+  );
+
+  return {
+    name: detail.run.workflow_name,
+    description: "",
+    model:
+      getWorkflows().find((w) => w.name === detail.run.workflow_name)?.model ?? "",
+    is_single_prompt: singlePromptOnly,
+    max_tool_steps: 8,
+    max_workflow_steps: 24,
+    schedule: null,
+    token_budget: null,
+    input_schema: null,
+    output_schema: null,
+    steps,
+    prompts: singlePromptOnly ? { main: "" } : {},
+  };
+}
+
+/** Merge historical executed steps that may no longer exist in the current edited workflow definition. */
+function mergeRunStepsIntoWorkflowDoc(
+  baseDoc: EditableWorkflowDoc,
+  detail: RunDetail,
+): EditableWorkflowDoc {
+  const sorted = [...detail.steps].sort((a, b) => a.step_index - b.step_index);
+  if (sorted.length === 0) return baseDoc;
+
+  if (baseDoc.is_single_prompt && sorted.every((s) => s.step_id === "main")) {
+    return baseDoc;
+  }
+
+  const existingIds = new Set(baseDoc.steps.map((s) => s.id));
+  const missing: StepDefinition[] = [];
+  const seenMissing = new Set<string>();
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    const rec = sorted[i];
+    if (existingIds.has(rec.step_id) || seenMissing.has(rec.step_id)) continue;
+    seenMissing.add(rec.step_id);
+    const nextRec = sorted[i + 1];
+    missing.push(inferStepDefinitionFromTrace(rec, detail, nextRec?.step_id ?? null));
+  }
+
+  if (missing.length === 0 && !baseDoc.is_single_prompt) {
+    return baseDoc;
+  }
+
+  return {
+    ...baseDoc,
+    is_single_prompt: false,
+    steps: [...baseDoc.steps, ...missing],
+  };
+}
+
+function ResolvedApprovalSummary(props: { approval: ApprovalRequestRecord }) {
   const expanded = signal(false);
 
   const badgeLabel = () => {
@@ -171,6 +305,7 @@ export function ResolvedApprovalSummary(props: { approval: ApprovalRequestRecord
       >
         <DisclosureButton
           expanded={expanded()}
+          testID={`resolved-approval-toggle-${props.approval.approval_id}`}
           accessibilityLabel={`${props.approval.tool_name} ${badgeLabel()}`}
           onPress={() => expanded.set(!expanded())}
           hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
@@ -185,16 +320,18 @@ export function ResolvedApprovalSummary(props: { approval: ApprovalRequestRecord
             transitionDuration: duration.quick,
           }}
         >
-          <Icon name="shield" size={14} tint={colors.muted} />
-          <Badge size="sm" label={props.approval.tool_name} variant="neutral" />
-          <Badge size="sm" label={badgeLabel()} variant={badgeVariant()} />
-          <Text style={{ flex: 1, fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>
-            {L(
-              `Decided by ${localizeActor(props.approval.decided_by)}${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
-              `由 ${localizeActor(props.approval.decided_by)} 处理${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
-            )}
-          </Text>
-          <Icon name={expanded() ? "chevron-down" : "chevron"} size={14} tint={colors.faint} />
+          <>
+            <Icon name="shield" size={14} tint={colors.muted} />
+            <Badge size="sm" label={props.approval.tool_name} variant="neutral" />
+            <Badge size="sm" label={badgeLabel()} variant={badgeVariant()} />
+            <Text style={{ flex: 1, fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>
+              {L(
+                `Decided by ${localizeActor(props.approval.decided_by)}${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
+                `由 ${localizeActor(props.approval.decided_by)} 处理${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
+              )}
+            </Text>
+            <Icon name={expanded() ? "chevron-down" : "chevron"} size={14} tint={colors.faint} />
+          </>
         </DisclosureButton>
       </Collapsible>
     </View>
@@ -205,7 +342,7 @@ export interface RunExecutionViewProps {
   detail: RunDetail;
   /** Live streaming markdown text for this trace, if currently streaming. */
   streamingText?: string;
-  /** Compact density for Studio Test Runner drawer vs full Run Detail page. */
+  /** Compact density for Studio Test Runner / Debug drawer vs full Run Detail page. */
   compact?: boolean;
   /** Render the inline status/metrics/actions header strip (defaults to `Boolean(props.compact)`). */
   showHeader?: boolean;
@@ -218,7 +355,7 @@ export interface RunExecutionViewProps {
   /** Optional jump-to-full-detail handler (e.g. from Studio Test Runner). */
   onOpenDetail?: () => void;
   openDetailTestID?: string;
-  /** Optional slot rendered between Final Output (when placed above steps) and StepTimeline (e.g. Run Input table). */
+  /** Optional slot rendered after Result + Feedback (deprecated for new callers; preserved for compatibility). */
   middleSlot?: JSX.Element;
   /** Optional testID on the Final Output section wrapper. */
   outputSectionTestID?: string;
@@ -230,9 +367,131 @@ export interface RunExecutionViewProps {
   feedbackEntries?: FeedbackRecord[];
   /** Optional feedback submit override for standalone tests/harnesses. */
   onSubmitFeedback?: (rating: FeedbackRating, correction?: string) => Promise<void> | void;
+  /** Optional workflow document override for standalone tests/callers. */
+  workflowDoc?: EditableWorkflowDoc | null;
+  /** Optional parsed workflow definition override. */
+  workflowParsed?: ParsedWorkflow | null;
+  /** Optional workflow summaries for child-run display title resolution. */
+  workflows?: WorkflowSummary[];
+  /** Optional handler when user opens a child workflow run from the call tree. */
+  onOpenChildRun?: (traceId: string) => void;
+  /** Optional fetcher override for lazy-loading child RunDetail when expanding call tree nodes. */
+  fetchChildDetail?: (traceId: string) => Promise<RunDetail>;
 }
 
 export function RunExecutionView(props: RunExecutionViewProps) {
+  const fetchedWorkflows = signal<Record<string, WorkflowDetail | "missing">>({});
+  const inFlightKeys = new Set<string>();
+  const scheduledKeys = new Set<string>();
+  const expandedOverrideByTrace = signal<Record<string, Record<string, boolean>>>({});
+
+  const scheduleWorkflowFetch = (wsId: string, wfName: string) => {
+    if (!wsId || !wfName || wfName.startsWith("job:")) return;
+    const key = `${wsId}:${wfName}`;
+    if (fetchedWorkflows()[key] !== undefined || inFlightKeys.has(key) || scheduledKeys.has(key)) {
+      return;
+    }
+    scheduledKeys.add(key);
+    queueMicrotask(() => {
+      scheduledKeys.delete(key);
+      if (fetchedWorkflows()[key] !== undefined || inFlightKeys.has(key)) return;
+      inFlightKeys.add(key);
+      void apiJson<{ workflow: WorkflowDetail }>(
+        "GET",
+        `/api/v1/workspaces/${encodeURIComponent(wsId)}/workflows/${encodeURIComponent(wfName)}`,
+      )
+        .then((res) => {
+          fetchedWorkflows.update((prev) => ({ ...prev, [key]: res.workflow }));
+        })
+        .catch(() => {
+          fetchedWorkflows.update((prev) => ({ ...prev, [key]: "missing" }));
+        })
+        .finally(() => {
+          inFlightKeys.delete(key);
+        });
+    });
+  };
+
+  const resolvedParsed = (): ParsedWorkflow | null => {
+    if (props.workflowParsed) return props.workflowParsed;
+    const run = props.detail.run;
+    const activeDetail = getWorkflowDetail();
+    if (activeDetail?.name === run.workflow_name && activeDetail.parsed) {
+      return activeDetail.parsed;
+    }
+    const key = `${run.workspace_id}:${run.workflow_name}`;
+    const cached = fetchedWorkflows()[key];
+    if (cached && cached !== "missing" && cached.parsed) {
+      return cached.parsed;
+    }
+    return null;
+  };
+
+  const resolvedDoc = (): EditableWorkflowDoc => {
+    if (props.workflowDoc) {
+      return mergeRunStepsIntoWorkflowDoc(props.workflowDoc, props.detail);
+    }
+    const run = props.detail.run;
+    if (props.workflowParsed) {
+      return mergeRunStepsIntoWorkflowDoc(parsedToEditableDoc(props.workflowParsed), props.detail);
+    }
+    const activeDetail = getWorkflowDetail();
+    if (activeDetail?.name === run.workflow_name && activeDetail.parsed) {
+      return mergeRunStepsIntoWorkflowDoc(
+        parsedToEditableDoc(activeDetail.parsed, activeDetail.raw_markdown),
+        props.detail,
+      );
+    }
+    const key = `${run.workspace_id}:${run.workflow_name}`;
+    const cached = fetchedWorkflows()[key];
+    if (cached && cached !== "missing" && cached.parsed) {
+      return mergeRunStepsIntoWorkflowDoc(
+        parsedToEditableDoc(cached.parsed, cached.raw_markdown),
+        props.detail,
+      );
+    }
+    if (!props.compact) {
+      scheduleWorkflowFetch(run.workspace_id, run.workflow_name);
+    }
+    return buildFallbackWorkflowDoc(props.detail);
+  };
+
+  const resolvedWorkflows = () => props.workflows ?? getWorkflows();
+
+  const expandedStepIds = (): string[] => {
+    const traceId = props.detail.run.trace_id;
+    const overrides = expandedOverrideByTrace()[traceId] ?? {};
+    const defaults = new Set<string>();
+    for (const s of props.detail.steps) {
+      if (stepHasSqlOrError(s)) {
+        defaults.add(s.step_id);
+      }
+    }
+    const doc = resolvedDoc();
+    if (doc.is_single_prompt && props.detail.steps.some(stepHasSqlOrError)) {
+      defaults.add("main");
+    }
+
+    const active = new Set<string>(defaults);
+    for (const [id, val] of Object.entries(overrides)) {
+      if (val) active.add(id);
+      else active.delete(id);
+    }
+    return [...active];
+  };
+
+  const toggleExpandStep = (stepId: string) => {
+    const traceId = props.detail.run.trace_id;
+    const currentlyOpen = expandedStepIds().includes(stepId);
+    expandedOverrideByTrace.update((prev) => ({
+      ...prev,
+      [traceId]: {
+        ...(prev[traceId] ?? {}),
+        [stepId]: !currentlyOpen,
+      },
+    }));
+  };
+
   const showHeader = () =>
     props.showHeader !== undefined ? props.showHeader : Boolean(props.compact);
 
@@ -273,7 +532,7 @@ export function RunExecutionView(props: RunExecutionViewProps) {
     if (d.run.status === "queued") {
       return L(
         "_Queued behind an active run on this conversation key…_",
-        "_正在同会话键队列中排队，等待上一轮运行完成…_",
+        "_正在同对话键队列中排队，等待上一轮运行完成…_",
       );
     }
     return d.run.status === "waiting_approval"
@@ -281,7 +540,7 @@ export function RunExecutionView(props: RunExecutionViewProps) {
       : L("_Running workflow steps…_", "_正在执行工作流步骤…_");
   };
 
-  /** Always keep pending approval/input cards unobstructed; place Final Output above Steps once output/error/completion arrives. */
+  /** Always keep pending approval/input cards unobstructed; place Final Output & Feedback above Execution once output/error/completion arrives. */
   const showOutputAboveSteps = () => {
     const d = props.detail;
     if (d.run.status === "waiting_approval" || d.run.status === "waiting_input") return false;
@@ -294,10 +553,17 @@ export function RunExecutionView(props: RunExecutionViewProps) {
   };
 
   const metrics = () => computeEffectiveRunMetrics(props.detail);
+  const handleOpenChild = (tid: string) => {
+    if (props.onOpenChildRun) {
+      props.onOpenChildRun(tid);
+      return;
+    }
+    void openRunDetail(tid);
+  };
 
   return (
     <View style={{ gap: props.compact ? 12 : 20 }}>
-      {/* Optional inline header/status strip (used in Studio Test Runner) */}
+      {/* Optional inline header/status strip (used in Studio Test Runner / Debug drawer) */}
       <If when={showHeader()}>
         <View style={{ gap: 6 }}>
           <View
@@ -427,7 +693,7 @@ export function RunExecutionView(props: RunExecutionViewProps) {
         />
       </If>
 
-      {/* Final Output ABOVE Steps when completed or output/error/stream is present (never while waiting_approval) */}
+      {/* Result-First Output ABOVE Execution when completed or output/error/stream is present */}
       <If when={showOutputAboveSteps()}>
         <View testID={props.outputSectionTestID} style={{ gap: props.compact ? 6 : 0 }}>
           <If
@@ -452,7 +718,7 @@ export function RunExecutionView(props: RunExecutionViewProps) {
         </View>
       </If>
 
-      {/* Expandable prior turns when run belongs to a multi-turn Conversation */}
+      {/* Expandable prior turns whenever run belongs to a multi-turn Conversation (including queued runs) */}
       <If when={Boolean(props.detail.run.conversation_key)}>
         <ConversationTurnsAccordion
           workspaceId={props.detail.run.workspace_id}
@@ -466,27 +732,97 @@ export function RunExecutionView(props: RunExecutionViewProps) {
         />
       </If>
 
-      {/* Optional middle slot (e.g. Run Input key/value table on SessionsPage) */}
+      {/* Feedback immediately below Output (ABOVE Execution!) on terminal non-eval runs */}
+      <If
+        when={
+          showOutputAboveSteps() &&
+          isTerminalRunStatus(props.detail.run.status) &&
+          props.detail.run.origin?.kind !== "eval"
+        }
+      >
+        <RunFeedbackSection
+          traceId={props.detail.run.trace_id}
+          workspaceId={props.detail.run.workspace_id}
+          actor={props.detail.run.actor ?? undefined}
+          compact={props.compact}
+          entries={props.feedbackEntries}
+          onSubmitFeedback={props.onSubmitFeedback}
+        />
+      </If>
+
+      {/* Optional middle slot (kept only for backward compatibility with external callers) */}
       {props.middleSlot}
 
-      {/* Step Execution Timeline */}
-      <If when={!props.compact || props.detail.steps.length > 0}>
-        <View style={{ gap: props.compact ? 6 : 0 }}>
-          <If
-            when={!props.compact}
-            else={
+      {/* Execution Flow (read-only WorkflowFlowCanvas in full Run Detail; compact StepTimeline in Studio Debug) */}
+      <If
+        when={!props.compact}
+        else={
+          <If when={props.detail.steps.length > 0}>
+            <View testID="run-execution-flow" style={{ gap: 6 }}>
               <Text style={{ fontSize: 12, fontWeight: "600", color: colors.faint }}>
                 {L("Steps", "执行步骤")}
               </Text>
-            }
-          >
-            <SectionLabel title={L("Steps", "执行步骤")} />
+              <StepTimeline
+                compact
+                steps={props.detail.steps}
+                stepDefinitions={resolvedDoc().steps}
+                childRuns={props.detail.child_runs}
+                parentTraceId={props.detail.run.trace_id}
+                workflows={resolvedWorkflows()}
+                onOpenChildRun={handleOpenChild}
+                fetchChildDetail={props.fetchChildDetail}
+              />
+            </View>
           </If>
-          <StepTimeline compact={props.compact} steps={props.detail.steps} />
+        }
+      >
+        <View testID="run-execution-flow" style={{ gap: 4 }}>
+          <SectionLabel title={L("Execution", "执行流程")} />
+          <View
+            style={{
+              borderRadius: corner.field,
+              borderCurve: "continuous",
+              borderWidth: 1,
+              borderColor: cardEdge(),
+              backgroundColor: colors.surface,
+              overflow: "hidden",
+            }}
+          >
+            <WorkflowFlowCanvas
+              doc={resolvedDoc()}
+              parsed={resolvedParsed()}
+              workflows={resolvedWorkflows()}
+              readOnly
+              liveRunDetail={props.detail}
+              expandedStepIds={expandedStepIds()}
+              onToggleExpandStep={toggleExpandStep}
+              renderExpandedStepDetail={(_stepId, execRecord, childRuns) => (
+                <View
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 10,
+                    borderTopWidth: 1,
+                    borderTopColor: cardEdge(),
+                    backgroundColor: colors.inset,
+                  }}
+                >
+                  <ExpandedStepTraceBody
+                    step={execRecord}
+                    allSteps={props.detail.steps}
+                    childRuns={childRuns}
+                    parentTraceId={props.detail.run.trace_id}
+                    workflows={resolvedWorkflows()}
+                    onOpenChildRun={handleOpenChild}
+                    fetchChildDetail={props.fetchChildDetail}
+                  />
+                </View>
+              )}
+            />
+          </View>
         </View>
       </If>
 
-      {/* Live/Waiting status output below Steps when waiting for approval or still starting */}
+      {/* Live/Waiting status output below Execution when waiting for approval/input or still starting */}
       <If when={!showOutputAboveSteps()}>
         <View style={{ gap: props.compact ? 4 : 0 }}>
           <If when={!props.compact}>
@@ -502,18 +838,6 @@ export function RunExecutionView(props: RunExecutionViewProps) {
             testIdPrefix="run-citation"
           />
         </View>
-      </If>
-
-      {/* Run Feedback 👍/👎 & correction form on completed/failed non-eval runs */}
-      <If when={isTerminalRunStatus(props.detail.run.status) && props.detail.run.origin?.kind !== "eval"}>
-        <RunFeedbackSection
-          traceId={props.detail.run.trace_id}
-          workspaceId={props.detail.run.workspace_id}
-          actor={props.detail.run.actor ?? undefined}
-          compact={props.compact}
-          entries={props.feedbackEntries}
-          onSubmitFeedback={props.onSubmitFeedback}
-        />
       </If>
     </View>
   );

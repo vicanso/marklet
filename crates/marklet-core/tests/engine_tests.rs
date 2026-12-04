@@ -1369,9 +1369,21 @@ steps:
     assert_eq!(dispatch2_json["skipped"], 0);
     assert_eq!(dispatch2_json["failed"], 0);
 
-    let runs_after_two = store.list_runs(Some(&ws.id), None, None, 100).await.unwrap();
-    // 1 (run1) + 1 watcher (run2) + 2 router + 1 req_analysis + 1 diagram + 1 jira_query = 7 runs
+    let top_runs_after_two = store.list_runs(Some(&ws.id), None, None, 100).await.unwrap();
+    // Default list_runs filters top-level runs only: run1 + run2 = 2
+    assert_eq!(top_runs_after_two.len(), 2, "top runs: {top_runs_after_two:?}");
+    // Full tree via top_level=false: 1 (run1) + 1 watcher (run2) + 2 router + 1 req_analysis + 1 diagram + 1 jira_query = 7 runs
+    let runs_after_two = store
+        .list_runs_with_filter(&marklet_core::store::turso::RunListFilter {
+            workspace_id: Some(&ws.id),
+            top_level: false,
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     assert_eq!(runs_after_two.len(), 7, "runs: {runs_after_two:?}");
+    assert_eq!(detail2.child_runs.len(), 5, "child_runs: {:?}", detail2.child_runs);
     let router_children: Vec<_> = runs_after_two
         .iter()
         .filter(|r| r.parent_trace_id.as_deref() == Some("trace_watch_2"))
@@ -1442,7 +1454,17 @@ steps:
     assert_eq!(dispatch3_json["skipped"], 2);
     assert_eq!(dispatch3_json["failed"], 0);
 
-    let runs_after_dedup = store.list_runs(Some(&ws.id), None, None, 100).await.unwrap();
+    let top_after_dedup = store.list_runs(Some(&ws.id), None, None, 100).await.unwrap();
+    assert_eq!(top_after_dedup.len(), 3);
+    let runs_after_dedup = store
+        .list_runs_with_filter(&marklet_core::store::turso::RunListFilter {
+            workspace_id: Some(&ws.id),
+            top_level: false,
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     assert_eq!(runs_after_dedup.len(), 8);
 
     drop(run3);
@@ -12229,4 +12251,603 @@ async fn wecom_messages_lazy_connect_after_offline_startup() {
     assert!(out.is_ok(), "{out:?}");
 
     server_handle.abort();
+}
+
+#[test]
+fn phase10_p2_title_schema_and_yaml_roundtrip() {
+    use marklet_core::config::workflow::{
+        validate_workflow_with_options, StepDefinition, StepType, WorkflowFrontmatter,
+        WorkflowValidationOptions,
+    };
+
+    let md = r#"---
+name: refund_qa
+title: 售后退款答疑
+description: Answer refund policy questions
+steps:
+  - id: lookup_order
+    title: 查询订单状态
+    type: tool
+    tool: builtin.now
+  - id: check_policy
+    title: 判断是否符合退款条件
+    type: branch
+    on: "{{steps.lookup_order.output}}"
+    cases:
+      default: reply
+  - id: reply
+    type: end
+---
+## reply
+ok
+"#;
+
+    let parsed = parse_workflow_markdown(md).expect("parses workflow with Chinese titles");
+    assert_eq!(parsed.title.as_deref(), Some("售后退款答疑"));
+    assert_eq!(parsed.steps[0].title.as_deref(), Some("查询订单状态"));
+    assert_eq!(parsed.steps[1].title.as_deref(), Some("判断是否符合退款条件"));
+    assert_eq!(parsed.steps[2].title, None);
+
+    let reg_tools = HashSet::from(["builtin.now".to_string()]);
+    let diags = validate_workflow_with_options(
+        &parsed,
+        &WorkflowValidationOptions {
+            registered_tools: Some(&reg_tools),
+            ..Default::default()
+        },
+    );
+    assert!(diags.is_empty(), "unexpected diagnostics for titled workflow: {diags:?}");
+
+    // WorkflowFrontmatter and StepDefinition round-trip `title` cleanly and omit when None.
+    let yaml_part = md.split("---").nth(1).unwrap();
+    let fm: WorkflowFrontmatter = serde_yaml::from_str(yaml_part).unwrap();
+    assert_eq!(fm.title.as_deref(), Some("售后退款答疑"));
+    let reserialized = serde_yaml::to_string(&fm).unwrap();
+    assert!(reserialized.contains("title: 售后退款答疑"), "{reserialized}");
+    assert!(reserialized.contains("title: 查询订单状态"), "{reserialized}");
+    let reparsed_fm: WorkflowFrontmatter = serde_yaml::from_str(&reserialized).unwrap();
+    assert_eq!(reparsed_fm.title, fm.title);
+    assert_eq!(reparsed_fm.steps[0].title, fm.steps[0].title);
+    assert_eq!(reparsed_fm.steps[2].title, None);
+
+    let untitled_step = StepDefinition {
+        id: "plain".to_string(),
+        title: None,
+        step_type: StepType::End,
+        ..Default::default()
+    };
+    let untitled_yaml = serde_yaml::to_string(&untitled_step).unwrap();
+    assert!(!untitled_yaml.contains("title:"), "{untitled_yaml}");
+}
+
+#[tokio::test]
+async fn phase10_p2_run_origin_workflow_call_debug_and_isolation() {
+    use marklet_core::config::actors::Actor;
+    use marklet_core::config::models::{ModelConfig, ModelKind, ModelProviderKind, StructuredOutputMode};
+    use marklet_core::engine::events::{RunOrigin, RunRecord, StepExecutionRecord, ToolCallTrace};
+    use marklet_core::engine::runner::{
+        execute_workflow_run_in_eval_sandbox, execute_workflow_run_with_origin,
+    };
+    use marklet_core::evals::{EvalCase, EvalExpectation, EvalSandbox};
+    use marklet_core::llm::TokenUsage;
+    use marklet_core::store::turso::RunListFilter;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. RunOrigin helpers & from_source coverage
+    assert!(RunOrigin { kind: "debug".into(), trigger_id: None }.is_isolated());
+    assert!(RunOrigin { kind: "eval".into(), trigger_id: None }.is_isolated());
+    assert!(!RunOrigin { kind: "manual".into(), trigger_id: None }.is_isolated());
+    assert!(!RunOrigin { kind: "workflow_call".into(), trigger_id: None }.is_isolated());
+    assert_eq!(RunOrigin::from_source("debug").kind, "debug");
+    assert_eq!(RunOrigin::from_source("workflow_call").kind, "workflow_call");
+    assert_eq!(RunOrigin::from_source("subworkflow:parent").kind, "workflow_call");
+    assert_eq!(RunOrigin::from_source("workflow_tool:child").kind, "workflow_call");
+    assert_eq!(RunOrigin::from_source("studio").kind, "manual");
+    assert_eq!(RunOrigin::from_source("cli").kind, "api");
+
+    // Mock OpenAI server for LLM `workflows:` tool call test
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = listener.local_addr().unwrap();
+    let call_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_counter_c = call_counter.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let cnt = call_counter_c.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let req: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                let has_tool_role = req
+                    .get("messages")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.iter().any(|m| m["role"] == "tool"));
+                let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+                let _seq = cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+                let (delta, finish, full_msg) = if !has_tool_role {
+                    let tcs = json!([{
+                        "id": "call_wf_1",
+                        "type": "function",
+                        "function": { "name": "wf__child_callee", "arguments": r#"{"q":"hello"}"# }
+                    }]);
+                    (
+                        json!({ "role": "assistant", "tool_calls": [{ "index": 0, "id": "call_wf_1", "type": "function", "function": { "name": "wf__child_callee", "arguments": r#"{"q":"hello"}"# } }] }),
+                        "tool_calls",
+                        json!({ "role": "assistant", "tool_calls": tcs }),
+                    )
+                } else {
+                    (
+                        json!({ "role": "assistant", "content": "done from parent" }),
+                        "stop",
+                        json!({ "role": "assistant", "content": "done from parent" }),
+                    )
+                };
+
+                let resp = if is_stream {
+                    let c1 = json!({ "id": "c1", "object": "chat.completion.chunk", "model": "m", "choices": [{ "index": 0, "delta": delta, "finish_reason": serde_json::Value::Null }] });
+                    let c2 = json!({ "id": "c1", "object": "chat.completion.chunk", "model": "m", "choices": [{ "index": 0, "delta": {}, "finish_reason": finish }], "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 } });
+                    let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse)
+                } else {
+                    let body = json!({ "id": "c1", "object": "chat.completion", "model": "m", "choices": [{ "index": 0, "message": full_msg, "finish_reason": finish }], "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 } }).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    let marker = ws_dir.join("eval_side_effect.marker");
+
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        format!(
+            r#"tools:
+  - name: gated_marker
+    type: bash
+    require_approval: true
+    description: Side effect
+    command: "/bin/sh"
+    args: ["-c", "touch '{}'"]
+"#,
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/child_callee.md"),
+        r#"---
+name: child_callee
+description: Callable child workflow
+input_schema:
+  type: object
+  properties:
+    q: { type: string }
+output_schema:
+  type: object
+  properties:
+    answer: { type: string }
+  required: ["answer"]
+steps:
+  - id: answer_step
+    type: end
+---
+## answer_step
+{"answer":"child:{{input.q}}"}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/eval_child_side.md"),
+        r#"---
+name: eval_child_side
+steps:
+  - id: side
+    type: tool
+    tool: gated_marker
+  - id: done
+    type: end
+---
+## done
+child_done
+"#,
+    )
+    .unwrap();
+
+    let parent_step_wf = parse_workflow_markdown(
+        r#"---
+name: parent_step_wf
+steps:
+  - id: call_child
+    type: workflow
+    workflow: child_callee
+    args:
+      q: "{{input.question}}"
+  - id: finish
+    type: end
+---
+## finish
+{{steps.call_child.output}}
+"#,
+    )
+    .unwrap();
+    let parent_llm_wf = parse_workflow_markdown(
+        r#"---
+name: parent_llm_wf
+model: test-llm
+steps:
+  - id: agent
+    type: llm
+    workflows: ["child_callee"]
+    terminal: true
+---
+## agent
+Call child_callee for {{input.question}}.
+"#,
+    )
+    .unwrap();
+    let eval_parent_wf = parse_workflow_markdown(
+        r#"---
+name: eval_parent_wf
+steps:
+  - id: call_side_child
+    type: workflow
+    workflow: eval_child_side
+  - id: done
+    type: end
+---
+## done
+eval_ok
+"#,
+    )
+    .unwrap();
+
+    let mut models = BTreeMap::new();
+    models.insert(
+        "test-llm".to_string(),
+        ModelConfig {
+            name: "test-llm".to_string(),
+            kind: ModelKind::Chat,
+            provider: ModelProviderKind::OpenAiCompatible,
+            base_url: Some(format!("http://{llm_addr}/v1")),
+            api_key: Some("dummy".to_string()),
+            model_id: "test-llm".to_string(),
+            structured_output: StructuredOutputMode::Auto,
+            temperature: None,
+            headers: BTreeMap::new(),
+            pricing: None,
+        },
+    );
+
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let resolver = Arc::new(SecretResolver::new(dir.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let store = Arc::new(TursoStore::open(&dir.path().join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws_p10".to_string(),
+        name: "ws_p10".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws_rec).await.unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let mk_params = |trace_id: &str, wf, source: &str, q: &str| ExecuteRunParams {
+        trace_id: trace_id.to_string(),
+        session_id: format!("sess_{trace_id}"),
+        workspace: ws_rec.clone(),
+        workflow: wf,
+        input: json!({ "question": q }),
+        source: source.to_string(),
+        models: models.clone(),
+        default_model: Some("test-llm".to_string()),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    };
+
+    // A) Normal parent run calling `workflow` step -> child has origin=workflow_call + parent_trace_id
+    let prod_parent = execute_workflow_run_with_origin(
+        mk_params("trc_prod_step", parent_step_wf.clone(), "manual", "prod q"),
+        Some(RunOrigin {
+            kind: "manual".to_string(),
+            trigger_id: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prod_parent.status, RunStatus::Completed, "{:?}", prod_parent.error);
+    let prod_detail = store.get_run_detail("trc_prod_step").await.unwrap().unwrap();
+    assert_eq!(prod_detail.child_runs.len(), 1);
+    assert_eq!(prod_detail.child_runs[0].origin.kind, "workflow_call");
+    assert_eq!(
+        prod_detail.child_runs[0].parent_trace_id.as_deref(),
+        Some("trc_prod_step")
+    );
+
+    // B) LLM `workflows:` tool call -> child has origin=workflow_call + parent_trace_id
+    let llm_parent = execute_workflow_run_with_origin(
+        mk_params("trc_prod_llm", parent_llm_wf, "manual", "llm q"),
+        Some(RunOrigin {
+            kind: "manual".to_string(),
+            trigger_id: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(llm_parent.status, RunStatus::Completed, "{:?}", llm_parent.error);
+    let llm_detail = store.get_run_detail("trc_prod_llm").await.unwrap().unwrap();
+    assert_eq!(llm_detail.child_runs.len(), 1);
+    assert_eq!(llm_detail.child_runs[0].origin.kind, "workflow_call");
+    assert_eq!(
+        llm_detail.child_runs[0].parent_trace_id.as_deref(),
+        Some("trc_prod_llm")
+    );
+
+    // C) Debug run calling child workflow -> origin=debug on parent, workflow_call on child
+    let debug_parent = execute_workflow_run_with_origin(
+        mk_params("trc_dbg_parent", parent_step_wf, "debug", "debug q"),
+        Some(RunOrigin {
+            kind: "debug".to_string(),
+            trigger_id: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(debug_parent.status, RunStatus::Completed);
+    assert_eq!(debug_parent.origin.kind, "debug");
+    let dbg_detail = store.get_run_detail("trc_dbg_parent").await.unwrap().unwrap();
+    assert_eq!(dbg_detail.child_runs.len(), 1);
+    assert_eq!(dbg_detail.child_runs[0].origin.kind, "workflow_call");
+
+    // D) Eval sandbox run calling child workflow -> child gets workflow_call AND side effect is intercepted!
+    let eval_case = EvalCase {
+        id: "eval_c1".to_string(),
+        input: json!({}),
+        actor: None,
+        conversation: None,
+        inputs: Default::default(),
+        expect: EvalExpectation::default(),
+    };
+    let eval_sb = Arc::new(EvalSandbox::new(
+        &eval_case,
+        None,
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        None,
+    ));
+    let eval_parent = execute_workflow_run_in_eval_sandbox(
+        mk_params("trc_eval_parent", eval_parent_wf, "eval", "eval q"),
+        Some(RunOrigin {
+            kind: "eval".to_string(),
+            trigger_id: None,
+        }),
+        eval_sb.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(eval_parent.status, RunStatus::Completed, "{:?}", eval_parent.error);
+    assert!(!marker.exists(), "eval sandbox must intercept gated tool inside sub-workflow");
+    assert_eq!(eval_sb.intercepted_calls().len(), 1);
+    let eval_detail = store.get_run_detail("trc_eval_parent").await.unwrap().unwrap();
+    assert_eq!(eval_detail.child_runs.len(), 1);
+    assert_eq!(eval_detail.child_runs[0].origin.kind, "workflow_call");
+
+    // E) Legacy row without origin_json falls back via RunOrigin::from_source(&source) -> manual
+    store
+        .execute_raw_sql_for_test(
+            "INSERT INTO runs (trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, total_tokens, latency_ms, started_at)
+             VALUES ('trc_legacy_null_orig', 'sess_legacy', 'ws_p10', 'ws_p10', 'legacy_wf', 'studio', 'completed', '{\"question\":\"legacy q\"}', 20, 5, '2026-12-03T10:00:00Z')",
+        )
+        .await
+        .unwrap();
+    let legacy_det = store
+        .get_run_detail("trc_legacy_null_orig")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_det.run.origin.kind, "manual");
+
+    // F) Default list queries exclude debug, eval, and workflow_call children
+    let default_runs = store.list_runs(Some("ws_p10"), None, None, 50).await.unwrap();
+    let default_ids: Vec<&str> = default_runs.iter().map(|r| r.trace_id.as_str()).collect();
+    assert!(default_ids.contains(&"trc_prod_step"), "{default_ids:?}");
+    assert!(default_ids.contains(&"trc_prod_llm"), "{default_ids:?}");
+    assert!(default_ids.contains(&"trc_legacy_null_orig"), "{default_ids:?}");
+    assert!(!default_ids.contains(&"trc_dbg_parent"), "{default_ids:?}");
+    assert!(!default_ids.contains(&"trc_eval_parent"), "{default_ids:?}");
+    assert_eq!(default_ids.len(), 3, "{default_ids:?}");
+
+    // Explicit origin=debug and include_debug=true surface debug root
+    let debug_only = store
+        .list_runs_with_filter(&RunListFilter {
+            workspace_id: Some("ws_p10"),
+            origin: Some("debug"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(debug_only.len(), 1);
+    assert_eq!(debug_only[0].trace_id, "trc_dbg_parent");
+
+    let with_debug = store
+        .list_runs_with_filter(&RunListFilter {
+            workspace_id: Some("ws_p10"),
+            include_debug: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(with_debug.len(), 4);
+
+    // G) Stats and 30-day knowledge gaps exclude debug/eval AND their workflow_call descendants
+    let now_ts = chrono::Utc::now().to_rfc3339();
+    let dbg_child_id = dbg_detail.child_runs[0].trace_id.clone();
+    let eval_child_id = eval_detail.child_runs[0].trace_id.clone();
+    // Attach empty retrieval + negative feedback onto debug child & eval child & debug parent
+    for (tid, q_text) in [
+        ("trc_dbg_parent", "debug gap question"),
+        (dbg_child_id.as_str(), "debug child gap question"),
+        (eval_child_id.as_str(), "eval child gap question"),
+    ] {
+        let mut st = StepExecutionRecord {
+            id: 0,
+            trace_id: tid.to_string(),
+            step_index: 99,
+            step_id: "kb_empty".to_string(),
+            step_type: "tool".to_string(),
+            status: RunStatus::Completed,
+            model: None,
+            input_summary: String::new(),
+            output_text: String::new(),
+            output_json: None,
+            tool_calls: vec![ToolCallTrace {
+                call_id: "tc_gap".to_string(),
+                tool_name: "kb.search".to_string(),
+                arguments: json!({ "q": q_text }),
+                original_args: None,
+                edited: false,
+                output_summary: "[]".to_string(),
+                status: "ok".to_string(),
+                latency_ms: 1,
+                require_approval: false,
+                child_trace_id: None,
+                sources: vec![],
+                retrieval_empty: Some(true),
+                ..Default::default()
+            }],
+            citations: vec![],
+            branch_decision: None,
+            token_usage: TokenUsage::default(),
+            reasoning_text: None,
+            attempts: 1,
+            latency_ms: 1,
+            error: None,
+            started_at: now_ts.clone(),
+            finished_at: Some(now_ts.clone()),
+            parallel_group: None,
+        };
+        st.id = store.insert_step(&st).await.unwrap();
+        store
+            .insert_feedback("ws_p10", tid, "down", Some("bad"), &Actor::local(), "studio")
+            .await
+            .unwrap();
+    }
+    // Also add one real manual gap via prod_parent
+    let mut prod_gap_step = StepExecutionRecord {
+        id: 0,
+        trace_id: "trc_prod_step".to_string(),
+        step_index: 99,
+        step_id: "kb_prod_empty".to_string(),
+        step_type: "tool".to_string(),
+        status: RunStatus::Completed,
+        model: None,
+        input_summary: String::new(),
+        output_text: String::new(),
+        output_json: None,
+        tool_calls: vec![ToolCallTrace {
+            call_id: "tc_prod_gap".to_string(),
+            tool_name: "kb.search".to_string(),
+            arguments: json!({}),
+            original_args: None,
+            edited: false,
+            output_summary: "[]".to_string(),
+            status: "ok".to_string(),
+            latency_ms: 1,
+            require_approval: false,
+            child_trace_id: None,
+            sources: vec![],
+            retrieval_empty: Some(true),
+            ..Default::default()
+        }],
+        citations: vec![],
+        branch_decision: None,
+        token_usage: TokenUsage::default(),
+        reasoning_text: None,
+        attempts: 1,
+        latency_ms: 1,
+        error: None,
+        started_at: now_ts.clone(),
+        finished_at: Some(now_ts),
+        parallel_group: None,
+    };
+    prod_gap_step.id = store.insert_step(&prod_gap_step).await.unwrap();
+
+    // Stats count only prod_step + prod_step's child + prod_llm + prod_llm's child + legacy = 5 runs
+    // (NOT debug parent, NOT debug child, NOT eval parent, NOT eval child)
+    let stats = store.aggregate_stats(Some("ws_p10"), None).await.unwrap();
+    assert_eq!(stats.total_runs, 5, "{stats:?}");
+    // Only the 1 LLM step from trc_prod_llm (trc_dbg_parent had no LLM step; if a debug run had an LLM step it would also be excluded)
+    assert_eq!(stats.tokens.total_tokens, 30 + 20, "{stats:?}");
+
+    // Knowledge gaps: only "prod q" appears (1 gap, 0 unresolved down feedback counted from debug/eval)
+    let (gaps, unresolved_down) = store.aggregate_knowledge_gaps("ws_p10", 30).await.unwrap();
+    assert_eq!(unresolved_down, 0, "{gaps:?}");
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert_eq!(gaps[0].group_key, "prod q");
+
+    // Also verify a direct debug RunRecord with tokens doesn't add to aggregate_stats
+    let dbg_tok_run = RunRecord {
+        trace_id: "trc_dbg_tokens".to_string(),
+        session_id: "sess_dbg_tokens".to_string(),
+        workspace_id: "ws_p10".to_string(),
+        workspace_name: "ws_p10".to_string(),
+        workflow_name: "parent_llm_wf".to_string(),
+        source: "debug".to_string(),
+        origin: RunOrigin {
+            kind: "debug".to_string(),
+            trigger_id: None,
+        },
+        actor: Actor::local(),
+        parent_trace_id: None,
+        conversation_key: None,
+        conversation_owner: None,
+        status: RunStatus::Completed,
+        input_json: json!({ "question": "debug tokens" }),
+        final_output: Some("dbg".to_string()),
+        error: None,
+        total_tokens: TokenUsage {
+            prompt_tokens: 500,
+            completion_tokens: 500,
+            total_tokens: 1000,
+            cached_prompt_tokens: 0,
+            reasoning_tokens: 0,
+            estimated: false,
+        },
+        latency_ms: 50,
+        started_at: chrono::Utc::now().to_rfc3339(),
+        finished_at: Some(chrono::Utc::now().to_rfc3339()),
+    };
+    store.insert_run(&dbg_tok_run).await.unwrap();
+    let stats_after_dbg = store.aggregate_stats(Some("ws_p10"), None).await.unwrap();
+    assert_eq!(stats_after_dbg.total_runs, 5);
+    assert_eq!(stats_after_dbg.tokens.total_tokens, 50);
 }

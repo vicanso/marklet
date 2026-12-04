@@ -248,7 +248,7 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/v1/sessions", get(list_sessions))
         .route("/api/v1/sessions/{session_id}", get(get_session_detail))
-        .route("/api/v1/runs", post(start_run))
+        .route("/api/v1/runs", get(list_sessions).post(start_run))
         .route(
             "/hooks/{workspace_id}/{workflow}/{trigger_id}",
             post(webhook_trigger_route),

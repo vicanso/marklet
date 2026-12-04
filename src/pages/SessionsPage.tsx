@@ -1,28 +1,29 @@
-import { Clipboard, List, Scroll, signal, Text, View } from "nsh";
+import { Clipboard, List, reduceMotion, Scroll, signal, Text, View } from "nsh";
 import { OnboardingBanner } from "../components/OnboardingBanner";
 import { computeEffectiveRunMetrics, RunExecutionView } from "../components/RunExecutionView";
 import { RunActorBadge } from "../components/SqlExecutionCard";
 import { L } from "../lib/i18n";
 import { getOnboardingDismissed, getUiDensity } from "../lib/preferences";
 import {
-  formatIntComma,
   formatTokenUsageParts,
   isTerminalRunStatus,
   localizeOriginKind,
   runStatusBadgeVariant,
-  runStatusIndicator,
   runStatusLabel,
 } from "../lib/statusFormat";
-import { dayLabel, formatDuration, formatLocalClock, since } from "../lib/time";
-import { SessionListRow } from "./sessions/SessionListRow";
+import { dayLabel, formatDuration, formatLocalClock } from "../lib/time";
 import {
   cancelRun,
   closeRunDetail,
+  getActiveWorkspaceId,
+  getPendingApprovals,
+  getPendingHumanInputs,
+  getRuns,
+  getRunsIncludeDebug,
+  getRunsOriginFilter,
   getSelectedDetail,
   getSessionHideEmpty,
-  getSessions,
   getSessionSearchQuery,
-  getSessionSourceFilter,
   getSessionStatusFilter,
   getStreamingText,
   getWorkflows,
@@ -31,6 +32,7 @@ import {
   openRunDetail,
   openWorkflowEditor,
   refreshSessions,
+  saveRunAsEvalCase,
   saveRunAsTestCase,
   setNewRunModalOpen,
   setSessionFilters,
@@ -38,19 +40,22 @@ import {
   setWorkflowPaneTab,
   startWorkflowRun,
 } from "../store/appStore";
-import type { RunRecord, SaveTestCaseResult, SessionSummary } from "../store/types";
+import type { RunRecord, SaveEvalCaseResult, SaveTestCaseResult } from "../store/types";
 import {
   alpha,
   Badge,
   Button,
   cardEdge,
-  Column,
+  Collapsible,
   colors,
+  Column,
   corner,
+  DisclosureButton,
+  duration,
   Empty,
   fill,
+  Icon,
   IconButton,
-  Indicator,
   mono,
   PageBar,
   pageContent,
@@ -59,11 +64,20 @@ import {
   SearchField,
   SectionLabel,
   Segmented,
-  Separator,
   size,
   Switch,
   tints,
 } from "../ui";
+import { SessionListRow, summarizeRunInputPreview } from "./sessions/SessionListRow";
+
+type RunOriginFilterValue =
+  | "all"
+  | "manual"
+  | "schedule"
+  | "webhook"
+  | "file_watch"
+  | "api,cli"
+  | "debug";
 
 function isCandidateText(val: unknown): string | null {
   if (typeof val !== "string") return null;
@@ -99,68 +113,157 @@ function runHeadline(run: RunRecord): string {
       if (text) return text;
     }
   }
-  return run.workflow_name;
+  return wfTitleOrName(run.workflow_name);
 }
 
-function inputEntries(inputJson: unknown): [string, string][] {
-  if (!inputJson || typeof inputJson !== "object" || Array.isArray(inputJson)) {
+function wfTitleOrName(workflowName: string): string {
+  const wf = getWorkflows().find((w) => w.name === workflowName);
+  const title = wf?.title?.trim();
+  return title ? title : workflowName;
+}
+
+function workflowTitleFor(workflowName: string): string | null {
+  const wf = getWorkflows().find((w) => w.name === workflowName);
+  const title = wf?.title?.trim();
+  return title ? title : null;
+}
+
+function inputEntries(input: unknown): [string, string][] {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    if (typeof input === "string" && input.trim()) {
+      return [[L("input", "输入"), input.trim()]];
+    }
     return [];
   }
-  return Object.entries(inputJson as Record<string, unknown>).map(([k, v]) => [
+  return Object.entries(input as Record<string, unknown>).map(([k, v]) => [
     k,
     typeof v === "string" ? v : JSON.stringify(v),
   ]);
 }
 
-type SessionListEntry =
-  | { key: string; kind: "day"; day: string; firstGroup: boolean }
-  | { key: string; kind: "session"; session: SessionSummary; firstInDay: boolean };
+function effectiveRunOriginKind(run: RunRecord): string {
+  const explicit = run.origin?.kind?.trim().toLowerCase();
+  if (explicit) return explicit;
+  if (run.source === "schedule") return "schedule";
+  if (run.source === "trigger") return "webhook";
+  return "manual";
+}
+
+function matchesRunFilters(
+  run: RunRecord,
+  originFilter: string,
+  includeDebug: boolean,
+): boolean {
+  // Runs List displays top-level Runs only; sub-runs live inside their parent's Execution tree.
+  if (run.parent_trace_id) return false;
+  const kind = effectiveRunOriginKind(run);
+  // Eval executions are viewed inside Workflow Evals, never mixed into top-level Runs.
+  if (kind === "eval") return false;
+
+  const normalized = originFilter.trim().toLowerCase();
+  if (!normalized || normalized === "all") {
+    return kind === "debug" ? includeDebug : true;
+  }
+  const allowed = new Set(
+    normalized
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+  return allowed.has(kind);
+}
+
+type RunListEntry =
+  | { kind: "day"; key: string; day: string; firstGroup: boolean }
+  | {
+      kind: "run";
+      key: string;
+      run: RunRecord;
+      workflowTitle: string | null;
+      pendingAttentionCount: number;
+      firstInDay: boolean;
+    };
 
 export function SessionsPage() {
   const rerunning = signal(false);
   const cancelling = signal(false);
   const savingTest = signal(false);
+  const savingEval = signal(false);
   const savedTestNotice = signal<{ traceId: string; saved: SaveTestCaseResult } | null>(null);
-
+  const savedEvalNotice = signal<{
+    traceId: string;
+    workflowName: string;
+    saved: SaveEvalCaseResult;
+  } | null>(null);
+  const expandedInputByTrace = signal<Record<string, boolean>>({});
   const compact = () => getUiDensity() === "compact";
 
-  const sessionEntries = (): SessionListEntry[] => {
-    const groups: { day: string; items: SessionSummary[] }[] = [];
-    const byDay = new Map<string, SessionSummary[]>();
-    for (const s of getSessions()) {
-      const label = dayLabel(s.updated_at);
-      let bucket = byDay.get(label);
-      if (!bucket) {
-        bucket = [];
-        byDay.set(label, bucket);
-        groups.push({ day: label, items: bucket });
-      }
-      bucket.push(s);
+  const originFilterValue = (): RunOriginFilterValue => {
+    const raw = getRunsOriginFilter().trim().toLowerCase();
+    if (raw === "api" || raw === "cli" || raw === "api,cli") return "api,cli";
+    if (
+      raw === "manual" ||
+      raw === "schedule" ||
+      raw === "webhook" ||
+      raw === "file_watch" ||
+      raw === "debug"
+    ) {
+      return raw;
     }
-    const flat: SessionListEntry[] = [];
-    groups.forEach((g, idx) => {
-      flat.push({ key: `day:${g.day}`, kind: "day", day: g.day, firstGroup: idx === 0 });
-      g.items.forEach((s, itemIdx) => {
-        flat.push({ key: `sess:${s.session_id}`, kind: "session", session: s, firstInDay: itemIdx === 0 });
+    return "all";
+  };
+
+  const pendingAttentionByTrace = () => {
+    const counts = new Map<string, number>();
+    for (const apr of getPendingApprovals()) {
+      counts.set(apr.trace_id, (counts.get(apr.trace_id) ?? 0) + 1);
+    }
+    for (const inp of getPendingHumanInputs()) {
+      counts.set(inp.trace_id, (counts.get(inp.trace_id) ?? 0) + 1);
+    }
+    return counts;
+  };
+
+  const runEntries = (): RunListEntry[] => {
+    const originFilter = getRunsOriginFilter();
+    const includeDebug = getRunsIncludeDebug();
+    const attention = pendingAttentionByTrace();
+    const out: RunListEntry[] = [];
+    let currentDay = "";
+    let groupCount = 0;
+
+    for (const r of getRuns()) {
+      if (!matchesRunFilters(r, originFilter, includeDebug)) continue;
+      const day = dayLabel(r.started_at);
+      const isNewDay = day !== currentDay;
+      if (isNewDay) {
+        currentDay = day;
+        out.push({
+          kind: "day",
+          key: `day:${day}`,
+          day,
+          firstGroup: groupCount === 0,
+        });
+        groupCount += 1;
+      }
+      out.push({
+        kind: "run",
+        key: `run:${r.trace_id}`,
+        run: r,
+        workflowTitle: workflowTitleFor(r.workflow_name),
+        pendingAttentionCount: attention.get(r.trace_id) ?? 0,
+        firstInDay: isNewDay,
       });
-    });
-    return flat;
+    }
+    return out;
   };
 
   const detail = () => getSelectedDetail();
-  const detailMetrics = () => {
-    const d = detail();
-    return d
-      ? computeEffectiveRunMetrics(d)
-      : {
-          latencyMs: 0,
-          totalTokens: 0,
-          promptTokens: 0,
-          completionTokens: 0,
-          cachedPromptTokens: 0,
-          reasoningTokens: 0,
-          estimated: false,
-        };
+  const detailMetrics = () => (detail() ? computeEffectiveRunMetrics(detail()!) : null);
+
+  const isInputExpanded = (traceId: string) => Boolean(expandedInputByTrace()[traceId]);
+  const toggleInputExpanded = (traceId: string) => {
+    expandedInputByTrace.update((prev) => ({ ...prev, [traceId]: !prev[traceId] }));
   };
 
   const handleCancelRun = async () => {
@@ -182,9 +285,11 @@ export function SessionsPage() {
 
   const showOnboarding = () =>
     !getOnboardingDismissed() &&
-    getSessions().length === 0 &&
+    runEntries().length === 0 &&
+    getRuns().length === 0 &&
     getSessionStatusFilter() === "all" &&
-    getSessionSourceFilter() === "all" &&
+    getRunsOriginFilter() === "all" &&
+    !getRunsIncludeDebug() &&
     !getSessionHideEmpty() &&
     !getSessionSearchQuery().trim();
 
@@ -197,8 +302,7 @@ export function SessionsPage() {
         workspaceId: d.run.workspace_id,
         workflowName: d.run.workflow_name,
         input: (d.run.input_json as Record<string, unknown>) ?? {},
-        sessionId: d.run.session_id,
-        source: "studio",
+        origin: { kind: "manual" },
         switchToSessions: true,
       });
     } catch (err) {
@@ -232,6 +336,33 @@ export function SessionsPage() {
       });
     } finally {
       savingTest.set(false);
+    }
+  };
+
+  const handleAddToEvalSuite = async () => {
+    const d = detail();
+    if (!d || savingEval() || !isTerminalRunStatus(d.run.status)) return;
+    savingEval.set(true);
+    try {
+      const saved = await saveRunAsEvalCase(
+        d.run.workflow_name,
+        d.run.trace_id,
+        undefined,
+        d.run.workspace_id || getActiveWorkspaceId(),
+      );
+      savedEvalNotice.set({
+        traceId: d.run.trace_id,
+        workflowName: d.run.workflow_name,
+        saved,
+      });
+    } catch (err) {
+      pushToast({
+        title: L("Failed to add to eval suite", "加入评测集失败"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      savingEval.set(false);
     }
   };
 
@@ -278,7 +409,7 @@ export function SessionsPage() {
             </PageBar>
 
             <List
-              each={sessionEntries()}
+              each={runEntries()}
               keyExtractor={(entry) => entry.key}
               style={{ flex: 1 }}
               header={
@@ -304,13 +435,23 @@ export function SessionsPage() {
                   >
                     <Segmented
                       size="small"
-                      value={getSessionSourceFilter() as "all" | "manual" | "schedule"}
+                      value={originFilterValue()}
                       options={[
-                        { value: "all", label: L("All sources", "全部来源"), testID: "sessions-source-all" },
-                        { value: "manual", label: L("Manual", "手动"), testID: "sessions-source-manual" },
-                        { value: "schedule", label: L("Scheduled", "定时"), testID: "sessions-source-schedule" },
+                        { value: "all", label: L("All", "全部来源"), testID: "sessions-origin-all" },
+                        { value: "manual", label: L("Manual", "手动"), testID: "sessions-origin-manual" },
+                        { value: "schedule", label: L("Schedule", "定时"), testID: "sessions-origin-schedule" },
+                        { value: "webhook", label: L("Webhook", "Webhook"), testID: "sessions-origin-webhook" },
+                        { value: "file_watch", label: L("File watch", "文件监听"), testID: "sessions-origin-file_watch" },
+                        { value: "api,cli", label: L("API/CLI", "API/CLI"), testID: "sessions-origin-api" },
+                        { value: "debug", label: L("Debug", "调试"), testID: "sessions-origin-debug" },
                       ]}
-                      onChange={(src) => void setSessionFilters({ source: src })}
+                      onChange={(orig) =>
+                        void setSessionFilters({
+                          origin: orig,
+                          includeDebug: orig === "debug",
+                          source: orig === "manual" || orig === "schedule" ? orig : "all",
+                        })
+                      }
                     />
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                       <Text style={{ fontSize: 12.5, color: colors.muted }}>
@@ -318,7 +459,7 @@ export function SessionsPage() {
                       </Text>
                       <Switch
                         testID="sessions-hide-empty-switch"
-                        label={L("Hide empty scheduled runs", "过滤 0 Token 空巡检记录")}
+                        label={L("Hide empty scheduled runs", "过滤空巡检")}
                         checked={getSessionHideEmpty()}
                         onChange={(checked) => void setSessionFilters({ hideEmpty: checked })}
                       />
@@ -344,8 +485,8 @@ export function SessionsPage() {
                         icon="activity"
                         title={L("No runs yet", "暂无运行记录")}
                         description={L(
-                          "Runs started from Marklet, the CLI or the HTTP API show up here.",
-                          "从 Marklet 界面、CLI 或 HTTP API 发起的运行都会显示在这里。",
+                          "Runs started from Marklet, schedules, triggers, CLI or HTTP API show up here.",
+                          "从 Marklet 界面、定时计划、触发器、CLI 或 HTTP API 发起的运行都会显示在这里。",
                         )}
                         action={
                           <Button
@@ -364,10 +505,13 @@ export function SessionsPage() {
               }
             >
               {(entry) => {
-                const dayItem = () => (entry().kind === "day" ? (entry() as Extract<SessionListEntry, { kind: "day" }>) : null);
-                const sessEntry = () =>
-                  entry().kind === "session"
-                    ? (entry() as Extract<SessionListEntry, { kind: "session" }>)
+                const dayItem = () =>
+                  entry().kind === "day"
+                    ? (entry() as Extract<RunListEntry, { kind: "day" }>)
+                    : null;
+                const runItem = () =>
+                  entry().kind === "run"
+                    ? (entry() as Extract<RunListEntry, { kind: "run" }>)
                     : null;
                 return (
                   <View
@@ -383,11 +527,14 @@ export function SessionsPage() {
                         <SectionLabel title={dayItem()?.day ?? ""} />
                       </View>
                     </If>
-                    <If when={Boolean(sessEntry())}>
+                    <If when={Boolean(runItem())}>
                       <SessionListRow
-                        session={sessEntry()!.session}
+                        run={runItem()!.run}
+                        workflowTitle={runItem()!.workflowTitle}
+                        pendingAttentionCount={runItem()!.pendingAttentionCount}
                         compact={compact()}
-                        showTopSeparator={!sessEntry()!.firstInDay}
+                        showTopSeparator={!runItem()!.firstInDay}
+                        testID={`run-list-row-${runItem()!.run.trace_id}`}
                         onOpen={(traceId) => void openRunDetail(traceId)}
                       />
                     </If>
@@ -400,7 +547,11 @@ export function SessionsPage() {
       >
         <PageBar
           back={{ label: L("Runs", "运行记录"), onPress: closeRunDetail }}
-          title={detail()?.run.workflow_name ?? L("Run", "运行详情")}
+          title={
+            detail()
+              ? wfTitleOrName(detail()!.run.workflow_name)
+              : L("Run detail", "运行详情")
+          }
           sidebarOpen={isSidebarOpen()}
           onOpenSidebar={() => setSidebarOpen(true)}
         >
@@ -428,21 +579,9 @@ export function SessionsPage() {
               <Button
                 variant="ghost"
                 size="sm"
-                icon="check"
-                label={L("Save as test case", "保存为测试用例")}
-                loading={savingTest()}
-                disabled={!detail() || !isTerminalRunStatus(detail()!.run.status)}
-                testID="save-as-test-case-btn"
-                onPress={() => void handleSaveAsTest()}
-              />
-            </If>
-            <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
-              <Button
-                variant="ghost"
-                size="sm"
                 icon="edit"
-                label={L("Edit workflow", "编辑工作流")}
-                testID="run-detail-edit-workflow-btn"
+                label={L("Open in editor", "在编辑器中打开")}
+                testID="run-open-editor-btn"
                 onPress={() => void openWorkflowEditor(detail()!.run.workflow_name)}
               />
             </If>
@@ -450,18 +589,45 @@ export function SessionsPage() {
               variant="ghost"
               size="sm"
               icon="refresh"
-              label={L("Re-run", "再次运行")}
+              label={L("Re-run with same input", "用相同输入重新运行")}
               loading={rerunning()}
+              disabled={!detail()}
+              testID="run-rerun-btn"
               onPress={() => void handleRerun()}
             />
+            <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
+              <Button
+                variant="ghost"
+                size="sm"
+                icon="check"
+                label={L("Save as test", "存为测试")}
+                loading={savingTest()}
+                disabled={!detail() || !isTerminalRunStatus(detail()!.run.status)}
+                testID="run-save-test-btn"
+                onPress={() => void handleSaveAsTest()}
+              />
+            </If>
+            <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
+              <Button
+                variant="ghost"
+                size="sm"
+                icon="award"
+                label={L("Add to Eval Suite", "加入评测集")}
+                loading={savingEval()}
+                disabled={!detail() || !isTerminalRunStatus(detail()!.run.status)}
+                testID="run-add-eval-btn"
+                onPress={() => void handleAddToEvalSuite()}
+              />
+            </If>
             <IconButton
               icon="copy"
-              label={L("Copy trace id", "复制 Trace ID")}
+              label={L("Copy Run ID", "复制运行 ID")}
+              testID="run-copy-id-btn"
               onPress={() => {
                 const tid = detail()?.run.trace_id;
                 if (tid) {
                   void Clipboard.write({ text: tid });
-                  pushToast({ title: L("Trace ID copied", "已复制 Trace ID"), tone: "info" });
+                  pushToast({ title: L("Run ID copied", "已复制运行 ID"), tone: "info" });
                 }
               }}
             />
@@ -476,66 +642,229 @@ export function SessionsPage() {
                 <Empty
                   icon="activity"
                   title={L("Loading run…", "正在加载运行详情…")}
-                  description={L("Fetching step trace and approval state.", "正在获取步骤追踪与审批状态。")}
+                  description={L(
+                    "Fetching execution flow, output, and approvals.",
+                    "正在获取执行流程、输出结果与审批状态。",
+                  )}
                 />
               }
             >
-              <View style={{ gap: compact() ? 20 : 24 }}>
-                {/* Page Header block */}
+              <View style={{ gap: compact() ? 18 : 22 }}>
+                {/* Header block: Badges + Workflow title + Headline + Telemetry + 1-line Collapsible Input Summary */}
                 <PageHeader>
                   <>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 8,
+                      }}
+                    >
                       <Badge
                         label={runStatusLabel(detail()!.run.status)}
                         variant={runStatusBadgeVariant(detail()!.run.status)}
                       />
-                      <Badge
-                        size="sm"
-                        variant="neutral"
-                        label={
-                          detail()!.run.origin?.trigger_id
-                            ? `${localizeOriginKind(detail()!.run.source, detail()!.run.origin)}:${detail()!.run.origin!.trigger_id}`
-                            : localizeOriginKind(detail()!.run.source, detail()!.run.origin)
-                        }
-                      />
+                      <View testID="session-run-origin-badge">
+                        <Badge
+                          size="sm"
+                          variant="neutral"
+                          label={
+                            detail()!.run.origin?.trigger_id
+                              ? `${localizeOriginKind(detail()!.run.source, detail()!.run.origin)}:${detail()!.run.origin!.trigger_id}`
+                              : localizeOriginKind(detail()!.run.source, detail()!.run.origin)
+                          }
+                        />
+                      </View>
                       <RunActorBadge actor={detail()!.run.actor} testID="session-run-actor-badge" />
                       <If when={Boolean(detail()!.run.conversation_key)}>
                         <View testID="session-run-conversation-badge">
                           <Badge
                             variant="neutral"
-                            label={`${L("Conv", "会话")}: ${detail()!.run.conversation_key}`}
+                            label={`${L("Conv", "对话")}: ${detail()!.run.conversation_key}`}
                           />
                         </View>
+                      </If>
+                      <If when={Boolean(detail()!.run.parent_trace_id)}>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon="back"
+                          label={L("Parent run", "父级运行")}
+                          testID="run-open-parent-btn"
+                          onPress={() => void openRunDetail(detail()!.run.parent_trace_id!)}
+                        />
                       </If>
                       <Text style={{ fontFamily: mono, fontSize: 12.5, color: colors.faint }}>
                         {detail()!.run.trace_id}
                       </Text>
                     </View>
-                    <View selectable>
+
+                    {/* Workflow title (primary) + workflow_name (secondary when title differs) */}
+                    <View
+                      testID="run-detail-workflow-title"
+                      style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}
+                    >
+                      <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.muted }}>
+                        {wfTitleOrName(detail()!.run.workflow_name)}
+                      </Text>
+                      <If
+                        when={Boolean(
+                          workflowTitleFor(detail()!.run.workflow_name) &&
+                            workflowTitleFor(detail()!.run.workflow_name) !==
+                              detail()!.run.workflow_name,
+                        )}
+                      >
+                        <Text style={{ fontFamily: mono, fontSize: 12.5, color: colors.faint }}>
+                          {detail()!.run.workflow_name}
+                        </Text>
+                      </If>
+                    </View>
+
+                    <View selectable testID="run-detail-headline">
                       <Text style={{ fontSize: 20, lineHeight: 28, fontWeight: "600", color: colors.text }}>
                         {runHeadline(detail()!.run)}
                       </Text>
                     </View>
+
                     <Text style={{ fontSize: 13.5, color: colors.muted, fontVariant: ["tabular-nums"] }}>
                       {[
-                        detail()!.run.workflow_name,
-                        localizeOriginKind(detail()!.run.source, detail()!.run.origin),
-                        L(`session ${detail()!.run.session_id}`, `会话 ${detail()!.run.session_id}`),
                         L(
                           `started ${formatLocalClock(detail()!.run.started_at, true)}`,
                           `开始于 ${formatLocalClock(detail()!.run.started_at, true)}`,
                         ),
-                        L(`took ${formatDuration(detailMetrics().latencyMs)}`, `耗时 ${formatDuration(detailMetrics().latencyMs)}`),
+                        L(
+                          `took ${formatDuration(detailMetrics()!.latencyMs)}`,
+                          `耗时 ${formatDuration(detailMetrics()!.latencyMs)}`,
+                        ),
                         ...formatTokenUsageParts({
-                          total_tokens: detailMetrics().totalTokens,
-                          prompt_tokens: detailMetrics().promptTokens,
-                          completion_tokens: detailMetrics().completionTokens,
-                          cached_prompt_tokens: detailMetrics().cachedPromptTokens,
-                          reasoning_tokens: detailMetrics().reasoningTokens,
-                          estimated: detailMetrics().estimated,
+                          total_tokens: detailMetrics()!.totalTokens,
+                          prompt_tokens: detailMetrics()!.promptTokens,
+                          completion_tokens: detailMetrics()!.completionTokens,
+                          cached_prompt_tokens: detailMetrics()!.cachedPromptTokens,
+                          reasoning_tokens: detailMetrics()!.reasoningTokens,
+                          estimated: detailMetrics()!.estimated,
                         }),
                       ].join(" · ")}
                     </Text>
+
+                    {/* 1-line Collapsible Input Summary directly below title & telemetry */}
+                    <If when={inputEntries(detail()!.run.input_json).length > 0}>
+                      <View
+                        style={{
+                          marginTop: 4,
+                          borderRadius: corner.item,
+                          borderCurve: "continuous",
+                          borderWidth: 1,
+                          borderColor: cardEdge(),
+                          backgroundColor: colors.inset,
+                          overflow: "hidden",
+                        }}
+                      >
+                        <DisclosureButton
+                          expanded={isInputExpanded(detail()!.run.trace_id)}
+                          testID="run-input-summary-toggle"
+                          accessibilityLabel={L("Toggle run input details", "展开或收起运行输入详情")}
+                          onPress={() => toggleInputExpanded(detail()!.run.trace_id)}
+                          hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 8,
+                            paddingHorizontal: 12,
+                            paddingVertical: compact() ? 6 : 8,
+                            transitionProperty: reduceMotion() ? "none" : "background-color",
+                            transitionDuration: reduceMotion() ? 0 : duration.quick,
+                          }}
+                        >
+                          <>
+                            <Badge size="sm" variant="neutral" label={L("Input", "输入")} />
+                            <Text
+                              style={{
+                                flex: 1,
+                                fontSize: 13,
+                                color: colors.text,
+                                numberOfLines: 1,
+                              }}
+                            >
+                              {summarizeRunInputPreview(detail()!.run.input_json) ||
+                                `${inputEntries(detail()!.run.input_json)[0]?.[0]}: ${inputEntries(detail()!.run.input_json)[0]?.[1]}`}
+                            </Text>
+                            <If when={inputEntries(detail()!.run.input_json).length > 1}>
+                              <Text style={{ fontSize: 12, color: colors.faint }}>
+                                {L(
+                                  `${inputEntries(detail()!.run.input_json).length} fields`,
+                                  `${inputEntries(detail()!.run.input_json).length} 项`,
+                                )}
+                              </Text>
+                            </If>
+                            <View
+                              style={{
+                                transform: [
+                                  {
+                                    rotate: isInputExpanded(detail()!.run.trace_id)
+                                      ? "90deg"
+                                      : "0deg",
+                                  },
+                                ],
+                                transitionProperty: reduceMotion() ? "none" : "transform",
+                                transitionDuration: reduceMotion() ? 0 : duration.settle,
+                                transitionTimingFunction: "ease-out",
+                              }}
+                            >
+                              <Icon name="chevron" size={14} tint={colors.faint} />
+                            </View>
+                          </>
+                        </DisclosureButton>
+
+                        <Collapsible
+                          open={isInputExpanded(detail()!.run.trace_id)}
+                          reveal={!reduceMotion()}
+                          content={
+                            <View
+                              testID="run-input-details"
+                              style={{
+                                paddingHorizontal: 12,
+                                paddingTop: 8,
+                                paddingBottom: 10,
+                                borderTopWidth: 1,
+                                borderTopColor: cardEdge(),
+                                gap: compact() ? 4 : 6,
+                              }}
+                            >
+                              <Each of={inputEntries(detail()!.run.input_json)} key={(entry) => entry[0]}>
+                                {(entry) => (
+                                  <View
+                                    style={{
+                                      flexDirection: "row",
+                                      alignItems: "flex-start",
+                                      gap: 12,
+                                      paddingVertical: compact() ? 2 : 3,
+                                    }}
+                                  >
+                                    <Text
+                                      style={{
+                                        width: 120,
+                                        fontSize: 12.5,
+                                        fontFamily: mono,
+                                        color: colors.muted,
+                                      }}
+                                    >
+                                      {entry()[0]}
+                                    </Text>
+                                    <View selectable style={{ flex: 1 }}>
+                                      <Text style={{ fontSize: 13.5, lineHeight: 20, color: colors.text }}>
+                                        {entry()[1]}
+                                      </Text>
+                                    </View>
+                                  </View>
+                                )}
+                              </Each>
+                            </View>
+                          }
+                        />
+                      </View>
+                    </If>
                   </>
                 </PageHeader>
 
@@ -586,98 +915,61 @@ export function SessionsPage() {
                   </View>
                 </If>
 
-                {/* Shared RunExecutionView (Approvals + Final Output + Input middleSlot + Steps) */}
+                <If
+                  when={
+                    savedEvalNotice() !== null &&
+                    savedEvalNotice()!.traceId === detail()!.run.trace_id
+                  }
+                >
+                  <View
+                    testID="saved-eval-case-banner"
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      paddingHorizontal: 14,
+                      paddingVertical: 10,
+                      borderRadius: corner.item,
+                      backgroundColor: tints.info,
+                      borderWidth: 1,
+                      borderColor: alpha(colors.info, 0.3),
+                    }}
+                  >
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>
+                        {L(
+                          `Added "${savedEvalNotice()!.saved.case_id}" to eval suite`,
+                          `已将「${savedEvalNotice()!.saved.case_id}」加入评测集`,
+                        )}
+                      </Text>
+                      <Text style={{ fontSize: 12, fontFamily: mono, color: colors.muted }}>
+                        {savedEvalNotice()!.saved.file}
+                      </Text>
+                    </View>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      icon="award"
+                      label={L("Open evals", "查看评测")}
+                      testID="open-saved-eval-btn"
+                      onPress={() => {
+                        const targetWf = savedEvalNotice()!.workflowName;
+                        setWorkflowPaneTab("evals");
+                        void openWorkflowEditor(targetWf);
+                      }}
+                    />
+                  </View>
+                </If>
+
+                {/* Result-First RunExecutionView (Approvals -> Output -> Feedback -> WorkflowFlowCanvas Execution) */}
                 <RunExecutionView
                   detail={detail()!}
                   streamingText={getStreamingText(detail()!.run.trace_id)}
                   compact={compact()}
                   showHeader={false}
                   outputSectionTestID="run-final-output-section"
-                  middleSlot={
-                    <If when={inputEntries(detail()!.run.input_json).length > 0}>
-                      <View>
-                        <SectionLabel title={L("Input", "输入参数")} />
-                        <View style={{ gap: compact() ? 4 : 6 }}>
-                          <Each of={inputEntries(detail()!.run.input_json)} key={(entry) => entry[0]}>
-                            {(entry) => (
-                              <View
-                                style={{
-                                  flexDirection: "row",
-                                  alignItems: "flex-start",
-                                  gap: 12,
-                                  paddingVertical: compact() ? 2 : 4,
-                                }}
-                              >
-                                <Text style={{ width: 120, fontSize: 13, fontFamily: mono, color: colors.muted }}>
-                                  {entry()[0]}
-                                </Text>
-                                <View selectable style={{ flex: 1 }}>
-                                  <Text style={{ fontSize: 14, lineHeight: 20, color: colors.text }}>
-                                    {entry()[1]}
-                                  </Text>
-                                </View>
-                              </View>
-                            )}
-                          </Each>
-                        </View>
-                      </View>
-                    </If>
-                  }
                 />
-
-                {/* Sibling runs in same session */}
-                <If when={detail()!.sibling_runs.length > 1}>
-                  <View>
-                    <SectionLabel
-                      title={L(
-                        `Session · ${detail()!.sibling_runs.length} runs`,
-                        `同会话 · ${detail()!.sibling_runs.length} 次运行`,
-                      )}
-                    />
-                    <View style={{ borderTopWidth: 0.5, borderTopColor: cardEdge() }}>
-                      <Each of={detail()!.sibling_runs} key={(r) => r.trace_id}>
-                        {(sib, i) => (
-                          <View
-                            role="button"
-                            onPress={() => void openRunDetail(sib().trace_id)}
-                            hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-                            style={{
-                              position: "relative",
-                              minHeight: compact() ? 34 : 40,
-                              flexDirection: "row",
-                              alignItems: "center",
-                              gap: 10,
-                              paddingHorizontal: 10,
-                              paddingVertical: compact() ? 5 : 8,
-                              borderRadius: corner.item,
-                              borderCurve: "continuous",
-                            }}
-                          >
-                            <If when={i() > 0}>
-                              <Separator top inset={28} />
-                            </If>
-                            <Indicator status={runStatusIndicator(sib().status)} />
-                            <Text style={{ flex: 1, fontFamily: mono, fontSize: 13, color: colors.text, numberOfLines: 1 }}>
-                              {sib().trace_id}
-                            </Text>
-                            <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                              {`${sib().total_tokens.estimated ? "~" : ""}${formatIntComma(sib().total_tokens.total_tokens)} tok`}
-                            </Text>
-                            <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                              {formatDuration(sib().latency_ms)}
-                            </Text>
-                            <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                              {formatLocalClock(sib().started_at, true)}
-                            </Text>
-                            <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                              {since(sib().started_at)}
-                            </Text>
-                          </View>
-                        )}
-                      </Each>
-                    </View>
-                  </View>
-                </If>
               </View>
             </If>
           </Column>

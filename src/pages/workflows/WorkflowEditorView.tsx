@@ -1,9 +1,18 @@
-import { keymap, signal, Text, View } from "nsh";
+import { keymap, Scroll, signal, Text, View } from "nsh";
 import { TokenBudgetBadge } from "../../components/TokenBudgetView";
-import { resolveWorkflowDiagnostics } from "../../components/workflow-builder/helpers";
+import {
+  cleanDisallowedFieldsInDoc,
+  type DiagnosticNodeTarget,
+  type DiagnosticQuickFix,
+  hasNonVisualizableDiagnostics,
+  resolveDiagnosticInfo,
+  type ResolvedDiagnosticInfo,
+} from "../../components/workflow-builder/inspector/inlineDiagnostics";
+import type { ConfigureTarget } from "../../components/workflow-builder/inspector/WorkflowConfigurePanel";
+import { WorkflowTestsWorkbench } from "../../components/workflow-builder/inspector/WorkflowTestsWorkbench";
 import { WorkflowVisualBuilder } from "../../components/WorkflowVisualBuilder";
 import { L } from "../../lib/i18n";
-import { type DefaultEditorMode, getEditorFontSize } from "../../lib/preferences";
+import { getEditorFontSize } from "../../lib/preferences";
 import { parsedToEditableDoc, serializeWorkflowMarkdown } from "../../lib/workflowSerializer";
 import {
   buildBranchSnippet,
@@ -11,7 +20,6 @@ import {
   buildLoopEvaluateSnippet,
   buildToolStepLines,
   insertStepIntoWorkflowMarkdown,
-  upsertScheduleInFrontmatter,
 } from "../../lib/workflowTemplates";
 import {
   closeWorkflowEditor,
@@ -24,6 +32,8 @@ import {
   getWorkflowDetail,
   getWorkflowDraft,
   getWorkflows,
+  getWorkspaceEvalSuites,
+  getWorkspaceTestSuites,
   isSidebarOpen,
   reconnectMcpServer,
   selectSection,
@@ -31,7 +41,7 @@ import {
   setSidebarOpen,
   validateWorkflowDraft,
 } from "../../store/appStore";
-import type { RunDetail } from "../../store/types";
+import type { RunDetail, StepDefinition } from "../../store/types";
 import {
   alpha,
   Badge,
@@ -50,6 +60,7 @@ import {
   MenuSep,
   mono,
   PageBar,
+  Popover,
   press,
   pushToast,
   Segmented,
@@ -57,13 +68,31 @@ import {
   SplitPaneGroup,
   tints,
 } from "../../ui";
+import { WorkflowEvalsPanel } from "./WorkflowEvalsPanel";
 import { WorkflowRunAndTestsPane } from "./WorkflowRunAndTestsPane";
 
+export type EditorTopTab = "flow" | "tests" | "evals";
+export type EditorViewMode = "visual" | "editor";
+export type EditorPanelMode = "configure" | "debug";
+export type DebugSubMode = "single" | "chat";
+
 export interface WorkflowEditorViewProps {
-  viewMode: DefaultEditorMode;
-  onChangeViewMode: (mode: DefaultEditorMode) => void;
-  showTestRunner: boolean;
-  onToggleTestRunner: () => void;
+  topTab: EditorTopTab;
+  onChangeTopTab: (tab: EditorTopTab) => void;
+  viewMode: EditorViewMode;
+  onChangeViewMode: (mode: EditorViewMode) => void;
+  panelMode: EditorPanelMode;
+  onChangePanelMode: (mode: EditorPanelMode) => void;
+  debugSubMode: DebugSubMode;
+  onChangeDebugSubMode: (mode: DebugSubMode) => void;
+  selectedTarget: ConfigureTarget;
+  onSelectTarget: (target: ConfigureTarget) => void;
+  debugStepInspectActive: boolean;
+  onClearDebugStepInspect: () => void;
+  highlightedTestCase?: string | null;
+  onDismissTestHighlight?: () => void;
+  highlightedEvalCase?: string | null;
+  onDismissEvalHighlight?: () => void;
   isDirty: boolean;
   saving: boolean;
   onSave: () => void;
@@ -80,33 +109,25 @@ export interface WorkflowEditorViewProps {
   onChangeFormFields: (next: Record<string, string>) => void;
   rawJson: string;
   onChangeRawJson: (val: string) => void;
-  sessionId: string;
-  onChangeSessionId: (val: string) => void;
-  advancedOpen: boolean;
-  onToggleAdvanced: () => void;
   running: boolean;
   liveDetail: RunDetail | null;
   onRun: () => void;
   onOpenSavePreset: () => void;
   onRunTests: (wfName: string, wsId: string) => void;
+  onSavedTest: (caseName: string) => void;
+  onSavedEval: (caseId: string) => void;
 }
 
 export function WorkflowEditorView(props: WorkflowEditorViewProps) {
+  const problemsOpen = signal(false);
   const reconnectingMcp = signal(false);
-  const focusStepRequest = signal<{ stepId: string; seq: number } | null>(null);
+  const focusTargetRequest = signal<{ target: ConfigureTarget; seq: number } | null>(null);
 
   const allDiagnostics = () => getWorkflowDetail()?.diagnostics ?? [];
-  const resolvedDiagnostics = () =>
-    resolveWorkflowDiagnostics(allDiagnostics(), getWorkflowDetail()?.parsed);
-  const firstDiagnosticTarget = () =>
-    resolvedDiagnostics().find((r) => r.stepId !== null) ?? null;
+  const parsedWorkflow = () => getWorkflowDetail()?.parsed ?? null;
 
-  const locateStepInBuilder = (stepId: string) => {
-    if (props.viewMode === "editor") {
-      props.onChangeViewMode("visual");
-    }
-    focusStepRequest.set({ stepId, seq: (focusStepRequest()?.seq ?? 0) + 1 });
-  };
+  const resolvedDiagnostics = (): ResolvedDiagnosticInfo[] =>
+    allDiagnostics().map((d) => resolveDiagnosticInfo(d, parsedWorkflow()));
 
   const editorDiagnostics = (): EditorDiagnostic[] =>
     allDiagnostics().map((d) => ({
@@ -120,132 +141,158 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
     }));
 
   const errorCount = () => allDiagnostics().filter((d) => d.severity === "error").length;
-  const warningCount = () => allDiagnostics().filter((d) => d.severity === "warning").length;
+  const nonVisualizable = () =>
+    hasNonVisualizableDiagnostics(allDiagnostics(), parsedWorkflow());
 
-  const unavailableMcpServers = (): string[] => {
-    const names: string[] = [];
-    const seen = new Set<string>();
-    const re = /MCP server `([^`]+)`/;
-    for (const d of allDiagnostics()) {
-      if (d.code !== "MCP_SERVER_UNAVAILABLE") continue;
-      const m = re.exec(d.message);
-      const serverName = m?.[1]?.trim();
-      if (serverName && !seen.has(serverName)) {
-        seen.add(serverName);
-        names.push(serverName);
-      }
+  const currentWfCanonicalName = () =>
+    getWorkflowDetail()?.parsed?.name || getSelectedWorkflowName() || "";
+
+  const currentFileStem = () =>
+    getWorkflowDetail()?.file_name?.replace(/\.md$/, "");
+
+  const testCaseCount = () => {
+    const selected = getSelectedWorkflowName();
+    const canonical = currentWfCanonicalName();
+    const stem = currentFileStem();
+    const suite = getWorkspaceTestSuites().find(
+      (s) =>
+        (canonical && s.workflow === canonical) ||
+        (selected && s.workflow === selected) ||
+        (stem && s.file_name === `${stem}.test.yaml`),
+    );
+    return suite?.cases.length ?? 0;
+  };
+
+  const evalCaseCount = () => {
+    const selected = getSelectedWorkflowName();
+    const canonical = currentWfCanonicalName();
+    const stem = currentFileStem();
+    const suite = getWorkspaceEvalSuites().find(
+      (s) =>
+        (canonical && s.workflow === canonical) ||
+        (selected && s.workflow === selected) ||
+        (stem && s.file_name === `${stem}.eval.yaml`),
+    );
+    return suite?.cases.length ?? 0;
+  };
+
+  const locateDiagnosticTarget = (info: ResolvedDiagnosticInfo) => {
+    problemsOpen.set(false);
+    props.onChangeTopTab("flow");
+
+    if (info.nonVisualizable || info.target.kind === "source") {
+      props.onChangeViewMode("editor");
+      return;
     }
-    return names;
-  };
 
-  const hasOnlyMcpUnavailableDiags = (): boolean => {
-    const diags = allDiagnostics();
-    return diags.length > 0 && diags.every((d) => d.code === "MCP_SERVER_UNAVAILABLE");
-  };
-
-  const hasNoModelResolvedDiag = (): boolean =>
-    allDiagnostics().some(
-      (d) => d.code === "NO_MODEL_RESOLVED" || d.code === "UNKNOWN_DEFAULT_MODEL",
-    );
-
-  const fallthroughTargetStepId = (): string | null => {
-    for (const d of allDiagnostics()) {
-      if (d.code !== "BRANCH_FALLTHROUGH_RISK") continue;
-      const m =
-        /Branch step chain ending at `([^`]+)`/.exec(d.message) ||
-        /Step `([^`]+)` in branch target/.exec(d.message);
-      if (m?.[1]) return m[1];
+    if (props.viewMode !== "visual") {
+      props.onChangeViewMode("visual");
     }
-    return null;
+
+    const nextTarget: ConfigureTarget =
+      info.target.kind === "step"
+        ? { kind: "step", stepId: info.target.stepId }
+        : { kind: info.target.kind };
+
+    props.onSelectTarget(nextTarget);
+    props.onChangePanelMode("configure");
+    focusTargetRequest.set({
+      target: nextTarget,
+      seq: (focusTargetRequest()?.seq ?? 0) + 1,
+    });
   };
 
-  const handleQuickFixFallthroughTerminal = () => {
-    const targetId = fallthroughTargetStepId();
-    const parsed = getWorkflowDetail()?.parsed;
-    if (!targetId || !parsed) return;
-    const doc = parsedToEditableDoc(parsed, getWorkflowDraft());
-    const nextDoc = {
-      ...doc,
-      steps: doc.steps.map((s) =>
-        s.id === targetId && s.type !== "end" && s.type !== "branch"
-          ? { ...s, terminal: true, next: undefined }
-          : s,
-      ),
-    };
-    props.onApplySnippet(serializeWorkflowMarkdown(nextDoc));
-  };
-
-  const hasDisallowedStepFieldDiag = (): boolean =>
-    Boolean(getWorkflowDetail()?.parsed) &&
-    allDiagnostics().some((d) => d.code === "STEP_FIELD_NOT_ALLOWED");
-
-  const handleQuickFixDisallowedFields = () => {
-    const parsed = getWorkflowDetail()?.parsed;
-    if (!parsed) return;
-    const doc = parsedToEditableDoc(parsed, getWorkflowDraft());
-    const disallowedPromptIds = new Set(
-      doc.steps
-        .filter((s) => s.type !== "llm" && s.type !== "end" && s.type !== "input")
-        .map((s) => s.id),
-    );
-    const cleanedPrompts: Record<string, string> = {};
-    for (const [k, v] of Object.entries(doc.prompts)) {
-      if (!disallowedPromptIds.has(k)) {
-        cleanedPrompts[k] = v;
-      }
-    }
-    const cleanedSteps = doc.steps.map((s) =>
-      s.type === "input"
-        ? {
-            ...s,
-            foreach: undefined,
-            item_var: undefined,
-            concurrency: undefined,
-            parallel: undefined,
-            checkpoint_key: undefined,
-            retry: undefined,
-          }
-        : s,
-    );
-    props.onApplySnippet(
-      serializeWorkflowMarkdown({ ...doc, steps: cleanedSteps, prompts: cleanedPrompts }),
-    );
-  };
-
-  const handleReconnectUnavailableMcp = async () => {
-    const servers = unavailableMcpServers();
-    if (servers.length === 0 || reconnectingMcp()) return;
+  const handleReconnectMcp = async (serverName: string) => {
+    if (!serverName || reconnectingMcp()) return;
     reconnectingMcp.set(true);
     const wsId = getActiveWorkspaceId();
     try {
-      const failures: string[] = [];
-      for (const srv of servers) {
-        try {
-          await reconnectMcpServer(srv, wsId);
-        } catch (err) {
-          failures.push(`${srv}: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
+      await reconnectMcpServer(serverName, wsId);
       if (props.isDirty) {
         void validateWorkflowDraft(getWorkflowDraft(), getSelectedWorkflowName() ?? undefined);
       }
-      if (failures.length > 0) {
-        pushToast({
-          title: L("Failed to reconnect MCP server", "重连 MCP 服务失败"),
-          description: failures.join(" · "),
-          tone: "danger",
-        });
-      }
+    } catch (err) {
+      pushToast({
+        title: L("Failed to reconnect MCP server", "重连 MCP 服务失败"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
     } finally {
       reconnectingMcp.set(false);
     }
   };
 
+  const handleExternalQuickFix = (fix: DiagnosticQuickFix) => {
+    if (fix.kind === "open_model_settings") {
+      selectSection("settings");
+      setSettingsTab("models");
+      return;
+    }
+    if (fix.kind === "reconnect_mcp") {
+      void handleReconnectMcp(fix.serverName);
+      return;
+    }
+    if (fix.kind === "remove_disallowed_fields") {
+      const parsed = parsedWorkflow();
+      if (!parsed) return;
+      const doc = parsedToEditableDoc(parsed, getWorkflowDraft());
+      props.onApplySnippet(serializeWorkflowMarkdown(cleanDisallowedFieldsInDoc(doc, fix.targetStepId)));
+    }
+  };
+
+  const debugInspectedStep = (): { step: StepDefinition; stepIndex: number } | null => {
+    const target = props.selectedTarget;
+    if (!props.debugStepInspectActive || target.kind !== "step") return null;
+    const parsed = parsedWorkflow();
+    if (!parsed) return null;
+    const idx = parsed.steps.findIndex((s) => s.id === target.stepId);
+    if (idx < 0) return null;
+    return { step: parsed.steps[idx], stepIndex: idx };
+  };
+
+  const problemTargetId = (t: DiagnosticNodeTarget): string =>
+    t.kind === "step" ? t.stepId : t.kind;
+
+  const openWorkflowConfigureFromDebug = () => {
+    props.onClearDebugStepInspect();
+    props.onChangeViewMode("visual");
+    props.onSelectTarget({ kind: "workflow" });
+    props.onChangePanelMode("configure");
+  };
+
   const editorDisplayTitle = () =>
+    getWorkflowDetail()?.parsed?.title?.trim() ||
     getWorkflowDetail()?.parsed?.name?.trim() ||
     getWorkflowDetail()?.name ||
     getSelectedWorkflowName() ||
     "";
+
+  const renderDebugPanel = () => (
+    <WorkflowRunAndTestsPane
+      debugSubMode={props.debugSubMode}
+      onChangeDebugSubMode={props.onChangeDebugSubMode}
+      inputMode={props.inputMode}
+      onChangeInputMode={props.onChangeInputMode}
+      formFields={props.formFields}
+      onChangeFormFields={props.onChangeFormFields}
+      rawJson={props.rawJson}
+      onChangeRawJson={props.onChangeRawJson}
+      running={props.running}
+      errorCount={errorCount()}
+      liveDetail={props.liveDetail}
+      inspectedStep={debugInspectedStep()}
+      onClearInspectedStep={props.onClearDebugStepInspect}
+      onBackToConfigure={() => {
+        props.onClearDebugStepInspect();
+        props.onChangePanelMode("configure");
+      }}
+      onOpenWorkflowConfigure={openWorkflowConfigureFromDebug}
+      onRun={props.onRun}
+      onOpenSavePreset={props.onOpenSavePreset}
+      onSavedTest={props.onSavedTest}
+      onSavedEval={props.onSavedEval}
+    />
+  );
 
   return (
     <>
@@ -276,13 +323,6 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                 {`workflows/${getWorkflowDetail()?.file_name ?? ""}`}
               </Text>
             </If>
-            <If when={Boolean(getWorkflowDetail()?.parsed?.schedule?.enabled)}>
-              <Badge
-                size="sm"
-                variant="info"
-                label={getWorkflowDetail()!.parsed!.schedule!.expression}
-              />
-            </If>
             <TokenBudgetBadge
               status={getWorkflowDetail()?.token_budget_status}
               testID="wf-editor-budget-badge"
@@ -290,17 +330,132 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
             <If when={props.isDirty}>
               <Badge size="sm" variant="warn" label={L("unsaved", "未保存")} />
             </If>
-            <Badge
-              size="sm"
-              variant={errorCount() > 0 ? "danger" : warningCount() > 0 ? "warn" : "neutral"}
-              label={
-                errorCount() > 0
-                  ? L(`${errorCount()} errors`, `${errorCount()} 处错误`)
-                  : warningCount() > 0
-                    ? L(`${warningCount()} warnings`, `${warningCount()} 处警告`)
-                    : L("valid", "通过")
-              }
-            />
+            <If
+              when={allDiagnostics().length > 0}
+              else={<Badge size="sm" variant="neutral" label={L("valid", "通过")} />}
+            >
+              <Popover
+                open={problemsOpen()}
+                onOpenChange={(open) => problemsOpen.set(open)}
+                placement="bottom"
+                align="start"
+                minWidth={320}
+                maxWidth={460}
+                padding={12}
+                testID="wf-problems-popover"
+                contentTestID="wf-problems-popover-content"
+                accessibilityLabel={L("Workflow problems", "工作流问题列表")}
+                trigger={
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    icon="alert"
+                    tone={errorCount() > 0 ? "danger" : undefined}
+                    label={L(
+                      `${allDiagnostics().length} ${allDiagnostics().length === 1 ? "problem" : "problems"}`,
+                      `${allDiagnostics().length} 个问题`,
+                    )}
+                    expanded={problemsOpen()}
+                    hasPopup
+                    testID="wf-problems-badge"
+                  />
+                }
+              >
+                <View style={{ gap: 8 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>
+                      {L(
+                        `${allDiagnostics().length} ${allDiagnostics().length === 1 ? "problem" : "problems"}`,
+                        `共 ${allDiagnostics().length} 个问题`,
+                      )}
+                    </Text>
+                    <If when={nonVisualizable() && props.viewMode !== "editor"}>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon="edit"
+                        label={L("View in source", "在源码中查看")}
+                        testID="wf-view-in-source-btn"
+                        onPress={() => {
+                          problemsOpen.set(false);
+                          props.onChangeTopTab("flow");
+                          props.onChangeViewMode("editor");
+                        }}
+                      />
+                    </If>
+                  </View>
+
+                  <View style={{ gap: 4 }}>
+                    <Each
+                      of={resolvedDiagnostics()}
+                      key={(item, idx) => `${item.diag.line}:${item.diag.code}:${idx}`}
+                    >
+                      {(item) => {
+                        const isErr = () => item().diag.severity === "error";
+                        return (
+                          <View
+                            role="button"
+                            testID={`wf-problem-item-${problemTargetId(item().target)}`}
+                            accessibilityLabel={item().diag.message}
+                            hoverStyle={{ backgroundColor: alpha(colors.text, 0.05) }}
+                            onPress={() => locateDiagnosticTarget(item())}
+                            style={{
+                              paddingHorizontal: 8,
+                              paddingVertical: 7,
+                              borderRadius: corner.item,
+                              borderWidth: 1,
+                              borderColor: isErr()
+                                ? alpha(colors.danger, 0.25)
+                                : alpha(colors.warn, 0.3),
+                              backgroundColor: isErr()
+                                ? alpha(colors.danger, 0.06)
+                                : tints.warn,
+                              gap: 4,
+                            }}
+                          >
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 6,
+                              }}
+                            >
+                              <Badge
+                                size="sm"
+                                variant={isErr() ? "danger" : "warn"}
+                                label={item().targetLabel}
+                              />
+                              <Text style={{ fontSize: 11, color: colors.muted }}>
+                                {item().nonVisualizable
+                                  ? L("Source", "源码")
+                                  : L("Go to field", "定位配置")}
+                              </Text>
+                            </View>
+                            <Text
+                              style={{
+                                fontSize: 12,
+                                lineHeight: 17,
+                                color: isErr() ? colors.danger : colors.text,
+                              }}
+                            >
+                              {item().diag.message}
+                            </Text>
+                          </View>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </View>
+              </Popover>
+            </If>
           </View>
         }
         sidebarOpen={isSidebarOpen()}
@@ -309,130 +464,151 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
         <>
           <Segmented
             size="small"
-            value={props.viewMode}
+            value={props.topTab}
+            accessibilityLabel={L("Editor workspace tabs", "编辑器顶层页面")}
             options={[
-              { value: "visual", label: L("Visual", "可视化"), testID: "wf-view-visual" },
-              { value: "split", label: L("Split", "分栏"), testID: "wf-view-split" },
-              { value: "editor", label: L("Markdown", "源码"), testID: "wf-view-editor" },
+              { value: "flow", label: L("Flow", "编排"), testID: "wf-top-tab-flow" },
+              {
+                value: "tests",
+                label: L("Tests", "测试"),
+                count: testCaseCount() > 0 ? testCaseCount() : undefined,
+                testID: "wf-top-tab-tests",
+              },
+              {
+                value: "evals",
+                label: L("Evals", "评测"),
+                count: evalCaseCount() > 0 ? evalCaseCount() : undefined,
+                testID: "wf-top-tab-evals",
+              },
             ]}
-            onChange={props.onChangeViewMode}
+            onChange={props.onChangeTopTab}
           />
-          <DropdownMenu
-            placement="bottom"
-            align="end"
-            trigger={
-              <View
-                role="button"
-                testID="wf-insert-snippet-btn"
-                accessibilityLabel={L("Insert snippet", "插入片段")}
-                hoverStyle={hovered()}
-                activeStyle={{ transform: [{ scale: press.control }] }}
-                style={{
-                  height: 30,
-                  paddingHorizontal: 10,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 5,
-                  borderRadius: corner.control,
-                  borderCurve: "continuous",
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  transitionProperty: "background-color, transform",
-                  transitionDuration: duration.settle,
-                  transitionTimingFunction: "ease-out",
-                }}
-              >
-                <Icon name="plus" size={14} tint={colors.text} />
-                <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
-                  {L("Insert", "插入片段")}
-                </Text>
-              </View>
-            }
-          >
-            <>
-              <MenuRow
-                icon="clock"
-                label={L("Enable schedule (every 5m)", "开启定时调度 (every 5m)")}
-                onSelect={() =>
-                  props.onApplySnippet(upsertScheduleInFrontmatter(getWorkflowDraft(), "every 5m"))
-                }
-              />
-              <MenuRow
-                icon="bot"
-                label={L("Insert LLM step", "插入 LLM 推理步骤")}
-                onSelect={() => {
-                  const snip = buildLlmStepSnippet(
-                    (getWorkflowDetail()?.parsed?.steps ?? []).map((s) => s.id),
-                  );
-                  props.onApplySnippet(
-                    insertStepIntoWorkflowMarkdown(
-                      getWorkflowDraft(),
-                      snip.stepLines,
-                      snip.promptSection,
-                    ),
-                  );
-                }}
-              />
-              <MenuRow
-                icon="branch"
-                label={L("Insert branch step", "插入条件分支 (branch)")}
-                onSelect={() => {
-                  const snip = buildBranchSnippet(
-                    (getWorkflowDetail()?.parsed?.steps ?? []).map((s) => s.id),
-                  );
-                  props.onApplySnippet(
-                    insertStepIntoWorkflowMarkdown(
-                      getWorkflowDraft(),
-                      snip.stepLines,
-                      snip.promptSection,
-                    ),
-                  );
-                }}
-              />
-              <MenuRow
-                icon="refresh"
-                label={L("Insert loop evaluate (+context)", "插入循环评估 (+上下文)")}
-                onSelect={() => {
-                  const snip = buildLoopEvaluateSnippet(
-                    (getWorkflowDetail()?.parsed?.steps ?? []).map((s) => s.id),
-                  );
-                  props.onApplySnippet(
-                    insertStepIntoWorkflowMarkdown(
-                      getWorkflowDraft(),
-                      snip.stepLines,
-                      snip.promptSection,
-                    ),
-                  );
-                }}
-              />
-              <If when={getTools().length > 0}>
-                <MenuSep />
-                <Each of={getTools()} key={(t) => t.name}>
-                  {(tool) => (
-                    <MenuRow
-                      icon="tools"
-                      label={
-                        tool().display_name
-                          ? `${tool().display_name} (${tool().name})`
-                          : tool().name
-                      }
-                      onSelect={() =>
-                        props.onApplySnippet(
-                          insertStepIntoWorkflowMarkdown(
-                            getWorkflowDraft(),
-                            buildToolStepLines(
-                              tool(),
-                              (getWorkflowDetail()?.parsed?.steps ?? []).map((s) => s.id),
+
+          <If when={props.topTab === "flow"}>
+            <Segmented
+              size="small"
+              value={props.viewMode}
+              accessibilityLabel={L("Flow editor mode", "编排编辑模式")}
+              options={[
+                { value: "visual", label: L("Visual", "可视化"), testID: "wf-view-visual" },
+                { value: "editor", label: L("Source", "源码"), testID: "wf-view-source" },
+              ]}
+              onChange={props.onChangeViewMode}
+            />
+          </If>
+
+          <If when={props.topTab === "flow" && props.viewMode === "editor"}>
+            <DropdownMenu
+              placement="bottom"
+              align="end"
+              trigger={
+                <View
+                  role="button"
+                  testID="wf-insert-snippet-btn"
+                  accessibilityLabel={L("Insert snippet", "插入片段")}
+                  hoverStyle={hovered()}
+                  activeStyle={{ transform: [{ scale: press.control }] }}
+                  style={{
+                    height: 30,
+                    paddingHorizontal: 10,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    borderRadius: corner.control,
+                    borderCurve: "continuous",
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    transitionProperty: "background-color, transform",
+                    transitionDuration: duration.settle,
+                    transitionTimingFunction: "ease-out",
+                  }}
+                >
+                  <Icon name="plus" size={14} tint={colors.text} />
+                  <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
+                    {L("Insert", "插入片段")}
+                  </Text>
+                </View>
+              }
+            >
+              <>
+                <MenuRow
+                  icon="bot"
+                  label={L("Insert LLM step", "插入 LLM 推理步骤")}
+                  onSelect={() => {
+                    const snip = buildLlmStepSnippet(
+                      (getWorkflowDetail()?.parsed?.steps ?? []).map((s) => s.id),
+                    );
+                    props.onApplySnippet(
+                      insertStepIntoWorkflowMarkdown(
+                        getWorkflowDraft(),
+                        snip.stepLines,
+                        snip.promptSection,
+                      ),
+                    );
+                  }}
+                />
+                <MenuRow
+                  icon="branch"
+                  label={L("Insert branch step", "插入条件分支 (branch)")}
+                  onSelect={() => {
+                    const snip = buildBranchSnippet(
+                      (getWorkflowDetail()?.parsed?.steps ?? []).map((s) => s.id),
+                    );
+                    props.onApplySnippet(
+                      insertStepIntoWorkflowMarkdown(
+                        getWorkflowDraft(),
+                        snip.stepLines,
+                        snip.promptSection,
+                      ),
+                    );
+                  }}
+                />
+                <MenuRow
+                  icon="refresh"
+                  label={L("Insert loop evaluate (+context)", "插入循环评估 (+上下文)")}
+                  onSelect={() => {
+                    const snip = buildLoopEvaluateSnippet(
+                      (getWorkflowDetail()?.parsed?.steps ?? []).map((s) => s.id),
+                    );
+                    props.onApplySnippet(
+                      insertStepIntoWorkflowMarkdown(
+                        getWorkflowDraft(),
+                        snip.stepLines,
+                        snip.promptSection,
+                      ),
+                    );
+                  }}
+                />
+                <If when={getTools().length > 0}>
+                  <MenuSep />
+                  <Each of={getTools()} key={(t) => t.name}>
+                    {(tool) => (
+                      <MenuRow
+                        icon="tools"
+                        label={
+                          tool().display_name
+                            ? `${tool().display_name} (${tool().name})`
+                            : tool().name
+                        }
+                        onSelect={() =>
+                          props.onApplySnippet(
+                            insertStepIntoWorkflowMarkdown(
+                              getWorkflowDraft(),
+                              buildToolStepLines(
+                                tool(),
+                                (getWorkflowDetail()?.parsed?.steps ?? []).map((s) => s.id),
+                              ),
                             ),
-                          ),
-                        )
-                      }
-                    />
-                  )}
-                </Each>
-              </If>
-            </>
-          </DropdownMenu>
+                          )
+                        }
+                      />
+                    )}
+                  </Each>
+                </If>
+              </>
+            </DropdownMenu>
+          </If>
+
           <IconButton
             icon="bookmark"
             size="sm"
@@ -445,14 +621,6 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                 markdown: getWorkflowDraft(),
               })
             }
-          />
-          <IconButton
-            icon="panel-right"
-            size="sm"
-            selected={props.showTestRunner}
-            label={L("Toggle Test Runner", "展开/收起调试运行")}
-            testID="wf-toggle-runner-btn"
-            onPress={props.onToggleTestRunner}
           />
           <Button
             size="sm"
@@ -467,230 +635,61 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
         </>
       </PageBar>
 
-      <SplitPaneGroup axis="horizontal">
-        {/* Left: Visual Builder & Markdown Editor */}
-        <SplitPane minSize={380} style={{ backgroundColor: colors.background }}>
+      {/* Top-Level Body */}
+      <If when={props.topTab === "flow"}>
+        <If
+          when={Boolean(getWorkflowDetail())}
+          else={
+            <Empty
+              icon="workflow"
+              title={L("Select a workflow", "选择工作流")}
+              description={L(
+                "Choose a workflow file from Workflows to inspect or edit.",
+                "请从工作流列表中选择一个文件查看或编辑。",
+              )}
+              style={{ flex: 1 }}
+            />
+          }
+        >
           <If
-            when={Boolean(getWorkflowDetail())}
+            when={props.viewMode === "visual"}
             else={
-              <Empty
-                icon="workflow"
-                title={L("Select a workflow", "选择工作流")}
-                description={L(
-                  "Choose a workflow file from Workflows to inspect or edit.",
-                  "请从工作流列表中选择一个文件查看或编辑。",
-                )}
-                style={{ flex: 1 }}
-              />
-            }
-          >
-            <View style={{ flex: 1 }}>
-              {/* Inline Diagnostics Banner */}
-              <If when={allDiagnostics().length > 0}>
-                <View
-                  testID="wf-diagnostics-banner"
-                  style={{
-                    paddingHorizontal: 14,
-                    paddingVertical: 10,
-                    gap: 6,
-                    borderBottomWidth: 1,
-                    borderBottomColor:
-                      errorCount() > 0 ? alpha(colors.danger, 0.25) : alpha(colors.warn, 0.25),
-                    backgroundColor: errorCount() > 0 ? tints.danger : tints.warn,
-                  }}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    <Icon
-                      name={errorCount() > 0 ? "alert" : "info"}
-                      size={15}
-                      tint={errorCount() > 0 ? colors.danger : colors.warn}
-                    />
-                    <Text
-                      style={{
-                        flex: 1,
-                        fontSize: 13,
-                        fontWeight: "600",
-                        color: errorCount() > 0 ? colors.danger : colors.warn,
-                      }}
-                    >
-                      {errorCount() > 0
-                        ? L(
-                            `${errorCount()} validation error(s) — fix before running`,
-                            `发现 ${errorCount()} 处校验错误，请修复后再运行`,
-                          )
-                        : L(
-                            `${warningCount()} validation warning(s)`,
-                            `发现 ${warningCount()} 处校验警告`,
-                          )}
-                    </Text>
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 6,
-                        flexShrink: 0,
-                      }}
-                    >
-                      <If when={Boolean(fallthroughTargetStepId())}>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          label={L(
-                            `Set terminal on ${fallthroughTargetStepId()!}`,
-                            `为 ${fallthroughTargetStepId()!} 设为终止`,
-                          )}
-                          testID="wf-diag-set-terminal-btn"
-                          onPress={handleQuickFixFallthroughTerminal}
-                        />
-                      </If>
-                      <If when={hasDisallowedStepFieldDiag()}>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          label={L("Remove disallowed fields", "一键移除无效字段")}
-                          testID="wf-diag-clean-fields-btn"
-                          onPress={handleQuickFixDisallowedFields}
-                        />
-                      </If>
-                      <If when={hasNoModelResolvedDiag()}>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          label={L("Open model settings", "前往配置默认模型")}
-                          testID="wf-diag-open-models-btn"
-                          onPress={() => {
-                            selectSection("settings");
-                            setSettingsTab("models");
-                          }}
-                        />
-                      </If>
-                      <If when={unavailableMcpServers().length > 0}>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          icon="refresh"
-                          label={
-                            reconnectingMcp()
-                              ? L("Reconnecting…", "重连中…")
-                              : L("Reconnect MCP", "重连 MCP")
-                          }
-                          loading={reconnectingMcp()}
-                          disabled={reconnectingMcp()}
-                          testID="wf-banner-reconnect-mcp"
-                          onPress={() => void handleReconnectUnavailableMcp()}
-                        />
-                      </If>
-                      <If when={Boolean(firstDiagnosticTarget())}>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          label={L(
-                            `Locate step #${firstDiagnosticTarget()!.stepIndex! + 1} (${firstDiagnosticTarget()!.stepId!})`,
-                            `定位步骤 #${firstDiagnosticTarget()!.stepIndex! + 1} · ${firstDiagnosticTarget()!.stepId!}`,
-                          )}
-                          testID="wf-diag-locate-step-btn"
-                          onPress={() => locateStepInBuilder(firstDiagnosticTarget()!.stepId!)}
-                        />
-                      </If>
-                      <If when={props.viewMode !== "editor" && !hasOnlyMcpUnavailableDiags()}>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          label={L("Fix in Markdown", "前往源码修复")}
-                          testID="wf-diag-fix-btn"
-                          onPress={() => props.onChangeViewMode("editor")}
-                        />
-                      </If>
-                    </View>
-                  </View>
-
-                  <View style={{ gap: 3, paddingLeft: 23 }}>
-                    <Each
-                      of={resolvedDiagnostics().slice(0, 3)}
-                      key={(r, i) => `${r.diag.line}:${r.diag.code}:${i}`}
-                    >
-                      {(item) => {
-                        const diag = () => item().diag;
-                        const prefix = () =>
-                          item().stepId !== null && item().stepIndex !== null
-                            ? L(
-                                `[Step #${item().stepIndex! + 1} ${item().stepId!}] `,
-                                `[步骤 #${item().stepIndex! + 1} · ${item().stepId!}] `,
-                              )
-                            : "";
-                        const lineText = () =>
-                          `${prefix()}L${diag().line + 1} [${diag().code}] ${diag().message}`;
-                        return (
-                          <If
-                            when={Boolean(item().stepId)}
-                            else={
-                              <Text
-                                style={{
-                                  fontFamily: mono,
-                                  fontSize: 12,
-                                  color: diag().severity === "error" ? colors.danger : colors.text,
-                                  numberOfLines: 2,
-                                }}
-                              >
-                                {lineText()}
-                              </Text>
-                            }
-                          >
-                            <View
-                              role="button"
-                              testID={`wf-diag-row-${item().stepId!}`}
-                              accessibilityLabel={lineText()}
-                              hoverStyle={{ opacity: 0.8 }}
-                              onPress={() => locateStepInBuilder(item().stepId!)}
-                              style={{ paddingVertical: 1 }}
+              <SplitPaneGroup axis="horizontal">
+                <SplitPane minSize={380} style={{ backgroundColor: colors.background }}>
+                  <View style={{ flex: 1 }}>
+                    <If when={allDiagnostics().length > 0}>
+                      <View
+                        testID="wf-source-diagnostics-strip"
+                        style={{
+                          paddingHorizontal: 14,
+                          paddingVertical: 8,
+                          gap: 4,
+                          borderBottomWidth: 1,
+                          borderBottomColor: colors.line,
+                          backgroundColor: errorCount() > 0 ? alpha(colors.danger, 0.06) : tints.warn,
+                        }}
+                      >
+                        <Each
+                          of={allDiagnostics().slice(0, 5)}
+                          key={(d, i) => `${d.line}:${d.code}:${i}`}
+                        >
+                          {(diag) => (
+                            <Text
+                              style={{
+                                fontFamily: mono,
+                                fontSize: 12,
+                                color:
+                                  diag().severity === "error" ? colors.danger : colors.warn,
+                              }}
                             >
-                              <Text
-                                style={{
-                                  fontFamily: mono,
-                                  fontSize: 12,
-                                  color: diag().severity === "error" ? colors.danger : colors.text,
-                                  numberOfLines: 2,
-                                }}
-                              >
-                                {lineText()}
-                              </Text>
-                            </View>
-                          </If>
-                        );
-                      }}
-                    </Each>
-                    <If when={allDiagnostics().length > 3}>
-                      <Text style={{ fontSize: 11.5, color: colors.muted }}>
-                        {L(
-                          `+${allDiagnostics().length - 3} more diagnostic(s)…`,
-                          `另有 ${allDiagnostics().length - 3} 条诊断信息…`,
-                        )}
-                      </Text>
+                              {`L${diag().line + 1} [${diag().code}] ${diag().message}`}
+                            </Text>
+                          )}
+                        </Each>
+                      </View>
                     </If>
-                  </View>
-                </View>
-              </If>
-
-              <If when={props.viewMode === "visual"}>
-                <WorkflowVisualBuilder
-                  detail={getWorkflowDetail()}
-                  rawMarkdown={getWorkflowDraft()}
-                  models={getModels()}
-                  defaultModel={getDefaultModel()}
-                  secrets={getSecrets()}
-                  tools={getTools()}
-                  workflows={getWorkflows()}
-                  budgetStatus={getWorkflowDetail()?.token_budget_status}
-                  focusStepRequest={focusStepRequest()}
-                  onChangeMarkdown={props.onDraftChange}
-                  onSwitchToMarkdown={() => props.onChangeViewMode("editor")}
-                />
-              </If>
-
-              <If when={props.viewMode === "split"}>
-                <SplitPaneGroup axis="vertical">
-                  <SplitPane minSize={200} style={{ backgroundColor: colors.background }}>
                     <CodeEditor
+                      testID="wf-markdown-editor"
                       flex
                       language="markdown"
                       fontSize={getEditorFontSize()}
@@ -698,63 +697,132 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                       diagnostics={editorDiagnostics()}
                       onChange={props.onDraftChange}
                     />
-                  </SplitPane>
-                  <SplitPane size={340} minSize={180} style={{ backgroundColor: colors.background }}>
-                    <WorkflowVisualBuilder
-                      compact
-                      detail={getWorkflowDetail()}
-                      rawMarkdown={getWorkflowDraft()}
-                      models={getModels()}
-                      defaultModel={getDefaultModel()}
-                      secrets={getSecrets()}
-                      tools={getTools()}
-                      workflows={getWorkflows()}
-                      budgetStatus={getWorkflowDetail()?.token_budget_status}
-                      focusStepRequest={focusStepRequest()}
-                      onChangeMarkdown={props.onDraftChange}
-                      onSwitchToMarkdown={() => props.onChangeViewMode("editor")}
-                    />
-                  </SplitPane>
-                </SplitPaneGroup>
-              </If>
-
-              <If when={props.viewMode === "editor"}>
-                <CodeEditor
-                  testID="wf-markdown-editor"
-                  flex
-                  language="markdown"
-                  fontSize={getEditorFontSize()}
-                  value={getWorkflowDraft()}
-                  diagnostics={editorDiagnostics()}
-                  onChange={props.onDraftChange}
-                />
-              </If>
-            </View>
+                  </View>
+                </SplitPane>
+                <SplitPane
+                  size={400}
+                  minSize={340}
+                  maxSize={520}
+                  style={{ backgroundColor: colors.surface }}
+                >
+                  <WorkflowRunAndTestsPane
+                    debugSubMode={props.debugSubMode}
+                    onChangeDebugSubMode={props.onChangeDebugSubMode}
+                    inputMode={props.inputMode}
+                    onChangeInputMode={props.onChangeInputMode}
+                    formFields={props.formFields}
+                    onChangeFormFields={props.onChangeFormFields}
+                    rawJson={props.rawJson}
+                    onChangeRawJson={props.onChangeRawJson}
+                    running={props.running}
+                    errorCount={errorCount()}
+                    liveDetail={props.liveDetail}
+                    onRun={props.onRun}
+                    onOpenSavePreset={props.onOpenSavePreset}
+                    onSavedTest={props.onSavedTest}
+                    onSavedEval={props.onSavedEval}
+                  />
+                </SplitPane>
+              </SplitPaneGroup>
+            }
+          >
+            <WorkflowVisualBuilder
+              detail={getWorkflowDetail()}
+              rawMarkdown={getWorkflowDraft()}
+              models={getModels()}
+              defaultModel={getDefaultModel()}
+              secrets={getSecrets()}
+              tools={getTools()}
+              workflows={getWorkflows()}
+              budgetStatus={getWorkflowDetail()?.token_budget_status}
+              selectedTarget={props.selectedTarget}
+              onSelectTarget={props.onSelectTarget}
+              panelMode={props.panelMode}
+              onChangePanelMode={props.onChangePanelMode}
+              focusTargetRequest={focusTargetRequest()}
+              onClearFocusTarget={() => focusTargetRequest.set(null)}
+              liveRunDetail={props.liveDetail}
+              onChangeMarkdown={props.onDraftChange}
+              onSwitchToMarkdown={() => props.onChangeViewMode("editor")}
+              onApplyQuickFix={handleExternalQuickFix}
+              renderDebugPanel={renderDebugPanel}
+            />
           </If>
-        </SplitPane>
-
-        {/* Right: Collapsible Test Runner + Live Output */}
-        <If when={props.showTestRunner}>
-          <WorkflowRunAndTestsPane
-            inputMode={props.inputMode}
-            onChangeInputMode={props.onChangeInputMode}
-            formFields={props.formFields}
-            onChangeFormFields={props.onChangeFormFields}
-            rawJson={props.rawJson}
-            onChangeRawJson={props.onChangeRawJson}
-            sessionId={props.sessionId}
-            onChangeSessionId={props.onChangeSessionId}
-            advancedOpen={props.advancedOpen}
-            onToggleAdvanced={props.onToggleAdvanced}
-            running={props.running}
-            errorCount={errorCount()}
-            liveDetail={props.liveDetail}
-            onRun={props.onRun}
-            onOpenSavePreset={props.onOpenSavePreset}
-            onRunTests={props.onRunTests}
-          />
         </If>
-      </SplitPaneGroup>
+      </If>
+
+      <If when={props.topTab === "tests"}>
+        <Scroll style={{ flex: 1 }}>
+          <View
+            style={{
+              maxWidth: 980,
+              width: "100%",
+              alignSelf: "center",
+              padding: 24,
+            }}
+          >
+            <WorkflowTestsWorkbench
+              highlightedCaseName={props.highlightedTestCase}
+              onDismissHighlight={props.onDismissTestHighlight}
+              onRunTests={props.onRunTests}
+            />
+          </View>
+        </Scroll>
+      </If>
+
+      <If when={props.topTab === "evals"}>
+        <Scroll style={{ flex: 1 }}>
+          <View
+            style={{
+              maxWidth: 980,
+              width: "100%",
+              alignSelf: "center",
+              padding: 24,
+              gap: 14,
+            }}
+          >
+            <If when={Boolean(props.highlightedEvalCase)}>
+              <View
+                testID="wf-evals-highlighted-banner"
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  paddingHorizontal: 12,
+                  paddingVertical: 8,
+                  borderRadius: corner.item,
+                  borderWidth: 1,
+                  borderColor: alpha(colors.info, 0.3),
+                  backgroundColor: tints.info,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+                  <Badge size="sm" variant="accent" label={L("New", "新增")} />
+                  <Text style={{ fontSize: 12.5, color: colors.info, flex: 1 }}>
+                    {L(
+                      `Added new eval case: ${props.highlightedEvalCase}`,
+                      `已加入新评测用例：${props.highlightedEvalCase}`,
+                    )}
+                  </Text>
+                </View>
+                <If when={Boolean(props.onDismissEvalHighlight)}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    label={L("Dismiss", "知道了")}
+                    onPress={() => props.onDismissEvalHighlight?.()}
+                  />
+                </If>
+              </View>
+            </If>
+            <WorkflowEvalsPanel
+              workflowName={currentWfCanonicalName()}
+              fileStem={currentFileStem()}
+            />
+          </View>
+        </Scroll>
+      </If>
     </>
   );
 }

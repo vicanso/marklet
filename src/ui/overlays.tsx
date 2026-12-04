@@ -284,7 +284,7 @@ export function CommandPalette(props: {
           items={props.items}
           query={query()}
           autoFocus
-          placeholder={props.placeholder ?? L("Search commands, workflows, sessions…", "搜索命令、工作流、运行记录…")}
+          placeholder={props.placeholder ?? L("Search commands, workflows, runs…", "搜索命令、工作流、运行记录…")}
           accessibilityLabel={props.accessibilityLabel ?? L("Command Palette", "命令面板")}
           searchAccessibilityLabel={props.searchAccessibilityLabel ?? L("Filter commands", "筛选命令")}
           onQueryChange={(e) => query.set(e.query)}

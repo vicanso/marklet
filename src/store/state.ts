@@ -42,6 +42,8 @@ import type {
 } from "./types";
 
 export type SettingsTab = "general" | "workspaces" | "models" | "secrets" | "engine" | "gallery";
+export type WorkflowDirectoryFilter = "all" | "autorun";
+export type ToolsTab = "connections" | "tools" | "services";
 
 export const storeSignals = {
   section: signal<AppSection>("overview"),
@@ -56,12 +58,17 @@ export const storeSignals = {
   sessionWorkspaceFilter: signal<string>("all"),
   sessionStatusFilter: signal<string>("all"),
   sessionSourceFilter: signal<string>("all"),
+  runsOriginFilter: signal<string>("all"),
+  runsIncludeDebug: signal<boolean>(false),
   sessionHideEmpty: signal<boolean>(false),
   sessionSearchQuery: signal<string>(""),
   groupBySession: signal<boolean>(true),
+  workflowDirectoryFilter: signal<WorkflowDirectoryFilter>("all"),
+  toolsTab: signal<ToolsTab>("connections"),
 
   sessions: signal<SessionSummary[]>([]),
   runs: signal<RunRecord[]>([]),
+  liveRunRecords: signal<Record<string, RunRecord>>({}),
   selectedTraceId: signal<string | null>(null),
   selectedDetail: signal<RunDetail | null>(null),
   streamingOutputs: signal<Record<string, string>>({}),
@@ -94,6 +101,8 @@ export const storeSignals = {
   toolConfigs: signal<ToolConfig[]>([]),
   mcpServerConfigs: signal<McpServerConfig[]>([]),
   sandboxAllowedHosts: signal<string[]>([]),
+  toolUsedBy: signal<Record<string, string[]>>({}),
+  mcpUsedBy: signal<Record<string, string[]>>({}),
   toolConfigFiles: signal<string[]>(["config/tools.yaml"]),
   selectedToolsFile: signal<string>("config/tools.yaml"),
   toolsYamlDraft: signal<string>(""),
@@ -129,6 +138,7 @@ export const storeSignals = {
   sidebarOpen: signal(true),
   runDetailOpen: signal(false),
   workflowEditorOpen: signal(false),
+  workflowChooserOpen: signal(false),
   settingsTab: signal<SettingsTab>("general"),
 };
 
@@ -150,12 +160,17 @@ export const getActiveWorkspaceId = () => storeSignals.activeWorkspaceId();
 export const getSessionWorkspaceFilter = () => storeSignals.sessionWorkspaceFilter();
 export const getSessionStatusFilter = () => storeSignals.sessionStatusFilter();
 export const getSessionSourceFilter = () => storeSignals.sessionSourceFilter();
+export const getRunsOriginFilter = () => storeSignals.runsOriginFilter();
+export const getRunsIncludeDebug = () => storeSignals.runsIncludeDebug();
 export const getSessionHideEmpty = () => storeSignals.sessionHideEmpty();
 export const getSessionSearchQuery = () => storeSignals.sessionSearchQuery();
 export const isGroupBySession = () => storeSignals.groupBySession();
+export const getWorkflowDirectoryFilter = () => storeSignals.workflowDirectoryFilter();
+export const getToolsTab = () => storeSignals.toolsTab();
 
 export const getSessions = () => storeSignals.sessions();
 export const getRuns = () => storeSignals.runs();
+export const getLiveRunRecords = () => storeSignals.liveRunRecords();
 export const getSelectedTraceId = () => storeSignals.selectedTraceId();
 export const getSelectedDetail = () => storeSignals.selectedDetail();
 export const getStreamingText = (traceId: string) =>
@@ -197,6 +212,8 @@ export const isKnowledgeGapsLoading = () => storeSignals.knowledgeGapsLoading();
 
 export const getTools = () => storeSignals.tools();
 export const getMcpServers = () => storeSignals.mcpServers();
+export const getToolUsedBy = () => storeSignals.toolUsedBy();
+export const getMcpUsedBy = () => storeSignals.mcpUsedBy();
 export const getToolConfigs = () => storeSignals.toolConfigs();
 export const getMcpServerConfigs = () => storeSignals.mcpServerConfigs();
 export const getSandboxAllowedHosts = () => storeSignals.sandboxAllowedHosts();
@@ -239,6 +256,7 @@ export const isWindowVisible = () => storeSignals.windowVisible();
 export const isSidebarOpen = () => storeSignals.sidebarOpen();
 export const isRunDetailOpen = () => storeSignals.runDetailOpen();
 export const isWorkflowEditorOpen = () => storeSignals.workflowEditorOpen();
+export const isWorkflowChooserOpen = () => storeSignals.workflowChooserOpen();
 export const getSettingsTab = () => storeSignals.settingsTab();
 
 export function setWindowVisible(next: boolean) {
@@ -256,6 +274,11 @@ export function closeRunDetail() {
 
 export function closeWorkflowEditor() {
   storeSignals.workflowEditorOpen.set(false);
+  storeSignals.workflowChooserOpen.set(false);
+}
+
+export function setWorkflowChooserOpen(next: boolean) {
+  storeSignals.workflowChooserOpen.set(next);
 }
 
 export function setNewRunModalOpen(next: boolean) {
@@ -272,6 +295,14 @@ export function setSchedulesYamlDraft(content: string) {
 
 export function setGroupBySession(next: boolean) {
   storeSignals.groupBySession.set(next);
+}
+
+export function setWorkflowDirectoryFilter(filter: WorkflowDirectoryFilter) {
+  storeSignals.workflowDirectoryFilter.set(filter);
+}
+
+export function setToolsTab(tab: ToolsTab) {
+  storeSignals.toolsTab.set(tab);
 }
 
 export function setWorkflowDraft(content: string) {

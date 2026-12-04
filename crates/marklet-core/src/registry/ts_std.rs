@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use jiff::civil::{date, Date, DateTime};
-use jiff::{Span, Timestamp, ToSpan, Unit, Zoned};
+use jiff::{Span, Timestamp, ToSpan, Unit, ZonedDateTime};
 use rquickjs::{module::Declared, Ctx, Error as QjsError, Function, Module, Result as QjsResult};
 use serde_json::{json, Value};
 
@@ -21,7 +21,7 @@ struct StdTimeDefaults {
     week_start: WeekStart,
 }
 
-fn serialize_zdt(zdt: &Zoned) -> Value {
+fn serialize_zdt(zdt: &ZonedDateTime) -> Value {
     let tz = zdt
         .time_zone()
         .iana_name()
@@ -52,7 +52,7 @@ fn resolve_tz(requested: Option<&str>, fallback: &str) -> Result<jiff::tz::TimeZ
         .ok_or_else(|| format!("ERR:unknown IANA timezone '{name}'"))
 }
 
-fn parse_zoned_input(text: &str, tz_opt: Option<&str>, default_tz: &str) -> Result<Zoned, String> {
+fn parse_zoned_input(text: &str, tz_opt: Option<&str>, default_tz: &str) -> Result<ZonedDateTime, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("ERR:time string cannot be empty".to_string());
@@ -60,7 +60,7 @@ fn parse_zoned_input(text: &str, tz_opt: Option<&str>, default_tz: &str) -> Resu
     let has_explicit_tz = tz_opt.is_some_and(|s| !s.trim().is_empty());
 
     if trimmed.contains('[')
-        && let Ok(zdt) = trimmed.parse::<Zoned>()
+        && let Ok(zdt) = trimmed.parse::<ZonedDateTime>()
     {
         if has_explicit_tz {
             let tz = resolve_tz(tz_opt, default_tz)?;
@@ -72,11 +72,11 @@ fn parse_zoned_input(text: &str, tz_opt: Option<&str>, default_tz: &str) -> Resu
     let target_tz = resolve_tz(tz_opt, default_tz)?;
 
     if let Ok(ts) = trimmed.parse::<Timestamp>() {
-        return Ok(ts.to_zoned(target_tz));
+        return Ok(ts.to_zoned_datetime(target_tz));
     }
     if let Ok(dt) = trimmed.parse::<DateTime>() {
         return dt
-            .to_zoned(target_tz)
+            .to_zoned_datetime(target_tz)
             .map_err(|e| format!("ERR:failed to interpret datetime '{trimmed}': {e}"));
     }
     if let Ok(d) = trimmed.parse::<Date>() {
@@ -168,7 +168,7 @@ fn register_time_natives<'js>(ctx: &Ctx<'js>, defaults: StdTimeDefaults) -> QjsR
         "__marklet_std_time_now",
         Function::new(ctx.clone(), move |tz: Option<String>| -> String {
             match resolve_tz(tz.as_deref(), &d_now.timezone) {
-                Ok(zone) => ok_json(serialize_zdt(&Timestamp::now().to_zoned(zone))),
+                Ok(zone) => ok_json(serialize_zdt(&Timestamp::now().to_zoned_datetime(zone))),
                 Err(e) => err_json(&e),
             }
         })?,
@@ -210,7 +210,7 @@ fn register_time_natives<'js>(ctx: &Ctx<'js>, defaults: StdTimeDefaults) -> QjsR
                     }
                 } else {
                     match resolve_tz(req_tz, &d_range.timezone) {
-                        Ok(zone) => Timestamp::now().to_zoned(zone),
+                        Ok(zone) => Timestamp::now().to_zoned_datetime(zone),
                         Err(e) => return err_json(&e),
                     }
                 };
@@ -231,7 +231,7 @@ fn register_time_natives<'js>(ctx: &Ctx<'js>, defaults: StdTimeDefaults) -> QjsR
         Function::new(
             ctx.clone(),
             |zdt_str: String, subtract: bool, span_json: String| -> String {
-                let zdt = match zdt_str.parse::<Zoned>() {
+                let zdt = match zdt_str.parse::<ZonedDateTime>() {
                     Ok(z) => z,
                     Err(e) => return err_json(&format!("invalid Zoned state: {e}")),
                 };
@@ -256,7 +256,7 @@ fn register_time_natives<'js>(ctx: &Ctx<'js>, defaults: StdTimeDefaults) -> QjsR
     g.set(
         "__marklet_std_time_start_of",
         Function::new(ctx.clone(), move |zdt_str: String, unit: String| -> String {
-            let zdt = match zdt_str.parse::<Zoned>() {
+            let zdt = match zdt_str.parse::<ZonedDateTime>() {
                 Ok(z) => z,
                 Err(e) => return err_json(&format!("invalid Zoned state: {e}")),
             };
@@ -288,7 +288,7 @@ fn register_time_natives<'js>(ctx: &Ctx<'js>, defaults: StdTimeDefaults) -> QjsR
     g.set(
         "__marklet_std_time_format",
         Function::new(ctx.clone(), |zdt_str: String, fmt: String| -> String {
-            let zdt = match zdt_str.parse::<Zoned>() {
+            let zdt = match zdt_str.parse::<ZonedDateTime>() {
                 Ok(z) => z,
                 Err(e) => return err_json(&format!("invalid Zoned state: {e}")),
             };
@@ -302,7 +302,7 @@ fn register_time_natives<'js>(ctx: &Ctx<'js>, defaults: StdTimeDefaults) -> QjsR
     g.set(
         "__marklet_std_time_with_tz",
         Function::new(ctx.clone(), |zdt_str: String, tz: String| -> String {
-            let zdt = match zdt_str.parse::<Zoned>() {
+            let zdt = match zdt_str.parse::<ZonedDateTime>() {
                 Ok(z) => z,
                 Err(e) => return err_json(&format!("invalid Zoned state: {e}")),
             };
@@ -318,11 +318,11 @@ fn register_time_natives<'js>(ctx: &Ctx<'js>, defaults: StdTimeDefaults) -> QjsR
         Function::new(
             ctx.clone(),
             |zdt_a: String, zdt_b: String, largest: Option<String>| -> String {
-                let a = match zdt_a.parse::<Zoned>() {
+                let a = match zdt_a.parse::<ZonedDateTime>() {
                     Ok(z) => z,
                     Err(e) => return err_json(&format!("invalid Zoned state: {e}")),
                 };
-                let b = match zdt_b.parse::<Zoned>() {
+                let b = match zdt_b.parse::<ZonedDateTime>() {
                     Ok(z) => z,
                     Err(e) => return err_json(&format!("invalid other Zoned: {e}")),
                 };

@@ -27,6 +27,7 @@ flowchart LR
     P6 --> P9["Phase 9: Eval Suites & Feedback"]
     P7 --> P9
     P8 --> P9
+    P9 --> P10["Phase 10: UX Overhaul"]
 ```
 
 > **Cross-phase note**: Phase 4 (`workflows/<name>.test.yaml`) depends only on Phase 0 for core execution, except mocking **Human Input Steps** (`type: input`), which requires Phase 3. Implementers running Phase 4 before Phase 3 must implement tool/llm/workflow mocks immediately and add `input`-step mock support once `StepType::Input` lands in Phase 3.
@@ -47,6 +48,7 @@ flowchart LR
 | **Phase 7** | [phase-7-knowledge-and-citations.md](./phase-7-knowledge-and-citations.md) | [ADR-0009](../adr/0009-connections-brokered-capability-layer.md) | `kind: embedding` models, `knowledge` **Connections** (CJK BM25 + vector RRF, incremental sha256 index, file-backed `upsert`/`delete`), `citations: required \| optional` (`meta.citations`), `"Data Q&A assistant"` wizard, Chinese KB docs in `examples/data-qa-workspace` |
 | **Phase 8** | [phase-8-conversation.md](./phase-8-conversation.md) | [ADR-0010](../adr/0010-conversation-scope-ownership.md) | Workflow `conversation:` policy, scope ownership by key-declaring layer (webhook/`workflow` step/API/Chat), `RunStatus::Queued` FIFO queue, `conversation_turns`, `{{conversation}}`, seeded test `conversation:`, Test Runner `"Chat"` mode |
 | **Phase 9** | [phase-9-evals-and-feedback.md](./phase-9-evals-and-feedback.md) | [ADR-0011](../adr/0011-eval-suites-separate-from-tests.md) | `workflows/<name>.eval.yaml`, live read + intercepted side effects, LLM judge, 20-run regression diff, `marklet eval`, **Feedback** (`builtin.feedback` + Run UI), 30-day **Knowledge Gaps** with human-approved KB writeback |
+| **Phase 10** | [phase-10-ux-overhaul.md](./phase-10-ux-overhaul.md) | [ADR-0012](../adr/0012-run-as-unit-and-run-origin.md), [DESIGN.md](../../DESIGN.md) | 4-item nav (`schedules` retired into Workflows Auto-run & Tools Background Services), slim Sidebar, **Run** + **Run Origin** (`debug`, `workflow_call`, retiring Session), workflow/step `title` + canonical step names, left-flow (Start/Output + flow rail + `"+"` picker) & right Configure \| Debug editor, Flow \| Tests \| Evals top tabs, goal-based New Workflow chooser, author-centric Overview, result-first Run detail |
 
 ---
 

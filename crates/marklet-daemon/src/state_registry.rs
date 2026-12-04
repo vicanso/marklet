@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,14 +16,16 @@ use marklet_core::config::tools::{
     serialize_tools_yaml, validate_rel_tool_config_path, validate_tools_diagnostics_with_connections,
     write_single_tools_file, McpServerConfig, ToolConfig, ToolsYamlFile,
 };
-use marklet_core::config::workflow::{DiagnosticSeverity, ParsedWorkflow};
+use marklet_core::config::workflow::{collect_workspace_workflows, DiagnosticSeverity, ParsedWorkflow};
 use marklet_core::engine::events::RunEvent;
 use marklet_core::registry::bash::is_inline_shell_script_arg;
 use marklet_core::registry::mcp::McpServerState;
 use marklet_core::registry::ts_http::normalize_host_patterns;
 
 use crate::types::{normalize_opt_string, ModelsOverview, ToolsOverview};
-use crate::workspace_runtime::{collect_referenced_mcp_servers, WorkspaceRuntime};
+use crate::workspace_runtime::{
+    collect_referenced_mcp_servers, collect_workspace_tool_and_mcp_usage, WorkspaceRuntime,
+};
 use crate::DaemonState;
 
 impl DaemonState {
@@ -33,14 +35,26 @@ impl DaemonState {
         let raw_yaml = read_single_tools_file(ws_path, "config/tools.yaml").unwrap_or_default();
         let files = list_tool_config_files(ws_path)
             .unwrap_or_else(|_| vec!["config/tools.yaml".to_string()]);
+        let tools = rt.registry.list_tools().await;
+        let mcp_servers = rt.registry.mcp_statuses().await;
+        let workflows = collect_workspace_workflows(&ws_path.join("workflows"));
+        let known_tool_names: HashSet<String> = tools.iter().map(|t| t.name.clone()).collect();
+        let mut configured_mcp = rt.configured_mcp_servers();
+        for status in &mcp_servers {
+            configured_mcp.insert(status.name.clone());
+        }
+        let (tool_used_by, mcp_used_by) =
+            collect_workspace_tool_and_mcp_usage(&workflows, &known_tool_names, &configured_mcp);
         ToolsOverview {
-            tools: rt.registry.list_tools().await,
-            mcp_servers: rt.registry.mcp_statuses().await,
+            tools,
+            mcp_servers,
             tool_configs: rt.tools_file.tools.clone(),
             mcp_server_configs: rt.tools_file.mcp_servers.clone(),
             raw_yaml,
             files,
             sandbox_allowed_hosts: rt.tools_file.sandbox_network.allowed_hosts.clone(),
+            tool_used_by,
+            mcp_used_by,
         }
     }
 

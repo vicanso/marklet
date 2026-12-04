@@ -1,3 +1,6 @@
+import { L } from "./i18n";
+import { formatYamlScalar } from "./serializer/yamlFormat";
+
 export interface DataQaSqlSelection {
   connection: string;
   tables: string[];
@@ -5,7 +8,8 @@ export interface DataQaSqlSelection {
 
 export interface DataQaTemplateOptions {
   name: string;
-  defaultModel: string;
+  title?: string;
+  defaultModel?: string | null;
   sqlSelections: DataQaSqlSelection[];
   knowledgeConnections: string[];
   actorGroups?: string[];
@@ -16,7 +20,8 @@ function yamlQuotedListItem(value: string): string {
 }
 
 export function buildDataQaWorkflowTemplate(opts: DataQaTemplateOptions): string {
-  const model = opts.defaultModel || "mock-smart";
+  const model = opts.defaultModel?.trim() || "";
+  const cleanTitle = opts.title?.trim() || "";
   const sqlSelections = opts.sqlSelections.filter((s) => s.connection.trim().length > 0);
   const knowledgeConns = opts.knowledgeConnections.filter((k) => k.trim().length > 0);
   const hasSql = sqlSelections.length > 0;
@@ -53,9 +58,10 @@ export function buildDataQaWorkflowTemplate(opts: DataQaTemplateOptions): string
 
   const lines: string[] = [
     "---",
-    `name: ${opts.name}`,
-    "description: 数据与知识库联合答疑工作流，包含 [S<n>] 引用校验与空结果兜底分支。",
-    `model: ${model}`,
+    `name: ${formatYamlScalar(opts.name)}`,
+    ...(cleanTitle ? [`title: ${formatYamlScalar(cleanTitle)}`] : []),
+    `description: ${formatYamlScalar(L("Data and Knowledge Base Q&A workflow with verified citations and empty-result fallback.", "数据与知识库联合答疑工作流，包含来源引用校验与空结果兜底分支。"))}`,
+    ...(model ? [`model: ${formatYamlScalar(model)}`] : []),
     "max_tool_steps: 6",
     "allowed_actors:",
     ...Array.from(actorSet).map(yamlQuotedListItem),
@@ -70,11 +76,13 @@ export function buildDataQaWorkflowTemplate(opts: DataQaTemplateOptions): string
     '      description: "需要结合业务数据库或知识库文档解答的问题"',
     "steps:",
     "  - id: investigate",
+    `    title: ${formatYamlScalar(L("Search data & knowledge", "检索数据与知识库"))}`,
     "    type: llm",
     "    tools:",
     ...tools.map((t) => `      - ${t}`),
     "",
     "  - id: check_empty",
+    `    title: ${formatYamlScalar(L("Check if results found", "判断是否查到依据"))}`,
     "    type: branch",
     '    on: "{{steps.investigate.meta.empty}}"',
     "    cases:",
@@ -83,6 +91,7 @@ export function buildDataQaWorkflowTemplate(opts: DataQaTemplateOptions): string
     "      default: answer",
     "",
     "  - id: answer",
+    `    title: ${formatYamlScalar(L("Answer with citations", "生成带引用回答"))}`,
     "    type: llm",
     ...(hasSources
       ? [
@@ -96,6 +105,7 @@ export function buildDataQaWorkflowTemplate(opts: DataQaTemplateOptions): string
     "    terminal: true",
     "",
     "  - id: fallback",
+    `    title: ${formatYamlScalar(L("Handle no results", "空结果兜底回复"))}`,
     "    type: llm",
     "    terminal: true",
     "---",
@@ -128,3 +138,5 @@ export function buildDataQaWorkflowTemplate(opts: DataQaTemplateOptions): string
 
   return lines.join("\n");
 }
+
+export const buildDataQaWorkflowMarkdown = buildDataQaWorkflowTemplate;

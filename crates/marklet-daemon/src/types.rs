@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use marklet_core::config::actors::Actor;
@@ -77,6 +78,8 @@ pub struct ScheduleSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowSummary {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub file_name: String,
     pub description: Option<String>,
     pub model: Option<String>,
@@ -96,6 +99,8 @@ pub struct WorkflowSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowDetail {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub file_name: String,
     pub raw_markdown: String,
     pub parsed: Option<ParsedWorkflow>,
@@ -117,6 +122,10 @@ pub struct ToolsOverview {
     pub files: Vec<String>,
     #[serde(default)]
     pub sandbox_allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub tool_used_by: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub mcp_used_by: BTreeMap<String, Vec<String>>,
 }
 
 /// Effective default model, configured models, and raw `models.yaml` for a workspace.
@@ -230,12 +239,49 @@ pub struct StartRunRequest {
     pub session_id: Option<String>,
     #[serde(default = "default_source")]
     pub source: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_run_origin")]
     pub origin: Option<RunOrigin>,
     #[serde(default)]
     pub actor: Option<Actor>,
     #[serde(default)]
     pub conversation: Option<RunConversationInput>,
+}
+
+fn deserialize_optional_run_origin<'de, D>(deserializer: D) -> Result<Option<RunOrigin>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OriginInput {
+        Kind(String),
+        Full(RunOrigin),
+    }
+
+    let opt = Option::<OriginInput>::deserialize(deserializer)?;
+    Ok(match opt {
+        None => None,
+        Some(OriginInput::Kind(raw)) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(RunOrigin {
+                    kind: trimmed,
+                    trigger_id: None,
+                })
+            }
+        }
+        Some(OriginInput::Full(mut o)) => {
+            let trimmed = o.kind.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                None
+            } else {
+                o.kind = trimmed;
+                Some(o)
+            }
+        }
+    })
 }
 
 fn default_source() -> String {

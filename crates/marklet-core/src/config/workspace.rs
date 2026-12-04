@@ -4,9 +4,42 @@ use std::path::{Path, PathBuf};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
-use super::workflow::DiagnosticSeverity;
+use super::workflow::{
+    parse_token_budget, DiagnosticSeverity, NormalizedTokenBudget, ParsedWorkflow,
+    WorkflowTokenBudgetInput,
+};
 
 pub const WORKSPACE_CONFIG_REL_PATH: &str = "config/workspace.yaml";
+pub const DEFAULT_WORKSPACE_TOKEN_BUDGET_WINDOW: &str = "1h";
+pub const DEFAULT_WORKSPACE_TOKEN_BUDGET_WINDOW_SECS: u64 = 3600;
+pub const DEFAULT_WORKSPACE_TOKEN_BUDGET_MAX_TOKENS: u64 = 2_000_000;
+pub const DEFAULT_WORKSPACE_TOKEN_BUDGET_MAX_RUN_TOKENS: u64 = 300_000;
+
+/// Returns the default workspace token-budget safety guardrail (`1h`, `2M` window, `300K` per run).
+pub fn default_workspace_token_budget() -> NormalizedTokenBudget {
+    NormalizedTokenBudget {
+        enabled: true,
+        window: DEFAULT_WORKSPACE_TOKEN_BUDGET_WINDOW.to_string(),
+        window_secs: DEFAULT_WORKSPACE_TOKEN_BUDGET_WINDOW_SECS,
+        max_tokens: Some(DEFAULT_WORKSPACE_TOKEN_BUDGET_MAX_TOKENS),
+        max_run_tokens: Some(DEFAULT_WORKSPACE_TOKEN_BUDGET_MAX_RUN_TOKENS),
+    }
+}
+
+/// Resolves the effective token budget (`Some((budget, inherited))`), giving explicit workflow
+/// `token_budget` (including `enabled: false` opt-out) precedence over workspace defaults.
+pub fn resolve_effective_token_budget<'a>(
+    workflow: &'a ParsedWorkflow,
+    ws_config: &'a WorkspaceConfig,
+) -> Option<(&'a NormalizedTokenBudget, bool)> {
+    if let Some(wf_budget) = &workflow.token_budget {
+        return Some((wf_budget, false));
+    }
+    if ws_config.default_token_budget.enabled {
+        return Some((&ws_config.default_token_budget, true));
+    }
+    None
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,12 +78,16 @@ pub struct WorkspaceConfigFile {
     pub timezone: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub week_start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_token_budget: Option<WorkflowTokenBudgetInput>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceConfig {
     pub timezone: String,
     pub week_start: WeekStart,
+    #[serde(default = "default_workspace_token_budget")]
+    pub default_token_budget: NormalizedTokenBudget,
 }
 
 impl Default for WorkspaceConfig {
@@ -58,6 +95,7 @@ impl Default for WorkspaceConfig {
         Self {
             timezone: system_iana_timezone(),
             week_start: WeekStart::Monday,
+            default_token_budget: default_workspace_token_budget(),
         }
     }
 }
@@ -120,6 +158,16 @@ pub fn validate_workspace_config(file: &WorkspaceConfigFile) -> Vec<WorkspaceCon
             });
         }
     }
+    if let Some(budget_spec) = &file.default_token_budget {
+        if let Err(err) = parse_token_budget(budget_spec) {
+            diags.push(WorkspaceConfigDiagnostic {
+                code: "INVALID_DEFAULT_TOKEN_BUDGET".to_string(),
+                severity: DiagnosticSeverity::Error,
+                message: format!("invalid default_token_budget: {err}"),
+                field: Some("default_token_budget".to_string()),
+            });
+        }
+    }
     diags
 }
 
@@ -147,9 +195,14 @@ pub fn resolve_workspace_config(
         .as_deref()
         .and_then(WeekStart::parse_str)
         .unwrap_or(WeekStart::Monday);
+    let default_token_budget = match &file.default_token_budget {
+        Some(spec) => parse_token_budget(spec).unwrap_or_else(|_| default_workspace_token_budget()),
+        None => default_workspace_token_budget(),
+    };
     Ok(WorkspaceConfig {
         timezone,
         week_start,
+        default_token_budget,
     })
 }
 
@@ -200,13 +253,13 @@ pub fn save_workspace_config_file(
     Ok(resolved)
 }
 
-pub fn resolve_zoned_now(tz_name: Option<&str>) -> Result<jiff::Zoned, String> {
+pub fn resolve_zoned_now(tz_name: Option<&str>) -> Result<jiff::ZonedDateTime, String> {
     let tz = match tz_name {
         Some(raw) => parse_iana_timezone(raw)
             .ok_or_else(|| format!("invalid_timezone: unknown IANA timezone '{raw}'"))?,
         None => TimeZone::system(),
     };
-    Ok(jiff::Timestamp::now().to_zoned(tz))
+    Ok(jiff::Timestamp::now().to_zoned_datetime(tz))
 }
 
 pub fn capture_run_time_metadata(tz_name: Option<&str>) -> (String, String) {
@@ -217,6 +270,6 @@ pub fn capture_run_time_metadata(tz_name: Option<&str>) -> (String, String) {
         .iana_name()
         .map(str::to_string)
         .unwrap_or_else(|| "UTC".to_string());
-    let zoned = jiff::Timestamp::now().to_zoned(tz);
+    let zoned = jiff::Timestamp::now().to_zoned_datetime(tz);
     (tz_label, zoned.to_string())
 }

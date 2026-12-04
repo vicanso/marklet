@@ -38,7 +38,7 @@ fn validate_sandbox_input_value(
         Ok(validator) => {
             let errs: Vec<String> = validator
                 .iter_errors(&val)
-                .map(|e| format!("{} ({})", e, e.instance_path))
+                .map(|e| format!("{} ({})", e, e.instance_path()))
                 .collect();
             if !errs.is_empty() {
                 AttemptOutcome::FatalFailure {

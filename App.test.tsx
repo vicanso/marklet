@@ -5,6 +5,10 @@ import {
   resolveStepCitations,
 } from "./src/components/CitationChips";
 import { computeEffectiveRunMetrics } from "./src/components/RunExecutionView";
+import {
+  initSchemaFormValues,
+  reconcileSchemaFormValues,
+} from "./src/components/SchemaInputForm";
 import { buildGapDocDefaults } from "./src/pages/overview/OverviewKnowledgeGapWriteModal";
 import {
   buildEvalCaseRows,
@@ -13,6 +17,16 @@ import {
 } from "./src/pages/workflows/WorkflowEvalsPanel";
 import { workflowUsesAdhocSqlQuery } from "./src/components/workflow-builder/WorkflowAllowedActorsField";
 import { isSqlToolTrace, parseSqlRejectedError } from "./src/components/SqlExecutionCard";
+import {
+  buildStructuredFlowTree,
+  collectSubtreeStepIds,
+  deleteStepInContext,
+  type FlowTreeLoopNode,
+  type FlowTreeParallelNode,
+  type FlowTreeStepNode,
+  insertStepsInContext,
+  moveStepInContext,
+} from "./src/components/workflow-flow";
 import {
   cloneSqlAdhocConfig,
   countConnectionAdvancedConfig,
@@ -34,13 +48,20 @@ import {
 import {
   applyBranchThen,
   buildBranchOnChips,
+  buildStepSummary,
   buildVariableChips,
   countStepAdvancedConfig,
   countWorkflowAdvancedConfig,
+  deriveWorkflowSlug,
+  generateStepId,
   inferClientToolParameters,
+  renameStepIdAndReferences,
   resolveBranchCaseTail,
   resolveWorkflowDiagnostics,
+  validateStepId,
 } from "./src/components/workflow-builder/helpers";
+import { getLangPref, setLangPref } from "./src/lib/i18n";
+import { stepTypeLabel } from "./src/lib/workflowI18n";
 import {
   cleanSingleLinePreview,
   formatCompactTokens,
@@ -57,6 +78,7 @@ import { buildWorkflowTemplate, createDefaultStep } from "./src/lib/workflowTemp
 import { resolveTsCompletions } from "./src/ui/tsCompletions";
 import {
   convertToMultiStep,
+  type EditableWorkflowDoc,
   isChatModel,
   parsedToEditableDoc,
   serializeWorkflowMarkdown,
@@ -64,6 +86,7 @@ import {
 import type {
   EvalRunSummary,
   EvalSuiteSummary,
+  InferredInputField,
   ModelConfig,
   ParsedWorkflow,
   RunDetail,
@@ -82,6 +105,12 @@ test(
     });
 
     await app.waitFor("id:nav-sessions", { timeout: 15_000 });
+    expect(app.shows("id:nav-overview")).toBe(true);
+    expect(app.shows("id:nav-workflows")).toBe(true);
+    expect(app.shows("id:nav-tools")).toBe(true);
+    expect(app.shows("id:nav-schedules")).toBe(false);
+    expect(app.shows("id:sidebar-search-btn")).toBe(true);
+    expect(app.shows("id:sidebar-engine-status")).toBe(true);
     await app.waitUntil(
       () => app.texts().some((t) => t.includes("Starter Workspace")),
       { timeout: 10_000 },
@@ -95,23 +124,24 @@ test(
     await app.press("id:nav-tools");
     await app.waitFor("id:tools-tab-connections", { timeout: 10_000 });
     expect(app.shows("id:tools-tab-tools")).toBe(true);
-    expect(app.shows("id:tools-tab-mcp")).toBe(true);
-    expect(app.shows("id:tools-tab-network")).toBe(true);
+    expect(app.shows("id:tools-tab-services")).toBe(true);
+    expect(app.shows("id:tools-tab-mcp")).toBe(false);
+    expect(app.shows("id:tools-tab-network")).toBe(false);
 
     await app.press("id:tools-tab-tools");
     await app.waitUntil(
-      () => app.texts().some((t) => t.includes("query_order_db")),
+      () => app.texts().some((t) => t.includes("query_order_db")) && app.texts().some((t) => t.includes("crm")),
       { timeout: 10_000 },
     );
 
-    await app.press("id:tools-tab-mcp");
-    await app.waitUntil(
-      () => app.texts().some((t) => t.includes("crm")),
-      { timeout: 10_000 },
-    );
+    await app.press("id:tools-tab-services");
+    await app.waitFor("id:services-list-group", { timeout: 10_000 });
 
     await app.press("id:nav-settings");
     await app.waitFor("id:lang-zh", { timeout: 10_000 });
+
+    await app.press("id:settings-tab-engine");
+    await app.waitFor("id:settings-engine-network-card", { timeout: 10_000 });
 
     await app.press("id:settings-tab-workspaces");
     await app.waitUntil(
@@ -165,9 +195,12 @@ test(
     );
 
     const outputBox = app.layout("id:run-final-output-section");
-    const firstStepBox = app.layout("id:step-row-fetch_data");
+    const executionFlowBox = app.layout("id:run-execution-flow");
+    const firstStepBox = app.layout("id:wf-step-node-fetch_data");
     expect(outputBox).not.toBeNull();
+    expect(executionFlowBox).not.toBeNull();
     expect(firstStepBox).not.toBeNull();
+    expect(outputBox!.y).toBeLessThan(executionFlowBox!.y);
     expect(outputBox!.y).toBeLessThan(firstStepBox!.y);
   },
   45_000,
@@ -227,10 +260,16 @@ test(
     await app.waitUntil(
       () =>
         app.texts().some((t) => t.includes("workflows/ops_diagnose.md")) &&
-        app.texts().some((t) => t.includes("服务名称")),
+        app.texts().some((t) => t.includes("5 steps") || t.includes("5 步")),
       { timeout: 10_000 },
     );
 
+    await app.waitFor("id:wf-panel-mode-debug", { timeout: 10_000 });
+    await app.press("id:wf-panel-mode-debug");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("服务名称")),
+      { timeout: 10_000 },
+    );
     await app.press("id:studio-run-workflow-btn");
 
     await app.waitFor("id:reject-btn", { timeout: 20_000 });
@@ -298,12 +337,14 @@ test(
       { timeout: 10_000 },
     );
 
-    await app.press("id:sidebar-theme-btn");
+    await app.press("id:theme-light");
     await app.waitFor("id:choice-check-theme-light", { timeout: 10_000 });
 
     await app.press("id:theme-system");
     await app.waitFor("id:choice-check-theme-system", { timeout: 10_000 });
     expect(app.texts().some((t) => t.includes("Follow System"))).toBe(true);
+    expect(app.shows("id:sidebar-theme-btn")).toBe(false);
+    expect(app.shows("id:sidebar-lang-btn")).toBe(false);
   },
   30_000,
 );
@@ -321,6 +362,8 @@ test(
     await app.press("id:nav-tools");
     await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
     await app.press("id:tools-tab-tools");
+    await app.waitFor("id:add-tool-source-btn", { timeout: 10_000 });
+    await app.press("id:add-tool-source-btn");
     await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
 
     await app.press("id:add-tool-btn");
@@ -382,21 +425,24 @@ test(
     await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
 
     await app.press("id:new-workflow-btn");
-    await app.waitFor("id:new-wf-name-input", { timeout: 10_000 });
-    await app.type("id:new-wf-name-input", "qa_loop_demo");
-    await app.press("id:wf-template-decision_loop");
-    await app.press("id:create-workflow-submit-btn");
-    await app.waitUntil(() => !app.shows("id:create-workflow-submit-btn"), { timeout: 10_000 });
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.press("id:wf-goal-investigate");
+    await app.type("id:wf-chooser-title-input", "qa_loop_demo");
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
 
-    await app.waitFor("id:wf-insert-snippet-btn", { timeout: 10_000 });
+    await app.waitFor("id:wf-flow-canvas-pane", { timeout: 10_000 });
+    await app.waitFor("id:wf-node-start", { timeout: 10_000 });
+    await app.waitFor("id:wf-node-output", { timeout: 10_000 });
     await app.waitUntil(
       () => {
         const list = app.texts();
         return (
           list.some((t) => t.includes("workflows/qa_loop_demo.md")) &&
-          list.some((t) => t.includes("classify_intent")) &&
+          list.some((t) => t.includes("gather_info")) &&
           list.some((t) => t.includes("evaluate")) &&
-          list.some((t) => t.includes("route_satisfied")) &&
+          list.some((t) => t.includes("check_conclusive")) &&
+          list.some((t) => t.includes("summarize")) &&
           list.some((t) => t === "valid" || t === "通过")
         );
       },
@@ -458,9 +504,11 @@ test(
     await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
     await app.press("id:workflow-item-after_sale_qa");
 
-    await app.waitFor("id:wf-add-step-llm", { timeout: 10_000 });
-    expect(app.shows("id:wf-step-inspector")).toBe(false);
-    await app.press("id:wf-add-step-llm");
+    await app.waitFor("id:wf-insert-at-6", { timeout: 10_000 });
+    await app.press("id:wf-insert-at-6");
+    await app.waitFor("id:wf-insert-pick-llm", { timeout: 5_000 });
+    await app.press("id:wf-insert-pick-llm");
+    await app.waitFor("id:wf-step-inspector", { timeout: 10_000 });
 
     await app.waitUntil(
       () => {
@@ -473,6 +521,9 @@ test(
       { timeout: 10_000 },
     );
 
+    // Source mode houses the Markdown snippet menu (`Insert`) and inline source strip
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-insert-snippet-btn", { timeout: 10_000 });
     await app.press("id:wf-insert-snippet-btn");
     await app.waitFor("text:Insert branch step", { timeout: 5_000 });
     await app.press("text:Insert branch step");
@@ -481,15 +532,16 @@ test(
     await app.waitUntil(
       () =>
         app.texts().some((t) => t === "valid" || t === "通过") &&
-        !app.shows("id:wf-diagnostics-banner"),
+        !app.shows("id:wf-source-diagnostics-strip"),
       { timeout: 10_000 },
     );
 
-    expect(app.shows("id:wf-test-runner-pane")).toBe(true);
-    await app.press("id:wf-toggle-runner-btn");
-    await app.waitUntil(() => !app.shows("id:wf-test-runner-pane"), { timeout: 5_000 });
-    await app.press("id:wf-toggle-runner-btn");
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-panel-mode-debug", { timeout: 10_000 });
+    await app.press("id:wf-panel-mode-debug");
     await app.waitFor("id:wf-test-runner-pane", { timeout: 5_000 });
+    await app.press("id:wf-panel-mode-configure");
+    await app.waitFor("id:wf-configure-panel", { timeout: 5_000 });
 
     await app.press("id:wf-editor-save-template-btn");
     await app.waitFor("id:save-template-dialog", { timeout: 10_000 });
@@ -500,7 +552,9 @@ test(
     await app.press("id:nav-workflows");
     await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
     await app.press("id:new-workflow-btn");
-    await app.waitFor("id:new-workflow-dialog", { timeout: 10_000 });
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.press("id:wf-goal-templates");
+    await app.waitFor("id:wf-chooser-templates-section", { timeout: 10_000 });
     await app.waitUntil(
       () => app.texts().some((t) => t.includes("Support Custom Tpl")),
       { timeout: 10_000 },
@@ -526,16 +580,11 @@ test(
     await app.waitFor("id:pref-density-compact", { timeout: 10_000 });
     await app.press("id:pref-density-compact");
 
-    // Idle sidebar hides empty running/approval subsections in favor of sidebar-live-status
-    expect(app.shows("id:sidebar-live-status")).toBe(true);
+    // Slimmed sidebar omits top live status line and Running/Recent lists; Quick Runs only renders once presets exist
+    expect(app.shows("id:sidebar-live-status")).toBe(false);
     expect(app.shows("id:side-running")).toBe(false);
-
-    // Toggling a visible sidebar section hides and restores it live
-    expect(app.shows("id:side-quick-runs")).toBe(true);
-    await app.press("id:pref-sidebar-quickRuns");
-    await app.waitUntil(() => !app.shows("id:side-quick-runs"), { timeout: 5_000 });
-    await app.press("id:pref-sidebar-quickRuns");
-    await app.waitFor("id:side-quick-runs", { timeout: 5_000 });
+    expect(app.shows("id:side-recent")).toBe(false);
+    expect(app.shows("id:side-quick-runs")).toBe(false);
 
     await app.press("id:settings-add-preset-btn");
     await app.waitFor("id:quick-run-preset-dialog", { timeout: 10_000 });
@@ -543,8 +592,17 @@ test(
     await app.press("id:preset-save-btn");
     await app.waitUntil(() => !app.shows("id:quick-run-preset-dialog"), { timeout: 10_000 });
 
+    // Quick Runs renders collapsed by default once presets exist, and Customize switch hides/restores it live
+    await app.waitFor("id:side-quick-runs", { timeout: 5_000 });
+    await app.press("id:pref-sidebar-quickRuns");
+    await app.waitUntil(() => !app.shows("id:side-quick-runs"), { timeout: 5_000 });
+    await app.press("id:pref-sidebar-quickRuns");
+    await app.waitFor("id:side-quick-runs", { timeout: 5_000 });
+
     await app.press("id:nav-sessions");
     await app.waitFor("id:sessions-new-run-btn", { timeout: 10_000 });
+    expect(app.shows("text:Refund Fast Check")).toBe(false);
+    await app.press("id:side-quick-runs");
     await app.waitUntil(
       () => app.texts().some((t) => t.includes("Refund Fast Check")),
       { timeout: 10_000 },
@@ -568,7 +626,7 @@ test(
 );
 
 test(
-  "overview dashboard shows live run, jumps via sidebar status strip, cancels run, and updates token stats",
+  "overview dashboard surfaces pending Needs me item, jumps to cancel run, and updates collapsed Usage & cost stats",
   async () => {
     const app = await open("./App.tsx", {
       platform: "macos",
@@ -577,8 +635,11 @@ test(
     });
 
     await app.waitFor("id:overview-page", { timeout: 15_000 });
-    await app.waitFor("id:overview-kpi-strip", { timeout: 10_000 });
-    await app.waitFor("id:sidebar-live-status", { timeout: 10_000 });
+    await app.waitFor("id:overview-needs-me-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-knowledge-gaps-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-autorun-health-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-usage-cost-section", { timeout: 10_000 });
+    expect(app.shows("id:overview-kpi-strip")).toBe(false);
 
     await app.waitFor("id:sidebar-new-run-btn", { timeout: 10_000 });
     await app.press("id:sidebar-new-run-btn");
@@ -586,18 +647,18 @@ test(
     await app.press("id:modal-start-run-btn");
     await app.waitFor("id:approve-btn", { timeout: 20_000 });
 
-    // Switch back to Overview while approval is pending and verify active run + approval appear
+    // Switch back to Overview while approval is pending and verify Needs me + Sidebar live badge & Needs attention
     await app.press("id:nav-overview");
-    await app.waitFor("id:overview-live-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-needs-me-section", { timeout: 10_000 });
+    await app.waitFor("id:nav-runs-live-badge", { timeout: 10_000 });
+    await app.waitFor("id:side-approvals", { timeout: 10_000 });
     await app.waitUntil(
-      () =>
-        app.texts().some((t) => t.includes("crm.issue_refund")) &&
-        app.texts().some((t) => t.includes("1 running") || t.includes("1 运行中")),
+      () => app.texts().some((t) => t.includes("crm.issue_refund")),
       { timeout: 10_000 },
     );
 
-    // Click always-visible sidebar live status strip -> jumps directly to waiting approval run
-    await app.press("id:sidebar-live-status");
+    // Click Review inside Needs me -> jumps directly to waiting approval run
+    await app.press("text:Review");
     await app.waitFor("id:cancel-run-btn", { timeout: 10_000 });
     await app.press("id:cancel-run-btn");
 
@@ -606,13 +667,13 @@ test(
       { timeout: 10_000 },
     );
 
-    // Overview now reflects idle live status, recorded runs, and recorded tokens
+    // Expand Usage & cost on Overview and verify recorded runs and model breakdown
     await app.press("id:nav-overview");
+    await app.waitFor("id:overview-usage-cost-toggle", { timeout: 10_000 });
+    await app.press("id:overview-usage-cost-toggle");
     await app.waitFor("id:overview-kpi-runs", { timeout: 10_000 });
     await app.waitUntil(
-      () =>
-        app.texts().some((t) => t.includes("Idle") || t.includes("当前空闲")) &&
-        app.texts().some((t) => t.includes("mock-smart")),
+      () => app.texts().some((t) => t.includes("mock-smart")),
       { timeout: 10_000 },
     );
   },
@@ -785,6 +846,8 @@ test(
     await app.press("id:nav-tools");
     await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
     await app.press("id:tools-tab-tools");
+    await app.waitFor("id:add-tool-source-btn", { timeout: 10_000 });
+    await app.press("id:add-tool-source-btn");
     await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
 
     await app.press("id:add-tool-btn");
@@ -884,30 +947,33 @@ test(
     await app.press("id:workflow-item-after_sale_qa");
 
     await app.waitFor("id:wf-step-node-fetch_data", { timeout: 10_000 });
-    await app.waitFor("id:wf-add-step-tool", { timeout: 10_000 });
+    await app.waitFor("id:wf-insert-at-1", { timeout: 10_000 });
     expect(app.shows("id:wf-step-inspector")).toBe(false);
 
-    // Clicking a step opens its inspector; clicking the already-expanded step header collapses it
+    // Clicking a step opens it in the right Configure inspector; clicking header returns to Workflow Settings
     await app.press("id:wf-step-node-fetch_data");
-    await app.waitUntil(() => app.value("id:wf-inspector-step-id") === "fetch_data", {
+    await app.waitUntil(() => app.value("id:wf-step-id-input") === "fetch_data", {
       timeout: 5_000,
     });
-    await app.press("id:wf-step-node-fetch_data");
+    await app.press("id:wf-flow-header");
     await app.waitUntil(() => !app.shows("id:wf-step-inspector"), { timeout: 5_000 });
     await app.press("id:wf-step-node-fetch_data");
-    await app.waitUntil(() => app.value("id:wf-inspector-step-id") === "fetch_data", {
+    await app.waitUntil(() => app.value("id:wf-step-id-input") === "fetch_data", {
       timeout: 5_000,
     });
 
-    await app.press("id:wf-add-step-tool");
+    // Insert a tool step directly in the slot after `fetch_data` (index 1)
+    await app.press("id:wf-insert-at-1");
+    await app.waitFor("id:wf-insert-pick-tool", { timeout: 5_000 });
+    await app.press("id:wf-insert-pick-tool");
     await app.waitUntil(
       () => {
-        const sid = app.value("id:wf-inspector-step-id");
+        const sid = app.value("id:wf-step-id-input");
         return Boolean(sid && sid !== "fetch_data");
       },
       { timeout: 10_000 },
     );
-    const insertedToolId = app.value("id:wf-inspector-step-id")!;
+    const insertedToolId = app.value("id:wf-step-id-input")!;
 
     const firstArgKey = app.shows("id:wf-tool-arg-chip-order_id-0") ? "order_id" : "service";
     await app.waitFor(`id:wf-tool-arg-chip-${firstArgKey}-0`, { timeout: 5_000 });
@@ -923,37 +989,44 @@ test(
       { timeout: 5_000 },
     );
 
-    await app.press("id:wf-add-step-llm");
-    await app.waitUntil(() => app.value("id:wf-inspector-step-id") === "llm_step", {
-      timeout: 10_000,
-    });
+    // Insert an LLM step right after `insertedToolId` (index 2)
+    await app.press("id:wf-insert-at-2");
+    await app.waitFor("id:wf-insert-pick-llm", { timeout: 5_000 });
+    await app.press("id:wf-insert-pick-llm");
+    await app.waitUntil(
+      () => {
+        const sid = app.value("id:wf-step-id-input");
+        return Boolean(sid && sid.startsWith("llm_"));
+      },
+      { timeout: 10_000 },
+    );
+    const insertedLlmId = app.value("id:wf-step-id-input")!;
 
     const texts = app.texts();
     const idxFetch = texts.indexOf("fetch_data");
     const idxTool = texts.indexOf(insertedToolId);
-    const idxLlm = texts.indexOf("llm_step");
-    const idxInspector = texts.findIndex((t) => t === "Step inspector" || t === "步骤配置");
+    const idxLlm = texts.indexOf(insertedLlmId);
     const idxAnalyze = texts.indexOf("analyze_intent");
 
     expect(idxFetch).toBeGreaterThanOrEqual(0);
     expect(idxTool).toBeGreaterThan(idxFetch);
     expect(idxLlm).toBeGreaterThan(idxTool);
-    expect(idxInspector).toBeGreaterThan(idxLlm);
-    expect(idxAnalyze).toBeGreaterThan(idxInspector);
+    expect(idxAnalyze).toBeGreaterThan(idxLlm);
     expect(texts.some((t) => t.includes(`{{steps.${insertedToolId}.output}}`))).toBe(true);
 
-    await app.press("id:wf-inspector-collapse-btn");
+    // Select Start node then switch back to inserted LLM step to test atomic ID rename
+    await app.press("id:wf-node-start");
     await app.waitUntil(() => !app.shows("id:wf-step-inspector"), { timeout: 5_000 });
-    await app.press("id:wf-step-node-llm_step");
+    await app.press(`id:wf-step-node-${insertedLlmId}`);
     await app.waitFor("id:wf-step-inspector", { timeout: 5_000 });
 
-    await app.clear("id:wf-inspector-step-id");
-    await app.type("id:wf-inspector-step-id", "check_messages_step");
+    await app.clear("id:wf-step-id-input");
+    await app.type("id:wf-step-id-input", "check_messages_step");
     await app.waitFor("id:wf-inspector-rename-btn", { timeout: 5_000 });
     await app.press("id:wf-inspector-rename-btn");
 
     await app.waitFor("id:wf-step-node-check_messages_step", { timeout: 10_000 });
-    await app.waitUntil(() => app.value("id:wf-inspector-step-id") === "check_messages_step", {
+    await app.waitUntil(() => app.value("id:wf-step-id-input") === "check_messages_step", {
       timeout: 5_000,
     });
     expect(app.shows("id:wf-step-inspector")).toBe(true);
@@ -1096,7 +1169,7 @@ test(
 );
 
 test(
-  "creates scheduled script into scheduled-scripts.yaml + workflow, runs, inspects log, and toggles schedule",
+  "creates scheduled script into scheduled-scripts.yaml + workflow, filters Auto-run, runs, and toggles schedule",
   async () => {
     const app = await open("./App.tsx", {
       platform: "macos",
@@ -1104,34 +1177,38 @@ test(
       height: 840,
     });
 
-    await app.waitFor("id:nav-schedules", { timeout: 15_000 });
-    await app.press("id:nav-schedules");
-    await app.waitFor("id:schedules-add-btn", { timeout: 10_000 });
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
 
-    await app.press("id:schedules-add-btn");
-    await app.waitFor("id:sched-id-input", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.press("id:wf-goal-schedule");
+    await app.waitFor("id:wf-chooser-schedule-section", { timeout: 10_000 });
+    await app.press("id:wf-chooser-sched-5m");
+    await app.clear("id:wf-chooser-sched-bash-cmd");
+    await app.type("id:wf-chooser-sched-bash-cmd", 'echo "hello_from_schedule"');
+    await app.type("id:wf-chooser-title-input", "hello_script");
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
+    await app.waitFor("id:wf-flow-canvas-pane", { timeout: 10_000 });
+    await app.press("id:nav-workflows");
 
-    await app.type("id:sched-id-input", "hello_script");
-    await app.press("id:sched-preset-5m");
-    await app.type("id:sched-bash-command", 'echo "hello_from_schedule"');
-    await app.press("id:sched-save-btn");
-    await app.waitUntil(() => !app.shows("id:schedule-editor-dialog"), { timeout: 10_000 });
-
-    await app.waitFor("id:schedule-workflow-row-hello_script", { timeout: 10_000 });
+    await app.waitFor("id:workflow-item-hello_script", { timeout: 10_000 });
+    await app.waitFor("id:wf-autorun-hello_script", { timeout: 10_000 });
+    await app.press("id:wf-dir-filter-autorun");
+    await app.waitFor("id:workflow-item-hello_script", { timeout: 10_000 });
     expect(app.texts().some((t) => t.includes("hello_script"))).toBe(true);
 
-    await app.press("id:schedule-workflow-run-hello_script");
-    await app.waitFor("id:schedule-workflow-log-hello_script", { timeout: 10_000 });
-    await app.press("id:schedule-workflow-log-hello_script");
-
+    await app.press("id:wf-quick-run-hello_script");
     await app.waitUntil(
       () => app.texts().some((t) => t.includes("hello_from_schedule")),
       { timeout: 15_000 },
     );
 
-    await app.press("id:nav-schedules");
-    await app.waitFor("id:schedule-workflow-toggle-hello_script", { timeout: 10_000 });
-    await app.press("id:schedule-workflow-toggle-hello_script");
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:wf-dir-schedule-toggle-hello_script", { timeout: 10_000 });
+    await app.press("id:wf-dir-schedule-toggle-hello_script");
     await app.waitUntil(
       () => app.texts().some((t) => t.includes("Paused") || t.includes("已暂停")),
       { timeout: 10_000 },
@@ -1141,7 +1218,7 @@ test(
 );
 
 test(
-  "creates, auto-starts, streams logs, stops, and persists an app-lifecycle background service",
+  "creates, auto-starts, streams logs, stops, and persists a background service under Tools & Connections",
   async () => {
     const app = await open("./App.tsx", {
       platform: "macos",
@@ -1149,11 +1226,13 @@ test(
       height: 840,
     });
 
-    await app.waitFor("id:nav-schedules", { timeout: 15_000 });
-    await app.press("id:nav-schedules");
-    await app.waitFor("id:schedules-add-service-btn", { timeout: 10_000 });
+    await app.waitFor("id:nav-tools", { timeout: 15_000 });
+    await app.press("id:nav-tools");
+    await app.waitFor("id:tools-tab-services", { timeout: 10_000 });
+    await app.press("id:tools-tab-services");
+    await app.waitFor("id:services-add-btn", { timeout: 10_000 });
 
-    await app.press("id:schedules-add-service-btn");
+    await app.press("id:services-add-btn");
     await app.waitFor("id:service-id-input", { timeout: 10_000 });
 
     await app.type("id:service-id-input", "demo_watcher");
@@ -1181,6 +1260,8 @@ test(
       { timeout: 10_000 },
     );
 
+    await app.press("id:tools-overflow-menu-btn");
+    await app.waitFor("id:schedules-tab-yaml", { timeout: 10_000 });
     await app.press("id:schedules-tab-yaml");
     await app.waitFor("id:schedules-yaml-editor", { timeout: 10_000 });
     await app.waitUntil(
@@ -1211,8 +1292,10 @@ test(
     await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
     await app.press("id:workflow-item-after_sale_qa");
 
-    await app.waitFor("id:wf-add-step-end", { timeout: 10_000 });
-    await app.press("id:wf-add-step-end");
+    await app.waitFor("id:wf-insert-at-6", { timeout: 10_000 });
+    await app.press("id:wf-insert-at-6");
+    await app.waitFor("id:wf-insert-pick-end", { timeout: 5_000 });
+    await app.press("id:wf-insert-pick-end");
 
     await app.waitFor("id:wf-end-template-input", { timeout: 10_000 });
     await app.clear("id:wf-end-template-input");
@@ -1221,7 +1304,7 @@ test(
     await app.waitUntil(
       () =>
         app.texts().some((t) => t === "valid" || t === "通过") &&
-        !app.shows("id:wf-diagnostics-banner"),
+        !app.shows("id:wf-problems-badge"),
       { timeout: 10_000 },
     );
   },
@@ -1355,8 +1438,8 @@ test(
     await app.press("id:nav-workflows");
     await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
     await app.press("id:workflow-item-after_sale_qa");
-    await app.waitFor("id:wf-view-editor", { timeout: 10_000 });
-    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+    await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
 
     await app.clear("id:wf-markdown-editor");
@@ -1446,8 +1529,8 @@ test(
     await app.press("id:nav-workflows");
     await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
     await app.press("id:workflow-item-after_sale_qa");
-    await app.waitFor("id:wf-view-editor", { timeout: 10_000 });
-    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+    await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
 
     const yamlWithBranchAndRetry = [
@@ -1476,7 +1559,8 @@ test(
     await app.type("id:wf-markdown-editor", yamlWithBranchAndRetry);
 
     await app.press("id:wf-view-visual");
-    await app.waitFor("id:wf-diag-set-terminal-btn", { timeout: 10_000 });
+    await app.waitFor("id:wf-problems-badge", { timeout: 10_000 });
+    expect(app.shows("id:wf-diagnostics-banner")).toBe(false);
 
     // 1. All-default step (`prep`) starts with Advanced collapsed
     await app.waitFor("id:wf-step-node-prep", { timeout: 10_000 });
@@ -1495,9 +1579,16 @@ test(
     await app.press("id:wf-step-advanced");
     await app.waitUntil(() => !app.shows("id:wf-step-retry-attempts-input"), { timeout: 10_000 });
 
-    // 3. Diagnostic quick fix sets terminal on `handle_a` and clears fallthrough banner
-    await app.press("id:wf-diag-set-terminal-btn");
-    await app.waitUntil(() => !app.shows("id:wf-diag-set-terminal-btn"), { timeout: 10_000 });
+    // 3. Re-locate `handle_a` via "N problems" popover and apply inline quick fix beside Next/Terminal
+    await app.press("id:wf-problems-badge");
+    await app.waitFor("id:wf-problem-item-handle_a", { timeout: 10_000 });
+    expect(app.shows("id:wf-view-in-source-btn")).toBe(false);
+    await app.press("id:wf-problem-item-handle_a");
+    await app.waitFor("id:wf-diag-step-next-fix-set_terminal", { timeout: 10_000 });
+    await app.press("id:wf-diag-step-next-fix-set_terminal");
+    await app.waitUntil(() => !app.shows("id:wf-diag-step-next-fix-set_terminal"), {
+      timeout: 10_000,
+    });
 
     // 4. Branch `"Then"` selector reads `End run` on `handle_a`, then switches to `Continue to done` and back to `End run`
     await app.press("id:wf-step-node-classify");
@@ -1507,7 +1598,7 @@ test(
     await app.press("id:wf-branch-then-0-opt-done");
 
     // Verify Markdown reflects `next: done` on `handle_a`
-    await app.press("id:wf-view-editor");
+    await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.waitUntil(
       () => (app.value("id:wf-markdown-editor") ?? "").includes("next: done"),
@@ -1523,14 +1614,14 @@ test(
     await app.waitFor("id:wf-branch-then-0-opt-__end__", { timeout: 10_000 });
     await app.press("id:wf-branch-then-0-opt-__end__");
 
-    await app.press("id:wf-view-editor");
+    await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.waitUntil(
       () => (app.value("id:wf-markdown-editor") ?? "").includes("terminal: true"),
       { timeout: 10_000 },
     );
 
-    // 5. Legacy `type: end` with `terminal: true` surfaces quick-fix button to strip disallowed field
+    // 5. Legacy `type: end` with `terminal: true` surfaces inline quick-fix button to strip disallowed field
     const yamlWithEndTerminal = [
       "---",
       "name: after_sale_qa",
@@ -1549,11 +1640,28 @@ test(
     await app.clear("id:wf-markdown-editor");
     await app.type("id:wf-markdown-editor", yamlWithEndTerminal);
     await app.press("id:wf-view-visual");
-    await app.waitFor("id:wf-diag-clean-fields-btn", { timeout: 10_000 });
-    await app.press("id:wf-diag-clean-fields-btn");
+    await app.waitFor("id:wf-problems-badge", { timeout: 10_000 });
+    await app.press("id:wf-problems-badge");
     await app.waitUntil(
       () =>
-        !app.shows("id:wf-diag-clean-fields-btn") &&
+        app.shows("id:wf-problem-item-finish") ||
+        app.shows("id:wf-problem-item-workflow"),
+      { timeout: 10_000 },
+    );
+    if (app.shows("id:wf-problem-item-finish")) {
+      await app.press("id:wf-problem-item-finish");
+      await app.waitFor("id:wf-diag-step-general-fix-remove_disallowed_fields", { timeout: 10_000 });
+      await app.press("id:wf-diag-step-general-fix-remove_disallowed_fields");
+    } else {
+      await app.press("id:wf-problem-item-workflow >> nth=0");
+      await app.waitFor("id:wf-diag-workflow-general-fix-remove_disallowed_fields", {
+        timeout: 10_000,
+      });
+      await app.press("id:wf-diag-workflow-general-fix-remove_disallowed_fields");
+    }
+    await app.waitUntil(
+      () =>
+        !app.shows("id:wf-problems-badge") &&
         app.texts().some((t) => t === "valid" || t === "通过"),
       { timeout: 10_000 },
     );
@@ -1581,6 +1689,9 @@ test(
       { timeout: 10_000 },
     );
 
+    await app.waitFor("id:wf-panel-mode-debug", { timeout: 10_000 });
+    await app.press("id:wf-panel-mode-debug");
+    await app.waitFor("id:studio-run-workflow-btn", { timeout: 10_000 });
     await app.press("id:studio-run-workflow-btn");
     await app.waitFor("id:approval-restart-notice", { timeout: 20_000 });
     await app.waitFor("id:side-approvals", { timeout: 10_000 });
@@ -1603,11 +1714,13 @@ test(
     await app.press("id:approve-btn");
     await app.waitUntil(() => !app.shows("id:approve-btn"), { timeout: 20_000 });
 
-    // 2. In Workflows visual builder, add a `type: input` step and verify form_schema Basic editor + disallowed modifier hiding
+    // 2. In Workflows visual builder, insert a `type: input` step via "+" picker and verify form_schema Basic editor
     await app.waitFor("id:wf-view-visual", { timeout: 10_000 });
     await app.press("id:wf-view-visual");
-    await app.waitFor("id:wf-add-step-input", { timeout: 10_000 });
-    await app.press("id:wf-add-step-input");
+    await app.waitFor("id:wf-insert-at-5", { timeout: 10_000 });
+    await app.press("id:wf-insert-at-5");
+    await app.waitFor("id:wf-insert-pick-input", { timeout: 5_000 });
+    await app.press("id:wf-insert-pick-input");
     await app.waitFor("id:wf-step-form-schema-input", { timeout: 10_000 });
     expect(app.shows("id:wf-step-input-prompt")).toBe(true);
   },
@@ -1630,10 +1743,10 @@ test(
     await app.press("id:nav-workflows");
     await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
     await app.press("id:new-workflow-btn");
-    await app.waitFor("id:new-wf-name-input", { timeout: 10_000 });
-    await app.type("id:new-wf-name-input", wfName);
-    await app.press("id:create-workflow-submit-btn");
-    await app.waitUntil(() => !app.shows("id:create-workflow-submit-btn"), { timeout: 10_000 });
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.type("id:wf-chooser-title-input", wfName);
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
 
     await app.waitFor("id:studio-run-workflow-btn", { timeout: 10_000 });
     await app.waitUntil(
@@ -1650,16 +1763,16 @@ test(
     );
     await app.press("id:wf-live-open-detail-btn");
 
-    // 2. Click "Save as test case" on finished run detail and open Tests tab
-    await app.waitFor("id:save-as-test-case-btn", { timeout: 10_000 });
-    await app.press("id:save-as-test-case-btn");
+    // 2. Click "Save as test" on finished run detail and open Tests tab
+    await app.waitFor("id:run-save-test-btn", { timeout: 10_000 });
+    await app.press("id:run-save-test-btn");
     await app.waitFor("id:saved-test-case-banner", { timeout: 10_000 });
     await app.waitFor("id:open-saved-test-btn", { timeout: 10_000 });
     await app.press("id:open-saved-test-btn");
 
-    // 3. Verify WorkflowsPage Tests tab opens with the exported test case
+    // 3. Verify WorkflowsPage top-level Tests tab opens with the exported test case
     await app.waitFor("id:wf-tests-panel", { timeout: 10_000 });
-    await app.waitFor("id:wf-pane-tab-tests", { timeout: 10_000 });
+    await app.waitFor("id:wf-top-tab-tests", { timeout: 10_000 });
     await app.waitUntil(
       () => app.texts().some((t) => t.includes("from run ")),
       { timeout: 10_000 },
@@ -1673,14 +1786,16 @@ test(
       { timeout: 15_000 },
     );
 
-    // 5. Manual "Run tests" button and switching back to Run pane work cleanly
+    // 5. Manual "Run tests" button and returning to Flow Debug pane work cleanly
     await app.waitFor("id:wf-run-tests-btn", { timeout: 10_000 });
     await app.press("id:wf-run-tests-btn");
     await app.waitUntil(
       () => app.texts().some((t) => t === "Passed" || t === "通过"),
       { timeout: 15_000 },
     );
-    await app.press("id:wf-pane-tab-run");
+    await app.press("id:wf-top-tab-flow");
+    await app.waitFor("id:wf-panel-mode-debug", { timeout: 10_000 });
+    await app.press("id:wf-panel-mode-debug");
     await app.waitFor("id:studio-run-workflow-btn", { timeout: 10_000 });
   },
   60_000,
@@ -1695,13 +1810,14 @@ test(
       height: 840,
     });
 
-    await app.waitFor("id:nav-tools", { timeout: 15_000 });
-    await app.press("id:nav-tools");
-    await app.waitFor("id:tools-tab-network", { timeout: 10_000 });
-    await app.press("id:tools-tab-network");
+    await app.waitFor("id:nav-settings", { timeout: 15_000 });
+    await app.press("id:nav-settings");
+    await app.waitFor("id:settings-tab-engine", { timeout: 10_000 });
+    await app.press("id:settings-tab-engine");
+    await app.waitFor("id:settings-engine-network-card", { timeout: 10_000 });
     await app.waitFor("id:sandbox-allowed-hosts-input", { timeout: 10_000 });
 
-    // 1. Save workspace-wide sandbox HTTP allowlist in Tools & Connections -> Network
+    // 1. Save workspace-wide sandbox HTTP allowlist in Settings -> Engine
     await app.clear("id:sandbox-allowed-hosts-input");
     await app.type("id:sandbox-allowed-hosts-input", "api.github.com\n*.weixin.qq.com");
     await app.press("id:save-sandbox-hosts-btn");
@@ -1713,7 +1829,11 @@ test(
     );
 
     // 2. Create a runtime: sandbox TS tool with env + narrowed allowed_hosts
+    await app.press("id:nav-tools");
+    await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
     await app.press("id:tools-tab-tools");
+    await app.waitFor("id:add-tool-source-btn", { timeout: 10_000 });
+    await app.press("id:add-tool-source-btn");
     await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
     await app.press("id:add-tool-btn");
     await app.waitFor("id:tool-type-ts", { timeout: 10_000 });
@@ -1758,18 +1878,22 @@ test(
     await app.waitFor("id:nav-tools", { timeout: 15_000 });
     await app.press("id:nav-tools");
 
-    // Filter Tools list to Local only so MCP tools are hidden there
+    // Filter Tools list to Custom only so MCP tools and MCP server cards are hidden
     await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
     await app.press("id:tools-tab-tools");
-    await app.waitFor("id:tools-filter-local", { timeout: 10_000 });
-    await app.press("id:tools-filter-local");
+    await app.waitFor("id:tools-filter-custom", { timeout: 10_000 });
+    await app.press("id:tools-filter-custom");
     await app.waitUntil(() => !app.shows("id:tool-row-crm.issue_refund"), { timeout: 10_000 });
 
-    // Switch to MCP tab, verify server row starts collapsed and expands all 4 tools
-    await app.press("id:tools-tab-mcp");
+    // Switch to From MCP source filter inside Tools and verify MCP server row expansion
+    await app.press("id:tools-filter-mcp");
     await app.waitFor("id:mcp-row-crm", { timeout: 10_000 });
     await app.waitUntil(
       () => app.texts().some((t) => t.includes("4 tools") || t.includes("4 个工具")),
+      { timeout: 10_000 },
+    );
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("Used in 2") || t.includes("2 个工作流使用")),
       { timeout: 10_000 },
     );
     expect(app.shows("id:mcp-tools-panel-crm")).toBe(false);
@@ -1782,15 +1906,14 @@ test(
     await app.waitFor("id:mcp-tool-item-crm.issue_refund", { timeout: 10_000 });
     await app.waitFor("id:mcp-tool-item-crm.restart_service", { timeout: 10_000 });
     expect(app.texts().some((t) => t.includes("Execute a full or partial refund"))).toBe(true);
+    expect(app.texts().some((t) => t === "In use" || t === "已使用")).toBe(true);
 
-    // Clicking Test jumps directly into the Tools tab tester and clears conflicting Local filter
+    // Clicking Test jumps directly into the tool tester inside Tools
     await app.press("id:mcp-inspect-tool-crm.issue_refund");
     await app.waitFor("id:tool-row-crm.issue_refund", { timeout: 10_000 });
     await app.waitFor("id:execute-tool-test-btn", { timeout: 10_000 });
 
-    // Switch back to MCP tab and click crm server row again to collapse its tools list
-    await app.press("id:tools-tab-mcp");
-    await app.waitFor("id:mcp-row-crm", { timeout: 10_000 });
+    // Collapse crm MCP server row again
     await app.press("id:mcp-row-crm");
     await app.waitUntil(() => !app.shows("id:mcp-tools-panel-crm"), { timeout: 10_000 });
   },
@@ -1870,8 +1993,8 @@ test(
     await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
     await app.press("id:workflow-item-after_sale_qa");
 
-    await app.waitFor("id:wf-view-editor", { timeout: 10_000 });
-    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+    await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
 
     const invalidWorkflow = [
@@ -1892,20 +2015,28 @@ test(
     await app.type("id:wf-markdown-editor", invalidWorkflow);
 
     await app.press("id:wf-view-visual");
-    await app.waitFor("id:wf-diagnostics-banner", { timeout: 10_000 });
-    await app.waitFor("id:wf-diag-locate-step-btn", { timeout: 10_000 });
+    await app.waitFor("id:wf-problems-badge", { timeout: 10_000 });
+    expect(app.shows("id:wf-diagnostics-banner")).toBe(false);
     await app.waitFor("id:wf-step-err-badge-bad_eval", { timeout: 10_000 });
+
+    // Open "N problems" popover: shows `#2 bad_eval` diagnostic without offering "View in source"
+    await app.press("id:wf-problems-badge");
+    await app.waitFor("id:wf-problem-item-bad_eval", { timeout: 10_000 });
+    expect(app.shows("id:wf-view-in-source-btn")).toBe(false);
     expect(
       app
         .texts()
-        .some((t) => (t.includes("#2") && t.includes("bad_eval")) && t.includes("UNKNOWN_STEP_MODEL")),
+        .some((t) => t.includes("#2") && t.includes("bad_eval")) &&
+        app.texts().some((t) => t.includes("unregistered_model_xyz")),
     ).toBe(true);
 
-    // Inspector is collapsed initially; pressing Locate opens step #2 (`bad_eval`) with inline diagnostic strip
+    // Pressing the problem item jumps Configure straight to step #2 (`bad_eval`) with inline field callout & quick fix
     expect(app.shows("id:wf-step-inspector")).toBe(false);
-    await app.press("id:wf-diag-locate-step-btn");
+    await app.press("id:wf-problem-item-bad_eval");
     await app.waitFor("id:wf-step-inspector", { timeout: 10_000 });
-    await app.waitFor("id:wf-step-diag-strip-bad_eval", { timeout: 10_000 });
+    expect(app.value("id:wf-step-id-input")).toBe("bad_eval");
+    await app.waitFor("id:wf-diag-step-model", { timeout: 10_000 });
+    await app.waitFor("id:wf-diag-step-model-fix-open_model_settings", { timeout: 10_000 });
   },
   45_000,
 );
@@ -2040,7 +2171,7 @@ test(
 );
 
 test(
-  "persists session filters, schedule/tool filters, and overview range across app reopen via preferences.yaml",
+  "persists session filters and overview range across app reopen via preferences.yaml",
   async () => {
     const app1 = await open("./App.tsx", {
       platform: "macos",
@@ -2060,7 +2191,7 @@ test(
     );
 
     await app1.press("id:sessions-hide-empty-switch");
-    await app1.press("id:sessions-source-schedule");
+    await app1.press("id:sessions-origin-schedule");
     await app1.waitUntil(
       () => app1.texts().some((t) => t === "No runs yet" || t === "暂无运行记录"),
       { timeout: 10_000 },
@@ -2069,23 +2200,6 @@ test(
     await app1.press("id:nav-overview");
     await app1.waitFor("id:overview-range-30d", { timeout: 10_000 });
     await app1.press("id:overview-range-30d");
-
-    await app1.press("id:nav-schedules");
-    await app1.waitFor("id:schedules-filter-workflows", { timeout: 10_000 });
-    await app1.press("id:schedules-filter-workflows");
-    await app1.waitUntil(
-      () =>
-        !app1.texts().some(
-          (t) => t.includes("App Lifecycle Services") || t.includes("随应用启停 · 常驻脚本"),
-        ),
-      { timeout: 10_000 },
-    );
-
-    await app1.press("id:nav-tools");
-    await app1.waitFor("id:tools-tab-tools", { timeout: 10_000 });
-    await app1.press("id:tools-tab-tools");
-    await app1.waitFor("id:tools-filter-mcp", { timeout: 10_000 });
-    await app1.press("id:tools-filter-mcp");
 
     await app1.wait(250);
     app1.dispose();
@@ -2109,16 +2223,6 @@ test(
     await app2.waitFor("id:sessions-new-run-btn", { timeout: 10_000 });
     await app2.waitUntil(
       () => app2.texts().some((t) => t === "No runs yet" || t === "暂无运行记录"),
-      { timeout: 10_000 },
-    );
-
-    await app2.press("id:nav-schedules");
-    await app2.waitFor("id:schedules-filter-workflows", { timeout: 10_000 });
-    await app2.waitUntil(
-      () =>
-        !app2.texts().some(
-          (t) => t.includes("App Lifecycle Services") || t.includes("随应用启停 · 常驻脚本"),
-        ),
       { timeout: 10_000 },
     );
 
@@ -2311,7 +2415,7 @@ test(
 );
 
 test(
-  "Tools & Connections 4-tab workbench, read-only Built-in group, and Generate editor types",
+  "Tools & Connections 3-tab workbench, source filters, read-only Built-in group, and Generate editor types",
   async () => {
     const app = await open("./App.tsx", {
       platform: "macos",
@@ -2327,15 +2431,32 @@ test(
     await app.press("id:nav-tools");
     await app.waitFor("id:tools-tab-connections", { timeout: 10_000 });
     expect(app.shows("id:tools-tab-tools")).toBe(true);
-    expect(app.shows("id:tools-tab-mcp")).toBe(true);
-    expect(app.shows("id:tools-tab-network")).toBe(true);
+    expect(app.shows("id:tools-tab-services")).toBe(true);
+    expect(app.shows("id:tools-tab-mcp")).toBe(false);
+    expect(app.shows("id:tools-tab-network")).toBe(false);
 
     await app.press("id:tools-tab-tools");
+    await app.waitFor("id:tools-filter-all", { timeout: 10_000 });
+    expect(app.shows("id:tools-filter-builtin")).toBe(true);
+    expect(app.shows("id:tools-filter-custom")).toBe(true);
+    expect(app.shows("id:tools-filter-connection")).toBe(true);
+    expect(app.shows("id:tools-filter-mcp")).toBe(true);
+    await app.waitFor("id:tool-row-query_order_db", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.startsWith("Used in ") || t.includes("个工作流使用"))).toBe(
+      true,
+    );
     await app.waitFor("id:tools-builtin-group", { timeout: 10_000 });
     await app.waitFor("id:tool-row-builtin.calc", { timeout: 10_000 });
     await app.waitFor("id:tool-row-builtin.now", { timeout: 10_000 });
     expect(app.shows("id:edit-tool-builtin.calc")).toBe(false);
     expect(app.shows("id:delete-tool-builtin.calc")).toBe(false);
+
+    await app.press("id:tools-filter-custom");
+    await app.waitUntil(() => !app.shows("id:tool-row-builtin.now"), { timeout: 10_000 });
+
+    await app.press("id:tools-filter-builtin");
+    await app.waitFor("id:tools-builtin-group", { timeout: 10_000 });
+    await app.waitFor("id:tool-row-builtin.calc", { timeout: 10_000 });
 
     // Execute built-in tool calc from the read-only group
     await app.press("id:tool-row-builtin.calc");
@@ -2386,6 +2507,8 @@ test(
 
     await app.waitFor("id:nav-tools", { timeout: 15_000 });
     await app.press("id:nav-tools");
+    await app.waitFor("id:tools-tab-connections", { timeout: 10_000 });
+    await app.press("id:tools-tab-connections");
     await app.waitFor("id:add-connection-btn", { timeout: 10_000 });
     await app.press("id:add-connection-btn");
     await app.waitFor("id:conn-editor-dialog", { timeout: 10_000 });
@@ -2433,6 +2556,8 @@ test(
 
     // 3. ToolEditorDialog supports type: sql and sandbox TS connections + ctx.log output
     await app.press("id:tools-tab-tools");
+    await app.waitFor("id:add-tool-source-btn", { timeout: 10_000 });
+    await app.press("id:add-tool-source-btn");
     await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
     await app.press("id:add-tool-btn");
     await app.waitFor("id:tool-type-sql", { timeout: 10_000 });
@@ -2445,6 +2570,8 @@ test(
     await app.waitFor("id:tool-row-sql_ping", { timeout: 10_000 });
 
     // Create sandbox TS tool binding local_sql via Checkbox and printing ctx.log
+    await app.press("id:add-tool-source-btn");
+    await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
     await app.press("id:add-tool-btn");
     await app.waitFor("id:tool-type-ts", { timeout: 10_000 });
     await app.press("id:tool-type-ts");
@@ -2496,11 +2623,14 @@ test(
     expect(app.shows("id:wf-tools-group-mcp")).toBe(true);
     expect(app.shows("id:wf-tools-group-workflows")).toBe(true);
 
-    // 2. Configure workspace timezone & week_start in SettingsPage -> Workspaces
+    // 2. Configure workspace timezone, week_start & default_token_budget in SettingsPage -> Workspaces
     await app.press("id:nav-settings");
     await app.waitFor("id:settings-tab-workspaces", { timeout: 10_000 });
     await app.press("id:settings-tab-workspaces");
     await app.waitFor("id:workspace-time-settings", { timeout: 10_000 });
+    await app.waitFor("id:workspace-budget-settings", { timeout: 10_000 });
+    expect(app.value("id:ws-budget-max-tokens-input")).toBe("2000000");
+    expect(app.value("id:ws-budget-max-run-tokens-input")).toBe("300000");
 
     await app.clear("id:ws-timezone-input");
     await app.type("id:ws-timezone-input", "Asia/Tokyo");
@@ -2516,12 +2646,22 @@ test(
       { timeout: 10_000 },
     );
 
+    // Update default token budget and persist via ws-budget-save-btn
+    await app.clear("id:ws-budget-max-run-tokens-input");
+    await app.type("id:ws-budget-max-run-tokens-input", "450000");
+    await app.press("id:ws-budget-save-btn");
+    await app.waitUntil(
+      () => app.value("id:ws-budget-max-run-tokens-input") === "450000",
+      { timeout: 10_000 },
+    );
+
     // Switch away and back to confirm persisted state
     await app.press("id:settings-tab-general");
     await app.waitFor("id:lang-zh", { timeout: 10_000 });
     await app.press("id:settings-tab-workspaces");
     await app.waitFor("id:ws-timezone-input", { timeout: 10_000 });
     expect(app.value("id:ws-timezone-input")).toBe("Asia/Tokyo");
+    expect(app.value("id:ws-budget-max-run-tokens-input")).toBe("450000");
   },
   45_000,
 );
@@ -2735,6 +2875,8 @@ test(
     await app.press("id:nav-tools");
     await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
     await app.press("id:tools-tab-tools");
+    await app.waitFor("id:add-tool-source-btn", { timeout: 10_000 });
+    await app.press("id:add-tool-source-btn");
     await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
     await app.press("id:add-tool-btn");
     await app.waitFor("id:tool-type-bash", { timeout: 10_000 });
@@ -2792,14 +2934,14 @@ test(
       app.texts().some((t) => t.includes("Ad-hoc SQL") || t.includes("临时 SQL")),
     ).toBe(true);
 
-    // 4. WorkflowSettingsCard Basic allowed_actors + Webhook actor + Subworkflow actor UI
+    // 4. Start node Basic allowed_actors + Webhook actor + Subworkflow actor UI
     await app.press("id:nav-workflows");
     await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
     await app.press("id:workflow-item-after_sale_qa");
     await app.waitFor("id:wf-view-visual", { timeout: 10_000 });
     await app.press("id:wf-view-visual");
-    await app.waitFor("id:wf-settings-toggle", { timeout: 10_000 });
-    await app.press("id:wf-settings-toggle");
+    await app.waitFor("id:wf-node-start", { timeout: 10_000 });
+    await app.press("id:wf-node-start");
     await app.waitFor("id:wf-allowed-actors-editor", { timeout: 10_000 });
     expect(app.shows("id:wf-allowed-actor-chip-all")).toBe(true);
     expect(app.shows("id:wf-allowed-actor-chip-system__")).toBe(true);
@@ -2810,16 +2952,15 @@ test(
     await app.type("id:wf-allowed-actors-input", "user:charlie");
     await app.press("id:wf-allowed-actors-add-btn");
 
-    if (!app.shows("id:wf-trigger-add-webhook")) {
-      await app.press("id:wf-settings-advanced");
-      await app.waitFor("id:wf-trigger-add-webhook", { timeout: 10_000 });
-    }
+    await app.waitFor("id:wf-trigger-add-webhook", { timeout: 10_000 });
     await app.press("id:wf-trigger-add-webhook");
     await app.waitFor("id:wf-trigger-actor-id-0", { timeout: 10_000 });
     await app.type("id:wf-trigger-actor-id-0", "webhook:zendesk");
     await app.type("id:wf-trigger-actor-dn-0", "Zendesk Bot");
 
-    await app.press("id:wf-add-step-workflow");
+    await app.press("id:wf-insert-at-6");
+    await app.waitFor("id:wf-insert-pick-workflow", { timeout: 5_000 });
+    await app.press("id:wf-insert-pick-workflow");
     await app.waitFor("id:wf-step-advanced", { timeout: 10_000 });
     if (!app.shows("id:step-subwf-actor-id")) {
       await app.press("id:wf-step-advanced");
@@ -2828,7 +2969,7 @@ test(
     await app.type("id:step-subwf-actor-id", "user:bob");
     await app.type("id:step-subwf-actor-display-name", "Bob");
 
-    await app.press("id:wf-view-editor");
+    await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     const draftAfterBuilder = app.value("id:wf-markdown-editor");
     expect(draftAfterBuilder).toContain("allowed_actors:");
@@ -2841,13 +2982,13 @@ test(
     await app.press("id:nav-workflows");
     await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
     await app.press("id:new-workflow-btn");
-    await app.waitFor("id:new-wf-name-input", { timeout: 10_000 });
-    await app.type("id:new-wf-name-input", "sql_preview_qa");
-    await app.press("id:create-workflow-submit-btn");
-    await app.waitUntil(() => !app.shows("id:new-workflow-dialog"), { timeout: 10_000 });
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.type("id:wf-chooser-title-input", "sql_preview_qa");
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
 
-    await app.waitFor("id:wf-view-editor", { timeout: 10_000 });
-    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+    await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.clear("id:wf-markdown-editor");
     await app.type(
@@ -2908,6 +3049,7 @@ test(
   },
   90_000,
 );
+
 
 test("Phase 7B: serializer citations round-trip, embedding model filtering, knowledge config, citation resolver, and Data Q&A wizard", () => {
   // 1. Model kind filtering
@@ -3154,6 +3296,8 @@ test(
     await app.press("id:nav-tools");
     await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
     await app.press("id:tools-tab-tools");
+    await app.waitFor("id:add-tool-source-btn", { timeout: 10_000 });
+    await app.press("id:add-tool-source-btn");
     await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
     await app.press("id:add-tool-btn");
     await app.waitFor("id:tool-type-bash", { timeout: 10_000 });
@@ -3228,23 +3372,26 @@ test(
     await app.press("id:nav-workflows");
     await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
     await app.press("id:new-workflow-btn");
-    await app.waitFor("id:new-wf-name-input", { timeout: 10_000 });
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
 
-    // Workflow model selector excludes embedding model
-    await app.press("id:new-wf-model-select");
-    await app.waitUntil(() => app.texts().some((t) => t.includes("mock-smart")), { timeout: 5_000 });
-    expect(app.texts().some((t) => t.includes("embed-mock"))).toBe(false);
-    await app.keyboard.press("escape");
+    // Workflow model selector (when no workspace default is set) & step inspector exclude embedding model
+    if (app.shows("id:wf-chooser-model-select")) {
+      await app.press("id:wf-chooser-model-select");
+      await app.waitUntil(() => app.texts().some((t) => t.includes("mock-smart")), { timeout: 5_000 });
+      expect(app.texts().some((t) => t.includes("embed-mock"))).toBe(false);
+      await app.keyboard.press("escape");
+    }
 
-    await app.type("id:new-wf-name-input", "wizard_kb_qa");
-    await app.press("id:wf-template-data_qa_assistant");
+    await app.press("id:wf-goal-data");
+    await app.waitFor("id:wf-goal-data-qa", { timeout: 10_000 });
     await app.waitFor("id:data-qa-wizard-section", { timeout: 10_000 });
     await app.waitFor("id:wizard-kb-conn-docs_kb", { timeout: 10_000 });
-    await app.press("id:create-workflow-submit-btn");
-    await app.waitUntil(() => !app.shows("id:new-workflow-dialog"), { timeout: 10_000 });
+    await app.type("id:wf-chooser-title-input", "wizard_kb_qa");
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
 
-    await app.waitFor("id:wf-view-editor", { timeout: 10_000 });
-    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+    await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.waitUntil(
       () => app.texts().some((t) => t === "valid" || t === "通过"),
@@ -3256,8 +3403,10 @@ test(
     expect(wizardMd).toContain("allowed_actors:");
     expect(wizardMd).toContain("meta.empty");
 
-    // Inspect answer step -> LlmStepSection Advanced shows citations selector + excludes embed-mock
+    // Switch to Visual Configure -> inspect answer step -> LlmStepSection Advanced shows citations selector + excludes embed-mock
     await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-panel-mode-configure", { timeout: 10_000 });
+    await app.press("id:wf-panel-mode-configure");
     await app.waitFor("id:wf-step-node-answer", { timeout: 10_000 });
     await app.press("id:wf-step-node-answer");
     await app.waitFor("id:wf-step-advanced", { timeout: 10_000 });
@@ -3275,6 +3424,7 @@ test(
   },
   90_000,
 );
+
 
 test(
   "Phase 7B: RunExecutionView renders interactive [S1]/[S2] Citation Popover chips and invalid [S99] red state",
@@ -3447,20 +3597,22 @@ test(
     const builderWfName = `p8_builder_${suffix}`;
     const chatWfName = `p8_chat_${suffix}`;
 
-    // 1. Verify non-conversation workflow hides "Chat" tab and builder edits serialize conversation fields
+    // 1. Verify non-conversation workflow shows disabled empty state in Debug › Chat, and builder edits serialize conversation fields
     await app.waitFor("id:nav-workflows", { timeout: 15_000 });
     await app.press("id:nav-workflows");
     await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
     await app.press("id:new-workflow-btn");
-    await app.waitFor("id:new-wf-name-input", { timeout: 10_000 });
-    await app.type("id:new-wf-name-input", builderWfName);
-    await app.press("id:create-workflow-submit-btn");
-    await app.waitUntil(() => !app.shows("id:create-workflow-submit-btn"), { timeout: 10_000 });
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.type("id:wf-chooser-title-input", builderWfName);
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
 
-    await app.waitFor("id:wf-test-runner-pane", { timeout: 10_000 });
-    expect(app.shows("id:wf-pane-tab-chat")).toBe(false);
+    await app.waitFor("id:wf-debug-mode-chat", { timeout: 10_000 });
+    await app.press("id:wf-debug-mode-chat");
+    await app.waitFor("id:wf-debug-enable-conversation-btn", { timeout: 10_000 });
+    expect(app.shows("id:wf-chat-turns-list")).toBe(false);
 
-    await app.press("id:wf-settings-toggle");
+    await app.press("id:wf-debug-enable-conversation-btn");
     await app.waitFor("id:wf-settings-advanced", { timeout: 10_000 });
     if (!app.shows("id:wf-setting-conversation-enabled")) {
       await app.press("id:wf-settings-advanced");
@@ -3471,12 +3623,15 @@ test(
     await app.clear("id:wf-setting-conversation-ttl");
     await app.type("id:wf-setting-conversation-ttl", "6h");
 
+    await app.press("id:wf-node-start");
     await app.waitFor("id:wf-trigger-add-webhook", { timeout: 10_000 });
     await app.press("id:wf-trigger-add-webhook");
     await app.waitFor("id:wf-trigger-conversation-key-0", { timeout: 10_000 });
     await app.type("id:wf-trigger-conversation-key-0", "hook:{{body.user_id}}");
 
-    await app.press("id:wf-add-step-workflow");
+    await app.press("id:wf-insert-at-1");
+    await app.waitFor("id:wf-insert-pick-workflow", { timeout: 5_000 });
+    await app.press("id:wf-insert-pick-workflow");
     await app.waitFor("id:wf-step-advanced", { timeout: 10_000 });
     if (!app.shows("id:step-subwf-conversation-key")) {
       await app.press("id:wf-step-advanced");
@@ -3484,7 +3639,7 @@ test(
     }
     await app.type("id:step-subwf-conversation-key", "{{item.chat_id}}:{{item.sender}}");
 
-    await app.press("id:wf-view-editor");
+    await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     const serialized = app.value("id:wf-markdown-editor");
     expect(serialized).toContain("conversation:");
@@ -3497,15 +3652,15 @@ test(
     await app.press("id:nav-workflows");
     await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
     await app.press("id:new-workflow-btn");
-    await app.waitFor("id:new-wf-name-input", { timeout: 10_000 });
-    await app.type("id:new-wf-name-input", chatWfName);
-    await app.press("id:create-workflow-submit-btn");
-    await app.waitUntil(() => !app.shows("id:create-workflow-submit-btn"), { timeout: 10_000 });
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.type("id:wf-chooser-title-input", chatWfName);
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
 
     await app.waitFor("id:wf-view-visual", { timeout: 10_000 });
     await app.press("id:wf-view-visual");
-    await app.waitFor("id:wf-settings-toggle", { timeout: 10_000 });
-    await app.press("id:wf-settings-toggle");
+    await app.waitFor("id:wf-panel-mode-configure", { timeout: 10_000 });
+    await app.press("id:wf-panel-mode-configure");
     await app.waitFor("id:wf-settings-advanced", { timeout: 10_000 });
     if (!app.shows("id:wf-setting-conversation-enabled")) {
       await app.press("id:wf-settings-advanced");
@@ -3514,10 +3669,15 @@ test(
     await app.press("id:wf-setting-conversation-enabled");
     await app.waitFor("id:save-workflow-btn", { timeout: 10_000 });
     await app.press("id:save-workflow-btn");
+    await app.waitUntil(
+      () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+      { timeout: 10_000 },
+    );
 
-    // 3. "Chat" tab appears after workflow declares `conversation:`
-    await app.waitFor("id:wf-pane-tab-chat", { timeout: 15_000 });
-    await app.press("id:wf-pane-tab-chat");
+    // 3. Switch to Debug › Chat after workflow declares `conversation:`
+    await app.press("id:wf-panel-mode-debug");
+    await app.waitFor("id:wf-debug-mode-chat", { timeout: 10_000 });
+    await app.press("id:wf-debug-mode-chat");
     await app.waitFor("id:wf-chat-turns-list", { timeout: 10_000 });
     await app.waitFor("id:wf-chat-empty", { timeout: 10_000 });
 
@@ -3547,16 +3707,26 @@ test(
       { timeout: 15_000 },
     );
 
-    // Wait for Turn 1 & Turn 2 completion + verify disabled Add to Eval Suite and Save as test case
+    // Wait for Turn 1 & Turn 2 completion + Save as test case -> auto-navigates to top-level Tests tab
     await app.waitFor("id:wf-chat-save-test-0", { timeout: 15_000 });
+    await app.waitUntil(
+      () =>
+        !app.texts().some(
+          (t) => t === "Running" || t === "运行中" || t === "Queued" || t === "排队中",
+        ),
+      { timeout: 15_000 },
+    );
     expect(app.shows("id:wf-chat-add-eval-0")).toBe(true);
     await app.press("id:wf-chat-save-test-0");
+    await app.waitFor("id:wf-tests-panel", { timeout: 10_000 });
+    await app.waitFor("id:wf-tests-highlighted-banner", { timeout: 10_000 });
     await app.waitUntil(
-      () => app.texts().some((t) => t.includes("Saved as test case") || t.includes("已保存为测试用例")),
+      () => app.texts().some((t) => t.includes("from run ")),
       { timeout: 10_000 },
     );
 
-    // 4. Open Turn 2 trace in SessionsPage -> verify conversation_key badge + Accordion prior turn linking to Turn 1
+    // Return to Flow Debug Chat and open Turn 2 trace in SessionsPage
+    await app.press("id:wf-top-tab-flow");
     await app.waitFor("id:wf-chat-open-run-1", { timeout: 10_000 });
     await app.press("id:wf-chat-open-run-1");
     await app.waitFor("id:session-run-actor-badge", { timeout: 10_000 });
@@ -3571,12 +3741,14 @@ test(
       { timeout: 10_000 },
     );
 
-    // 5. Return to Workflows Chat mode and test "New conversation" reset
+    // 5. Return to Workflows Debug Chat mode and test "New conversation" reset
     await app.press("id:nav-workflows");
     await app.waitFor(`id:workflow-item-${chatWfName}`, { timeout: 10_000 });
     await app.press(`id:workflow-item-${chatWfName}`);
-    await app.waitFor("id:wf-pane-tab-chat", { timeout: 10_000 });
-    await app.press("id:wf-pane-tab-chat");
+    await app.waitFor("id:wf-panel-mode-debug", { timeout: 10_000 });
+    await app.press("id:wf-panel-mode-debug");
+    await app.waitFor("id:wf-debug-mode-chat", { timeout: 10_000 });
+    await app.press("id:wf-debug-mode-chat");
     await app.waitFor("id:wf-chat-new-conversation", { timeout: 10_000 });
     await app.press("id:wf-chat-new-conversation");
     await app.waitFor("id:wf-chat-empty", { timeout: 10_000 });
@@ -3590,6 +3762,7 @@ test(
   },
   90_000,
 );
+
 
 test("Phase 9B unit: eval case merger, diff badges, assertion labels, KB gap doc defaults, and eval run origin", () => {
   expect(evalDiffBadgeSpec("regression").variant).toBe("danger");
@@ -3745,13 +3918,13 @@ test(
     await app.press("id:nav-workflows");
     await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
     await app.press("id:new-workflow-btn");
-    await app.waitFor("id:new-wf-name-input", { timeout: 10_000 });
-    await app.type("id:new-wf-name-input", wfName);
-    await app.press("id:create-workflow-submit-btn");
-    await app.waitUntil(() => !app.shows("id:create-workflow-submit-btn"), { timeout: 10_000 });
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.type("id:wf-chooser-title-input", wfName);
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
 
-    await app.waitFor("id:wf-view-editor", { timeout: 10_000 });
-    await app.press("id:wf-view-editor");
+    await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+    await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.clear("id:wf-markdown-editor");
     await app.type(
@@ -3774,9 +3947,9 @@ test(
       { timeout: 10_000 },
     );
 
-    // Send a multi-turn chat message and click enabled "Add to Eval Suite"
-    await app.waitFor("id:wf-pane-tab-chat", { timeout: 15_000 });
-    await app.press("id:wf-pane-tab-chat");
+    // Send a multi-turn chat message and click enabled "Add to Eval Suite" (auto-navigates to Evals tab)
+    await app.waitFor("id:wf-debug-mode-chat", { timeout: 15_000 });
+    await app.press("id:wf-debug-mode-chat");
     await app.waitFor("id:wf-chat-input", { timeout: 10_000 });
     await app.type("id:wf-chat-input", "When does VIP refund arrive?");
     await app.press("id:wf-chat-send-btn");
@@ -3787,10 +3960,15 @@ test(
       { timeout: 15_000 },
     );
     await app.press("id:wf-chat-add-eval-0");
-    await app.waitFor("id:wf-chat-open-evals-0", { timeout: 15_000 });
+    await app.waitUntil(
+      () => app.shows("id:wf-evals-panel") || app.shows("id:wf-chat-open-evals-0"),
+      { timeout: 15_000 },
+    );
+    if (!app.shows("id:wf-evals-panel") && app.shows("id:wf-chat-open-evals-0")) {
+      await app.press("id:wf-chat-open-evals-0");
+    }
 
-    // 3. Switch to "Evals" tab -> run Run 1 (pass, New) -> break workflow citations -> run Run 2 (fail, Regression!)
-    await app.press("id:wf-chat-open-evals-0");
+    // 3. Inside top-level "Evals" tab -> run Run 1 (pass, New) -> break workflow citations in Source -> run Run 2 (fail, Regression!)
     await app.waitFor("id:wf-evals-panel", { timeout: 10_000 });
     await app.waitFor("id:wf-run-evals-btn", { timeout: 10_000 });
     await app.press("id:wf-run-evals-btn");
@@ -3798,7 +3976,11 @@ test(
     expect(app.texts().some((t) => t.includes("100%"))).toBe(true);
     expect(app.texts().some((t) => t === "New" || t === "新增")).toBe(true);
 
-    // Update workflow to require citations without searching so Run 2 fails -> real backend Regression badge
+    // Switch back to Flow Source tab to update workflow to require citations without searching so Run 2 fails -> Regression badge
+    await app.press("id:wf-top-tab-flow");
+    await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.clear("id:wf-markdown-editor");
     await app.type(
       "id:wf-markdown-editor",
@@ -3821,17 +4003,29 @@ test(
       () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
       { timeout: 10_000 },
     );
+    await app.press("id:wf-top-tab-evals");
+    await app.waitFor("id:wf-run-evals-btn", { timeout: 10_000 });
     await app.press("id:wf-run-evals-btn");
     await app.waitUntil(
       () => app.texts().some((t) => t.includes("0%")) && app.texts().some((t) => t === "Regression" || t === "回归"),
       { timeout: 25_000 },
     );
 
-    // 4. Open run detail via Runs -> submit 👎 Run Feedback -> verify list + Sidebar Needs attention unresolved count
-    await app.press("id:wf-pane-tab-chat");
-    await app.waitFor("id:wf-chat-open-run-0", { timeout: 10_000 });
-    await app.press("id:wf-chat-open-run-0");
-    await app.waitFor("id:run-feedback-down-btn", { timeout: 10_000 });
+    // 4. Confirm debug/eval runs stay isolated from Knowledge Gaps, then trigger a normal manual run and submit 👎 Feedback
+    await app.press("id:nav-overview");
+    await app.waitFor("id:overview-knowledge-gaps-section", { timeout: 10_000 });
+    expect(app.shows("id:overview-gap-card-0")).toBe(false);
+    expect(app.shows("id:nav-overview-feedback-badge")).toBe(false);
+
+    // Run wfName as a normal manual run via NewRunDialog (confirming Session Group ID is retired)
+    await app.press("id:sidebar-new-run-btn");
+    await app.waitFor("id:new-run-workflow-select", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("Session Group ID"))).toBe(false);
+    await app.press("id:new-run-workflow-select");
+    await app.waitFor(`text:${wfName} — Trigger citation_missing regression on second eval run`, { timeout: 5_000 });
+    await app.press(`text:${wfName} — Trigger citation_missing regression on second eval run`);
+    await app.press("id:modal-start-run-btn");
+    await app.waitFor("id:run-feedback-down-btn", { timeout: 15_000 });
     await app.press("id:run-feedback-down-btn");
     await app.waitFor("id:run-feedback-correction-input", { timeout: 10_000 });
     await app.type("id:run-feedback-correction-input", "VIP refunds settle within 1-3 business days.");
@@ -3842,15 +4036,14 @@ test(
       { timeout: 10_000 },
     );
 
-    // Sidebar Needs attention shows unresolved feedback item -> clicking jumps to Overview Knowledge Gaps
-    await app.waitFor("id:side-approvals", { timeout: 10_000 });
-    await app.waitFor("id:side-unresolved-feedback", { timeout: 10_000 });
-    await app.press("id:side-unresolved-feedback");
+    // Sidebar Overview badge shows unresolved negative feedback count -> clicking Overview opens Knowledge Gaps
+    await app.waitFor("id:nav-overview-feedback-badge", { timeout: 10_000 });
+    await app.press("id:nav-overview");
 
     // 5. Overview "Feedback & knowledge gaps" + Add to Eval Suite + KB Write Modal + verification of resolved feedback
     await app.waitFor("id:overview-knowledge-gaps-section", { timeout: 10_000 });
     await app.waitFor("id:overview-gap-card-0", { timeout: 10_000 });
-    expect(app.texts().some((t) => t.includes("When does VIP refund arrive?"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("When will my refund arrive?"))).toBe(true);
     await app.press("id:overview-gap-add-eval-0");
     await app.waitUntil(
       () => app.texts().some((t) => t.includes("eval suite") || t.includes("评测集")),
@@ -3863,33 +4056,1457 @@ test(
     await app.press("id:gap-write-confirm-btn");
     await app.waitUntil(() => !app.shows("id:overview-gap-write-modal"), { timeout: 15_000 });
     await app.waitUntil(
-      () => !app.shows("id:side-unresolved-feedback"),
+      () => !app.shows("id:nav-overview-feedback-badge"),
       { timeout: 15_000 },
     );
 
-    // 6. Verify Dismiss workflow on a fresh second negative feedback item
-    await app.press("id:nav-sessions");
-    await app.waitUntil(
-      () => app.texts().some((t) => t === wfName),
-      { timeout: 10_000 },
-    );
-    await app.press(`text:${wfName}`);
-    await app.waitFor("id:run-feedback-down-btn", { timeout: 10_000 });
+    // 6. Verify Dismiss workflow on a fresh second negative feedback item (wfName remains selected in NewRunDialog)
+    await app.press("id:sidebar-new-run-btn");
+    await app.waitFor("id:modal-start-run-btn", { timeout: 10_000 });
+    await app.press("id:modal-start-run-btn");
+    await app.waitFor("id:run-feedback-down-btn", { timeout: 15_000 });
     await app.press("id:run-feedback-down-btn");
     await app.waitFor("id:run-feedback-correction-input", { timeout: 10_000 });
     await app.type("id:run-feedback-correction-input", "Duplicate SLA feedback to dismiss");
     await app.press("id:run-feedback-submit-btn");
-    await app.waitFor("id:side-unresolved-feedback", { timeout: 15_000 });
-    await app.press("id:side-unresolved-feedback");
+    await app.waitFor("id:nav-overview-feedback-badge", { timeout: 15_000 });
+    await app.press("id:nav-overview");
     await app.waitFor("id:overview-gap-dismiss-0", { timeout: 10_000 });
     await app.press("id:overview-gap-dismiss-0");
     await app.waitUntil(
-      () => !app.shows("id:overview-gap-dismiss-0") && !app.shows("id:side-unresolved-feedback"),
+      () => !app.shows("id:overview-gap-dismiss-0") && !app.shows("id:nav-overview-feedback-badge"),
       { timeout: 15_000 },
     );
   },
   90_000,
 );
+
+test("reconcileSchemaFormValues updates unedited schema defaults and preserves user edits", () => {
+  const prevFields: InferredInputField[] = [
+    {
+      name: "start",
+      title: "Start",
+      field_type: "string",
+      required: false,
+      default_value: "2026-12-05T00:00:00Z",
+      enum_values: [],
+    },
+    {
+      name: "title",
+      title: "Title",
+      field_type: "string",
+      required: false,
+      default_value: "Old Title",
+      enum_values: [],
+    },
+    {
+      name: "legacy_unedited",
+      title: "Legacy",
+      field_type: "string",
+      required: false,
+      default_value: "drop-me",
+      enum_values: [],
+    },
+    {
+      name: "legacy_edited",
+      title: "Legacy Edited",
+      field_type: "string",
+      required: false,
+      default_value: "orig",
+      enum_values: [],
+    },
+  ];
+  const prevDefaults = initSchemaFormValues(prevFields);
+  const current = {
+    ...prevDefaults,
+    title: "Custom User Title",
+    legacy_edited: "user kept this",
+  };
+
+  const nextFields: InferredInputField[] = [
+    {
+      name: "start",
+      title: "Start",
+      field_type: "string",
+      required: false,
+      default_value: "2026-12-01T00:00:00Z",
+      enum_values: [],
+    },
+    {
+      name: "title",
+      title: "Title",
+      field_type: "string",
+      required: false,
+      default_value: "New Title",
+      enum_values: [],
+    },
+    {
+      name: "added_flag",
+      title: "Added Flag",
+      field_type: "boolean",
+      required: false,
+      default_value: true,
+      enum_values: [],
+    },
+  ];
+  const nextDefaults = initSchemaFormValues(nextFields);
+  const { values, changed } = reconcileSchemaFormValues(
+    current,
+    prevDefaults,
+    nextDefaults,
+    nextFields,
+  );
+
+  expect(changed).toBe(true);
+  expect(values.start).toBe("2026-12-01T00:00:00Z");
+  expect(values.title).toBe("Custom User Title");
+  expect(values.added_flag).toBe("true");
+  expect("legacy_unedited" in values).toBe(false);
+  expect(values.legacy_edited).toBe("user kept this");
+
+  const second = reconcileSchemaFormValues(values, nextDefaults, nextDefaults, nextFields);
+  expect(second.changed).toBe(false);
+});
+
+test("serializeWorkflowMarkdown preserves explicit token_budget disabled opt-out", () => {
+  const doc = parsedToEditableDoc(
+    {
+      name: "opt_out_wf",
+      description: "",
+      model: "mock-smart",
+      max_tool_steps: 4,
+      max_workflow_steps: 10,
+      token_budget: {
+        enabled: false,
+        window: "1h",
+        max_tokens: null,
+        max_run_tokens: null,
+      },
+      steps: [{ id: "ask", type: "llm", terminal: true }],
+    },
+    "## ask\nHi\n",
+  );
+  const md = serializeWorkflowMarkdown(doc);
+  expect(md).toContain("token_budget:\n  enabled: false");
+});
+
+test("Phase 10 P2 unit: workflow/step title round-trip, type-prefixed IDs, atomic id rename, slug derivation, and canonical vocabulary", () => {
+  // 1. Optional Chinese title round-trip on workflow & steps
+  const parsedWithTitles: ParsedWorkflow = {
+    name: "refund_qa",
+    title: "售后退款答疑",
+    description: "Handle after-sale refund inquiries",
+    model: "mock-smart",
+    max_tool_steps: 4,
+    max_workflow_steps: 20,
+    steps: [
+      { id: "lookup_order", title: "查询订单状态", type: "tool", tool: "orders.query" },
+      {
+        id: "check_policy",
+        title: "判断是否符合退款条件",
+        type: "branch",
+        on: "{{steps.lookup_order.output.eligible}}",
+        cases: { true: "draft_reply", default: "escalate" },
+      },
+      {
+        id: "draft_reply",
+        title: "起草回复",
+        type: "llm",
+        next: "finish",
+        args: { order: "{{steps.lookup_order.output.id}}" },
+      },
+      { id: "escalate", title: "人工兜底", type: "end" },
+      { id: "finish", type: "end" },
+    ],
+    prompts: {
+      draft_reply: { step_id: "draft_reply", line: 12, template: "Order: {{steps.lookup_order.output}}" },
+      escalate: { step_id: "escalate", line: 16, template: "Escalate {{context.lookup_order.summary}}" },
+      finish: { step_id: "finish", line: 19, template: "Done" },
+    },
+  };
+  const doc = parsedToEditableDoc(parsedWithTitles);
+  expect(doc.title).toBe("售后退款答疑");
+  expect(doc.steps[0]?.title).toBe("查询订单状态");
+  expect(doc.steps[1]?.title).toBe("判断是否符合退款条件");
+
+  const md = serializeWorkflowMarkdown(doc);
+  expect(md).toContain("title: 售后退款答疑");
+  expect(md).toContain("title: 查询订单状态");
+  expect(md).toContain("title: 判断是否符合退款条件");
+
+  // 2. Type-prefixed ID generation & validation
+  expect(generateStepId("llm", [])).toBe("llm_1");
+  expect(generateStepId("llm", ["llm_1"])).toBe("llm_2");
+  expect(generateStepId("tool", [])).toBe("tool_1");
+  expect(generateStepId("workflow", [])).toBe("workflow_1");
+  expect(generateStepId("branch", [])).toBe("branch_1");
+  expect(generateStepId("input", [])).toBe("input_1");
+  expect(generateStepId("end", [])).toBe("end_1");
+  expect(validateStepId("", ["a"])).not.toBeNull();
+  expect(validateStepId("prev", ["a"])).not.toBeNull();
+  expect(validateStepId("__end__", ["a"])).not.toBeNull();
+  expect(validateStepId("a", ["a", "b"], "b")).not.toBeNull();
+  expect(validateStepId("valid_id_2", ["a", "b"], "a")).toBeNull();
+
+  // 3. Slug derivation (ASCII + Chinese fallback + collision suffix)
+  expect(deriveWorkflowSlug("Refund Policy Q&A", [])).toBe("refund_policy_q_a");
+  expect(deriveWorkflowSlug("Refund Policy Q&A", ["refund_policy_q_a"])).toBe("refund_policy_q_a_2");
+  expect(deriveWorkflowSlug("售后退款答疑", [])).toBe("workflow_1");
+  expect(deriveWorkflowSlug("异常排查", ["workflow_1"])).toBe("workflow_2");
+
+  // 4. Atomic ID rename across prompts, {{steps.x...}}, {{context.x...}}, {{loop.visits.x}}, next, cases, on_error, on_limit
+  const renameDoc = parsedToEditableDoc({
+    name: "rename_test",
+    description: "",
+    model: "mock-smart",
+    max_tool_steps: 4,
+    max_workflow_steps: 20,
+    steps: [
+      {
+        id: "old_step",
+        title: "初始排查",
+        type: "llm",
+        max_visits: 3,
+        on_limit: "fallback_end",
+        on_error: "old_step",
+        set_state: { last: "{{steps.old_step.output}}" },
+      },
+      {
+        id: "route",
+        type: "branch",
+        on: "{{steps.old_step.output.ok}}",
+        cases: { retry: "old_step", default: "summarize" },
+      },
+      {
+        id: "summarize",
+        type: "tool",
+        tool: "orders.query",
+        args: {
+          body: "{{steps.old_step.output}} / {{context.old_step}} / {{loop.visits.old_step}}",
+        },
+        next: "old_step",
+      },
+      { id: "fallback_end", type: "end" },
+    ],
+    prompts: {
+      old_step: { step_id: "old_step", line: 10, template: "Check {{steps.old_step.output}}" },
+      fallback_end: { step_id: "fallback_end", line: 14, template: "From {{context.old_step.msg}}" },
+    },
+  });
+  const renamed = renameStepIdAndReferences(renameDoc, "old_step", "diagnose_issue");
+  expect(renamed.steps[0]?.id).toBe("diagnose_issue");
+  expect(renamed.steps[0]?.title).toBe("初始排查");
+  expect(renamed.steps[0]?.on_error).toBe("diagnose_issue");
+  expect(renamed.steps[0]?.set_state?.last).toBe("{{steps.diagnose_issue.output}}");
+  expect(renamed.steps[1]?.on).toBe("{{steps.diagnose_issue.output.ok}}");
+  expect(renamed.steps[1]?.cases?.retry).toBe("diagnose_issue");
+  expect(renamed.steps[2]?.next).toBe("diagnose_issue");
+  expect(renamed.steps[2]?.args?.body).toBe(
+    "{{steps.diagnose_issue.output}} / {{context.diagnose_issue}} / {{loop.visits.diagnose_issue}}",
+  );
+  expect(renamed.prompts.old_step).toBeUndefined();
+  expect(renamed.prompts.diagnose_issue).toBe("Check {{steps.diagnose_issue.output}}");
+  expect(renamed.prompts.fallback_end).toBe("From {{context.diagnose_issue.msg}}");
+
+  // 5. Canonical bilingual step type & RunOrigin labels with zero rejected terms
+  const prevLang = getLangPref();
+  try {
+    setLangPref("en");
+    expect(stepTypeLabel("llm")).toBe("LLM Step");
+    expect(stepTypeLabel("tool")).toBe("Tool Step");
+    expect(stepTypeLabel("workflow")).toBe("Workflow Step");
+    expect(stepTypeLabel("input")).toBe("Human Input Step");
+    expect(stepTypeLabel("branch")).toBe("Branch");
+    expect(stepTypeLabel("end")).toBe("End");
+    expect(localizeOriginKind("manual")).toBe("Manual");
+    expect(localizeOriginKind("debug")).toBe("Debug");
+    expect(localizeOriginKind("schedule")).toBe("Schedule");
+    expect(localizeOriginKind("webhook")).toBe("Webhook");
+    expect(localizeOriginKind("file_watch")).toBe("File watch");
+    expect(localizeOriginKind("api")).toBe("API/CLI");
+    expect(localizeOriginKind("workflow_call")).toBe("Workflow call");
+    expect(localizeOriginKind("eval")).toBe("Eval");
+
+    setLangPref("zh");
+    expect(stepTypeLabel("llm")).toBe("AI 处理");
+    expect(stepTypeLabel("tool")).toBe("调用工具");
+    expect(stepTypeLabel("workflow")).toBe("调用工作流");
+    expect(stepTypeLabel("input")).toBe("人工输入");
+    expect(stepTypeLabel("branch")).toBe("条件分支");
+    expect(stepTypeLabel("end")).toBe("结束运行");
+    expect(localizeOriginKind("manual")).toBe("手动");
+    expect(localizeOriginKind("debug")).toBe("调试");
+    expect(localizeOriginKind("schedule")).toBe("定时");
+    expect(localizeOriginKind("webhook")).toBe("Webhook");
+    expect(localizeOriginKind("file_watch")).toBe("文件监听");
+    expect(localizeOriginKind("api")).toBe("API/CLI");
+    expect(localizeOriginKind("workflow_call")).toBe("上游调用");
+    expect(localizeOriginKind("eval")).toBe("评测");
+  } finally {
+    setLangPref(prevLang);
+  }
+});
+
+test(
+  "Phase 10 Wave 1: 4-item nav, CommandPalette routing, Workflows Auto-run & titles, Tools 3 tabs, crashed service alert, Overview ordering, and retired Session IDs",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 860,
+    });
+
+    // 1. Slim 4-item navigation & no Schedules section / removed sidebar lists
+    await app.waitFor("id:nav-overview", { timeout: 15_000 });
+    expect(app.shows("id:nav-sessions")).toBe(true);
+    expect(app.shows("id:nav-workflows")).toBe(true);
+    expect(app.shows("id:nav-tools")).toBe(true);
+    expect(app.shows("id:nav-schedules")).toBe(false);
+    expect(app.shows("id:sidebar-live-status")).toBe(false);
+    expect(app.shows("id:side-running")).toBe(false);
+    expect(app.shows("id:side-recent")).toBe(false);
+    expect(app.shows("id:sidebar-theme-btn")).toBe(false);
+    expect(app.shows("id:sidebar-lang-btn")).toBe(false);
+    expect(app.shows("id:overview-service-alert")).toBe(false);
+
+    // 2. Footer Engine indicator navigates directly to Settings -> Engine with SandboxNetworkCard
+    await app.press("id:sidebar-engine-status");
+    await app.waitFor("id:settings-engine-network-card", { timeout: 10_000 });
+
+    // 3. Retired Session ID inputs in NewRunDialog
+    await app.press("id:sidebar-new-run-btn");
+    await app.waitFor("id:new-run-dialog", { timeout: 10_000 });
+    expect(app.texts().some((t) => /session/i.test(t))).toBe(false);
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("id:new-run-dialog"), { timeout: 5_000 });
+
+    // 4. Workflow with Chinese title + schedule + webhook renders title & Auto-run chips in Workflows directory
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.type("id:wf-chooser-title-input", "autorun_title_demo");
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
+
+    // Verify retired Session ID input in WorkflowRunAndTestsPane & Chat copy
+    expect(app.texts().some((t) => t.includes("Session ID"))).toBe(false);
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    await app.clear("id:wf-markdown-editor");
+    await app.type(
+      "id:wf-markdown-editor",
+      [
+        "---",
+        "name: autorun_title_demo",
+        "title: 售后工单自动分流",
+        "model: mock-smart",
+        'schedule: { expression: "every 10m", enabled: true }',
+        'triggers: [{ id: "hook_1", type: "webhook", enabled: true }]',
+        "conversation: { max_turns: 5 }",
+        "---",
+        "",
+        "Handle {{input.question}}",
+      ].join("\n"),
+    );
+    await app.press("id:save-workflow-btn");
+    await app.waitUntil(
+      () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+      { timeout: 10_000 },
+    );
+
+    await app.waitFor("id:wf-debug-mode-chat", { timeout: 10_000 });
+    await app.press("id:wf-debug-mode-chat");
+    await app.waitFor("id:wf-chat-new-conversation", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("新会话") || t.includes("会话键"))).toBe(false);
+
+    // 5. CommandPalette routing: service -> Tools & Connections › Background Services; schedule -> Workflows (Auto-run)
+    await app.press("id:sidebar-search-btn");
+    await app.waitFor("text:Go to Background Services", { timeout: 10_000 });
+    await app.press("text:Go to Background Services");
+    await app.waitFor("id:services-add-btn", { timeout: 10_000 });
+    expect(app.shows("id:tools-tab-connections")).toBe(true);
+    expect(app.shows("id:tools-tab-tools")).toBe(true);
+    expect(app.shows("id:tools-tab-services")).toBe(true);
+
+    // Create a crashing background service -> verify top alert + author-centric Overview ordering
+    await app.press("id:services-add-btn");
+    await app.waitFor("id:service-id-input", { timeout: 10_000 });
+    await app.type("id:service-id-input", "failing_worker");
+    await app.type("id:service-command-input", "exit 1");
+    await app.press("id:service-save-btn");
+    await app.waitUntil(() => !app.shows("id:service-editor-dialog"), { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "Crashed" || t === "异常退出"),
+      { timeout: 15_000 },
+    );
+
+    // CommandPalette -> Auto-run Workflows shows title + Auto-run chips
+    await app.press("id:sidebar-search-btn");
+    await app.waitFor("text:Go to Auto-run Workflows", { timeout: 10_000 });
+    await app.press("text:Go to Auto-run Workflows");
+    await app.waitFor("id:wf-dir-filter-autorun", { timeout: 10_000 });
+    await app.waitFor("id:wf-autorun-autorun_title_demo", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("售后工单自动分流"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("Webhook"))).toBe(true);
+
+    // Trigger a pending approval so Needs me renders alongside crashed service alert on Overview
+    await app.press("id:sidebar-new-run-btn");
+    await app.waitFor("id:modal-start-run-btn", { timeout: 10_000 });
+    await app.press("id:modal-start-run-btn");
+    await app.waitFor("id:approve-btn", { timeout: 20_000 });
+
+    await app.press("id:nav-overview");
+    await app.waitFor("id:overview-service-alert", { timeout: 15_000 });
+    await app.waitFor("id:overview-needs-me-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-knowledge-gaps-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-autorun-health-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-usage-cost-section", { timeout: 10_000 });
+
+    // Collapsed Usage & cost hides overview-kpi-strip until toggled
+    expect(app.shows("id:overview-kpi-strip")).toBe(false);
+    const alertBox = app.layout("id:overview-service-alert");
+    const needsMeBox = app.layout("id:overview-needs-me-section");
+    const qualityBox = app.layout("id:overview-knowledge-gaps-section");
+    const autorunBox = app.layout("id:overview-autorun-health-section");
+    const usageBox = app.layout("id:overview-usage-cost-section");
+    expect(alertBox).not.toBeNull();
+    expect(needsMeBox).not.toBeNull();
+    expect(qualityBox).not.toBeNull();
+    expect(autorunBox).not.toBeNull();
+    expect(usageBox).not.toBeNull();
+    expect(alertBox!.y).toBeLessThan(needsMeBox!.y);
+    expect(needsMeBox!.y).toBeLessThan(qualityBox!.y);
+    expect(qualityBox!.y).toBeLessThan(autorunBox!.y);
+    expect(autorunBox!.y).toBeLessThan(usageBox!.y);
+
+    // Clicking Manage on crashed service alert jumps directly to Tools -> Background Services
+    await app.press("id:overview-manage-services-btn");
+    await app.waitFor("id:service-row-failing_worker", { timeout: 10_000 });
+  },
+  60_000,
+);
+
+test(
+  "Phase 10 Wave 2: Flow canvas layout, '+' searchable picker, Debug overlay & StepDebugInspector, and Flow | Tests | Evals top tabs",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 860,
+    });
+
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+    await app.press("id:workflow-item-after_sale_qa");
+
+    // 1. Two-column Flow layout + Top tabs (Flow | Tests | Evals) & Visual | Source (no Split view)
+    await app.waitFor("id:wf-flow-canvas-pane", { timeout: 10_000 });
+    expect(app.shows("id:wf-flow-header")).toBe(true);
+    expect(app.shows("id:wf-node-start")).toBe(true);
+    expect(app.shows("id:wf-node-output")).toBe(true);
+    expect(app.shows("id:wf-configure-panel")).toBe(true);
+    expect(app.shows("id:wf-panel-mode-configure")).toBe(true);
+    expect(app.shows("id:wf-panel-mode-debug")).toBe(true);
+    expect(app.shows("id:wf-top-tab-flow")).toBe(true);
+    expect(app.shows("id:wf-top-tab-tests")).toBe(true);
+    expect(app.shows("id:wf-top-tab-evals")).toBe(true);
+    expect(app.shows("id:wf-view-visual")).toBe(true);
+    expect(app.shows("id:wf-view-source")).toBe(true);
+    expect(app.shows("id:wf-view-split")).toBe(false);
+
+    // 2. Selection mapping in Configure: Start & Output nodes
+    await app.press("id:wf-node-start");
+    await app.waitFor("id:wf-start-inspector", { timeout: 10_000 });
+    expect(app.shows("id:wf-triggers-section")).toBe(true);
+    expect(app.shows("id:wf-allowed-actors-editor")).toBe(true);
+
+    await app.press("id:wf-node-output");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("Output · Contract") || t.includes("输出节点 · 输出契约")),
+      { timeout: 10_000 },
+    );
+
+    // 3. Switch to Debug mode -> run -> inspect executed step on left flow -> StepDebugInspector -> Back to Configure -> Save as Test -> Tests highlight
+    await app.press("id:wf-panel-mode-debug");
+    await app.waitFor("id:studio-run-workflow-btn", { timeout: 10_000 });
+    await app.press("id:studio-run-workflow-btn");
+    await app.waitFor("id:approve-btn", { timeout: 20_000 });
+
+    // Left flow overlays live status badge while waiting for approval; clicking `fetch_data` opens StepDebugInspector
+    await app.press("id:wf-step-node-fetch_data");
+    await app.waitFor("id:wf-step-debug-inspector", { timeout: 10_000 });
+    await app.waitFor("id:wf-debug-back-to-configure", { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("query_order_db")),
+      { timeout: 10_000 },
+    );
+
+    // Back to Configure jumps straight to Configure panel for that step
+    await app.press("id:wf-debug-back-to-configure");
+    await app.waitFor("id:wf-configure-panel", { timeout: 10_000 });
+    expect(app.value("id:wf-step-id-input")).toBe("fetch_data");
+
+    // Return to Debug summary, approve, and click "Save as Test" -> navigates to top-level Tests tab + highlights new case
+    await app.press("id:wf-panel-mode-debug");
+    await app.waitFor("id:approve-btn", { timeout: 10_000 });
+    await app.press("id:approve-btn");
+    await app.waitFor("id:wf-debug-save-test-btn", { timeout: 20_000 });
+    await app.press("id:wf-debug-save-test-btn");
+    await app.waitFor("id:wf-tests-panel", { timeout: 10_000 });
+    await app.waitFor("id:wf-tests-highlighted-banner", { timeout: 10_000 });
+
+    // Switch top-level Evals tab -> back to Flow
+    await app.press("id:wf-top-tab-evals");
+    await app.waitFor("id:wf-evals-panel", { timeout: 10_000 });
+    await app.press("id:wf-top-tab-flow");
+    await app.waitFor("id:wf-flow-canvas-pane", { timeout: 10_000 });
+
+    // 4. Unified "+" insertion button opens searchable Popover with Actions, Tools, Controls & Common Patterns ("Loop evaluate")
+    await app.press("id:wf-insert-at-6");
+    await app.waitFor("id:wf-insert-search-6", { timeout: 5_000 });
+    expect(app.shows("id:wf-insert-pick-llm")).toBe(true);
+    expect(app.shows("id:wf-insert-pick-branch")).toBe(true);
+    expect(app.shows("id:wf-insert-pick-end")).toBe(true);
+    expect(app.shows("id:wf-insert-pick-pattern-loop-eval")).toBe(true);
+
+    await app.type("id:wf-insert-search-6", "loop");
+    await app.waitFor("id:wf-insert-pick-pattern-loop-eval", { timeout: 5_000 });
+    await app.press("id:wf-insert-pick-pattern-loop-eval");
+    await app.waitFor("id:wf-step-inspector", { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("Evaluate progress") || t.includes("评估当前进展")),
+      { timeout: 10_000 },
+    );
+  },
+  90_000,
+);
+
+test(
+  "Phase 10 Wave 2: Inline field diagnostics, quick fixes, 'N problems' popover, Source syntax fallback, and Debug run guard",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 860,
+    });
+
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.type("id:wf-chooser-title-input", "p3_diag_demo");
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
+
+    // 1. Seed a workflow with Start (INVALID_SCHEDULE) + Step (UNKNOWN_STEP_MODEL) errors
+    await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    await app.clear("id:wf-markdown-editor");
+    await app.type(
+      "id:wf-markdown-editor",
+      [
+        "---",
+        "name: p3_diag_demo",
+        'schedule: { enabled: true, expression: "not-a-cron" }',
+        'steps: [{ id: "check_step", type: "llm", model: "missing_model_99", terminal: true }]',
+        "---",
+        "",
+        "## check_step",
+        "Run check",
+      ].join("\n"),
+    );
+
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-problems-badge", { timeout: 10_000 });
+    expect(app.shows("id:wf-diagnostics-banner")).toBe(false);
+    await app.waitFor("id:wf-step-err-badge-check_step", { timeout: 10_000 });
+
+    // Debug mode disables Run button and surfaces notice while validation errors exist
+    await app.press("id:wf-panel-mode-debug");
+    await app.waitFor("id:wf-debug-run-blocked-notice", { timeout: 10_000 });
+
+    // Open "N problems" popover: visualizable errors do not offer "View in source"
+    await app.press("id:wf-problems-badge");
+    await app.waitFor("id:wf-problem-item-start", { timeout: 10_000 });
+    await app.waitFor("id:wf-problem-item-check_step", { timeout: 10_000 });
+    expect(app.shows("id:wf-view-in-source-btn")).toBe(false);
+
+    // Click Start problem -> jumps directly to Start node with inline schedule error
+    await app.press("id:wf-problem-item-start");
+    await app.waitFor("id:wf-diag-schedule", { timeout: 10_000 });
+
+    // Click Step problem -> jumps directly to `check_step` inspector, auto-expands Advanced & shows quick fix
+    await app.press("id:wf-problems-badge");
+    await app.waitFor("id:wf-problem-item-check_step", { timeout: 10_000 });
+    await app.press("id:wf-problem-item-check_step");
+    await app.waitFor("id:wf-step-inspector", { timeout: 10_000 });
+    expect(app.value("id:wf-step-id-input")).toBe("check_step");
+    await app.waitFor("id:wf-diag-step-model", { timeout: 10_000 });
+    await app.waitFor("id:wf-diag-step-model-fix-open_model_settings", { timeout: 10_000 });
+
+    // 2. Introduce non-visualizable YAML syntax error -> Source strips L<n> [code] & Visual offers "View in source"
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    await app.clear("id:wf-markdown-editor");
+    await app.type(
+      "id:wf-markdown-editor",
+      "---\nname: p3_diag_demo\nsteps: [{ id: broken\n---\n\nBody\n",
+    );
+    await app.waitFor("id:wf-source-diagnostics-strip", { timeout: 10_000 });
+    expect(app.texts().some((t) => /^L\d+\s+\[[A-Z_]+\]/.test(t))).toBe(true);
+
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-visual-parse-fallback", { timeout: 10_000 });
+    await app.waitFor("id:wf-view-in-source-btn", { timeout: 10_000 });
+    await app.press("id:wf-view-in-source-btn");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+  },
+  60_000,
+);
+
+test(
+  "Phase 10 Wave 2: Workflow & step titles in Flow UI + atomic step ID rename across prompts, templates, and branch cases",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 860,
+    });
+
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.type("id:wf-chooser-title-input", "p3_rename_demo");
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
+
+    await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    await app.clear("id:wf-markdown-editor");
+    await app.type(
+      "id:wf-markdown-editor",
+      [
+        "---",
+        "name: p3_rename_demo",
+        "model: mock-smart",
+        'steps: [{"id":"entry","type":"branch","on":"{{input.mode}}","cases":{"fast":"summarize","default":"check_order"}},{"id":"check_order","title":"订单检查","type":"llm","next":"summarize"},{"id":"summarize","type":"llm","terminal":true}]',
+        "---",
+        "",
+        "## check_order",
+        "Inspect {{input.order_id}}",
+        "",
+        "## summarize",
+        "Summary: {{steps.check_order.output}} / {{context.check_order.last}}",
+      ].join("\n"),
+    );
+
+    await app.press("id:save-workflow-btn");
+    await app.waitUntil(
+      () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+      { timeout: 10_000 },
+    );
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:workflow-item-p3_rename_demo", { timeout: 10_000 });
+    await app.press("id:workflow-item-p3_rename_demo");
+    await app.waitFor("id:wf-view-visual", { timeout: 10_000 });
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-step-node-check_order", { timeout: 10_000 });
+    await app.waitFor("id:wf-panel-mode-configure", { timeout: 10_000 });
+    await app.press("id:wf-panel-mode-configure");
+    await app.waitFor("id:wf-setting-title", { timeout: 10_000 });
+    await app.type("id:wf-setting-title", "订单核查流程");
+
+    await app.waitUntil(
+      () => {
+        const list = app.texts();
+        return (
+          list.some((t) => t === "订单核查流程") &&
+          list.some((t) => t === "订单检查") &&
+          list.some((t) => t === "check_order")
+        );
+      },
+      { timeout: 10_000 },
+    );
+
+    // Rename `check_order` -> `verify_order` and verify title preserved, 0 errors, and all YAML/prompt refs updated
+    await app.press("id:wf-step-node-check_order");
+    await app.waitFor("id:wf-step-title-input", { timeout: 10_000 });
+    expect(app.value("id:wf-step-title-input")).toBe("订单检查");
+    await app.clear("id:wf-step-id-input");
+    await app.type("id:wf-step-id-input", "verify_order");
+    await app.waitFor("id:wf-inspector-rename-btn", { timeout: 5_000 });
+    await app.press("id:wf-inspector-rename-btn");
+
+    await app.waitFor("id:wf-step-node-verify_order", { timeout: 10_000 });
+    await app.waitUntil(
+      () =>
+        app.texts().some((t) => t === "valid" || t === "通过") &&
+        !app.shows("id:wf-problems-badge"),
+      { timeout: 10_000 },
+    );
+
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    const renamedMd = app.value("id:wf-markdown-editor") ?? "";
+    expect(renamedMd).toContain("title: 订单核查流程");
+    expect(renamedMd).toContain("default: verify_order");
+    expect(renamedMd).toContain("## verify_order");
+    expect(renamedMd).toContain("{{steps.verify_order.output}}");
+    expect(renamedMd).toContain("{{context.verify_order.last}}");
+    expect(renamedMd).not.toContain("check_order");
+  },
+  60_000,
+);
+
+test(
+  "Phase 10 Wave 3: Goal-based chooser (no-model prompt -> default inheritance -> Chinese slug -> Debug landing) & Result-First Run detail with child call tree",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 860,
+    });
+
+    // 1. Chooser exposes all 7 goals without internal jargon and shows inline model prompt when no workspace default is set
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+
+    expect(app.shows("id:new-workflow-dialog")).toBe(false);
+    expect(app.shows("id:wf-goal-answer")).toBe(true);
+    expect(app.shows("id:wf-goal-data")).toBe(true);
+    expect(app.shows("id:wf-goal-investigate")).toBe(true);
+    expect(app.shows("id:wf-goal-schedule")).toBe(true);
+    expect(app.shows("id:wf-goal-trigger")).toBe(true);
+    expect(app.shows("id:wf-goal-blank")).toBe(true);
+    expect(app.shows("id:wf-goal-templates")).toBe(true);
+    expect(app.texts().some((t) => /Evidence Log|Loop Budget/i.test(t))).toBe(false);
+
+    // Trigger goal surfaces webhook & file-watch options cleanly
+    await app.press("id:wf-goal-trigger");
+    await app.waitFor("id:wf-chooser-trigger-section", { timeout: 10_000 });
+    await app.press("id:wf-chooser-trigger-file-watch");
+    await app.waitFor("id:wf-chooser-trigger-paths", { timeout: 10_000 });
+
+    // 2. Ensure workspace default is configured (if unset in fresh workspace, verify inline prompt & jump)
+    if (app.shows("id:wf-chooser-model-prompt")) {
+      await app.waitFor("id:wf-chooser-model-settings-btn", { timeout: 10_000 });
+      await app.press("id:wf-chooser-model-settings-btn");
+      await app.waitFor("id:set-default-model-mock-smart", { timeout: 10_000 });
+      await app.press("id:set-default-model-mock-smart");
+      await app.wait(300);
+
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+      await app.press("id:new-workflow-btn");
+      await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    }
+
+    // With workspace default set, chooser hides model prompt, derives ASCII slug from Chinese title, and lands in Debug mode
+    await app.press("id:wf-goal-answer");
+    expect(app.shows("id:wf-chooser-model-prompt")).toBe(false);
+
+    // Sidebar Workflows navigation while in chooser closes chooser back to directory
+    await app.press("id:nav-workflows");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+
+    await app.type("id:wf-chooser-title-input", "售后退款排查");
+    await app.waitFor("id:wf-chooser-slug-preview", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("workflows/workflow_1.md"))).toBe(true);
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
+
+    // Created workflow opens in Visual Flow + Debug mode immediately
+    await app.waitFor("id:wf-flow-canvas-pane", { timeout: 10_000 });
+    await app.waitFor("id:studio-run-workflow-btn", { timeout: 10_000 });
+    expect(app.shows("id:wf-configure-panel")).toBe(false);
+    expect(app.texts().some((t) => t.includes("售后退款排查"))).toBe(true);
+
+    // Source omits hardcoded `model:` so workspace default is inherited
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    const createdMd = app.value("id:wf-markdown-editor") ?? "";
+    expect(createdMd).toContain("title: 售后退款排查");
+    expect(createdMd).not.toMatch(/^model:/m);
+
+    // 3. Seed child + parent workflows, execute parent run manually, and verify Result-First Run Detail + Child Call Tree
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.type("id:wf-chooser-title-input", "child_echo");
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
+
+    await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    await app.clear("id:wf-markdown-editor");
+    await app.type(
+      "id:wf-markdown-editor",
+      [
+        "---",
+        "name: child_echo",
+        "title: 子流程回显",
+        'input_schema: { type: object, properties: { question: { type: string, default: "child_default" } } }',
+        'steps: [{"id":"child_reply","title":"子步骤答复","type":"llm","terminal":true}]',
+        "---",
+        "",
+        "## child_reply",
+        "Child handled: {{input.question}}",
+      ].join("\n"),
+    );
+    await app.press("id:save-workflow-btn");
+    await app.waitUntil(
+      () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+      { timeout: 10_000 },
+    );
+
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.type("id:wf-chooser-title-input", "parent_dispatch");
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
+
+    await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    await app.clear("id:wf-markdown-editor");
+    await app.type(
+      "id:wf-markdown-editor",
+      [
+        "---",
+        "name: parent_dispatch",
+        "title: 父级调度流程",
+        'input_schema: { type: object, properties: { question: { type: string, default: "售后退款怎么处理" } }, required: ["question"] }',
+        'steps: [{"id":"call_child","title":"调用子流程","type":"workflow","workflow":"child_echo","args":{"question":"{{input.question}}"}},{"id":"summarize_parent","title":"汇总父级答复","type":"llm","terminal":true}]',
+        "---",
+        "",
+        "## summarize_parent",
+        "Parent summary from child: {{steps.call_child.output}}",
+      ].join("\n"),
+    );
+    await app.press("id:save-workflow-btn");
+    await app.waitUntil(
+      () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+      { timeout: 10_000 },
+    );
+
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:wf-quick-run-parent_dispatch", { timeout: 10_000 });
+    await app.press("id:wf-quick-run-parent_dispatch");
+
+    // 4. Verify Result-First Run Detail: PageBar actions, collapsed Input, Output+Feedback above Execution flow, and child call tree
+    await app.waitFor("id:run-final-output-section", { timeout: 20_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "Completed" || t === "已完成"),
+      { timeout: 20_000 },
+    );
+    expect(app.shows("id:run-open-editor-btn")).toBe(true);
+    expect(app.shows("id:run-rerun-btn")).toBe(true);
+    expect(app.shows("id:run-save-test-btn")).toBe(true);
+    expect(app.shows("id:run-add-eval-btn")).toBe(true);
+    expect(app.shows("id:run-copy-id-btn")).toBe(true);
+    expect(app.shows("id:run-detail-workflow-title")).toBe(true);
+    expect(app.texts().some((t) => t.includes("父级调度流程"))).toBe(true);
+    expect(app.texts().some((t) => /^Session\s*·/.test(t))).toBe(false);
+
+    // Input starts collapsed beneath header and expands on click
+    await app.waitFor("id:run-input-summary-toggle", { timeout: 10_000 });
+    expect(app.shows("id:run-input-details")).toBe(false);
+    await app.press("id:run-input-summary-toggle");
+    await app.waitFor("id:run-input-details", { timeout: 10_000 });
+
+    // Output & Feedback precede read-only Execution WorkflowFlowCanvas
+    const outBox = app.layout("id:run-final-output-section");
+    const fbBox = app.layout("id:run-feedback-section");
+    const flowBox = app.layout("id:run-execution-flow");
+    expect(outBox).not.toBeNull();
+    expect(fbBox).not.toBeNull();
+    expect(flowBox).not.toBeNull();
+    expect(outBox!.y).toBeLessThan(fbBox!.y);
+    expect(fbBox!.y).toBeLessThan(flowBox!.y);
+
+    // Clicking the Workflow Step expands its inline ChildRunsCallTree (workflow_call)
+    await app.waitFor("id:wf-step-node-call_child", { timeout: 10_000 });
+    await app.press("id:wf-step-node-call_child");
+    await app.waitFor("id:step-child-runs-call_child", { timeout: 10_000 });
+    await app.waitUntil(
+      () =>
+        app.texts().some((t) => t.includes("子流程回显") || t.includes("child_echo")) &&
+        app.texts().some((t) => t === "Workflow call" || t === "上游调用"),
+      { timeout: 10_000 },
+    );
+
+    // Expand inline child call tree row to inspect child steps without leaving parent Run Detail
+    await app.press("label:Toggle child run 子流程回显");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("child_reply") || t.includes("子步骤答复")),
+      { timeout: 10_000 },
+    );
+
+    // Top-level Runs list shows parent_dispatch while hiding child workflow_call run
+    await app.press("id:nav-sessions");
+    await app.waitFor("id:sessions-new-run-btn", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("父级调度流程"))).toBe(true);
+    expect(app.texts().some((t) => t.includes("子流程回显") || t === "child_echo")).toBe(false);
+
+    // Deleted workflow still renders Execution Flow cleanly via trace fallback
+    app.onDialog((d) => d.buttons.find((b) => b === "Delete" || b === "删除") ?? null);
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:wf-delete-parent_dispatch", { timeout: 10_000 });
+    await app.press("id:wf-delete-parent_dispatch");
+    await app.waitUntil(() => !app.shows("id:workflow-item-parent_dispatch"), { timeout: 10_000 });
+
+    await app.press("id:nav-sessions");
+    await app.waitFor("id:sessions-new-run-btn", { timeout: 10_000 });
+    await app.press("text:parent_dispatch");
+    await app.waitFor("id:run-execution-flow", { timeout: 10_000 });
+    await app.waitFor("id:wf-step-node-call_child", { timeout: 10_000 });
+  },
+  90_000,
+);
+
+test(
+  "hide_empty retains the latest empty run at the top of Today until a newer run arrives",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    // Ensure workspace default model exists so the non-empty LLM workflow can run cleanly
+    await app.waitFor("id:nav-settings", { timeout: 15_000 });
+    await app.press("id:nav-settings");
+    await app.waitFor("id:settings-tab-models", { timeout: 10_000 });
+    await app.press("id:settings-tab-models");
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "mock-smart"),
+      { timeout: 10_000 },
+    );
+    if (app.shows("id:set-default-model-mock-smart")) {
+      await app.press("id:set-default-model-mock-smart");
+      await app.wait(200);
+    }
+
+    const createWorkflowFromSource = async (name: string, lines: string[]) => {
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+      await app.press("id:new-workflow-btn");
+      await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+      await app.type("id:wf-chooser-title-input", name);
+      await app.press("id:wf-chooser-create-btn");
+      await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
+      await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+      await app.press("id:wf-view-source");
+      await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+      await app.clear("id:wf-markdown-editor");
+      await app.type("id:wf-markdown-editor", lines.join("\n"));
+      await app.press("id:save-workflow-btn");
+      await app.waitUntil(
+        () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+        { timeout: 10_000 },
+      );
+    };
+
+    // Create two 0-token End workflows and one token-consuming LLM workflow
+    await createWorkflowFromSource("patrol_tick_alpha", [
+      "---",
+      "name: patrol_tick_alpha",
+      "title: 巡检心跳甲",
+      'steps: [{"id":"noop","title":"无新消息","type":"end"}]',
+      "---",
+      "",
+      "## noop",
+      "No pending items alpha",
+    ]);
+
+    await createWorkflowFromSource("patrol_tick_beta", [
+      "---",
+      "name: patrol_tick_beta",
+      "title: 巡检心跳乙",
+      'steps: [{"id":"noop","title":"无新消息","type":"end"}]',
+      "---",
+      "",
+      "## noop",
+      "No pending items beta",
+    ]);
+
+    await createWorkflowFromSource("real_task_echo", [
+      "---",
+      "name: real_task_echo",
+      "title: 真实答疑任务",
+      'steps: [{"id":"reply","title":"生成答复","type":"llm","terminal":true}]',
+      "---",
+      "",
+      "## reply",
+      "Answer customer query directly.",
+    ]);
+
+    // Enable "Hide empty ticks" on Runs list
+    await app.press("id:nav-sessions");
+    await app.waitFor("id:sessions-hide-empty-switch", { timeout: 10_000 });
+    await app.press("id:sessions-hide-empty-switch");
+
+    // 1. Run patrol_tick_alpha -> stays visible as the global latest run under Today
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:wf-quick-run-patrol_tick_alpha", { timeout: 10_000 });
+    await app.press("id:wf-quick-run-patrol_tick_alpha");
+    await app.waitFor("id:run-final-output-section", { timeout: 15_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "Completed" || t === "已完成"),
+      { timeout: 15_000 },
+    );
+
+    await app.press("id:nav-sessions");
+    await app.waitFor("id:sessions-hide-empty-switch", { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("巡检心跳甲")),
+      { timeout: 10_000 },
+    );
+
+    // 2. Run patrol_tick_beta -> stays visible at top while older empty tick 巡检心跳甲 disappears
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:wf-quick-run-patrol_tick_beta", { timeout: 10_000 });
+    await app.press("id:wf-quick-run-patrol_tick_beta");
+    await app.waitFor("id:run-final-output-section", { timeout: 15_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "Completed" || t === "已完成"),
+      { timeout: 15_000 },
+    );
+
+    await app.press("id:nav-sessions");
+    await app.waitFor("id:sessions-hide-empty-switch", { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("巡检心跳乙")),
+      { timeout: 10_000 },
+    );
+    expect(app.texts().some((t) => t.includes("巡检心跳甲"))).toBe(false);
+
+    // 3. Run real_task_echo -> non-empty run supersedes and clears 巡检心跳乙 immediately
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:wf-quick-run-real_task_echo", { timeout: 10_000 });
+    await app.press("id:wf-quick-run-real_task_echo");
+    await app.waitFor("id:run-final-output-section", { timeout: 15_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "Completed" || t === "已完成"),
+      { timeout: 15_000 },
+    );
+
+    await app.press("id:nav-sessions");
+    await app.waitFor("id:sessions-hide-empty-switch", { timeout: 10_000 });
+    await app.waitUntil(
+      () =>
+        app.texts().some((t) => t.includes("真实答疑任务")) &&
+        !app.texts().some((t) => t.includes("巡检心跳乙")),
+      { timeout: 10_000 },
+    );
+  },
+  90_000,
+);
+
+test("Structured Flow Tree projection & context-aware mutations", () => {
+  // 1. Nested branch + on_error sub-block + shared reconvergence (客服-智能答疑 topology)
+  const qaSteps: EditableWorkflowDoc["steps"] = [
+    {
+      id: "route_ack_enabled",
+      type: "branch",
+      on: "{{input.send_ack?}}",
+      cases: { true: "route_ack_webhook", default: "investigate_and_answer" },
+    },
+    {
+      id: "route_ack_webhook",
+      type: "branch",
+      on: "empty:{{input.webhook_url?}}",
+      cases: { "empty:": "investigate_and_answer", default: "send_ack_notify" },
+    },
+    {
+      id: "send_ack_notify",
+      type: "tool",
+      tool: "wecom_notify",
+      on_error: "investigate_and_answer",
+      next: "investigate_and_answer",
+    },
+    {
+      id: "investigate_and_answer",
+      type: "llm",
+      on_error: "fallback_reply",
+      next: "route_notify",
+    },
+    {
+      id: "fallback_reply",
+      type: "llm",
+      model: "gateway-flash",
+      next: "route_notify",
+    },
+    {
+      id: "route_notify",
+      type: "branch",
+      on: "empty:{{input.webhook_url?}}",
+      cases: { "empty:": "finish", default: "send_wecom_notify" },
+    },
+    {
+      id: "send_wecom_notify",
+      type: "tool",
+      tool: "wecom_notify",
+      next: "finish",
+    },
+    { id: "finish", type: "end" },
+  ];
+
+  const qaTree = buildStructuredFlowTree(qaSteps);
+  const qaRootIds = qaTree.items.map((it) => (it as FlowTreeStepNode).step.id);
+  expect(qaRootIds).toEqual([
+    "route_ack_enabled",
+    "investigate_and_answer",
+    "route_notify",
+    "finish",
+  ]);
+  const qaRenderedAll = qaTree.items.flatMap(collectSubtreeStepIds);
+  expect(qaRenderedAll.length).toBe(qaSteps.length);
+  expect(new Set(qaRenderedAll).size).toBe(qaSteps.length);
+
+  const routeAck = qaTree.stepNodeById.get("route_ack_enabled")!;
+  expect(routeAck.branchArms.map((a) => a.keys)).toEqual([["true"], ["default"]]);
+  expect(routeAck.branchArms[0].children.map((c) => (c as FlowTreeStepNode).step.id)).toEqual([
+    "route_ack_webhook",
+  ]);
+  expect(routeAck.branchArms[1].children.length).toBe(0);
+  expect(routeAck.branchArms[1].outcome).toEqual({
+    kind: "jump",
+    targetStepId: "investigate_and_answer",
+    targetStepIndex: 3,
+    isNaturalJoin: true,
+  });
+
+  const webhookNode = qaTree.stepNodeById.get("route_ack_webhook")!;
+  expect(webhookNode.branchArms.map((a) => a.keys)).toEqual([["empty:"], ["default"]]);
+  const sendAckNode = qaTree.stepNodeById.get("send_ack_notify")!;
+  expect(sendAckNode.explicitJumpTargetId).toBeNull();
+  expect(sendAckNode.errorArm?.children.length).toBe(0);
+  expect(sendAckNode.errorArm?.outcome.kind).toBe("jump");
+
+  const invNode = qaTree.stepNodeById.get("investigate_and_answer")!;
+  expect(invNode.errorArm?.children.map((c) => (c as FlowTreeStepNode).step.id)).toEqual([
+    "fallback_reply",
+  ]);
+
+  // Parent branch summary keeps only the expression (no redundant case -> target dump)
+  const dummyDoc: EditableWorkflowDoc = {
+    name: "qa",
+    description: "",
+    model: "mock-smart",
+    is_single_prompt: false,
+    max_tool_steps: 5,
+    max_workflow_steps: 20,
+    schedule: null,
+    token_budget: null,
+    input_schema: null,
+    output_schema: null,
+    steps: qaSteps,
+    prompts: {},
+  };
+  const branchSummary = buildStepSummary(qaSteps[0], dummyDoc);
+  expect(branchSummary).toContain("{{input.send_ack?}}");
+  expect(branchSummary).not.toContain("route_ack_webhook");
+
+  // 2. Same-branch multi-case merge (监控-接口异常巡检 topology)
+  const monSteps: EditableWorkflowDoc["steps"] = [
+    { id: "inspect_health", type: "tool", tool: "inspect_http_error_health" },
+    {
+      id: "route_decision",
+      type: "branch",
+      on: "{{steps.inspect_health.output.decision}}",
+      cases: {
+        alert: "analyze_incident",
+        escalate: "analyze_incident",
+        recovered: "route_recovery_webhook",
+        default: "finish_silent",
+      },
+    },
+    { id: "analyze_incident", type: "llm", on_error: "fallback_alert", next: "route_alert_webhook" },
+    { id: "fallback_alert", type: "llm", next: "route_alert_webhook" },
+    {
+      id: "route_alert_webhook",
+      type: "branch",
+      on: "empty:{{input.webhook_url?}}",
+      cases: { "empty:": "finish_alert", default: "send_alert_notify" },
+    },
+    { id: "send_alert_notify", type: "tool", tool: "wecom_notify", next: "finish_alert" },
+    {
+      id: "route_recovery_webhook",
+      type: "branch",
+      on: "empty:{{input.webhook_url?}}",
+      cases: { "empty:": "finish_recovered", default: "send_recovery_notify" },
+    },
+    { id: "send_recovery_notify", type: "tool", tool: "wecom_notify", next: "finish_recovered" },
+    { id: "finish_alert", type: "end" },
+    { id: "finish_recovered", type: "end" },
+    { id: "finish_silent", type: "end" },
+  ];
+  const monTree = buildStructuredFlowTree(monSteps);
+  const monAllIds = monTree.items.flatMap(collectSubtreeStepIds);
+  expect(monAllIds.length).toBe(monSteps.length);
+  expect(new Set(monAllIds).size).toBe(monSteps.length);
+
+  const decNode = monTree.stepNodeById.get("route_decision")!;
+  expect(decNode.branchArms.length).toBe(3);
+  expect(decNode.branchArms[0].keys).toEqual(["alert", "escalate"]);
+  expect(
+    decNode.branchArms[0].children.map((c) => (c as FlowTreeStepNode).step.id),
+  ).toEqual(["analyze_incident", "route_alert_webhook", "finish_alert"]);
+  expect(
+    monTree.stepNodeById.get("analyze_incident")?.errorArm?.children.map(
+      (c) => (c as FlowTreeStepNode).step.id,
+    ),
+  ).toEqual(["fallback_alert"]);
+
+  // 3. Parallel group container nested inside Loop container + hoisted exit (issue_triage_loop topology)
+  const loopSteps: EditableWorkflowDoc["steps"] = [
+    { id: "search_codebase", type: "tool", tool: "search_codebase", parallel: "gather" },
+    { id: "query_logs", type: "tool", tool: "query_service_logs", parallel: "gather" },
+    { id: "maybe_lookup_jira", type: "workflow", workflow: "jira_query_loop", parallel: "gather" },
+    { id: "evaluate", type: "llm", max_visits: 2, on_limit: "synthesize_triage" },
+    {
+      id: "route_satisfied",
+      type: "branch",
+      on: "{{steps.evaluate.output.satisfied}}",
+      cases: { true: "synthesize_triage", default: "search_codebase" },
+    },
+    { id: "synthesize_triage", type: "llm", terminal: true },
+  ];
+  const loopTree = buildStructuredFlowTree(loopSteps);
+  expect(loopTree.items.length).toBe(2);
+  const loopContainer = loopTree.items[0] as FlowTreeLoopNode;
+  expect(loopContainer.kind).toBe("loop");
+  expect(loopContainer.budget?.maxVisits).toBe(2);
+  expect(loopContainer.budget?.onLimit).toBe("synthesize_triage");
+  const parallelContainer = loopContainer.children[0] as FlowTreeParallelNode;
+  expect(parallelContainer.kind).toBe("parallel");
+  expect(parallelContainer.groupName).toBe("gather");
+  expect(parallelContainer.steps.map((s) => s.step.id)).toEqual([
+    "search_codebase",
+    "query_logs",
+    "maybe_lookup_jira",
+  ]);
+  expect((loopTree.items[1] as FlowTreeStepNode).step.id).toBe("synthesize_triage");
+  expect(
+    loopTree.stepNodeById.get("route_satisfied")?.branchArms.find((a) => a.keys[0] === "default")
+      ?.outcome.kind,
+  ).toBe("loop_back");
+
+  // 4. Context-aware mutations: insert onto empty branch arm, move inside arm, delete error fallback
+  const afterArmInsert = insertStepsInContext(
+    dummyDoc,
+    {
+      kind: "branch_empty_arm",
+      branchStepId: "route_ack_enabled",
+      caseKeys: ["default"],
+      targetId: "investigate_and_answer",
+      insertIndex: 1,
+    },
+    {
+      steps: [{ id: "llm_ack_skip", type: "llm" }],
+      prompts: { llm_ack_skip: "Precheck" },
+      selectId: "llm_ack_skip",
+    },
+  );
+  const updatedBranch = afterArmInsert.nextDoc.steps.find((s) => s.id === "route_ack_enabled")!;
+  expect(updatedBranch.cases?.default).toBe("llm_ack_skip");
+  const insertedArmStep = afterArmInsert.nextDoc.steps.find((s) => s.id === "llm_ack_skip")!;
+  expect(insertedArmStep.next).toBe("investigate_and_answer");
+  expect(insertedArmStep.terminal).toBe(false);
+
+  // Move fallback step swap test inside two-step error arm
+  const errArmDoc: EditableWorkflowDoc = {
+    ...dummyDoc,
+    steps: [
+      { id: "main_work", type: "llm", on_error: "err_1", next: "final_end" },
+      { id: "err_1", type: "llm", next: "err_2" },
+      { id: "err_2", type: "llm", next: "final_end" },
+      { id: "final_end", type: "end" },
+    ],
+  };
+  const swappedDoc = moveStepInContext(errArmDoc, "err_1", 1);
+  expect(swappedDoc).not.toBeNull();
+  const movedOwner = swappedDoc!.steps.find((s) => s.id === "main_work")!;
+  expect(movedOwner.on_error).toBe("err_2");
+  expect(swappedDoc!.steps.find((s) => s.id === "err_2")?.next).toBe("err_1");
+  expect(swappedDoc!.steps.find((s) => s.id === "err_1")?.next).toBe("final_end");
+
+  // Delete sole fallback clears owner's on_error cleanly
+  const deletedErr = deleteStepInContext(dummyDoc, "fallback_reply");
+  expect(deletedErr).not.toBeNull();
+  expect(
+    deletedErr!.nextDoc.steps.find((s) => s.id === "investigate_and_answer")?.on_error,
+  ).toBeUndefined();
+});
+
+test(
+  "Structured Flow Tree indentation, context '+' arm insertion, and untaken branch auto-collapse in Run Detail",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 860,
+    });
+
+    await app.waitFor("id:nav-settings", { timeout: 15_000 });
+    await app.press("id:nav-settings");
+    await app.waitFor("id:settings-tab-models", { timeout: 10_000 });
+    await app.press("id:settings-tab-models");
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "mock-smart"),
+      { timeout: 10_000 },
+    );
+    if (app.shows("id:set-default-model-mock-smart")) {
+      await app.press("id:set-default-model-mock-smart");
+      await app.wait(200);
+    }
+
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.type("id:wf-chooser-title-input", "tree_demo_wf");
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
+
+    await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    await app.clear("id:wf-markdown-editor");
+
+    const stepsJson = JSON.stringify([
+      {
+        id: "route_main",
+        title: "主路由",
+        type: "branch",
+        on: "{{input.mode}}",
+        cases: { fast: "fast_a", default: "finalize" },
+      },
+      { id: "fast_a", title: "快速通道A", type: "llm", next: "fast_b" },
+      { id: "fast_b", title: "快速通道B", type: "llm", next: "finalize" },
+      {
+        id: "finalize",
+        title: "汇合总结",
+        type: "llm",
+        on_error: "handle_err",
+        next: "finish_end",
+      },
+      { id: "handle_err", title: "异常兜底", type: "llm", next: "finish_end" },
+      { id: "finish_end", title: "流程结束", type: "end" },
+    ]);
+
+    await app.type(
+      "id:wf-markdown-editor",
+      [
+        "---",
+        "name: tree_demo_wf",
+        "title: 缩进流程树演示",
+        'input_schema: {"type":"object","properties":{"mode":{"type":"string","default":"normal"}}}',
+        `steps: ${stepsJson}`,
+        "---",
+        "",
+        "## fast_a",
+        "Fast step A",
+        "",
+        "## fast_b",
+        "Fast step B",
+        "",
+        "## finalize",
+        "Finalize response",
+        "",
+        "## handle_err",
+        "Recover from error",
+      ].join("\n"),
+    );
+
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-step-node-route_main", { timeout: 10_000 });
+    await app.waitFor("id:wf-step-node-fast_a", { timeout: 10_000 });
+    await app.waitFor("id:wf-step-node-finalize", { timeout: 10_000 });
+    await app.waitFor("id:wf-step-node-handle_err", { timeout: 10_000 });
+
+    // Verify true visual indentation: nested branch & error children sit strictly further right than parent spine
+    const routeBox = app.layout("id:wf-step-node-route_main")!;
+    const fastABox = app.layout("id:wf-step-node-fast_a")!;
+    const finalizeBox = app.layout("id:wf-step-node-finalize")!;
+    const handleErrBox = app.layout("id:wf-step-node-handle_err")!;
+    expect(fastABox.x).toBeGreaterThan(routeBox.x + 12);
+    expect(Math.abs(finalizeBox.x - routeBox.x)).toBeLessThanOrEqual(4);
+    expect(handleErrBox.x).toBeGreaterThan(finalizeBox.x + 12);
+
+    // Click inline "+" on empty default branch arm -> wires llm_1 into default -> finalize
+    await app.waitFor("id:wf-insert-arm-route_main-default", { timeout: 10_000 });
+    await app.press("id:wf-insert-arm-route_main-default");
+    await app.waitFor("id:wf-insert-pick-llm", { timeout: 5_000 });
+    await app.press("id:wf-insert-pick-llm");
+    await app.waitFor("id:wf-step-inspector", { timeout: 10_000 });
+
+    await app.waitUntil(
+      () =>
+        app.texts().some((t) => t === "valid" || t === "通过") &&
+        !app.shows("id:wf-problems-badge"),
+      { timeout: 10_000 },
+    );
+
+    await app.press("id:save-workflow-btn");
+    await app.waitUntil(
+      () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+      { timeout: 10_000 },
+    );
+
+    // Verify Source YAML automatically wired `default -> llm_1` and `llm_1.next -> finalize`
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    const wiredMd = app.value("id:wf-markdown-editor") ?? "";
+    expect(wiredMd).toContain("default: llm_1");
+    expect(wiredMd).toContain("next: finalize");
+
+    // Quick-run `tree_demo_wf` (mode="normal" -> default arm -> llm_1 -> finalize -> finish_end)
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:wf-quick-run-tree_demo_wf", { timeout: 10_000 });
+    await app.press("id:wf-quick-run-tree_demo_wf");
+    await app.waitFor("id:run-execution-flow", { timeout: 20_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "Completed" || t === "已完成"),
+      { timeout: 20_000 },
+    );
+
+    // Taken steps stay expanded; untaken branch arm (`fast`) and untriggered `on_error` (`handle_err`) auto-collapse
+    await app.waitFor("id:wf-step-node-llm_1", { timeout: 10_000 });
+    await app.waitFor("id:wf-step-node-finalize", { timeout: 10_000 });
+    expect(app.shows("id:wf-branch-arm-toggle-route_main-fast")).toBe(true);
+    expect(app.shows("id:wf-step-node-fast_a")).toBe(false);
+    expect(app.shows("id:wf-error-arm-toggle-finalize")).toBe(true);
+    expect(app.shows("id:wf-step-node-handle_err")).toBe(false);
+
+    // Clicking the collapsed untaken headers reveals their nested child steps
+    await app.press("id:wf-branch-arm-toggle-route_main-fast");
+    await app.waitFor("id:wf-step-node-fast_a", { timeout: 10_000 });
+    await app.press("id:wf-error-arm-toggle-finalize");
+    await app.waitFor("id:wf-step-node-handle_err", { timeout: 10_000 });
+  },
+  90_000,
+);
+
+
+
 
 
 

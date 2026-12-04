@@ -37,6 +37,8 @@ import {
   rowsToCases,
   toolSchemaProperties,
 } from "../helpers";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inlineDiagnostics";
+import { InlineFieldDiagnosticCallout } from "./InlineFieldDiagnosticCallout";
 
 export interface ToolBasicSectionProps {
   doc: EditableWorkflowDoc;
@@ -44,6 +46,8 @@ export interface ToolBasicSectionProps {
   stepIndex: number;
   hydrateVersion: number;
   tools: UnifiedToolInfo[];
+  fieldDiagnostics?: Record<string, FieldDiagnosticSummary>;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
   onUpdateStep: (updater: (step: StepDefinition) => StepDefinition) => void;
 }
 
@@ -154,6 +158,11 @@ export function ToolBasicSection(props: ToolBasicSectionProps) {
                 props.onUpdateStep((s) => ({ ...s, tool: val, args: nextArgs }));
               });
             }}
+          />
+          <InlineFieldDiagnosticCallout
+            summary={props.fieldDiagnostics?.tool}
+            onApplyQuickFix={props.onApplyQuickFix}
+            testIDPrefix="wf-diag-step-tool"
           />
         </Field>
       </If>
@@ -349,6 +358,11 @@ export function ToolBasicSection(props: ToolBasicSectionProps) {
             onPress={handleAddCustomToolArg}
           />
         </View>
+        <InlineFieldDiagnosticCallout
+          summary={props.fieldDiagnostics?.args}
+          onApplyQuickFix={props.onApplyQuickFix}
+          testIDPrefix="wf-diag-step-tool-args"
+        />
       </View>
     </View>
   );
@@ -359,6 +373,8 @@ export interface SubworkflowBasicSectionProps {
   step: StepDefinition;
   hydrateVersion: number;
   workflows?: WorkflowSummary[];
+  fieldDiagnostics?: Record<string, FieldDiagnosticSummary>;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
   onUpdateStep: (updater: (step: StepDefinition) => StepDefinition) => void;
 }
 
@@ -411,6 +427,11 @@ export function SubworkflowBasicSection(props: SubworkflowBasicSectionProps) {
             value={props.step.workflow ?? ""}
             placeholder="diagram_generator"
             onChange={(val) => props.onUpdateStep((s) => ({ ...s, workflow: val }))}
+          />
+          <InlineFieldDiagnosticCallout
+            summary={props.fieldDiagnostics?.workflow}
+            onApplyQuickFix={props.onApplyQuickFix}
+            testIDPrefix="wf-diag-step-workflow"
           />
         </Field>
         <If when={workspaceWorkflowOptions().length > 0}>
@@ -499,6 +520,11 @@ export function SubworkflowBasicSection(props: SubworkflowBasicSectionProps) {
             onPress={addChildArg}
           />
         </View>
+        <InlineFieldDiagnosticCallout
+          summary={props.fieldDiagnostics?.args}
+          onApplyQuickFix={props.onApplyQuickFix}
+          testIDPrefix="wf-diag-step-workflow-args"
+        />
       </View>
     </View>
   );
@@ -511,6 +537,8 @@ export interface CaseMapDispatchSectionProps {
   hydrateVersion: number;
   tools: UnifiedToolInfo[];
   workflows?: WorkflowSummary[];
+  fieldDiagnostics?: Record<string, FieldDiagnosticSummary>;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
   onUpdateStep: (updater: (step: StepDefinition) => StepDefinition) => void;
 }
 
@@ -631,6 +659,11 @@ export function CaseMapDispatchSection(props: CaseMapDispatchSectionProps) {
               }
               onChange={(val) => props.onUpdateStep((s) => ({ ...s, on: val }))}
             />
+            <InlineFieldDiagnosticCallout
+              summary={props.fieldDiagnostics?.on}
+              onApplyQuickFix={props.onApplyQuickFix}
+              testIDPrefix="wf-diag-step-casemap-on"
+            />
           </Field>
           <View style={{ gap: 8 }}>
             <View
@@ -739,6 +772,14 @@ export function CaseMapDispatchSection(props: CaseMapDispatchSectionProps) {
               )}
             </Each>
           </View>
+          <InlineFieldDiagnosticCallout
+            summary={
+              props.fieldDiagnostics?.cases ??
+              (props.mode === "tool" ? props.fieldDiagnostics?.tool : props.fieldDiagnostics?.workflow)
+            }
+            onApplyQuickFix={props.onApplyQuickFix}
+            testIDPrefix="wf-diag-step-casemap-cases"
+          />
         </View>
       </If>
     </View>

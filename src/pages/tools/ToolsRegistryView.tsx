@@ -1,14 +1,16 @@
 import { Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import type { ToolTestResult, UnifiedToolInfo } from "../../store/types";
+import type { McpServerStatus, ToolTestResult, UnifiedToolInfo } from "../../store/types";
 import {
   alpha,
   Badge,
+  Button,
   colors,
   Column,
   corner,
   duration,
   fill,
+  focusRing,
   IconButton,
   mono,
   SearchField,
@@ -17,6 +19,7 @@ import {
   SettingsItem,
   Switch,
 } from "../../ui";
+import { McpServersCard } from "./McpServersCard";
 import {
   buildArgsFromForm,
   extractSchemaFields,
@@ -28,6 +31,7 @@ import {
   sourceLabel,
   type ToolSchemaField,
 } from "./toolRegistryUtils";
+import type { ToolsRegistryFilter } from "./toolsPageActions";
 import { ToolTestFormSection } from "./ToolTestFormSection";
 
 export {
@@ -46,6 +50,7 @@ function ToolRowEntry(props: {
   tool: UnifiedToolInfo;
   first: boolean;
   readOnlyGroup?: boolean;
+  usedByWorkflows?: string[];
   selectedToolName: string | null;
   testInputMode: "form" | "json";
   showRawSchema: boolean;
@@ -78,6 +83,7 @@ function ToolRowEntry(props: {
             accessibilityLabel={props.tool.name}
             onPress={() => props.onToggleTool(props.tool.name)}
             hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+            focusVisibleStyle={focusRing()}
             style={{
               flex: 1,
               minWidth: 0,
@@ -109,6 +115,16 @@ function ToolRowEntry(props: {
                 </>
               </If>
               <Badge size="sm" variant="neutral" label={sourceLabel(props.tool.source)} />
+              <If when={(props.usedByWorkflows?.length ?? 0) > 0}>
+                <Badge
+                  size="sm"
+                  variant="info"
+                  label={L(
+                    `Used in ${props.usedByWorkflows?.length ?? 0}`,
+                    `${props.usedByWorkflows?.length ?? 0} 个工作流使用`,
+                  )}
+                />
+              </If>
               <If when={isBuiltinToolSource(props.tool.source)}>
                 <Badge size="sm" variant="neutral" label={L("Read-only", "只读")} />
               </If>
@@ -180,12 +196,20 @@ function ToolRowEntry(props: {
 }
 
 export function ToolsRegistryView(props: {
-  tools: UnifiedToolInfo[];
+  allTools: UnifiedToolInfo[];
   builtinTools: UnifiedToolInfo[];
   filteredTools: UnifiedToolInfo[];
-  localToolsCount: number;
-  mcpToolsCount: number;
-  toolSourceFilter: string;
+  allCount: number;
+  builtinCount: number;
+  customCount: number;
+  connectionCount: number;
+  mcpCount: number;
+  mcpServers: McpServerStatus[];
+  mcpUsedBy: Record<string, string[]>;
+  expandedMcpName: string | null;
+  reconnectingMcp: string | null;
+  toolUsedBy: Record<string, string[]>;
+  toolSourceFilter: ToolsRegistryFilter;
   toolSearch: string;
   selectedToolName: string | null;
   testInputMode: "form" | "json";
@@ -195,7 +219,7 @@ export function ToolsRegistryView(props: {
   testResult: ToolTestResult | null;
   testing: boolean;
   togglingApproval: string | null;
-  onToolSourceFilterChange: (v: string) => void;
+  onToolSourceFilterChange: (v: ToolsRegistryFilter) => void;
   onToolSearchChange: (v: string) => void;
   onToggleTool: (name: string) => void;
   onToggleMcpApproval: (serverName: string, fullToolName: string, checked: boolean) => void;
@@ -206,7 +230,80 @@ export function ToolsRegistryView(props: {
   onTestFormValueChange: (key: string, val: string) => void;
   onTestArgsJsonChange: (val: string) => void;
   onRunTest: (toolName: string, schema: unknown) => void;
+  onNewTool: () => void;
+  onAddMcp: () => void;
+  onToggleMcp: (name: string) => void;
+  onEditMcp: (name: string) => void;
+  onDeleteMcp: (name: string) => void;
+  onReconnectMcp: (name: string) => void;
+  onInspectMcpTool: (toolName: string) => void;
 }) {
+  const showRegisteredGroup = () => {
+    if (props.toolSourceFilter === "builtin") return false;
+    if (props.toolSourceFilter === "mcp") {
+      return props.filteredTools.length > 0 || props.mcpServers.length > 0;
+    }
+    return true;
+  };
+
+  const registeredTitle = () => {
+    switch (props.toolSourceFilter) {
+      case "custom":
+        return L("Custom Tools", "自定义工具");
+      case "connection":
+        return L("Connection Tools", "来自连接的工具");
+      case "mcp":
+        return L("MCP Tools", "来自 MCP 的工具");
+      default:
+        return L("Tools", "已注册工具");
+    }
+  };
+
+  const registeredHint = () => {
+    switch (props.toolSourceFilter) {
+      case "custom":
+        return L(
+          "Workspace Bash, HTTP, SQL, and TypeScript tools declared in config/tools.yaml.",
+          "在 config/tools.yaml 中声明的工作区 Bash、HTTP、SQL 与 TypeScript 工具。",
+        );
+      case "connection":
+        return L(
+          "Tools generated automatically from declared Connections and Knowledge Bases.",
+          "根据工作区外部连接与知识库自动生成的工具。",
+        );
+      case "mcp":
+        return L(
+          "Discovered tools exposed by connected MCP servers. Click any row to test.",
+          "由已连接 MCP 服务暴露的可用工具，点击任意行可展开调试。",
+        );
+      default:
+        return L(
+          "Custom, Connection, and MCP tools registered in this workspace.",
+          "当前工作区注册的自定义工具、连接工具与 MCP 工具。",
+        );
+    }
+  };
+
+  const emptyToolsMessage = () => {
+    if (props.toolSearch.trim()) {
+      return L("No tools match the current search.", "没有匹配当前搜索条件的工具。");
+    }
+    switch (props.toolSourceFilter) {
+      case "custom":
+        return L("No custom tools declared in config/tools.yaml yet.", "config/tools.yaml 中暂未声明自定义工具。");
+      case "connection":
+        return L("No connection tools available yet. Add a Connection first.", "暂无连接工具，请先在「连接」中添加外部连接。");
+      case "mcp":
+        return L("No MCP tools discovered yet.", "暂未发现可用的 MCP 工具。");
+      default:
+        return L("No workspace tools registered yet.", "当前工作区暂未注册工具。");
+    }
+  };
+
+  const showMcpCards = () =>
+    props.toolSourceFilter === "mcp" ||
+    (props.toolSourceFilter === "all" && props.mcpServers.length > 0);
+
   return (
     <Column max={780}>
       <View
@@ -223,11 +320,13 @@ export function ToolsRegistryView(props: {
           size="small"
           value={props.toolSourceFilter}
           options={[
-            { value: "all", label: L("All", "全部"), count: props.tools.length, testID: "tools-filter-all" },
-            { value: "local", label: L("Custom & Local", "自定义与连接"), count: props.localToolsCount, testID: "tools-filter-local" },
-            { value: "mcp", label: "MCP", count: props.mcpToolsCount, testID: "tools-filter-mcp" },
+            { value: "all", label: L("All", "全部"), count: props.allCount, testID: "tools-filter-all" },
+            { value: "builtin", label: L("Built-in", "内置"), count: props.builtinCount, testID: "tools-filter-builtin" },
+            { value: "custom", label: L("Custom", "自定义"), count: props.customCount, testID: "tools-filter-custom" },
+            { value: "connection", label: L("From Connection", "来自连接"), count: props.connectionCount, testID: "tools-filter-connection" },
+            { value: "mcp", label: L("From MCP", "来自 MCP"), count: props.mcpCount, testID: "tools-filter-mcp" },
           ]}
-          onChange={props.onToolSourceFilterChange}
+          onChange={(v) => props.onToolSourceFilterChange(v as ToolsRegistryFilter)}
         />
         <SearchField
           testID="tools-search-input"
@@ -240,22 +339,66 @@ export function ToolsRegistryView(props: {
         />
       </View>
 
-      <If when={props.toolSourceFilter !== "mcp" && props.builtinTools.length > 0}>
+      <If when={props.toolSourceFilter === "mcp" && showMcpCards()}>
+        <McpServersCard
+          mcpServers={props.mcpServers}
+          tools={props.allTools}
+          searchQuery={props.toolSearch}
+          mcpUsedBy={props.mcpUsedBy}
+          toolUsedBy={props.toolUsedBy}
+          expandedMcpName={props.expandedMcpName}
+          reconnecting={props.reconnectingMcp}
+          togglingApproval={props.togglingApproval}
+          onAddMcp={props.onAddMcp}
+          onToggleMcp={props.onToggleMcp}
+          onEditMcp={props.onEditMcp}
+          onDeleteMcp={props.onDeleteMcp}
+          onReconnectMcp={props.onReconnectMcp}
+          onToggleMcpApproval={props.onToggleMcpApproval}
+          onInspectMcpTool={props.onInspectMcpTool}
+        />
+      </If>
+
+      <If when={showRegisteredGroup()}>
         <SettingsGroup
-          testID="tools-builtin-group"
-          title={L("Built-in Tools", "内置工具（只读）")}
-          hint={L(
-            "Core utilities bundled with Marklet. Read-only and always available to workflows.",
-            "Marklet 内置的标准实用工具，不可编辑或删除，随时可供工作流调用。",
-          )}
+          testID="tools-registered-group"
+          title={registeredTitle()}
+          hint={registeredHint()}
         >
           <>
-            <Each of={props.builtinTools} key={(t) => t.name}>
+            <If when={props.filteredTools.length === 0}>
+              <SettingsItem first>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <Text style={{ fontSize: 13.5, color: colors.faint }}>
+                    {emptyToolsMessage()}
+                  </Text>
+                  <If when={props.toolSourceFilter === "custom" && !props.toolSearch.trim()}>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon="plus"
+                      label={L("New tool", "新建工具")}
+                      testID="tools-custom-empty-add-btn"
+                      onPress={props.onNewTool}
+                    />
+                  </If>
+                </View>
+              </SettingsItem>
+            </If>
+            <Each of={props.filteredTools} key={(t) => t.name}>
               {(tool, idx) => (
                 <ToolRowEntry
                   tool={tool()}
                   first={idx() === 0}
-                  readOnlyGroup
+                  usedByWorkflows={props.toolUsedBy[tool().name]}
                   selectedToolName={props.selectedToolName}
                   testInputMode={props.testInputMode}
                   showRawSchema={props.showRawSchema}
@@ -280,51 +423,78 @@ export function ToolsRegistryView(props: {
         </SettingsGroup>
       </If>
 
-      <SettingsGroup
-        testID="tools-registered-group"
-        title={L("Tools", "已注册工具")}
-        hint={L(
-          "Bash, HTTP, SQL, TypeScript, Connection, and MCP tools registered in this workspace.",
-          "当前工作区注册的 Bash、HTTP、SQL、TypeScript、连接及 MCP 工具。",
-        )}
+      <If when={props.toolSourceFilter === "all" && showMcpCards()}>
+        <McpServersCard
+          mcpServers={props.mcpServers}
+          tools={props.allTools}
+          searchQuery={props.toolSearch}
+          mcpUsedBy={props.mcpUsedBy}
+          toolUsedBy={props.toolUsedBy}
+          expandedMcpName={props.expandedMcpName}
+          reconnecting={props.reconnectingMcp}
+          togglingApproval={props.togglingApproval}
+          onAddMcp={props.onAddMcp}
+          onToggleMcp={props.onToggleMcp}
+          onEditMcp={props.onEditMcp}
+          onDeleteMcp={props.onDeleteMcp}
+          onReconnectMcp={props.onReconnectMcp}
+          onToggleMcpApproval={props.onToggleMcpApproval}
+          onInspectMcpTool={props.onInspectMcpTool}
+        />
+      </If>
+
+      <If
+        when={
+          (props.toolSourceFilter === "builtin" || props.toolSourceFilter === "all") &&
+          (props.builtinTools.length > 0 || props.toolSourceFilter === "builtin")
+        }
       >
-        <>
-          <If when={props.filteredTools.length === 0}>
-            <SettingsItem first>
-              <Text style={{ fontSize: 13.5, color: colors.faint }}>
-                {props.tools.length === 0
-                  ? L("No tools discovered yet", "暂未发现可用工具")
-                  : L("No tools match the current filter.", "没有匹配当前筛选条件的工具。")}
-              </Text>
-            </SettingsItem>
-          </If>
-          <Each of={props.filteredTools} key={(t) => t.name}>
-            {(tool, idx) => (
-              <ToolRowEntry
-                tool={tool()}
-                first={idx() === 0}
-                selectedToolName={props.selectedToolName}
-                testInputMode={props.testInputMode}
-                showRawSchema={props.showRawSchema}
-                testFormValues={props.testFormValues}
-                testArgsJson={props.testArgsJson}
-                testResult={props.testResult}
-                testing={props.testing}
-                togglingApproval={props.togglingApproval}
-                onToggleTool={props.onToggleTool}
-                onToggleMcpApproval={props.onToggleMcpApproval}
-                onEditTool={props.onEditTool}
-                onDeleteTool={props.onDeleteTool}
-                onSwitchTestInputMode={props.onSwitchTestInputMode}
-                onToggleRawSchema={props.onToggleRawSchema}
-                onTestFormValueChange={props.onTestFormValueChange}
-                onTestArgsJsonChange={props.onTestArgsJsonChange}
-                onRunTest={props.onRunTest}
-              />
-            )}
-          </Each>
-        </>
-      </SettingsGroup>
+        <SettingsGroup
+          testID="tools-builtin-group"
+          title={L("Built-in Tools", "内置工具（只读）")}
+          hint={L(
+            "Core utilities bundled with Marklet. Read-only and always available to workflows.",
+            "Marklet 内置的标准实用工具，不可编辑或删除，随时可供工作流调用。",
+          )}
+        >
+          <>
+            <If when={props.builtinTools.length === 0}>
+              <SettingsItem first>
+                <Text style={{ fontSize: 13.5, color: colors.faint }}>
+                  {L("No built-in tools match the current search.", "没有匹配当前搜索条件的内置工具。")}
+                </Text>
+              </SettingsItem>
+            </If>
+            <Each of={props.builtinTools} key={(t) => t.name}>
+              {(tool, idx) => (
+                <ToolRowEntry
+                  tool={tool()}
+                  first={idx() === 0}
+                  readOnlyGroup
+                  usedByWorkflows={props.toolUsedBy[tool().name]}
+                  selectedToolName={props.selectedToolName}
+                  testInputMode={props.testInputMode}
+                  showRawSchema={props.showRawSchema}
+                  testFormValues={props.testFormValues}
+                  testArgsJson={props.testArgsJson}
+                  testResult={props.testResult}
+                  testing={props.testing}
+                  togglingApproval={props.togglingApproval}
+                  onToggleTool={props.onToggleTool}
+                  onToggleMcpApproval={props.onToggleMcpApproval}
+                  onEditTool={props.onEditTool}
+                  onDeleteTool={props.onDeleteTool}
+                  onSwitchTestInputMode={props.onSwitchTestInputMode}
+                  onToggleRawSchema={props.onToggleRawSchema}
+                  onTestFormValueChange={props.onTestFormValueChange}
+                  onTestArgsJsonChange={props.onTestArgsJsonChange}
+                  onRunTest={props.onRunTest}
+                />
+              )}
+            </Each>
+          </>
+        </SettingsGroup>
+      </If>
     </Column>
   );
 }

@@ -11,14 +11,14 @@ use crate::llm::TokenUsage;
 use crate::registry::bash::{truncate_chars, ToolExecOutcome};
 use crate::testing::TestMockOutcome;
 
-use super::super::events::{BranchDecision, RunRecord, RunStatus, ToolCallTrace};
+use super::super::events::{BranchDecision, RunOrigin, RunRecord, RunStatus, ToolCallTrace};
 use super::budget_and_input::{
     classify_retrieval_empty, current_test_sandbox, is_test_isolation_error,
     maybe_intercept_eval_tool, maybe_record_eval_sql_rows, validate_tool_output_against_schema,
     wait_cancelled, ExecuteRunParams,
 };
 use super::control_and_state::{AttemptOutcome, AttemptResult};
-use super::orchestrator::execute_workflow_run;
+use super::orchestrator::execute_workflow_run_with_origin;
 
 struct SingleToolExecResult {
     status: RunStatus,
@@ -696,6 +696,11 @@ async fn execute_single_subworkflow(
         }
     };
 
+    let workflow_call_origin = || RunOrigin {
+        kind: "workflow_call".to_string(),
+        trigger_id: None,
+    };
+
     if let Some(sb) = current_test_sandbox() {
         let actors_file = crate::config::actors::load_actors_yaml(ws_path)?;
         let resolved_child_actor = child_actor.clone().with_resolved_groups(&actors_file);
@@ -712,7 +717,7 @@ async fn execute_single_subworkflow(
                     workspace_name: params.workspace.name.clone(),
                     workflow_name: child_wf.name.clone(),
                     source: format!("subworkflow:{}", parent_run.workflow_name),
-                    origin: parent_run.origin.clone(),
+                    origin: workflow_call_origin(),
                     actor: resolved_child_actor,
                     parent_trace_id: Some(parent_run.trace_id.clone()),
                     conversation_key: child_conv_key_rec.clone(),
@@ -742,7 +747,7 @@ async fn execute_single_subworkflow(
                             workspace_name: params.workspace.name.clone(),
                             workflow_name: child_wf.name.clone(),
                             source: format!("subworkflow:{}", parent_run.workflow_name),
-                            origin: parent_run.origin.clone(),
+                            origin: workflow_call_origin(),
                             actor: resolved_child_actor,
                             parent_trace_id: Some(parent_run.trace_id.clone()),
                             conversation_key: child_conv_key_rec.clone(),
@@ -776,7 +781,7 @@ async fn execute_single_subworkflow(
                                     .map_err(|e| format!("output_schema_violation: {e}"))?;
                                 let errs: Vec<String> = validator
                                     .iter_errors(&parsed)
-                                    .map(|e| format!("{} ({})", e, e.instance_path))
+                                    .map(|e| format!("{} ({})", e, e.instance_path()))
                                     .collect();
                                 if errs.is_empty() {
                                     Ok(())
@@ -820,7 +825,7 @@ async fn execute_single_subworkflow(
                             workspace_name: params.workspace.name.clone(),
                             workflow_name: child_wf.name.clone(),
                             source: format!("subworkflow:{}", parent_run.workflow_name),
-                            origin: parent_run.origin.clone(),
+                            origin: workflow_call_origin(),
                             actor: resolved_child_actor,
                             parent_trace_id: Some(parent_run.trace_id.clone()),
                             conversation_key: child_conv_key_rec,
@@ -865,7 +870,9 @@ async fn execute_single_subworkflow(
         conversation_key: child_conversation_key,
     };
 
-    let child_run = Box::pin(execute_workflow_run(child_params)).await?;
+    let child_run =
+        Box::pin(execute_workflow_run_with_origin(child_params, Some(workflow_call_origin())))
+            .await?;
     Ok((child_run, on_val, matched_case))
 }
 

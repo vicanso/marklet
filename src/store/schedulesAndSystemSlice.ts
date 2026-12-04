@@ -181,8 +181,8 @@ export async function upsertManagedService(
   await refreshSecrets(workspaceId);
   pushToast({
     title: originalId
-      ? L(`Updated service ${service.id}`, `已更新随启服务 ${service.id}`)
-      : L(`Created service ${service.id}`, `已创建随启服务 ${service.id}`),
+      ? L(`Updated service ${service.id}`, `已更新后台服务 ${service.id}`)
+      : L(`Created service ${service.id}`, `已创建后台服务 ${service.id}`),
     tone: "success",
   });
 }
@@ -198,7 +198,7 @@ export async function deleteManagedService(
   applyServicesOverview(res);
   await refreshSecrets(workspaceId);
   pushToast({
-    title: L(`Deleted service ${serviceId}`, `已删除随启服务 ${serviceId}`),
+    title: L(`Deleted service ${serviceId}`, `已删除后台服务 ${serviceId}`),
     tone: "info",
   });
 }

@@ -1,4 +1,4 @@
-import { batch, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import { batch, effect, type JSX, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import {
   convertToMultiStep,
@@ -10,9 +10,9 @@ import {
   scanInputVariables,
   serializeWorkflowMarkdown,
 } from "../lib/workflowSerializer";
-import { createDefaultStep } from "../lib/workflowTemplates";
 import type {
   ModelConfig,
+  RunDetail,
   SecretInfo,
   StepDefinition,
   TokenBudgetStatus,
@@ -20,18 +20,32 @@ import type {
   WorkflowDetail,
   WorkflowSummary,
 } from "../store/types";
-import { alpha, Badge, Button, cardEdge, CodeEditor, colors, corner, Icon, mono, tints } from "../ui";
+import {
+  alpha,
+  Button,
+  colors,
+  corner,
+  Empty,
+  Icon,
+  Segmented,
+  SplitPane,
+  SplitPaneGroup,
+  tints,
+} from "../ui";
 import { TokenBudgetAlertBanner } from "./TokenBudgetView";
 import {
   buildModelOptions,
   deleteStepFromDoc,
   duplicateStepInDoc,
-  moveStepInDoc,
   renameStepInDoc,
 } from "./workflow-builder/helpers";
-import { WorkflowInputSchemaCard } from "./workflow-builder/WorkflowInputSchemaCard";
-import { WorkflowSettingsCard } from "./workflow-builder/WorkflowSettingsCard";
-import { type AddStepKind, WorkflowStepList } from "./workflow-builder/WorkflowStepList";
+import {
+  applyTerminalFixInDoc,
+  cleanDisallowedFieldsInDoc,
+  type DiagnosticQuickFix,
+} from "./workflow-builder/inspector/inlineDiagnostics";
+import { WorkflowConfigurePanel } from "./workflow-builder/inspector/WorkflowConfigurePanel";
+import { type FlowSelectionTarget, WorkflowFlowCanvas } from "./workflow-flow";
 
 export {
   computeArgsForToolSwitch,
@@ -50,22 +64,29 @@ export interface WorkflowVisualBuilderProps {
   tools: UnifiedToolInfo[];
   workflows?: WorkflowSummary[];
   budgetStatus?: TokenBudgetStatus | null;
+  selectedTarget?: FlowSelectionTarget | null;
+  onSelectTarget?: (target: FlowSelectionTarget) => void;
+  panelMode?: "configure" | "debug";
+  onChangePanelMode?: (mode: "configure" | "debug") => void;
+  focusTargetRequest?: { target: FlowSelectionTarget; seq: number } | null;
+  onClearFocusTarget?: () => void;
   focusStepRequest?: { stepId: string; seq: number } | null;
+  liveRunDetail?: RunDetail | null;
   compact?: boolean;
   onChangeMarkdown: (nextMarkdown: string) => void;
   onSwitchToMarkdown: () => void;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
+  renderDebugPanel?: () => JSX.Element;
 }
 
 export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
   const doc = signal<EditableWorkflowDoc | null>(null);
-  const selectedStepId = signal<string | null>(null);
-  const inspectorExpanded = signal(false);
+  const localTarget = signal<FlowSelectionTarget>({ kind: "workflow" });
+  const localPanelMode = signal<"configure" | "debug">("configure");
   const hydrateVersion = signal(0);
+  const focusSeq = signal(0);
+  const inputsOpen = signal(true);
 
-  const settingsOpen = signal(false);
-  const inputsOpen = signal(false);
-
-  // Local input schema drafts to prevent mid-typing re-formatting/cursor jitter
   const inputRows = signal<InputFieldSchemaRow[]>([]);
   const enumDrafts = signal<Record<number, string>>({});
 
@@ -73,6 +94,26 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
   let lastWorkflowName: string | null = null;
   let lastWasStaleParsed = false;
   let lastFocusSeq = 0;
+  let lastFocusTargetSeq = 0;
+
+  const activeTarget = (): FlowSelectionTarget => props.selectedTarget ?? localTarget();
+  const activePanelMode = (): "configure" | "debug" => props.panelMode ?? localPanelMode();
+
+  const selectTarget = (target: FlowSelectionTarget) => {
+    if (props.onSelectTarget) {
+      props.onSelectTarget(target);
+    } else {
+      localTarget.set(target);
+    }
+  };
+
+  const changePanelMode = (mode: "configure" | "debug") => {
+    if (props.onChangePanelMode) {
+      props.onChangePanelMode(mode);
+    } else {
+      localPanelMode.set(mode);
+    }
+  };
 
   const hydrateInputRows = (schema: Record<string, unknown> | null) => {
     const rows = inputSchemaToRows(schema);
@@ -113,7 +154,6 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
       lastWasStaleParsed = false;
       batch(() => {
         doc.set(null);
-        selectedStepId.set(null);
       });
       return;
     }
@@ -121,21 +161,23 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
     const hydrated = parsedToEditableDoc(parsed, raw);
     lastEmittedMarkdown = raw;
     lastWasStaleParsed = isStaleParsed;
-    const curSelected = untracked(() => selectedStepId());
-    const stillValid = curSelected && hydrated.steps.some((s) => s.id === curSelected);
-    const nextSelected = stillValid ? curSelected : (hydrated.steps[0]?.id ?? null);
+    const curTarget = untracked(() => activeTarget());
+    const targetInvalidStep =
+      curTarget.kind === "step" && !hydrated.steps.some((s) => s.id === curTarget.stepId);
 
     batch(() => {
       doc.set(hydrated);
       hydrateInputRows(hydrated.input_schema);
 
       if (workflowSwitched) {
-        settingsOpen.set(false);
-        inputsOpen.set(false);
-        inspectorExpanded.set(false);
+        inputsOpen.set(true);
+        if (!props.onSelectTarget) {
+          selectTarget({ kind: "workflow" });
+        }
+      } else if (targetInvalidStep) {
+        selectTarget({ kind: "workflow" });
       }
 
-      selectedStepId.set(nextSelected);
       hydrateVersion.update((v) => v + 1);
     });
   });
@@ -146,10 +188,27 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
     if (!req || req.seq === lastFocusSeq || !curDoc) return;
     if (!curDoc.steps.some((s) => s.id === req.stepId)) return;
     lastFocusSeq = req.seq;
-    batch(() => {
-      selectedStepId.set(req.stepId);
-      inspectorExpanded.set(true);
-    });
+    focusSeq.update((n) => n + 1);
+    selectTarget({ kind: "step", stepId: req.stepId });
+    changePanelMode("configure");
+  });
+
+  effect(() => {
+    const req = props.focusTargetRequest;
+    const curDoc = doc();
+    if (!req || req.seq === lastFocusTargetSeq || !curDoc) return;
+    const target = req.target;
+    if (
+      target.kind === "step" &&
+      !curDoc.steps.some((s) => s.id === target.stepId)
+    ) {
+      return;
+    }
+    lastFocusTargetSeq = req.seq;
+    focusSeq.update((n) => n + 1);
+    selectTarget(target);
+    changePanelMode("configure");
+    props.onClearFocusTarget?.();
   });
 
   const commitDoc = (next: EditableWorkflowDoc) => {
@@ -166,36 +225,30 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
     commitDoc(updater(cur));
   };
 
-  const selectedStepIndex = (): number => {
-    const d = doc();
-    const sid = selectedStepId();
-    if (!d || !sid) return -1;
-    return d.steps.findIndex((s) => s.id === sid);
-  };
-
-  const updateSelectedStep = (updater: (step: StepDefinition) => StepDefinition) => {
-    const sid = selectedStepId();
-    if (!sid) return;
+  const updateStepAt = (
+    stepIndex: number,
+    updater: (step: StepDefinition) => StepDefinition,
+  ) => {
     updateDoc((prev) => ({
       ...prev,
-      steps: prev.steps.map((s) => (s.id === sid ? updater(s) : s)),
+      steps: prev.steps.map((s, idx) => (idx === stepIndex ? updater(s) : s)),
     }));
   };
 
-  const applyDocAndSelection = (
+  const applyDocAndTarget = (
     nextDoc: EditableWorkflowDoc,
-    nextStepId: string | null,
-    expandInspector = false,
+    nextTarget: FlowSelectionTarget,
+    switchToConfigure = true,
   ) => {
     const md = serializeWorkflowMarkdown(nextDoc);
     lastEmittedMarkdown = md;
     lastWasStaleParsed = false;
     batch(() => {
-      selectedStepId.set(nextStepId);
-      if (expandInspector) {
-        inspectorExpanded.set(true);
-      }
       doc.set(nextDoc);
+      selectTarget(nextTarget);
+      if (switchToConfigure) {
+        changePanelMode("configure");
+      }
     });
     props.onChangeMarkdown(md);
   };
@@ -203,50 +256,61 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
   const handleRenameStep = (oldId: string, nextId: string) => {
     const curDoc = doc();
     if (!curDoc) return;
-    applyDocAndSelection(renameStepInDoc(curDoc, oldId, nextId), nextId, true);
+    applyDocAndTarget(
+      renameStepInDoc(curDoc, oldId, nextId),
+      { kind: "step", stepId: nextId },
+      true,
+    );
   };
 
-  const handleAddStep = (kind: AddStepKind) => {
+  const handleInsertAt = (
+    insertIndex: number,
+    created: {
+      steps: StepDefinition[];
+      prompts: Record<string, string>;
+      selectId: string;
+    },
+  ) => {
     const curDoc = doc();
     if (!curDoc) return;
-    const availWfs = (props.workflows ?? [])
-      .map((w) => w.name)
-      .filter((n) => n !== curDoc.name);
-    const selIdx = selectedStepIndex();
-    const insertAt = selIdx >= 0 ? selIdx + 1 : curDoc.steps.length;
-    const created = createDefaultStep(
-      kind,
-      curDoc.steps,
-      props.tools,
-      availWfs,
-      selIdx >= 0 ? selIdx : undefined,
-    );
+    const boundedIdx = Math.max(0, Math.min(insertIndex, curDoc.steps.length));
     const nextSteps = [...curDoc.steps];
-    nextSteps.splice(insertAt, 0, ...created.steps);
-    applyDocAndSelection(
+    nextSteps.splice(boundedIdx, 0, ...created.steps);
+    applyDocAndTarget(
       {
         ...curDoc,
         is_single_prompt: false,
         steps: nextSteps,
         prompts: { ...curDoc.prompts, ...created.prompts },
       },
-      created.selectId,
+      { kind: "step", stepId: created.selectId },
       true,
     );
   };
 
-  const handleMoveStep = (index: number, delta: -1 | 1) => {
+  const handleReorder = (fromIndex: number, toIndex: number) => {
     const curDoc = doc();
     if (!curDoc) return;
-    const nextDoc = moveStepInDoc(curDoc, index, delta);
-    if (nextDoc) commitDoc(nextDoc);
+    if (
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= curDoc.steps.length ||
+      toIndex >= curDoc.steps.length ||
+      fromIndex === toIndex
+    ) {
+      return;
+    }
+    const nextSteps = [...curDoc.steps];
+    const [moved] = nextSteps.splice(fromIndex, 1);
+    nextSteps.splice(toIndex, 0, moved);
+    commitDoc({ ...curDoc, steps: nextSteps });
   };
 
   const handleDuplicateStep = (index: number) => {
     const curDoc = doc();
     if (!curDoc) return;
     const res = duplicateStepInDoc(curDoc, index);
-    if (res) applyDocAndSelection(res.nextDoc, res.newId, true);
+    if (res) applyDocAndTarget(res.nextDoc, { kind: "step", stepId: res.newId }, true);
   };
 
   const handleDeleteStep = (index: number) => {
@@ -254,11 +318,61 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
     if (!curDoc) return;
     const res = deleteStepFromDoc(curDoc, index);
     if (!res) return;
-    if (selectedStepId() === res.removedId) {
-      applyDocAndSelection(res.nextDoc, res.fallbackId);
+    const curTarget = activeTarget();
+    if (curTarget.kind === "step" && curTarget.stepId === res.removedId) {
+      applyDocAndTarget(
+        res.nextDoc,
+        res.fallbackId ? { kind: "step", stepId: res.fallbackId } : { kind: "workflow" },
+        false,
+      );
     } else {
       commitDoc(res.nextDoc);
     }
+  };
+
+  const handleApplyDocMutation = (
+    nextDoc: EditableWorkflowDoc,
+    selectStepId?: string | null,
+  ) => {
+    const curTarget = activeTarget();
+    if (typeof selectStepId === "string" && selectStepId) {
+      const targetExists = nextDoc.steps.some((s) => s.id === selectStepId);
+      const isNewInsertion = !doc()?.steps.some((s) => s.id === selectStepId);
+      if (targetExists) {
+        applyDocAndTarget(
+          nextDoc,
+          { kind: "step", stepId: selectStepId },
+          isNewInsertion,
+        );
+        return;
+      }
+    }
+    if (
+      curTarget.kind === "step" &&
+      !nextDoc.steps.some((s) => s.id === curTarget.stepId)
+    ) {
+      const fallback = nextDoc.steps[0]?.id;
+      applyDocAndTarget(
+        nextDoc,
+        fallback ? { kind: "step", stepId: fallback } : { kind: "workflow" },
+        false,
+      );
+      return;
+    }
+    commitDoc(nextDoc);
+  };
+
+  const handleConvertToMultiStep = () => {
+    const curDoc = doc();
+    if (!curDoc) return;
+    applyDocAndTarget(convertToMultiStep(curDoc), { kind: "step", stepId: "main" }, true);
+  };
+
+  const handleChangeSinglePrompt = (markdown: string) => {
+    updateDoc((prev) => ({
+      ...prev,
+      prompts: { ...prev.prompts, main: markdown },
+    }));
   };
 
   const commitInputRows = (nextRows: InputFieldSchemaRow[]) => {
@@ -327,15 +441,17 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
     commitInputRows(nextRows);
   };
 
-  const handleSelectStepToggle = (stepId: string) => {
-    if (selectedStepId() === stepId) {
-      inspectorExpanded.set(!inspectorExpanded());
-    } else {
-      batch(() => {
-        selectedStepId.set(stepId);
-        inspectorExpanded.set(true);
-      });
+  const handleApplyQuickFix = (fix: DiagnosticQuickFix) => {
+    const curDoc = doc();
+    if (fix.kind === "set_terminal" && curDoc) {
+      commitDoc(applyTerminalFixInDoc(curDoc, fix.targetStepId));
+      return;
     }
+    if (fix.kind === "remove_disallowed_fields" && curDoc) {
+      commitDoc(cleanDisallowedFieldsInDoc(curDoc, fix.targetStepId));
+      return;
+    }
+    props.onApplyQuickFix?.(fix);
   };
 
   const modelOptions = () =>
@@ -344,205 +460,194 @@ export function WorkflowVisualBuilder(props: WorkflowVisualBuilderProps) {
       defaultModel: props.defaultModel,
     });
 
-  const handleConvertToMultiStep = () => {
-    const curDoc = doc();
-    if (!curDoc) return;
-    applyDocAndSelection(convertToMultiStep(curDoc), "main", true);
-  };
-
   const parseErrors = () =>
     (props.detail?.diagnostics ?? []).filter((d) => d.severity === "error");
 
   return (
-    <Scroll style={{ flex: 1 }}>
-      <View
-        style={{
-          padding: props.compact ? 14 : 20,
-          gap: 16,
-          maxWidth: 960,
-          width: "100%",
-          alignSelf: "center",
-        }}
-      >
-        <If
-          when={Boolean(doc())}
-          else={
-            <View
-              testID="wf-visual-parse-fallback"
-              style={{
-                padding: 16,
-                borderRadius: corner.field + 2,
-                borderCurve: "continuous",
-                borderWidth: 1,
-                borderColor: alpha(colors.danger, 0.35),
-                backgroundColor: tints.danger,
-                gap: 12,
-              }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <Icon name="alert" size={18} tint={colors.danger} />
-                <Text style={{ fontSize: 14.5, fontWeight: "600", color: colors.danger }}>
-                  {L(
-                    "Visual Builder paused: invalid YAML frontmatter",
-                    "无法加载可视化编排：YAML Frontmatter 存在语法错误",
-                  )}
-                </Text>
-              </View>
-              <Text style={{ fontSize: 13, lineHeight: 19, color: colors.text }}>
+    <If
+      when={doc()}
+      else={
+        <View style={{ flex: 1, padding: 24, justifyContent: "center", alignItems: "center" }}>
+          <View
+            testID="wf-visual-parse-fallback"
+            style={{
+              maxWidth: 580,
+              width: "100%",
+              padding: 18,
+              borderRadius: corner.field + 2,
+              borderCurve: "continuous",
+              borderWidth: 1,
+              borderColor: alpha(colors.danger, 0.35),
+              backgroundColor: tints.danger,
+              gap: 12,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Icon name="alert" size={18} tint={colors.danger} />
+              <Text style={{ fontSize: 14.5, fontWeight: "600", color: colors.danger }}>
                 {L(
-                  "Fix the frontmatter syntax in Markdown view first. Your raw Markdown draft is preserved safely.",
-                  "请先在源码视图中修复语法错误；当前草稿内容已完整保留，不会被覆盖。",
+                  "Visual editor paused: invalid workflow definition",
+                  "无法加载可视化编排：工作流定义存在语法错误",
                 )}
               </Text>
-              <If when={parseErrors().length > 0}>
-                <View style={{ gap: 4 }}>
-                  <Each
-                    of={parseErrors().slice(0, 3)}
-                    key={(d) => `${d.line}:${d.code}:${d.message}`}
-                  >
-                    {(diag) => (
-                      <Text style={{ fontFamily: mono, fontSize: 12, color: colors.danger }}>
-                        {`L${diag().line + 1} [${diag().code}] ${diag().message}`}
-                      </Text>
-                    )}
-                  </Each>
-                </View>
-              </If>
-              <View style={{ flexDirection: "row" }}>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  icon="edit"
-                  label={L("Fix in Markdown", "前往源码修复")}
-                  testID="wf-fix-in-markdown-btn"
-                  onPress={() => props.onSwitchToMarkdown()}
-                />
-              </View>
             </View>
-          }
-        >
-          <>
-            {/* Live Token Budget Tripped-Breaker Alert (visible even when Settings card is collapsed) */}
+            <Text style={{ fontSize: 13, lineHeight: 19, color: colors.text }}>
+              {L(
+                "View in source to resolve syntax or unrecognized YAML fields. Your draft is safely preserved.",
+                "请在源码视图中修复语法或未识别的 YAML 字段；当前草稿内容已完整保留。",
+              )}
+            </Text>
+            <If when={parseErrors().length > 0}>
+              <View style={{ gap: 4 }}>
+                <Each
+                  of={parseErrors().slice(0, 3)}
+                  key={(d) => `${d.line}:${d.code}:${d.message}`}
+                >
+                  {(diag) => (
+                    <Text style={{ fontSize: 12.5, color: colors.danger }}>
+                      {diag().message}
+                    </Text>
+                  )}
+                </Each>
+              </View>
+            </If>
+            <View style={{ flexDirection: "row" }}>
+              <Button
+                size="sm"
+                variant="primary"
+                icon="edit"
+                label={L("View in source", "在源码中查看")}
+                testID="wf-view-in-source-btn"
+                onPress={() => props.onSwitchToMarkdown()}
+              />
+            </View>
+          </View>
+        </View>
+      }
+    >
+      {(activeDoc) => (
+      <SplitPaneGroup axis="horizontal">
+        {/* Left Pane: Interactive Flow Canvas (Start -> Steps -> Output) */}
+        <SplitPane minSize={380} style={{ backgroundColor: colors.background }}>
+          <View testID="wf-flow-canvas-pane" style={{ flex: 1 }}>
             <TokenBudgetAlertBanner
               status={props.budgetStatus}
               testID="wf-builder-budget-tripped"
             />
 
-            {/* 1. Workflow Settings & Schedule Card */}
-            <WorkflowSettingsCard
-              doc={doc()!}
-              open={settingsOpen()}
-              onToggleOpen={() => settingsOpen.update((v) => !v)}
-              modelOptions={modelOptions()}
-              budgetStatus={props.budgetStatus}
-              onUpdateDoc={updateDoc}
-            />
+            <View style={{ flex: 1 }}>
+              <WorkflowFlowCanvas
+                doc={activeDoc()}
+                selectedTarget={activeTarget()}
+                onSelectTarget={selectTarget}
+                diagnostics={props.detail?.diagnostics ?? []}
+                parsed={props.detail?.parsed ?? null}
+                tools={props.tools}
+                workflows={props.workflows}
+                onInsertAt={handleInsertAt}
+                onApplyDocMutation={handleApplyDocMutation}
+                onReorder={handleReorder}
+                onDuplicateStep={handleDuplicateStep}
+                onDeleteStep={handleDeleteStep}
+                onConvertToMultiStep={handleConvertToMultiStep}
+                onChangeSinglePrompt={handleChangeSinglePrompt}
+                liveRunDetail={activePanelMode() === "debug" ? (props.liveRunDetail ?? null) : null}
+                compact={props.compact}
+              />
+            </View>
+          </View>
+        </SplitPane>
 
-            {/* 2. Visual Input Schema Card */}
-            <WorkflowInputSchemaCard
-              open={inputsOpen()}
-              onToggleOpen={() => inputsOpen.update((v) => !v)}
-              inputRows={inputRows()}
-              enumDrafts={enumDrafts()}
-              onCommitInputRows={commitInputRows}
-              onSetEnumDrafts={(next) => enumDrafts.set(next)}
-              onUpdateEnumDraft={(idx, val) =>
-                enumDrafts.update((prev) => ({ ...prev, [idx]: val }))
-              }
-              onScanInputs={handleScanInputs}
-              onAddInputRow={handleAddInputRow}
-            />
+        {/* Right Pane: Configure | Debug Inspector */}
+        <SplitPane
+          size={410}
+          minSize={350}
+          maxSize={520}
+          style={{ backgroundColor: colors.surface }}
+        >
+          <View style={{ flex: 1 }}>
+            <View
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 10,
+                borderBottomWidth: 1,
+                borderBottomColor: colors.line,
+                backgroundColor: colors.surface,
+              }}
+            >
+              <Segmented
+                fill
+                size="small"
+                value={activePanelMode()}
+                accessibilityLabel={L("Inspector mode", "检查器模式")}
+                options={[
+                  {
+                    value: "configure",
+                    label: L("Configure", "配置"),
+                    testID: "wf-panel-mode-configure",
+                  },
+                  {
+                    value: "debug",
+                    label: L("Debug", "调试"),
+                    testID: "wf-panel-mode-debug",
+                  },
+                ]}
+                onChange={changePanelMode}
+              />
+            </View>
 
-            {/* 3. Single-Prompt Prompt Editor OR Interactive Step Pipeline */}
             <If
-              when={Boolean(doc()?.is_single_prompt)}
+              when={activePanelMode() === "configure"}
               else={
-                <WorkflowStepList
-                  doc={doc()!}
-                  selectedStepId={selectedStepId()}
-                  inspectorExpanded={inspectorExpanded()}
-                  hydrateVersion={hydrateVersion()}
-                  inputRows={inputRows()}
-                  models={props.models}
-                  secrets={props.secrets}
-                  tools={props.tools}
-                  workflows={props.workflows}
-                  diagnostics={props.detail?.diagnostics ?? []}
-                  parsed={props.detail?.parsed ?? null}
-                  onSelectStepToggle={handleSelectStepToggle}
-                  onCollapseInspector={() => inspectorExpanded.set(false)}
-                  onAddStep={handleAddStep}
-                  onMoveStep={handleMoveStep}
-                  onDuplicateStep={handleDuplicateStep}
-                  onDeleteStep={handleDeleteStep}
-                  onRenameStep={handleRenameStep}
-                  onUpdateDoc={updateDoc}
-                  onUpdateSelectedStep={updateSelectedStep}
-                />
+                props.renderDebugPanel ? (
+                  props.renderDebugPanel()
+                ) : (
+                  <Empty
+                    icon="play"
+                    title={L("Debug panel unavailable", "调试面板未挂载")}
+                    description={L(
+                      "Open this workflow in the editor to debug live runs.",
+                      "请在工作流编辑器中运行调试。",
+                    )}
+                    style={{ flex: 1 }}
+                  />
+                )
               }
             >
-              <View
-                testID="wf-single-prompt-card"
-                style={{
-                  borderRadius: corner.field + 2,
-                  borderCurve: "continuous",
-                  borderWidth: 1,
-                  borderColor: cardEdge(),
-                  backgroundColor: colors.surface,
-                  overflow: "hidden",
-                }}
-              >
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    paddingHorizontal: 14,
-                    paddingVertical: 11,
-                    borderBottomWidth: 1,
-                    borderBottomColor: cardEdge(),
-                  }}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    <Icon name="document" size={15} tint={colors.muted} />
-                    <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
-                      {L("Prompt", "提示词正文")}
-                    </Text>
-                    <Badge
-                      size="sm"
-                      variant="info"
-                      label={L("Single prompt", "单步模式")}
-                    />
-                  </View>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    icon="layers"
-                    label={L("Convert to multi-step", "转为多步工作流")}
-                    testID="wf-convert-multistep-btn"
-                    onPress={handleConvertToMultiStep}
-                  />
-                </View>
-                <View style={{ padding: 12 }}>
-                  <CodeEditor
-                    testID="wf-single-prompt-editor"
-                    value={doc()?.prompts.main ?? ""}
-                    language="markdown"
-                    minHeight={220}
-                    onChange={(val) =>
-                      updateDoc((prev) => ({
-                        ...prev,
-                        prompts: { ...prev.prompts, main: val },
-                      }))
-                    }
-                  />
-                </View>
-              </View>
+              <WorkflowConfigurePanel
+                target={activeTarget()}
+                doc={activeDoc()}
+                parsed={props.detail?.parsed ?? null}
+                diagnostics={props.detail?.diagnostics ?? []}
+                hydrateVersion={hydrateVersion()}
+                focusSeq={focusSeq()}
+                inputRows={inputRows()}
+                inputSchemaOpen={inputsOpen()}
+                onToggleInputSchemaOpen={() => inputsOpen.update((v) => !v)}
+                enumDrafts={enumDrafts()}
+                onCommitInputRows={commitInputRows}
+                onSetEnumDrafts={(next) => enumDrafts.set(next)}
+                onUpdateEnumDraft={(idx, val) =>
+                  enumDrafts.update((prev) => ({ ...prev, [idx]: val }))
+                }
+                onScanInputs={handleScanInputs}
+                onAddInputRow={handleAddInputRow}
+                modelOptions={modelOptions()}
+                models={props.models}
+                secrets={props.secrets}
+                tools={props.tools}
+                workflows={props.workflows}
+                budgetStatus={props.budgetStatus}
+                onRenameStep={handleRenameStep}
+                onUpdateDoc={updateDoc}
+                onUpdateStep={updateStepAt}
+                onApplyQuickFix={handleApplyQuickFix}
+              />
             </If>
-          </>
-        </If>
-      </View>
-    </Scroll>
+          </View>
+        </SplitPane>
+      </SplitPaneGroup>
+      )}
+    </If>
   );
 }

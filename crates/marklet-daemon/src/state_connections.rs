@@ -353,6 +353,8 @@ impl DaemonState {
             "week_start": resolved.week_start.as_str(),
             "configured_timezone": file.timezone,
             "configured_week_start": file.week_start,
+            "default_token_budget": resolved.default_token_budget,
+            "configured_default_token_budget": file.default_token_budget,
             "diagnostics": diags,
         }))
     }
@@ -374,6 +376,8 @@ impl DaemonState {
             "week_start": resolved.week_start.as_str(),
             "configured_timezone": body.timezone,
             "configured_week_start": body.week_start,
+            "default_token_budget": resolved.default_token_budget,
+            "configured_default_token_budget": body.default_token_budget,
             "diagnostics": [],
         }))
     }

@@ -1,6 +1,7 @@
-import { Scroll, View } from "nsh";
+import { Text, View } from "nsh";
 import { ConnectionEditorDialog } from "../../components/ConnectionEditorDialog";
 import { McpEditorDialog } from "../../components/McpEditorDialog";
+import { ServiceEditorDialog } from "../../components/ServiceEditorDialog";
 import { ToolEditorDialog } from "../../components/ToolEditorDialog";
 import { L } from "../../lib/i18n";
 import {
@@ -12,66 +13,59 @@ import {
 } from "../../store/appStore";
 import type {
   ConnectionConfig,
+  ManagedServiceConfig,
   McpServerConfig,
-  McpServerStatus,
   ToolConfig,
-  UnifiedToolInfo,
 } from "../../store/types";
-import { Button, Column, PageBar, Segmented, SelectField } from "../../ui";
-import { McpServersCard } from "./McpServersCard";
-import { SandboxNetworkCard } from "./SandboxNetworkCard";
+import {
+  Button,
+  colors,
+  corner,
+  DropdownMenu,
+  duration,
+  focusRing,
+  font,
+  hovered,
+  Icon,
+  IconButton,
+  leading,
+  MenuRow,
+  PageBar,
+  press,
+  Segmented,
+  SelectField,
+  size,
+} from "../../ui";
 
-export type ToolsPageTab = "connections" | "tools" | "mcp" | "network";
+export type ToolsPageTab = "connections" | "tools" | "services";
 
-export function ToolsMcpTabPanel(props: {
-  mcpServers: McpServerStatus[];
-  tools: UnifiedToolInfo[];
-  expandedMcpName: string | null;
-  reconnecting: string | null;
-  togglingApproval: string | null;
-  onToggleMcp: (name: string) => void;
-  onEditMcp: (name: string) => void;
-  onDeleteMcp: (name: string) => void;
-  onReconnectMcp: (name: string) => void;
-  onToggleMcpApproval: (serverName: string, fullToolName: string, checked: boolean) => void;
-  onInspectMcpTool: (qualifiedName: string) => void;
-}) {
+function OverflowMenuTrigger(props: { label: string }) {
   return (
-    <Scroll style={{ flex: 1 }}>
-      <Column max={780}>
-        <McpServersCard
-          mcpServers={props.mcpServers}
-          tools={props.tools}
-          expandedMcpName={props.expandedMcpName}
-          reconnecting={props.reconnecting}
-          togglingApproval={props.togglingApproval}
-          onToggleMcp={props.onToggleMcp}
-          onEditMcp={props.onEditMcp}
-          onDeleteMcp={props.onDeleteMcp}
-          onReconnectMcp={props.onReconnectMcp}
-          onToggleMcpApproval={props.onToggleMcpApproval}
-          onInspectMcpTool={props.onInspectMcpTool}
-        />
-      </Column>
-    </Scroll>
-  );
-}
-
-export function ToolsNetworkTabPanel(props: {
-  allowedHosts: string[];
-  saving: boolean;
-  onSave: (hosts: string[]) => void;
-}) {
-  return (
-    <Scroll style={{ flex: 1 }}>
-      <Column max={780}>
-        <SandboxNetworkCard
-          allowedHosts={props.allowedHosts}
-          saving={props.saving}
-          onSave={props.onSave}
-        />
-      </Column>
-    </Scroll>
+    <View
+      role="button"
+      testID="tools-overflow-menu-btn"
+      accessibilityLabel={props.label}
+      hoverStyle={hovered()}
+      activeStyle={{ transform: [{ scale: press.control }] }}
+      focusVisibleStyle={focusRing()}
+      style={{
+        width: size.controlSm,
+        height: size.controlSm,
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: corner.control,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: colors.border,
+        transitionProperty: "background-color, transform",
+        transitionDuration: duration.settle,
+        transitionTimingFunction: "ease-out",
+      }}
+    >
+      <Text style={{ fontSize: 13, fontWeight: "600", color: colors.muted, lineHeight: 16 }}>
+        {"…"}
+      </Text>
+    </View>
   );
 }
 
@@ -82,10 +76,14 @@ export function ToolsPageModals(props: {
   toolDialogOpen: boolean;
   editingTool: ToolConfig | null;
   onToolDialogChange: (open: boolean) => void;
+  onToolSaved: (toolName: string, isNew: boolean) => void;
   mcpDialogOpen: boolean;
   editingMcp: McpServerConfig | null;
   onMcpDialogChange: (open: boolean) => void;
   onMcpSaved: (serverName: string, isNew: boolean) => void;
+  serviceDialogOpen: boolean;
+  editingService: ManagedServiceConfig | null;
+  onServiceDialogChange: (open: boolean) => void;
 }) {
   return (
     <>
@@ -98,12 +96,18 @@ export function ToolsPageModals(props: {
         open={props.toolDialogOpen}
         initial={props.editingTool}
         onOpenChange={props.onToolDialogChange}
+        onSaved={props.onToolSaved}
       />
       <McpEditorDialog
         open={props.mcpDialogOpen}
         initial={props.editingMcp}
         onOpenChange={props.onMcpDialogChange}
         onSaved={props.onMcpSaved}
+      />
+      <ServiceEditorDialog
+        open={props.serviceDialogOpen}
+        initial={props.editingService}
+        onOpenChange={props.onServiceDialogChange}
       />
     </>
   );
@@ -113,8 +117,10 @@ export function ToolsPageHeader(props: {
   tab: ToolsPageTab;
   showConnectionsYaml: boolean;
   showToolsYaml: boolean;
+  showServicesYaml: boolean;
   savingConnYaml: boolean;
   savingToolsYaml: boolean;
+  savingServicesYaml: boolean;
   generatingTypes: boolean;
   onSelectTab: (tab: ToolsPageTab) => void;
   onToggleConnectionsYaml: () => void;
@@ -125,6 +131,10 @@ export function ToolsPageHeader(props: {
   onNewTool: () => void;
   onSaveToolsYaml: () => void;
   onAddMcp: () => void;
+  onToggleServicesYaml: () => void;
+  onNewService: () => void;
+  onSaveServicesYaml: () => void;
+  onRefreshServices: () => void;
 }) {
   return (
     <PageBar
@@ -139,21 +149,13 @@ export function ToolsPageHeader(props: {
           options={[
             { value: "connections", label: L("Connections", "连接"), testID: "tools-tab-connections" },
             { value: "tools", label: L("Tools", "工具"), testID: "tools-tab-tools" },
-            { value: "mcp", label: "MCP", testID: "tools-tab-mcp" },
-            { value: "network", label: L("Network", "网络"), testID: "tools-tab-network" },
+            { value: "services", label: L("Background Services", "后台服务"), testID: "tools-tab-services" },
           ]}
           onChange={(id) => props.onSelectTab(id as ToolsPageTab)}
         />
 
         <If when={props.tab === "connections"}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Button
-              size="sm"
-              variant={props.showConnectionsYaml ? "secondary" : "ghost"}
-              label={props.showConnectionsYaml ? L("List", "列表") : "connections.yaml"}
-              testID="connections-yaml-toggle"
-              onPress={props.onToggleConnectionsYaml}
-            />
             <If
               when={props.showConnectionsYaml}
               else={
@@ -167,51 +169,118 @@ export function ToolsPageHeader(props: {
                 />
               }
             >
-              <Button
-                size="sm"
-                variant="primary"
-                icon="save"
-                label={L("Save", "保存")}
-                loading={props.savingConnYaml}
-                testID="save-connections-yaml-btn"
-                onPress={props.onSaveConnectionsYaml}
-              />
+              <>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  label={L("List", "列表")}
+                  testID="connections-yaml-back-btn"
+                  onPress={props.onToggleConnectionsYaml}
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon="save"
+                  label={L("Save", "保存")}
+                  loading={props.savingConnYaml}
+                  testID="save-connections-yaml-btn"
+                  onPress={props.onSaveConnectionsYaml}
+                />
+              </>
             </If>
+            <DropdownMenu
+              placement="bottom"
+              align="end"
+              trigger={<OverflowMenuTrigger label={L("Connections source & options", "连接源配置与更多操作")} />}
+            >
+              <MenuRow
+                icon="braces"
+                label={
+                  props.showConnectionsYaml
+                    ? L("Back to Connections", "返回连接列表")
+                    : "connections.yaml"
+                }
+                testID="connections-yaml-toggle"
+                onSelect={props.onToggleConnectionsYaml}
+              />
+            </DropdownMenu>
           </View>
         </If>
 
         <If when={props.tab === "tools"}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Button
-              size="sm"
-              variant="outline"
-              icon="braces"
-              label={L("Generate editor types", "生成编辑器类型声明")}
-              loading={props.generatingTypes}
-              testID="generate-types-btn"
-              onPress={props.onGenerateTypes}
-            />
-            <Button
-              size="sm"
-              variant={props.showToolsYaml ? "secondary" : "ghost"}
-              label={props.showToolsYaml ? L("List", "列表") : "tools.yaml"}
-              testID="tools-tab-yaml"
-              onPress={props.onToggleToolsYaml}
-            />
             <If
               when={props.showToolsYaml}
               else={
-                <Button
-                  size="sm"
-                  variant="primary"
-                  icon="plus"
-                  label={L("New tool", "新建工具")}
-                  testID="add-tool-btn"
-                  onPress={props.onNewTool}
-                />
+                <>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    icon="braces"
+                    label={L("Generate editor types", "生成编辑器类型声明")}
+                    loading={props.generatingTypes}
+                    testID="generate-types-btn"
+                    onPress={props.onGenerateTypes}
+                  />
+                  <DropdownMenu
+                    placement="bottom"
+                    align="end"
+                    trigger={
+                      <View
+                        role="button"
+                        testID="add-tool-source-btn"
+                        accessibilityLabel={L("Add tool source", "添加工具来源")}
+                        hoverStyle={{ opacity: 0.88 }}
+                        activeStyle={{ opacity: 0.78, transform: [{ scale: press.control }] }}
+                        focusVisibleStyle={focusRing()}
+                        style={{
+                          minHeight: size.controlSm,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 5,
+                          paddingHorizontal: 10,
+                          borderRadius: corner.control,
+                          borderCurve: "continuous",
+                          backgroundColor: colors.accentFill,
+                          transitionProperty: "opacity, transform",
+                          transitionDuration: duration.settle,
+                          transitionTimingFunction: "ease-out",
+                        }}
+                      >
+                        <Icon name="plus" size={14} tint={colors.onAccent} />
+                        <Text
+                          style={{
+                            fontSize: font.xs,
+                            lineHeight: leading.xs,
+                            fontWeight: "500",
+                            color: colors.onAccent,
+                          }}
+                        >
+                          {L("Add tool source", "添加工具来源")}
+                        </Text>
+                        <Icon name="chevron-down" size={12} tint={colors.onAccent} />
+                      </View>
+                    }
+                  >
+                    <>
+                      <MenuRow
+                        icon="plus"
+                        label={L("New tool", "新建工具")}
+                        testID="add-tool-btn"
+                        onSelect={props.onNewTool}
+                      />
+                      <MenuRow
+                        icon="plug"
+                        label={L("Add MCP server", "添加 MCP 服务")}
+                        testID="add-mcp-btn"
+                        onSelect={props.onAddMcp}
+                      />
+                    </>
+                  </DropdownMenu>
+                </>
               }
             >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <>
                 <View style={{ width: 170 }}>
                   <SelectField
                     size="sm"
@@ -225,26 +294,104 @@ export function ToolsPageHeader(props: {
                 </View>
                 <Button
                   size="sm"
+                  variant="ghost"
+                  label={L("List", "列表")}
+                  testID="tools-yaml-back-btn"
+                  onPress={props.onToggleToolsYaml}
+                />
+                <Button
+                  size="sm"
                   variant="primary"
                   icon="save"
                   label={L("Save", "保存")}
                   loading={props.savingToolsYaml}
+                  testID="save-tools-yaml-btn"
                   onPress={props.onSaveToolsYaml}
                 />
-              </View>
+              </>
             </If>
+            <DropdownMenu
+              placement="bottom"
+              align="end"
+              trigger={<OverflowMenuTrigger label={L("Tools source & options", "工具源配置与更多操作")} />}
+            >
+              <MenuRow
+                icon="braces"
+                label={props.showToolsYaml ? L("Back to Tools", "返回工具列表") : "tools.yaml"}
+                testID="tools-tab-yaml"
+                onSelect={props.onToggleToolsYaml}
+              />
+            </DropdownMenu>
           </View>
         </If>
 
-        <If when={props.tab === "mcp"}>
-          <Button
-            size="sm"
-            variant="primary"
-            icon="plus"
-            label={L("Add MCP", "添加 MCP")}
-            testID="add-mcp-btn"
-            onPress={props.onAddMcp}
-          />
+        <If when={props.tab === "services"}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <If
+              when={props.showServicesYaml}
+              else={
+                <>
+                  <IconButton
+                    icon="refresh"
+                    size="sm"
+                    label={L("Refresh background services", "刷新后台服务状态")}
+                    testID="services-refresh-btn"
+                    onPress={props.onRefreshServices}
+                  />
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    icon="plus"
+                    label={L("New service", "新建后台服务")}
+                    testID="services-add-btn"
+                    onPress={props.onNewService}
+                  />
+                </>
+              }
+            >
+              <>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  icon="refresh"
+                  label={L("Reload", "重新加载")}
+                  onPress={props.onRefreshServices}
+                />
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  label={L("List", "列表")}
+                  testID="services-yaml-back-btn"
+                  onPress={props.onToggleServicesYaml}
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon="save"
+                  label={L("Save", "保存")}
+                  loading={props.savingServicesYaml}
+                  testID="services-yaml-save-btn"
+                  onPress={props.onSaveServicesYaml}
+                />
+              </>
+            </If>
+            <DropdownMenu
+              placement="bottom"
+              align="end"
+              trigger={<OverflowMenuTrigger label={L("Services source & options", "后台服务配置与更多操作")} />}
+            >
+              <MenuRow
+                icon="braces"
+                label={
+                  props.showServicesYaml
+                    ? L("Back to Background Services", "返回后台服务列表")
+                    : "schedules.yaml"
+                }
+                testID="schedules-tab-yaml"
+                onSelect={props.onToggleServicesYaml}
+              />
+            </DropdownMenu>
+          </View>
         </If>
       </>
     </PageBar>

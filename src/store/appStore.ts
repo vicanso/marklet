@@ -67,6 +67,8 @@ import {
 
 export {
   type SettingsTab,
+  type ToolsTab,
+  type WorkflowDirectoryFilter,
   activeSection,
   closeRunDetail,
   closeWorkflowEditor,
@@ -89,10 +91,12 @@ export {
   getKnowledgeIndexStatuses,
   getKnowledgeIndexStatusFor,
   getLastTestRunSummary,
+  getLiveRunRecords,
   getManagedServices,
   getMarkletEnvDts,
   getMcpServerConfigs,
   getMcpServers,
+  getMcpUsedBy,
   getModels,
   getModelsYamlDraft,
   getPendingApprovalCount,
@@ -101,6 +105,8 @@ export {
   getPendingHumanInputs,
   getPendingRunWaitsCount,
   getRuns,
+  getRunsIncludeDebug,
+  getRunsOriginFilter,
   getSandboxAllowedHosts,
   getSchedulesYamlDraft,
   getScheduleStatuses,
@@ -125,9 +131,12 @@ export {
   getToolConfigFiles,
   getToolConfigs,
   getTools,
+  getToolsTab,
+  getToolUsedBy,
   getToolsYamlDraft,
   getUnresolvedFeedbackCount,
   getWorkflowDetail,
+  getWorkflowDirectoryFilter,
   getWorkflowDraft,
   getWorkflowLiveDetail,
   getWorkflowLiveTraceId,
@@ -151,6 +160,7 @@ export {
   isStatsLoading,
   isTestsRunning,
   isWindowVisible,
+  isWorkflowChooserOpen,
   isWorkflowEditorOpen,
   setActorsYamlDraft,
   setCommandPaletteOpen,
@@ -160,8 +170,11 @@ export {
   setNewRunModalOpen,
   setSchedulesYamlDraft,
   setSidebarOpen,
+  setToolsTab,
   setToolsYamlDraft,
   setWindowVisible,
+  setWorkflowChooserOpen,
+  setWorkflowDirectoryFilter,
   setWorkflowDraft,
   setWorkflowPaneTab,
 } from "./state";
@@ -192,6 +205,7 @@ export {
   refreshHumanInputs,
   refreshSessions,
   selectTrace,
+  setRunsOriginFilter,
   setSessionFilters,
   startWorkflowRun,
   submitHumanInput,
@@ -277,6 +291,7 @@ export async function openRunDetail(traceId: string) {
 
 export async function openWorkflowEditor(name: string) {
   storeSignals.section.set("workflows");
+  storeSignals.workflowChooserOpen.set(false);
   storeSignals.workflowEditorOpen.set(true);
   await openWorkflow(name);
 }
@@ -290,8 +305,12 @@ export function selectSection(next: AppSection) {
     void refreshSchedules();
     void refreshServices();
     void refreshKnowledgeGaps();
-  } else if (next === "schedules") {
+  } else if (next === "workflows") {
+    void refreshWorkflows();
     void refreshSchedules();
+  } else if (next === "tools") {
+    void refreshTools();
+    void refreshConnections().catch(() => {});
     void refreshServices();
   }
 }
@@ -332,6 +351,7 @@ export async function selectWorkspace(workspaceId: string) {
   savePersistedWorkspaceId(workspaceId);
   storeSignals.selectedWorkflowName.set(null);
   storeSignals.workflowDetail.set(null);
+  storeSignals.liveRunRecords.set({});
   await loadWorkspaceResources(workspaceId);
   await refreshStats();
 }
@@ -341,7 +361,11 @@ setPreferencesResetListener(() => {
   storeSignals.sessionWorkspaceFilter.set("all");
   storeSignals.sessionStatusFilter.set("all");
   storeSignals.sessionSourceFilter.set("all");
+  storeSignals.runsOriginFilter.set("all");
+  storeSignals.runsIncludeDebug.set(false);
   storeSignals.sessionHideEmpty.set(false);
+  storeSignals.workflowDirectoryFilter.set("all");
+  storeSignals.toolsTab.set("connections");
   storeSignals.statsRange.set("7d");
   storeSignals.statsScope.set("workspace");
   void refreshSessions();

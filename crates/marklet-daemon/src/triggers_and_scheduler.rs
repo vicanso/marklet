@@ -15,6 +15,7 @@ use marklet_core::config::workflow::{
     collect_workspace_workflow_names, collect_workspace_workflows, parse_workflow_markdown,
     validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
 };
+use marklet_core::config::workspace::resolve_effective_token_budget;
 use marklet_core::engine::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
 use marklet_core::engine::runner::{
     apply_input_defaults, check_workflow_token_budget, validate_run_input,
@@ -144,7 +145,9 @@ impl DaemonState {
                             continue;
                         }
 
-                        if let Some(budget) = &parsed.token_budget {
+                        if let Some((budget, _)) =
+                            resolve_effective_token_budget(&parsed, &rt.workspace_config)
+                        {
                             if let Err(reason) = check_workflow_token_budget(
                                 &self.store,
                                 &ws.id,

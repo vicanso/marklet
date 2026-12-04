@@ -145,12 +145,12 @@ export function ServiceEditorDialog(props: {
       width={600}
       title={
         props.initial
-          ? L(`Edit Background Service: ${props.initial.id}`, `编辑随启服务：${props.initial.id}`)
-          : L("New Background Service", "新建随应用启停服务")
+          ? L(`Edit Background Service: ${props.initial.id}`, `编辑后台服务：${props.initial.id}`)
+          : L("New Background Service", "新建后台服务")
       }
       description={L(
-        "Long-running scripts that launch with Marklet and stop cleanly when Marklet exits (stored in config/schedules.yaml).",
-        "随 Marklet 启动自动拉起常驻运行，并在退出应用时自动优雅清理进程组的后台服务（配置存入 config/schedules.yaml）。",
+        "Long-running local processes supervised by Marklet and stopped cleanly when Marklet exits (stored in config/schedules.yaml).",
+        "由 Marklet 托管运行的本地后台服务，可在应用启动时自动运行并在退出时优雅清理进程组（配置存入 config/schedules.yaml）。",
       )}
       onOpenChange={(open) => props.onOpenChange(open)}
     >
@@ -218,7 +218,7 @@ export function ServiceEditorDialog(props: {
             >
               <View style={{ flex: 1, gap: 2 }}>
                 <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
-                  {L("Auto-start on launch & stop on quit", "随应用启动自动拉起，退出时自动关闭")}
+                  {L("Auto-start on launch & stop on quit", "随应用自动启动，退出时自动停止")}
                 </Text>
                 <Text style={{ fontSize: 12, color: colors.muted }}>
                   {L(
@@ -254,7 +254,7 @@ export function ServiceEditorDialog(props: {
                   label={L("Startup Script File Path", "启动脚本路径")}
                   description={L(
                     "Workspace-relative or absolute path to a long-running executable/script.",
-                    "相对于工作区或绝对路径的常驻运行脚本。",
+                    "相对于工作区或绝对路径的后台可执行脚本。",
                   )}
                   required
                 >
@@ -367,7 +367,7 @@ export function ServiceEditorDialog(props: {
           <Button
             variant="primary"
             icon="save"
-            label={L("Save Service", "保存随启服务")}
+            label={L("Save Service", "保存后台服务")}
             loading={saving()}
             testID="service-save-btn"
             onPress={() => void handleSave()}

@@ -23,9 +23,14 @@ import {
   ToggleChipGroup,
 } from "../../ui";
 import { ScheduleEditor } from "../ScheduleEditor";
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inspector/inlineDiagnostics";
+import { InlineFieldDiagnosticCallout } from "./inspector/InlineFieldDiagnosticCallout";
 
 export interface WorkflowTriggersSectionProps {
   doc: EditableWorkflowDoc;
+  scheduleDiagnostic?: FieldDiagnosticSummary;
+  triggersDiagnostic?: FieldDiagnosticSummary;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
   onUpdateDoc: (updater: (prev: EditableWorkflowDoc) => EditableWorkflowDoc) => void;
 }
 
@@ -142,6 +147,7 @@ export function WorkflowTriggersSection(props: WorkflowTriggersSectionProps) {
               <Button
                 size="sm"
                 variant="ghost"
+                testID="wf-schedule-clear-btn"
                 label={L("Clear", "移除")}
                 onPress={() => props.onUpdateDoc((prev) => ({ ...prev, schedule: null }))}
               />
@@ -188,12 +194,22 @@ export function WorkflowTriggersSection(props: WorkflowTriggersSectionProps) {
             }
           />
         </If>
+        <InlineFieldDiagnosticCallout
+          summary={props.scheduleDiagnostic}
+          onApplyQuickFix={props.onApplyQuickFix}
+          testIDPrefix="wf-diag-schedule"
+        />
       </View>
 
       <Separator />
 
       {/* Triggers (webhook & file_watch) */}
       <View testID="wf-triggers-section" style={{ gap: 10 }}>
+        <InlineFieldDiagnosticCallout
+          summary={props.triggersDiagnostic}
+          onApplyQuickFix={props.onApplyQuickFix}
+          testIDPrefix="wf-diag-triggers"
+        />
         <View
           style={{
             flexDirection: "row",
@@ -395,7 +411,7 @@ export function WorkflowTriggersSection(props: WorkflowTriggersSectionProps) {
                           </View>
                         </View>
                         <Field
-                          label={L("Conversation key template", "会话键模板")}
+                          label={L("Conversation key template", "对话键模板")}
                           description={L(
                             "Optional key (e.g. {{body.sender_id}}) to continue a workflow Conversation on webhook delivery.",
                             "可选键模板（如 {{body.sender_id}}），用于在 Webhook 触发时续接多轮对话历史。",
@@ -403,7 +419,7 @@ export function WorkflowTriggersSection(props: WorkflowTriggersSectionProps) {
                         >
                           <Input
                             testID={`wf-trigger-conversation-key-${idx()}`}
-                            accessibilityLabel={L("Webhook conversation key", "Webhook 会话键模板")}
+                            accessibilityLabel={L("Webhook conversation key", "Webhook 对话键模板")}
                             value={trig().conversation?.key ?? ""}
                             placeholder="{{body.sender_id}}"
                             onChange={(val) =>

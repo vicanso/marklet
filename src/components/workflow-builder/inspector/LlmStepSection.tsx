@@ -90,12 +90,17 @@ export function VariableChipStrip(props: VariableChipStripProps) {
   );
 }
 
+import type { DiagnosticQuickFix, FieldDiagnosticSummary } from "./inlineDiagnostics";
+import { InlineFieldDiagnosticCallout } from "./InlineFieldDiagnosticCallout";
+
 export interface LlmBasicSectionProps {
   doc: EditableWorkflowDoc;
   step: StepDefinition;
   stepIndex: number;
   hydrateVersion: number;
   inputRows: InputFieldSchemaRow[];
+  fieldDiagnostics?: Record<string, FieldDiagnosticSummary>;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
   onUpdateDoc: (updater: (prev: EditableWorkflowDoc) => EditableWorkflowDoc) => void;
   onUpdateStep: (updater: (step: StepDefinition) => StepDefinition) => void;
 }
@@ -166,6 +171,11 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
               prompts: { ...prev.prompts, [sid]: val },
             }));
           }}
+        />
+        <InlineFieldDiagnosticCallout
+          summary={props.fieldDiagnostics?.prompt}
+          onApplyQuickFix={props.onApplyQuickFix}
+          testIDPrefix="wf-diag-step-prompt"
         />
       </View>
 
@@ -278,6 +288,11 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
             />
           </Field>
         </If>
+        <InlineFieldDiagnosticCallout
+          summary={props.fieldDiagnostics?.output_schema}
+          onApplyQuickFix={props.onApplyQuickFix}
+          testIDPrefix="wf-diag-step-output-schema"
+        />
       </View>
     </View>
   );
@@ -290,6 +305,8 @@ export interface LlmAdvancedSectionProps {
   secrets: SecretInfo[];
   tools: UnifiedToolInfo[];
   workflows?: WorkflowSummary[];
+  fieldDiagnostics?: Record<string, FieldDiagnosticSummary>;
+  onApplyQuickFix?: (fix: DiagnosticQuickFix) => void;
   onUpdateStep: (updater: (step: StepDefinition) => StepDefinition) => void;
 }
 
@@ -324,6 +341,11 @@ export function LlmAdvancedSection(props: LlmAdvancedSectionProps) {
               }
             />
           </Field>
+          <InlineFieldDiagnosticCallout
+            summary={props.fieldDiagnostics?.model}
+            onApplyQuickFix={props.onApplyQuickFix}
+            testIDPrefix="wf-diag-step-model"
+          />
         </View>
         <View style={{ flex: 1, minWidth: 110 }}>
           <Field label={L("Temperature", "温度（可选）")}>
@@ -349,6 +371,8 @@ export function LlmAdvancedSection(props: LlmAdvancedSectionProps) {
       <LlmAllowedToolsPicker
         tools={props.tools}
         whitelist={props.step.tools}
+        fieldDiagnostic={props.fieldDiagnostics?.tools}
+        onApplyQuickFix={props.onApplyQuickFix}
         onUpdateTools={(nextTools) =>
           props.onUpdateStep((s) => ({
             ...s,
@@ -429,6 +453,11 @@ export function LlmAdvancedSection(props: LlmAdvancedSectionProps) {
             </ToggleChipGroup>
           </If>
         </Field>
+        <InlineFieldDiagnosticCallout
+          summary={props.fieldDiagnostics?.workflows}
+          onApplyQuickFix={props.onApplyQuickFix}
+          testIDPrefix="wf-diag-step-workflows"
+        />
       </View>
     </View>
   );

@@ -3,11 +3,41 @@ use chrono::{DateTime, Utc};
 use crate::engine::events::{RunDetail, RunRecord, RunStatus, StepExecutionRecord};
 
 use super::rows::{
-    query_all, query_optional, row_str, row_to_approval, row_to_run, row_to_step, row_to_workspace,
-    summarize_trace_steps, APPROVAL_SELECT_COLS, RUN_SELECT_COLS, STEP_SELECT_COLS,
+    collect_descendant_trace_ids, parse_origin_filter, query_all, query_optional, row_str,
+    row_to_approval, row_to_run, row_to_step, row_to_workspace, summarize_trace_steps,
+    APPROVAL_SELECT_COLS, EFFECTIVE_ORIGIN_KIND_SQL, RUN_SELECT_COLS, STEP_SELECT_COLS,
 };
 use super::sqlite_shim::{params, Value};
 use super::{TursoStore, WorkspaceRecord};
+
+#[derive(Debug, Clone)]
+pub struct RunListFilter<'a> {
+    pub workspace_id: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub origin: Option<&'a str>,
+    pub include_debug: bool,
+    pub top_level: bool,
+    pub hide_empty: bool,
+    pub query: Option<&'a str>,
+    pub limit: usize,
+}
+
+impl Default for RunListFilter<'_> {
+    fn default() -> Self {
+        Self {
+            workspace_id: None,
+            status: None,
+            source: None,
+            origin: None,
+            include_debug: false,
+            top_level: true,
+            hide_empty: false,
+            query: None,
+            limit: 100,
+        }
+    }
+}
 
 impl TursoStore {
     pub async fn recover_orphaned_runs(&self) -> Result<(), String> {
@@ -301,8 +331,65 @@ impl TursoStore {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RunRecord>, String> {
-        self.list_runs_filtered(workspace_id, status, None, false, query, limit)
-            .await
+        self.list_runs_with_filter(&RunListFilter {
+            workspace_id,
+            status,
+            query,
+            limit,
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// Finds the global latest top-level eligible run in scope (before status/sub-origin/hide_empty/search filters).
+    pub(super) async fn find_latest_scoped_trace_id(
+        conn: &super::sqlite_shim::Connection,
+        filter: &RunListFilter<'_>,
+        origin_kinds: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Option<String>, String> {
+        let mut clauses: Vec<String> = vec!["parent_trace_id IS NULL".to_string()];
+        let mut bind_params: Vec<Value> = Vec::new();
+
+        if let Some(ws) = filter
+            .workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
+            bind_params.push(Value::from(ws.to_string()));
+            clauses.push(format!("workspace_id = ?{}", bind_params.len()));
+        }
+
+        let allow_eval = origin_kinds.is_some_and(|kinds| kinds.contains("eval"));
+        let allow_debug =
+            filter.include_debug || origin_kinds.is_some_and(|kinds| kinds.contains("debug"));
+        let mut excluded: Vec<&str> = Vec::new();
+        if !allow_debug {
+            excluded.push("'debug'");
+        }
+        if !allow_eval {
+            excluded.push("'eval'");
+        }
+        if !excluded.is_empty() {
+            clauses.push(format!(
+                "{EFFECTIVE_ORIGIN_KIND_SQL} NOT IN ({})",
+                excluded.join(", ")
+            ));
+        }
+
+        let sql = format!(
+            "SELECT trace_id FROM runs WHERE {} ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            clauses.join(" AND ")
+        );
+        query_optional(conn, &sql, bind_params, |row| row_str(row, 0)).await
+    }
+
+    pub(super) async fn latest_scoped_trace_id(
+        &self,
+        filter: &RunListFilter<'_>,
+    ) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().await;
+        let origin_kinds = parse_origin_filter(filter.origin);
+        Self::find_latest_scoped_trace_id(&conn, filter, origin_kinds.as_ref()).await
     }
 
     pub async fn list_runs_filtered(
@@ -314,15 +401,39 @@ impl TursoStore {
         query: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RunRecord>, String> {
+        self.list_runs_with_filter(&RunListFilter {
+            workspace_id,
+            status,
+            source: source_filter,
+            hide_empty,
+            query,
+            limit,
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn list_runs_with_filter(
+        &self,
+        filter: &RunListFilter<'_>,
+    ) -> Result<Vec<RunRecord>, String> {
         let conn = self.conn.lock().await;
         let mut clauses: Vec<String> = Vec::new();
         let mut bind_params: Vec<Value> = Vec::new();
 
-        if let Some(ws) = workspace_id.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+        if let Some(ws) = filter
+            .workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
             bind_params.push(Value::from(ws.to_string()));
             clauses.push(format!("workspace_id = ?{}", bind_params.len()));
         }
-        if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
+        if let Some(st) = filter
+            .status
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
             if st == "waiting_approval" {
                 clauses.push("status IN ('waiting_approval', 'waiting_input')".to_string());
             } else {
@@ -330,7 +441,8 @@ impl TursoStore {
                 clauses.push(format!("status = ?{}", bind_params.len()));
             }
         }
-        if let Some(src) = source_filter
+        if let Some(src) = filter
+            .source
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
         {
@@ -341,14 +453,46 @@ impl TursoStore {
                 clauses.push(format!("LOWER(source) = ?{}", bind_params.len()));
             }
         }
-        if hide_empty {
-            clauses.push(
-                "(total_tokens > 0 OR status IN ('queued', 'running', 'waiting_approval', 'waiting_input', 'failed', 'rejected'))"
-                    .to_string(),
-            );
+        let origin_kinds = parse_origin_filter(filter.origin);
+        if filter.hide_empty {
+            let latest_id =
+                Self::find_latest_scoped_trace_id(&conn, filter, origin_kinds.as_ref()).await?;
+            if let Some(latest_id) = latest_id {
+                bind_params.push(Value::from(latest_id));
+                clauses.push(format!(
+                    "(total_tokens > 0 OR status IN ('queued', 'running', 'waiting_approval', 'waiting_input', 'failed', 'rejected') OR trace_id = ?{})",
+                    bind_params.len()
+                ));
+            } else {
+                clauses.push(
+                    "(total_tokens > 0 OR status IN ('queued', 'running', 'waiting_approval', 'waiting_input', 'failed', 'rejected'))"
+                        .to_string(),
+                );
+            }
         }
-        clauses.push("COALESCE(origin_json, '') NOT LIKE '%\"kind\":\"eval\"%'".to_string());
-        clauses.push("LOWER(source) != 'eval'".to_string());
+        if filter.top_level {
+            clauses.push("parent_trace_id IS NULL".to_string());
+        }
+
+        if let Some(ref kinds) = origin_kinds {
+            let mut sorted_kinds: Vec<&str> = kinds.iter().map(String::as_str).collect();
+            sorted_kinds.sort_unstable();
+            let placeholders: Vec<String> = sorted_kinds
+                .into_iter()
+                .map(|k| {
+                    bind_params.push(Value::from(k.to_string()));
+                    format!("?{}", bind_params.len())
+                })
+                .collect();
+            clauses.push(format!(
+                "{EFFECTIVE_ORIGIN_KIND_SQL} IN ({})",
+                placeholders.join(", ")
+            ));
+        } else if filter.include_debug {
+            clauses.push(format!("{EFFECTIVE_ORIGIN_KIND_SQL} != 'eval'"));
+        } else {
+            clauses.push(format!("{EFFECTIVE_ORIGIN_KIND_SQL} NOT IN ('debug', 'eval')"));
+        }
 
         let where_sql = if clauses.is_empty() {
             String::new()
@@ -356,25 +500,52 @@ impl TursoStore {
             format!(" WHERE {}", clauses.join(" AND "))
         };
 
-        let fetch_limit = if query.map(str::trim).is_some_and(|s| !s.is_empty()) {
-            (limit.max(50) * 4) as i64
+        let has_query = filter.query.map(str::trim).is_some_and(|s| !s.is_empty());
+        let sql = if has_query || !filter.top_level {
+            format!("SELECT {RUN_SELECT_COLS} FROM runs{where_sql} ORDER BY started_at DESC, rowid DESC")
         } else {
-            limit.max(1) as i64
+            bind_params.push(Value::from(filter.limit.max(1) as i64));
+            let limit_idx = bind_params.len();
+            format!(
+                "SELECT {RUN_SELECT_COLS} FROM runs{where_sql} ORDER BY started_at DESC, rowid DESC LIMIT ?{limit_idx}"
+            )
         };
-        bind_params.push(Value::from(fetch_limit));
-        let limit_idx = bind_params.len();
-
-        let sql = format!(
-            "SELECT {RUN_SELECT_COLS} FROM runs{where_sql} ORDER BY started_at DESC LIMIT ?{limit_idx}"
-        );
         let rows = query_all(&conn, &sql, bind_params, row_to_run).await?;
 
-        let q_lower = query
+        let excluded_tree = if !filter.top_level && rows.iter().any(|r| r.parent_trace_id.is_some())
+        {
+            let allow_debug_tree = filter.include_debug
+                || origin_kinds
+                    .as_ref()
+                    .is_some_and(|kinds| kinds.contains("debug"));
+            let allow_eval_tree = origin_kinds
+                .as_ref()
+                .is_some_and(|kinds| kinds.contains("eval"));
+            let all_sql = format!("SELECT {RUN_SELECT_COLS} FROM runs");
+            let all_runs = query_all(&conn, &all_sql, (), row_to_run).await?;
+            collect_descendant_trace_ids(&all_runs, |r| {
+                let kind = r.origin.kind.trim().to_ascii_lowercase();
+                (kind == "eval" && !allow_eval_tree) || (kind == "debug" && !allow_debug_tree)
+            })
+        } else {
+            std::collections::HashSet::new()
+        };
+
+        let q_lower = filter
+            .query
             .map(|q| q.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
         let mut out = Vec::new();
         for run in rows {
-            if run.origin.is_eval() {
+            if excluded_tree.contains(&run.trace_id) {
+                continue;
+            }
+            let kind = run.origin.kind.trim().to_ascii_lowercase();
+            if let Some(ref kinds) = origin_kinds {
+                if !kinds.contains(&kind) {
+                    continue;
+                }
+            } else if kind == "eval" || (!filter.include_debug && kind == "debug") {
                 continue;
             }
             if let Some(q) = &q_lower {
@@ -393,7 +564,7 @@ impl TursoStore {
                 }
             }
             out.push(run);
-            if out.len() >= limit {
+            if out.len() >= filter.limit {
                 break;
             }
         }
@@ -423,11 +594,29 @@ impl TursoStore {
         let sibling_runs =
             query_all(&conn, &sib_sql, params![run.session_id.as_str()], row_to_run).await?;
 
+        let child_sql = format!(
+            "SELECT {RUN_SELECT_COLS} FROM runs WHERE parent_trace_id = ?1 ORDER BY started_at ASC"
+        );
+        let mut queue = std::collections::VecDeque::from([trace_id.to_string()]);
+        let mut visited = std::collections::HashSet::from([trace_id.to_string()]);
+        let mut child_runs = Vec::new();
+        while let Some(parent_id) = queue.pop_front() {
+            let children = query_all(&conn, &child_sql, params![parent_id], row_to_run).await?;
+            for child in children {
+                if visited.insert(child.trace_id.clone()) {
+                    queue.push_back(child.trace_id.clone());
+                    child_runs.push(child);
+                }
+            }
+        }
+        child_runs.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+
         Ok(Some(RunDetail {
             run,
             steps,
             approvals,
             sibling_runs,
+            child_runs,
         }))
     }
 

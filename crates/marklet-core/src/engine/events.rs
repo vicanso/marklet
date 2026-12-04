@@ -212,6 +212,10 @@ impl RunOrigin {
         self.kind == "eval"
     }
 
+    pub fn is_isolated(&self) -> bool {
+        matches!(self.kind.as_str(), "debug" | "eval")
+    }
+
     pub fn from_source(source: &str) -> Self {
         let s = source.trim().to_ascii_lowercase();
         let kind = if s == "schedule" || s.starts_with("schedule") {
@@ -220,8 +224,17 @@ impl RunOrigin {
             "webhook"
         } else if s == "file_watch" {
             "file_watch"
-        } else if s == "api" || s == "http" {
+        } else if s == "api" || s == "http" || s == "cli" || s == "cli-direct" {
             "api"
+        } else if s == "debug" {
+            "debug"
+        } else if s == "eval" {
+            "eval"
+        } else if s == "workflow_call"
+            || s.starts_with("subworkflow:")
+            || s.starts_with("workflow_tool:")
+        {
+            "workflow_call"
         } else {
             "manual"
         };
@@ -287,6 +300,8 @@ pub struct RunDetail {
     pub steps: Vec<StepExecutionRecord>,
     pub approvals: Vec<ApprovalRequestRecord>,
     pub sibling_runs: Vec<RunRecord>,
+    #[serde(default)]
+    pub child_runs: Vec<RunRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

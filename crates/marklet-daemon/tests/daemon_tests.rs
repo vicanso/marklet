@@ -1578,6 +1578,141 @@ Shorthand body untouched.
         .collect();
     assert_eq!(filtered_sess_ids, vec!["sess_s_heavy", "sess_s_fail"]);
 
+    // 6. Verify hide_empty=true retains the global latest run if it is an empty tick,
+    // ignores background debug / child workflow_call runs, and clears it once a newer eligible run arrives.
+    let mut r_empty_latest = mk_run(
+        "trc_s_empty_latest",
+        "sess_s_empty_latest",
+        "schedule",
+        RunStatus::Completed,
+        0,
+        50,
+    );
+    r_empty_latest.origin = marklet_core::engine::events::RunOrigin {
+        kind: "schedule".to_string(),
+        trigger_id: None,
+    };
+    state.store.insert_run(&r_empty_latest).await.unwrap();
+
+    // Background debug run & child workflow_call run newer than trc_s_empty_latest must NOT hide it
+    let mut r_debug_newer = mk_run(
+        "trc_dbg_newer",
+        "sess_dbg_newer",
+        "studio",
+        RunStatus::Completed,
+        120,
+        20,
+    );
+    r_debug_newer.origin = marklet_core::engine::events::RunOrigin {
+        kind: "debug".to_string(),
+        trigger_id: None,
+    };
+    state.store.insert_run(&r_debug_newer).await.unwrap();
+
+    let mut r_child_newer = mk_run(
+        "trc_child_newer",
+        "sess_s_empty_latest",
+        "schedule",
+        RunStatus::Completed,
+        80,
+        10,
+    );
+    r_child_newer.parent_trace_id = Some("trc_s_empty_latest".to_string());
+    r_child_newer.origin = marklet_core::engine::events::RunOrigin {
+        kind: "workflow_call".to_string(),
+        trigger_id: None,
+    };
+    state.store.insert_run(&r_child_newer).await.unwrap();
+
+    let (st, latest_kept_raw) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/sessions?workspace_id=starter&hide_empty=true",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let latest_kept: Value = serde_json::from_str(&latest_kept_raw).unwrap();
+    let kept_ids: Vec<&str> = latest_kept["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kept_ids,
+        vec!["trc_s_empty_latest", "trc_s_heavy", "trc_s_fail", "trc_m1"]
+    );
+    let kept_sess_ids: Vec<&str> = latest_kept["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kept_sess_ids,
+        vec!["sess_s_empty_latest", "sess_s_heavy", "sess_s_fail", "sess_m1"]
+    );
+
+    // Filtering by schedule also keeps trc_s_empty_latest while still hiding older trc_s_empty
+    let (st, sched_latest_raw) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/sessions?workspace_id=starter&source=schedule&hide_empty=true",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let sched_latest: Value = serde_json::from_str(&sched_latest_raw).unwrap();
+    let sched_latest_ids: Vec<&str> = sched_latest["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        sched_latest_ids,
+        vec!["trc_s_empty_latest", "trc_s_heavy", "trc_s_fail"]
+    );
+
+    // Once a newer eligible top-level run arrives, trc_s_empty_latest is hidden automatically
+    let mut r_empty_next = mk_run(
+        "trc_s_empty_next",
+        "sess_s_empty_next",
+        "schedule",
+        RunStatus::Completed,
+        0,
+        5,
+    );
+    r_empty_next.origin = marklet_core::engine::events::RunOrigin {
+        kind: "schedule".to_string(),
+        trigger_id: None,
+    };
+    state.store.insert_run(&r_empty_next).await.unwrap();
+
+    let (st, replaced_raw) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/sessions?workspace_id=starter&hide_empty=true",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200);
+    let replaced: Value = serde_json::from_str(&replaced_raw).unwrap();
+    let replaced_ids: Vec<&str> = replaced["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        replaced_ids,
+        vec!["trc_s_empty_next", "trc_s_heavy", "trc_s_fail", "trc_m1"]
+    );
+
     state.shutdown().await;
 }
 
@@ -3291,6 +3426,20 @@ async fn daemon_connections_and_workspace_config_routes_roundtrip() {
     let wc0: Value = serde_json::from_str(&wc0_raw).unwrap();
     assert_eq!(wc0["week_start"], "monday");
     assert!(!wc0["timezone"].as_str().unwrap().is_empty());
+    assert_eq!(wc0["default_token_budget"]["enabled"], true);
+    assert_eq!(wc0["default_token_budget"]["max_tokens"], 2_000_000);
+    assert_eq!(wc0["default_token_budget"]["max_run_tokens"], 300_000);
+
+    // Starter workflow without explicit token_budget inherits workspace default
+    let (det0_st, det0_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/workflows/after_sale_qa", None)
+        .await
+        .unwrap();
+    assert_eq!(det0_st, 200, "{det0_raw}");
+    let det0: Value = serde_json::from_str(&det0_raw).unwrap();
+    assert_eq!(det0["workflow"]["token_budget_status"]["enabled"], true);
+    assert_eq!(det0["workflow"]["token_budget_status"]["inherited"], true);
+    assert_eq!(det0["workflow"]["token_budget_status"]["max_tokens"], 2_000_000);
 
     let (wc_bad_st, wc_bad_raw) = state
         .in_process_request(
@@ -3307,7 +3456,19 @@ async fn daemon_connections_and_workspace_config_routes_roundtrip() {
         .in_process_request(
             "PUT",
             "/api/v1/workspaces/starter/workspace-config",
-            Some(json!({ "timezone": "America/New_York", "week_start": "sunday" }).to_string()),
+            Some(
+                json!({
+                    "timezone": "America/New_York",
+                    "week_start": "sunday",
+                    "default_token_budget": {
+                        "enabled": true,
+                        "window": "1h",
+                        "max_tokens": 500,
+                        "max_run_tokens": 200
+                    }
+                })
+                .to_string(),
+            ),
         )
         .await
         .unwrap();
@@ -3315,6 +3476,114 @@ async fn daemon_connections_and_workspace_config_routes_roundtrip() {
     let wc_ok: Value = serde_json::from_str(&wc_ok_raw).unwrap();
     assert_eq!(wc_ok["timezone"], "America/New_York");
     assert_eq!(wc_ok["week_start"], "sunday");
+    assert_eq!(wc_ok["default_token_budget"]["max_tokens"], 500);
+    assert_eq!(wc_ok["default_token_budget"]["max_run_tokens"], 200);
+
+    // Seed usage exceeding workspace default 500 tokens and verify run is blocked unless workflow opts out
+    let (_, create_inh_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/workflows",
+            Some(
+                json!({
+                    "name": "wf_ws_budget_inherit",
+                    "content": "---\nname: wf_ws_budget_inherit\nmodel: mock-smart\nsteps:\n  - id: ask\n    type: llm\n    terminal: true\n---\n\n## ask\nSay hi\n"
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    let _: Value = serde_json::from_str(&create_inh_raw).unwrap();
+    let run_id_seed = format!("run_ws_seed_{}", chrono::Utc::now().timestamp_millis());
+    state
+        .store
+        .insert_run(&marklet_core::engine::events::RunRecord {
+            trace_id: run_id_seed,
+            session_id: "sess_ws_seed".to_string(),
+            workspace_id: "starter".to_string(),
+            workspace_name: "Starter Workspace".to_string(),
+            workflow_name: "wf_ws_budget_inherit".to_string(),
+            source: "studio".to_string(),
+            origin: marklet_core::engine::events::RunOrigin::from_source("studio"),
+            actor: Default::default(),
+            parent_trace_id: None,
+            status: RunStatus::Completed,
+            input_json: json!({}),
+            final_output: Some("ok".to_string()),
+            error: None,
+            total_tokens: marklet_core::llm::TokenUsage {
+                prompt_tokens: 400,
+                completion_tokens: 200,
+                total_tokens: 600,
+                cached_prompt_tokens: 0,
+                reasoning_tokens: 0,
+                estimated: false,
+            },
+            latency_ms: 5,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            finished_at: Some(chrono::Utc::now().to_rfc3339()),
+            conversation_key: None,
+            conversation_owner: None,
+        })
+        .await
+        .unwrap();
+    let blocked_err = state
+        .start_run(marklet_daemon::StartRunRequest {
+            workspace_id: "starter".to_string(),
+            workflow_name: "wf_ws_budget_inherit".to_string(),
+            input: json!({}),
+            session_id: None,
+            source: "http".to_string(),
+            origin: None,
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .expect_err("workspace default budget should block exceeded inherited workflow");
+    assert!(
+        blocked_err.contains("Token budget exceeded"),
+        "{blocked_err}"
+    );
+
+    let (optout_st, _) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/workflows",
+            Some(
+                json!({
+                    "name": "wf_ws_budget_optout",
+                    "content": "---\nname: wf_ws_budget_optout\nmodel: mock-smart\ntoken_budget:\n  enabled: false\nsteps:\n  - id: ask\n    type: llm\n    terminal: true\n---\n\n## ask\nSay hi\n"
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(optout_st, 200);
+    let (optout_det_st, optout_det_raw) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/workspaces/starter/workflows/wf_ws_budget_optout",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(optout_det_st, 200, "{optout_det_raw}");
+    let optout_det: Value = serde_json::from_str(&optout_det_raw).unwrap();
+    assert_eq!(optout_det["workflow"]["token_budget_status"]["enabled"], false);
+    assert_eq!(optout_det["workflow"]["token_budget_status"]["inherited"], false);
+
+    // Restore starter default budget so subsequent test steps aren't capped at 500
+    let (restore_st, _) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/workspace-config",
+            Some(json!({ "timezone": "America/New_York", "week_start": "sunday" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restore_st, 200);
 
     // 2. Connections PUT validation rejects `builtin` collision and bad names
     let (bad_conn_st, bad_conn_raw) = state
@@ -4749,6 +5018,399 @@ Prev={{conversation.last.output.text?}} Question={{input.question}}
             .is_empty(),
         "{raw_gaps3}"
     );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase10_p2_runs_origin_isolation_and_workflow_titles() {
+    use marklet_core::config::actors::Actor;
+    use marklet_core::engine::events::{RunOrigin, RunRecord};
+    use marklet_core::llm::TokenUsage;
+
+    let home = TempDir::new().unwrap();
+    unsafe {
+        std::env::set_var("MARKLET_HOME", home.path());
+    }
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .unwrap();
+
+    let ws_path = home.path().join("workspaces/starter");
+    std::fs::write(
+        ws_path.join("workflows/titled_child.md"),
+        r#"---
+name: titled_child
+title: 订单明细查询
+steps:
+  - id: step_one
+    title: 返回订单结果
+    type: end
+---
+## step_one
+child:{{input.q}}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_path.join("workflows/titled_parent.md"),
+        r#"---
+name: titled_parent
+title: 售后退款答疑
+steps:
+  - id: call_sub
+    title: 调用子流程
+    type: workflow
+    workflow: titled_child
+    args:
+      q: "{{input.q}}"
+  - id: done
+    title: 输出回复
+    type: end
+---
+## done
+parent:{{steps.call_sub.output}}
+"#,
+    )
+    .unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    // 1. WorkflowSummary & WorkflowDetail expose Chinese `title` and step `title`s
+    let (st_wfs, raw_wfs) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/workflows", None)
+        .await
+        .unwrap();
+    assert_eq!(st_wfs, 200, "{raw_wfs}");
+    let wfs_v: Value = serde_json::from_str(&raw_wfs).unwrap();
+    let parent_sum = wfs_v["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "titled_parent")
+        .expect("titled_parent in summary");
+    assert_eq!(parent_sum["title"], "售后退款答疑");
+
+    let (st_wfd, raw_wfd) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/workspaces/starter/workflows/titled_parent",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_wfd, 200, "{raw_wfd}");
+    let wfd_v: Value = serde_json::from_str(&raw_wfd).unwrap();
+    assert_eq!(wfd_v["workflow"]["title"], "售后退款答疑");
+    assert_eq!(wfd_v["workflow"]["parsed"]["title"], "售后退款答疑");
+    assert_eq!(
+        wfd_v["workflow"]["parsed"]["steps"][0]["title"],
+        "调用子流程"
+    );
+
+    // 2. POST /api/v1/runs without session_id (optional) with manual & debug origins
+    let (st_man, raw_man) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "titled_child",
+                    "source": "studio",
+                    "input": { "q": "manual-q" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_man, 202, "{raw_man}");
+    let trc_manual = serde_json::from_str::<Value>(&raw_man).unwrap()["run"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st_dbg, raw_dbg) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "workflow_name": "titled_parent",
+                    "origin": "debug",
+                    "input": { "q": "debug-q" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_dbg, 202, "{raw_dbg}");
+    let dbg_resp: Value = serde_json::from_str(&raw_dbg).unwrap();
+    assert_eq!(dbg_resp["run"]["origin"]["kind"], "debug");
+    let trc_debug = dbg_resp["run"]["trace_id"].as_str().unwrap().to_string();
+
+    for tid in [&trc_manual, &trc_debug] {
+        let mut done = false;
+        for _ in 0..50 {
+            let (_, d_raw) = state
+                .in_process_request("GET", &format!("/api/v1/runs/{tid}"), None)
+                .await
+                .unwrap();
+            let d: Value = serde_json::from_str(&d_raw).unwrap();
+            if d["detail"]["run"]["status"] == "completed" {
+                done = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(done, "run {tid} did not complete");
+    }
+
+    // Seed schedule (with workflow_call child) and eval (with workflow_call child)
+    let now = chrono::Utc::now();
+    let mk_seeded = |trace_id: &str,
+                     wf: &str,
+                     source: &str,
+                     origin_kind: &str,
+                     parent: Option<&str>,
+                     tokens: u64,
+                     ago_secs: i64| RunRecord {
+        trace_id: trace_id.to_string(),
+        session_id: format!("sess_{}", parent.unwrap_or(trace_id)),
+        workspace_id: "starter".to_string(),
+        workspace_name: "Starter Workspace".to_string(),
+        workflow_name: wf.to_string(),
+        source: source.to_string(),
+        origin: RunOrigin {
+            kind: origin_kind.to_string(),
+            trigger_id: None,
+        },
+        actor: Actor::local(),
+        parent_trace_id: parent.map(str::to_string),
+        conversation_key: None,
+        conversation_owner: None,
+        status: RunStatus::Completed,
+        input_json: json!({ "q": trace_id }),
+        final_output: Some("ok".to_string()),
+        error: None,
+        total_tokens: TokenUsage {
+            prompt_tokens: tokens / 2,
+            completion_tokens: tokens - tokens / 2,
+            total_tokens: tokens,
+            cached_prompt_tokens: 0,
+            reasoning_tokens: 0,
+            estimated: false,
+        },
+        latency_ms: 15,
+        started_at: (now - chrono::Duration::seconds(ago_secs)).to_rfc3339(),
+        finished_at: Some((now - chrono::Duration::seconds(ago_secs)).to_rfc3339()),
+    };
+    state
+        .store
+        .insert_run(&mk_seeded(
+            "trc_sched_root",
+            "titled_parent",
+            "schedule",
+            "schedule",
+            None,
+            100,
+            30,
+        ))
+        .await
+        .unwrap();
+    state
+        .store
+        .insert_run(&mk_seeded(
+            "trc_sched_child",
+            "titled_child",
+            "subworkflow:titled_parent",
+            "workflow_call",
+            Some("trc_sched_root"),
+            40,
+            29,
+        ))
+        .await
+        .unwrap();
+    state
+        .store
+        .insert_run(&mk_seeded(
+            "trc_eval_root",
+            "titled_parent",
+            "eval",
+            "eval",
+            None,
+            500,
+            20,
+        ))
+        .await
+        .unwrap();
+    state
+        .store
+        .insert_run(&mk_seeded(
+            "trc_eval_child",
+            "titled_child",
+            "subworkflow:titled_parent",
+            "workflow_call",
+            Some("trc_eval_root"),
+            200,
+            19,
+        ))
+        .await
+        .unwrap();
+
+    // 3. Default GET /api/v1/runs and GET /api/v1/sessions return ONLY top-level manual + schedule
+    for endpoint in [
+        "/api/v1/runs?workspace_id=starter",
+        "/api/v1/sessions?workspace_id=starter",
+    ] {
+        let (st, raw) = state.in_process_request("GET", endpoint, None).await.unwrap();
+        assert_eq!(st, 200, "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        let ids: Vec<&str> = v["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["trace_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2, "{endpoint}: {ids:?}");
+        assert!(ids.contains(&trc_manual.as_str()));
+        assert!(ids.contains(&"trc_sched_root"));
+    }
+
+    // 4. origin=schedule returns only schedule parent root (not workflow_call child)
+    let (st_so, raw_so) = state
+        .in_process_request("GET", "/api/v1/runs?workspace_id=starter&origin=schedule", None)
+        .await
+        .unwrap();
+    assert_eq!(st_so, 200);
+    let sched_ids: Vec<String> = serde_json::from_str::<Value>(&raw_so).unwrap()["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(sched_ids, vec!["trc_sched_root"]);
+
+    // Comma-separated origin filter
+    let (_, raw_multi) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/runs?workspace_id=starter&origin=manual,schedule",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw_multi).unwrap()["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 5. origin=debug and include_debug=true surface debug root
+    let (_, raw_do) = state
+        .in_process_request("GET", "/api/v1/runs?workspace_id=starter&origin=debug", None)
+        .await
+        .unwrap();
+    let dbg_ids: Vec<String> = serde_json::from_str::<Value>(&raw_do).unwrap()["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(dbg_ids, vec![trc_debug.clone()]);
+
+    let (_, raw_idbg) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/runs?workspace_id=starter&include_debug=true",
+            None,
+        )
+        .await
+        .unwrap();
+    let idbg_ids: Vec<String> = serde_json::from_str::<Value>(&raw_idbg).unwrap()["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(idbg_ids.len(), 3, "{idbg_ids:?}");
+    assert!(idbg_ids.contains(&trc_debug));
+
+    // top_level=false includes schedule's workflow_call child, still excludes debug/eval & their children
+    let (_, raw_flat) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/runs?workspace_id=starter&top_level=false",
+            None,
+        )
+        .await
+        .unwrap();
+    let flat_ids: Vec<String> = serde_json::from_str::<Value>(&raw_flat).unwrap()["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(flat_ids.len(), 3, "{flat_ids:?}");
+    assert!(flat_ids.contains(&"trc_sched_child".to_string()));
+
+    // 6. RunDetail populates child_runs while keeping sibling_runs
+    let (st_det, raw_det) = state
+        .in_process_request("GET", "/api/v1/runs/trc_sched_root", None)
+        .await
+        .unwrap();
+    assert_eq!(st_det, 200);
+    let det_v: Value = serde_json::from_str(&raw_det).unwrap();
+    assert_eq!(
+        det_v["detail"]["child_runs"][0]["trace_id"],
+        "trc_sched_child"
+    );
+    assert_eq!(
+        det_v["detail"]["child_runs"][0]["origin"]["kind"],
+        "workflow_call"
+    );
+    assert!(!det_v["detail"]["sibling_runs"].as_array().unwrap().is_empty());
+
+    // 7. GET /api/v1/stats excludes debug, eval, and their workflow_call descendants
+    let (st_stats, raw_stats) = state
+        .in_process_request("GET", "/api/v1/stats?range=7d&workspace_id=starter", None)
+        .await
+        .unwrap();
+    assert_eq!(st_stats, 200, "{raw_stats}");
+    let stats_v: Value = serde_json::from_str(&raw_stats).unwrap();
+    // manual (1) + trc_sched_root (1) + trc_sched_child (1) = 3; debug & eval trees excluded
+    assert_eq!(stats_v["stats"]["total_runs"], 3, "{stats_v}");
+    assert_eq!(stats_v["stats"]["tokens"]["total_tokens"], 140, "{stats_v}");
+
+    // 8. Negative feedback on debug/eval runs does not pollute /api/v1/workspaces/starter/knowledge-gaps
+    for isolated_tid in [&trc_debug, "trc_eval_root", "trc_eval_child"] {
+        let (st_fb, _) = state
+            .in_process_request(
+                "POST",
+                &format!("/api/v1/runs/{isolated_tid}/feedback"),
+                Some(json!({ "rating": "down", "correction": "ignore me", "source": "studio" }).to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_fb, 200);
+    }
+    let (st_gaps, raw_gaps) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/knowledge-gaps", None)
+        .await
+        .unwrap();
+    assert_eq!(st_gaps, 200);
+    let gaps_v: Value = serde_json::from_str(&raw_gaps).unwrap();
+    assert_eq!(gaps_v["total_unresolved_down"], 0, "{gaps_v}");
+    assert!(gaps_v["gaps"].as_array().unwrap().is_empty(), "{gaps_v}");
 
     state.shutdown().await;
 }

@@ -53,6 +53,7 @@ export function ToolEditorDialog(props: {
   open: boolean;
   initial: ToolConfig | null;
   onOpenChange: (open: boolean) => void;
+  onSaved?: (toolName: string, isNew: boolean) => void;
 }) {
   const toolType = signal<ToolConfig["type"]>("bash");
   const displayName = signal("");
@@ -240,6 +241,7 @@ export function ToolEditorDialog(props: {
     saving.set(true);
     try {
       await upsertTool(payload, props.initial?.name);
+      props.onSaved?.(payload.name, !props.initial);
       props.onOpenChange(false);
     } catch (err) {
       errorMsg.set(err instanceof Error ? err.message : String(err));

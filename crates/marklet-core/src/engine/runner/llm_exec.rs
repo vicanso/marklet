@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::template::{expand_prompt_partials, render_string, RunContext};
 use crate::config::workflow::StepDefinition;
+use crate::config::workspace::resolve_effective_token_budget;
 use crate::llm::{build_provider, complete_with_structured_fallback, ChatMessage, TokenUsage};
 use crate::registry::bash::truncate_chars;
 
@@ -219,24 +220,27 @@ pub(super) async fn execute_llm_attempt(
                 step_failed = Some(msg);
                 break;
             }
-        } else if let Some(budget) = &params.workflow.token_budget {
-            let sb_opt = current_test_sandbox();
-            let budget_store = match &sb_opt {
-                Some(sb) if sb.allow_real_llm => sb.persistent_store.as_ref(),
-                _ => params.store.as_ref(),
-            };
-            if let Err(msg) = check_workflow_token_budget(
-                budget_store,
-                &run.workspace_id,
-                &run.workflow_name,
-                budget,
-                Some(&run.trace_id),
-                run.total_tokens.total_tokens,
-            )
-            .await
-            {
-                step_failed = Some(msg);
-                break;
+        } else {
+            let ws_cfg = params.registry.workspace_config().await;
+            if let Some((budget, _)) = resolve_effective_token_budget(&params.workflow, &ws_cfg) {
+                let sb_opt = current_test_sandbox();
+                let budget_store = match &sb_opt {
+                    Some(sb) if sb.allow_real_llm => sb.persistent_store.as_ref(),
+                    _ => params.store.as_ref(),
+                };
+                if let Err(msg) = check_workflow_token_budget(
+                    budget_store,
+                    &run.workspace_id,
+                    &run.workflow_name,
+                    budget,
+                    Some(&run.trace_id),
+                    run.total_tokens.total_tokens,
+                )
+                .await
+                {
+                    step_failed = Some(msg);
+                    break;
+                }
             }
         }
         let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();

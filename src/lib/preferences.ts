@@ -19,7 +19,7 @@ export type SessionStatusFilter = "all" | "waiting_approval" | "running" | "fail
 export type StatsRangePref = "today" | "7d" | "30d" | "all";
 export type StatsScopePref = "workspace" | "all";
 export type SchedulesFilter = "all" | "services" | "workflows";
-export type ToolsSourceFilter = "all" | "local" | "mcp";
+export type ToolsSourceFilter = "used" | "all" | "local" | "mcp";
 
 export interface SidebarSectionVisibility {
   quickRuns: boolean;
@@ -166,7 +166,7 @@ const DEFAULT_PREFS: PersistedPrefs = {
   statsRange: "7d",
   statsScope: "workspace",
   schedulesFilter: "all",
-  toolsSourceFilter: "all",
+  toolsSourceFilter: "used",
 };
 
 const uiDensity = signal<UiDensity>(DEFAULT_PREFS.density);
@@ -357,7 +357,7 @@ function isValidSchedulesFilter(v: unknown): v is SchedulesFilter {
 }
 
 function isValidToolsSourceFilter(v: unknown): v is ToolsSourceFilter {
-  return v === "all" || v === "local" || v === "mcp";
+  return v === "used" || v === "all" || v === "local" || v === "mcp";
 }
 
 export async function initUserPreferences(): Promise<void> {

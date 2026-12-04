@@ -7,6 +7,7 @@ export function SandboxNetworkCard(props: {
   allowedHosts: string[];
   saving: boolean;
   onSave: (hosts: string[]) => void;
+  testID?: string;
 }) {
   const draft = signal(props.allowedHosts.join("\n"));
 
@@ -19,6 +20,7 @@ export function SandboxNetworkCard(props: {
 
   return (
     <SettingsGroup
+      testID={props.testID}
       title={L("Sandbox HTTP Allowlist", "TS 沙箱 HTTP 域名白名单")}
       hint={L(
         "Outbound HTTP/HTTPS hosts permitted for TypeScript sandbox tools (fetch / ctx.fetch). Empty denies all network access.",

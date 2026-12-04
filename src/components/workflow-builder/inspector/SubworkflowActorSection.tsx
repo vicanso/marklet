@@ -74,7 +74,7 @@ export function SubworkflowConversationSection(props: {
 }) {
   return (
     <Field
-      label={L("Conversation key (optional)", "会话键 (可选)")}
+      label={L("Conversation key (optional)", "对话键 (可选)")}
       description={L(
         "Preserve and inject {{conversation}} across calls to a conversation-enabled sub-workflow.",
         "在开启了多轮对话策略的子工作流多次调用之间保留并注入 {{conversation}}。",
@@ -82,7 +82,7 @@ export function SubworkflowConversationSection(props: {
     >
       <Input
         testID="step-subwf-conversation-key"
-        accessibilityLabel={L("Sub-workflow conversation key", "子工作流会话键")}
+        accessibilityLabel={L("Sub-workflow conversation key", "子工作流对话键")}
         value={props.step.conversation?.key ?? ""}
         placeholder="{{item.chat_id}}:{{item.sender}}"
         onChange={(val) =>

@@ -726,35 +726,164 @@ impl DaemonState {
     }
 }
 
-pub(crate) fn collect_referenced_mcp_servers(
-    workflow: &ParsedWorkflow,
+fn record_exact_tool_ref(
+    name: &str,
     configured_mcp: &HashSet<String>,
-) -> HashSet<String> {
-    let mut out = HashSet::new();
+    used_tools: &mut HashSet<String>,
+    used_mcp: &mut HashSet<String>,
+) {
+    used_tools.insert(name.to_string());
+    if let Some((prefix, _)) = name.split_once('.') {
+        if configured_mcp.contains(prefix) {
+            used_mcp.insert(prefix.to_string());
+        }
+    }
+}
+
+fn collect_workflow_tool_and_mcp_refs(
+    workflow: &ParsedWorkflow,
+    known_tool_names: Option<&HashSet<String>>,
+    configured_mcp: &HashSet<String>,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut used_tools = HashSet::new();
+    let mut used_mcp = HashSet::new();
+
     for step in &workflow.steps {
         if let Some(tool_name) = step.tool.as_deref() {
-            if let Some((prefix, _)) = tool_name.trim().split_once('.') {
-                if configured_mcp.contains(prefix) {
-                    out.insert(prefix.to_string());
-                }
+            let trimmed = tool_name.trim();
+            if !trimmed.is_empty() {
+                record_exact_tool_ref(trimmed, configured_mcp, &mut used_tools, &mut used_mcp);
             }
         }
         for allowed in &step.tools {
             let trimmed = allowed.trim();
-            if trimmed == "*" {
-                out.extend(configured_mcp.iter().cloned());
-                return out;
+            if trimmed.is_empty() {
+                continue;
             }
-            if let Some(prefix) = trimmed.strip_suffix(".*") {
-                if configured_mcp.contains(prefix) {
-                    out.insert(prefix.to_string());
+            if trimmed == "*" {
+                if let Some(known) = known_tool_names {
+                    used_tools.extend(known.iter().cloned());
                 }
-            } else if let Some((prefix, _)) = trimmed.split_once('.') {
+                used_mcp.extend(configured_mcp.iter().cloned());
+            } else if let Some(prefix) = trimmed.strip_suffix(".*") {
                 if configured_mcp.contains(prefix) {
-                    out.insert(prefix.to_string());
+                    used_mcp.insert(prefix.to_string());
                 }
+                if let Some(known) = known_tool_names {
+                    let prefix_dot = format!("{prefix}.");
+                    for name in known {
+                        if name.starts_with(&prefix_dot) {
+                            used_tools.insert(name.clone());
+                        }
+                    }
+                }
+            } else {
+                record_exact_tool_ref(trimmed, configured_mcp, &mut used_tools, &mut used_mcp);
             }
         }
     }
-    out
+
+    (used_tools, used_mcp)
+}
+
+pub(crate) fn collect_referenced_mcp_servers(
+    workflow: &ParsedWorkflow,
+    configured_mcp: &HashSet<String>,
+) -> HashSet<String> {
+    collect_workflow_tool_and_mcp_refs(workflow, None, configured_mcp).1
+}
+
+/// Collects sorted workflow-name lists referencing each tool and configured MCP server.
+pub(crate) fn collect_workspace_tool_and_mcp_usage(
+    workflows: &HashMap<String, ParsedWorkflow>,
+    known_tool_names: &HashSet<String>,
+    configured_mcp: &HashSet<String>,
+) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) {
+    let mut tool_map: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    let mut mcp_map: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+
+    for (wf_name, workflow) in workflows {
+        let (used_tools, used_mcp) =
+            collect_workflow_tool_and_mcp_refs(workflow, Some(known_tool_names), configured_mcp);
+        for tool_name in used_tools {
+            tool_map.entry(tool_name).or_default().insert(wf_name.clone());
+        }
+        for server_name in used_mcp {
+            mcp_map.entry(server_name).or_default().insert(wf_name.clone());
+        }
+    }
+
+    let tool_used_by = tool_map
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect();
+    let mcp_used_by = mcp_map
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect();
+    (tool_used_by, mcp_used_by)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use marklet_core::config::workflow::parse_workflow_markdown;
+
+    #[test]
+    fn collects_tool_and_mcp_usage_from_steps() {
+        let wf_a = parse_workflow_markdown(
+            "---\nname: wf_a\nsteps:\n  - id: s1\n    type: tool\n    tool: query_order_db\n  - id: s2\n    type: llm\n    terminal: true\n    tools: [\"crm.get_refund_policy\", \"crm.issue_refund\"]\n---\nbody\n",
+        )
+        .expect("parse wf_a");
+        let wf_b = parse_workflow_markdown(
+            "---\nname: wf_b\nsteps:\n  - id: s1\n    type: llm\n    terminal: true\n    tools: [\"docs.*\"]\n---\nbody\n",
+        )
+        .expect("parse wf_b");
+        let wf_c = parse_workflow_markdown(
+            "---\nname: wf_c\nsteps:\n  - id: s1\n    type: llm\n    terminal: true\n    tools: [\"*\"]\n---\nbody\n",
+        )
+        .expect("parse wf_c");
+
+        let mut workflows = HashMap::new();
+        workflows.insert("wf_a".to_string(), wf_a);
+        workflows.insert("wf_b".to_string(), wf_b);
+        let known_tools: HashSet<String> = [
+            "query_order_db",
+            "unused_tool",
+            "crm.get_refund_policy",
+            "crm.issue_refund",
+            "docs.search",
+            "docs.read",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let configured_mcp: HashSet<String> =
+            ["crm", "docs", "idle_mcp"].into_iter().map(String::from).collect();
+
+        let (tool_used_by, mcp_used_by) =
+            collect_workspace_tool_and_mcp_usage(&workflows, &known_tools, &configured_mcp);
+
+        assert_eq!(tool_used_by.get("query_order_db"), Some(&vec!["wf_a".to_string()]));
+        assert_eq!(
+            tool_used_by.get("crm.get_refund_policy"),
+            Some(&vec!["wf_a".to_string()])
+        );
+        assert_eq!(tool_used_by.get("docs.search"), Some(&vec!["wf_b".to_string()]));
+        assert_eq!(tool_used_by.get("docs.read"), Some(&vec!["wf_b".to_string()]));
+        assert!(!tool_used_by.contains_key("unused_tool"));
+
+        assert_eq!(mcp_used_by.get("crm"), Some(&vec!["wf_a".to_string()]));
+        assert_eq!(mcp_used_by.get("docs"), Some(&vec!["wf_b".to_string()]));
+        assert!(!mcp_used_by.contains_key("idle_mcp"));
+
+        workflows.insert("wf_c".to_string(), wf_c);
+        let (all_tool_used, all_mcp_used) =
+            collect_workspace_tool_and_mcp_usage(&workflows, &known_tools, &configured_mcp);
+        assert!(all_tool_used.contains_key("unused_tool"));
+        assert_eq!(
+            all_mcp_used.get("idle_mcp"),
+            Some(&vec!["wf_c".to_string()])
+        );
+    }
 }

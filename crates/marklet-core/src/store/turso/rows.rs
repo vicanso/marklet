@@ -263,7 +263,7 @@ pub(super) fn row_to_approval(row: &Row) -> Result<ApprovalRequestRecord, String
     })
 }
 
-pub(super) fn preview_input(input: &JsonValue) -> String {
+pub fn preview_input(input: &JsonValue) -> String {
     if let Some(obj) = input.as_object() {
         for val in obj.values() {
             if let Some(s) = val.as_str() {
@@ -287,4 +287,70 @@ pub(super) fn preview_input(input: &JsonValue) -> String {
             .collect();
     }
     input.to_string().chars().take(120).collect()
+}
+
+pub(super) const EFFECTIVE_ORIGIN_KIND_SQL: &str = "LOWER(TRIM(COALESCE(
+    CASE WHEN origin_json IS NOT NULL AND json_valid(origin_json) THEN json_extract(origin_json, '$.kind') END,
+    CASE
+        WHEN LOWER(TRIM(source)) = 'schedule' OR LOWER(TRIM(source)) LIKE 'schedule%' THEN 'schedule'
+        WHEN LOWER(TRIM(source)) = 'webhook' THEN 'webhook'
+        WHEN LOWER(TRIM(source)) = 'file_watch' THEN 'file_watch'
+        WHEN LOWER(TRIM(source)) IN ('api', 'http', 'cli', 'cli-direct') THEN 'api'
+        WHEN LOWER(TRIM(source)) = 'debug' THEN 'debug'
+        WHEN LOWER(TRIM(source)) = 'eval' THEN 'eval'
+        WHEN LOWER(TRIM(source)) = 'workflow_call' OR LOWER(TRIM(source)) LIKE 'subworkflow:%' OR LOWER(TRIM(source)) LIKE 'workflow_tool:%' THEN 'workflow_call'
+        ELSE 'manual'
+    END
+)))";
+
+pub(super) fn parse_origin_filter(
+    raw: Option<&str>,
+) -> Option<std::collections::HashSet<String>> {
+    let raw = raw?;
+    let set: std::collections::HashSet<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all")
+        .collect();
+    if set.is_empty() {
+        None
+    } else {
+        Some(set)
+    }
+}
+
+pub(super) fn collect_descendant_trace_ids<F>(
+    runs: &[RunRecord],
+    is_seed: F,
+) -> std::collections::HashSet<String>
+where
+    F: Fn(&RunRecord) -> bool,
+{
+    let mut children_by_parent: std::collections::HashMap<&str, Vec<&str>> =
+        std::collections::HashMap::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for run in runs {
+        if let Some(parent) = run.parent_trace_id.as_deref() {
+            children_by_parent
+                .entry(parent)
+                .or_default()
+                .push(run.trace_id.as_str());
+        }
+        if is_seed(run) && excluded.insert(run.trace_id.clone()) {
+            queue.push_back(run.trace_id.clone());
+        }
+    }
+
+    while let Some(tid) = queue.pop_front() {
+        if let Some(kids) = children_by_parent.get(tid.as_str()) {
+            for &kid in kids {
+                if excluded.insert(kid.to_string()) {
+                    queue.push_back(kid.to_string());
+                }
+            }
+        }
+    }
+    excluded
 }

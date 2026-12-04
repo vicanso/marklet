@@ -1,11 +1,6 @@
 import { effect, Scroll, signal, View } from "nsh";
 import { L } from "../lib/i18n";
-import {
-  getEditorFontSize,
-  getToolsSourceFilter,
-  setToolsSourceFilter,
-  type ToolsSourceFilter,
-} from "../lib/preferences";
+import { getEditorFontSize } from "../lib/preferences";
 import {
   fetchKnowledgeIndexStatus,
   generateWorkspaceTypes,
@@ -13,42 +8,56 @@ import {
   getConnections,
   getConnectionsYamlDraft,
   getKnowledgeIndexStatusFor,
+  getManagedServices,
   getMcpServerConfigs,
   getMcpServers,
-  getSandboxAllowedHosts,
+  getMcpUsedBy,
+  getSchedulesYamlDraft,
+  getServiceStatuses,
   getToolConfigs,
   getTools,
+  getToolsTab,
+  getToolUsedBy,
   getToolsYamlDraft,
   reconnectMcpServer,
+  refreshServices,
+  restartManagedService,
   saveConnectionsYaml,
-  saveSandboxAllowedHosts,
+  saveSchedulesYaml,
   saveToolsYaml,
   setConnectionsYamlDraft,
+  setSchedulesYamlDraft,
+  setToolsTab,
   setToolsYamlDraft,
+  startManagedService,
+  stopManagedService,
   testWorkspaceConnection,
+  toggleManagedService,
 } from "../store/appStore";
 import type {
   ConnectionConfig,
   ConnectionTestResult,
+  ManagedServiceConfig,
   McpServerConfig,
   ToolConfig,
   ToolTestResult,
 } from "../store/types";
 import { CodeEditor, pushToast } from "../ui";
+import { BackgroundServicesView } from "./tools/BackgroundServicesView";
 import { ConnectionsListView } from "./tools/ConnectionsListView";
 import {
   buildInitialToolTestDraft,
   confirmAndDeleteConnection,
   confirmAndDeleteMcp,
+  confirmAndDeleteService,
   confirmAndDeleteTool,
   convertToolTestInputs,
   executeToolTestWithInput,
   filterWorkspaceTools,
+  type ToolsRegistryFilter,
   updateMcpToolApproval,
 } from "./tools/toolsPageActions";
 import {
-  ToolsMcpTabPanel,
-  ToolsNetworkTabPanel,
   ToolsPageHeader,
   ToolsPageModals,
   type ToolsPageTab,
@@ -56,9 +65,11 @@ import {
 import { ToolsRegistryView } from "./tools/ToolsRegistryView";
 
 export function ToolsMcpPage() {
-  const tab = signal<ToolsPageTab>("connections");
+  const tab = (): ToolsPageTab => getToolsTab();
+  const toolSourceFilter = signal<ToolsRegistryFilter>("all");
   const showToolsYaml = signal(false);
   const showConnectionsYaml = signal(false);
+  const showServicesYaml = signal(false);
 
   const toolSearch = signal("");
   const selectedToolName = signal<string | null>(null);
@@ -78,8 +89,12 @@ export function ToolsMcpPage() {
 
   const savingYaml = signal(false);
   const savingConnYaml = signal(false);
-  const savingSandboxHosts = signal(false);
+  const savingServicesYaml = signal(false);
   const generatingTypes = signal(false);
+
+  const togglingServiceId = signal<string | null>(null);
+  const serviceActionId = signal<string | null>(null);
+  const expandedServiceLogs = signal<Record<string, boolean>>({});
 
   const connDialogOpen = signal(false);
   const editingConn = signal<ConnectionConfig | null>(null);
@@ -87,14 +102,11 @@ export function ToolsMcpPage() {
   const editingTool = signal<ToolConfig | null>(null);
   const mcpDialogOpen = signal(false);
   const editingMcp = signal<McpServerConfig | null>(null);
+  const serviceDialogOpen = signal(false);
+  const editingService = signal<ManagedServiceConfig | null>(null);
 
   const toolViews = () =>
-    filterWorkspaceTools(getTools(), getToolsSourceFilter(), toolSearch());
-  const builtinTools = () => toolViews().builtinTools;
-  const nonBuiltinTools = () => toolViews().nonBuiltinTools;
-  const localToolsCount = () => toolViews().localToolsCount;
-  const mcpToolsCount = () => toolViews().mcpToolsCount;
-  const filteredTools = () => toolViews().filteredTools;
+    filterWorkspaceTools(getTools(), toolSourceFilter(), toolSearch());
 
   const requestedKbStatus = new Set<string>();
   effect(() => {
@@ -104,6 +116,12 @@ export function ToolsMcpPage() {
       if (getKnowledgeIndexStatusFor(conn.name) || requestedKbStatus.has(conn.name)) continue;
       requestedKbStatus.add(conn.name);
       void fetchKnowledgeIndexStatus(conn.name);
+    }
+  });
+
+  effect(() => {
+    if (tab() === "services") {
+      void refreshServices();
     }
   });
 
@@ -205,10 +223,13 @@ export function ToolsMcpPage() {
   };
 
   const handleInspectMcpTool = (qualifiedName: string) => {
-    tab.set("tools");
+    setToolsTab("tools");
     showToolsYaml.set(false);
-    if (getToolsSourceFilter() === "local") setToolsSourceFilter("all");
-    if (toolSearch().trim().length > 0 && !filteredTools().some((t) => t.name === qualifiedName)) {
+    const curFilter = toolSourceFilter();
+    if (curFilter !== "all" && curFilter !== "mcp") {
+      toolSourceFilter.set("mcp");
+    }
+    if (toolSearch().trim().length > 0 && !toolViews().filteredTools.some((t) => t.name === qualifiedName)) {
       toolSearch.set("");
     }
     if (selectedToolName() !== qualifiedName) handleToggleTool(qualifiedName);
@@ -301,19 +322,78 @@ export function ToolsMcpPage() {
     }
   };
 
-  const handleSaveSandboxHosts = async (hosts: string[]) => {
-    if (savingSandboxHosts()) return;
-    savingSandboxHosts.set(true);
+  const openNewService = () => {
+    editingService.set(null);
+    serviceDialogOpen.set(true);
+  };
+
+  const openEditService = (svc: ManagedServiceConfig) => {
+    editingService.set(svc);
+    serviceDialogOpen.set(true);
+  };
+
+  const handleDeleteService = async (svc: ManagedServiceConfig) => {
+    await confirmAndDeleteService(svc.id);
+  };
+
+  const handleToggleService = async (svc: ManagedServiceConfig, nextEnabled: boolean) => {
+    togglingServiceId.set(`svc:${svc.id}`);
     try {
-      await saveSandboxAllowedHosts(hosts);
+      await toggleManagedService(svc.id, nextEnabled);
     } catch (err) {
       pushToast({
-        title: L("Invalid sandbox host pattern", "沙箱域名规则无效"),
+        title: L("Failed to toggle service auto-start", "切换后台服务自动启动开关失败"),
         description: err instanceof Error ? err.message : String(err),
         tone: "danger",
       });
     } finally {
-      savingSandboxHosts.set(false);
+      togglingServiceId.set(null);
+    }
+  };
+
+  const handleServiceAction = async (serviceId: string, action: "start" | "stop" | "restart") => {
+    if (serviceActionId()) return;
+    serviceActionId.set(serviceId);
+    try {
+      if (action === "start") {
+        await startManagedService(serviceId);
+      } else if (action === "stop") {
+        await stopManagedService(serviceId);
+      } else {
+        await restartManagedService(serviceId);
+      }
+    } catch (err) {
+      pushToast({
+        title: L(`Service ${action} failed`, "后台服务操作失败"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      serviceActionId.set(null);
+    }
+  };
+
+  const handleToggleServiceLogs = (serviceId: string) => {
+    const nextOpen = !expandedServiceLogs()[serviceId];
+    expandedServiceLogs.update((prev) => ({ ...prev, [serviceId]: nextOpen }));
+    if (nextOpen) {
+      void refreshServices();
+    }
+  };
+
+  const handleSaveServicesYaml = async () => {
+    if (savingServicesYaml()) return;
+    savingServicesYaml.set(true);
+    try {
+      await saveSchedulesYaml(getSchedulesYamlDraft());
+    } catch (err) {
+      pushToast({
+        title: L("Invalid schedules.yaml", "schedules.yaml 配置无效"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      savingServicesYaml.set(false);
     }
   };
 
@@ -323,10 +403,12 @@ export function ToolsMcpPage() {
         tab={tab()}
         showConnectionsYaml={showConnectionsYaml()}
         showToolsYaml={showToolsYaml()}
+        showServicesYaml={showServicesYaml()}
         savingConnYaml={savingConnYaml()}
         savingToolsYaml={savingYaml()}
+        savingServicesYaml={savingServicesYaml()}
         generatingTypes={generatingTypes()}
-        onSelectTab={(next) => tab.set(next)}
+        onSelectTab={(next) => setToolsTab(next)}
         onToggleConnectionsYaml={() => showConnectionsYaml.set(!showConnectionsYaml())}
         onNewConnection={openNewConn}
         onSaveConnectionsYaml={() => void handleSaveConnectionsYaml()}
@@ -335,6 +417,10 @@ export function ToolsMcpPage() {
         onNewTool={openNewTool}
         onSaveToolsYaml={() => void handleSaveToolsYaml()}
         onAddMcp={openNewMcp}
+        onToggleServicesYaml={() => showServicesYaml.set(!showServicesYaml())}
+        onNewService={openNewService}
+        onSaveServicesYaml={() => void handleSaveServicesYaml()}
+        onRefreshServices={() => void refreshServices()}
       />
 
       <If when={tab() === "connections"}>
@@ -372,12 +458,20 @@ export function ToolsMcpPage() {
           else={
             <Scroll style={{ flex: 1 }}>
               <ToolsRegistryView
-                tools={nonBuiltinTools()}
-                builtinTools={builtinTools()}
-                filteredTools={filteredTools()}
-                localToolsCount={localToolsCount()}
-                mcpToolsCount={mcpToolsCount()}
-                toolSourceFilter={getToolsSourceFilter()}
+                allTools={getTools()}
+                builtinTools={toolViews().builtinTools}
+                filteredTools={toolViews().filteredTools}
+                allCount={toolViews().allCount}
+                builtinCount={toolViews().builtinCount}
+                customCount={toolViews().customCount}
+                connectionCount={toolViews().connectionCount}
+                mcpCount={toolViews().mcpCount}
+                mcpServers={getMcpServers()}
+                mcpUsedBy={getMcpUsedBy()}
+                expandedMcpName={expandedMcpName()}
+                reconnectingMcp={reconnecting()}
+                toolUsedBy={getToolUsedBy()}
+                toolSourceFilter={toolSourceFilter()}
                 toolSearch={toolSearch()}
                 selectedToolName={selectedToolName()}
                 testInputMode={testInputMode()}
@@ -387,7 +481,7 @@ export function ToolsMcpPage() {
                 testResult={testResult()}
                 testing={testingTool()}
                 togglingApproval={togglingApproval()}
-                onToolSourceFilterChange={(v) => setToolsSourceFilter(v as ToolsSourceFilter)}
+                onToolSourceFilterChange={(v) => toolSourceFilter.set(v)}
                 onToolSearchChange={(val) => toolSearch.set(val)}
                 onToggleTool={handleToggleTool}
                 onToggleMcpApproval={(srv, tname, checked) =>
@@ -402,6 +496,13 @@ export function ToolsMcpPage() {
                 }
                 onTestArgsJsonChange={(val) => testArgsJson.set(val)}
                 onRunTest={(name, schema) => void handleRunTest(name, schema)}
+                onNewTool={openNewTool}
+                onAddMcp={openNewMcp}
+                onToggleMcp={(name) => expandedMcpName.set(expandedMcpName() === name ? null : name)}
+                onEditMcp={openEditMcp}
+                onDeleteMcp={(name) => void handleDeleteMcp(name)}
+                onReconnectMcp={(name) => void handleReconnect(name)}
+                onInspectMcpTool={handleInspectMcpTool}
               />
             </Scroll>
           }
@@ -417,30 +518,37 @@ export function ToolsMcpPage() {
         </If>
       </If>
 
-      <If when={tab() === "mcp"}>
-        <ToolsMcpTabPanel
-          mcpServers={getMcpServers()}
-          tools={getTools()}
-          expandedMcpName={expandedMcpName()}
-          reconnecting={reconnecting()}
-          togglingApproval={togglingApproval()}
-          onToggleMcp={(name) => expandedMcpName.set(expandedMcpName() === name ? null : name)}
-          onEditMcp={openEditMcp}
-          onDeleteMcp={(name) => void handleDeleteMcp(name)}
-          onReconnectMcp={(name) => void handleReconnect(name)}
-          onToggleMcpApproval={(srv, tname, checked) =>
-            void handleToggleMcpApproval(srv, tname, checked)
+      <If when={tab() === "services"}>
+        <If
+          when={showServicesYaml()}
+          else={
+            <Scroll style={{ flex: 1 }}>
+              <BackgroundServicesView
+                services={getManagedServices()}
+                serviceStatuses={getServiceStatuses()}
+                togglingId={togglingServiceId()}
+                serviceActionId={serviceActionId()}
+                expandedLogs={expandedServiceLogs()}
+                onNewService={openNewService}
+                onEditService={openEditService}
+                onDeleteService={(svc) => void handleDeleteService(svc)}
+                onToggleService={(svc, next) => void handleToggleService(svc, next)}
+                onServiceAction={(id, action) => void handleServiceAction(id, action)}
+                onToggleLogs={handleToggleServiceLogs}
+                onRefreshLogs={() => void refreshServices()}
+              />
+            </Scroll>
           }
-          onInspectMcpTool={handleInspectMcpTool}
-        />
-      </If>
-
-      <If when={tab() === "network"}>
-        <ToolsNetworkTabPanel
-          allowedHosts={getSandboxAllowedHosts()}
-          saving={savingSandboxHosts()}
-          onSave={(hosts) => void handleSaveSandboxHosts(hosts)}
-        />
+        >
+          <CodeEditor
+            flex
+            testID="schedules-yaml-editor"
+            language="yaml"
+            fontSize={getEditorFontSize()}
+            value={getSchedulesYamlDraft()}
+            onChange={(val) => setSchedulesYamlDraft(val)}
+          />
+        </If>
       </If>
 
       <ToolsPageModals
@@ -450,12 +558,23 @@ export function ToolsMcpPage() {
         toolDialogOpen={toolDialogOpen()}
         editingTool={editingTool()}
         onToolDialogChange={(open) => toolDialogOpen.set(open)}
+        onToolSaved={(_toolName, isNew) => {
+          if (isNew && toolSourceFilter() !== "all" && toolSourceFilter() !== "custom") {
+            toolSourceFilter.set("custom");
+          }
+        }}
         mcpDialogOpen={mcpDialogOpen()}
         editingMcp={editingMcp()}
         onMcpDialogChange={(open) => mcpDialogOpen.set(open)}
         onMcpSaved={(serverName, isNew) => {
+          if (isNew && toolSourceFilter() !== "all" && toolSourceFilter() !== "mcp") {
+            toolSourceFilter.set("mcp");
+          }
           if (isNew || expandedMcpName() === editingMcp()?.name) expandedMcpName.set(serverName);
         }}
+        serviceDialogOpen={serviceDialogOpen()}
+        editingService={editingService()}
+        onServiceDialogChange={(open) => serviceDialogOpen.set(open)}
       />
     </View>
   );

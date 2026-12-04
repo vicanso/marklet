@@ -109,7 +109,7 @@ export function WorkflowChatTurnCell(props: WorkflowChatTurnCellProps) {
           <Text style={{ fontSize: 12.5, color: colors.muted }}>
             {L(
               "Queued behind an active run on this conversation key…",
-              "正在同会话键队列中排队，等待上一轮完成…",
+              "正在同对话键队列中排队，等待上一轮完成…",
             )}
           </Text>
         </If>

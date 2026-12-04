@@ -124,9 +124,9 @@ export function ConversationTurnsAccordion(props: ConversationTurnsAccordionProp
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <If when={props.compact} else={<SectionLabel title={L("Conversation", "多轮会话")} />}>
+          <If when={props.compact} else={<SectionLabel title={L("Conversation", "多轮对话")} />}>
             <Text style={{ fontSize: 12, fontWeight: "600", color: colors.faint }}>
-              {L("Conversation", "多轮会话")}
+              {L("Conversation", "多轮对话")}
             </Text>
           </If>
           <View testID="run-conversation-section-key">

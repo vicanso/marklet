@@ -18,6 +18,26 @@ _Avoid_: Node, Task, Activity
 A step that only decides where execution goes next (`branch`) or ends the run (`end`), producing no work of its own.
 _Avoid_: Gateway, Router step
 
+**LLM Step**:
+An Action Step where a model produces an output from a prompt.
+_Avoid_: Prompt node, Model step, AI node
+
+**Tool Step**:
+An Action Step that invokes one tool.
+_Avoid_: Function step, Action call
+
+**Workflow Step**:
+An Action Step that performs a Sub-workflow Call.
+_Avoid_: Subflow, 子流, Child step
+
+**Branch**:
+A Control Step that routes execution via a Case Map.
+_Avoid_: Switch, Gateway, Router step
+
+**End**:
+A Control Step that ends the Run with a declared result.
+_Avoid_: Static end, 静态结束, Stop step
+
 **Step Modifier**:
 A cross-cutting behavior attached to a step — fan-out, checkpoint, retry, timeout, error route, state write, evidence append, loop budget, or parallel group — applied by the engine in one fixed order regardless of the step's type.
 _Avoid_: Option, Flag, Decorator
@@ -41,6 +61,16 @@ _Avoid_: DAG, Concurrent block, Parallel branch
 **Prompt Partial**:
 A reusable workspace-level Markdown fragment included by name into step prompts.
 _Avoid_: Snippet, Include file, System prompt
+
+### Runs
+
+**Run**:
+One execution of a Workflow, started from a Run Origin on behalf of an Actor, owning its Run Context, and possibly producing child Runs through Sub-workflow Calls.
+_Avoid_: Session, 会话, Trace, Job, Execution
+
+**Run Origin**:
+What started a Run — manual, debug, schedule, webhook, file watch, API/CLI, workflow call, or eval; debug and eval Runs are kept out of normal run history and statistics.
+_Avoid_: Run Source, Trigger source, Source (reserved for retrieved data)
 
 ### Run memory
 
@@ -126,7 +156,7 @@ _Avoid_: User, Caller, Requester, Principal
 
 **Conversation**:
 A bounded, expiring record of completed turns — each turn is a run's input and declared output — that links successive runs sharing one conversation key. It is owned by the layer that declared the key and appended only by the engine.
-_Avoid_: Session (the UI already uses "session" for runs), Chat history, Thread, Memory
+_Avoid_: Session, 会话, Chat history, Thread, Memory
 
 ### Starting runs
 
@@ -144,7 +174,7 @@ _Avoid_: Hook, Listener, Event subscription
 
 **Managed Service**:
 A long-running local background process (such as an MCP server) supervised by the daemon with a restart policy.
-_Avoid_: Daemon plugin, Sidecar, Worker
+_Avoid_: Daemon plugin, Sidecar, Worker, 随启服务, 常驻脚本
 
 ### Guardrails
 

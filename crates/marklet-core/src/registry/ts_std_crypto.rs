@@ -171,7 +171,7 @@ pub(super) fn register_crypto_text_schema_natives<'js>(ctx: &Ctx<'js>) -> QjsRes
             let errors: Vec<Value> = validator
                 .iter_errors(&value)
                 .map(|err| {
-                    let path_str = err.instance_path.to_string();
+                    let path_str = err.instance_path().to_string();
                     let path = if path_str.is_empty() {
                         "/".to_string()
                     } else {

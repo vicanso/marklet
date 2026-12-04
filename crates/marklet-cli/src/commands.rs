@@ -31,7 +31,7 @@ use marklet_core::registry::connections::knowledge::{reindex_connection, IndexSt
 use marklet_core::registry::ts_types::write_marklet_env_dts;
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::starter::default_marklet_home;
-use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
+use marklet_core::store::turso::{preview_run_input, RunListFilter, TursoStore, WorkspaceRecord};
 use marklet_core::testing::{
     run_workspace_tests, validate_workspace_test_files, RunWorkspaceTestsOptions,
     TestValidationContext,
@@ -497,32 +497,83 @@ pub(super) async fn cmd_test(
     }
 }
 
-pub(super) async fn cmd_sessions(
+async fn resolve_workspace_filter_id(
+    store: &TursoStore,
+    workspace: Option<String>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = workspace
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    if raw == "all" {
+        return Ok(None);
+    }
+    if let Some(ws) = store.get_workspace(&raw).await? {
+        return Ok(Some(ws.id));
+    }
+    let p = Path::new(&raw);
+    if p.exists() {
+        let canon = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        if let Some(ws) = store
+            .get_workspace_by_path(&canon.to_string_lossy())
+            .await?
+        {
+            return Ok(Some(ws.id));
+        }
+    }
+    Ok(Some(raw))
+}
+
+pub(super) async fn cmd_runs(
     workspace: Option<String>,
     status: Option<String>,
+    origin: Option<String>,
+    include_debug: bool,
     limit: usize,
 ) -> Result<(), String> {
     let marklet_home = default_marklet_home();
     let store = TursoStore::open(&marklet_home.join("state.db")).await?;
+    let ws_id = resolve_workspace_filter_id(&store, workspace).await?;
     let list = store
-        .list_session_summaries(workspace.as_deref(), status.as_deref(), None, limit)
+        .list_runs_with_filter(&RunListFilter {
+            workspace_id: ws_id.as_deref(),
+            status: status.as_deref(),
+            origin: origin.as_deref(),
+            include_debug,
+            top_level: true,
+            limit,
+            ..Default::default()
+        })
         .await?;
     println!(
-        "{:<18} {:<16} {:<16} {:<10} {:<6} {}",
-        "SESSION", "TRACE", "WORKFLOW", "STATUS", "RUNS", "INPUT"
+        "{:<18} {:<18} {:<14} {:<12} {:<8} {}",
+        "TRACE", "WORKFLOW", "ORIGIN", "STATUS", "TOKENS", "INPUT"
     );
-    for s in list {
+    for r in list {
         println!(
-            "{:<18} {:<16} {:<16} {:<10} {:<6} {}",
-            s.session_id,
-            s.latest_trace_id,
-            s.workflow_name,
-            s.status.as_str(),
-            s.run_count,
-            s.input_preview
+            "{:<18} {:<18} {:<14} {:<12} {:<8} {}",
+            r.trace_id,
+            r.workflow_name,
+            r.origin.kind,
+            r.status.as_str(),
+            r.total_tokens.total_tokens,
+            preview_run_input(&r.input_json)
         );
     }
     Ok(())
+}
+
+pub(super) async fn cmd_sessions(
+    workspace: Option<String>,
+    status: Option<String>,
+    origin: Option<String>,
+    include_debug: bool,
+    limit: usize,
+) -> Result<(), String> {
+    eprintln!("warning: 'marklet sessions' is deprecated; use 'marklet runs' instead.");
+    cmd_runs(workspace, status, origin, include_debug, limit).await
 }
 
 pub(super) async fn cmd_trace(trace_id: &str) -> Result<(), String> {

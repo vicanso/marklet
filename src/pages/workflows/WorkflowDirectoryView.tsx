@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { effect, Scroll, signal, Text, View } from "nsh";
 import {
   buildPayloadFromSchemaValues,
   initSchemaFormValues,
@@ -6,7 +6,7 @@ import {
 import { TokenBudgetBadge } from "../../components/TokenBudgetView";
 import { L } from "../../lib/i18n";
 import { getUiDensity } from "../../lib/preferences";
-import { applyTemplateName } from "../../lib/workflowTemplates";
+import { applyTemplateIdentity } from "../../lib/workflowTemplates";
 import {
   closeWorkflowEditor,
   createWorkflow,
@@ -14,19 +14,25 @@ import {
   getActiveWorkspaceId,
   getSelectedWorkflowName,
   getWorkflowDetail,
+  getWorkflowDirectoryFilter,
   getWorkflows,
   isSidebarOpen,
   isWorkflowEditorOpen,
   openWorkflow,
   openWorkflowEditor,
   setSidebarOpen,
+  setWorkflowDirectoryFilter,
   startWorkflowRun,
+  toggleWorkflowSchedule,
+  type WorkflowDirectoryFilter,
 } from "../../store/appStore";
-import type { WorkflowSummary } from "../../store/types";
+import { apiJson } from "../../store/state";
+import type { TriggerConfig, WorkflowDetail, WorkflowSummary } from "../../store/types";
 import {
   alpha,
   Badge,
   Button,
+  cardEdge,
   Column,
   colors,
   confirmDestructiveAction,
@@ -41,6 +47,8 @@ import {
   press,
   pushToast,
   SearchField,
+  Segmented,
+  Switch,
 } from "../../ui";
 
 export interface WorkflowDirectoryViewProps {
@@ -52,20 +60,97 @@ export interface WorkflowDirectoryViewProps {
   }) => Promise<void> | void;
 }
 
+function workflowTitleOf(wf: WorkflowSummary): string {
+  return ((wf as { title?: string | null }).title ?? "").trim();
+}
+
 export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
   const searchQuery = signal("");
+  const togglingScheduleName = signal<string | null>(null);
+  const fetchedTriggersByKey = signal<Record<string, TriggerConfig[]>>({});
+  const requestedTriggerKeys = new Set<string>();
+
   const isCompact = () => getUiDensity() === "compact";
+
+  // Keep trigger badges accurate when WorkflowSummary omits triggers.
+  effect(() => {
+    const wsId = getActiveWorkspaceId();
+    for (const wf of getWorkflows()) {
+      if ((wf as { triggers?: TriggerConfig[] }).triggers !== undefined) continue;
+      const cacheKey = `${wsId}:${wf.name}:${wf.step_count}:${wf.error_count}`;
+      if (requestedTriggerKeys.has(cacheKey)) continue;
+      requestedTriggerKeys.add(cacheKey);
+      void apiJson<{ workflow: WorkflowDetail }>(
+        "GET",
+        `/api/v1/workspaces/${encodeURIComponent(wsId)}/workflows/${encodeURIComponent(wf.name)}`,
+      )
+        .then((res) => {
+          const triggers = res.workflow?.parsed?.triggers ?? [];
+          fetchedTriggersByKey.update((prev) => ({
+            ...prev,
+            [`${wsId}:${wf.name}`]: triggers,
+          }));
+        })
+        .catch(() => {});
+    }
+  });
+
+  // Reflect live edits to the currently open workflow's triggers immediately.
+  effect(() => {
+    const det = getWorkflowDetail();
+    const wsId = getActiveWorkspaceId();
+    if (!det?.name || !det.parsed) return;
+    const triggers = det.parsed.triggers ?? [];
+    fetchedTriggersByKey.update((prev) => ({
+      ...prev,
+      [`${wsId}:${det.name}`]: triggers,
+    }));
+  });
+
+  const triggersFor = (wf: WorkflowSummary): TriggerConfig[] => {
+    const summaryTriggers = (wf as { triggers?: TriggerConfig[] }).triggers;
+    if (Array.isArray(summaryTriggers)) return summaryTriggers;
+    const det = getWorkflowDetail();
+    if (det && det.name === wf.name && det.parsed?.triggers) {
+      return det.parsed.triggers;
+    }
+    return fetchedTriggersByKey()[`${getActiveWorkspaceId()}:${wf.name}`] ?? [];
+  };
+
+  const hasAutorun = (wf: WorkflowSummary): boolean =>
+    Boolean(wf.schedule) || triggersFor(wf).length > 0;
+
+  const autorunCount = () => getWorkflows().filter((w) => hasAutorun(w)).length;
 
   const filteredWorkflows = () => {
     const q = searchQuery().trim().toLowerCase();
-    const all = getWorkflows();
-    if (!q) return all;
-    return all.filter(
-      (w) =>
+    const dirFilter = getWorkflowDirectoryFilter();
+    return getWorkflows().filter((w) => {
+      if (dirFilter === "autorun" && !hasAutorun(w)) return false;
+      if (!q) return true;
+      return (
+        workflowTitleOf(w).toLowerCase().includes(q) ||
         w.name.toLowerCase().includes(q) ||
         (w.description ?? "").toLowerCase().includes(q) ||
-        (w.model ?? "").toLowerCase().includes(q),
-    );
+        (w.model ?? "").toLowerCase().includes(q)
+      );
+    });
+  };
+
+  const handleToggleSchedule = async (wfName: string, enabled: boolean) => {
+    if (togglingScheduleName()) return;
+    togglingScheduleName.set(wfName);
+    try {
+      await toggleWorkflowSchedule(getActiveWorkspaceId(), wfName, enabled);
+    } catch (err) {
+      pushToast({
+        title: L("Failed to toggle schedule", "切换定时触发失败"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      togglingScheduleName.set(null);
+    }
   };
 
   const handleQuickRunFromList = async (wf: WorkflowSummary) => {
@@ -78,6 +163,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
         workflowName: wf.name,
         input: payload,
         source: "studio",
+        origin: "manual",
         switchToSessions: true,
       });
     } catch (err) {
@@ -101,7 +187,11 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
         copyName = `${wf.name}_copy_${i}`;
         i += 1;
       }
-      const nextMd = applyTemplateName(sourceRaw, copyName);
+      const sourceTitle = workflowTitleOf(wf);
+      const copyTitle = sourceTitle
+        ? L(`${sourceTitle} (Copy)`, `${sourceTitle} 副本`)
+        : undefined;
+      const nextMd = applyTemplateIdentity(sourceRaw, copyName, copyTitle);
       await createWorkflow(copyName, nextMd);
     } catch (err) {
       pushToast({
@@ -112,19 +202,20 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
     }
   };
 
-  const handleDeleteWorkflow = async (wfName: string) => {
+  const handleDeleteWorkflow = async (wf: WorkflowSummary) => {
+    const displayLabel = workflowTitleOf(wf) || wf.name;
     const ok = await confirmDestructiveAction({
-      title: L(`Delete "${wfName}"?`, `确认删除「${wfName}」？`),
+      title: L(`Delete "${displayLabel}"?`, `确认删除「${displayLabel}」？`),
       description: L(
-        `This permanently removes workflows/${wfName}.md from the workspace.`,
-        `此操作将从工作区永久删除 workflows/${wfName}.md 文件。`,
+        `This permanently removes workflows/${wf.name}.md from the workspace.`,
+        `此操作将从工作区永久删除 workflows/${wf.name}.md 文件。`,
       ),
       confirmLabel: L("Delete", "删除"),
     });
     if (!ok) return;
     try {
-      await deleteWorkflow(wfName);
-      if (getSelectedWorkflowName() === wfName && isWorkflowEditorOpen()) {
+      await deleteWorkflow(wf.name);
+      if (getSelectedWorkflowName() === wf.name && isWorkflowEditorOpen()) {
         closeWorkflowEditor();
       }
     } catch (err) {
@@ -156,18 +247,48 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
       <Scroll style={{ flex: 1 }}>
         <Column gap={14}>
           <If when={getWorkflows().length > 0}>
-            <SearchField
-              testID="wf-search-input"
-              value={searchQuery()}
-              placeholder={L(
-                "Search workflows by name, description, or model…",
-                "按名称、描述或模型筛选工作流…",
-              )}
-              clearLabel={L("Clear search", "清空搜索")}
-              onChange={(val) => searchQuery.set(val)}
-              onSubmit={() => {}}
-              onClear={() => searchQuery.set("")}
-            />
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+            >
+              <Segmented
+                size="small"
+                value={getWorkflowDirectoryFilter()}
+                accessibilityLabel={L("Filter workflows by auto-run", "按自动运行筛选工作流")}
+                options={[
+                  {
+                    value: "all",
+                    label: L("All", "全部"),
+                    count: getWorkflows().length,
+                    testID: "wf-dir-filter-all",
+                  },
+                  {
+                    value: "autorun",
+                    label: L("Auto-run", "自动运行"),
+                    count: autorunCount(),
+                    testID: "wf-dir-filter-autorun",
+                  },
+                ]}
+                onChange={(val) => setWorkflowDirectoryFilter(val as WorkflowDirectoryFilter)}
+              />
+              <SearchField
+                testID="wf-search-input"
+                value={searchQuery()}
+                placeholder={L(
+                  "Search workflows by title, name, description, or model…",
+                  "按标题、名称、描述或模型筛选工作流…",
+                )}
+                clearLabel={L("Clear search", "清空搜索")}
+                onChange={(val) => searchQuery.set(val)}
+                onSubmit={() => {}}
+                onClear={() => searchQuery.set("")}
+                style={{ flex: 1, minWidth: 220 }}
+              />
+            </View>
           </If>
 
           <If
@@ -177,8 +298,8 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                 icon="workflow"
                 title={L("No workflows found", "暂无工作流")}
                 description={L(
-                  "Create a declarative Markdown workflow file under workflows/.",
-                  "在 workflows/ 目录下创建声明式 Markdown 工作流文件。",
+                  "Create a workflow tailored to your goal—Q&A, data lookup, automation, or a blank canvas.",
+                  "按目标创建工作流——问答、查数分析、定时脚本、事件触发或空白画布。",
                 )}
                 action={
                   <Button
@@ -195,107 +316,244 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
               when={filteredWorkflows().length > 0}
               else={
                 <Empty
-                  icon="search"
-                  title={L("No matching workflows", "没有匹配的工作流")}
-                  description={L(
-                    "Try another keyword or clear the filter.",
-                    "尝试更换关键词或清空搜索条件。",
-                  )}
+                  icon={getWorkflowDirectoryFilter() === "autorun" && !searchQuery().trim() ? "calendar-clock" : "search"}
+                  title={
+                    getWorkflowDirectoryFilter() === "autorun" && !searchQuery().trim()
+                      ? L("No auto-run workflows", "暂无自动运行工作流")
+                      : L("No matching workflows", "没有匹配的工作流")
+                  }
+                  description={
+                    getWorkflowDirectoryFilter() === "autorun" && !searchQuery().trim()
+                      ? L(
+                          "Enable a schedule or add a Webhook / File watch trigger in a workflow, or create one via New workflow.",
+                          "可在工作流中启用定时运行、添加 Webhook / 文件监听触发器，或在「新建工作流」中选择「定时执行脚本」。",
+                        )
+                      : L(
+                          "Try another keyword or clear the filter.",
+                          "尝试更换关键词或清空搜索条件。",
+                        )
+                  }
                   action={
                     <Button
                       size="sm"
                       variant="outline"
-                      label={L("Clear search", "清空筛选")}
-                      onPress={() => searchQuery.set("")}
+                      label={
+                        getWorkflowDirectoryFilter() === "autorun" && !searchQuery().trim()
+                          ? L("Show all workflows", "查看全部工作流")
+                          : L("Clear filter", "清空筛选")
+                      }
+                      onPress={() => {
+                        searchQuery.set("");
+                        setWorkflowDirectoryFilter("all");
+                      }}
                     />
                   }
                 />
               }
             >
               <View style={{ gap: isCompact() ? 1 : 2 }}>
+                {/* Column header spine */}
+                <View
+                  testID="wf-dir-header"
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 8,
+                    paddingHorizontal: 10,
+                    paddingBottom: 6,
+                    borderBottomWidth: 1,
+                    borderBottomColor: cardEdge(),
+                  }}
+                >
+                  <Text style={{ flex: 1, minWidth: 160, fontSize: 12, fontWeight: "600", color: colors.muted }}>
+                    {L("Workflow", "工作流")}
+                  </Text>
+                  <Text style={{ width: 148, fontSize: 12, fontWeight: "600", color: colors.muted }}>
+                    {L("Auto-run", "自动运行")}
+                  </Text>
+                  <Text
+                    style={{
+                      minWidth: 120,
+                      textAlign: "right",
+                      fontSize: 12,
+                      fontWeight: "600",
+                      color: colors.muted,
+                    }}
+                  >
+                    {L("Status", "配置与状态")}
+                  </Text>
+                  <View style={{ width: 102 }} />
+                </View>
+
                 <Each of={filteredWorkflows()} key={(w) => w.file_name}>
-                  {(wf) => (
-                    <View
-                      hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-                      style={{
-                        minHeight: isCompact() ? 44 : 54,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 8,
-                        paddingHorizontal: 10,
-                        paddingVertical: isCompact() ? 6 : 8,
-                        borderRadius: corner.item,
-                        borderCurve: "continuous",
-                        transitionProperty: "background-color",
-                        transitionDuration: duration.settle,
-                        transitionTimingFunction: "ease-out",
-                      }}
-                    >
-                      {/* Main row pressable — sibling to action IconButtons (never nested) */}
+                  {(wf) => {
+                    const wfTitle = () => workflowTitleOf(wf());
+                    const hasDistinctTitle = () => Boolean(wfTitle() && wfTitle() !== wf().name);
+                    const primaryLabel = () => wfTitle() || wf().name;
+                    const trigs = () => triggersFor(wf());
+                    const webhookTrigs = () =>
+                      trigs().filter((t) => (t.type ?? "").toLowerCase() === "webhook");
+                    const fileWatchTrigs = () =>
+                      trigs().filter((t) => (t.type ?? "").toLowerCase() === "file_watch");
+                    const activeWebhook = () => webhookTrigs().some((t) => t.enabled !== false);
+                    const activeFileWatch = () => fileWatchTrigs().some((t) => t.enabled !== false);
+
+                    return (
                       <View
-                        role="button"
-                        testID={`workflow-item-${wf().name}`}
-                        accessibilityLabel={wf().name}
-                        onPress={() => void openWorkflowEditor(wf().name)}
-                        activeStyle={{ transform: [{ scale: press.row }] }}
+                        hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
                         style={{
-                          flex: 1,
-                          minWidth: 0,
+                          minHeight: isCompact() ? 44 : 54,
                           flexDirection: "row",
                           alignItems: "center",
-                          gap: 12,
-                          paddingVertical: 2,
-                          paddingHorizontal: 2,
-                          transitionProperty: "transform",
+                          flexWrap: "wrap",
+                          gap: 8,
+                          paddingHorizontal: 10,
+                          paddingVertical: isCompact() ? 6 : 8,
+                          borderRadius: corner.item,
+                          borderCurve: "continuous",
+                          transitionProperty: "background-color",
                           transitionDuration: duration.settle,
+                          transitionTimingFunction: "ease-out",
                         }}
                       >
-                        <Icon name="document" size={17} tint={colors.muted} />
-                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                          <Text
-                            style={{
-                              fontFamily: mono,
-                              fontSize: isCompact() ? 13.5 : 14.5,
-                              fontWeight: "500",
-                              color: colors.text,
-                              numberOfLines: 1,
-                            }}
-                          >
-                            {wf().name}
-                          </Text>
-                          <If when={Boolean(wf().description)}>
-                            <Text style={{ fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>
-                              {wf().description!}
-                            </Text>
-                          </If>
-                        </View>
+                        {/* Main row pressable — sibling to Auto-run toggle and action IconButtons */}
                         <View
+                          role="button"
+                          testID={`workflow-item-${wf().name}`}
+                          accessibilityLabel={primaryLabel()}
+                          onPress={() => void openWorkflowEditor(wf().name)}
+                          activeStyle={{ transform: [{ scale: press.row }] }}
                           style={{
+                            flex: 1,
+                            minWidth: 200,
                             flexDirection: "row",
                             alignItems: "center",
-                            gap: 8,
+                            gap: 12,
+                            paddingVertical: 2,
+                            paddingHorizontal: 2,
+                            transitionProperty: "transform",
+                            transitionDuration: duration.settle,
+                          }}
+                        >
+                          <Icon name="document" size={17} tint={colors.muted} />
+                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                            <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, minWidth: 0 }}>
+                              <Text
+                                style={{
+                                  flexShrink: 1,
+                                  fontFamily: hasDistinctTitle() ? undefined : mono,
+                                  fontSize: isCompact() ? 13.5 : 14.5,
+                                  fontWeight: "500",
+                                  color: colors.text,
+                                  numberOfLines: 1,
+                                }}
+                              >
+                                {primaryLabel()}
+                              </Text>
+                              <If when={hasDistinctTitle()}>
+                                <Text
+                                  style={{
+                                    flexShrink: 1,
+                                    fontFamily: mono,
+                                    fontSize: 12,
+                                    color: colors.faint,
+                                    numberOfLines: 1,
+                                  }}
+                                >
+                                  {wf().name}
+                                </Text>
+                              </If>
+                            </View>
+                            <If when={Boolean(wf().description)}>
+                              <Text style={{ fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>
+                                {wf().description!}
+                              </Text>
+                            </If>
+                            <Text
+                              style={{
+                                fontSize: 11.5,
+                                color: colors.faint,
+                                fontVariant: ["tabular-nums"],
+                                numberOfLines: 1,
+                              }}
+                            >
+                              {L(
+                                `${wf().model || "default"} · ${wf().step_count} steps`,
+                                `${wf().model || "默认"} · ${wf().step_count} 步`,
+                              )}
+                            </Text>
+                          </View>
+                        </View>
+
+                        {/* Auto-run column (Schedule + Webhook / File watch chips & quick schedule toggle) */}
+                        <View
+                          testID={`wf-autorun-${wf().name}`}
+                          style={{
+                            width: 148,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            flexWrap: "wrap",
+                            gap: 6,
                             flexShrink: 0,
                           }}
                         >
-                          <If when={Boolean(wf().schedule?.enabled)}>
-                            <Badge size="sm" variant="info" label={wf().schedule!.expression} />
+                          <If when={Boolean(wf().schedule)}>
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <Switch
+                                testID={`wf-dir-schedule-toggle-${wf().name}`}
+                                label={L(
+                                  `Toggle schedule for ${primaryLabel()}`,
+                                  `启停定时运行 ${primaryLabel()}`,
+                                )}
+                                checked={Boolean(wf().schedule!.enabled)}
+                                disabled={togglingScheduleName() === wf().name}
+                                onChange={(checked) => void handleToggleSchedule(wf().name, checked)}
+                              />
+                              <Badge
+                                size="sm"
+                                variant={wf().schedule!.enabled ? "info" : "neutral"}
+                                label={
+                                  wf().schedule!.enabled
+                                    ? L(`Schedule · ${wf().schedule!.expression}`, `定时 · ${wf().schedule!.expression}`)
+                                    : L(`Paused · ${wf().schedule!.expression}`, `已暂停 · ${wf().schedule!.expression}`)
+                                }
+                              />
+                            </View>
                           </If>
+                          <If when={webhookTrigs().length > 0}>
+                            <Badge
+                              size="sm"
+                              variant={activeWebhook() ? "info" : "neutral"}
+                              label="Webhook"
+                            />
+                          </If>
+                          <If when={fileWatchTrigs().length > 0}>
+                            <Badge
+                              size="sm"
+                              variant={activeFileWatch() ? "info" : "neutral"}
+                              label={L("File watch", "文件监听")}
+                            />
+                          </If>
+                          <If when={!wf().schedule && trigs().length === 0}>
+                            <Text style={{ fontSize: 12, color: colors.faint }}>—</Text>
+                          </If>
+                        </View>
+
+                        {/* Metadata & Validation Status */}
+                        <View
+                          style={{
+                            minWidth: 120,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "flex-end",
+                            gap: 6,
+                            flexShrink: 0,
+                          }}
+                        >
                           <TokenBudgetBadge
                             status={wf().token_budget_status}
                             testID={`wf-list-budget-${wf().name}`}
                           />
-                          <Text
-                            style={{
-                              fontSize: 12.5,
-                              color: colors.faint,
-                              fontVariant: ["tabular-nums"],
-                            }}
-                          >
-                            {L(
-                              `${wf().model || "default"} · ${wf().step_count} steps`,
-                              `${wf().model || "默认模型"} · ${wf().step_count} 步`,
-                            )}
-                          </Text>
                           <Badge
                             variant={wf().error_count > 0 ? "danger" : "neutral"}
                             label={
@@ -305,54 +563,54 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                             }
                           />
                         </View>
-                      </View>
 
-                      {/* Quick Row Actions (sibling views) */}
-                      <View
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 2,
-                          flexShrink: 0,
-                        }}
-                      >
-                        <IconButton
-                          icon="play"
-                          size="sm"
-                          label={L("Quick run", "快速运行")}
-                          testID={`wf-quick-run-${wf().name}`}
-                          disabled={wf().error_count > 0}
-                          onPress={() => void handleQuickRunFromList(wf())}
-                        />
-                        <IconButton
-                          icon="copy"
-                          size="sm"
-                          label={L("Duplicate", "复制工作流")}
-                          testID={`wf-duplicate-${wf().name}`}
-                          onPress={() => void handleDuplicateWorkflow(wf())}
-                        />
-                        <IconButton
-                          icon="bookmark"
-                          size="sm"
-                          label={L("Save as template", "存为模板")}
-                          testID={`wf-save-template-${wf().name}`}
-                          onPress={() =>
-                            void props.onOpenSaveTemplate({
-                              name: wf().name,
-                              description: wf().description,
-                            })
-                          }
-                        />
-                        <IconButton
-                          icon="trash"
-                          size="sm"
-                          label={L("Delete", "删除")}
-                          testID={`wf-delete-${wf().name}`}
-                          onPress={() => void handleDeleteWorkflow(wf().name)}
-                        />
+                        {/* Quick Row Actions (sibling views) */}
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 2,
+                            flexShrink: 0,
+                          }}
+                        >
+                          <IconButton
+                            icon="play"
+                            size="sm"
+                            label={L("Quick run", "快速运行")}
+                            testID={`wf-quick-run-${wf().name}`}
+                            disabled={wf().error_count > 0}
+                            onPress={() => void handleQuickRunFromList(wf())}
+                          />
+                          <IconButton
+                            icon="copy"
+                            size="sm"
+                            label={L("Duplicate", "复制工作流")}
+                            testID={`wf-duplicate-${wf().name}`}
+                            onPress={() => void handleDuplicateWorkflow(wf())}
+                          />
+                          <IconButton
+                            icon="bookmark"
+                            size="sm"
+                            label={L("Save as template", "存为模板")}
+                            testID={`wf-save-template-${wf().name}`}
+                            onPress={() =>
+                              void props.onOpenSaveTemplate({
+                                name: wf().name,
+                                description: wf().description,
+                              })
+                            }
+                          />
+                          <IconButton
+                            icon="trash"
+                            size="sm"
+                            label={L("Delete", "删除")}
+                            testID={`wf-delete-${wf().name}`}
+                            onPress={() => void handleDeleteWorkflow(wf())}
+                          />
+                        </View>
                       </View>
-                    </View>
-                  )}
+                    );
+                  }}
                 </Each>
               </View>
             </If>

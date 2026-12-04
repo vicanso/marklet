@@ -19,6 +19,7 @@ export interface InputFieldSchemaRow {
 
 export interface EditableWorkflowDoc {
   name: string;
+  title?: string;
   description: string;
   model: string;
   is_single_prompt?: boolean;
@@ -257,4 +258,205 @@ export function pickDefaultReadyModel(models: ModelConfig[], secrets: SecretInfo
   const anyReady = chatModels.find((m) => isModelReady(m, secrets));
   if (anyReady) return anyReady.name;
   return chatModels[0]?.name ?? "mock-smart";
+}
+
+const STEP_ID_RE = /^[A-Za-z0-9_.-]+$/;
+const RESERVED_STEP_IDS = new Set(["prev", "__end__"]);
+
+/** Validate a step identifier for syntax, reserved names, and uniqueness within a workflow. */
+export function validateStepId(
+  newId: string,
+  existingIds: readonly string[],
+  currentId?: string,
+): string | null {
+  if (typeof newId !== "string" || newId.trim().length === 0) {
+    return "Step ID cannot be empty";
+  }
+  if (!STEP_ID_RE.test(newId)) {
+    return "Step ID may only contain letters, numbers, '_', '-', or '.'";
+  }
+  if (RESERVED_STEP_IDS.has(newId)) {
+    return `Step ID "${newId}" is reserved`;
+  }
+  if (newId !== currentId && existingIds.includes(newId)) {
+    return `Step ID "${newId}" already exists`;
+  }
+  return null;
+}
+
+/** Generate a unique type-prefixed step ID (`llm_1`, `tool_1`, `workflow_1`, `branch_1`, `input_1`, `end_1`). */
+export function generateStepId(
+  type: StepDefinition["type"],
+  existingIds: readonly string[],
+): string {
+  const taken = new Set(existingIds);
+  let idx = 1;
+  while (taken.has(`${type}_${idx}`)) idx += 1;
+  return `${type}_${idx}`;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function rewriteTemplateStepRefs(text: string, oldId: string, newId: string): string {
+  if (!text || !text.includes("{{") || !text.includes(oldId)) {
+    return text;
+  }
+  const escapedOld = escapeRegExp(oldId);
+  const refRe = new RegExp(
+    `(^|\\s)(steps|context|loop\\.visits)\\.${escapedOld}(?=[.?\\s]|$)`,
+    "g",
+  );
+  return text.replace(/\{\{([\s\S]*?)\}\}/g, (full, inner: string) => {
+    const updated = inner.replace(
+      refRe,
+      (_match, lead: string, prefix: string) => `${lead}${prefix}.${newId}`,
+    );
+    return updated === inner ? full : `{{${updated}}}`;
+  });
+}
+
+function rewriteTemplateValue(value: unknown, oldId: string, newId: string): unknown {
+  if (typeof value === "string") {
+    return rewriteTemplateStepRefs(value, oldId, newId);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => rewriteTemplateValue(item, oldId, newId));
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = rewriteTemplateValue(v, oldId, newId);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Validate `newId` and atomically rename `oldId` -> `newId` across steps, prompts (`## <oldId>`),
+ * routing targets (`next`, `cases`, `on_error`, `on_limit`), and `{{steps.<oldId>...}}` /
+ * `{{context.<oldId>...}}` / `{{loop.visits.<oldId>}}` template expressions.
+ */
+export function renameStepIdAndReferences(
+  doc: EditableWorkflowDoc,
+  oldId: string,
+  newId: string,
+): EditableWorkflowDoc {
+  const validationError = validateStepId(
+    newId,
+    doc.steps.map((s) => s.id),
+    oldId,
+  );
+  if (validationError) {
+    throw new Error(validationError);
+  }
+  if (newId === oldId) {
+    return doc;
+  }
+
+  const nextPrompts: Record<string, string> = {};
+  for (const [key, body] of Object.entries(doc.prompts)) {
+    const targetKey = key === oldId ? newId : key;
+    nextPrompts[targetKey] = rewriteTemplateStepRefs(body, oldId, newId);
+  }
+
+  const nextSteps = doc.steps.map((s): StepDefinition => {
+    const updatedCases = s.cases
+      ? Object.fromEntries(
+          Object.entries(s.cases).map(([k, v]) => [
+            k,
+            s.type === "branch"
+              ? v.trim() === oldId
+                ? newId
+                : v
+              : rewriteTemplateStepRefs(v, oldId, newId),
+          ]),
+        )
+      : undefined;
+
+    return {
+      ...s,
+      id: s.id === oldId ? newId : s.id,
+      next: s.next?.trim() === oldId ? newId : s.next,
+      on_error: s.on_error?.trim() === oldId ? newId : s.on_error,
+      on_limit: s.on_limit?.trim() === oldId ? newId : s.on_limit,
+      cases: updatedCases,
+      on: typeof s.on === "string" ? rewriteTemplateStepRefs(s.on, oldId, newId) : s.on,
+      workflow:
+        typeof s.workflow === "string"
+          ? rewriteTemplateStepRefs(s.workflow, oldId, newId)
+          : s.workflow,
+      foreach:
+        typeof s.foreach === "string"
+          ? rewriteTemplateStepRefs(s.foreach, oldId, newId)
+          : s.foreach,
+      checkpoint_key:
+        typeof s.checkpoint_key === "string"
+          ? rewriteTemplateStepRefs(s.checkpoint_key, oldId, newId)
+          : s.checkpoint_key,
+      args: s.args
+        ? (rewriteTemplateValue(s.args, oldId, newId) as Record<string, unknown>)
+        : undefined,
+      set_state: s.set_state
+        ? (rewriteTemplateValue(s.set_state, oldId, newId) as Record<string, unknown>)
+        : undefined,
+      actor: s.actor
+        ? {
+            ...s.actor,
+            id: rewriteTemplateStepRefs(s.actor.id, oldId, newId),
+            ...(s.actor.display_name !== undefined && s.actor.display_name !== null
+              ? { display_name: rewriteTemplateStepRefs(s.actor.display_name, oldId, newId) }
+              : {}),
+          }
+        : s.actor,
+      conversation: s.conversation
+        ? {
+            ...s.conversation,
+            key: rewriteTemplateStepRefs(s.conversation.key, oldId, newId),
+          }
+        : s.conversation,
+    };
+  });
+
+  return {
+    ...doc,
+    steps: nextSteps,
+    prompts: nextPrompts,
+  };
+}
+
+/**
+ * Derive a unique ASCII snake_case workflow identifier from a human-readable `title`,
+ * falling back to `workflow_<n>` when the title contains no ASCII alphanumeric characters.
+ */
+export function deriveWorkflowSlug(
+  title: string,
+  existingNames: readonly string[] = [],
+): string {
+  const taken = new Set(existingNames.map((n) => n.trim().toLowerCase()).filter(Boolean));
+  const rawBase = title
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/['’]/g, "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "");
+
+  if (!rawBase) {
+    let idx = 1;
+    while (taken.has(`workflow_${idx}`)) idx += 1;
+    return `workflow_${idx}`;
+  }
+
+  if (!taken.has(rawBase)) {
+    return rawBase;
+  }
+  let suffix = 2;
+  while (taken.has(`${rawBase}_${suffix}`)) suffix += 1;
+  return `${rawBase}_${suffix}`;
 }

@@ -1,5 +1,6 @@
 import { L } from "../lib/i18n";
 import { pushToast } from "../ui";
+import { refreshTools } from "./registrySlice";
 import {
   apiJson,
   getActiveWorkspaceId,
@@ -155,7 +156,11 @@ export async function saveWorkflow(
   );
   storeSignals.workflowDetail.set(res.workflow);
   storeSignals.workflowDraft.set(res.workflow.raw_markdown);
-  await Promise.all([refreshWorkflows(workspaceId), refreshWorkspaceTests(workspaceId)]);
+  await Promise.all([
+    refreshWorkflows(workspaceId),
+    refreshWorkspaceTests(workspaceId),
+    refreshTools(workspaceId),
+  ]);
   pushToast({ title: L(`Saved ${name}.md`, `已保存 ${name}.md`), tone: "success" });
   return res.workflow;
 }
@@ -231,7 +236,7 @@ export async function createWorkflow(
     `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/workflows`,
     { name, content: content || undefined },
   );
-  await refreshWorkflows(workspaceId);
+  await Promise.all([refreshWorkflows(workspaceId), refreshTools(workspaceId)]);
   storeSignals.selectedWorkflowName.set(res.workflow.name);
   storeSignals.workflowDetail.set(res.workflow);
   storeSignals.workflowDraft.set(res.workflow.raw_markdown);
@@ -255,7 +260,7 @@ export async function deleteWorkflow(
     storeSignals.workflowDraft.set("");
     storeSignals.workflowEditorOpen.set(false);
   }
-  await refreshWorkflows(workspaceId);
+  await Promise.all([refreshWorkflows(workspaceId), refreshTools(workspaceId)]);
   pushToast({
     title: L(`Deleted workflow ${workflowName}`, `已删除工作流 ${workflowName}`),
     tone: "info",
@@ -293,5 +298,9 @@ export async function deleteWorkflowConversation(
 }
 
 export async function fetchRunDetail(traceId: string): Promise<RunDetail> {
-  return await apiJson<RunDetail>("GET", `/api/v1/runs/${encodeURIComponent(traceId)}`);
+  const res = await apiJson<{ detail?: RunDetail } | RunDetail>(
+    "GET",
+    `/api/v1/runs/${encodeURIComponent(traceId)}`,
+  );
+  return ("detail" in res && res.detail ? res.detail : res) as RunDetail;
 }

@@ -1,12 +1,104 @@
 import type { StepDefinition, UnifiedToolInfo } from "../store/types";
+import type { IconName } from "../ui";
 import { buildDataQaWorkflowTemplate, type DataQaSqlSelection } from "./dataQaTemplate";
+import { L } from "./i18n";
+import { formatYamlScalar } from "./serializer/yamlFormat";
+
+export type WorkflowGoalId =
+  | "answer"
+  | "data"
+  | "investigate"
+  | "schedule"
+  | "trigger"
+  | "blank"
+  | "templates";
+
+export interface WorkflowGoalDescriptor {
+  id: WorkflowGoalId;
+  testID: string;
+  icon: IconName;
+  titleEn: string;
+  titleZh: string;
+  summaryEn: string;
+  summaryZh: string;
+}
+
+export const WORKFLOW_GOALS: readonly WorkflowGoalDescriptor[] = [
+  {
+    id: "answer",
+    testID: "wf-goal-answer",
+    icon: "sparkles",
+    titleEn: "Answer a question",
+    titleZh: "回答问题",
+    summaryEn: "Single-step AI response from a user question.",
+    summaryZh: "单步 AI 处理，直接理解并回答用户提问。",
+  },
+  {
+    id: "data",
+    testID: "wf-goal-data",
+    icon: "search",
+    titleEn: "Query data then answer",
+    titleZh: "查数据再回答",
+    summaryEn: "Look up databases, knowledge bases, or tools first, then synthesize an answer.",
+    summaryZh: "先查询业务数据库、知识库或调用工具，再结合结果生成答复。",
+  },
+  {
+    id: "investigate",
+    testID: "wf-goal-investigate",
+    icon: "refresh",
+    titleEn: "Investigate in rounds until conclusive",
+    titleZh: "多轮排查直到有结论",
+    summaryEn: "Gather findings step by step, check sufficiency, and stop once conclusive or at the round cap.",
+    summaryZh: "分轮收集线索并判断是否已有足够依据，不足时继续补充，达到上限后自动总结。",
+  },
+  {
+    id: "schedule",
+    testID: "wf-goal-schedule",
+    icon: "calendar-clock",
+    titleEn: "Run a script on a schedule",
+    titleZh: "定时执行脚本",
+    summaryEn: "Run a shell script, TypeScript, or existing tool automatically on a recurring cadence.",
+    summaryZh: "按固定间隔或 Cron 计划自动执行脚本或已有工具。",
+  },
+  {
+    id: "trigger",
+    testID: "wf-goal-trigger",
+    icon: "zap",
+    titleEn: "React to external events",
+    titleZh: "响应外部事件",
+    summaryEn: "Start automatically when an inbound Webhook arrives or local files change.",
+    summaryZh: "在收到外部 Webhook 请求或本地文件变动时自动触发运行。",
+  },
+  {
+    id: "blank",
+    testID: "wf-goal-blank",
+    icon: "document",
+    titleEn: "Start blank",
+    titleZh: "从空白开始",
+    summaryEn: "Clean minimal workflow ready to add your own steps.",
+    summaryZh: "创建极简空白工作流，进入画布后自由添加步骤。",
+  },
+  {
+    id: "templates",
+    testID: "wf-goal-templates",
+    icon: "bookmark",
+    titleEn: "My templates",
+    titleZh: "我的模板",
+    summaryEn: "Reuse or manage workflow structures you saved earlier.",
+    summaryZh: "选择或管理此前保存的自定义工作流模板。",
+  },
+];
 
 export type WorkflowTemplateId =
   | "simple"
   | "tool_pipeline"
+  | "investigate"
   | "decision_loop"
   | "composable_loop_router"
-  | "data_qa_assistant";
+  | "data_qa_assistant"
+  | "scheduled_script"
+  | "event_trigger"
+  | "blank";
 
 export interface BuiltinTemplateDescriptor {
   id: WorkflowTemplateId;
@@ -20,10 +112,10 @@ export interface BuiltinTemplateDescriptor {
 export const BUILTIN_WORKFLOW_TEMPLATES: readonly BuiltinTemplateDescriptor[] = [
   {
     id: "simple",
-    titleEn: "Single Step",
-    titleZh: "基础单步",
-    summaryEn: "One concise LLM step taking `{{input.question}}`.",
-    summaryZh: "单个 LLM 推理步骤，直接响应 `{{input.question}}`。",
+    titleEn: "Answer a question",
+    titleZh: "回答问题",
+    summaryEn: "One concise AI step taking `{{input.question}}`.",
+    summaryZh: "单步 AI 处理，直接响应 `{{input.question}}`。",
     stepCount: 1,
   },
   {
@@ -35,20 +127,28 @@ export const BUILTIN_WORKFLOW_TEMPLATES: readonly BuiltinTemplateDescriptor[] = 
     stepCount: 2,
   },
   {
+    id: "investigate",
+    titleEn: "Investigate in rounds",
+    titleZh: "多轮排查",
+    summaryEn: "Gather findings, evaluate sufficiency, and loop until conclusive with a round cap.",
+    summaryZh: "分轮收集线索、评估是否充足并在达到上限时自动汇总。",
+    stepCount: 4,
+  },
+  {
     id: "decision_loop",
     titleEn: "Decision Loop",
     titleZh: "决策循环",
-    summaryEn: "Fetch → triage → intent branch → context accumulation → evaluate loop.",
-    summaryZh: "数据采集 → 触发判断 → 意图分支 → 上下文累加 → 循环评估骨架。",
+    summaryEn: "Fetch -> triage -> intent branch -> context accumulation -> evaluate loop.",
+    summaryZh: "数据采集 -> 触发判断 -> 意图分支 -> 上下文累加 -> 循环评估骨架。",
     stepCount: 11,
   },
   {
     id: "composable_loop_router",
-    titleEn: "Composable Loop",
-    titleZh: "可组合循环",
-    summaryEn: "Intent classify + Evidence Log + Workflow State + Loop Budget (`max_visits` / `on_limit`).",
-    summaryZh: "意图分流 + Evidence Log + Workflow State + Loop Budget 兜底收口。",
-    stepCount: 5,
+    titleEn: "Multi-Round Loop",
+    titleZh: "多轮分析循环",
+    summaryEn: "Gather findings, save state across rounds, and summarize at the round limit.",
+    summaryZh: "分轮收集线索并跨轮次保留关键事实，达到轮次上限后自动收口。",
+    stepCount: 4,
   },
   {
     id: "data_qa_assistant",
@@ -59,6 +159,18 @@ export const BUILTIN_WORKFLOW_TEMPLATES: readonly BuiltinTemplateDescriptor[] = 
     stepCount: 4,
   },
 ];
+
+export function pickPreferredStarterTool(tools: readonly UnifiedToolInfo[]): UnifiedToolInfo | null {
+  const isBuiltin = (src: UnifiedToolInfo["source"]) => src === "builtin";
+  const isConnection = (src: UnifiedToolInfo["source"]) =>
+    typeof src === "object" && src !== null && "connection" in src;
+  return (
+    tools.find((t) => !isBuiltin(t.source) && !isConnection(t.source)) ??
+    tools.find((t) => !isBuiltin(t.source)) ??
+    tools[0] ??
+    null
+  );
+}
 
 function requiredArgNames(tool: UnifiedToolInfo): string[] {
   const params = tool.parameters as { required?: unknown; properties?: unknown } | undefined;
@@ -85,36 +197,148 @@ export function createUniqueStepId(base: string, existingIds: string[]): string 
 
 export function buildWorkflowTemplate(opts: {
   name: string;
+  title?: string;
   template: WorkflowTemplateId;
-  defaultModel: string;
+  defaultModel?: string | null;
   firstTool?: UnifiedToolInfo | null;
   dataQa?: {
     sqlSelections: DataQaSqlSelection[];
     knowledgeConnections: string[];
     actorGroups?: string[];
   };
+  schedule?: {
+    expression?: string;
+    toolName?: string;
+  };
+  trigger?: {
+    preset: "webhook" | "file_watch";
+    paths?: string[];
+  };
 }): string {
-  const model = opts.defaultModel || "mock-smart";
+  const model = opts.defaultModel?.trim() || "";
+  const cleanTitle = opts.title?.trim() || "";
+  const titleLine = cleanTitle ? [`title: ${formatYamlScalar(cleanTitle)}`] : [];
+  const modelLine = model ? [`model: ${formatYamlScalar(model)}`] : [];
 
   if (opts.template === "data_qa_assistant") {
     return buildDataQaWorkflowTemplate({
       name: opts.name,
-      defaultModel: model,
+      title: cleanTitle || undefined,
+      defaultModel: model || undefined,
       sqlSelections: opts.dataQa?.sqlSelections ?? [],
       knowledgeConnections: opts.dataQa?.knowledgeConnections ?? [],
       actorGroups: opts.dataQa?.actorGroups,
     });
   }
 
+  if (opts.template === "blank") {
+    return [
+      "---",
+      `name: ${formatYamlScalar(opts.name)}`,
+      ...titleLine,
+      ...modelLine,
+      "steps: []",
+      "---",
+      "",
+    ].join("\n");
+  }
+
+  if (opts.template === "scheduled_script") {
+    const expr = opts.schedule?.expression?.trim() || "every 5m";
+    const toolName = opts.schedule?.toolName?.trim() || opts.name;
+    return [
+      "---",
+      `name: ${formatYamlScalar(opts.name)}`,
+      ...titleLine,
+      `description: ${formatYamlScalar(L("Scheduled task execution workflow", "定时自动执行脚本或工具的工作流"))}`,
+      ...modelLine,
+      `schedule: ${JSON.stringify(expr)}`,
+      "steps:",
+      "  - id: run",
+      `    title: ${formatYamlScalar(L("Run scheduled task", "执行定时任务"))}`,
+      "    type: tool",
+      `    tool: ${formatYamlScalar(toolName)}`,
+      "    args: {}",
+      "    terminal: true",
+      "---",
+      "",
+    ].join("\n");
+  }
+
+  if (opts.template === "event_trigger") {
+    const preset = opts.trigger?.preset ?? "webhook";
+    if (preset === "file_watch") {
+      const paths = (opts.trigger?.paths ?? ["inbox/*.md"])
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const effectivePaths = paths.length > 0 ? paths : ["inbox/*.md"];
+      return [
+        "---",
+        `name: ${formatYamlScalar(opts.name)}`,
+        ...titleLine,
+        `description: ${formatYamlScalar(L("Triggered automatically when matching local files change.", "当指定目录中的文件新增或更新时自动运行。"))}`,
+        ...modelLine,
+        "max_tool_steps: 4",
+        "triggers:",
+        "  - type: file_watch",
+        "    id: watch",
+        "    enabled: true",
+        "    paths:",
+        ...effectivePaths.map((p) => `      - ${formatYamlScalar(p)}`),
+        '    events: ["create", "modify"]',
+        '    debounce: "1s"',
+        "steps:",
+        "  - id: handle_file",
+        `    title: ${formatYamlScalar(L("Process file change", "处理文件变动"))}`,
+        "    type: llm",
+        "    terminal: true",
+        "---",
+        "",
+        "## handle_file",
+        "请根据本地文件变动事件生成处理摘要与后续建议：",
+        "- 文件路径：{{input.path?}}",
+        "- 变动类型：{{input.event?}}",
+        "",
+      ].join("\n");
+    }
+
+    return [
+      "---",
+      `name: ${formatYamlScalar(opts.name)}`,
+      ...titleLine,
+      `description: ${formatYamlScalar(L("Triggered automatically by an inbound HTTP Webhook.", "收到外部 HTTP Webhook 请求时自动运行。"))}`,
+      ...modelLine,
+      "max_tool_steps: 4",
+      "triggers:",
+      "  - type: webhook",
+      "    id: default",
+      "    enabled: true",
+      '    secret: "env:HOOK_SECRET"',
+      "steps:",
+      "  - id: handle_webhook",
+      `    title: ${formatYamlScalar(L("Handle webhook event", "处理 Webhook 事件"))}`,
+      "    type: llm",
+      "    terminal: true",
+      "---",
+      "",
+      "## handle_webhook",
+      "请解析并处理外部系统传入的事件内容，输出清晰的执行结论：",
+      "- 请求内容：{{input.payload?}}",
+      "",
+    ].join("\n");
+  }
+
   if (opts.template === "simple") {
     return [
       "---",
-      `name: ${opts.name}`,
-      "description: 新建轻量级工作流",
-      `model: ${model}`,
+      `name: ${formatYamlScalar(opts.name)}`,
+      ...titleLine,
+      `description: ${formatYamlScalar(L("Single-step AI Q&A workflow", "单步问答工作流"))}`,
+      ...modelLine,
       "max_tool_steps: 4",
       "steps:",
       "  - id: answer",
+      `    title: ${formatYamlScalar(L("Answer question", "回答问题"))}`,
       "    type: llm",
       "    terminal: true",
       "---",
@@ -133,17 +357,20 @@ export function buildWorkflowTemplate(opts: {
       const argsBlock = argLines.length > 0 ? ["    args:", ...argLines] : ["    args: {}"];
       return [
         "---",
-        `name: ${opts.name}`,
-        "description: 工具采集与智能分析流水线",
-        `model: ${model}`,
+        `name: ${formatYamlScalar(opts.name)}`,
+        ...titleLine,
+        `description: ${formatYamlScalar(L("Fetch structured data first, then synthesize an answer.", "先调用工具采集数据，再归纳生成回答。"))}`,
+        ...modelLine,
         "max_tool_steps: 4",
         "steps:",
         "  - id: fetch_data",
+        `    title: ${formatYamlScalar(t.display_name?.trim() || L("Fetch data", "查询数据"))}`,
         "    type: tool",
-        `    tool: ${t.name}`,
+        `    tool: ${formatYamlScalar(t.name)}`,
         ...argsBlock,
         "",
         "  - id: analyze",
+        `    title: ${formatYamlScalar(L("Analyze & answer", "归纳并回答"))}`,
         "    type: llm",
         "    terminal: true",
         "---",
@@ -157,22 +384,25 @@ export function buildWorkflowTemplate(opts: {
     }
     return [
       "---",
-      `name: ${opts.name}`,
-      "description: 工具采集与智能分析流水线",
-      `model: ${model}`,
+      `name: ${formatYamlScalar(opts.name)}`,
+      ...titleLine,
+      `description: ${formatYamlScalar(L("Gather data first, then synthesize an answer.", "先采集关键数据，再整理生成最终答复。"))}`,
+      ...modelLine,
       "max_tool_steps: 4",
       "steps:",
       "  - id: fetch_data",
+      `    title: ${formatYamlScalar(L("Gather data", "查询与整理数据"))}`,
       "    type: llm",
       "    append_context: true",
       "",
       "  - id: analyze",
+      `    title: ${formatYamlScalar(L("Analyze & answer", "归纳并回答"))}`,
       "    type: llm",
       "    terminal: true",
       "---",
       "",
       "## fetch_data",
-      "请整理与以下主题相关的关键事实（后续可替换为 `type: tool`）：",
+      "请整理与以下主题相关的关键事实（后续可替换为具体工具步骤）：",
       "- 输入信息：{{input.question}}",
       "",
       "## analyze",
@@ -182,12 +412,83 @@ export function buildWorkflowTemplate(opts: {
     ].join("\n");
   }
 
+  if (opts.template === "investigate") {
+    return [
+      "---",
+      `name: ${formatYamlScalar(opts.name)}`,
+      ...titleLine,
+      `description: ${formatYamlScalar(L("Iteratively gather findings and evaluate until conclusive.", "分轮收集线索、评估是否充足并自动总结结论。"))}`,
+      ...modelLine,
+      "max_tool_steps: 4",
+      "max_workflow_steps: 24",
+      "steps:",
+      "  - id: gather_info",
+      `    title: ${formatYamlScalar(L("Gather findings", "收集本轮线索"))}`,
+      "    type: llm",
+      "    append_context: true",
+      "    max_visits: 3",
+      "    on_limit: summarize",
+      "    set_state:",
+      '      last_query: "{{input.question}}"',
+      "",
+      "  - id: evaluate",
+      `    title: ${formatYamlScalar(L("Evaluate sufficiency", "判断是否已有结论"))}`,
+      "    type: llm",
+      "    output_schema:",
+      "      type: object",
+      "      properties:",
+      "        satisfied:",
+      "          type: boolean",
+      "        next_question:",
+      "          type: string",
+      '      required: ["satisfied"]',
+      "      additionalProperties: false",
+      "    set_state:",
+      '      next_question: "{{steps.evaluate.output.next_question?}}"',
+      "",
+      "  - id: check_conclusive",
+      `    title: ${formatYamlScalar(L("Ready to conclude?", "分流：继续排查或总结"))}`,
+      "    type: branch",
+      '    on: "{{steps.evaluate.output.satisfied}}"',
+      "    cases:",
+      '      "true": summarize',
+      "      default: gather_info",
+      "",
+      "  - id: summarize",
+      `    title: ${formatYamlScalar(L("Summarize conclusion", "汇总最终结论"))}`,
+      "    type: llm",
+      "    terminal: true",
+      "---",
+      "",
+      "## gather_info",
+      "第 {{loop.visits.gather_info}} 轮排查与信息收集。",
+      "- 用户问题：{{input.question}}",
+      "- 补充方向（如有）：{{state.next_question?}}",
+      "- 已收集线索：",
+      "{{context}}",
+      "",
+      "## evaluate",
+      "判断目前已收集的信息是否已经足以给出准确结论；如仍不足，请在 `next_question` 中写明下一轮需要补充的方向。",
+      "- 用户问题：{{input.question}}",
+      "- 已收集线索：",
+      "{{context}}",
+      "",
+      "## summarize",
+      "综合所有已确认线索给出结构化结论（如因达到排查轮次上限收口，请说明已确认事实与待确认项）：",
+      "- reached_limit={{state.loop_budget_exhausted?}}",
+      "- 用户问题：{{input.question}}",
+      "{{context}}",
+      "",
+    ].join("\n");
+  }
+
   if (opts.template === "composable_loop_router") {
     return [
       "---",
-      `name: ${opts.name}`,
-      "description: 带 Workflow State、Loop Budget 与可复用子工作流扩展位的多轮分析循环",
-      `model: ${model}`,
+      `name: ${formatYamlScalar(opts.name)}`,
+      ...titleLine,
+      "description: 带中间状态、轮次上限与多轮收敛的多轮分析循环",
+      ...modelLine,
       "max_tool_steps: 4",
       "max_workflow_steps: 24",
       "max_depth: 6",
@@ -233,17 +534,17 @@ export function buildWorkflowTemplate(opts: {
       "第 {{loop.visits.gather_evidence}} 轮信息收集。",
       "- 用户问题：{{input.question}}",
       "- 补充查询词（如有）：{{state.next_query?}}",
-      "- 累计 Evidence Log：",
+      "- 累计线索：",
       "{{context}}",
       "",
       "## evaluate",
-      "判断已有 Evidence Log 是否足够回答问题；不足则在 `next_query` 给出下一轮补充方向。",
+      "判断已有线索是否足够回答问题；不足则在 `next_query` 给出下一轮补充方向。",
       "- 用户问题：{{input.question}}",
-      "- 累计 Evidence Log：",
+      "- 累计线索：",
       "{{context}}",
       "",
       "## synthesize",
-      "综合所有 Evidence Log 给出结构化答复（若达到 Loop Budget 请说明已确认事实与仍缺信息）：",
+      "综合所有累计线索给出结构化答复（若达到轮次上限请说明已确认事实与仍缺信息）：",
       "- budget_exhausted={{state.loop_budget_exhausted?}}",
       "- 用户问题：{{input.question}}",
       "{{context}}",
@@ -272,9 +573,10 @@ export function buildWorkflowTemplate(opts: {
 
   return [
     "---",
-    `name: ${opts.name}`,
-    "description: 数据采集 → 处理决策 → 意图分流 → 评估收敛多轮循环工作流",
-    `model: ${model}`,
+    `name: ${formatYamlScalar(opts.name)}`,
+    ...titleLine,
+    "description: 数据采集 -> 处理决策 -> 意图分流 -> 评估收敛多轮循环工作流",
+    ...modelLine,
     "max_tool_steps: 4",
     "max_workflow_steps: 24",
     '# 取消下一行注释即可启用原生定时调度（支持 "every 5m" 或标准 5 段 Cron）',
@@ -411,38 +713,61 @@ export function buildWorkflowTemplate(opts: {
   ].join("\n");
 }
 
-/** Update or insert `name:` in YAML frontmatter (used when duplicating or spawning from custom template). */
-export function applyTemplateName(rawMarkdown: string, newName: string): string {
+function upsertFrontmatterScalar(
+  rawMarkdown: string,
+  key: string,
+  value: string,
+  insertAfterKey?: string,
+): string {
   const lines = rawMarkdown.replace(/\r\n/g, "\n").split("\n");
   if (lines[0]?.trim() !== "---") return rawMarkdown;
   const endIdx = lines.findIndex((l, idx) => idx > 0 && l.trim() === "---");
   if (endIdx === -1) return rawMarkdown;
 
-  const nameIdx = lines.findIndex((l, idx) => idx > 0 && idx < endIdx && /^name\s*:/.test(l));
-  const nextLine = `name: ${newName}`;
-  if (nameIdx !== -1) {
-    lines[nameIdx] = nextLine;
+  const keyRe = new RegExp(`^${key}\\s*:`);
+  const existingIdx = lines.findIndex((l, idx) => idx > 0 && idx < endIdx && keyRe.test(l));
+  const nextLine = `${key}: ${formatYamlScalar(value)}`;
+  if (existingIdx !== -1) {
+    lines[existingIdx] = nextLine;
   } else {
-    lines.splice(1, 0, nextLine);
+    let insertAt = 1;
+    if (insertAfterKey) {
+      const afterRe = new RegExp(`^${insertAfterKey}\\s*:`);
+      const afterIdx = lines.findIndex((l, idx) => idx > 0 && idx < endIdx && afterRe.test(l));
+      insertAt = afterIdx !== -1 ? afterIdx + 1 : Math.min(2, endIdx);
+    }
+    lines.splice(insertAt, 0, nextLine);
   }
   return lines.join("\n");
 }
 
-/** Update `model:` in YAML frontmatter if present. */
-export function upsertModelInFrontmatter(rawMarkdown: string, modelName: string): string {
-  const lines = rawMarkdown.replace(/\r\n/g, "\n").split("\n");
-  if (lines[0]?.trim() !== "---") return rawMarkdown;
-  const endIdx = lines.findIndex((l, idx) => idx > 0 && l.trim() === "---");
-  if (endIdx === -1) return rawMarkdown;
+/** Update or insert `name:` in YAML frontmatter (used when duplicating or spawning from custom template). */
+export function applyTemplateName(rawMarkdown: string, newName: string): string {
+  return upsertFrontmatterScalar(rawMarkdown, "name", newName);
+}
 
-  const modelIdx = lines.findIndex((l, idx) => idx > 0 && idx < endIdx && /^model\s*:/.test(l));
-  const nextLine = `model: ${modelName}`;
-  if (modelIdx !== -1) {
-    lines[modelIdx] = nextLine;
-  } else {
-    lines.splice(Math.min(2, endIdx), 0, nextLine);
-  }
-  return lines.join("\n");
+/** Update or insert `title:` right after `name:` in YAML frontmatter. */
+export function applyTemplateTitle(rawMarkdown: string, newTitle: string): string {
+  const trimmed = newTitle.trim();
+  if (!trimmed) return rawMarkdown;
+  return upsertFrontmatterScalar(rawMarkdown, "title", trimmed, "name");
+}
+
+/** Update both `name:` and optional `title:` in YAML frontmatter. */
+export function applyTemplateIdentity(
+  rawMarkdown: string,
+  newName: string,
+  newTitle?: string,
+): string {
+  const withName = applyTemplateName(rawMarkdown, newName);
+  return newTitle?.trim() ? applyTemplateTitle(withName, newTitle) : withName;
+}
+
+/** Update `model:` in YAML frontmatter if present (inserting when non-empty). */
+export function upsertModelInFrontmatter(rawMarkdown: string, modelName: string): string {
+  const trimmed = modelName.trim();
+  if (!trimmed) return rawMarkdown;
+  return upsertFrontmatterScalar(rawMarkdown, "model", trimmed, "name");
 }
 
 export function upsertScheduleInFrontmatter(rawMarkdown: string, scheduleExpr: string): string {

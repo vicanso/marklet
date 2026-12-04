@@ -7,6 +7,7 @@ import {
   getActiveWorkspaceId,
   getActorGroups,
   getConversationRevision,
+  getLiveRunRecords,
   getRuns,
   getStreamingText,
   getWorkflowLiveDetail,
@@ -144,7 +145,7 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
       conversationKey: conversationKey().trim(),
       persisted: fetchedTurns(),
       optimistic: optimisticTurns(),
-      runs: getRuns(),
+      runs: [...getRuns(), ...Object.values(getLiveRunRecords())],
       liveDetail: getWorkflowLiveDetail(),
       detailsById: runDetailsById(),
       getStream: getStreamingText,
@@ -164,6 +165,7 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
         input: payload,
         actor: parseActorRef(actor),
         conversation: { key },
+        origin: "debug",
         switchToSessions: false,
       });
       draftMessage.set("");
@@ -209,7 +211,7 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
       loadError.set(null);
       setConversationKey(`${defaultKeyFor(wf)}:${nextSeq}`);
       pushToast({
-        title: L("Started new conversation", "已开启新会话"),
+        title: L("Started new conversation", "已开启新对话"),
         tone: "info",
       });
     } finally {
@@ -272,12 +274,12 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.faint }}>
-            {L("Key", "会话键")}
+            {L("Key", "对话键")}
           </Text>
           <View style={{ flex: 1, minWidth: 0 }}>
             <Input
               testID="wf-chat-conversation-key"
-              accessibilityLabel={L("Conversation key", "会话键")}
+              accessibilityLabel={L("Conversation key", "对话键")}
               value={conversationKey()}
               placeholder={defaultKeyFor(canonicalWorkflow())}
               onChange={(val) => setConversationKey(val)}
@@ -287,9 +289,9 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
             size="sm"
             variant="outline"
             icon="refresh"
-            label={L("New conversation", "新会话")}
+            label={L("New conversation", "新对话")}
             testID="wf-chat-new-conversation"
-            accessibilityLabel={L("Start a new conversation", "开启新会话")}
+            accessibilityLabel={L("Start a new conversation", "开启新对话")}
             loading={resetting()}
             onPress={() => void handleNewConversation()}
           />
@@ -359,7 +361,7 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
             <Text style={{ fontSize: 12, color: colors.muted, textAlign: "center" }}>
               {L(
                 "Messages persist per conversation key and preserve prior context, citations, and test export.",
-                "对话消息按会话键持久化上下文，支持引用核验与保存为测试用例。",
+                "对话消息按对话键持久化上下文，支持引用核验与保存为测试用例。",
               )}
             </Text>
           </View>
