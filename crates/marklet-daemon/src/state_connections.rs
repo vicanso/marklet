@@ -7,10 +7,10 @@ use marklet_core::config::actors::{
     ActorsYamlFile, ACTORS_YAML_REL_PATH,
 };
 use marklet_core::config::connections::{
-    delete_connection_item, list_connection_yaml_files, load_connections_yaml,
-    parse_connections_yaml, save_connections_main_yaml, upsert_connection_item,
-    validate_connections_diagnostics_with_models, ConnectionConfig, ConnectionKind,
-    ConnectionsYamlFile, CONNECTIONS_YAML_REL_PATH,
+    delete_connection_item, ensure_workspace_knowledge_dirs, list_connection_yaml_files,
+    load_connections_yaml, parse_connections_yaml, save_connections_main_yaml,
+    upsert_connection_item, validate_connections_diagnostics_with_models, ConnectionConfig,
+    ConnectionKind, ConnectionsYamlFile, CONNECTIONS_YAML_REL_PATH,
 };
 use marklet_core::config::models::ModelConfig;
 use marklet_core::config::workflow::DiagnosticSeverity;
@@ -120,6 +120,9 @@ impl DaemonState {
             &Self::mcp_server_name_set(&rt),
             &rt.models,
         )?;
+        for c in &connections {
+            ensure_workspace_knowledge_dirs(ws_dir, c);
+        }
         save_connections_main_yaml(ws_dir, &connections)?;
         let next_rt = self.reload_workspace(workspace_id).await?;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
@@ -155,6 +158,7 @@ impl DaemonState {
             &Self::mcp_server_name_set(&rt),
             &rt.models,
         )?;
+        ensure_workspace_knowledge_dirs(ws_dir, &conn);
         if let Some(orig) = original_name.map(str::trim).filter(|s| !s.is_empty())
             && orig != conn.name
         {

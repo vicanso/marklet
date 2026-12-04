@@ -323,7 +323,52 @@ pub fn resolve_workspace_or_tilde_path(
     if has_parent_escape(raw.trim()) {
         return Err(format!("relative path '{raw}' escapes workspace via '..'"));
     }
-    Ok(workspace_dir.join(expanded))
+    let mut out = workspace_dir.to_path_buf();
+    for comp in expanded.components() {
+        if comp != std::path::Component::CurDir {
+            out.push(comp.as_os_str());
+        }
+    }
+    Ok(out)
+}
+
+/// Returns true if `raw` is a workspace-relative source path rather than absolute or `~/`-rooted.
+pub fn is_workspace_relative_source_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('~')
+        && !Path::new(trimmed).is_absolute()
+}
+
+/// Ensures workspace-relative source and ingest directories exist for a knowledge connection.
+pub fn ensure_workspace_knowledge_dirs(workspace_dir: &Path, conn: &ConnectionConfig) {
+    if conn.kind != ConnectionKind::Knowledge {
+        return;
+    }
+    for src in &conn.sources {
+        if is_workspace_relative_source_path(&src.path) && !has_secret_reference(&src.path) {
+            if let Ok(dir) = resolve_workspace_or_tilde_path(workspace_dir, &src.path) {
+                if !dir.exists() {
+                    let _ = std::fs::create_dir_all(&dir);
+                }
+            }
+        }
+    }
+    if conn.access == ConnectionAccess::ReadWrite {
+        if let Some(raw_ingest) = conn.effective_ingest_dir() {
+            if is_workspace_relative_source_path(&raw_ingest)
+                && !has_secret_reference(&raw_ingest)
+            {
+                if let Ok(ingest_dir) = resolve_workspace_or_tilde_path(workspace_dir, &raw_ingest)
+                {
+                    if !ingest_dir.exists() {
+                        let _ = std::fs::create_dir_all(&ingest_dir);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

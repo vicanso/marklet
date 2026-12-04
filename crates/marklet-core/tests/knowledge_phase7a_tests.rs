@@ -468,3 +468,56 @@ steps:
         test_summary.results[0]
     );
 }
+
+#[tokio::test]
+async fn uncreated_workspace_relative_knowledge_dir_indexes_empty_without_failure_and_passes_test() {
+    use marklet_core::config::connections::resolve_workspace_or_tilde_path;
+    use marklet_core::registry::connections::knowledge::test_knowledge_connection;
+
+    let dir = tempdir().unwrap();
+    let home = tempdir().unwrap();
+
+    let resolved = resolve_workspace_or_tilde_path(dir.path(), "./knowledge").unwrap();
+    assert_eq!(resolved, dir.path().join("knowledge"));
+    assert!(!resolved.to_string_lossy().contains("/./"));
+
+    let conn: ConnectionConfig = serde_yaml::from_str(
+        r#"
+name: kb_corrections
+kind: knowledge
+access: read_write
+sources:
+  - path: ./knowledge
+    include:
+      - "**/*.md"
+ingest_dir: ./knowledge/ingested
+"#,
+    )
+    .unwrap();
+
+    let models = BTreeMap::new();
+    let resolver = SecretResolver::new(home.path().to_path_buf(), Some(dir.path()));
+    let redactor = SecretRedactor::new();
+
+    let status = reindex_connection(
+        home.path(),
+        "ws_empty_kb",
+        dir.path(),
+        &conn,
+        &models,
+        &resolver,
+        &redactor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.state, "idle");
+    assert_eq!(status.doc_count, 0);
+    assert!(status.failures.is_empty(), "{status:?}");
+    assert!(dir.path().join("knowledge").is_dir());
+    assert!(dir.path().join("knowledge/ingested").is_dir());
+
+    let tested = test_knowledge_connection(dir.path(), &conn, &models, &resolver, &redactor)
+        .await
+        .expect("workspace-relative empty knowledge dir should pass test");
+    assert_eq!(tested["ok"], true);
+}

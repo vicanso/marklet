@@ -11,7 +11,10 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::connections::{resolve_workspace_or_tilde_path, ConnectionConfig};
+use crate::config::connections::{
+    ensure_workspace_knowledge_dirs, is_workspace_relative_source_path,
+    resolve_workspace_or_tilde_path, ConnectionConfig,
+};
 use crate::config::models::{ModelConfig, ModelKind};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::llm::build_provider;
@@ -293,9 +296,14 @@ pub async fn test_knowledge_connection(
             conn.name
         ));
     }
+    ensure_workspace_knowledge_dirs(workspace_dir, conn);
     let mut existing_dirs = 0usize;
     for src in &conn.sources {
         let dir = resolve_workspace_or_tilde_path(workspace_dir, &src.path)?;
+        if !dir.exists() && is_workspace_relative_source_path(&src.path) {
+            existing_dirs += 1;
+            continue;
+        }
         if !dir.is_dir() {
             return Err(format!(
                 "source directory `{}` does not exist or is not a directory",

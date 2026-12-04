@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use marklet_core::config::connections::{
-    resolve_workspace_or_tilde_path, ConnectionConfig, ConnectionKind,
+    ensure_workspace_knowledge_dirs, resolve_workspace_or_tilde_path, ConnectionConfig,
+    ConnectionKind,
 };
 use marklet_core::engine::events::RunEvent;
 use marklet_core::registry::connections::knowledge::{
@@ -265,6 +266,7 @@ impl DaemonState {
                 if conn.kind != ConnectionKind::Knowledge {
                     continue;
                 }
+                ensure_workspace_knowledge_dirs(ws_dir, conn);
                 let mut raw_dirs: Vec<String> = conn.sources.iter().map(|s| s.path.clone()).collect();
                 if let Some(ingest) = conn.effective_ingest_dir() {
                     raw_dirs.push(ingest);

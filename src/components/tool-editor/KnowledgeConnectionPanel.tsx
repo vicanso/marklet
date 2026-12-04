@@ -265,6 +265,18 @@ export function KnowledgeConnectionPanel(props: {
         </View>
       </If>
 
+      <If when={docCount() === 0 && failures().length === 0 && !showAddDoc() && !searchRan()}>
+        <Text
+          testID={`${prefix()}-empty-hint`}
+          style={{ fontSize: 12, color: colors.faint }}
+        >
+          {L(
+            "No documents indexed yet — place files in the source folder or click Add doc.",
+            "知识库暂无文档，可将文件放入源目录或点击「录入文档」添加。",
+          )}
+        </Text>
+      </If>
+
       {/* Optional Read-Write Document Upsert Form */}
       <If when={props.connection.access === "read_write" && showAddDoc()}>
         <View

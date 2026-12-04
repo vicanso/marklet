@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
-use crate::config::connections::{resolve_workspace_or_tilde_path, ConnectionConfig};
+use crate::config::connections::{
+    ensure_workspace_knowledge_dirs, is_workspace_relative_source_path,
+    resolve_workspace_or_tilde_path, ConnectionConfig,
+};
 
 use super::index::IndexFailure;
 
@@ -17,6 +20,7 @@ pub(super) fn discover_knowledge_files(
     workspace_dir: &Path,
     conn: &ConnectionConfig,
 ) -> (Vec<DiscoveredFile>, Vec<IndexFailure>) {
+    ensure_workspace_knowledge_dirs(workspace_dir, conn);
     let mut files = Vec::new();
     let mut failures = Vec::new();
     let mut seen_canon: HashSet<PathBuf> = HashSet::new();
@@ -33,10 +37,12 @@ pub(super) fn discover_knowledge_files(
             }
         };
         if !base_dir.exists() {
-            failures.push(IndexFailure {
-                path: src.path.clone(),
-                error: format!("source directory `{}` does not exist", base_dir.display()),
-            });
+            if !is_workspace_relative_source_path(&src.path) {
+                failures.push(IndexFailure {
+                    path: src.path.clone(),
+                    error: format!("source directory `{}` does not exist", base_dir.display()),
+                });
+            }
             continue;
         }
         if !base_dir.is_dir() {
