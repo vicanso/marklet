@@ -277,7 +277,10 @@ async fn execute_single_tool(
     attempt_cancel: &Option<CancellationToken>,
 ) -> SingleToolExecResult {
     let t_start = Instant::now();
-    let tool_info = params.registry.get_tool_info(tool_name).await;
+    let tool_info = params
+        .registry
+        .get_tool_info_or_connect(tool_name, &params.resolver, &params.redactor)
+        .await;
     let requires_approval = tool_info.as_ref().map(|t| t.require_approval).unwrap_or(false);
     let orig_args = rendered_args.clone();
     let mut effective_args = rendered_args;

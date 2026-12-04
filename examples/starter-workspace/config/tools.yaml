@@ -440,9 +440,379 @@ tools:
         return result;
       }
 
+  - name: filter_wecom_questions
+    display_name: "企微消息时间窗口与关键词过滤"
+    type: ts
+    description: "纯脚本模块（Sandbox 运行）：支持 MCP wecom-messages 输出或会话列表，按群名、时间窗口、触发词、匹配模式与忽略发送人过滤会话消息，并生成工作流去重键。"
+    runtime: sandbox
+    code: |-
+      function splitTokens(raw: unknown): string[] {
+        if (Array.isArray(raw)) {
+          return raw.flatMap((x) => splitTokens(x));
+        }
+        return String(raw ?? "")
+          .split(/[\r\n,，]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+
+      function normalizeGroupName(name: string): string {
+        return name.replace(/\s*\(\d+\)\s*$/, "").trim();
+      }
+
+      function unwrapChatsList(raw: unknown): unknown[] {
+        let data: unknown = raw;
+        if (typeof data === "string") {
+          const trimmed = data.trim();
+          if (!trimmed) return [];
+          try {
+            data = JSON.parse(trimmed);
+          } catch {
+            return [];
+          }
+        }
+        if (Array.isArray(data)) return data;
+        if (data && typeof data === "object") {
+          const obj = data as Record<string, unknown>;
+          if (Array.isArray(obj.groups)) return obj.groups;
+          if (Array.isArray(obj.chats)) return obj.chats;
+          if (Array.isArray(obj.messages)) return [obj];
+        }
+        return [];
+      }
+
+      function isWithinRecentMinutes(timeVal: unknown, now: Date, maxAgeMinutes: number): boolean {
+        if (maxAgeMinutes <= 0) return true;
+        const s = String(timeVal ?? "").trim();
+        if (!s) return false;
+
+        if (typeof timeVal === "number" || /^\d{10,13}$/.test(s)) {
+          const num = Number(s);
+          if (!Number.isFinite(num)) return false;
+          const tsMs = num < 1e12 ? num * 1000 : num;
+          const diffMs = now.getTime() - tsMs;
+          return diffMs >= -60_000 && diffMs <= maxAgeMinutes * 60_000;
+        }
+
+        const hm = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+        if (hm) {
+          const h = Number(hm[1]);
+          const min = Number(hm[2]);
+          const sec = hm[3] !== undefined ? Number(hm[3]) : 0;
+          if (h < 0 || h > 23 || min < 0 || min > 59 || sec < 0 || sec > 59) return false;
+          const msgSec = h * 3600 + min * 60 + sec;
+          const nowSec = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+          let diffSec = nowSec - msgSec;
+          if (diffSec < -12 * 3600) diffSec += 24 * 3600;
+          return diffSec >= -60 && diffSec <= maxAgeMinutes * 60;
+        }
+
+        if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(s)) {
+          const normalized = s.includes("T") ? s : s.replace(/\//g, "-").replace(" ", "T");
+          const tsMs = Date.parse(normalized);
+          if (!Number.isFinite(tsMs)) return false;
+          const diffMs = now.getTime() - tsMs;
+          return diffMs >= -60_000 && diffMs <= maxAgeMinutes * 60_000;
+        }
+
+        return false;
+      }
+
+      function matchTrigger(text: string, triggers: string[], mode: string): boolean {
+        if (mode === "prefix") {
+          return triggers.some((t) => text.startsWith(t));
+        }
+        if (mode === "regex") {
+          return triggers.some((t) => {
+            try {
+              return new RegExp(t).test(text);
+            } catch {
+              return false;
+            }
+          });
+        }
+        return triggers.some((t) => text.includes(t));
+      }
+
+      function escapeRegExp(s: string): string {
+        return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      }
+
+      function stripTriggersFromText(text: string, triggers: string[], mode: string): string {
+        let out = text.trim();
+        const sorted = [...triggers].sort((a, b) => b.length - a.length);
+        if (mode === "prefix") {
+          for (const t of sorted) {
+            if (out.startsWith(t)) {
+              out = out.slice(t.length).trim();
+              break;
+            }
+          }
+          return out;
+        }
+        if (mode === "regex") {
+          for (const t of sorted) {
+            try {
+              out = out.replace(new RegExp(t, "g"), " ");
+            } catch {
+              // ignore invalid regex
+            }
+          }
+          return out.replace(/\s+/g, " ").trim();
+        }
+        for (const t of sorted) {
+          out = out.replace(new RegExp(escapeRegExp(t), "g"), " ");
+        }
+        return out.replace(/\s+/g, " ").trim();
+      }
+
+      function pad2(n: number): string {
+        return String(n).padStart(2, "0");
+      }
+
+      function formatYmd(d: Date): string {
+        return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      }
+
+      function canonicalTimeKey(timeVal: unknown, now: Date): string {
+        const s = String(timeVal ?? "").trim();
+        if (!s) return "";
+
+        if (typeof timeVal === "number" || /^\d{10,13}$/.test(s)) {
+          const num = Number(s);
+          if (Number.isFinite(num)) {
+            const tsMs = num < 1e12 ? num * 1000 : num;
+            const d = new Date(tsMs);
+            return `${formatYmd(d)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+          }
+        }
+
+        const hm = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+        if (hm) {
+          const h = Number(hm[1]);
+          const min = Number(hm[2]);
+          const sec = hm[3] !== undefined ? Number(hm[3]) : 0;
+          if (h >= 0 && h <= 23 && min >= 0 && min <= 59 && sec >= 0 && sec <= 59) {
+            const msgSec = h * 3600 + min * 60 + sec;
+            const nowSec = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+            const baseDate = nowSec - msgSec < -12 * 3600 ? new Date(now.getTime() - 86_400_000) : now;
+            return `${formatYmd(baseDate)} ${pad2(h)}:${pad2(min)}`;
+          }
+        }
+
+        if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(s)) {
+          const normalized = s.includes("T") ? s : s.replace(/\//g, "-").replace(" ", "T");
+          const tsMs = Date.parse(normalized);
+          if (Number.isFinite(tsMs)) {
+            const d = new Date(tsMs);
+            return `${formatYmd(d)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+          }
+        }
+
+        return s;
+      }
+
+      function isAiBotMarkerText(text: string): boolean {
+        return /(?:^|\n)\s*\[AI\](?:\s|$)/.test(text);
+      }
+
+      export default async function (
+        input: Record<string, unknown>,
+        ctx: { hash: (algo: "sha1" | "sha256", text: string) => string },
+      ) {
+        const targetGroups = splitTokens(input.groups ?? "").map(normalizeGroupName);
+        const chatList = unwrapChatsList(input.chats)
+          .map((entry) => {
+            const rec = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+            return {
+              group: String(rec.group ?? input.group ?? "default").trim() || "default",
+              messages: Array.isArray(rec.messages) ? rec.messages : [],
+            };
+          })
+          .filter((entry) => {
+            if (targetGroups.length === 0) return true;
+            const norm = normalizeGroupName(entry.group);
+            return targetGroups.some(
+              (target) => norm === target || entry.group === target || norm.includes(target),
+            );
+          });
+
+        const triggers = splitTokens(input.triggers);
+        const matchMode = String(input.match_mode ?? "contains").trim().toLowerCase();
+        const ignoreSendersRaw = splitTokens(input.ignore_senders ?? "");
+        const ignoreSet = new Set(ignoreSendersRaw.map((s) => s.toLowerCase()));
+        const rawAge = typeof input.max_age_minutes === "number" ? input.max_age_minutes : Number(input.max_age_minutes ?? 5);
+        const maxAgeMinutes = Number.isFinite(rawAge) ? rawAge : 5;
+        const mergePerGroup = Boolean(input.merge_per_group);
+        const stripTriggers = input.strip_triggers !== false;
+        const selfName = typeof input.self_name === "string" ? input.self_name.trim() : "";
+        const isSelfAlias = (s: string) => /^@?(我|me)$/i.test(s.trim());
+
+        const now = new Date();
+        const questions: Array<{
+          dedup_key: string;
+          group: string;
+          sender: string;
+          mention: string;
+          question: string;
+          context: string;
+        }> = [];
+
+        if (triggers.length === 0) {
+          return { has_questions: false, count: 0, questions };
+        }
+
+        for (const chat of chatList) {
+          const normalized = chat.messages
+            .filter((item) => item && typeof item === "object")
+            .map((item) => {
+              const rec = item as Record<string, unknown>;
+              const text = String(rec.content ?? rec.text ?? rec.message ?? "").trim();
+              const sender = String(rec.sender ?? rec.from ?? rec.author ?? "").trim();
+              const isSelf = rec.is_self === true || isSelfAlias(sender);
+              const rawTime = rec.time ?? rec.timestamp ?? rec.ts ?? rec.updated_at_ms ?? rec.updated_at;
+              const time = String(rawTime ?? "").trim();
+              const rawId = rec.id !== undefined && rec.id !== null ? String(rec.id).trim() : "";
+              return { text, sender, isSelf, rawTime, time, rawId };
+            });
+
+          let carrySender = "";
+          const enriched = normalized.map((m) => {
+            if (m.time) {
+              carrySender = "";
+            }
+            let effectiveSender = "";
+            if (m.isSelf) {
+              effectiveSender = selfName || (!isSelfAlias(m.sender) ? m.sender : "");
+              carrySender = effectiveSender;
+            } else {
+              if (m.sender) {
+                carrySender = m.sender;
+              }
+              effectiveSender = m.sender || carrySender;
+            }
+            const ignored =
+              (effectiveSender ? ignoreSet.has(effectiveSender.toLowerCase()) : false) ||
+              (m.sender ? ignoreSet.has(m.sender.toLowerCase()) : false);
+            const displaySender = effectiveSender || m.sender || (m.isSelf ? "我" : "成员");
+            return { ...m, effectiveSender, displaySender, ignored };
+          });
+
+          const contextText = enriched
+            .filter((m) => m.text.length > 0)
+            .slice(-10)
+            .map((m) => `[${m.time || "-"}] ${m.displaySender}: ${m.text}`)
+            .join("\n")
+            .slice(-4000);
+
+          const recent = enriched.filter((m) => isWithinRecentMinutes(m.rawTime, now, maxAgeMinutes));
+          const matched = recent
+            .filter((m) => !m.ignored && m.text && !isAiBotMarkerText(m.text) && matchTrigger(m.text, triggers, matchMode))
+            .map((m) => {
+              const stripped = stripTriggers ? stripTriggersFromText(m.text, triggers, matchMode) : m.text;
+              const questionText = stripped || "请结合补充上下文中的最新群聊问题进行解答";
+              return { ...m, questionText };
+            });
+          if (matched.length === 0) continue;
+
+          const keyFor = (m: { rawTime: unknown; time: string; text: string }) => {
+            const timeKey = canonicalTimeKey(m.rawTime ?? m.time, now);
+            const normText = m.text.replace(/\s+/g, " ").trim();
+            return `wecom:${chat.group}:msg:${ctx.hash("sha1", `${timeKey}|${normText}`).slice(0, 16)}`;
+          };
+
+          if (mergePerGroup) {
+            const senders = [...new Set(matched.map((m) => m.effectiveSender).filter((s) => s && !isSelfAlias(s)))];
+            const mention = senders.map((s) => (s.startsWith("@") ? s : `@${s}`)).join(" ");
+            const itemKeys = matched.map(keyFor);
+            const mergedKey = `wecom:${chat.group}:batch:${ctx.hash("sha1", itemKeys.join("|")).slice(0, 16)}`;
+            questions.push({
+              dedup_key: mergedKey,
+              group: chat.group,
+              sender: senders[0] ?? "",
+              mention,
+              question: matched.map((m) => m.questionText).join("\n"),
+              context: contextText,
+            });
+          } else {
+            for (const m of matched) {
+              const resolvedSender = m.effectiveSender;
+              const mention =
+                resolvedSender && !isSelfAlias(resolvedSender)
+                  ? resolvedSender.startsWith("@")
+                    ? resolvedSender
+                    : `@${resolvedSender}`
+                  : "";
+              questions.push({
+                dedup_key: keyFor(m),
+                group: chat.group,
+                sender: resolvedSender || m.sender,
+                mention,
+                question: m.questionText,
+                context: contextText,
+              });
+            }
+          }
+        }
+
+        return {
+          has_questions: questions.length > 0,
+          count: questions.length,
+          questions,
+        };
+      }
+    timeout_ms: 10000
+    max_output_chars: 16000
+    require_approval: false
+    parameters:
+      type: object
+      properties:
+        chats:
+          description: "由 wecom-messages.get_recent_messages 返回的结果对象（含 groups）或 [{ group, messages }] 列表"
+        groups:
+          type: string
+          default: ""
+          description: "可选，按逗号或换行分隔的目标群名过滤列表；留空则不过滤群名"
+        triggers:
+          description: "触发关键词列表，支持逗号分隔字符串或字符串数组"
+        match_mode:
+          type: string
+          enum: ["contains", "prefix", "regex"]
+          default: contains
+          description: "触发词匹配模式：contains（包含）、prefix（前缀）或 regex（正则）"
+        ignore_senders:
+          type: string
+          default: ""
+          description: "可选，忽略触发提问的发送人名称（逗号分隔，默认留空不忽略本人）"
+        max_age_minutes:
+          type: number
+          default: 5
+          description: "仅保留最近多少分钟内的消息（<=0 表示不限制时间）"
+        merge_per_group:
+          type: boolean
+          default: false
+          description: "是否将同一群内命中多条提问合并为一条处理（默认按条独立分发与去重）"
+        strip_triggers:
+          type: boolean
+          default: true
+          description: "是否自动从 question 中剥离触发词前缀（如 /ask）；若消息仅含触发词则自动结合群聊上下文解答，默认 true"
+        self_name:
+          type: string
+          default: ""
+          description: "可选，当前登录企微的本人姓名；当群聊触发消息为本人发出（is_self 或 sender 为“我/me”）时，解析为该姓名并在通知中 @本人"
+      required:
+        - chats
+        - triggers
+      additionalProperties: false
+
 mcp_servers:
   - name: crm
     transport: stdio
     command: "marklet"
     args: ["mcp-demo"]
     require_approval_tools: ["issue_refund", "restart_service"]
+  - name: wecom-messages
+    transport: streamable_http
+    url: "http://127.0.0.1:18977/mcp"
+    timeout_ms: 15000
+    max_output_chars: 32000

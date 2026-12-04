@@ -27,6 +27,14 @@ pub enum McpServerState {
     Disconnected,
 }
 
+fn default_discovered_timeout_ms() -> u64 {
+    15_000
+}
+
+fn default_discovered_max_output_chars() -> usize {
+    32_000
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpDiscoveredTool {
     pub server_name: String,
@@ -37,6 +45,10 @@ pub struct McpDiscoveredTool {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
     pub require_approval: bool,
+    #[serde(default = "default_discovered_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_discovered_max_output_chars")]
+    pub max_output_chars: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,12 +245,47 @@ impl McpPool {
         guard.values().map(|s| s.status.clone()).collect()
     }
 
+    pub async fn has_server(&self, server_name: &str) -> bool {
+        let guard = self.servers.read().await;
+        guard.contains_key(server_name)
+    }
+
+    pub async fn server_names(&self) -> Vec<String> {
+        let guard = self.servers.read().await;
+        guard.keys().cloned().collect()
+    }
+
     pub async fn all_discovered_tools(&self) -> Vec<McpDiscoveredTool> {
         let guard = self.servers.read().await;
         guard
             .values()
             .flat_map(|s| s.discovered.iter().cloned())
             .collect()
+    }
+
+    async fn snapshot_call_target(
+        &self,
+        server_name: &str,
+    ) -> Result<(Option<ClientTransport>, u64, usize, String), String> {
+        let guard = self.servers.read().await;
+        let Some(srv) = guard.get(server_name) else {
+            return Err(format!("unknown MCP server `{server_name}`"));
+        };
+        let cloned = srv.transport.as_ref().map(|t| match t {
+            ClientTransport::Stdio(c) => ClientTransport::Stdio(c.clone()),
+            ClientTransport::Http(c) => ClientTransport::Http(c.clone()),
+        });
+        let last_err = srv
+            .status
+            .last_error
+            .clone()
+            .unwrap_or_else(|| "disconnected".to_string());
+        Ok((
+            cloned,
+            srv.config.timeout_ms,
+            srv.config.max_output_chars.max(100),
+            last_err,
+        ))
     }
 
     pub async fn call_tool(
@@ -249,49 +296,56 @@ impl McpPool {
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
     ) -> ToolExecOutcome {
-        let (transport, timeout_ms) = {
-            let guard = self.servers.read().await;
-            let Some(srv) = guard.get(server_name) else {
-                return ToolExecOutcome::Error(format!("unknown MCP server `{server_name}`"));
+        let (mut transport_opt, mut timeout_ms, mut max_output_chars, mut last_err) =
+            match self.snapshot_call_target(server_name).await {
+                Ok(v) => v,
+                Err(msg) => return ToolExecOutcome::Error(msg),
             };
-            let Some(t) = &srv.transport else {
-                let err = srv
-                    .status
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| "disconnected".to_string());
-                return ToolExecOutcome::Error(format!("MCP server `{server_name}` unavailable: {err}"));
-            };
-            let cloned = match t {
-                ClientTransport::Stdio(c) => ClientTransport::Stdio(c.clone()),
-                ClientTransport::Http(c) => ClientTransport::Http(c.clone()),
-            };
-            (cloned, srv.config.timeout_ms)
+
+        if transport_opt.is_none() {
+            let _ = self
+                .connect_if_not_connected(server_name, resolver, redactor)
+                .await;
+            match self.snapshot_call_target(server_name).await {
+                Ok((t, to, max_chars, err)) => {
+                    transport_opt = t;
+                    timeout_ms = to;
+                    max_output_chars = max_chars;
+                    last_err = err;
+                }
+                Err(msg) => return ToolExecOutcome::Error(msg),
+            }
+        }
+
+        let Some(transport) = transport_opt else {
+            return ToolExecOutcome::Error(format!(
+                "MCP server `{server_name}` unavailable: {last_err}"
+            ));
         };
 
         let first_attempt = invoke_mcp_tool(&transport, tool_name, args, timeout_ms).await;
         match first_attempt {
             Ok(out) => {
                 let redacted = redactor.redact_str(&out);
-                ToolExecOutcome::Success(truncate_chars(&redacted, 8_000))
+                ToolExecOutcome::Success(truncate_chars(&redacted, max_output_chars))
             }
             Err(first_err) => {
-                // Attempt 1 transparent reconnect if stdio pipe broke
-                if matches!(transport, ClientTransport::Stdio(_))
-                    && (first_err.contains("closed") || first_err.contains("pipe"))
+                if should_reconnect_after_error(&transport, &first_err)
+                    && self.reconnect(server_name, resolver, redactor).await.is_ok()
                 {
-                    if self.reconnect(server_name, resolver, redactor).await.is_ok() {
-                        let guard = self.servers.read().await;
-                        if let Some(srv) = guard.get(server_name) {
-                            if let Some(new_t) = &srv.transport {
-                                if let Ok(out) =
-                                    invoke_mcp_tool(new_t, tool_name, args, timeout_ms).await
-                                {
-                                    let redacted = redactor.redact_str(&out);
-                                    return ToolExecOutcome::Success(truncate_chars(
-                                        &redacted, 8_000,
-                                    ));
-                                }
+                    if let Ok((Some(new_t), new_timeout, new_max_chars, _)) =
+                        self.snapshot_call_target(server_name).await
+                    {
+                        match invoke_mcp_tool(&new_t, tool_name, args, new_timeout).await {
+                            Ok(out) => {
+                                let redacted = redactor.redact_str(&out);
+                                return ToolExecOutcome::Success(truncate_chars(
+                                    &redacted,
+                                    new_max_chars,
+                                ));
+                            }
+                            Err(retry_err) => {
+                                return ToolExecOutcome::Error(redactor.redact_str(&retry_err));
                             }
                         }
                     }
@@ -302,6 +356,58 @@ impl McpPool {
     }
 }
 
+fn should_reconnect_after_error(transport: &ClientTransport, err: &str) -> bool {
+    match transport {
+        ClientTransport::Stdio(_) => err.contains("closed") || err.contains("pipe"),
+        ClientTransport::Http(_) => is_http_reconnect_error(err),
+    }
+}
+
+fn is_http_reconnect_error(err: &str) -> bool {
+    if err.starts_with("MCP HTTP error:") {
+        return true;
+    }
+    if let Some(rest) = err.strip_prefix("MCP HTTP ") {
+        let code = rest.split_whitespace().next().unwrap_or("");
+        return code == "400" || code == "404" || code.starts_with('5');
+    }
+    false
+}
+
+pub(crate) fn normalize_streamable_http_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+fn bare_origin_mcp_fallback(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.path().is_empty() || parsed.path() == "/" {
+        let mut next = parsed;
+        next.set_path("/mcp");
+        Some(next.to_string())
+    } else {
+        None
+    }
+}
+
+fn make_http_transport(
+    http_client: &reqwest::Client,
+    url: String,
+    headers: BTreeMap<String, String>,
+) -> ClientTransport {
+    ClientTransport::Http(Arc::new(HttpConnection {
+        client: http_client.clone(),
+        url,
+        headers,
+        session_id: Mutex::new(None),
+        next_id: AtomicU64::new(1),
+    }))
+}
+
 async fn connect_and_discover(
     cfg: &McpServerConfig,
     workspace_dir: &Path,
@@ -309,7 +415,8 @@ async fn connect_and_discover(
     redactor: &SecretRedactor,
     http_client: &reqwest::Client,
 ) -> Result<(ClientTransport, Vec<McpDiscoveredTool>), String> {
-    let transport = match cfg.transport {
+    let mut http_ctx: Option<(String, BTreeMap<String, String>)> = None;
+    let mut transport = match cfg.transport {
         McpTransport::Stdio => {
             let conn = connect_stdio(cfg, workspace_dir, resolver, redactor).await?;
             ClientTransport::Stdio(conn)
@@ -319,9 +426,10 @@ async fn connect_and_discover(
                 .url
                 .as_deref()
                 .ok_or_else(|| "missing `url` for streamable_http MCP server".to_string())?;
-            let url = resolver
+            let resolved_url = resolver
                 .resolve_template(url_tpl, redactor)
                 .map_err(|e| e.to_string())?;
+            let normalized_url = normalize_streamable_http_url(&resolved_url);
             let mut resolved_headers = BTreeMap::new();
             for (k, v) in &cfg.headers {
                 resolved_headers.insert(
@@ -331,31 +439,42 @@ async fn connect_and_discover(
                         .map_err(|e| e.to_string())?,
                 );
             }
-            ClientTransport::Http(Arc::new(HttpConnection {
-                client: http_client.clone(),
-                url,
-                headers: resolved_headers,
-                session_id: Mutex::new(None),
-                next_id: AtomicU64::new(1),
-            }))
+            http_ctx = Some((normalized_url.clone(), resolved_headers.clone()));
+            make_http_transport(http_client, normalized_url, resolved_headers)
         }
     };
 
-    // Perform MCP initialize handshake
-    let _init_res = rpc_request(
-        &transport,
-        "initialize",
-        json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {
-                "name": "marklet",
-                "version": env!("CARGO_PKG_VERSION")
+    let init_params = json!({
+        "protocolVersion": "2024-11-05",
+        "capabilities": {},
+        "clientInfo": {
+            "name": "marklet",
+            "version": env!("CARGO_PKG_VERSION")
+        }
+    });
+
+    // Perform MCP initialize handshake (with automatic `/mcp` fallback for bare-origin HTTP 404s)
+    match rpc_request(&transport, "initialize", init_params.clone(), cfg.timeout_ms).await {
+        Ok(_init_res) => {}
+        Err(first_err) => {
+            let mut recovered = false;
+            if first_err.starts_with("MCP HTTP 404") {
+                if let Some((base_url, headers)) = http_ctx.take() {
+                    if let Some(fallback_url) = bare_origin_mcp_fallback(&base_url) {
+                        let fallback_transport =
+                            make_http_transport(http_client, fallback_url, headers);
+                        rpc_request(&fallback_transport, "initialize", init_params, cfg.timeout_ms)
+                            .await?;
+                        transport = fallback_transport;
+                        recovered = true;
+                    }
+                }
             }
-        }),
-        cfg.timeout_ms,
-    )
-    .await?;
+            if !recovered {
+                return Err(first_err);
+            }
+        }
+    }
 
     let _ = rpc_notify(&transport, "notifications/initialized", json!({})).await;
 
@@ -401,6 +520,8 @@ async fn connect_and_discover(
             parameters,
             output_schema,
             require_approval,
+            timeout_ms: cfg.timeout_ms,
+            max_output_chars: cfg.max_output_chars,
         });
     }
 
@@ -812,7 +933,10 @@ async fn invoke_mcp_tool(
 
 #[cfg(test)]
 mod tests {
-    use super::{exact_child_file, McpPool, McpServerState};
+    use super::{
+        bare_origin_mcp_fallback, exact_child_file, is_http_reconnect_error,
+        normalize_streamable_http_url, McpPool, McpServerState,
+    };
     use crate::config::tools::{McpServerConfig, McpTransport};
     use std::collections::BTreeMap;
 
@@ -822,6 +946,32 @@ mod tests {
         std::fs::write(dir.path().join("Marklet"), b"gui").unwrap();
         assert!(exact_child_file(dir.path(), "marklet").is_none());
         assert!(exact_child_file(dir.path(), "Marklet").is_some());
+    }
+
+    #[test]
+    fn streamable_http_url_helpers_work() {
+        assert_eq!(
+            normalize_streamable_http_url("127.0.0.1:18977"),
+            "http://127.0.0.1:18977"
+        );
+        assert_eq!(
+            normalize_streamable_http_url(" https://example.com/mcp "),
+            "https://example.com/mcp"
+        );
+        assert_eq!(
+            bare_origin_mcp_fallback("http://127.0.0.1:18977").as_deref(),
+            Some("http://127.0.0.1:18977/mcp")
+        );
+        assert_eq!(
+            bare_origin_mcp_fallback("http://127.0.0.1:18977/").as_deref(),
+            Some("http://127.0.0.1:18977/mcp")
+        );
+        assert_eq!(bare_origin_mcp_fallback("http://127.0.0.1:18977/mcp"), None);
+        assert!(is_http_reconnect_error("MCP HTTP error: connection reset"));
+        assert!(is_http_reconnect_error("MCP HTTP 404 Not Found: stale session"));
+        assert!(is_http_reconnect_error("MCP HTTP 400 Bad Request: bad session"));
+        assert!(is_http_reconnect_error("MCP HTTP 503 Service Unavailable: busy"));
+        assert!(!is_http_reconnect_error("ERROR (MCP tool): bad args"));
     }
 
     #[tokio::test]
@@ -841,6 +991,7 @@ mod tests {
                 require_approval_tools: Vec::new(),
                 tool_output_schemas: BTreeMap::new(),
                 timeout_ms: 5000,
+                max_output_chars: 32_000,
                 source_file: None,
             }],
             dir.path(),

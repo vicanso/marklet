@@ -126,6 +126,11 @@ pub struct McpServerConfig {
     pub tool_output_schemas: BTreeMap<String, Value>,
     #[serde(default = "default_mcp_timeout_ms")]
     pub timeout_ms: u64,
+    #[serde(
+        default = "default_mcp_max_output_chars",
+        skip_serializing_if = "is_default_mcp_max_output_chars"
+    )]
+    pub max_output_chars: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_file: Option<String>,
 }
@@ -168,6 +173,14 @@ fn default_timeout_ms() -> u64 {
 
 fn default_mcp_timeout_ms() -> u64 {
     15_000
+}
+
+fn default_mcp_max_output_chars() -> usize {
+    32_000
+}
+
+fn is_default_mcp_max_output_chars(v: &usize) -> bool {
+    *v == default_mcp_max_output_chars()
 }
 
 fn default_max_output_chars() -> usize {

@@ -182,6 +182,10 @@ pub(super) async fn collect_llm_step_tools(
     } else {
         params
             .registry
+            .ensure_mcp_servers_for_patterns(&step_def.tools, &params.resolver, &params.redactor)
+            .await;
+        params
+            .registry
             .list_tools()
             .await
             .into_iter()
@@ -563,7 +567,10 @@ async fn execute_llm_registered_tool(
     parsed_args: Value,
     t0: Instant,
 ) -> LlmToolCallResult {
-    let tool_info = params.registry.get_tool_info(&tc.function.name).await;
+    let tool_info = params
+        .registry
+        .get_tool_info_or_connect(&tc.function.name, &params.resolver, &params.redactor)
+        .await;
     let req_approval = tool_info
         .as_ref()
         .map(|t| t.require_approval)

@@ -735,6 +735,7 @@ export interface McpServerConfig {
   require_approval_tools?: string[];
   tool_output_schemas?: Record<string, Record<string, unknown>>;
   timeout_ms: number;
+  max_output_chars?: number;
   source_file?: string | null;
 }
 

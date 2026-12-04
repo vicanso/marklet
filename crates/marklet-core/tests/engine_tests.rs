@@ -11856,3 +11856,377 @@ steps:
     assert_eq!(store.count_conversation_turns_raw(&ws_rec.id, "seeded_wf", "seeded-k").await.unwrap(), 0);
     assert_eq!(store.count_conversation_turns_raw(&ws_rec.id, "seeded_wf", "real-key").await.unwrap(), 1);
 }
+
+struct MockWecomMcpState {
+    init_count: std::sync::atomic::AtomicUsize,
+    fail_init: std::sync::atomic::AtomicBool,
+    fail_next_calls: std::sync::atomic::AtomicUsize,
+    large_payload: String,
+}
+
+async fn spawn_mock_wecom_mcp_server(
+    state: Arc<MockWecomMcpState>,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st = state.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 1024];
+                let header_end;
+                loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let mut content_len: usize = 0;
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut remaining = content_len.saturating_sub(buf.len() - header_end);
+                while remaining > 0 {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    remaining = remaining.saturating_sub(n);
+                }
+                let req_body =
+                    String::from_utf8_lossy(&buf[header_end..header_end + content_len]).to_string();
+                let req_line = head.lines().next().unwrap_or("");
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+
+                let (status, body) = if path == "/" {
+                    (
+                        "404 Not Found",
+                        r#"{"ok":false,"error":"Not Found"}"#.to_string(),
+                    )
+                } else if path != "/mcp" {
+                    ("404 Not Found", r#"{"ok":false}"#.to_string())
+                } else {
+                    let msg: Value = serde_json::from_str(&req_body).unwrap_or(Value::Null);
+                    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    match method {
+                        "initialize" => {
+                            if st.fail_init.load(std::sync::atomic::Ordering::SeqCst) {
+                                (
+                                    "503 Service Unavailable",
+                                    r#"{"error":"warming up"}"#.to_string(),
+                                )
+                            } else {
+                                let idx = st
+                                    .init_count
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": "2025-03-26",
+                                        "capabilities": {},
+                                        "serverInfo": { "name": "wecom-message-mcp", "version": "1.0.0" }
+                                    }
+                                })
+                                .to_string();
+                                let raw_http = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-{idx}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    resp.len(),
+                                    resp
+                                );
+                                let _ = stream.write_all(raw_http.as_bytes()).await;
+                                return;
+                            }
+                        }
+                        "notifications/initialized" => ("200 OK", "{}".to_string()),
+                        "tools/list" => (
+                            "200 OK",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [
+                                        {
+                                            "name": "list_groups",
+                                            "description": "List monitored WeCom groups",
+                                            "inputSchema": {
+                                                "type": "object",
+                                                "properties": { "refresh_now": { "type": "boolean" } }
+                                            }
+                                        },
+                                        {
+                                            "name": "get_recent_messages",
+                                            "description": "Read cached WeCom group messages",
+                                            "inputSchema": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "group": { "type": "string" },
+                                                    "limit_per_group": { "type": "integer" },
+                                                    "since_timestamp": { "type": "integer" }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            })
+                            .to_string(),
+                        ),
+                        "tools/call" => {
+                            let prev = st.fail_next_calls.load(std::sync::atomic::Ordering::SeqCst);
+                            if prev > 0
+                                && st
+                                    .fail_next_calls
+                                    .compare_exchange(
+                                        prev,
+                                        prev - 1,
+                                        std::sync::atomic::Ordering::SeqCst,
+                                        std::sync::atomic::Ordering::SeqCst,
+                                    )
+                                    .is_ok()
+                            {
+                                (
+                                    "503 Service Unavailable",
+                                    r#"{"error":"transient error"}"#.to_string(),
+                                )
+                            } else {
+                                (
+                                    "200 OK",
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "content": [{ "type": "text", "text": st.large_payload }],
+                                            "isError": false
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                        }
+                        _ => ("400 Bad Request", r#"{"error":"unsupported"}"#.to_string()),
+                    }
+                };
+
+                let raw_http = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(raw_http.as_bytes()).await;
+            });
+        }
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn wecom_messages_streamable_http_fallback_large_payload_and_reconnect() {
+    use marklet_core::config::tools::parse_tools_yaml;
+    use serde_json::Value;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let long_filler = "日志背景说明 ".repeat(1500);
+    let mcp_payload = json!({
+        "ok": true,
+        "ax_trusted": true,
+        "group_count": 2,
+        "groups": [
+            {
+                "group": "客服-智能答疑群 (128)",
+                "messages": [
+                    { "sender": "Alice", "content": long_filler, "timestamp": now_ms - 10_000 },
+                    { "sender": "张三", "content": "/ask 查询订单超时原因", "timestamp": now_ms - 5_000 }
+                ]
+            },
+            {
+                "group": "其他无关群",
+                "messages": [
+                    { "sender": "Bob", "content": "/ask ignore this group", "timestamp": now_ms - 2_000 }
+                ]
+            }
+        ],
+        "latest_timestamp": now_ms
+    })
+    .to_string();
+    assert!(mcp_payload.chars().count() > 10_000);
+
+    let state = Arc::new(MockWecomMcpState {
+        init_count: std::sync::atomic::AtomicUsize::new(0),
+        fail_init: std::sync::atomic::AtomicBool::new(false),
+        fail_next_calls: std::sync::atomic::AtomicUsize::new(0),
+        large_payload: mcp_payload,
+    });
+    let (port, server_handle) = spawn_mock_wecom_mcp_server(state.clone()).await;
+
+    let dir = TempDir::new().unwrap();
+    let starter_tools_yaml = include_str!("../../../examples/starter-workspace/config/tools.yaml");
+    let starter_parsed = parse_tools_yaml(starter_tools_yaml, "config/tools.yaml").unwrap();
+    let filter_tool = starter_parsed
+        .tools
+        .into_iter()
+        .find(|t| t.name == "filter_wecom_questions")
+        .expect("starter tools.yaml defines filter_wecom_questions");
+
+    let mut tools_file = marklet_core::config::tools::ToolsYamlFile {
+        tools: vec![filter_tool],
+        mcp_servers: Vec::new(),
+        sandbox_network: Default::default(),
+    };
+    let bare_yaml = format!(
+        "mcp_servers:\n  - name: wecom-messages\n    transport: streamable_http\n    url: \"127.0.0.1:{port}\"\n"
+    );
+    tools_file.mcp_servers = parse_tools_yaml(&bare_yaml, "config/tools.yaml")
+        .unwrap()
+        .mcp_servers;
+
+    let resolver = Arc::new(SecretResolver::new(dir.path().to_path_buf(), Some(dir.path())));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = ToolRegistry::new(dir.path().to_path_buf());
+    registry
+        .reload(dir.path(), &tools_file, &resolver, &redactor)
+        .await;
+
+    let info = registry
+        .get_tool_info("wecom-messages.get_recent_messages")
+        .await
+        .expect("discovered get_recent_messages via bare-origin /mcp fallback");
+    assert_eq!(info.max_output_chars, 32_000);
+    assert!(registry
+        .get_tool_info("wecom-messages.list_groups")
+        .await
+        .is_some());
+
+    // 1. Large (>10k chars) response is NOT truncated at 8k
+    let out = registry
+        .execute("wecom-messages.get_recent_messages", &json!({}), &resolver, &redactor)
+        .await;
+    assert!(out.is_ok(), "{out:?}");
+    let out_text = out.into_tool_content();
+    assert!(out_text.chars().count() > 10_000);
+    let parsed: Value = serde_json::from_str(&out_text).expect("untruncated JSON");
+
+    // 2. Pipe into starter's filter_wecom_questions with multi-group filtering
+    let filtered = registry
+        .execute(
+            "filter_wecom_questions",
+            &json!({
+                "chats": parsed,
+                "groups": "客服-智能答疑群,研发技术支持群",
+                "triggers": "/ask, /qa",
+                "max_age_minutes": 10
+            }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(filtered.is_ok(), "{filtered:?}");
+    let fval: Value = serde_json::from_str(&filtered.into_tool_content()).unwrap();
+    assert_eq!(fval["has_questions"], true);
+    assert_eq!(fval["count"], 1, "{fval}");
+    assert_eq!(fval["questions"][0]["group"], "客服-智能答疑群 (128)");
+    assert_eq!(fval["questions"][0]["question"], "查询订单超时原因");
+    assert!(
+        fval["questions"][0]["dedup_key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("wecom:")),
+        "{fval}"
+    );
+
+    // 3. Inject 1 transient HTTP 503 failure -> call_tool reconnects transparently and succeeds
+    let init_before = state.init_count.load(std::sync::atomic::Ordering::SeqCst);
+    state
+        .fail_next_calls
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let recovered = registry
+        .execute("wecom-messages.get_recent_messages", &json!({}), &resolver, &redactor)
+        .await;
+    assert!(recovered.is_ok(), "{recovered:?}");
+    assert!(
+        state.init_count.load(std::sync::atomic::Ordering::SeqCst) > init_before,
+        "expected transparent reconnect"
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn wecom_messages_lazy_connect_after_offline_startup() {
+    use marklet_core::config::tools::parse_tools_yaml;
+
+    let state = Arc::new(MockWecomMcpState {
+        init_count: std::sync::atomic::AtomicUsize::new(0),
+        fail_init: std::sync::atomic::AtomicBool::new(true),
+        fail_next_calls: std::sync::atomic::AtomicUsize::new(0),
+        large_payload: json!({
+            "ok": true,
+            "ax_trusted": true,
+            "group_count": 1,
+            "groups": [{ "group": "研发技术支持群", "messages": [] }]
+        })
+        .to_string(),
+    });
+    let (port, server_handle) = spawn_mock_wecom_mcp_server(state.clone()).await;
+
+    let dir = TempDir::new().unwrap();
+    let tools_yaml = format!(
+        "mcp_servers:\n  - name: wecom-messages\n    transport: streamable_http\n    url: \"http://127.0.0.1:{port}/mcp\"\n"
+    );
+    let tools_file = parse_tools_yaml(&tools_yaml, "config/tools.yaml").unwrap();
+    let resolver = Arc::new(SecretResolver::new(dir.path().to_path_buf(), Some(dir.path())));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = ToolRegistry::new(dir.path().to_path_buf());
+    registry
+        .load_local_and_seed_mcp(dir.path(), &tools_file)
+        .await;
+    let _ = registry
+        .connect_mcp_if_needed("wecom-messages", &tools_file, &resolver, &redactor)
+        .await;
+    assert!(
+        registry
+            .get_tool_info("wecom-messages.get_recent_messages")
+            .await
+            .is_none(),
+        "offline server should not expose tools initially"
+    );
+
+    // Server finishes starting later; calling execute/get_tool_info_or_connect lazily connects!
+    state
+        .fail_init
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let info = registry
+        .get_tool_info_or_connect("wecom-messages.get_recent_messages", &resolver, &redactor)
+        .await
+        .expect("lazy connect discovers get_recent_messages");
+    assert_eq!(info.name, "wecom-messages.get_recent_messages");
+
+    let out = registry
+        .execute("wecom-messages.get_recent_messages", &json!({}), &resolver, &redactor)
+        .await;
+    assert!(out.is_ok(), "{out:?}");
+
+    server_handle.abort();
+}

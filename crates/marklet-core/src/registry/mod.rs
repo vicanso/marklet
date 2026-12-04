@@ -40,7 +40,7 @@ use crate::config::connections::{
 use crate::config::models::{load_models_for_workspace, ModelConfig};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::sql_check::{validate_sql_ast, SqlAstError};
-use crate::config::tools::{ToolsYamlFile, TsRuntime};
+use crate::config::tools::{ToolConfig, ToolsYamlFile, TsRuntime};
 use crate::config::workspace::{load_workspace_config, WorkspaceConfig};
 
 use self::bash::{execute_bash_tool, validate_tool_args, ToolExecOutcome};
@@ -102,6 +102,7 @@ pub struct ToolRegistry {
     workspace_id: RwLock<String>,
     marklet_home: RwLock<Option<PathBuf>>,
     models: RwLock<BTreeMap<String, ModelConfig>>,
+    local_tools: RwLock<Vec<ToolConfig>>,
     tools: RwLock<BTreeMap<String, RegisteredTool>>,
     connections: RwLock<ConnectionsYamlFile>,
     workspace_config: RwLock<WorkspaceConfig>,
@@ -118,6 +119,7 @@ impl ToolRegistry {
             workspace_id: RwLock::new(String::new()),
             marklet_home: RwLock::new(None),
             models: RwLock::new(BTreeMap::new()),
+            local_tools: RwLock::new(Vec::new()),
             tools: RwLock::new(BTreeMap::new()),
             connections: RwLock::new(ConnectionsYamlFile::default()),
             workspace_config: RwLock::new(WorkspaceConfig::default()),
@@ -201,6 +203,8 @@ impl ToolRegistry {
             .await;
 
         let next = build_registered_map(&tools_file.tools, &connections.connections, Vec::new());
+        *self.local_tools.write().await = tools_file.tools.clone();
+        *self.local_tools.write().await = tools_file.tools.clone();
         *self.connections.write().await = connections;
         *self.workspace_config.write().await = ws_cfg;
         *self.tools.write().await = next;
@@ -254,6 +258,7 @@ impl ToolRegistry {
         if let Ok(loaded_models) = load_models_for_workspace(&marklet_home, Some(workspace_dir)) {
             *self.models.write().await = loaded_models;
         }
+        *self.local_tools.write().await = tools_file.tools.clone();
         *self.connections.write().await = connections;
         *self.workspace_config.write().await = ws_cfg;
         *self.tools.write().await = next;
@@ -349,6 +354,89 @@ impl ToolRegistry {
         guard.get(name).map(|t| t.info.clone())
     }
 
+    async fn rebuild_registered_from_cached(&self) {
+        let local_tools = self.local_tools.read().await.clone();
+        let connections = self.connections.read().await.connections.clone();
+        let next = build_registered_map(
+            &local_tools,
+            &connections,
+            self.mcp_pool.all_discovered_tools().await,
+        );
+        *self.tools.write().await = next;
+    }
+
+    async fn ensure_mcp_tool_registered(
+        &self,
+        name: &str,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) -> Option<RegisteredTool> {
+        if let Some(existing) = self.tools.read().await.get(name).cloned() {
+            return Some(existing);
+        }
+        if current_test_sandbox().is_some() {
+            return None;
+        }
+        let (server_name, _) = name.split_once('.')?;
+        if !self.mcp_pool.has_server(server_name).await {
+            return None;
+        }
+        if self
+            .mcp_pool
+            .connect_if_not_connected(server_name, resolver, redactor)
+            .await
+            .is_ok()
+        {
+            self.rebuild_registered_from_cached().await;
+            return self.tools.read().await.get(name).cloned();
+        }
+        None
+    }
+
+    pub async fn get_tool_info_or_connect(
+        &self,
+        name: &str,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) -> Option<UnifiedToolInfo> {
+        self.ensure_mcp_tool_registered(name, resolver, redactor)
+            .await
+            .map(|t| t.info)
+    }
+
+    pub async fn ensure_mcp_servers_for_patterns(
+        &self,
+        patterns: &[String],
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) {
+        if patterns.is_empty() || current_test_sandbox().is_some() {
+            return;
+        }
+        let servers = self.mcp_pool.server_names().await;
+        let mut refreshed = false;
+        for server_name in servers {
+            let prefix = format!("{server_name}.");
+            let matches_pattern = patterns
+                .iter()
+                .any(|p| p == "*" || p.starts_with(&prefix));
+            if !matches_pattern {
+                continue;
+            }
+            if self
+                .mcp_pool
+                .connect_if_not_connected(&server_name, resolver, redactor)
+                .await
+                .is_ok()
+            {
+                refreshed = true;
+            }
+        }
+        if refreshed {
+            self.rebuild_registered_from_cached().await;
+        }
+    }
+
     pub async fn tool_output_schemas(&self) -> std::collections::HashMap<String, Value> {
         let guard = self.tools.read().await;
         guard
@@ -403,6 +491,10 @@ impl ToolRegistry {
             self.mcp_pool.all_discovered_tools().await,
         );
         let _ = workspace_dir;
+        {
+            let mut local = self.local_tools.write().await;
+            *local = tools_file.tools.clone();
+        }
         {
             let mut guard = self.tools.write().await;
             *guard = next;
@@ -480,10 +572,9 @@ impl ToolRegistry {
         cancel_token: Option<tokio_util::sync::CancellationToken>,
     ) -> ToolDetailedResult {
         let t0 = std::time::Instant::now();
-        let registered = {
-            let guard = self.tools.read().await;
-            guard.get(name).cloned()
-        };
+        let registered = self
+            .ensure_mcp_tool_registered(name, resolver, redactor)
+            .await;
         let Some(tool) = registered else {
             return ToolDetailedResult {
                 outcome: ToolExecOutcome::Error(format!("tool `{name}` is not registered")),

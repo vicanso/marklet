@@ -111,8 +111,8 @@ pub(super) fn build_registered_map(
             parameters: mcp_tool.parameters.clone(),
             output_schema: mcp_tool.output_schema.clone(),
             require_approval: mcp_tool.require_approval,
-            timeout_ms: 15_000,
-            max_output_chars: 8_000,
+            timeout_ms: mcp_tool.timeout_ms,
+            max_output_chars: mcp_tool.max_output_chars,
         };
         let handler = ToolHandler::Mcp {
             server_name: mcp_tool.server_name,

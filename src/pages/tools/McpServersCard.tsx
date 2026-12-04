@@ -47,7 +47,7 @@ function buildServerToolsList(srv: McpServerStatus, allTools: UnifiedToolInfo[])
       parameters: {},
       require_approval: false,
       timeout_ms: 15000,
-      max_output_chars: 8000,
+      max_output_chars: 32000,
     }));
   return [...discovered, ...fallback];
 }

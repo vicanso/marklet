@@ -36,6 +36,7 @@ export function McpEditorDialog(props: {
   const headersText = signal("");
   const approvalToolsText = signal("");
   const timeoutMs = signal("15000");
+  const maxOutputChars = signal("32000");
 
   const errorMsg = signal<string | null>(null);
   const saving = signal(false);
@@ -58,6 +59,7 @@ export function McpEditorDialog(props: {
       headersText.set(formatKeyValueLines(init.headers, ":"));
       approvalToolsText.set((init.require_approval_tools ?? []).join(", "));
       timeoutMs.set(String(init.timeout_ms ?? 15000));
+      maxOutputChars.set(String(init.max_output_chars ?? 32000));
     } else {
       name.set("");
       transport.set("stdio");
@@ -69,6 +71,7 @@ export function McpEditorDialog(props: {
       headersText.set("");
       approvalToolsText.set("");
       timeoutMs.set("15000");
+      maxOutputChars.set("32000");
     }
   });
 
@@ -102,6 +105,13 @@ export function McpEditorDialog(props: {
     }
 
     const parsedTimeout = Number.parseInt(timeoutMs().trim(), 10);
+    const parsedMaxChars = Number.parseInt(maxOutputChars().trim(), 10);
+    const rawHttpUrl = url().trim();
+    const normalizedHttpUrl = rawHttpUrl
+      ? rawHttpUrl.includes("://")
+        ? rawHttpUrl
+        : `http://${rawHttpUrl}`
+      : undefined;
     const approvalList = approvalToolsText()
       .split(",")
       .map((s) => s.trim())
@@ -120,10 +130,11 @@ export function McpEditorDialog(props: {
           : undefined,
       cwd: transport() === "stdio" && cwd().trim() ? cwd().trim() : undefined,
       env: transport() === "stdio" ? parseKeyValueLines(envText(), "=") : undefined,
-      url: transport() === "streamable_http" ? url().trim() || undefined : undefined,
+      url: transport() === "streamable_http" ? normalizedHttpUrl : undefined,
       headers: transport() === "streamable_http" ? parseKeyValueLines(headersText(), ":") : undefined,
       require_approval_tools: approvalList,
       timeout_ms: Number.isFinite(parsedTimeout) && parsedTimeout >= 100 ? parsedTimeout : 15000,
+      max_output_chars: Number.isFinite(parsedMaxChars) && parsedMaxChars >= 200 ? parsedMaxChars : 32000,
     };
 
     if (payload.transport === "stdio" && !payload.command) {
@@ -229,13 +240,26 @@ export function McpEditorDialog(props: {
                   />
                 </Field>
 
-                <Field label={L("Timeout (ms)", "超时时间 (ms)")}>
-                  <Input
-                    value={timeoutMs()}
-                    placeholder="15000"
-                    onChange={(val) => timeoutMs.set(val)}
-                  />
-                </Field>
+                <View style={{ flexDirection: "row", gap: 12 }}>
+                  <View style={{ flex: 1 }}>
+                    <Field label={L("Timeout (ms)", "超时时间 (ms)")}>
+                      <Input
+                        value={timeoutMs()}
+                        placeholder="15000"
+                        onChange={(val) => timeoutMs.set(val)}
+                      />
+                    </Field>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Field label={L("Max Output Chars", "最大输出字符数")}>
+                      <Input
+                        value={maxOutputChars()}
+                        placeholder="32000"
+                        onChange={(val) => maxOutputChars.set(val)}
+                      />
+                    </Field>
+                  </View>
+                </View>
               </View>
             }
           >
@@ -256,7 +280,7 @@ export function McpEditorDialog(props: {
                     <Field label={L("MCP Endpoint URL", "服务 URL")} required>
                       <Input
                         value={url()}
-                        placeholder="https://mcp.example.com/mcp"
+                        placeholder="http://127.0.0.1:18977/mcp"
                         onChange={(val) => url.set(val)}
                       />
                     </Field>
