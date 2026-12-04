@@ -25,8 +25,8 @@ import {
   corner,
   Icon,
   Indicator,
-  SectionLabel,
-  Separator,
+  SettingsGroup,
+  SettingsItem,
 } from "../../ui";
 
 export function MetricCard(props: {
@@ -82,9 +82,11 @@ export function OverviewLiveActivitySection(props: {
   onCancelRun: (traceId: string) => void;
 }) {
   return (
-    <View testID="overview-live-section" style={{ gap: 8 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-        <SectionLabel title={L("Live Activity", "实时会话与审批")} />
+    <SettingsGroup
+      testID="overview-live-section"
+      compactTitle
+      title={L("Live Activity", "实时会话与审批")}
+      right={
         <If
           when={props.activeRuns.length > 0 || props.pendingApprovals.length > 0}
           else={<Badge size="sm" variant="neutral" label={L("Idle", "当前空闲")} />}
@@ -98,30 +100,18 @@ export function OverviewLiveActivitySection(props: {
             )}
           />
         </If>
-      </View>
-
-      <View
-        style={{
-          borderRadius: corner.field,
-          borderCurve: "continuous",
-          borderWidth: 1,
-          borderColor: cardEdge(),
-          backgroundColor: alpha(colors.text, 0.02),
-          overflow: "hidden",
-        }}
-      >
-        <If
-          when={props.activeRuns.length > 0 || props.pendingApprovals.length > 0}
-          else={
-            <View
-              style={{
-                paddingHorizontal: 14,
-                paddingVertical: 14,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 10,
-              }}
-            >
+      }
+      cardStyle={{ backgroundColor: alpha(colors.text, 0.02) }}
+    >
+      <If
+        when={props.activeRuns.length > 0 || props.pendingApprovals.length > 0}
+        else={
+          <SettingsItem
+            compact
+            first
+            style={{ paddingVertical: 14, flexDirection: "row", alignItems: "center" }}
+          >
+            <>
               <Indicator status="done" />
               <Text style={{ fontSize: 13.5, color: colors.muted }}>
                 {L(
@@ -129,26 +119,20 @@ export function OverviewLiveActivitySection(props: {
                   "当前没有正在运行或等待审批的会话。",
                 )}
               </Text>
-            </View>
-          }
-        >
-          <View>
-            <Each of={props.activeRuns} key={(r) => r.trace_id}>
-              {(run, idx) => (
-                <View
-                  testID={`overview-active-run-${run().trace_id}`}
-                  style={{
-                    position: "relative",
-                    paddingHorizontal: 14,
-                    paddingVertical: 10,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 10,
-                  }}
-                >
-                  <If when={idx() > 0}>
-                    <Separator top inset={14} />
-                  </If>
+            </>
+          </SettingsItem>
+        }
+      >
+        <View>
+          <Each of={props.activeRuns} key={(r) => r.trace_id}>
+            {(run, idx) => (
+              <SettingsItem
+                compact
+                first={idx() === 0}
+                testID={`overview-active-run-${run().trace_id}`}
+                style={{ flexDirection: "row", alignItems: "center" }}
+              >
+                <>
                   <Indicator status={runStatusIndicator(run().status)} />
                   <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -196,26 +180,20 @@ export function OverviewLiveActivitySection(props: {
                       onPress={() => props.onCancelRun(run().trace_id)}
                     />
                   </View>
-                </View>
-              )}
-            </Each>
+                </>
+              </SettingsItem>
+            )}
+          </Each>
 
-            <Each of={props.pendingApprovals} key={(a) => a.approval_id}>
-              {(apr, idx) => (
-                <View
-                  testID={`overview-pending-apr-${apr().approval_id}`}
-                  style={{
-                    position: "relative",
-                    paddingHorizontal: 14,
-                    paddingVertical: 10,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 10,
-                  }}
-                >
-                  <If when={props.activeRuns.length > 0 || idx() > 0}>
-                    <Separator top inset={14} />
-                  </If>
+          <Each of={props.pendingApprovals} key={(a) => a.approval_id}>
+            {(apr, idx) => (
+              <SettingsItem
+                compact
+                first={props.activeRuns.length === 0 && idx() === 0}
+                testID={`overview-pending-apr-${apr().approval_id}`}
+                style={{ flexDirection: "row", alignItems: "center" }}
+              >
+                <>
                   <Icon name="shield" size={15} tint={colors.warn} />
                   <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                     <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
@@ -231,13 +209,13 @@ export function OverviewLiveActivitySection(props: {
                     label={L("Review", "前往处理")}
                     onPress={() => void openRunDetail(apr().trace_id)}
                   />
-                </View>
-              )}
-            </Each>
-          </View>
-        </If>
-      </View>
-    </View>
+                </>
+              </SettingsItem>
+            )}
+          </Each>
+        </View>
+      </If>
+    </SettingsGroup>
   );
 }
 
@@ -250,9 +228,11 @@ export function OverviewServicesSection(props: {
 }) {
   return (
     <If when={props.services.length > 0}>
-      <View testID="overview-services-section" style={{ gap: 8 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <SectionLabel title={L("Managed Services", "常驻服务健康度")} />
+      <SettingsGroup
+        testID="overview-services-section"
+        compactTitle
+        title={L("Managed Services", "常驻服务健康度")}
+        right={
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <Badge
               size="sm"
@@ -283,35 +263,20 @@ export function OverviewServicesSection(props: {
               onPress={() => selectSection("schedules")}
             />
           </View>
-        </View>
-        <View
-          style={{
-            borderRadius: corner.field,
-            borderCurve: "continuous",
-            borderWidth: 1,
-            borderColor: cardEdge(),
-            backgroundColor: alpha(colors.text, 0.02),
-            overflow: "hidden",
-          }}
-        >
-          <Each of={props.services} key={(s) => `${s.workspace_id}:${s.id}`}>
-            {(svc, idx) => {
-              const isRunning = () => svc().state === "running" || svc().state === "starting";
-              return (
-                <View
-                  testID={`overview-service-row-${svc().id}`}
-                  style={{
-                    position: "relative",
-                    paddingHorizontal: 14,
-                    paddingVertical: 10,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 10,
-                  }}
-                >
-                  <If when={idx() > 0}>
-                    <Separator top inset={14} />
-                  </If>
+        }
+        cardStyle={{ backgroundColor: alpha(colors.text, 0.02) }}
+      >
+        <Each of={props.services} key={(s) => `${s.workspace_id}:${s.id}`}>
+          {(svc, idx) => {
+            const isRunning = () => svc().state === "running" || svc().state === "starting";
+            return (
+              <SettingsItem
+                compact
+                first={idx() === 0}
+                testID={`overview-service-row-${svc().id}`}
+                style={{ flexDirection: "row", alignItems: "center" }}
+              >
+                <>
                   <Indicator status={serviceIndicatorStatus(svc().state)} />
                   <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                     <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
@@ -359,12 +324,12 @@ export function OverviewServicesSection(props: {
                       onPress={() => props.onServiceAction(svc(), "restart")}
                     />
                   </If>
-                </View>
-              );
-            }}
-          </Each>
-        </View>
-      </View>
+                </>
+              </SettingsItem>
+            );
+          }}
+        </Each>
+      </SettingsGroup>
     </If>
   );
 }

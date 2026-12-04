@@ -4,10 +4,13 @@ SHELL := /bin/sh
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
   HOST_TARGET := macos
+  RELEASE_RUSTFLAGS := -C link-arg=-Wl,-dead_strip
 else ifeq ($(UNAME_S),Linux)
   HOST_TARGET := linux
+  RELEASE_RUSTFLAGS := -C link-arg=-Wl,--gc-sections
 else
   HOST_TARGET := windows
+  RELEASE_RUSTFLAGS :=
 endif
 
 TARGET ?= $(HOST_TARGET)
@@ -114,7 +117,7 @@ build:
 cli:
 	@cargo_home="$${CARGO_HOME:-$$HOME/.cargo}"; \
 	rustup_home="$${RUSTUP_HOME:-$$HOME/.rustup}"; \
-	RUSTFLAGS="--remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$$cargo_home=/cargo --remap-path-prefix=$$rustup_home=/rustup $${RUSTFLAGS:-}" \
+	RUSTFLAGS="--remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$$cargo_home=/cargo --remap-path-prefix=$$rustup_home=/rustup $(RELEASE_RUSTFLAGS) $${RUSTFLAGS:-}" \
 	cargo build --release -p marklet-cli $(CARGO_OFFLINE_FLAG)
 
 daemon:
@@ -124,10 +127,15 @@ bundle-app:
 	@mkdir -p $(OUT_DIR)
 	@cargo_home="$${CARGO_HOME:-$$HOME/.cargo}"; \
 	rustup_home="$${RUSTUP_HOME:-$$HOME/.rustup}"; \
-	RUSTFLAGS="--remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$$cargo_home=/cargo --remap-path-prefix=$$rustup_home=/rustup $${RUSTFLAGS:-}" \
+	RUSTFLAGS="--remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$$cargo_home=/cargo --remap-path-prefix=$$rustup_home=/rustup $(RELEASE_RUSTFLAGS) $${RUSTFLAGS:-}" \
 	nsh package $(NSH_PKG_ARGS)
-	@if [ "$(TARGET)" = "macos" ] && [ -f "assets/icon.icns" ] && [ -d "$(OUT_DIR)/Marklet.app/Contents/Resources" ]; then \
-		cp "assets/icon.icns" "$(OUT_DIR)/Marklet.app/Contents/Resources/AppIcon.icns"; \
+	@if [ "$(TARGET)" = "macos" ] && [ -d "$(OUT_DIR)/Marklet.app" ]; then \
+		if [ -f "assets/icon.icns" ] && [ -d "$(OUT_DIR)/Marklet.app/Contents/Resources" ]; then \
+			cp "assets/icon.icns" "$(OUT_DIR)/Marklet.app/Contents/Resources/AppIcon.icns"; \
+		fi; \
+		if [ -f "$(OUT_DIR)/Marklet.app/Contents/MacOS/Marklet" ]; then \
+			strip -x "$(OUT_DIR)/Marklet.app/Contents/MacOS/Marklet" 2>/dev/null || true; \
+		fi; \
 		sign_id="$${SIGN:-}"; \
 		if [ -z "$$sign_id" ]; then sign_id="-"; fi; \
 		codesign --force --deep --sign "$$sign_id" "$(OUT_DIR)/Marklet.app"; \

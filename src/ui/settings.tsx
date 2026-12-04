@@ -10,30 +10,80 @@ import { corner, duration, fill } from "./tokens";
 export const cardEdge = () => alpha(colors.text, 0.07);
 
 /** A titled group of settings items on one card. */
-export function SettingsGroup(props: { title: string; hint?: string; testID?: string; children: JSX.Element }) {
+export function SettingsGroup(props: {
+  title: string;
+  hint?: string;
+  right?: JSX.Element;
+  compactTitle?: boolean;
+  style?: ViewStyle;
+  cardStyle?: ViewStyle;
+  testID?: string;
+  children: JSX.Element;
+}) {
   return (
-    <View testID={props.testID} style={{ gap: 8 }}>
-      <View style={{ gap: 3, paddingHorizontal: 2 }}>
-        <Text style={{ fontSize: 15, fontWeight: "600", color: colors.text }}>{props.title}</Text>
-        {props.hint ? <Text style={{ fontSize: 13.5, lineHeight: 20, color: colors.muted }}>{props.hint}</Text> : null}
+    <View testID={props.testID} style={{ gap: 8, ...props.style }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          paddingHorizontal: props.compactTitle ? 0 : 2,
+        }}
+      >
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <Text
+            style={
+              props.compactTitle
+                ? { fontSize: 13, fontWeight: "600", color: colors.muted }
+                : { fontSize: 15, fontWeight: "600", color: colors.text }
+            }
+          >
+            {props.title}
+          </Text>
+          {props.hint ? <Text style={{ fontSize: 13.5, lineHeight: 20, color: colors.muted }}>{props.hint}</Text> : null}
+        </View>
+        {props.right ?? null}
       </View>
-      <View style={{ borderRadius: corner.field + 2, borderCurve: "continuous", borderWidth: 1, borderColor: cardEdge(), overflow: "hidden" }}>{props.children}</View>
+      <View
+        style={{
+          borderRadius: props.compactTitle ? corner.field : corner.field + 2,
+          borderCurve: "continuous",
+          borderWidth: 1,
+          borderColor: cardEdge(),
+          overflow: "hidden",
+          ...props.cardStyle,
+        }}
+      >
+        {props.children}
+      </View>
     </View>
   );
 }
 
 /** One item of a `SettingsGroup`: a hairline above all but the `first`, and a ghost hover fill under the pointer. */
-export function SettingsItem(props: { first?: boolean; testID?: string; style?: ViewStyle; onPress?: () => void; children: JSX.Element }) {
+export function SettingsItem(props: {
+  first?: boolean;
+  compact?: boolean;
+  testID?: string;
+  style?: ViewStyle;
+  onPress?: () => void;
+  children: JSX.Element;
+}) {
   return (
     <View
       testID={props.testID}
       onPress={props.onPress}
       role={props.onPress ? "button" : undefined}
-      hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+      hoverStyle={
+        props.compact && !props.onPress
+          ? undefined
+          : { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
+      }
       style={{
-        gap: 12,
-        paddingHorizontal: 16,
-        paddingVertical: 14,
+        gap: props.compact ? 10 : 12,
+        paddingHorizontal: props.compact ? 14 : 16,
+        paddingVertical: props.compact ? 10 : 14,
         borderTopWidth: props.first ? 0 : 1,
         borderTopColor: cardEdge(),
         transitionProperty: "background-color",
