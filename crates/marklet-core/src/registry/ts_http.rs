@@ -412,6 +412,7 @@ pub async fn execute_sandbox_http_request(
         attempt.follow()
     });
 
+    crate::ensure_tls_provider();
     let client = reqwest::Client::builder()
         .redirect(redirect_policy)
         .timeout(remaining.min(Duration::from_secs(120)))

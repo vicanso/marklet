@@ -79,10 +79,14 @@ fn resolve_storage_namespace_with(
         return "test:".to_string();
     }
 
-    let digest = sha1_smol::Sha1::from(resolved.to_string_lossy().as_bytes())
-        .digest()
-        .to_string();
-    format!("{env_name}:{}:", &digest[..8])
+    let hash = {
+        use sha1::{Digest as _, Sha1};
+        Sha1::digest(resolved.to_string_lossy().as_bytes())
+    };
+    format!(
+        "{env_name}:{:02x}{:02x}{:02x}{:02x}:",
+        hash[0], hash[1], hash[2], hash[3]
+    )
 }
 
 /// Resolve Marklet's home directory, isolating dev/test state DB from production `~/.marklet`.

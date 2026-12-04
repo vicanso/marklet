@@ -104,6 +104,7 @@ impl Default for McpPool {
 
 impl McpPool {
     pub fn new() -> Self {
+        crate::ensure_tls_provider();
         Self {
             servers: RwLock::new(BTreeMap::new()),
             connect_locks: Mutex::new(HashMap::new()),

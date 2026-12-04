@@ -1,5 +1,4 @@
 use chrono::{DateTime, Utc};
-use turso::{params, Value};
 
 use crate::engine::events::{RunDetail, RunRecord, RunStatus, StepExecutionRecord};
 
@@ -7,6 +6,7 @@ use super::rows::{
     query_all, query_optional, row_str, row_to_approval, row_to_run, row_to_step, row_to_workspace,
     summarize_trace_steps, APPROVAL_SELECT_COLS, RUN_SELECT_COLS, STEP_SELECT_COLS,
 };
+use super::sqlite_shim::{params, Value};
 use super::{TursoStore, WorkspaceRecord};
 
 impl TursoStore {

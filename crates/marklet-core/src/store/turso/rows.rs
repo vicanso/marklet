@@ -1,5 +1,4 @@
 use serde_json::Value as JsonValue;
-use turso::{params, Connection, Row, Value};
 
 use crate::engine::events::{
     ApprovalRequestRecord, ApprovalStatus, CitationRecord, RunOrigin, RunRecord, RunStatus,
@@ -7,6 +6,7 @@ use crate::engine::events::{
 };
 use crate::llm::TokenUsage;
 
+use super::sqlite_shim::{params, Connection, IntoParams, Row, Value};
 use super::WorkspaceRecord;
 
 pub(super) const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, parent_trace_id, origin_json, actor_json, conversation_key, conversation_owner";
@@ -88,7 +88,7 @@ pub(super) async fn query_all<T, P, F>(
     mut map_row: F,
 ) -> Result<Vec<T>, String>
 where
-    P: turso::IntoParams,
+    P: IntoParams,
     F: FnMut(&Row) -> Result<T, String>,
 {
     let mut rows = conn.query(sql, params).await.map_err(|e| e.to_string())?;
@@ -106,7 +106,7 @@ pub(super) async fn query_optional<T, P, F>(
     mut map_row: F,
 ) -> Result<Option<T>, String>
 where
-    P: turso::IntoParams,
+    P: IntoParams,
     F: FnMut(&Row) -> Result<T, String>,
 {
     let mut rows = conn.query(sql, params).await.map_err(|e| e.to_string())?;

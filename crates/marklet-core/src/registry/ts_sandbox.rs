@@ -72,6 +72,7 @@ pub(super) async fn execute_ts_sandbox(
     let input_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
     let run_json = serde_json::to_string(&run_ctx_val).unwrap_or_else(|_| "{}".to_string());
 
+    crate::ensure_tls_provider();
     let conn_calls_handle = exec_ctx
         .connection_calls
         .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));

@@ -121,6 +121,7 @@ pub async fn start_http_server(
 
 /// Probes `<marklet_home>/daemon.json` and verifies `/api/v1/health` responds successfully.
 pub async fn discover_healthy_daemon(marklet_home: &Path) -> Option<DaemonDiscovery> {
+    marklet_core::ensure_tls_provider();
     let path = marklet_home.join("daemon.json");
     let raw = std::fs::read_to_string(path).ok()?;
     let info: DaemonDiscovery = serde_json::from_str(&raw).ok()?;

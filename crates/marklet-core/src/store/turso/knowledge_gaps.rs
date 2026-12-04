@@ -5,7 +5,6 @@ use chrono::{DateTime, Duration, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use turso::params;
 
 use crate::config::actors::Actor;
 use crate::engine::events::{RunRecord, StepExecutionRecord};
@@ -14,6 +13,7 @@ use super::evals_and_feedback::{row_to_feedback, FeedbackRecord};
 use super::rows::{
     preview_input, query_all, row_str, row_to_run, row_to_step, RUN_SELECT_COLS, STEP_SELECT_COLS,
 };
+use super::sqlite_shim::params;
 use super::TursoStore;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

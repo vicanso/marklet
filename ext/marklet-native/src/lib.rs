@@ -19,6 +19,7 @@ static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static ENGINE_HANDLE: OnceLock<tokio::sync::Mutex<Option<NativeEngineHandle>>> = OnceLock::new();
 
 fn tokio_rt() -> &'static tokio::runtime::Runtime {
+    marklet_core::ensure_tls_provider();
     TOKIO_RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()

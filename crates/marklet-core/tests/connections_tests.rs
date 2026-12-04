@@ -1020,8 +1020,8 @@ async fn builtin_tools_and_web_fetch_allowlist_and_wire_names() {
         assert!(r_out.is_ok(), "{kw}: {r_out:?}");
         let r_val: Value = serde_json::from_str(&r_out.into_tool_content()).unwrap();
         assert_eq!(r_val["range"]["label"], kw);
-        let start_zdt: jiff::ZonedDateTime = r_val["range"]["start"].as_str().unwrap().parse().unwrap();
-        let end_zdt: jiff::ZonedDateTime = r_val["range"]["end"].as_str().unwrap().parse().unwrap();
+        let start_zdt: jiff::Zoned = r_val["range"]["start"].as_str().unwrap().parse().unwrap();
+        let end_zdt: jiff::Zoned = r_val["range"]["end"].as_str().unwrap().parse().unwrap();
         assert!(start_zdt < end_zdt, "{kw}: {start_zdt} !< {end_zdt}");
     }
     let bad_range = registry

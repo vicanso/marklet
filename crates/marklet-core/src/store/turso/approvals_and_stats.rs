@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Local, Utc};
 use serde_json::Value as JsonValue;
-use turso::{params, Value};
 
 use crate::engine::events::{
     ApprovalRequestRecord, ApprovalStatus, RunOrigin, RunRecord, RunStatus, SessionSummary,
@@ -13,6 +12,7 @@ use super::rows::{
     preview_input, query_all, query_optional, row_i64, row_opt_str, row_str, row_to_approval,
     row_to_run, row_to_step, APPROVAL_SELECT_COLS, RUN_SELECT_COLS, STEP_SELECT_COLS,
 };
+use super::sqlite_shim::{params, Value};
 use super::{
     ActiveRunSummary, DailyStatsPoint, RawModelStats, RawStatsAggregate, TursoStore,
     WorkflowUsageStats,

@@ -130,6 +130,7 @@ enum Commands {
 
 #[tokio::main]
 async fn main() {
+    marklet_core::ensure_tls_provider();
     let cli = Cli::parse();
     let res = match cli.command {
         Commands::Serve {

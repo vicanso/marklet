@@ -200,13 +200,13 @@ pub fn save_workspace_config_file(
     Ok(resolved)
 }
 
-pub fn resolve_zoned_now(tz_name: Option<&str>) -> Result<jiff::ZonedDateTime, String> {
+pub fn resolve_zoned_now(tz_name: Option<&str>) -> Result<jiff::Zoned, String> {
     let tz = match tz_name {
         Some(raw) => parse_iana_timezone(raw)
             .ok_or_else(|| format!("invalid_timezone: unknown IANA timezone '{raw}'"))?,
         None => TimeZone::system(),
     };
-    Ok(jiff::Timestamp::now().to_zoned_datetime(tz))
+    Ok(jiff::Timestamp::now().to_zoned(tz))
 }
 
 pub fn capture_run_time_metadata(tz_name: Option<&str>) -> (String, String) {
@@ -217,6 +217,6 @@ pub fn capture_run_time_metadata(tz_name: Option<&str>) -> (String, String) {
         .iana_name()
         .map(str::to_string)
         .unwrap_or_else(|| "UTC".to_string());
-    let zoned = jiff::Timestamp::now().to_zoned_datetime(tz);
+    let zoned = jiff::Timestamp::now().to_zoned(tz);
     (tz_label, zoned.to_string())
 }

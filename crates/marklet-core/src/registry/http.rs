@@ -17,6 +17,7 @@ pub async fn execute_http_tool(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> ToolExecOutcome {
+    crate::ensure_tls_provider();
     let effective_params = config.effective_parameters();
     if let Err(err) = validate_tool_args(&effective_params, args) {
         return ToolExecOutcome::ValidationError(err);

@@ -87,6 +87,7 @@ impl GenAiProvider {
             headers.insert(k, resolved);
         }
 
+        crate::ensure_tls_provider();
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
             .build()

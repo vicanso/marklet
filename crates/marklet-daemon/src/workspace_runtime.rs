@@ -93,6 +93,7 @@ impl WorkspaceRuntime {
 impl DaemonState {
     /// Opens SQLite state, seeds the starter workspace, loads runtimes, and starts background watchers.
     pub async fn initialize(config: DaemonConfig) -> Result<Arc<Self>, String> {
+        marklet_core::ensure_tls_provider();
         drop(tokio::task::spawn_blocking(
             marklet_core::shell_env::effective_path,
         ));

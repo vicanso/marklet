@@ -114,6 +114,7 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn new(workspace_dir: PathBuf) -> Self {
+        crate::ensure_tls_provider();
         Self {
             workspace_dir: RwLock::new(workspace_dir),
             workspace_id: RwLock::new(String::new()),

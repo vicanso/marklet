@@ -562,23 +562,13 @@ async fn eval_citations_sql_inputs_model_override_and_isolation() {
     )
     .unwrap();
 
-    // Seed real SQLite database
+    // Seed real SQLite database via TursoStore (SQLite WAL store)
     let sqlite_path = ws.join("orders.db");
     {
-        let db = turso::Builder::new_local(sqlite_path.to_str().unwrap())
-            .build()
-            .await
-            .unwrap();
-        let conn = db.connect().unwrap();
-        conn.execute(
-            "CREATE TABLE orders (id TEXT PRIMARY KEY, status TEXT, amount INTEGER)",
-            (),
-        )
-        .await
-        .unwrap();
-        conn.execute(
-            "INSERT INTO orders VALUES ('ORD-1', 'paid', 99)",
-            (),
+        let db = TursoStore::open(&sqlite_path).await.unwrap();
+        db.execute_raw_sql_for_test(
+            "CREATE TABLE orders (id TEXT PRIMARY KEY, status TEXT, amount INTEGER);
+             INSERT INTO orders VALUES ('ORD-1', 'paid', 99);",
         )
         .await
         .unwrap();

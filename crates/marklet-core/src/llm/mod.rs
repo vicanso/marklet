@@ -145,6 +145,7 @@ pub fn build_provider(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> Result<Box<dyn LlmProvider>, LlmError> {
+    crate::ensure_tls_provider();
     if model.kind == ModelKind::Embedding {
         return match model.provider {
             ModelProviderKind::Mock => Ok(Box::new(mock::MockSmartProvider::new(model.clone()))),
