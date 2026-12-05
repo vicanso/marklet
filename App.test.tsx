@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import type { MenuItem } from "nsh/desktop";
 import {
   extractCitationIds,
   resolveRunOutputCitations,
@@ -75,6 +76,7 @@ import {
 } from "./src/lib/statusFormat";
 import { formatLocalClock } from "./src/lib/time";
 import { buildWorkflowTemplate, createDefaultStep } from "./src/lib/workflowTemplates";
+import { buildTrayDescriptor, type TrayMenuCallbacks } from "./src/lib/trayMenu";
 import { resolveTsCompletions } from "./src/ui/tsCompletions";
 import {
   convertToMultiStep,
@@ -5504,6 +5506,269 @@ test(
   },
   90_000,
 );
+
+test("System Tray menu descriptor covers engine health, Needs attention, Quick Runs, and Recent Runs", () => {
+  const prevLang = getLangPref();
+  setLangPref("en");
+
+  const makeCallbacks = (): {
+    cb: TrayMenuCallbacks;
+    calls: string[];
+  } => {
+    const calls: string[] = [];
+    return {
+      calls,
+      cb: {
+        onShowWindow: () => calls.push("show"),
+        onOpenOverview: () => calls.push("overview"),
+        onOpenRunsList: () => calls.push("runs"),
+        onOpenRunDetail: (traceId) => calls.push(`run:${traceId}`),
+        onOpenEngineSettings: () => calls.push("engine"),
+        onOpenBackgroundServices: () => calls.push("services"),
+        onNewRun: () => calls.push("new-run"),
+        onLaunchPreset: (p) => calls.push(`preset:${p.id}`),
+        onQuit: () => calls.push("quit"),
+      },
+    };
+  };
+
+  type ActionMenuItem = Extract<MenuItem, { label?: string }>;
+  const labelItems = (
+    items: readonly (MenuItem | null | undefined | false)[],
+  ): ActionMenuItem[] =>
+    items.filter(
+      (m): m is ActionMenuItem =>
+        m !== null &&
+        m !== undefined &&
+        typeof m === "object" &&
+        !("type" in m && m.type === "separator"),
+    );
+
+  try {
+    const healthyDaemon = {
+      status: "ok",
+      version: "0.1.0",
+      pid: 101,
+      uptime_secs: 42,
+      workspaces_count: 1,
+      active_runs: 0,
+      pending_approvals: 0,
+      mcp_connected: 1,
+      mcp_total: 1,
+    };
+
+    // 1. Healthy idle state -> no title text, disabled Engine status & empty Quick/Recent Run placeholders
+    const idleRun = makeCallbacks();
+    const idle = buildTrayDescriptor(
+      {
+        workspaceName: "Starter Workspace",
+        daemonHealth: healthyDaemon,
+        bootError: null,
+        runningCount: 0,
+        serviceStatuses: [],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [],
+        workflows: [],
+      },
+      idleRun.cb,
+    );
+    expect(idle.title).toBeUndefined();
+    const idleRows = labelItems(idle.menu);
+    expect(idleRows[0].label).toBe("Show Marklet Window");
+    expect(idleRows[1].label).toBe("Engine Healthy · Starter Workspace");
+    expect(idleRows[1].disabled).toBe(true);
+    expect(idleRows.some((m) => m.label === "Quick Runs (No pinned presets)" && m.disabled)).toBe(true);
+    expect(idleRows.some((m) => m.label === "Recent Runs (None yet)" && m.disabled)).toBe(true);
+
+    // 2. Pending approval + human input + pinned preset + mixed sessions (`debug` filtered out)
+    const activeRun = makeCallbacks();
+    const active = buildTrayDescriptor(
+      {
+        workspaceName: "Starter Workspace",
+        daemonHealth: { ...healthyDaemon, active_runs: 1, pending_approvals: 1 },
+        bootError: null,
+        runningCount: 1,
+        serviceStatuses: [],
+        pendingApprovals: [
+          {
+            approval_id: "apr_1",
+            trace_id: "trc_apr",
+            session_id: "sess_apr",
+            workspace_id: "ws_1",
+            workflow_name: "after_sale_qa",
+            step_id: "handle_refund",
+            tool_name: "crm.issue_refund",
+            arguments: {},
+            status: "pending",
+            created_at: "2026-12-05T07:30:00Z",
+            expires_at: "2026-12-05T08:30:00Z",
+          },
+        ],
+        pendingHumanInputs: [
+          {
+            request_id: "req_1",
+            trace_id: "trc_hi",
+            session_id: "sess_hi",
+            workspace_id: "ws_1",
+            workflow_name: "net_support",
+            step_id: "collect_confirm",
+            form_schema: {},
+            created_at: "2026-12-05T07:35:00Z",
+            expires_at: "2026-12-05T08:35:00Z",
+          },
+        ],
+        pinnedPresets: [
+          {
+            id: "pre_1",
+            title: "Morning Triage",
+            workflow: "net_support",
+            input: { question: "status?" },
+            pinned: true,
+            createdAt: "2026-12-05T07:00:00Z",
+          },
+        ],
+        sessions: [
+          {
+            session_id: "s_debug",
+            latest_trace_id: "trc_debug",
+            workspace_id: "ws_1",
+            workspace_name: "Starter Workspace",
+            workflow_name: "net_support",
+            source: "debug",
+            origin: { kind: "debug" },
+            status: "completed",
+            run_count: 1,
+            pending_approvals: 0,
+            input_preview: "",
+            output_preview: "",
+            total_tokens: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+            latency_ms: 500,
+            started_at: "2026-12-05T07:40:00Z",
+            updated_at: "2026-12-05T07:40:00Z",
+          },
+          {
+            session_id: "s_manual",
+            latest_trace_id: "trc_manual",
+            workspace_id: "ws_1",
+            workspace_name: "Starter Workspace",
+            workflow_name: "net_support",
+            source: "studio",
+            origin: { kind: "manual" },
+            status: "completed",
+            run_count: 1,
+            pending_approvals: 0,
+            input_preview: "check",
+            output_preview: "ok",
+            total_tokens: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
+            latency_ms: 2500,
+            started_at: "2026-12-05T07:20:00Z",
+            updated_at: "2026-12-05T07:20:02Z",
+          },
+        ],
+        workflows: [
+          {
+            name: "net_support",
+            title: "客服-智能答疑",
+            file_name: "net_support.md",
+            step_count: 3,
+            error_count: 0,
+            warning_count: 0,
+            inputs: [],
+          },
+        ],
+      },
+      activeRun.cb,
+    );
+    expect(active.title).toEqual([{ text: " 2 pending" }]);
+    const activeRows = labelItems(active.menu);
+    expect(activeRows.some((m) => m.label === "Needs Attention (2)" && m.disabled)).toBe(true);
+    const hiRow = activeRows.find((m) =>
+      m.label?.includes("Input needed: 客服-智能答疑 · collect_confirm"),
+    );
+    const aprRow = activeRows.find((m) =>
+      m.label?.includes("Approve: crm.issue_refund (after_sale_qa)"),
+    );
+    expect(hiRow).toBeDefined();
+    expect(aprRow).toBeDefined();
+    hiRow!.onSelect?.();
+    aprRow!.onSelect?.();
+
+    const quickSub = activeRows.find((m) => m.label === "Quick Runs (1)")?.submenu;
+    expect(quickSub?.length).toBe(1);
+    const presetItem = labelItems(quickSub!)[0];
+    expect(presetItem.label).toBe("Morning Triage (客服-智能答疑)");
+    presetItem.onSelect?.();
+
+    const recentSub = activeRows.find((m) => m.label === "Recent Runs")?.submenu;
+    expect(recentSub).toBeDefined();
+    const recentItems = labelItems(recentSub!);
+    // Excluded debug run; kept manual run + View All Runs...
+    expect(recentItems.length).toBe(2);
+    expect(recentItems[0].label).toContain("客服-智能答疑 — Completed");
+    recentItems[0].onSelect?.();
+    expect(activeRun.calls).toEqual(["run:trc_hi", "run:trc_apr", "preset:pre_1", "run:trc_manual"]);
+
+    // 3. Crashed background service vs abnormal daemon
+    const crashedRun = makeCallbacks();
+    const crashed = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: healthyDaemon,
+        bootError: null,
+        runningCount: 0,
+        serviceStatuses: [
+          {
+            workspace_id: "ws_1",
+            workspace_name: "Starter",
+            id: "svc_1",
+            name: "MCP Poller",
+            enabled: true,
+            state: "crashed",
+            restart_count: 2,
+            restart_policy: "on_failure",
+            has_stop_command: false,
+            recent_logs: [],
+          },
+        ],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [],
+        workflows: [],
+      },
+      crashedRun.cb,
+    );
+    expect(crashed.title).toEqual([{ text: " Abnormal" }]);
+    const crashedRow = labelItems(crashed.menu)[1];
+    expect(crashedRow.label).toBe("Background Services: 1 crashed — Manage…");
+    crashedRow.onSelect?.();
+    expect(crashedRun.calls).toEqual(["services"]);
+
+    const brokenRun = makeCallbacks();
+    const broken = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: null,
+        bootError: "daemon died",
+        runningCount: 0,
+        serviceStatuses: [],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [],
+        workflows: [],
+      },
+      brokenRun.cb,
+    );
+    expect(broken.title).toEqual([{ text: " Abnormal" }]);
+    labelItems(broken.menu)[1].onSelect?.();
+    expect(brokenRun.calls).toEqual(["engine"]);
+  } finally {
+    setLangPref(prevLang);
+  }
+});
 
 
 

@@ -10,6 +10,7 @@ import {
   getQuickRunPresets,
   setCustomizeTabActive,
 } from "./src/lib/preferences";
+import { buildTrayDescriptor } from "./src/lib/trayMenu";
 import { OverviewPage } from "./src/pages/OverviewPage";
 import { SessionsPage } from "./src/pages/SessionsPage";
 import { SettingsPage } from "./src/pages/SettingsPage";
@@ -22,9 +23,14 @@ import {
   closeWorkflowEditor,
   getActiveWorkspaceId,
   getBootError,
-  getPendingApprovalCount,
+  getDaemonHealth,
+  getPendingApprovals,
+  getPendingHumanInputs,
+  getServiceStatuses,
   getSessions,
+  getStatsOverview,
   getWorkflows,
+  getWorkspaces,
   isBooted,
   isCommandPaletteOpen,
   isSidebarOpen,
@@ -34,6 +40,7 @@ import {
   selectSection,
   setCommandPaletteOpen,
   setNewRunModalOpen,
+  setSettingsTab,
   setSidebarOpen,
   setToolsTab,
   setWindowVisible,
@@ -331,19 +338,46 @@ function App() {
     };
 
     Application.setQuitMode("explicit");
-    Application.on("reopen", () => {
+    const revealMainWindow = () => {
       setWindowVisible(true);
       Window.get("main")?.focus();
-    });
+    };
+
+    Application.on("reopen", revealMainWindow);
     Application.on("quitRequest", () => {
       void shutdownAndQuit();
     });
     Application.on("quit", () => MarkletNative.shutdown().catch(() => {}));
 
     effect(() => {
-      const pending = getPendingApprovalCount();
       const langPref = getLangPref();
       const themePref = getThemePref();
+      const workspaces = getWorkspaces();
+      const activeWsId = getActiveWorkspaceId();
+      const activeWs =
+        workspaces.find((w) => w.id === activeWsId) ?? workspaces[0] ?? null;
+      const daemonHealth = getDaemonHealth();
+      const bootError = getBootError();
+      const serviceStatuses = getServiceStatuses();
+      const statsOverview = getStatsOverview();
+      const pendingApprovals = getPendingApprovals();
+      const pendingHumanInputs = getPendingHumanInputs();
+      const pinnedPresets = getQuickRunPresets().filter((p) => p.pinned);
+      const sessions = getSessions();
+      const workflows = getWorkflows();
+
+      const liveSessionsCount = sessions.filter(
+        (s) =>
+          s.status === "running" ||
+          s.status === "queued" ||
+          s.status === "waiting_approval" ||
+          s.status === "waiting_input",
+      ).length;
+      const runningCount = Math.max(
+        daemonHealth?.active_runs ?? 0,
+        statsOverview?.active_runs?.length ?? 0,
+        liveSessionsCount,
+      );
 
       Menu.setApplicationMenu([
         {
@@ -427,39 +461,75 @@ function App() {
         },
       ]);
 
+      const tray = buildTrayDescriptor(
+        {
+          workspaceName: activeWs?.name,
+          daemonHealth,
+          bootError,
+          runningCount,
+          serviceStatuses,
+          pendingApprovals,
+          pendingHumanInputs,
+          pinnedPresets,
+          sessions,
+          workflows,
+        },
+        {
+          onShowWindow: revealMainWindow,
+          onOpenOverview: () => {
+            revealMainWindow();
+            selectSection("overview");
+          },
+          onOpenRunsList: () => {
+            revealMainWindow();
+            selectSection("sessions");
+            closeRunDetail();
+          },
+          onOpenRunDetail: (traceId) => {
+            revealMainWindow();
+            void openRunDetail(traceId);
+          },
+          onOpenEngineSettings: () => {
+            revealMainWindow();
+            setCustomizeTabActive(false);
+            setSettingsTab("engine");
+            selectSection("settings");
+          },
+          onOpenBackgroundServices: () => {
+            revealMainWindow();
+            setToolsTab("services");
+            selectSection("tools");
+          },
+          onNewRun: () => {
+            revealMainWindow();
+            setNewRunModalOpen(true);
+          },
+          onLaunchPreset: (preset) => {
+            revealMainWindow();
+            void startWorkflowRun({
+              workspaceId: getActiveWorkspaceId(),
+              workflowName: preset.workflow,
+              input: preset.input,
+              source: "studio",
+              origin: "manual",
+              switchToSessions: true,
+            }).catch((err) => {
+              pushToast({
+                title: L(`Failed to run "${preset.title}"`, `启动「${preset.title}」失败`),
+                description: err instanceof Error ? err.message : String(err),
+                tone: "danger",
+              });
+            });
+          },
+          onQuit: () => void shutdownAndQuit(),
+        },
+      );
+
       Tray.set({
         icon: trayIcon,
-        tooltip: L("Marklet Workflow Engine", "Marklet 工作流引擎"),
-        title:
-          pending > 0
-            ? [{ text: L(` ${pending} pending`, ` ${pending} 项待审批`) }]
-            : undefined,
-        onClick: () => {
-          setWindowVisible(true);
-          Window.get("main")?.focus();
-        },
-        menu: [
-          {
-            label: L("Open Marklet", "打开 Marklet"),
-            onSelect: () => {
-              setWindowVisible(true);
-              Window.get("main")?.focus();
-            },
-          },
-          {
-            label: L("New Workflow Run…", "新建工作流运行…"),
-            onSelect: () => {
-              setWindowVisible(true);
-              Window.get("main")?.focus();
-              setNewRunModalOpen(true);
-            },
-          },
-          { type: "separator" },
-          {
-            label: L("Quit Marklet", "退出 Marklet"),
-            onSelect: () => void shutdownAndQuit(),
-          },
-        ],
+        tooltip: tray.tooltip,
+        title: tray.title,
+        menu: tray.menu,
       });
     });
   }
