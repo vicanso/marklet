@@ -5,7 +5,7 @@
 # `cargo build --release` all get the same size optimizations across
 # macOS, Linux, and Windows.
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 codegen-units = 1
 lto = true
 strip = true
@@ -17,8 +17,8 @@ opt-level = 3
 [profile.release.package.quickjs-jit-sys]
 opt-level = 3
 
-[profile.release.package.libsqlite3-sys]
-opt-level = 3
+[profile.release.package.turso_core]
+opt-level = "s"
 
 [profile.release.package.taffy]
 opt-level = 3

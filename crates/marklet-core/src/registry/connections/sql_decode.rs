@@ -1,6 +1,9 @@
 use serde_json::{json, Number, Value};
+#[cfg(feature = "sql-remote")]
 use sqlx::mysql::MySqlRow;
+#[cfg(feature = "sql-remote")]
 use sqlx::postgres::PgRow;
+#[cfg(feature = "sql-remote")]
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
 pub(super) fn json_to_turso_value(v: &Value) -> turso::Value {
@@ -39,6 +42,7 @@ pub(super) fn decode_turso_value(val: turso::Value, decl_type: Option<&str>) -> 
     }
 }
 
+#[cfg(feature = "sql-remote")]
 pub(super) fn bind_pg<'q>(
     q: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     v: &'q Value,
@@ -60,6 +64,7 @@ pub(super) fn bind_pg<'q>(
     }
 }
 
+#[cfg(feature = "sql-remote")]
 pub(super) fn bind_mysql<'q>(
     q: sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>,
     v: &'q Value,
@@ -98,6 +103,7 @@ fn hex_bytes(bytes: &[u8]) -> String {
     s
 }
 
+#[cfg(feature = "sql-remote")]
 pub(super) fn collect_columns_pg(row: &PgRow) -> Vec<Value> {
     row.columns()
         .iter()
@@ -105,6 +111,7 @@ pub(super) fn collect_columns_pg(row: &PgRow) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(feature = "sql-remote")]
 pub(super) fn decode_pg_row(row: &PgRow) -> Value {
     let mut map = serde_json::Map::new();
     for (idx, col) in row.columns().iter().enumerate() {
@@ -146,6 +153,7 @@ pub(super) fn decode_pg_row(row: &PgRow) -> Value {
     Value::Object(map)
 }
 
+#[cfg(feature = "sql-remote")]
 pub(super) fn collect_columns_mysql(row: &MySqlRow) -> Vec<Value> {
     row.columns()
         .iter()
@@ -153,6 +161,7 @@ pub(super) fn collect_columns_mysql(row: &MySqlRow) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(feature = "sql-remote")]
 pub(super) fn decode_mysql_row(row: &MySqlRow) -> Value {
     let mut map = serde_json::Map::new();
     for (idx, col) in row.columns().iter().enumerate() {

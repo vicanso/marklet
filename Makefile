@@ -128,6 +128,7 @@ bundle-app:
 	@cargo_home="$${CARGO_HOME:-$$HOME/.cargo}"; \
 	rustup_home="$${RUSTUP_HOME:-$$HOME/.rustup}"; \
 	RUSTFLAGS="--remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$$cargo_home=/cargo --remap-path-prefix=$$rustup_home=/rustup $(RELEASE_RUSTFLAGS) $${RUSTFLAGS:-}" \
+	CARGO_PROFILE_RUNNER_OPT_LEVEL=z CARGO_PROFILE_RUNNER_PANIC=abort CARGO_PROFILE_RUNNER_STRIP=symbols \
 	nsh package $(NSH_PKG_ARGS)
 	@if [ "$(TARGET)" = "macos" ] && [ -d "$(OUT_DIR)/Marklet.app" ]; then \
 		if [ -f "assets/icon.icns" ] && [ -d "$(OUT_DIR)/Marklet.app/Contents/Resources" ]; then \

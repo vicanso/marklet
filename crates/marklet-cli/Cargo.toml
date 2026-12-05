@@ -3,6 +3,10 @@ name = "marklet-cli"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+sql-remote = ["marklet-core/sql-remote", "marklet-daemon/sql-remote"]
+
 [[bin]]
 name = "marklet"
 path = "src/main.rs"

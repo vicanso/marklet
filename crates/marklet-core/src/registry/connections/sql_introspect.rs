@@ -1,11 +1,17 @@
-use std::collections::{BTreeMap, HashSet};
+#[cfg(feature = "sql-remote")]
+use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::path::Path;
+#[cfg(feature = "sql-remote")]
 use std::str::FromStr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sql-remote")]
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
+#[cfg(feature = "sql-remote")]
 use sqlx::postgres::{PgConnectOptions, PgConnection};
+#[cfg(feature = "sql-remote")]
 use sqlx::{AssertSqlSafe, Connection, Row};
 use turso::Builder;
 
@@ -73,9 +79,31 @@ pub async fn introspect_live_sql_schema(
                 introspect_sqlite(workspace_dir, &resolved_url, table_filter, stmt_timeout_ms).await
             }
             SqlDriver::Postgres => {
-                introspect_postgres(&resolved_url, table_filter, stmt_timeout_ms).await
+                #[cfg(feature = "sql-remote")]
+                {
+                    introspect_postgres(&resolved_url, table_filter, stmt_timeout_ms).await
+                }
+                #[cfg(not(feature = "sql-remote"))]
+                {
+                    Err(
+                        "postgres_not_enabled: PostgreSQL SQL connections require building with the `sql-remote` Cargo feature"
+                            .to_string(),
+                    )
+                }
             }
-            SqlDriver::Mysql => introspect_mysql(&resolved_url, table_filter, stmt_timeout_ms).await,
+            SqlDriver::Mysql => {
+                #[cfg(feature = "sql-remote")]
+                {
+                    introspect_mysql(&resolved_url, table_filter, stmt_timeout_ms).await
+                }
+                #[cfg(not(feature = "sql-remote"))]
+                {
+                    Err(
+                        "mysql_not_enabled: MySQL SQL connections require building with the `sql-remote` Cargo feature"
+                            .to_string(),
+                    )
+                }
+            }
         }
     };
     let tables = tokio::time::timeout(Duration::from_millis(timeout_ms), fut)
@@ -196,6 +224,7 @@ async fn introspect_sqlite(
     Ok(out)
 }
 
+#[cfg(feature = "sql-remote")]
 async fn introspect_postgres(
     resolved_url: &str,
     table_filter: Option<&HashSet<String>>,
@@ -268,6 +297,7 @@ async fn introspect_postgres(
         .collect())
 }
 
+#[cfg(feature = "sql-remote")]
 async fn introspect_mysql(
     resolved_url: &str,
     table_filter: Option<&HashSet<String>>,

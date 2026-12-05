@@ -1,11 +1,16 @@
 use std::path::Path;
+#[cfg(feature = "sql-remote")]
 use std::str::FromStr;
 use std::time::Duration;
 
+#[cfg(feature = "sql-remote")]
 use futures::TryStreamExt;
 use serde_json::{json, Value};
+#[cfg(feature = "sql-remote")]
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
+#[cfg(feature = "sql-remote")]
 use sqlx::postgres::{PgConnectOptions, PgConnection};
+#[cfg(feature = "sql-remote")]
 use sqlx::{AssertSqlSafe, Column, Connection, Executor, SqlSafeStr, Statement, TypeInfo};
 use turso_sdk_kit::rsapi::{
     TursoConnection, TursoDatabase, TursoDatabaseConfig, TursoError, TursoStatusCode,
@@ -15,10 +20,12 @@ use crate::config::connections::{
     resolve_sqlite_target, ConnectionAccess, ResolvedSqliteTarget, SqlDriver,
 };
 
+#[cfg(feature = "sql-remote")]
 use super::sql_decode::{
     bind_mysql, bind_pg, collect_columns_mysql, collect_columns_pg, decode_mysql_row,
-    decode_pg_row, decode_turso_value, json_to_turso_value,
+    decode_pg_row,
 };
+use super::sql_decode::{decode_turso_value, json_to_turso_value};
 
 pub(super) struct SqlQueryOutput {
     pub(super) columns: Vec<Value>,
@@ -51,26 +58,46 @@ pub(super) async fn run_driver_query(
             .await
         }
         SqlDriver::Postgres => {
-            run_pg_query(
-                resolved_url,
-                sql,
-                bind_values,
-                max_rows,
-                stmt_timeout_ms,
-                access,
-            )
-            .await
+            #[cfg(feature = "sql-remote")]
+            {
+                run_pg_query(
+                    resolved_url,
+                    sql,
+                    bind_values,
+                    max_rows,
+                    stmt_timeout_ms,
+                    access,
+                )
+                .await
+            }
+            #[cfg(not(feature = "sql-remote"))]
+            {
+                Err(
+                    "postgres_not_enabled: PostgreSQL SQL connections require building with the `sql-remote` Cargo feature"
+                        .to_string(),
+                )
+            }
         }
         SqlDriver::Mysql => {
-            run_mysql_query(
-                resolved_url,
-                sql,
-                bind_values,
-                max_rows,
-                stmt_timeout_ms,
-                access,
-            )
-            .await
+            #[cfg(feature = "sql-remote")]
+            {
+                run_mysql_query(
+                    resolved_url,
+                    sql,
+                    bind_values,
+                    max_rows,
+                    stmt_timeout_ms,
+                    access,
+                )
+                .await
+            }
+            #[cfg(not(feature = "sql-remote"))]
+            {
+                Err(
+                    "mysql_not_enabled: MySQL SQL connections require building with the `sql-remote` Cargo feature"
+                        .to_string(),
+                )
+            }
         }
     }
 }
@@ -243,6 +270,7 @@ async fn run_sqlite_query(
     .map_err(|e| format!("sql_execution_error: {e}"))?
 }
 
+#[cfg(feature = "sql-remote")]
 async fn run_pg_query(
     resolved_url: &str,
     sql: &str,
@@ -321,6 +349,7 @@ async fn run_pg_query(
     })
 }
 
+#[cfg(feature = "sql-remote")]
 async fn run_mysql_query(
     resolved_url: &str,
     sql: &str,

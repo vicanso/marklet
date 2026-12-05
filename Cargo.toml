@@ -79,8 +79,5 @@ opt-level = 3
 [profile.release.package.quickjs-jit-sys]
 opt-level = 3
 
-[profile.release.package.turso_core]
-opt-level = 3
-
 [profile.release.package.taffy]
 opt-level = 3
