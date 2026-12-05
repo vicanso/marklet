@@ -192,14 +192,14 @@ pub(super) async fn execute_parallel_group_step(
             let out = crate::registry::connections::with_buffered_source_scope(
                 buf.clone(),
                 async move {
-                    let out = execute_action_step_core(
+                    let out = Box::pin(execute_action_step_core(
                         &gp,
                         &rs,
                         m_def,
                         &ctx_snap,
                         model_opt.as_deref(),
                         s_idx,
-                    )
+                    ))
                     .await;
                     if out.aborted.is_some() {
                         gc.cancel();

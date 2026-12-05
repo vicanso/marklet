@@ -6,7 +6,7 @@ use crate::config::preferences::RetentionPolicyConfig;
 use crate::engine::events::RunStatus;
 
 use super::rows::{query_all, row_i64, row_opt_str, row_str, EFFECTIVE_ORIGIN_KIND_SQL};
-use super::sqlite_shim::Value;
+use turso::Value;
 use super::TursoStore;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -226,14 +226,16 @@ impl TursoStore {
                     &format!("DELETE FROM run_steps WHERE trace_id IN ({placeholders})"),
                     bind.clone(),
                 )
-                .await?;
+                .await
+                .map_err(|e| e.to_string())?;
             deleted_steps += steps_affected as usize;
 
             conn.execute(
                 &format!("DELETE FROM approvals WHERE trace_id IN ({placeholders})"),
                 bind.clone(),
             )
-            .await?;
+            .await
+            .map_err(|e| e.to_string())?;
 
             conn.execute(
                 &format!(
@@ -241,14 +243,16 @@ impl TursoStore {
                 ),
                 bind.clone(),
             )
-            .await?;
+            .await
+            .map_err(|e| e.to_string())?;
 
             let runs_affected = conn
                 .execute(
                     &format!("DELETE FROM runs WHERE trace_id IN ({placeholders})"),
                     bind,
                 )
-                .await?;
+                .await
+                .map_err(|e| e.to_string())?;
             deleted_runs += runs_affected as usize;
         }
 
@@ -257,7 +261,8 @@ impl TursoStore {
                 "DELETE FROM run_steps WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.trace_id = run_steps.trace_id)",
                 (),
             )
-            .await?;
+            .await
+            .map_err(|e| e.to_string())?;
         deleted_steps += orphan_steps as usize;
 
         if let Some(cutoff) = cutoff_opt {
@@ -284,7 +289,8 @@ impl TursoStore {
                     &format!("DELETE FROM test_token_usage WHERE id IN ({placeholders})"),
                     bind,
                 )
-                .await?;
+                .await
+                .map_err(|e| e.to_string())?;
             }
         }
 
@@ -294,10 +300,16 @@ impl TursoStore {
         })
     }
 
-    /// Checkpoints the WAL and compacts free SQLite pages via `VACUUM`.
+    /// Checkpoints the WAL and compacts free database pages via `VACUUM`.
     pub async fn compact_database(&self) -> Result<(), String> {
         let conn = self.conn.lock().await;
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
-            .await
+        if let Ok(mut rows) = conn.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await {
+            while matches!(rows.next().await, Ok(Some(_))) {}
+        }
+        conn.execute("VACUUM", ()).await.map_err(|e| e.to_string())?;
+        if let Ok(mut rows) = conn.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await {
+            while matches!(rows.next().await, Ok(Some(_))) {}
+        }
+        Ok(())
     }
 }

@@ -455,18 +455,20 @@ async fn ctx_conn_security_sources_and_kv_persistence_and_test_isolation() {
     // Seed a SQLite file inside workspace
     let db_path = ws.join("app.sqlite");
     {
-        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db_path.display()))
+        let db = turso::Builder::new_local(db_path.to_str().unwrap())
+            .build()
             .await
             .unwrap();
-        sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
-            .execute(&pool)
+        let conn = db.connect().unwrap();
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)", ())
             .await
             .unwrap();
-        sqlx::query("INSERT INTO items (id, name) VALUES (1, 'alpha'), (2, 'beta')")
-            .execute(&pool)
-            .await
-            .unwrap();
-        pool.close().await;
+        conn.execute(
+            "INSERT INTO items (id, name) VALUES (1, 'alpha'), (2, 'beta')",
+            (),
+        )
+        .await
+        .unwrap();
     }
 
     // Minimal local HTTP server

@@ -5,7 +5,7 @@ use serde_json::Value as JsonValue;
 use crate::engine::conversation::ConversationTurnView;
 
 use super::rows::{query_all, query_optional, row_i64, row_str};
-use super::sqlite_shim::{params, Row, Value};
+use turso::{params, Row, Value};
 use super::TursoStore;
 
 const CONV_TURN_SELECT_COLS: &str = "id, workspace_id, workflow, conversation_key, turn_index, run_id, actor_id, input_json, output_json, created_at";

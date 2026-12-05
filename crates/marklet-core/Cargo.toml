@@ -36,6 +36,8 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process"] }
 tokio-rustls.workspace = true
 tokio-util.workspace = true
+turso.workspace = true
+turso_sdk_kit.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

@@ -85,6 +85,7 @@ pub(super) fn check_system_catalog_name(
             schema.as_str(),
             "pg_catalog" | "information_schema" | "mysql" | "performance_schema" | "sys"
         ) || schema.starts_with("sqlite_")
+            || schema.starts_with("__turso_internal_")
             || schema.starts_with("pg_toast")
             || schema.starts_with("pg_temp")
         {
@@ -96,6 +97,7 @@ pub(super) fn check_system_catalog_name(
     }
     if let Some(tbl) = parts.last()
         && (tbl.starts_with("sqlite_")
+            || tbl.starts_with("__turso_internal_")
             || tbl.starts_with("pragma_")
             || PG_SYSTEM_RELATIONS.contains(&tbl.as_str()))
     {

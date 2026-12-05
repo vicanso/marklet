@@ -1,27 +1,41 @@
 use serde_json::{json, Number, Value};
 use sqlx::mysql::MySqlRow;
 use sqlx::postgres::PgRow;
-use sqlx::sqlite::SqliteRow;
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
-pub(super) fn bind_sqlite<'q>(
-    q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
-    v: &'q Value,
-) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
+pub(super) fn json_to_turso_value(v: &Value) -> turso::Value {
     match v {
-        Value::Null => q.bind(Option::<String>::None),
-        Value::Bool(b) => q.bind(*b),
+        Value::Null => turso::Value::Null,
+        Value::Bool(b) => turso::Value::Integer(i64::from(*b)),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                q.bind(i)
+                turso::Value::Integer(i)
             } else if let Some(f) = n.as_f64() {
-                q.bind(f)
+                turso::Value::Real(f)
             } else {
-                q.bind(n.to_string())
+                turso::Value::Text(n.to_string())
             }
         }
-        Value::String(s) => q.bind(s.as_str()),
-        Value::Array(_) | Value::Object(_) => q.bind(v.to_string()),
+        Value::String(s) => turso::Value::Text(s.clone()),
+        Value::Array(_) | Value::Object(_) => turso::Value::Text(v.to_string()),
+    }
+}
+
+pub(super) fn decode_turso_value(val: turso::Value, decl_type: Option<&str>) -> Value {
+    match val {
+        turso::Value::Null => Value::Null,
+        turso::Value::Integer(n) => {
+            if decl_type.is_some_and(|t| {
+                t.eq_ignore_ascii_case("BOOLEAN") || t.eq_ignore_ascii_case("BOOL")
+            }) {
+                Value::Bool(n != 0)
+            } else {
+                json!(n)
+            }
+        }
+        turso::Value::Real(f) => json_float(f),
+        turso::Value::Text(s) => Value::String(s),
+        turso::Value::Blob(b) => Value::String(hex_bytes(&b)),
     }
 }
 
@@ -82,38 +96,6 @@ fn hex_bytes(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
-}
-
-pub(super) fn collect_columns_sqlite(row: &SqliteRow) -> Vec<Value> {
-    row.columns()
-        .iter()
-        .map(|c| json!({ "name": c.name(), "type": c.type_info().name() }))
-        .collect()
-}
-
-pub(super) fn decode_sqlite_row(row: &SqliteRow) -> Value {
-    let mut map = serde_json::Map::new();
-    for (idx, col) in row.columns().iter().enumerate() {
-        let val = match row.try_get_raw(idx) {
-            Ok(raw) if raw.is_null() => Value::Null,
-            Ok(raw) => match raw.type_info().name() {
-                "BOOLEAN" => row.try_get::<bool, _>(idx).map(Value::Bool).unwrap_or(Value::Null),
-                "INTEGER" => row.try_get::<i64, _>(idx).map(|n| json!(n)).unwrap_or(Value::Null),
-                "REAL" | "NUMERIC" => row.try_get::<f64, _>(idx).map(json_float).unwrap_or(Value::Null),
-                "BLOB" => row
-                    .try_get::<Vec<u8>, _>(idx)
-                    .map(|b| Value::String(hex_bytes(&b)))
-                    .unwrap_or(Value::Null),
-                _ => row
-                    .try_get::<String, _>(idx)
-                    .map(Value::String)
-                    .unwrap_or(Value::Null),
-            },
-            Err(_) => Value::Null,
-        };
-        map.insert(col.name().to_string(), val);
-    }
-    Value::Object(map)
 }
 
 pub(super) fn collect_columns_pg(row: &PgRow) -> Vec<Value> {

@@ -81,8 +81,8 @@ dev-isolated:
 	MARKLET_HOME="$$TMP_HOME" nsh dev $(NSH_DEV_ARGS)
 
 example-db:
-	@rm -f examples/data-qa-workspace/data/orders.db
-	sqlite3 examples/data-qa-workspace/data/orders.db < examples/data-qa-workspace/data/seed.sql
+	@rm -f examples/data-qa-workspace/data/orders.db examples/data-qa-workspace/data/orders.db-*
+	cargo run -p marklet-core $(CARGO_OFFLINE_FLAG) --example seed_sql -- examples/data-qa-workspace/data/orders.db examples/data-qa-workspace/data/seed.sql
 
 check:
 	cargo check --workspace --tests $(CARGO_OFFLINE_FLAG)

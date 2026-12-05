@@ -47,7 +47,7 @@ serde_yaml = "0.9"
 sha1 = "0.11"
 sha2 = "0.11"
 sqlparser = "0.64"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "mysql", "json", "chrono"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "mysql", "json", "chrono"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
@@ -56,7 +56,15 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = "0.7"
 tower = "0.5"
 tower-http = { version = "0.7", features = ["cors"] }
+turso = { version = "0.8.4", default-features = false }
+turso_sdk_kit = { version = "0.8.4", default-features = false }
 uuid = { version = "1", features = ["v4"] }
+
+[profile.dev.package.turso_core]
+opt-level = 2
+
+[profile.dev.package.turso_parser]
+opt-level = 2
 
 [profile.release]
 opt-level = "s"
@@ -71,7 +79,7 @@ opt-level = 3
 [profile.release.package.quickjs-jit-sys]
 opt-level = 3
 
-[profile.release.package.libsqlite3-sys]
+[profile.release.package.turso_core]
 opt-level = 3
 
 [profile.release.package.taffy]

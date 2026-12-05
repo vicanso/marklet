@@ -7,7 +7,7 @@ use serde_json::Value as JsonValue;
 use crate::config::actors::Actor;
 
 use super::rows::{query_all, query_optional, row_i64, row_opt_str, row_str};
-use super::sqlite_shim::{params, Row, Value};
+use turso::{params, Row, Value};
 use super::TursoStore;
 
 pub const MAX_EVAL_RUNS_PER_WORKFLOW: usize = 20;

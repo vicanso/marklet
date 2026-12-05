@@ -2,7 +2,7 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::Value;
 
 use super::rows::{query_optional, row_i64, row_str};
-use super::sqlite_shim::params;
+use turso::params;
 use super::TursoStore;
 
 pub const MAX_KV_KEY_CHARS: usize = 256;

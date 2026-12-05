@@ -14,7 +14,7 @@ use super::rows::{
     collect_descendant_trace_ids_with, parse_run_actor, parse_run_origin, preview_input, query_all,
     row_opt_str, row_str,
 };
-use super::sqlite_shim::params;
+use turso::params;
 use super::TursoStore;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

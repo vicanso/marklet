@@ -589,14 +589,14 @@ async fn execute_workflow_steps_loop(
                 run_error = step_record.error.clone();
             }
         } else {
-            let out = execute_action_step_core(
+            let out = Box::pin(execute_action_step_core(
                 &params,
                 &run,
                 step_def,
                 &ctx,
                 model_name.as_deref(),
                 step_idx,
-            )
+            ))
             .await;
             let (cm, aborted_opt, _, _) = apply_action_outcome_to_record(
                 &mut run,

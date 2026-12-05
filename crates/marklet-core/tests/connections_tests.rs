@@ -580,23 +580,24 @@ async fn sql_sqlite_execution_truncation_readonly_and_timeout() {
     let ws = dir.path();
     std::fs::create_dir_all(ws.join("config")).unwrap();
     let db_path = ws.join("app.sqlite");
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db_path.display()))
+    let db = turso::Builder::new_local(db_path.to_str().unwrap())
+        .build()
         .await
         .unwrap();
-    sqlx::query("CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER);")
-        .execute(&pool)
+    let conn = db.connect().unwrap();
+    conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER);", ())
         .await
         .unwrap();
-    for i in 1..=5 {
-        sqlx::query("INSERT INTO orders (id, region, amount) VALUES (?, ?, ?)")
-            .bind(i)
-            .bind("us")
-            .bind(i * 10)
-            .execute(&pool)
-            .await
-            .unwrap();
+    for i in 1..=5i64 {
+        conn.execute(
+            "INSERT INTO orders (id, region, amount) VALUES (?, ?, ?)",
+            turso::params![i, "us", i * 10],
+        )
+        .await
+        .unwrap();
     }
-    pool.close().await;
+    drop(conn);
+    drop(db);
 
     std::fs::write(
         ws.join("config/connections.yaml"),

@@ -9386,48 +9386,43 @@ export default async function (input: Record<string, unknown>, ctx: any) {
 }
 
 async fn seed_phase6a_orders_db(db_path: &std::path::Path, extra_rows: usize) {
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db_path.display()))
+    let db = turso::Builder::new_local(db_path.to_str().unwrap())
+        .build()
         .await
         .unwrap();
-    sqlx::query(
+    let conn = db.connect().unwrap();
+    conn.execute(
         "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_email TEXT NOT NULL, total_cents INTEGER NOT NULL, status TEXT NOT NULL);",
+        (),
     )
-    .execute(&pool)
     .await
     .unwrap();
-    sqlx::query("CREATE TABLE customers (id INTEGER PRIMARY KEY, ssn TEXT NOT NULL);")
-        .execute(&pool)
+    conn.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, ssn TEXT NOT NULL);", ())
         .await
         .unwrap();
-    sqlx::query("CREATE TABLE channels (id INTEGER PRIMARY KEY, label TEXT NOT NULL);")
-        .execute(&pool)
+    conn.execute("CREATE TABLE channels (id INTEGER PRIMARY KEY, label TEXT NOT NULL);", ())
         .await
         .unwrap();
-    sqlx::query(
+    conn.execute(
         "INSERT INTO orders (id, customer_email, total_cents, status) VALUES (1, 'alice@acme.com', 4200, 'paid'), (2, 'bob@acme.com', 1500, 'pending');",
+        (),
     )
-    .execute(&pool)
     .await
     .unwrap();
     for idx in 3..=(2 + extra_rows as i64) {
-        sqlx::query("INSERT INTO orders (id, customer_email, total_cents, status) VALUES (?, ?, ?, ?);")
-            .bind(idx)
-            .bind(format!("u{idx}@acme.com"))
-            .bind(idx * 100)
-            .bind("paid")
-            .execute(&pool)
-            .await
-            .unwrap();
+        conn.execute(
+            "INSERT INTO orders (id, customer_email, total_cents, status) VALUES (?, ?, ?, ?);",
+            turso::params![idx, format!("u{idx}@acme.com"), idx * 100, "paid"],
+        )
+        .await
+        .unwrap();
     }
-    sqlx::query("INSERT INTO customers (id, ssn) VALUES (1, '000-11-2222');")
-        .execute(&pool)
+    conn.execute("INSERT INTO customers (id, ssn) VALUES (1, '000-11-2222');", ())
         .await
         .unwrap();
-    sqlx::query("INSERT INTO channels (id, label) VALUES (1, 'web');")
-        .execute(&pool)
+    conn.execute("INSERT INTO channels (id, label) VALUES (1, 'web');", ())
         .await
         .unwrap();
-    pool.close().await;
 }
 
 #[tokio::test]
@@ -9577,14 +9572,15 @@ async fn phase6a_adhoc_sql_describe_and_all_9_rejection_rules() {
     }
 
     // Verify `DELETE FROM orders` never touched the DB rows
-    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=ro", db_path.display()))
+    let db = turso::Builder::new_local(db_path.to_str().unwrap())
+        .read_only(true)
+        .build()
         .await
         .unwrap();
-    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM orders")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(count.0, 2);
+    let conn = db.connect().unwrap();
+    let mut rows = conn.query("SELECT COUNT(*) FROM orders", ()).await.unwrap();
+    let count: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+    assert_eq!(count, 2);
 }
 
 #[tokio::test]

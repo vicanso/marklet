@@ -6,8 +6,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
 use sqlx::postgres::{PgConnectOptions, PgConnection};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{AssertSqlSafe, Connection, Row};
+use turso::Builder;
 
 use crate::config::connections::{
     resolve_sqlite_target, ConnectionConfig, ConnectionKind, ResolvedSqliteTarget, SqlDriver,
@@ -101,10 +101,8 @@ async fn introspect_sqlite(
     stmt_timeout_ms: u64,
 ) -> Result<Vec<IntrospectedTable>, String> {
     let target = resolve_sqlite_target(workspace_dir, resolved_url)?;
-    let opts = match target {
-        ResolvedSqliteTarget::Memory => {
-            SqliteConnectOptions::from_str(":memory:").map_err(|e| e.to_string())?
-        }
+    let (path_str, is_file) = match target {
+        ResolvedSqliteTarget::Memory => (":memory:".to_string(), false),
         ResolvedSqliteTarget::File(path) => {
             if !path.exists() {
                 return Err(format!(
@@ -112,51 +110,70 @@ async fn introspect_sqlite(
                     path.display()
                 ));
             }
-            SqliteConnectOptions::new()
-                .filename(&path)
-                .read_only(true)
-                .busy_timeout(Duration::from_millis(stmt_timeout_ms))
+            (path.to_string_lossy().to_string(), true)
         }
     };
-    let mut db = SqliteConnection::connect_with(&opts)
+    let mut builder = Builder::new_local(&path_str);
+    if is_file {
+        builder = builder.read_only(true);
+    }
+    let _db = builder
+        .build()
         .await
         .map_err(|e| format!("sqlite_connect_error: {e}"))?;
-    sqlx::query("PRAGMA query_only = ON;")
-        .execute(&mut db)
+    let db = _db
+        .connect()
+        .map_err(|e| format!("sqlite_connect_error: {e}"))?;
+    let _ = db.busy_timeout(Duration::from_millis(stmt_timeout_ms));
+    db.pragma_update("query_only", 1)
         .await
         .map_err(|e| format!("sqlite_pragma_error: {e}"))?;
-    sqlx::query("BEGIN")
-        .execute(&mut db)
+    db.execute("BEGIN", ())
         .await
         .map_err(|e| format!("sqlite_tx_error: {e}"))?;
 
-    let table_rows = sqlx::query(
-        "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name",
-    )
-    .fetch_all(&mut db)
-    .await
-    .map_err(|e| format!("sql_execution_error: {e}"))?;
+    let mut table_rows = db
+        .query(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso_internal_%' ORDER BY name",
+            (),
+        )
+        .await
+        .map_err(|e| format!("sql_execution_error: {e}"))?;
 
-    let mut out = Vec::new();
-    for row in table_rows {
+    let mut table_names = Vec::new();
+    while let Some(row) = table_rows
+        .next()
+        .await
+        .map_err(|e| format!("sql_decode_error: {e}"))?
+    {
         let name: String = row
-            .try_get("name")
+            .get(0)
             .map_err(|e| format!("sql_decode_error: {e}"))?;
         if let Some(filter) = table_filter
             && !filter.contains(&name.to_ascii_lowercase())
         {
             continue;
         }
+        table_names.push(name);
+    }
+    drop(table_rows);
+
+    let mut out = Vec::new();
+    for name in table_names {
         let escaped = name.replace('"', "\"\"");
         let pragma_sql = format!("PRAGMA table_info(\"{escaped}\")");
-        let col_rows = sqlx::query(AssertSqlSafe(pragma_sql))
-            .fetch_all(&mut db)
+        let mut col_rows = db
+            .query(&pragma_sql, ())
             .await
             .map_err(|e| format!("sql_execution_error: {e}"))?;
-        let mut columns = Vec::with_capacity(col_rows.len());
-        for crow in col_rows {
-            let cname: String = crow.try_get("name").unwrap_or_default();
-            let ctype_raw: String = crow.try_get("type").unwrap_or_default();
+        let mut columns = Vec::new();
+        while let Some(crow) = col_rows
+            .next()
+            .await
+            .map_err(|e| format!("sql_decode_error: {e}"))?
+        {
+            let cname: String = crow.get(1).unwrap_or_default();
+            let ctype_raw: String = crow.get(2).unwrap_or_default();
             let data_type = if ctype_raw.trim().is_empty() {
                 "ANY".to_string()
             } else {
@@ -175,7 +192,7 @@ async fn introspect_sqlite(
             columns,
         });
     }
-    let _ = sqlx::query("ROLLBACK").execute(&mut db).await;
+    let _ = db.execute("ROLLBACK", ()).await;
     Ok(out)
 }
 

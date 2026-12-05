@@ -372,18 +372,18 @@ pub(super) async fn execute_action_with_retry(
             .scope(step_exec_meta, async {
                 match step_def.step_type {
                     StepType::Tool => {
-                        execute_tool_attempt(
+                        Box::pin(execute_tool_attempt(
                             params,
                             run_seed,
                             step_def,
                             ctx,
                             attempt_call_id,
                             &attempt_cancel_opt,
-                        )
+                        ))
                         .await
                     }
                     StepType::Llm => {
-                        execute_llm_attempt(
+                        Box::pin(execute_llm_attempt(
                             params,
                             run_seed,
                             &mut attempt_run_delta,
@@ -391,12 +391,18 @@ pub(super) async fn execute_action_with_retry(
                             ctx,
                             model_name,
                             &attempt_cancel_opt,
-                        )
+                        ))
                         .await
                     }
                     StepType::Workflow => {
-                        execute_workflow_attempt(params, run_seed, step_def, ctx, &attempt_cancel_opt)
-                            .await
+                        Box::pin(execute_workflow_attempt(
+                            params,
+                            run_seed,
+                            step_def,
+                            ctx,
+                            &attempt_cancel_opt,
+                        ))
+                        .await
                     }
                     StepType::Input | StepType::Branch | StepType::End => {
                         unreachable!("non-retryable step types handled before retry loop")

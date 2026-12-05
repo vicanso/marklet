@@ -6,7 +6,7 @@ use crate::engine::events::{
 };
 use crate::llm::TokenUsage;
 
-use super::sqlite_shim::{params, Connection, IntoParams, Row, Value};
+use turso::{params, Connection, IntoParams, Row, Value};
 use super::WorkspaceRecord;
 
 pub(super) const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, parent_trace_id, origin_json, actor_json, conversation_key, conversation_owner";

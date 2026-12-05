@@ -1,7 +1,8 @@
+use turso::Builder;
+
 use crate::engine::events::{RunOrigin, RunRecord, RunStatus, StepExecutionRecord};
 use crate::llm::TokenUsage;
 
-use super::sqlite_shim::Connection;
 use super::{TursoStore, WorkspaceRecord};
 
 #[tokio::test]
@@ -9,7 +10,11 @@ async fn migrates_legacy_db_and_preserves_granular_usage() {
     let dir = tempfile::TempDir::new().unwrap();
     let db_path = dir.path().join("legacy.db");
     {
-        let conn = Connection::open_local(&db_path).await.unwrap();
+        let db = Builder::new_local(db_path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
         conn.execute_batch(
             "
             CREATE TABLE runs (
@@ -185,7 +190,7 @@ async fn migrates_legacy_db_and_preserves_granular_usage() {
     store.clear_checkpoints("ws1", "wf_new").await.unwrap();
     assert!(!store.has_checkpoint("ws1", "wf_new", "msg_1").await.unwrap());
 
-    // Verify out-of-order ?N parameter slots (?2 before ?1) work identically on sqlx::sqlite
+    // Verify out-of-order ?N parameter slots (?2 before ?1) work identically on turso
     store
         .update_run_status("trc_granular", RunStatus::Completed)
         .await

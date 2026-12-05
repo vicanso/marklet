@@ -5,7 +5,6 @@ pub mod knowledge_gaps;
 pub mod retention;
 mod rows;
 mod runs_and_steps;
-mod sqlite_shim;
 pub mod tool_kv;
 #[cfg(test)]
 mod tests;
@@ -15,6 +14,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+use turso::{Builder, Connection, Database};
 
 use crate::engine::conversation::ConversationCoordinator;
 use crate::engine::events::RunStatus;
@@ -30,7 +30,6 @@ pub use retention::{DbStorageCounts, StorePruneResult};
 pub use rows::preview_input as preview_run_input;
 pub use runs_and_steps::RunListFilter;
 use rows::ensure_column;
-use sqlite_shim::Connection;
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -292,9 +291,10 @@ pub struct RawStatsAggregate {
     pub by_workflow: Vec<WorkflowUsageStats>,
 }
 
-/// Embedded SQLite persistence store for workspaces, workflow runs, steps, and approvals.
+/// Embedded pure-Rust Turso persistence store for workspaces, workflow runs, steps, and approvals.
 pub struct TursoStore {
-    conn: Mutex<Connection>,
+    pub(super) _db: Database,
+    pub(super) conn: Mutex<Connection>,
     pub(super) conversation_coordinator: Arc<ConversationCoordinator>,
 }
 
@@ -302,26 +302,42 @@ impl TursoStore {
     pub fn conversation_coordinator(&self) -> &Arc<ConversationCoordinator> {
         &self.conversation_coordinator
     }
-    /// Opens or creates the local SQLite database at `db_path`, initializes tables, and applies migrations.
+    /// Opens or creates the local Turso database at `db_path`, initializes tables, and applies migrations.
     pub async fn open(db_path: &Path) -> Result<Self, String> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let conn = Connection::open_local(db_path).await?;
-        Self::init_from_conn(conn).await
+        let path_str = db_path.to_string_lossy().to_string();
+        let db = Builder::new_local(&path_str)
+            .experimental_vacuum(true)
+            .build()
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::init_from_db(db).await
     }
 
     pub async fn open_in_memory() -> Result<Self, String> {
-        let conn = Connection::open_in_memory().await?;
-        Self::init_from_conn(conn).await
+        let db = Builder::new_local(":memory:")
+            .experimental_vacuum(true)
+            .build()
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::init_from_db(db).await
     }
 
     pub async fn execute_raw_sql_for_test(&self, sql: &str) -> Result<(), String> {
         let conn = self.conn.lock().await;
-        conn.execute_batch(sql).await
+        conn.execute_batch(sql).await.map_err(|e| e.to_string())
     }
 
-    async fn init_from_conn(conn: Connection) -> Result<Self, String> {
+    async fn init_from_db(db: Database) -> Result<Self, String> {
+        let conn = db.connect().map_err(|e| e.to_string())?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+
+        // Configure pragmas gracefully; schema creation below succeeds even if a pragma is a no-op.
+        let _ = conn.pragma_update("journal_mode", "WAL").await;
+        let _ = conn.pragma_update("synchronous", "NORMAL").await;
+
         conn.execute_batch(SCHEMA_SQL)
             .await
             .map_err(|e| e.to_string())?;
@@ -350,6 +366,7 @@ impl TursoStore {
         .map_err(|e| e.to_string())?;
 
         Ok(Self {
+            _db: db,
             conn: Mutex::new(conn),
             conversation_coordinator: Arc::new(ConversationCoordinator::new()),
         })

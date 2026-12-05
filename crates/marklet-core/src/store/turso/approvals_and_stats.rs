@@ -14,7 +14,7 @@ use super::rows::{
     row_to_run, APPROVAL_SELECT_COLS, RUN_SELECT_COLS,
 };
 use super::runs_and_steps::RunListFilter;
-use super::sqlite_shim::{params, Connection, Value};
+use turso::{params, Connection, Value};
 use super::{
     ActiveRunSummary, DailyStatsPoint, RawModelStats, RawStatsAggregate, TursoStore,
     WorkflowUsageStats,

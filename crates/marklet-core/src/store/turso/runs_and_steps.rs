@@ -7,7 +7,7 @@ use super::rows::{
     row_str, row_to_approval, row_to_run, row_to_step, row_to_workspace, summarize_trace_steps,
     APPROVAL_SELECT_COLS, EFFECTIVE_ORIGIN_KIND_SQL, RUN_SELECT_COLS, STEP_SELECT_COLS,
 };
-use super::sqlite_shim::{params, Value};
+use turso::{params, Value};
 use super::{TursoStore, WorkspaceRecord};
 
 #[derive(Debug, Clone)]
@@ -343,7 +343,7 @@ impl TursoStore {
 
     /// Finds the global latest top-level eligible run in scope (before status/sub-origin/hide_empty/search filters).
     pub(super) async fn find_latest_scoped_trace_id(
-        conn: &super::sqlite_shim::Connection,
+        conn: &turso::Connection,
         filter: &RunListFilter<'_>,
         origin_kinds: Option<&std::collections::HashSet<String>>,
     ) -> Result<Option<String>, String> {
