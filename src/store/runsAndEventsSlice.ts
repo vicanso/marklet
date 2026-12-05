@@ -10,6 +10,7 @@ import {
   refreshRunFeedback,
   refreshWorkspaceEvals,
 } from "./evalsAndFeedbackSlice";
+import { fetchPanelSnapshot, refreshPanels, reloadPanel } from "./panelsSlice";
 import { refreshTools } from "./registrySlice";
 import {
   refreshHealth,
@@ -674,6 +675,9 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       backgroundDirty.stats = true;
       break;
     }
+    case "panel_updated": {
+      break;
+    }
     case "service_status_changed": {
       if (evt.data.workspace_id === untracked(getActiveWorkspaceId)) {
         void refreshServices(evt.data.workspace_id);
@@ -834,8 +838,21 @@ export function handleIncomingEvent(evt: RunEvent) {
         void refreshActiveWorkflowDiagnostics(evt.data.workspace_id);
         void refreshSchedules(evt.data.workspace_id);
         void refreshServices(evt.data.workspace_id);
+        void refreshPanels(evt.data.workspace_id).then(() => {
+          const activePanel = untracked(storeSignals.activePanelName);
+          const snaps = untracked(storeSignals.panelSnapshots);
+          if (activePanel && snaps[activePanel]) {
+            void reloadPanel(activePanel, evt.data.workspace_id);
+          }
+        });
       }
       void refreshStats();
+      break;
+    }
+    case "panel_updated": {
+      if (evt.data.workspace_id === getActiveWorkspaceId()) {
+        void fetchPanelSnapshot(evt.data.panel_name, evt.data.workspace_id);
+      }
       break;
     }
     case "service_status_changed": {

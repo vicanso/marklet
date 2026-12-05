@@ -194,7 +194,7 @@ fn process_tokens(
                 cursor += 1;
             }
             if cursor < len && toks[cursor].kind == TokKind::LAngle {
-                if let Some(gt_idx) = find_matching_angle(toks, cursor) {
+                if let Some(gt_idx) = find_matching_angle(toks, src, cursor) {
                     erasures.push(toks[cursor].start..toks[gt_idx].end);
                     cursor = gt_idx + 1;
                 }
@@ -230,7 +230,7 @@ fn process_tokens(
                 || (toks[i - 1].kind == TokKind::Ident
                     && matches!(toks[i - 1].text(src), "return" | "default"));
             if adj_ident || after_expr_start {
-                if let Some(gt_idx) = find_matching_angle(toks, i) {
+                if let Some(gt_idx) = find_matching_angle(toks, src, i) {
                     if gt_idx + 1 < len && toks[gt_idx + 1].kind == TokKind::LParen {
                         let lp = gt_idx + 1;
                         let is_arrow_fn = find_matching_paren(toks, lp)

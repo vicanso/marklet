@@ -23,6 +23,7 @@ use marklet_core::config::workflow::{
 };
 use marklet_core::config::workspace::{load_workspace_config_file, validate_workspace_config};
 use marklet_core::evals::validate_workspace_eval_files;
+use marklet_core::panels::discover_workspace_panels;
 use marklet_core::registry::ts::{
     check_sandbox_bundle_syntax, detect_ts_host_runtime, load_ts_source,
 };
@@ -93,6 +94,10 @@ pub(super) fn cmd_types(workspace: Option<PathBuf>) -> Result<(), String> {
     }
     let out_path = write_marklet_env_dts(&ws_dir)?;
     println!("Generated {}", out_path.display());
+    let panel_dts = ws_dir.join("panels").join("marklet-panel.d.ts");
+    if panel_dts.exists() {
+        println!("Generated {}", panel_dts.display());
+    }
     Ok(())
 }
 
@@ -359,6 +364,26 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
             DiagnosticSeverity::Info => "INF",
         };
         println!("{tag} {} [{}] {}", d.file_name, d.code, d.message);
+    }
+
+    let (panel_bundles, panel_diags) = discover_workspace_panels(&ws_dir, &connections_file);
+    let mut panel_errors = std::collections::HashSet::new();
+    for d in panel_diags {
+        let tag = match d.severity {
+            DiagnosticSeverity::Error => {
+                total_errors += 1;
+                panel_errors.insert(d.panel_name.clone());
+                "ERR"
+            }
+            DiagnosticSeverity::Warning => "WRN",
+            DiagnosticSeverity::Info => "INF",
+        };
+        println!("{tag} {} [{}] {}", d.file_name, d.code, d.message);
+    }
+    for bundle in panel_bundles {
+        if !panel_errors.contains(&bundle.meta.name) {
+            println!("OK  {} (panel: {})", bundle.meta.file_name, bundle.meta.title);
+        }
     }
 
     if total_errors > 0 {

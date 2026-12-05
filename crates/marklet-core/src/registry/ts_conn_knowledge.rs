@@ -104,6 +104,11 @@ pub(super) fn handle_knowledge_conn_call(
             })))
         }
         "upsert" => {
+            if deps.force_read_only {
+                return Some(err_json(
+                    "panel_read_only_connection: Workspace Panel knowledge connections are read-only",
+                ));
+            }
             if let Some(eb) = &deps.eval_sandbox {
                 let redacted_args = deps.redactor.redact_json(req);
                 eb.record_intercepted_call(format!("{}.upsert", conn.name), redacted_args);
@@ -162,6 +167,11 @@ pub(super) fn handle_knowledge_conn_call(
             })))
         }
         "delete" => {
+            if deps.force_read_only {
+                return Some(err_json(
+                    "panel_read_only_connection: Workspace Panel knowledge connections are read-only",
+                ));
+            }
             if let Some(eb) = &deps.eval_sandbox {
                 let redacted_args = deps.redactor.redact_json(req);
                 eb.record_intercepted_call(format!("{}.delete", conn.name), redacted_args);

@@ -5818,3 +5818,210 @@ async fn kv_cache_inheritance_override_preservation_and_test_connection() {
 
     state.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_panels_crud_mount_events_workflow_origin_and_dispose() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon init");
+
+    let ws_dir = std::path::PathBuf::from(
+        state
+            .store
+            .list_workspaces()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|w| w.id == "starter")
+            .unwrap()
+            .path,
+    );
+    std::fs::write(
+        ws_dir.join("workflows/panel_target.md"),
+        r#"---
+name: panel_target
+description: Triggered from a workspace panel
+steps:
+  - id: finish
+    type: end
+---
+## finish
+{"from_panel": "{{input.topic}}"}
+"#,
+    )
+    .unwrap();
+
+    // 1. Initially starter workspace has 0 panels
+    let (st0, raw0) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/panels", None)
+        .await
+        .unwrap();
+    assert_eq!(st0, 200, "{raw0}");
+    let v0: Value = serde_json::from_str(&raw0).unwrap();
+    assert_eq!(v0["panels"].as_array().unwrap().len(), 0, "{v0}");
+
+    // 2. Scaffold starter panel via POST /panels
+    let (st_c, raw_c) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/panels",
+            Some(json!({ "name": "ops", "title": "Ops Companion" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_c, 201, "{raw_c}");
+    assert!(ws_dir.join("panels/ops.tsx").exists());
+    assert!(ws_dir.join("panels/marklet-panel.d.ts").exists());
+
+    // 3. Save custom TSX that sets shared workspace KV and triggers a workflow run
+    let custom_tsx = r#"import { signal, Text, View } from "nsh";
+import { Button } from "marklet:ui";
+
+export const panel = {
+  title: "Ops Companion",
+  icon: "panel-right",
+  order: 1,
+};
+
+export default function OpsPanel(ctx: PanelCtx) {
+  const trace = signal<string>("none");
+  return (
+    <View>
+      <Text testID="ops-trace">{trace()}</Text>
+      <Button
+        testID="ops-run-btn"
+        label="Trigger WF"
+        onPress={async () => {
+          const started = await ctx.workflows.run("panel_target", { topic: "health" });
+          trace.set(started.traceId);
+          ctx.workbench.openRun(started.traceId);
+        }}
+      />
+    </View>
+  );
+}
+"#;
+    let (st_put, raw_put) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/panels/ops/source",
+            Some(json!({ "content": custom_tsx }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_put, 200, "{raw_put}");
+
+    // 4. Mount and trigger event -> verify Run created with origin.kind="manual" & origin.trigger_id="panel:ops"
+    let (st_m, raw_m) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/panels/ops/mount",
+            Some(json!({ "workbench": { "active_section": "overview" }, "paused": false }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_m, 200, "{raw_m}");
+    let vm: Value = serde_json::from_str(&raw_m).unwrap();
+    let cb_id = vm["snapshot"]["root"]["children"][1]["props"]["onPress"]["__cb"]
+        .as_str()
+        .expect("onPress cb handle")
+        .to_string();
+
+    let (st_ev, raw_ev) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/panels/ops/event",
+            Some(json!({ "handler_id": cb_id }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_ev, 200, "{raw_ev}");
+    let ev_v: Value = serde_json::from_str(&raw_ev).unwrap();
+
+    let mut all_navs: Vec<Value> = ev_v["snapshot"]["nav_commands"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut triggered_trace = ev_v["snapshot"]["root"]["children"][0]["children"][0]["text"]
+        .as_str()
+        .filter(|s| s.starts_with("trc_"))
+        .map(str::to_string);
+
+    if triggered_trace.is_none() || all_navs.is_empty() {
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let (_st_s, raw_s) = state
+                .in_process_request("GET", "/api/v1/workspaces/starter/panels/ops/snapshot", None)
+                .await
+                .unwrap();
+            let vs: Value = serde_json::from_str(&raw_s).unwrap();
+            if let Some(arr) = vs["snapshot"]["nav_commands"].as_array() {
+                all_navs.extend(arr.iter().cloned());
+            }
+            if triggered_trace.is_none() {
+                triggered_trace = vs["snapshot"]["root"]["children"][0]["children"][0]["text"]
+                    .as_str()
+                    .filter(|s| s.starts_with("trc_"))
+                    .map(str::to_string);
+            }
+            if triggered_trace.is_some() && !all_navs.is_empty() {
+                break;
+            }
+        }
+    }
+
+    let trace_id = triggered_trace.expect("panel workflow run traceId");
+    assert_eq!(all_navs.len(), 1, "{all_navs:?}");
+    assert_eq!(all_navs[0]["kind"], "open_run", "{all_navs:?}");
+    assert_eq!(all_navs[0]["trace_id"], trace_id, "{all_navs:?}");
+
+    // Confirm once-only delivery: a subsequent snapshot poll has no duplicate nav_commands
+    let (_st_s2, raw_s2) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/panels/ops/snapshot", None)
+        .await
+        .unwrap();
+    let vs2: Value = serde_json::from_str(&raw_s2).unwrap();
+    assert!(
+        vs2["snapshot"]["nav_commands"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "{vs2}"
+    );
+
+    let (st_run, raw_run) = state
+        .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+        .await
+        .unwrap();
+    assert_eq!(st_run, 200, "{raw_run}");
+    let run_v: Value = serde_json::from_str(&raw_run).unwrap();
+    assert_eq!(run_v["detail"]["run"]["origin"]["kind"], "manual", "{run_v}");
+    assert_eq!(
+        run_v["detail"]["run"]["origin"]["trigger_id"],
+        "panel:ops",
+        "{run_v}"
+    );
+
+    // 5. Dispose & delete panel
+    let (st_disp, raw_disp) = state
+        .in_process_request("POST", "/api/v1/panels/dispose", Some("{}".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(st_disp, 200, "{raw_disp}");
+    let disp_v: Value = serde_json::from_str(&raw_disp).unwrap();
+    assert_eq!(disp_v["disposed"], 1, "{disp_v}");
+
+    let (st_del, _) = state
+        .in_process_request("DELETE", "/api/v1/workspaces/starter/panels/ops", None)
+        .await
+        .unwrap();
+    assert_eq!(st_del, 200);
+    assert!(!ws_dir.join("panels/ops.tsx").exists());
+
+    state.shutdown().await;
+}

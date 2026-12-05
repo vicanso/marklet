@@ -7,6 +7,7 @@ mod file_watch_matcher;
 mod knowledge_ops;
 mod state_connections;
 mod state_evals;
+mod state_panels;
 mod state_registry;
 mod state_runs_and_services;
 mod state_workflows;
@@ -31,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::services::ServiceManager;
 
+pub use state_panels::{DaemonPanelEntry, PanelSourceResponse};
 pub use triggers_and_scheduler::check_multi_rule_schedule_due;
 pub use types::{
     default_daemon_port, DaemonConfig, DaemonDiscovery, ManagedServicesOverview, ModelUsageStats,
@@ -73,6 +75,12 @@ pub struct DaemonState {
         std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>>>,
     pub(crate) knowledge_watcher_started: AtomicBool,
     pub(crate) _scheduler_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
+    pub(crate) panel_sessions:
+        RwLock<HashMap<(String, String), marklet_core::panels::PanelSessionHandle>>,
+    pub(crate) active_panel_workspace: RwLock<Option<String>>,
+    pub(crate) active_panel_workbench:
+        RwLock<HashMap<String, marklet_core::panels::PanelWorkbenchState>>,
+    pub(crate) _panel_events_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 /// Binds and spawns the daemon HTTP/SSE server, writing `daemon.json` discovery metadata.

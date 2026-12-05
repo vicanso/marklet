@@ -137,6 +137,10 @@ impl DaemonState {
             knowledge_watcher_rx: std::sync::Mutex::new(Some(knowledge_watcher_rx)),
             knowledge_watcher_started: AtomicBool::new(false),
             _scheduler_stop: RwLock::new(None),
+            panel_sessions: RwLock::new(HashMap::new()),
+            active_panel_workspace: RwLock::new(None),
+            active_panel_workbench: RwLock::new(HashMap::new()),
+            _panel_events_stop: RwLock::new(None),
         });
 
         let workspaces = state.store.list_workspaces().await?;
@@ -150,6 +154,7 @@ impl DaemonState {
         state.start_file_watcher().await;
         state.start_trigger_watcher().await;
         state.start_knowledge_watcher().await;
+        state.start_panel_event_forwarder().await;
         if std::env::var("MARKLET_DISABLE_SCHEDULER").ok().as_deref() != Some("1") {
             state.start_scheduler().await;
             let state_cleanup = state.clone();
@@ -203,6 +208,13 @@ impl DaemonState {
                 let _ = tx.send(());
             }
         }
+        {
+            let mut panel_stop = self._panel_events_stop.write().await;
+            if let Some(tx) = panel_stop.take() {
+                let _ = tx.send(());
+            }
+        }
+        self.dispose_panels(None).await;
         self.services.shutdown_all().await;
     }
 
@@ -232,9 +244,13 @@ impl DaemonState {
             return;
         };
 
+        let mut watched_panel_dirs: HashSet<PathBuf> = HashSet::new();
         if let Ok(workspaces) = self.store.list_workspaces().await {
             for ws in workspaces {
                 let p = PathBuf::from(&ws.path);
+                if p.exists() {
+                    let _ = watcher.watch(&p, RecursiveMode::NonRecursive);
+                }
                 if p.join("workflows").exists() {
                     let _ = watcher.watch(&p.join("workflows"), RecursiveMode::NonRecursive);
                 }
@@ -244,12 +260,17 @@ impl DaemonState {
                 if p.join("config/connections").exists() {
                     let _ = watcher.watch(&p.join("config/connections"), RecursiveMode::NonRecursive);
                 }
+                let panels_dir = p.join("panels");
+                if panels_dir.exists() && watcher.watch(&panels_dir, RecursiveMode::Recursive).is_ok() {
+                    watched_panel_dirs.insert(panels_dir);
+                }
             }
         }
 
         let state_weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let _kept_watcher = watcher;
+            let mut watcher = watcher;
+            let mut watched_panel_dirs = watched_panel_dirs;
             let mut pending_paths: Vec<PathBuf> = Vec::new();
             loop {
                 tokio::select! {
@@ -268,7 +289,9 @@ impl DaemonState {
                                     break;
                                 };
                                 let paths = std::mem::take(&mut pending_paths);
-                                state.handle_fs_changes(paths).await;
+                                state
+                                    .handle_fs_changes(paths, &mut watcher, &mut watched_panel_dirs)
+                                    .await;
                             }
                         }
                     }
@@ -277,18 +300,59 @@ impl DaemonState {
         });
     }
 
-    async fn handle_fs_changes(&self, paths: Vec<PathBuf>) {
+    fn is_ignored_fs_change(ws_path: &Path, changed: &Path) -> bool {
+        let Ok(rel) = changed.strip_prefix(ws_path) else {
+            return true;
+        };
+        if let Some(first) = rel.components().next() {
+            let s = first.as_os_str().to_string_lossy();
+            if matches!(s.as_ref(), ".marklet" | ".git" | "logs" | ".nsh") {
+                return true;
+            }
+        }
+        if let Some(name) = changed.file_name().and_then(|n| n.to_str()) {
+            if name.ends_with(".db") || name.ends_with(".db-wal") || name.ends_with(".db-shm") {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn handle_fs_changes(
+        &self,
+        paths: Vec<PathBuf>,
+        watcher: &mut notify::RecommendedWatcher,
+        watched_panel_dirs: &mut HashSet<PathBuf>,
+    ) {
         let Ok(workspaces) = self.store.list_workspaces().await else {
             return;
         };
         let mut reloaded = HashSet::new();
         for ws in workspaces {
             let ws_path = PathBuf::from(&ws.path);
-            let touches_ws = paths.iter().any(|p| p.starts_with(&ws_path));
-            if touches_ws && reloaded.insert(ws.id.clone()) {
-                let touches_config = paths.iter().any(|p| p.starts_with(ws_path.join("config")));
+            let panels_dir = ws_path.join("panels");
+            if panels_dir.exists()
+                && !watched_panel_dirs.contains(&panels_dir)
+                && watcher.watch(&panels_dir, RecursiveMode::Recursive).is_ok()
+            {
+                watched_panel_dirs.insert(panels_dir.clone());
+            }
+
+            let relevant_paths: Vec<&PathBuf> = paths
+                .iter()
+                .filter(|p| p.starts_with(&ws_path) && !Self::is_ignored_fs_change(&ws_path, p))
+                .collect();
+            if !relevant_paths.is_empty() && reloaded.insert(ws.id.clone()) {
+                let touches_config = relevant_paths
+                    .iter()
+                    .any(|p| p.starts_with(ws_path.join("config")));
                 if touches_config {
                     let _ = self.reload_workspace(&ws.id).await;
+                }
+                for p in &relevant_paths {
+                    if p.starts_with(&panels_dir) && *p != &panels_dir {
+                        self.dispose_panel_by_path(&ws.id, p).await;
+                    }
                 }
                 let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
                     workspace_id: ws.id,

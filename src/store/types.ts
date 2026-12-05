@@ -1004,9 +1004,72 @@ export type RunEvent =
     }
   | { event: "workspace_changed"; data: { workspace_id: string } }
   | {
+      event: "panel_updated";
+      data: { workspace_id: string; panel_name: string; revision: number };
+    }
+  | {
       event: "service_status_changed";
       data: { workspace_id: string; service_id: string };
     };
+
+export interface PanelDiagnostic {
+  panel_name: string;
+  file_name: string;
+  severity: "error" | "warning" | "info";
+  code: string;
+  message: string;
+}
+
+export interface PanelEntry {
+  name: string;
+  file_name: string;
+  title: string;
+  description?: string | null;
+  icon: string;
+  order: number;
+  default_width?: number | null;
+  connections: string[];
+  allowed_hosts: string[];
+  diagnostics: PanelDiagnostic[];
+  has_errors: boolean;
+  mounted: boolean;
+}
+
+export interface PanelWorkbenchState {
+  active_section: string;
+  selected_workflow?: string | null;
+  selected_run?: string | null;
+}
+
+export type PanelNavCommand =
+  | { kind: "open_run"; trace_id: string }
+  | { kind: "open_workflow"; workflow_name: string };
+
+export interface PanelUiNode {
+  key: string;
+  kind: string;
+  props: Record<string, unknown>;
+  children: PanelUiNode[];
+  text?: string | null;
+}
+
+export interface PanelStateSnapshot {
+  panel_name: string;
+  revision: number;
+  mounted: boolean;
+  paused: boolean;
+  root?: PanelUiNode | null;
+  error?: string | null;
+  logs: string[];
+  nav_commands: PanelNavCommand[];
+}
+
+export interface PanelSourceResponse {
+  name: string;
+  file_name: string;
+  content: string;
+  diagnostics: PanelDiagnostic[];
+}
 
 export interface WorkflowTestCaseSummary {
   name: string;

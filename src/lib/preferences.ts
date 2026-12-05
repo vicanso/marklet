@@ -76,6 +76,8 @@ export interface PreferencesFilePayload {
   active_workspace_id: string;
   sidebar_open: boolean;
   sidebar_recent_open: boolean;
+  panel_column_open?: boolean;
+  panel_column_width?: number;
   recent_runs_limit: number;
   sidebar_sections: {
     quick_runs: boolean;
@@ -160,6 +162,8 @@ interface PersistedPrefs {
   activeWorkspaceId: string;
   sidebarOpen: boolean;
   sidebarRecentOpen: boolean;
+  panelColumnOpen: boolean;
+  panelColumnWidth: number;
   sessionsHideEmpty: boolean;
   sessionsSourceFilter: SessionSourceFilter;
   sessionsStatusFilter: SessionStatusFilter;
@@ -207,6 +211,8 @@ const DEFAULT_PREFS: PersistedPrefs = {
   activeWorkspaceId: "starter",
   sidebarOpen: true,
   sidebarRecentOpen: true,
+  panelColumnOpen: true,
+  panelColumnWidth: 340,
   sessionsHideEmpty: false,
   sessionsSourceFilter: "all",
   sessionsStatusFilter: "all",
@@ -232,7 +238,13 @@ const onboardingDismissed = signal<boolean>(DEFAULT_PREFS.onboardingDismissed);
 const activeWorkspaceIdPref = signal<string>(DEFAULT_PREFS.activeWorkspaceId);
 const sidebarOpenPref = signal<boolean>(DEFAULT_PREFS.sidebarOpen);
 const sidebarRecentOpen = signal<boolean>(DEFAULT_PREFS.sidebarRecentOpen);
+const panelColumnOpenPref = signal<boolean>(DEFAULT_PREFS.panelColumnOpen);
+const panelColumnWidthPref = signal<number>(DEFAULT_PREFS.panelColumnWidth);
 const sessionHideEmptyPref = signal<boolean>(DEFAULT_PREFS.sessionsHideEmpty);
+
+function clampPanelWidth(w: number): number {
+  return Math.round(Math.max(260, Math.min(560, Number.isFinite(w) ? w : 340)));
+}
 const sessionSourceFilterPref = signal<SessionSourceFilter>(DEFAULT_PREFS.sessionsSourceFilter);
 const sessionStatusFilterPref = signal<SessionStatusFilter>(DEFAULT_PREFS.sessionsStatusFilter);
 const sessionWorkspaceFilterPref = signal<string>(DEFAULT_PREFS.sessionsWorkspaceFilter);
@@ -279,6 +291,8 @@ function snapshotPrefs(): PersistedPrefs {
     activeWorkspaceId: activeWorkspaceIdPref(),
     sidebarOpen: sidebarOpenPref(),
     sidebarRecentOpen: sidebarRecentOpen(),
+    panelColumnOpen: panelColumnOpenPref(),
+    panelColumnWidth: panelColumnWidthPref(),
     sessionsHideEmpty: sessionHideEmptyPref(),
     sessionsSourceFilter: sessionSourceFilterPref(),
     sessionsStatusFilter: sessionStatusFilterPref(),
@@ -309,6 +323,8 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
     active_workspace_id: activeWorkspaceIdPref(),
     sidebar_open: sidebarOpenPref(),
     sidebar_recent_open: sidebarRecentOpen(),
+    panel_column_open: panelColumnOpenPref(),
+    panel_column_width: panelColumnWidthPref(),
     recent_runs_limit: recentRunsLimit(),
     sidebar_sections: {
       quick_runs: sec.quickRuns,
@@ -526,6 +542,12 @@ export async function initUserPreferences(): Promise<void> {
         if (typeof parsed.sidebarRecentOpen === "boolean") {
           sidebarRecentOpen.set(parsed.sidebarRecentOpen);
         }
+        if (typeof parsed.panelColumnOpen === "boolean") {
+          panelColumnOpenPref.set(parsed.panelColumnOpen);
+        }
+        if (typeof parsed.panelColumnWidth === "number") {
+          panelColumnWidthPref.set(clampPanelWidth(parsed.panelColumnWidth));
+        }
         if (typeof parsed.sessionsHideEmpty === "boolean") {
           sessionHideEmptyPref.set(parsed.sessionsHideEmpty);
         }
@@ -644,6 +666,12 @@ export function hydratePreferencesFromFile(
     }
     if (typeof filePrefs.sidebar_recent_open === "boolean") {
       sidebarRecentOpen.set(filePrefs.sidebar_recent_open);
+    }
+    if (typeof filePrefs.panel_column_open === "boolean") {
+      panelColumnOpenPref.set(filePrefs.panel_column_open);
+    }
+    if (typeof filePrefs.panel_column_width === "number" && filePrefs.panel_column_width > 0) {
+      panelColumnWidthPref.set(clampPanelWidth(filePrefs.panel_column_width));
     }
     if (
       typeof filePrefs.recent_runs_limit === "number" &&
@@ -916,6 +944,24 @@ export function savePersistedSidebarOpen(open: boolean): void {
   persistPrefs();
 }
 
+export function getPersistedPanelColumnOpen(): boolean {
+  return panelColumnOpenPref();
+}
+
+export function savePersistedPanelColumnOpen(open: boolean): void {
+  panelColumnOpenPref.set(open);
+  persistPrefs();
+}
+
+export function getPersistedPanelColumnWidth(): number {
+  return panelColumnWidthPref();
+}
+
+export function savePersistedPanelColumnWidth(width: number): void {
+  panelColumnWidthPref.set(clampPanelWidth(width));
+  persistPrefs();
+}
+
 export function savePersistedSessionFilters(opts: {
   workspaceId?: string;
   status?: string;
@@ -1020,6 +1066,8 @@ export function resetPreferences(): void {
   onboardingDismissed.set(DEFAULT_PREFS.onboardingDismissed);
   sidebarOpenPref.set(DEFAULT_PREFS.sidebarOpen);
   sidebarRecentOpen.set(DEFAULT_PREFS.sidebarRecentOpen);
+  panelColumnOpenPref.set(DEFAULT_PREFS.panelColumnOpen);
+  panelColumnWidthPref.set(DEFAULT_PREFS.panelColumnWidth);
   sessionHideEmptyPref.set(DEFAULT_PREFS.sessionsHideEmpty);
   sessionSourceFilterPref.set(DEFAULT_PREFS.sessionsSourceFilter);
   sessionStatusFilterPref.set(DEFAULT_PREFS.sessionsStatusFilter);

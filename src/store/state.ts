@@ -21,6 +21,9 @@ import type {
   McpServerConfig,
   McpServerStatus,
   ModelConfig,
+  PanelDiagnostic,
+  PanelEntry,
+  PanelStateSnapshot,
   RunDetail,
   RunRecord,
   RunTestsSummary,
@@ -144,6 +147,17 @@ export const storeSignals = {
   windowVisible: signal(true),
   hiddenRunningCount: signal(0),
   sidebarOpen: signal(true),
+  panels: signal<PanelEntry[]>([]),
+  activePanelName: signal<string | null>(null),
+  panelSnapshots: signal<Record<string, PanelStateSnapshot>>({}),
+  panelColumnOpen: signal(true),
+  panelColumnWidth: signal(340),
+  panelEmptyDrawerOpen: signal(false),
+  panelSourceDrawerOpen: signal(false),
+  panelSourceDraft: signal(""),
+  panelSourceDiagnostics: signal<PanelDiagnostic[]>([]),
+  panelSourceSaving: signal(false),
+  panelLoading: signal(false),
   runDetailOpen: signal(false),
   workflowEditorOpen: signal(false),
   workflowChooserOpen: signal(false),
@@ -275,6 +289,17 @@ export const isCommandPaletteOpen = () => storeSignals.commandPaletteOpen();
 export const isWindowVisible = () => storeSignals.windowVisible();
 export const getHiddenRunningCount = () => storeSignals.hiddenRunningCount();
 export const isSidebarOpen = () => storeSignals.sidebarOpen();
+export const getPanels = () => storeSignals.panels();
+export const getActivePanelName = () => storeSignals.activePanelName();
+export const getPanelSnapshots = () => storeSignals.panelSnapshots();
+export const isPanelColumnOpen = () => storeSignals.panelColumnOpen();
+export const getPanelColumnWidth = () => storeSignals.panelColumnWidth();
+export const isPanelEmptyDrawerOpen = () => storeSignals.panelEmptyDrawerOpen();
+export const isPanelSourceDrawerOpen = () => storeSignals.panelSourceDrawerOpen();
+export const getPanelSourceDraft = () => storeSignals.panelSourceDraft();
+export const getPanelSourceDiagnostics = () => storeSignals.panelSourceDiagnostics();
+export const isPanelSourceSaving = () => storeSignals.panelSourceSaving();
+export const isPanelLoading = () => storeSignals.panelLoading();
 export const isRunDetailOpen = () => storeSignals.runDetailOpen();
 export const isWorkflowEditorOpen = () => storeSignals.workflowEditorOpen();
 export const isWorkflowChooserOpen = () => storeSignals.workflowChooserOpen();

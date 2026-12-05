@@ -81,6 +81,25 @@ impl MarkletNative {
     /// allowing intermediate step/stream events to be dropped while minimized to the system tray.
     pub fn set_ui_visible(visible: bool) {
         UI_VISIBLE.store(visible, Ordering::Relaxed);
+        if !visible {
+            if let Some(rt) = TOKIO_RT.get() {
+                rt.spawn(async move {
+                    let handle = {
+                        let slot = engine_slot().lock().await;
+                        slot.clone()
+                    };
+                    if let Some(handle) = handle {
+                        let _ = request_with_handle(
+                            &handle,
+                            "POST",
+                            "/api/v1/panels/dispose",
+                            Some("{}".to_string()),
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
     }
 
     /// Dispatches a REST API request (`GET`, `POST`, `PUT`, `DELETE`) against the local
@@ -335,6 +354,7 @@ fn should_forward_event(evt: &RunEvent) -> bool {
         RunEvent::StepStarted { .. }
             | RunEvent::StepStreamDelta { .. }
             | RunEvent::StepFinished { .. }
+            | RunEvent::PanelUpdated { .. }
     )
 }
 
@@ -345,11 +365,12 @@ fn should_forward_sse_json(trimmed: &str) -> bool {
     if trimmed.contains("\"step_started\"")
         || trimmed.contains("\"step_stream_delta\"")
         || trimmed.contains("\"step_finished\"")
+        || trimmed.contains("\"panel_updated\"")
     {
         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
             if matches!(
                 val.get("event").and_then(Value::as_str),
-                Some("step_started" | "step_stream_delta" | "step_finished")
+                Some("step_started" | "step_stream_delta" | "step_finished" | "panel_updated")
             ) {
                 return false;
             }

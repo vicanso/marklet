@@ -1,4 +1,4 @@
-import { keymap, Text, View, type JSX, type ViewStyle } from "nsh";
+import { keymap, signal, Text, View, type JSX, type ViewStyle } from "nsh";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { isAvailable as hasWindow, titleBar } from "nsh/desktop";
 import { L } from "../lib/i18n";
@@ -6,6 +6,13 @@ import { IconButton } from "./controls";
 import { Icon, type IconName } from "./icons";
 import { colors, hovered } from "./theme";
 import { corner, size, touch } from "./tokens";
+
+const pageBarTrailingSlot = signal<{ render: () => JSX.Element | null } | null>(null);
+
+/** Registers an app-shell trailing accessory (such as the Workspace Panel toggle) on every `PageBar`. */
+export function setPageBarTrailing(render: (() => JSX.Element | null) | null): void {
+  pageBarTrailingSlot.set(render ? { render } : null);
+}
 
 const handleThumb =
   "h-11 w-[3px] rounded-full bg-muted-foreground opacity-0 scale-y-0 transition duration-150 ease-out group-hover:opacity-40 group-hover:scale-y-[0.45] group-active:opacity-90 group-active:scale-y-100";
@@ -85,6 +92,17 @@ export function PageBar(props: {
           {props.children}
         </View>
       </If>
+      {() => {
+        const slot = pageBarTrailingSlot();
+        if (!slot) return null;
+        const content = slot.render();
+        if (!content) return null;
+        return (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {content}
+          </View>
+        );
+      }}
     </View>
   );
 }
@@ -191,6 +209,8 @@ export function SplitPane(props: {
   minSize?: number;
   maxSize?: number;
   fixed?: boolean;
+  visible?: boolean;
+  onResize?: (event: { size: number }) => void;
   style?: ViewStyle;
   children: JSX.Element;
 }) {
@@ -200,6 +220,8 @@ export function SplitPane(props: {
       minSize={props.minSize}
       maxSize={props.maxSize}
       fixed={props.fixed}
+      visible={props.visible}
+      onResize={props.onResize}
       style={props.style}
     >
       {props.children}

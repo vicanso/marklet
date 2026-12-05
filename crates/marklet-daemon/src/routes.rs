@@ -1,6 +1,7 @@
 mod connections;
 mod conversations;
 mod evals_and_feedback;
+mod panels;
 mod registry_and_secrets;
 mod runs_and_schedules;
 mod workspaces_and_workflows;
@@ -27,6 +28,11 @@ use evals_and_feedback::{
     add_eval_case_route, dismiss_knowledge_gap_route, get_eval_results_route,
     list_knowledge_gaps_route, list_workspace_evals_route, list_workspace_feedback_route,
     run_workspace_eval_route, submit_feedback_route,
+};
+use panels::{
+    create_panel_route, delete_panel_route, dispatch_panel_event_route, dispose_panels_route,
+    get_panel_snapshot_route, get_panel_source_route, list_panels_route, mount_panel_route,
+    reload_panel_route, save_panel_source_route, update_panel_workbench_route,
 };
 
 use registry_and_secrets::{
@@ -297,6 +303,39 @@ pub fn router(state: Arc<DaemonState>) -> Router {
             "/api/v1/human-inputs/{request_id}/submit",
             post(submit_human_input),
         )
+        .route(
+            "/api/v1/workspaces/{id}/panels",
+            get(list_panels_route).post(create_panel_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/panels/workbench",
+            post(update_panel_workbench_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/panels/{name}/source",
+            get(get_panel_source_route).put(save_panel_source_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/panels/{name}",
+            delete(delete_panel_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/panels/{name}/mount",
+            post(mount_panel_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/panels/{name}/reload",
+            post(reload_panel_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/panels/{name}/snapshot",
+            get(get_panel_snapshot_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/panels/{name}/event",
+            post(dispatch_panel_event_route),
+        )
+        .route("/api/v1/panels/dispose", post(dispose_panels_route))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }

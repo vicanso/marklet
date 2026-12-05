@@ -145,6 +145,8 @@ pub struct UserPreferencesFile {
     pub active_workspace_id: String,
     pub sidebar_open: bool,
     pub sidebar_recent_open: bool,
+    pub panel_column_open: bool,
+    pub panel_column_width: u16,
     pub recent_runs_limit: usize,
     pub sidebar_sections: SidebarSectionsConfig,
     pub sessions_hide_empty: bool,
@@ -182,6 +184,8 @@ impl Default for UserPreferencesFile {
             active_workspace_id: "starter".to_string(),
             sidebar_open: true,
             sidebar_recent_open: true,
+            panel_column_open: true,
+            panel_column_width: 340,
             recent_runs_limit: 8,
             sidebar_sections: SidebarSectionsConfig::default(),
             sessions_hide_empty: false,
@@ -221,6 +225,11 @@ impl UserPreferencesFile {
             self.editor_font_size = 13;
         }
         self.recent_runs_limit = self.recent_runs_limit.clamp(1, 50);
+        self.panel_column_width = if self.panel_column_width == 0 {
+            340
+        } else {
+            self.panel_column_width.clamp(260, 560)
+        };
 
         let active_ws = self.active_workspace_id.trim();
         self.active_workspace_id = if active_ws.is_empty() {

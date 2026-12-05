@@ -409,6 +409,7 @@ pub(super) async fn start_run(
                 | RunEvent::ApprovalResolved { approval } => approval.trace_id == trace_id,
                 RunEvent::McpStatusChanged { .. }
                 | RunEvent::WorkspaceChanged { .. }
+                | RunEvent::PanelUpdated { .. }
                 | RunEvent::ServiceStatusChanged { .. } => false,
             };
             if !matches {

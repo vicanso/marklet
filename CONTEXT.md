@@ -129,7 +129,7 @@ _Avoid_: Generated tool, Auto tool
 ### Data access
 
 **Connection**:
-A workspace-declared, named, policy-bounded access point to an external system — an HTTP API, a SQL database, a local directory, or a Knowledge Base. It is the only path by which tools and sandboxed scripts reach data, and it is read-only unless declared otherwise.
+A workspace-declared, named, policy-bounded access point to an external system — an HTTP API, a SQL database, a local directory, or a Knowledge Base. It is the only path by which tools, Workspace Panels, and sandboxed scripts reach data, and it is read-only unless declared otherwise.
 _Avoid_: Data source, Datasource, Resource, Integration
 
 **Knowledge Base**:
@@ -205,3 +205,9 @@ _Avoid_: Rating, Review, Annotation
 **Knowledge Gap**:
 A recurring question that runs could not answer with grounded Sources, evidenced by empty retrieval, failed Citations, or negative Feedback.
 _Avoid_: Miss, Unanswered list
+
+### Workbench
+
+**Workspace Panel**:
+A workspace-defined interactive companion surface docked beside the main workbench that persists across workbench sections and observes the selected Workflow or Run. It reads data directly through declared read-only Connections and workspace scratch cache, while delegating side-effecting actions and model reasoning to Workflow Runs.
+_Avoid_: Custom view, Right column, Sidebar widget, Inspector, Mini-app

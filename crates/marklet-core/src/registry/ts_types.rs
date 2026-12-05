@@ -371,17 +371,156 @@ declare module "marklet:std/schema" {
     value: unknown,
   ): { valid: boolean; errors: SchemaValidationError[] };
 }
+
+// Workspace Panel (`panels/*.tsx`) Contracts
+interface PanelMeta {
+  title?: string;
+  description?: string;
+  icon?: string;
+  order?: number;
+  defaultWidth?: number;
+  connections?: string[];
+  allowedHosts?: string[];
+}
+
+interface PanelWorkbench {
+  activeSection(): string;
+  selectedWorkflow(): string | null;
+  selectedRun(): string | null;
+  openRun(traceId: string): void;
+  openWorkflow(workflowName: string): void;
+}
+
+interface PanelCtx {
+  readonly panelName: string;
+  conn(name: string): HttpConn | SqlConn | FilesConn | KnowledgeConn;
+  readonly kv: {
+    get<T = unknown>(key: string, opts?: { readonly scope?: "panel" | "workspace" }): Promise<T | null>;
+    set(
+      key: string,
+      value: unknown,
+      opts: { readonly ttl: string; readonly scope?: "panel" | "workspace"; readonly nx?: boolean; readonly memoryOnly?: boolean },
+    ): Promise<boolean>;
+    delete(key: string, opts?: { readonly scope?: "panel" | "workspace" }): Promise<void>;
+  };
+  fetch(input: string | URL | { url: string }, init?: RequestInit): Promise<Response>;
+  readonly runs: {
+    list(opts?: { limit?: number; status?: string; origin?: string; includeDebug?: boolean }): Promise<
+      Array<{
+        traceId: string;
+        workflowName: string;
+        status: string;
+        origin: string;
+        startedAt: string;
+        finishedAt?: string;
+        totalTokens: number;
+        latencyMs: number;
+        finalOutput?: string;
+      }>
+    >;
+    get(traceId: string): Promise<unknown | null>;
+  };
+  readonly workflows: {
+    list(): Promise<Array<{ name: string; title?: string; description?: string }>>;
+    run(workflowName: string, input?: Record<string, unknown>, opts?: { conversation?: { key: string } }): Promise<{
+      traceId: string;
+      sessionId: string;
+      workflowName: string;
+      status: string;
+    }>;
+  };
+  readonly workbench: PanelWorkbench;
+  onRunEvent(listener: (event: { event: string; [key: string]: unknown }) => void): () => void;
+  hash(algo: "sha1" | "sha256", text: string): string;
+  log(...args: unknown[]): void;
+}
+
+declare function If<T>(props: { when: T | false | null | undefined; else?: unknown; children: unknown }): unknown;
+declare function Each<T>(props: {
+  of: readonly T[];
+  key?: (item: T, index: number) => string | number;
+  children: (item: () => T, index: () => number) => unknown;
+}): unknown;
+
+declare module "nsh" {
+  export function signal<T>(initial: T, options?: { equals?: false | ((a: T, b: T) => boolean) }): {
+    (): T;
+    set(next: T): void;
+    update(fn: (prev: T) => T): void;
+  };
+  export function computed<T>(fn: (prev: T | undefined) => T): () => T;
+  export function effect(fn: () => void): () => void;
+  export function batch<T>(fn: () => T): T;
+  export function untracked<T>(fn: () => T): T;
+  export function cleanup(fn: () => void): void;
+  export function resource<T>(
+    fetcher: (info: { signal: AbortSignal; refetching: boolean }) => Promise<T> | T,
+    opts?: { initialValue?: T },
+  ): (() => T | undefined) & {
+    loading(): boolean;
+    error(): unknown;
+    state(): string;
+    refetch(): void;
+    mutate(v: T): T;
+  };
+  export const View: (props: Record<string, unknown>) => unknown;
+  export const Text: (props: Record<string, unknown>) => unknown;
+  export const Scroll: (props: Record<string, unknown>) => unknown;
+  export const Image: (props: Record<string, unknown>) => unknown;
+  export const If: typeof globalThis.If;
+  export const Each: typeof globalThis.Each;
+}
+
+declare module "marklet:ui" {
+  export const Card: (props: { title?: string; subtitle?: unknown; right?: unknown; flush?: boolean; style?: Record<string, unknown>; children?: unknown }) => unknown;
+  export const Stat: (props: { label: string; value: string; hint?: string; tone?: "neutral" | "info" | "warn" | "danger" | "up"; style?: Record<string, unknown> }) => unknown;
+  export const Meter: (props: { value: number; tone?: string; marker?: number; accessibilityLabel?: string }) => unknown;
+  export const Button: (props: { label: string; variant?: "primary" | "outline" | "ghost" | "danger"; size?: "sm" | "md"; icon?: string; disabled?: boolean; loading?: boolean; testID?: string; onPress?: () => void }) => unknown;
+  export const IconButton: (props: { icon: string; label: string; variant?: "ghost" | "primary"; size?: "sm" | "md"; selected?: boolean; disabled?: boolean; testID?: string; onPress?: () => void }) => unknown;
+  export const Badge: (props: { label: string; variant?: "neutral" | "accent" | "info" | "warn" | "danger"; size?: "sm"; testID?: string }) => unknown;
+  export const Indicator: (props: { status: "online" | "running" | "queued" | "waiting" | "done" | "idle" | "error"; label?: string }) => unknown;
+  export const Field: (props: { label: string; description?: string; error?: string; required?: boolean; children?: unknown }) => unknown;
+  export const Input: (props: { value: string; placeholder?: string; multiline?: boolean; disabled?: boolean; testID?: string; onChange?: (v: string) => void; onSubmit?: () => void }) => unknown;
+  export const NumberField: (props: { value: number; min?: number; max?: number; step?: number; width?: number; disabled?: boolean; testID?: string; onChange?: (v: number) => void }) => unknown;
+  export const SelectField: (props: { value: string | null; items: Array<{ label: string; value: string }>; placeholder?: string; searchable?: boolean; testID?: string; onChange?: (v: string | null) => void }) => unknown;
+  export const Segmented: (props: { value: string; options: Array<{ value: string; label: string; testID?: string }>; size?: "small" | "default"; testID?: string; onChange?: (v: string) => void }) => unknown;
+  export const Switch: (props: { checked: boolean; label?: string; disabled?: boolean; testID?: string; onChange?: (checked: boolean) => void }) => unknown;
+  export const Checkbox: (props: { checked: boolean; label?: string; description?: string; disabled?: boolean; testID?: string; onChange?: (checked: boolean) => void }) => unknown;
+  export const Table: (props: { columns: Array<{ key: string; title: string; numeric?: boolean; width?: number }>; data: Array<Record<string, unknown>>; height?: number; stripe?: boolean; testID?: string; onRowPress?: (row: Record<string, unknown>, index: number) => void }) => unknown;
+  export const Tabs: (props: { value: string; options: Array<{ value: string; label: string }>; onChange?: (v: string) => void; children?: unknown }) => unknown;
+  export const Accordion: (props: { items: Array<{ key: string; title: string; subtitle?: string; content: unknown }>; multiple?: boolean }) => unknown;
+  export const TextView: (props: { markdown: string }) => unknown;
+  export const MarkdownView: (props: { markdown: string }) => unknown;
+  export const CodeBlock: (props: { text: string; style?: Record<string, unknown> }) => unknown;
+  export const Plot: (props: { type?: "bar" | "line"; data: Array<Record<string, unknown>>; xKey: string; yKey: string; height?: number; color?: string }) => unknown;
+  export const BarChart: (props: { data: Array<Record<string, unknown>>; xKey: string; yKey: string; height?: number; color?: string }) => unknown;
+  export const LineChart: (props: { data: Array<Record<string, unknown>>; xKey: string; yKey: string; height?: number; color?: string }) => unknown;
+  export const Empty: (props: { icon?: string; title: string; description?: string; action?: unknown }) => unknown;
+  export const Spinner: (props: { size?: number; tint?: string }) => unknown;
+  export const Separator: (props: { style?: Record<string, unknown> }) => unknown;
+  export const Icon: (props: { name: string; size?: number; tint?: string }) => unknown;
+  export const colors: Readonly<Record<
+    "background" | "surface" | "inset" | "raised" | "field" | "fieldBorder" | "border" | "line" | "text" | "muted" | "faint" | "accent" | "accentFill" | "onAccent" | "light" | "onLight" | "sidebar" | "popover" | "popoverText" | "track" | "knob" | "code" | "info" | "warn" | "pending" | "danger" | "up" | "switchOn" | "down",
+    string
+  >>;
+  export const mono: string;
+}
 "#
     .to_string()
 }
 
-/// Write `scripts/marklet-env.d.ts` inside the target workspace and return the full path.
+/// Write `scripts/marklet-env.d.ts` (and `panels/marklet-panel.d.ts` if `panels/` exists) inside the target workspace and return the primary path.
 pub fn write_marklet_env_dts(workspace_dir: &Path) -> Result<PathBuf, String> {
+    let content = generate_marklet_env_dts();
     let scripts_dir = workspace_dir.join("scripts");
     std::fs::create_dir_all(&scripts_dir)
         .map_err(|e| format!("failed to create {}: {e}", scripts_dir.display()))?;
     let target = scripts_dir.join("marklet-env.d.ts");
-    std::fs::write(&target, generate_marklet_env_dts())
+    std::fs::write(&target, &content)
         .map_err(|e| format!("failed to write {}: {e}", target.display()))?;
+    let panels_dir = workspace_dir.join("panels");
+    if panels_dir.is_dir() {
+        let _ = std::fs::write(panels_dir.join("marklet-panel.d.ts"), &content);
+    }
     Ok(target)
 }

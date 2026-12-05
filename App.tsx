@@ -1,8 +1,9 @@
-import { colorScheme, effect, keymap, mount, Text, View } from "nsh";
+import { cleanup, colorScheme, effect, keymap, mount, Text, View } from "nsh";
 import { Application, isAvailable as desktopAvailable, Menu, Tray, Window } from "nsh/desktop";
 import { MarkletNative } from "marklet-native";
 import trayIcon from "./assets/tray.svg";
 import { NewRunDialog } from "./src/components/NewRunDialog";
+import { WorkspacePanelColumn } from "./src/components/panels/WorkspacePanelColumn";
 import { Sidebar } from "./src/components/Sidebar";
 import { getLangPref, getThemePref, L, setLangPref, setThemePref, toggleTheme } from "./src/lib/i18n";
 import {
@@ -21,32 +22,45 @@ import {
   bootstrapApp,
   closeRunDetail,
   closeWorkflowEditor,
+  createStarterPanel,
+  getActivePanelName,
   getActiveWorkspaceId,
   getBootError,
   getDaemonHealth,
   getHiddenRunningCount,
+  getPanelColumnWidth,
+  getPanelSnapshots,
   getPendingApprovals,
   getPendingHumanInputs,
+  getSelectedTraceId,
+  getSelectedWorkflowName,
   getServiceStatuses,
   getSessions,
+  getWorkflowLiveTraceId,
   getWorkflows,
   getWorkspaces,
   hideMainWindowToTray,
   isBooted,
   isCommandPaletteOpen,
+  isPanelCapableSection,
+  isRightPanelVisible,
   isSidebarOpen,
   isWindowVisible,
+  mountPanel,
   openRunDetail,
   openWorkflowEditor,
   revealMainWindow,
   selectSection,
   setCommandPaletteOpen,
   setNewRunModalOpen,
+  setPanelColumnWidth,
   setSettingsTab,
   setSidebarOpen,
   setToolsTab,
   setWorkflowDirectoryFilter,
   startWorkflowRun,
+  syncPanelWorkbenchContext,
+  togglePanelColumn,
 } from "./src/store/appStore";
 import {
   AppToastStack,
@@ -55,15 +69,49 @@ import {
   type CommandItem,
   CommandPalette,
   Empty,
+  IconButton,
   pageShadow,
   pushToast,
+  setPageBarTrailing,
   size,
   Spinner,
+  SplitPane,
+  SplitPaneGroup,
 } from "./src/ui";
 
 function WorkbenchShell() {
+  setPageBarTrailing(() =>
+    isPanelCapableSection(activeSection()) ? (
+      <IconButton
+        testID="toggle-workspace-panels-btn"
+        icon="panel-right"
+        size="sm"
+        selected={isRightPanelVisible()}
+        shortcut={keymap.label("mod+\\")}
+        label={L("Toggle Workspace Panel", "切换工作区面板")}
+        onPress={togglePanelColumn}
+      />
+    ) : null,
+  );
+  cleanup(() => setPageBarTrailing(null));
+
+  effect(() => {
+    if (!isBooted()) return;
+    const wsId = getActiveWorkspaceId();
+    const _sec = activeSection();
+    const _wf = getSelectedWorkflowName();
+    const _run = getSelectedTraceId() ?? getWorkflowLiveTraceId();
+    const visible = isRightPanelVisible();
+    const activePanel = getActivePanelName();
+    void syncPanelWorkbenchContext(wsId);
+    if (visible && activePanel && !getPanelSnapshots()[activePanel]) {
+      void mountPanel(activePanel, wsId);
+    }
+  });
+
   keymap.bind({
     "mod+b": () => setSidebarOpen(!isSidebarOpen()),
+    "mod+\\": () => togglePanelColumn(),
     "mod+k": () => setCommandPaletteOpen(!isCommandPaletteOpen()),
     "mod+1": () => selectSection("overview"),
     "mod+2": () => {
@@ -118,6 +166,8 @@ function WorkbenchShell() {
       },
       { id: "action:new-run", label: L("New workflow run…", "新建工作流运行…"), group: actionGroup, shortcut: "mod+n" },
       { id: "action:toggle-sidebar", label: L("Toggle sidebar", "切换侧栏"), group: actionGroup, shortcut: "mod+b" },
+      { id: "action:toggle-panels", label: L("Toggle Workspace Panel", "切换工作区面板"), group: actionGroup, shortcut: "mod+\\" },
+      { id: "action:new-panel", label: L("New Workspace Panel", "新建工作区面板"), group: actionGroup },
       {
         id: "action:toggle-theme",
         label: colorScheme() === "dark" ? L("Switch to Light Mode", "切换到浅色外观") : L("Switch to Dark Mode", "切换到深色外观"),
@@ -199,6 +249,10 @@ function WorkbenchShell() {
       setNewRunModalOpen(true);
     } else if (id === "action:toggle-sidebar") {
       setSidebarOpen(!isSidebarOpen());
+    } else if (id === "action:toggle-panels") {
+      togglePanelColumn();
+    } else if (id === "action:new-panel") {
+      void createStarterPanel();
     } else if (id === "action:toggle-theme") {
       toggleTheme();
     } else if (id === "action:lang-zh") {
@@ -285,23 +339,37 @@ function WorkbenchShell() {
             </View>
           }
         >
-          <View style={{ flex: 1, minHeight: 0 }}>
-            <If when={activeSection() === "overview"}>
-              <OverviewPage />
-            </If>
-            <If when={activeSection() === "sessions"}>
-              <SessionsPage />
-            </If>
-            <If when={activeSection() === "workflows"}>
-              <WorkflowsPage />
-            </If>
-            <If when={activeSection() === "tools"}>
-              <ToolsMcpPage />
-            </If>
-            <If when={activeSection() === "settings" || activeSection() === "gallery"}>
-              <SettingsPage />
-            </If>
-          </View>
+          <SplitPaneGroup axis="horizontal">
+            <SplitPane style={{ minWidth: 0 }}>
+              <View style={{ flex: 1, minHeight: 0 }}>
+                <If when={activeSection() === "overview"}>
+                  <OverviewPage />
+                </If>
+                <If when={activeSection() === "sessions"}>
+                  <SessionsPage />
+                </If>
+                <If when={activeSection() === "workflows"}>
+                  <WorkflowsPage />
+                </If>
+                <If when={activeSection() === "tools"}>
+                  <ToolsMcpPage />
+                </If>
+                <If when={activeSection() === "settings" || activeSection() === "gallery"}>
+                  <SettingsPage />
+                </If>
+              </View>
+            </SplitPane>
+            <SplitPane
+              size={getPanelColumnWidth()}
+              minSize={260}
+              maxSize={560}
+              fixed
+              visible={isRightPanelVisible()}
+              onResize={({ size: nextSize }) => setPanelColumnWidth(nextSize)}
+            >
+              <WorkspacePanelColumn />
+            </SplitPane>
+          </SplitPaneGroup>
         </If>
       </View>
 

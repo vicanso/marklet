@@ -79,6 +79,7 @@ pub(super) async fn execute_ts_sandbox(
     let bridge_deps = Arc::new(SandboxBridgeDeps {
         tool_name: config.name.clone(),
         declared_connections: config.connections.iter().cloned().collect::<HashSet<_>>(),
+        force_read_only: false,
         connections: exec_ctx.connections,
         workspace_dir: workspace_dir.to_path_buf(),
         workspace_id: exec_ctx.workspace_id,
@@ -160,7 +161,7 @@ pub(super) async fn execute_ts_sandbox(
     }
 }
 
-fn compute_hash(algo: &str, text: &str) -> String {
+pub(crate) fn compute_hash(algo: &str, text: &str) -> String {
     let bytes = match algo.trim().to_ascii_lowercase().as_str() {
         "sha1" => {
             use sha1::{Digest as _, Sha1};
@@ -435,7 +436,7 @@ fn run_sandbox_blocking(
     (final_res, drain_logs(&logs))
 }
 
-fn eval_prelude<'js>(qctx: &rquickjs::Ctx<'js>, filename: &str, code: &str) -> Result<(), String> {
+pub(crate) fn eval_prelude<'js>(qctx: &rquickjs::Ctx<'js>, filename: &str, code: &str) -> Result<(), String> {
     let mut opts = rquickjs::context::EvalOptions::default();
     opts.filename = Some(filename.to_string());
     opts.strict = true;

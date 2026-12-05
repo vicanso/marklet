@@ -1095,3 +1095,56 @@ fn phase10_p2_cli_runs_and_deprecated_sessions_alias() {
     assert!(api_stdout.contains(&cli_trace), "{api_stdout}");
     assert!(!api_stdout.contains("trc_cli_sched"), "{api_stdout}");
 }
+
+#[test]
+fn cli_check_validates_workspace_panels_and_rejects_disallowed_ui() {
+    let bin = env!("CARGO_BIN_EXE_marklet");
+    let home = TempDirGuard::new("marklet_cli_panel_home");
+    let ws = TempDirGuard::new("marklet_cli_panel_ws");
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::create_dir_all(ws.path().join("workflows")).unwrap();
+    std::fs::create_dir_all(ws.path().join("panels")).unwrap();
+    std::fs::write(ws.path().join("config/tools.yaml"), "tools: []\n").unwrap();
+    std::fs::write(
+        ws.path().join("panels/companion.tsx"),
+        marklet_core::panels::starter_panel_template("Companion"),
+    )
+    .unwrap();
+
+    let ok_out = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(ok_stdout.contains("OK  panels/companion.tsx"), "{ok_stdout}");
+
+    std::fs::write(
+        ws.path().join("panels/bad_panel.tsx"),
+        r#"import { View } from "nsh";
+export default function BadPanel() {
+  return <View><WebView src="https://example.com" /></View>;
+}
+"#,
+    )
+    .unwrap();
+    let bad_out = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    let bad_stdout = String::from_utf8_lossy(&bad_out.stdout);
+    assert!(
+        bad_stdout.contains("PANEL_DISALLOWED_COMPONENT"),
+        "{bad_stdout}"
+    );
+}

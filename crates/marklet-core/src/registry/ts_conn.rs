@@ -33,6 +33,7 @@ use super::ts_conn_knowledge::handle_knowledge_conn_call;
 pub struct SandboxBridgeDeps {
     pub tool_name: String,
     pub declared_connections: HashSet<String>,
+    pub force_read_only: bool,
     pub connections: BTreeMap<String, ConnectionConfig>,
     pub workspace_dir: PathBuf,
     pub workspace_id: String,
@@ -100,6 +101,16 @@ fn handle_conn_call(
     match (conn.kind, op) {
         (ConnectionKind::Http, "request") => {
             let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+            if deps.force_read_only
+                && !matches!(
+                    method.trim().to_ascii_uppercase().as_str(),
+                    "GET" | "HEAD" | "OPTIONS"
+                )
+            {
+                return err_json(
+                    "panel_read_only_connection: Workspace Panel HTTP connections only allow GET, HEAD, or OPTIONS",
+                );
+            }
             if let Some(eb) = &deps.eval_sandbox
                 && !matches!(
                     method.trim().to_ascii_uppercase().as_str(),
@@ -181,8 +192,12 @@ fn handle_conn_call(
                 return ok_json(json!({ "marklet_eval_blocked": true }));
             }
             let params_val = req.get("params").cloned().unwrap_or(Value::Null);
+            let mut effective_conn = conn.clone();
+            if deps.force_read_only {
+                effective_conn.access = ConnectionAccess::Read;
+            }
             let res = deps.rt_handle.block_on(execute_sql_raw(
-                conn,
+                &effective_conn,
                 raw_sql,
                 &params_val,
                 &deps.workspace_dir,
@@ -313,6 +328,11 @@ fn handle_conn_call(
             ok_json(payload)
         }
         (ConnectionKind::Files, "write") => {
+            if deps.force_read_only {
+                return err_json(
+                    "panel_read_only_connection: Workspace Panel files connections are read-only",
+                );
+            }
             if let Some(eb) = &deps.eval_sandbox {
                 let redacted_args = deps.redactor.redact_json(&req);
                 eb.record_intercepted_call(format!("{name}.write"), redacted_args);

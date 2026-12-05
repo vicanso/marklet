@@ -6214,5 +6214,67 @@ test(
   60_000,
 );
 
+test(
+  "scaffolds, interacts with, persists across sections, and collapses a Workspace Panel",
+  async () => {
+    let appRef: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      const app = await open("./App.tsx", {
+        platform: "macos",
+        width: 1320,
+        height: 840,
+      });
+      appRef = app;
+
+      // 1. Starter workspace begins with 0 panels: column is hidden, toggle button present
+      await app.waitFor("id:toggle-workspace-panels-btn", { timeout: 15_000 });
+      expect(app.texts().some((t) => t.includes("Workspace Scratch Note"))).toBe(false);
+
+      // 2. Open empty panel drawer and scaffold the starter panel
+      await app.press("id:toggle-workspace-panels-btn");
+      await app.waitFor("id:panel-create-starter-btn", { timeout: 10_000 });
+      await app.press("id:panel-create-starter-btn");
+
+      // 3. Interact with starter panel: write shared KV note and verify update
+      await app.waitFor("id:starter-panel-note-input", { timeout: 12_000 });
+      await app.clear("id:starter-panel-note-input");
+      await app.type("id:starter-panel-note-input", "panel-kv-hello");
+      await app.press("id:starter-panel-save-note-btn");
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("Saved: panel-kv-hello")),
+        { timeout: 10_000 },
+      );
+
+      // 4. Switch sections (Workflows -> Runs) and verify panel keeps its mounted state
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:nav-sessions", { timeout: 10_000 });
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("Saved: panel-kv-hello")),
+        { timeout: 5_000 },
+      );
+      await app.press("id:nav-sessions");
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("Saved: panel-kv-hello")),
+        { timeout: 5_000 },
+      );
+
+      // 5. Collapse the panel column and re-open it
+      await app.press("id:panel-collapse-btn");
+      await app.waitUntil(
+        () => !app.texts().some((t) => t.includes("Saved: panel-kv-hello")),
+        { timeout: 5_000 },
+      );
+      await app.press("id:toggle-workspace-panels-btn");
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("Saved: panel-kv-hello")),
+        { timeout: 5_000 },
+      );
+    } finally {
+      appRef?.dispose();
+    }
+  },
+  60_000,
+);
+
 
 

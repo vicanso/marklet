@@ -586,7 +586,7 @@ pub(super) fn scan_inline_type_expr(toks: &[Tok], src: &str, start: usize) -> Op
                     continue;
                 }
                 TokKind::LAngle => {
-                    let ra = find_matching_angle(toks, i)?;
+                    let ra = find_matching_angle(toks, src, i)?;
                     last_valid = Some(ra);
                     i = ra + 1;
                     continue;
@@ -668,7 +668,19 @@ pub(super) fn find_matching_bracket(toks: &[Tok], open_idx: usize) -> Option<usi
     None
 }
 
-pub(super) fn find_matching_angle(toks: &[Tok], open_idx: usize) -> Option<usize> {
+fn closing_angle_count(tok: Tok, src: &str) -> usize {
+    match tok.kind {
+        TokKind::RAngle => 1,
+        TokKind::Punct => match tok.text(src) {
+            ">>" => 2,
+            ">>>" => 3,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+pub(super) fn find_matching_angle(toks: &[Tok], src: &str, open_idx: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut p = 0usize;
     let mut b = 0usize;
@@ -697,14 +709,20 @@ pub(super) fn find_matching_angle(toks: &[Tok], open_idx: usize) -> Option<usize
                 k -= 1;
             }
             TokKind::LAngle => depth += 1,
-            TokKind::RAngle => {
-                depth -= 1;
-                if depth == 0 && p == 0 && b == 0 && k == 0 {
-                    return Some(idx);
+            TokKind::Semi if p == 0 && b == 0 && k == 0 => return None,
+            _ => {
+                let close_n = closing_angle_count(*t, src);
+                if close_n > 0 {
+                    if depth >= close_n {
+                        depth -= close_n;
+                        if depth == 0 && p == 0 && b == 0 && k == 0 {
+                            return Some(idx);
+                        }
+                    } else if p == 0 && b == 0 && k == 0 {
+                        return None;
+                    }
                 }
             }
-            TokKind::Semi if p == 0 && b == 0 && k == 0 => return None,
-            _ => {}
         }
     }
     None
