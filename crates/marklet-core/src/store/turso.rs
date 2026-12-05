@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_ws ON runs(workspace_id);
+CREATE INDEX IF NOT EXISTS idx_runs_ws_started ON runs(workspace_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_ws_wf_started ON runs(workspace_id, workflow_name, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_active_status ON runs(status) WHERE status IN ('queued', 'running', 'waiting_approval', 'waiting_input');
 
 CREATE TABLE IF NOT EXISTS run_steps (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,6 +99,7 @@ CREATE TABLE IF NOT EXISTS run_steps (
     citations_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_steps_trace ON run_steps(trace_id, step_index);
+CREATE INDEX IF NOT EXISTS idx_run_steps_active_status ON run_steps(status) WHERE status IN ('running', 'waiting_approval', 'waiting_input');
 
 CREATE TABLE IF NOT EXISTS approvals (
     approval_id TEXT PRIMARY KEY,

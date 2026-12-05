@@ -154,21 +154,29 @@ pub(super) fn row_to_workspace(row: &Row) -> Result<WorkspaceRecord, String> {
     })
 }
 
+pub(super) fn parse_run_origin(origin_json: Option<&str>, source: &str) -> RunOrigin {
+    origin_json
+        .and_then(|s| serde_json::from_str::<RunOrigin>(s).ok())
+        .unwrap_or_else(|| RunOrigin::from_source(source))
+}
+
+pub(super) fn parse_run_actor(actor_json: Option<&str>, origin: &RunOrigin, source: &str) -> crate::config::actors::Actor {
+    actor_json
+        .and_then(|s| serde_json::from_str::<crate::config::actors::Actor>(s).ok())
+        .unwrap_or_else(|| {
+            crate::config::actors::Actor::default_for_origin(
+                &origin.kind,
+                origin.trigger_id.as_deref().or(Some(source)),
+            )
+        })
+}
+
 pub(super) fn row_to_run(row: &Row) -> Result<RunRecord, String> {
     let source = row_str(row, 5)?;
     let status_str = row_str(row, 6)?;
     let input_str = row_str(row, 7)?;
-    let origin = row_opt_str(row, 20)?
-        .and_then(|s| serde_json::from_str::<RunOrigin>(&s).ok())
-        .unwrap_or_else(|| RunOrigin::from_source(&source));
-    let actor = row_opt_str(row, 21)?
-        .and_then(|s| serde_json::from_str::<crate::config::actors::Actor>(&s).ok())
-        .unwrap_or_else(|| {
-            crate::config::actors::Actor::default_for_origin(
-                &origin.kind,
-                origin.trigger_id.as_deref().or(Some(&source)),
-            )
-        });
+    let origin = parse_run_origin(row_opt_str(row, 20)?.as_deref(), &source);
+    let actor = parse_run_actor(row_opt_str(row, 21)?.as_deref(), &origin, &source);
     Ok(RunRecord {
         trace_id: row_str(row, 0)?,
         session_id: row_str(row, 1)?,
@@ -319,27 +327,32 @@ pub(super) fn parse_origin_filter(
     }
 }
 
-pub(super) fn collect_descendant_trace_ids<F>(
-    runs: &[RunRecord],
-    is_seed: F,
+pub(super) fn collect_descendant_trace_ids_with<T, ID, P, S>(
+    items: &[T],
+    trace_id_of: ID,
+    parent_id_of: P,
+    is_seed: S,
 ) -> std::collections::HashSet<String>
 where
-    F: Fn(&RunRecord) -> bool,
+    ID: Fn(&T) -> &str,
+    P: Fn(&T) -> Option<&str>,
+    S: Fn(&T) -> bool,
 {
     let mut children_by_parent: std::collections::HashMap<&str, Vec<&str>> =
         std::collections::HashMap::new();
     let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for run in runs {
-        if let Some(parent) = run.parent_trace_id.as_deref() {
+    for item in items {
+        let tid = trace_id_of(item);
+        if let Some(parent) = parent_id_of(item) {
             children_by_parent
                 .entry(parent)
                 .or_default()
-                .push(run.trace_id.as_str());
+                .push(tid);
         }
-        if is_seed(run) && excluded.insert(run.trace_id.clone()) {
-            queue.push_back(run.trace_id.clone());
+        if is_seed(item) && excluded.insert(tid.to_string()) {
+            queue.push_back(tid.to_string());
         }
     }
 
@@ -353,4 +366,19 @@ where
         }
     }
     excluded
+}
+
+pub(super) fn collect_descendant_trace_ids<F>(
+    runs: &[RunRecord],
+    is_seed: F,
+) -> std::collections::HashSet<String>
+where
+    F: Fn(&RunRecord) -> bool,
+{
+    collect_descendant_trace_ids_with(
+        runs,
+        |r| r.trace_id.as_str(),
+        |r| r.parent_trace_id.as_deref(),
+        is_seed,
+    )
 }

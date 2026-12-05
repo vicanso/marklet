@@ -61,6 +61,7 @@ import {
   upsertTool,
   validateWorkflowDraft,
 } from "../store/appStore";
+import { storeSignals } from "../store/state";
 import type { WorkflowDetail } from "../store/types";
 import { pushToast } from "../ui";
 import {
@@ -84,32 +85,37 @@ function toEditorViewMode(mode: ReturnType<typeof getDefaultEditorMode>): Editor
 }
 
 export function WorkflowsPage() {
-  const topTab = signal<EditorTopTab>("flow");
-  const viewMode = signal<EditorViewMode>(toEditorViewMode(getDefaultEditorMode()));
-  const panelMode = signal<EditorPanelMode>("configure");
-  const debugSubMode = signal<DebugSubMode>("single");
-  const selectedTarget = signal<ConfigureTarget>({ kind: "workflow" });
-  const debugStepInspectActive = signal(false);
+  const topTab = storeSignals.workflowEditorTopTab;
+  const viewMode = (): EditorViewMode =>
+    storeSignals.workflowEditorViewMode() ?? toEditorViewMode(getDefaultEditorMode());
+  const setViewMode = (mode: EditorViewMode) => {
+    storeSignals.workflowEditorViewMode.set(mode);
+  };
+  const panelMode = storeSignals.workflowEditorPanelMode;
+  const debugSubMode = storeSignals.workflowEditorDebugSubMode;
+  const selectedTarget = storeSignals.workflowEditorSelectedTarget;
+  const debugStepInspectActive = signal(
+    untracked(() => panelMode() === "debug" && selectedTarget().kind === "step"),
+  );
 
   const highlightedTestCase = signal<string | null>(null);
   const highlightedEvalCase = signal<string | null>(null);
 
-  const inputMode = signal<"form" | "json">("form");
-  const formFields = signal<Record<string, string>>({});
-  const rawJson = signal("{}");
+  const inputMode = storeSignals.workflowEditorInputMode;
+  const formFields = storeSignals.workflowEditorFormFields;
+  const rawJson = storeSignals.workflowEditorRawJson;
   const saving = signal(false);
   const running = signal(false);
 
   // Track persisted disk Markdown independently so debounced validation never wipes `unsaved` state
-  const savedMarkdown = signal<string>("");
-  let capturedWorkflowKey = "";
-  let hydratedInputKey = "";
+  const savedMarkdown = storeSignals.workflowEditorSavedMarkdown;
   let lastSchemaDefaults: Record<string, string> = {};
   let lastSchemaRawJson = "";
+  let initialSchemaBoot = false;
   let trackedSuiteWorkflowKey = "";
   let knownTestNames = new Set<string>();
   let knownEvalIds = new Set<string>();
-  let wasEditorOpen = false;
+  let wasEditorOpen = untracked(() => isWorkflowEditorOpen());
 
   // Goal-Based New Workflow Chooser state
   const chooserGoal = signal<WorkflowGoalId>("answer");
@@ -145,8 +151,13 @@ export function WorkflowsPage() {
   let validateTimer: ReturnType<typeof setTimeout> | null = null;
   let saveTestTimer: ReturnType<typeof setTimeout> | null = null;
 
+  let lastDefaultEditorMode = untracked(getDefaultEditorMode);
   effect(() => {
-    viewMode.set(toEditorViewMode(getDefaultEditorMode()));
+    const nextDefault = getDefaultEditorMode();
+    if (nextDefault !== lastDefaultEditorMode) {
+      lastDefaultEditorMode = nextDefault;
+      storeSignals.workflowEditorViewMode.set(null);
+    }
   });
 
   // Reset transient tab state when closing editor, and close chooser when opening any editor
@@ -192,17 +203,22 @@ export function WorkflowsPage() {
     const selName = getSelectedWorkflowName();
     const det = getWorkflowDetail();
     if (!open || !selName) {
-      capturedWorkflowKey = "";
+      storeSignals.workflowEditorCapturedKey.set("");
       return;
     }
     const key = `${wsId}:${selName}`;
-    if (det && det.name === selName && capturedWorkflowKey !== key) {
-      capturedWorkflowKey = key;
-      savedMarkdown.set(det.raw_markdown);
-      selectedTarget.set({ kind: "workflow" });
-      debugStepInspectActive.set(false);
-      highlightedTestCase.set(null);
-      highlightedEvalCase.set(null);
+    const prevKey = untracked(() => storeSignals.workflowEditorCapturedKey());
+    if (det && det.name === selName) {
+      if (prevKey !== key) {
+        storeSignals.workflowEditorCapturedKey.set(key);
+        savedMarkdown.set(det.raw_markdown);
+        selectedTarget.set({ kind: "workflow" });
+        debugStepInspectActive.set(false);
+        highlightedTestCase.set(null);
+        highlightedEvalCase.set(null);
+      } else if (!untracked(() => savedMarkdown())) {
+        savedMarkdown.set(det.raw_markdown);
+      }
     }
   });
 
@@ -302,15 +318,18 @@ export function WorkflowsPage() {
     const selName = getSelectedWorkflowName();
     if (!open || !det || !selName || det.name !== selName) {
       if (!open) {
-        hydratedInputKey = "";
+        storeSignals.workflowEditorHydratedInputKey.set("");
         lastSchemaDefaults = {};
         lastSchemaRawJson = "";
+        initialSchemaBoot = false;
       }
       return;
     }
     const key = `${wsId}:${det.name}`;
-    if (hydratedInputKey !== key) {
-      hydratedInputKey = key;
+    const prevHydrated = untracked(() => storeSignals.workflowEditorHydratedInputKey());
+    if (prevHydrated !== key) {
+      storeSignals.workflowEditorHydratedInputKey.set(key);
+      initialSchemaBoot = true;
       const defaults = initSchemaFormValues(det.inputs ?? []);
       lastSchemaDefaults = defaults;
       const defaultRaw = JSON.stringify(
@@ -322,6 +341,16 @@ export function WorkflowsPage() {
       formFields.set(defaults);
       rawJson.set(defaultRaw);
       return;
+    }
+    if (!initialSchemaBoot) {
+      initialSchemaBoot = true;
+      const defaults = initSchemaFormValues(det.inputs ?? []);
+      lastSchemaDefaults = defaults;
+      lastSchemaRawJson = JSON.stringify(
+        buildPayloadFromSchemaValues(det.inputs ?? [], defaults),
+        null,
+        2,
+      );
     }
     syncRunnerInputsFromDetail(det);
   });
@@ -336,12 +365,21 @@ export function WorkflowsPage() {
     setWorkflowDraft(nextText);
     if (validateTimer) clearTimeout(validateTimer);
     validateTimer = setTimeout(() => {
+      validateTimer = null;
       void validateWorkflowDraft(nextText, getSelectedWorkflowName() ?? undefined);
     }, 350);
   };
 
   cleanup(() => {
-    if (validateTimer) clearTimeout(validateTimer);
+    if (validateTimer) {
+      clearTimeout(validateTimer);
+      validateTimer = null;
+      const draft = untracked(getWorkflowDraft);
+      const wfName = untracked(getSelectedWorkflowName) ?? undefined;
+      if (draft) {
+        void validateWorkflowDraft(draft, wfName);
+      }
+    }
     if (saveTestTimer) clearTimeout(saveTestTimer);
   });
 
@@ -687,9 +725,9 @@ export function WorkflowsPage() {
       selectedCustomTemplateId.set(null);
       resetDataQaWizardDefaults();
       setWorkflowChooserOpen(false);
-      capturedWorkflowKey = "";
+      storeSignals.workflowEditorCapturedKey.set("");
       topTab.set("flow");
-      viewMode.set("visual");
+      setViewMode("visual");
       panelMode.set("debug");
       debugSubMode.set("single");
       selectedTarget.set({ kind: "workflow" });
@@ -828,7 +866,7 @@ export function WorkflowsPage() {
         await validateWorkflowDraft(draft, getSelectedWorkflowName() ?? undefined);
       }
     }
-    viewMode.set(mode);
+    setViewMode(mode);
   };
 
   const handleChangePanelMode = (mode: EditorPanelMode) => {

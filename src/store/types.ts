@@ -448,6 +448,7 @@ export interface WorkflowSummary {
   warning_count: number;
   inputs: InferredInputField[];
   schedule?: ScheduleSummary | null;
+  triggers?: TriggerConfig[];
   token_budget_status?: TokenBudgetStatus | null;
   callable_as_tool?: boolean;
 }

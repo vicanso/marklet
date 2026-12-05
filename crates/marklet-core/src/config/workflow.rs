@@ -8,8 +8,9 @@ mod validate_graph;
 mod validate_steps;
 
 pub use inference::{
-    collect_workspace_workflow_names, collect_workspace_workflows, extract_workflow_call_targets,
-    infer_input_fields, infer_input_fields_with_workspace, is_allowed_tool, tool_pattern_matches,
+    collect_workspace_workflow_names, collect_workspace_workflow_names_and_contracts,
+    collect_workspace_workflows, extract_workflow_call_targets, infer_input_fields,
+    infer_input_fields_with_workspace, is_allowed_tool, tool_pattern_matches,
 };
 pub use parser::parse_workflow_markdown;
 pub use types::{

@@ -44,11 +44,12 @@ interface StoredToast {
   tone: ToastTone;
 }
 
-const toastManager = new ToastManager();
+let toastManager = new ToastManager();
 const visibleToasts = signal(toastManager.visible(4));
 const toastsPaused = signal(false);
 let toastCounter = 0;
 let toastPoll: ReturnType<typeof setInterval> | null = null;
+let toastsSuppressed = false;
 
 function syncToasts() {
   visibleToasts.set(toastManager.visible(4));
@@ -69,8 +70,29 @@ function syncToasts() {
   }
 }
 
+export function clearAllToasts() {
+  if (toastPoll) {
+    clearInterval(toastPoll);
+    toastPoll = null;
+  }
+  toastManager.dispose();
+  toastManager = new ToastManager();
+  toastsPaused.set(false);
+  visibleToasts.set([]);
+}
+
+export function setToastSuppressed(suppressed: boolean) {
+  toastsSuppressed = suppressed;
+  if (suppressed) {
+    clearAllToasts();
+  }
+}
+
 export function pushToast(payload: AppToastPayload): string {
   const id = payload.id ?? `toast_${++toastCounter}`;
+  if (toastsSuppressed) {
+    return id;
+  }
   const stored: StoredToast = {
     id,
     title: payload.title,

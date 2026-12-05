@@ -44,6 +44,11 @@ import type {
 export type SettingsTab = "general" | "workspaces" | "models" | "secrets" | "engine" | "gallery";
 export type WorkflowDirectoryFilter = "all" | "autorun";
 export type ToolsTab = "connections" | "tools" | "services";
+export type WorkflowEditorSelectionTarget =
+  | { kind: "workflow" }
+  | { kind: "start" }
+  | { kind: "output" }
+  | { kind: "step"; stepId: string };
 
 export const storeSignals = {
   section: signal<AppSection>("overview"),
@@ -135,11 +140,23 @@ export const storeSignals = {
   newRunModalOpen: signal(false),
   commandPaletteOpen: signal(false),
   windowVisible: signal(true),
+  hiddenRunningCount: signal(0),
   sidebarOpen: signal(true),
   runDetailOpen: signal(false),
   workflowEditorOpen: signal(false),
   workflowChooserOpen: signal(false),
   settingsTab: signal<SettingsTab>("general"),
+  workflowEditorTopTab: signal<"flow" | "tests" | "evals">("flow"),
+  workflowEditorViewMode: signal<"visual" | "editor" | null>(null),
+  workflowEditorPanelMode: signal<"configure" | "debug">("configure"),
+  workflowEditorDebugSubMode: signal<"single" | "chat">("single"),
+  workflowEditorSelectedTarget: signal<WorkflowEditorSelectionTarget>({ kind: "workflow" }),
+  workflowEditorCapturedKey: signal(""),
+  workflowEditorSavedMarkdown: signal(""),
+  workflowEditorHydratedInputKey: signal(""),
+  workflowEditorInputMode: signal<"form" | "json">("form"),
+  workflowEditorFormFields: signal<Record<string, string>>({}),
+  workflowEditorRawJson: signal("{}"),
 };
 
 let workflowDraftRevision = 0;
@@ -253,6 +270,7 @@ export const isStatsLoading = () => storeSignals.statsLoading();
 export const isNewRunModalOpen = () => storeSignals.newRunModalOpen();
 export const isCommandPaletteOpen = () => storeSignals.commandPaletteOpen();
 export const isWindowVisible = () => storeSignals.windowVisible();
+export const getHiddenRunningCount = () => storeSignals.hiddenRunningCount();
 export const isSidebarOpen = () => storeSignals.sidebarOpen();
 export const isRunDetailOpen = () => storeSignals.runDetailOpen();
 export const isWorkflowEditorOpen = () => storeSignals.workflowEditorOpen();
@@ -275,6 +293,14 @@ export function closeRunDetail() {
 export function closeWorkflowEditor() {
   storeSignals.workflowEditorOpen.set(false);
   storeSignals.workflowChooserOpen.set(false);
+  storeSignals.workflowEditorTopTab.set("flow");
+  storeSignals.workflowEditorViewMode.set(null);
+  storeSignals.workflowEditorPanelMode.set("configure");
+  storeSignals.workflowEditorDebugSubMode.set("single");
+  storeSignals.workflowEditorSelectedTarget.set({ kind: "workflow" });
+  storeSignals.workflowPaneTab.set("run");
+  storeSignals.workflowEditorCapturedKey.set("");
+  storeSignals.workflowEditorHydratedInputKey.set("");
 }
 
 export function setWorkflowChooserOpen(next: boolean) {

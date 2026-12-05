@@ -58,6 +58,8 @@ export function NewRunDialog() {
     if (current && current !== chosenWorkflow()) {
       chosenWorkflow.set(current);
       void openWorkflow(current);
+    } else if (current && getWorkflowDetail()?.name !== current) {
+      void openWorkflow(current);
     }
   });
 

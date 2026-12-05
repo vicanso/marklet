@@ -18,7 +18,7 @@ use marklet_core::config::tools::{
     load_tools_file, validate_tools_diagnostics_with_connections, ToolType, TsRuntime,
 };
 use marklet_core::config::workflow::{
-    collect_workspace_workflow_names, collect_workspace_workflows, parse_workflow_markdown,
+    collect_workspace_workflow_names_and_contracts, parse_workflow_markdown,
     validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
 };
 use marklet_core::config::workspace::{load_workspace_config_file, validate_workspace_config};
@@ -270,8 +270,7 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
     }
 
     let wf_dir = ws_dir.join("workflows");
-    let avail_wfs = collect_workspace_workflow_names(&wf_dir);
-    let wf_contracts = collect_workspace_workflows(&wf_dir);
+    let (avail_wfs, wf_contracts) = collect_workspace_workflow_names_and_contracts(&wf_dir);
     let entries = std::fs::read_dir(&wf_dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
         if entry.path().extension().and_then(|x| x.to_str()) != Some("md") {

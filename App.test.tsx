@@ -85,6 +85,16 @@ import {
   parsedToEditableDoc,
   serializeWorkflowMarkdown,
 } from "./src/lib/workflowSerializer";
+import {
+  consumeBackgroundDirtyFlags,
+  getHiddenRunningCount,
+  getSessions,
+  handleIncomingEvent,
+  hideMainWindowToTray,
+  isWindowVisible,
+  revealMainWindow,
+} from "./src/store/appStore";
+import { storeSignals } from "./src/store/state";
 import type {
   EvalRunSummary,
   EvalSuiteSummary,
@@ -92,6 +102,7 @@ import type {
   ModelConfig,
   ParsedWorkflow,
   RunDetail,
+  RunRecord,
   StepExecutionRecord,
   ToolCallTrace,
   UnifiedToolInfo,
@@ -5767,6 +5778,175 @@ test("System Tray menu descriptor covers engine health, Needs attention, Quick R
     expect(brokenRun.calls).toEqual(["engine"]);
   } finally {
     setLangPref(prevLang);
+  }
+});
+
+test(
+  "clears all views on close-to-tray and restores workflow draft and run detail on reopen",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+    await app.press("id:workflow-item-after_sale_qa");
+
+    // Select a specific step, insert an unsaved LLM step, and switch to Source editor
+    await app.waitFor("id:wf-step-node-fetch_data", { timeout: 10_000 });
+    await app.press("id:wf-insert-at-1");
+    await app.waitFor("id:wf-insert-pick-llm", { timeout: 5_000 });
+    await app.press("id:wf-insert-pick-llm");
+    await app.waitUntil(
+      () => {
+        const sid = app.value("id:wf-step-id-input");
+        return Boolean(sid && sid.startsWith("llm_"));
+      },
+      { timeout: 10_000 },
+    );
+    const insertedStepId = app.value("id:wf-step-id-input")!;
+
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    await app.waitUntil(
+      () => (app.value("id:wf-markdown-editor") ?? "").includes(insertedStepId),
+      { timeout: 5_000 },
+    );
+
+    // Closing the main window hides to tray and unmounts all workbench views
+    await app.window("main").pressClose();
+    expect(app.quit()).toBe(false);
+    expect(app.windowIds()).toEqual([]);
+    expect(app.window("main").state()).toBeNull();
+    expect(app.shows("id:nav-workflows")).toBe(false);
+    expect(app.shows("id:wf-markdown-editor")).toBe(false);
+    expect(app.texts()).toEqual([]);
+
+    // Reopening from Dock / Tray remounts and restores editor mode, draft, and selected step
+    await app.reopen();
+    expect(app.windowIds()).toEqual(["main"]);
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    expect(app.value("id:wf-markdown-editor") ?? "").toContain(insertedStepId);
+    expect(app.texts().some((t) => t.includes("after_sale_qa"))).toBe(true);
+    expect(app.texts().some((t) => t === "unsaved" || t === "未保存")).toBe(true);
+
+    await app.press("id:wf-view-visual");
+    await app.waitFor(`id:wf-step-node-${insertedStepId}`, { timeout: 10_000 });
+    await app.waitUntil(() => app.value("id:wf-step-id-input") === insertedStepId, {
+      timeout: 5_000,
+    });
+
+    // Navigate to Sessions and launch starter demo, then verify Run Detail restores across close/reopen
+    await app.press("id:nav-sessions");
+    await app.waitFor("id:onboarding-demo-btn", { timeout: 10_000 });
+    await app.press("id:onboarding-demo-btn");
+    await app.waitFor("id:approve-btn", { timeout: 20_000 });
+    expect(app.shows("id:run-execution-flow")).toBe(true);
+
+    await app.window("main").pressClose();
+    expect(app.quit()).toBe(false);
+    expect(app.windowIds()).toEqual([]);
+    expect(app.shows("id:approve-btn")).toBe(false);
+    expect(app.texts()).toEqual([]);
+
+    await app.reopen();
+    expect(app.windowIds()).toEqual(["main"]);
+    await app.waitFor("id:approve-btn", { timeout: 10_000 });
+    expect(app.shows("id:run-execution-flow")).toBe(true);
+
+    await app.press("id:approve-btn");
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("售后退款已受理")),
+      { timeout: 20_000 },
+    );
+  },
+  60_000,
+);
+
+test("suppresses background UI refreshes and toasts while hidden to tray", () => {
+  const prevVisible = isWindowVisible();
+  const prevSessions = storeSignals.sessions();
+  const prevLiveRuns = storeSignals.liveRunRecords();
+  consumeBackgroundDirtyFlags();
+
+  try {
+    storeSignals.sessions.set([]);
+    storeSignals.liveRunRecords.set({});
+
+    hideMainWindowToTray();
+    expect(isWindowVisible()).toBe(false);
+
+    const patrolRunStart: RunRecord = {
+      trace_id: "trc_patrol_1",
+      session_id: "sess_patrol_1",
+      workspace_id: "starter",
+      workspace_name: "Starter",
+      workflow_name: "wecom_patrol",
+      source: "schedule",
+      origin: { kind: "schedule", trigger_id: "every:10s" },
+      status: "running",
+      input_json: {},
+      total_tokens: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      latency_ms: 0,
+      started_at: "2026-12-05T09:00:00Z",
+    };
+    const patrolRunDone: RunRecord = {
+      ...patrolRunStart,
+      status: "completed",
+      latency_ms: 2,
+      finished_at: "2026-12-05T09:00:00Z",
+    };
+
+    handleIncomingEvent({ event: "run_started", data: { run: patrolRunStart } });
+    handleIncomingEvent({ event: "run_finished", data: { run: patrolRunDone } });
+
+    expect(getHiddenRunningCount()).toBe(0);
+    // 0-token scheduled patrol must not churn sessions while hidden
+    expect(getSessions()).toEqual([]);
+
+    const dirtyAfterPatrol = consumeBackgroundDirtyFlags();
+    expect(dirtyAfterPatrol.sessions).toBe(true);
+    expect(dirtyAfterPatrol.health).toBe(true);
+    expect(dirtyAfterPatrol.stats).toBe(true);
+    expect(dirtyAfterPatrol.schedules).toBe(true);
+
+    // Non-empty manual run updates sessions in-memory for Tray Recent Runs
+    const manualRun: RunRecord = {
+      trace_id: "trc_manual_tray_1",
+      session_id: "sess_manual_tray_1",
+      workspace_id: "starter",
+      workspace_name: "Starter",
+      workflow_name: "after_sale_qa",
+      source: "http",
+      origin: { kind: "api" },
+      status: "completed",
+      input_json: { question: "status" },
+      final_output: "Checked OK",
+      total_tokens: { prompt_tokens: 80, completion_tokens: 40, total_tokens: 120 },
+      latency_ms: 850,
+      started_at: "2026-12-05T09:01:00Z",
+      finished_at: "2026-12-05T09:01:01Z",
+    };
+
+    handleIncomingEvent({ event: "run_started", data: { run: { ...manualRun, status: "running", total_tokens: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } } } });
+    handleIncomingEvent({ event: "run_finished", data: { run: manualRun } });
+
+    const sessionsNow = getSessions();
+    expect(sessionsNow.length).toBe(1);
+    expect(sessionsNow[0].latest_trace_id).toBe("trc_manual_tray_1");
+    expect(sessionsNow[0].output_preview).toBe("Checked OK");
+  } finally {
+    consumeBackgroundDirtyFlags();
+    storeSignals.sessions.set(prevSessions);
+    storeSignals.liveRunRecords.set(prevLiveRuns);
+    if (prevVisible) {
+      revealMainWindow();
+    } else {
+      storeSignals.windowVisible.set(false);
+    }
   }
 });
 

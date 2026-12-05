@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -236,7 +237,8 @@ fn scan_json_placeholders(
 impl ToolConfig {
     /// Scan `{{name}}` / `{{name?}}` placeholders for `bash` (`args`) and `http` (`url`, `headers`, `body`).
     pub fn scan_placeholders(&self) -> Vec<(String, bool)> {
-        let re = Regex::new(r"\{\{\s*([A-Za-z0-9_.-]+)(\?)?\s*\}\}").expect("regex");
+        static RE: OnceLock<Regex> = OnceLock::new();
+        let re = RE.get_or_init(|| Regex::new(r"\{\{\s*([A-Za-z0-9_.-]+)(\?)?\s*\}\}").expect("regex"));
         let mut order = Vec::new();
         let mut required_map = HashMap::new();
         match self.tool_type {

@@ -9,16 +9,73 @@ use crate::engine::events::{
 use crate::llm::TokenUsage;
 
 use super::rows::{
-    collect_descendant_trace_ids, preview_input, query_all, query_optional, row_i64, row_opt_str,
-    row_str, row_to_approval, row_to_run, row_to_step, APPROVAL_SELECT_COLS, RUN_SELECT_COLS,
-    STEP_SELECT_COLS,
+    collect_descendant_trace_ids, collect_descendant_trace_ids_with, parse_run_origin,
+    preview_input, query_all, query_optional, row_i64, row_opt_str, row_str, row_to_approval,
+    row_to_run, APPROVAL_SELECT_COLS, RUN_SELECT_COLS,
 };
 use super::runs_and_steps::RunListFilter;
-use super::sqlite_shim::{params, Value};
+use super::sqlite_shim::{params, Connection, Value};
 use super::{
     ActiveRunSummary, DailyStatsPoint, RawModelStats, RawStatsAggregate, TursoStore,
     WorkflowUsageStats,
 };
+
+fn is_eval_origin_or_source(origin_json: Option<&str>, source: &str) -> bool {
+    if source.eq_ignore_ascii_case("eval") {
+        return true;
+    }
+    parse_run_origin(origin_json, source).is_eval()
+}
+
+fn is_isolated_origin_or_source(origin_json: Option<&str>, source: &str) -> bool {
+    if source.eq_ignore_ascii_case("eval") || source.eq_ignore_ascii_case("debug") {
+        return true;
+    }
+    parse_run_origin(origin_json, source).is_isolated()
+}
+
+async fn any_ancestor_matches(
+    conn: &Connection,
+    start_parent_id: Option<String>,
+    pred: fn(Option<&str>, &str) -> bool,
+) -> Result<bool, String> {
+    let mut visited = std::collections::HashSet::new();
+    let mut cur = start_parent_id;
+    while let Some(pid) = cur {
+        if !visited.insert(pid.clone()) {
+            break;
+        }
+        let parent_row = query_optional(
+            conn,
+            "SELECT parent_trace_id, origin_json, source FROM runs WHERE trace_id = ?1",
+            params![pid.as_str()],
+            |row| Ok((row_opt_str(row, 0)?, row_opt_str(row, 1)?, row_str(row, 2)?)),
+        )
+        .await?;
+        let Some((next_parent, origin_json, source)) = parent_row else {
+            break;
+        };
+        if pred(origin_json.as_deref(), &source) {
+            return Ok(true);
+        }
+        cur = next_parent;
+    }
+    Ok(false)
+}
+
+struct LightStatsRunRow {
+    trace_id: String,
+    workspace_id: String,
+    workspace_name: String,
+    workflow_name: String,
+    source: String,
+    parent_trace_id: Option<String>,
+    status: RunStatus,
+    tokens: TokenUsage,
+    latency_ms: u64,
+    started_at: String,
+    origin: RunOrigin,
+}
 
 impl TursoStore {
     pub async fn insert_approval(&self, apr: &ApprovalRequestRecord) -> Result<(), String> {
@@ -353,13 +410,52 @@ impl TursoStore {
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&Utc));
 
-        let run_sql = format!("SELECT {RUN_SELECT_COLS} FROM runs ORDER BY started_at DESC");
-        let runs = query_all(&conn, &run_sql, (), row_to_run).await?;
-        let excluded_ids = collect_descendant_trace_ids(&runs, |r| {
-            r.origin.is_isolated()
-                || r.source.eq_ignore_ascii_case("eval")
-                || r.source.eq_ignore_ascii_case("debug")
-        });
+        let runs = query_all(
+            &conn,
+            "SELECT trace_id, workspace_id, workspace_name, workflow_name, source, parent_trace_id,
+                    status, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
+                    reasoning_tokens, usage_estimated, latency_ms, started_at, origin_json
+             FROM runs
+             ORDER BY started_at DESC",
+            (),
+            |row| {
+                let source = row_str(row, 4)?;
+                let status_str = row_str(row, 6)?;
+                let origin_json = row_opt_str(row, 15)?;
+                let origin = parse_run_origin(origin_json.as_deref(), &source);
+                Ok(LightStatsRunRow {
+                    trace_id: row_str(row, 0)?,
+                    workspace_id: row_str(row, 1)?,
+                    workspace_name: row_str(row, 2)?,
+                    workflow_name: row_str(row, 3)?,
+                    source,
+                    parent_trace_id: row_opt_str(row, 5)?,
+                    status: RunStatus::from_str(&status_str),
+                    tokens: TokenUsage {
+                        prompt_tokens: row_i64(row, 7)? as u64,
+                        completion_tokens: row_i64(row, 8)? as u64,
+                        total_tokens: row_i64(row, 9)? as u64,
+                        cached_prompt_tokens: row_i64(row, 10)? as u64,
+                        reasoning_tokens: row_i64(row, 11)? as u64,
+                        estimated: row_i64(row, 12)? != 0,
+                    },
+                    latency_ms: row_i64(row, 13)? as u64,
+                    started_at: row_str(row, 14)?,
+                    origin,
+                })
+            },
+        )
+        .await?;
+        let excluded_ids = collect_descendant_trace_ids_with(
+            &runs,
+            |r| r.trace_id.as_str(),
+            |r| r.parent_trace_id.as_deref(),
+            |r| {
+                r.origin.is_isolated()
+                    || r.source.eq_ignore_ascii_case("eval")
+                    || r.source.eq_ignore_ascii_case("debug")
+            },
+        );
 
         let mut agg = RawStatsAggregate::default();
         let mut latency_sum: u64 = 0;
@@ -400,7 +496,7 @@ impl TursoStore {
                     agg.waiting_approval_runs += 1
                 }
             }
-            agg.tokens.add(&run.total_tokens);
+            agg.tokens.add(&run.tokens);
             if run.latency_ms > 0 {
                 latency_sum += run.latency_ms;
                 latency_count += 1;
@@ -420,7 +516,7 @@ impl TursoStore {
             } else if matches!(run.status, RunStatus::Failed | RunStatus::Rejected) {
                 day.failed += 1;
             }
-            day.total_tokens += run.total_tokens.total_tokens;
+            day.total_tokens += run.tokens.total_tokens;
 
             let wf_key = (
                 run.workspace_id.clone(),
@@ -449,7 +545,7 @@ impl TursoStore {
             } else if matches!(run.status, RunStatus::Failed | RunStatus::Rejected) {
                 entry.0.failed += 1;
             }
-            entry.0.total_tokens.add(&run.total_tokens);
+            entry.0.total_tokens.add(&run.tokens);
             if run.latency_ms > 0 {
                 entry.1 += run.latency_ms;
                 entry.2 += 1;
@@ -479,16 +575,43 @@ impl TursoStore {
         agg.by_workflow = wf_list;
 
         if !matched_traces.is_empty() {
-            let step_sql = format!(
-                "SELECT {STEP_SELECT_COLS} FROM run_steps WHERE model IS NOT NULL AND TRIM(model) != ''"
-            );
-            let step_rows = query_all(&conn, &step_sql, (), row_to_step).await?;
+            let mut sql = "SELECT s.trace_id, s.model, s.prompt_tokens, s.completion_tokens, s.total_tokens, s.cached_prompt_tokens, s.reasoning_tokens, s.usage_estimated FROM run_steps s JOIN runs r ON r.trace_id = s.trace_id WHERE s.model IS NOT NULL AND TRIM(s.model) != ''".to_string();
+            let mut sql_params: Vec<Value> = Vec::new();
+            let floor_date = since_dt.map(|min_dt| {
+                (min_dt - chrono::Duration::hours(30))
+                    .format("%Y-%m-%d")
+                    .to_string()
+            });
+            if let Some(ref floor) = floor_date {
+                sql_params.push(Value::from(floor.as_str()));
+                sql.push_str(&format!(" AND r.started_at >= ?{}", sql_params.len()));
+            }
+            if let Some(ws) = workspace_id.filter(|w| !w.is_empty() && *w != "all") {
+                sql_params.push(Value::from(ws));
+                sql.push_str(&format!(" AND r.workspace_id = ?{}", sql_params.len()));
+            }
+            let step_rows = query_all(&conn, &sql, sql_params, |row| {
+                Ok((
+                    row_str(row, 0)?,
+                    row_opt_str(row, 1)?,
+                    TokenUsage {
+                        prompt_tokens: row_i64(row, 2)? as u64,
+                        completion_tokens: row_i64(row, 3)? as u64,
+                        total_tokens: row_i64(row, 4)? as u64,
+                        cached_prompt_tokens: row_i64(row, 5)? as u64,
+                        reasoning_tokens: row_i64(row, 6)? as u64,
+                        estimated: row_i64(row, 7)? != 0,
+                    },
+                ))
+            })
+            .await?;
+            drop(conn);
             let mut model_map: BTreeMap<String, RawModelStats> = BTreeMap::new();
-            for step in step_rows {
-                if !matched_traces.contains_key(&step.trace_id) {
+            for (trace_id, model, token_usage) in step_rows {
+                if !matched_traces.contains_key(&trace_id) {
                     continue;
                 }
-                let Some(model_name) = step.model.filter(|m| !m.trim().is_empty()) else {
+                let Some(model_name) = model.filter(|m| !m.trim().is_empty()) else {
                     continue;
                 };
                 let entry = model_map.entry(model_name.clone()).or_insert_with(|| RawModelStats {
@@ -497,7 +620,7 @@ impl TursoStore {
                     tokens: TokenUsage::default(),
                 });
                 entry.calls += 1;
-                entry.tokens.add(&step.token_usage);
+                entry.tokens.add(&token_usage);
             }
             let mut model_list: Vec<RawModelStats> = model_map.into_values().collect();
             model_list.sort_by(|a, b| {
@@ -538,19 +661,39 @@ impl TursoStore {
         workflow_name: &str,
     ) -> Result<Option<(String, String, RunStatus)>, String> {
         let conn = self.conn.lock().await;
-        let sql = format!(
-            "SELECT {RUN_SELECT_COLS} FROM runs WHERE workspace_id = ?1 ORDER BY started_at DESC"
-        );
-        let ws_runs = query_all(&conn, &sql, params![workspace_id], row_to_run).await?;
-        let excluded_ids = collect_descendant_trace_ids(&ws_runs, |r| {
-            r.origin.is_isolated()
-                || r.source.eq_ignore_ascii_case("eval")
-                || r.source.eq_ignore_ascii_case("debug")
-        });
-        Ok(ws_runs
-            .into_iter()
-            .find(|r| r.workflow_name == workflow_name && !excluded_ids.contains(&r.trace_id))
-            .map(|r| (r.trace_id, r.started_at, r.status)))
+        let candidates = query_all(
+            &conn,
+            "SELECT trace_id, started_at, status, parent_trace_id, origin_json, source
+             FROM runs
+             WHERE workspace_id = ?1 AND workflow_name = ?2
+             ORDER BY started_at DESC",
+            params![workspace_id, workflow_name],
+            |row| {
+                Ok((
+                    row_str(row, 0)?,
+                    row_str(row, 1)?,
+                    row_str(row, 2)?,
+                    row_opt_str(row, 3)?,
+                    row_opt_str(row, 4)?,
+                    row_str(row, 5)?,
+                ))
+            },
+        )
+        .await?;
+        for (trace_id, started_at, status_str, parent_trace_id, origin_json, source) in candidates {
+            if is_isolated_origin_or_source(origin_json.as_deref(), &source) {
+                continue;
+            }
+            if any_ancestor_matches(&conn, parent_trace_id, is_isolated_origin_or_source).await? {
+                continue;
+            }
+            return Ok(Some((
+                trace_id,
+                started_at,
+                RunStatus::from_str(&status_str),
+            )));
+        }
+        Ok(None)
     }
 
     /// Returns `true` if a workflow checkpoint key has already been committed for this workspace + workflow.
@@ -620,33 +763,31 @@ impl TursoStore {
         let since_dt = DateTime::parse_from_rfc3339(since_rfc3339)
             .map(|dt| dt.with_timezone(&Utc))
             .map_err(|e| format!("invalid timestamp `{since_rfc3339}`: {e}"))?;
+        let sql_date_floor = (since_dt - chrono::Duration::hours(30))
+            .format("%Y-%m-%d")
+            .to_string();
 
         let conn = self.conn.lock().await;
-        let ws_runs = query_all(
-            &conn,
-            &format!("SELECT {RUN_SELECT_COLS} FROM runs WHERE workspace_id = ?1"),
-            params![workspace_id],
-            row_to_run,
-        )
-        .await?;
-        let eval_tree_ids = collect_descendant_trace_ids(&ws_runs, |r| {
-            r.origin.is_eval() || r.source.eq_ignore_ascii_case("eval")
-        });
-
         let rows = query_all(
             &conn,
-            "SELECT r.trace_id, MAX(r.total_tokens, COALESCE((SELECT SUM(s.total_tokens) FROM run_steps s WHERE s.trace_id = r.trace_id), 0)) AS effective_tokens, r.started_at, r.origin_json, r.source
+            "SELECT r.trace_id,
+                    MAX(r.total_tokens, COALESCE((SELECT SUM(s.total_tokens) FROM run_steps s WHERE s.trace_id = r.trace_id), 0)) AS effective_tokens,
+                    r.started_at,
+                    r.parent_trace_id,
+                    r.origin_json,
+                    r.source
              FROM runs r
-             WHERE r.workspace_id = ?1 AND r.workflow_name = ?2
+             WHERE r.workspace_id = ?1 AND r.workflow_name = ?2 AND r.started_at >= ?3
              ORDER BY r.started_at DESC",
-            params![workspace_id, workflow_name],
+            params![workspace_id, workflow_name, sql_date_floor.as_str()],
             |row| {
                 Ok((
                     row_str(row, 0)?,
                     row_i64(row, 1)?,
                     row_str(row, 2)?,
                     row_opt_str(row, 3)?,
-                    row_str(row, 4)?,
+                    row_opt_str(row, 4)?,
+                    row_str(row, 5)?,
                 ))
             },
         )
@@ -654,33 +795,31 @@ impl TursoStore {
 
         let mut total = 0u64;
         let mut oldest_dt: Option<DateTime<Utc>> = None;
-        for (trace_id, effective_tokens, started_at, origin_json, source) in rows {
+        for (trace_id, effective_tokens, started_at, parent_trace_id, origin_json, source) in rows {
             if exclude_trace_id == Some(trace_id.as_str()) {
                 continue;
             }
-            if eval_tree_ids.contains(&trace_id) {
-                continue;
-            }
-            let origin = origin_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<RunOrigin>(s).ok())
-                .unwrap_or_else(|| RunOrigin::from_source(&source));
-            if origin.is_eval() || source.eq_ignore_ascii_case("eval") {
-                continue;
-            }
-            if let Ok(started_dt) =
+            let Ok(started_dt) =
                 DateTime::parse_from_rfc3339(&started_at).map(|d| d.with_timezone(&Utc))
-            {
-                if started_dt >= since_dt {
-                    let tokens = effective_tokens.max(0) as u64;
-                    total = total.saturating_add(tokens);
-                    if tokens > 0 {
-                        match oldest_dt {
-                            None => oldest_dt = Some(started_dt),
-                            Some(cur) if started_dt < cur => oldest_dt = Some(started_dt),
-                            _ => {}
-                        }
-                    }
+            else {
+                continue;
+            };
+            if started_dt < since_dt {
+                continue;
+            }
+            if is_eval_origin_or_source(origin_json.as_deref(), &source) {
+                continue;
+            }
+            if any_ancestor_matches(&conn, parent_trace_id, is_eval_origin_or_source).await? {
+                continue;
+            }
+            let tokens = effective_tokens.max(0) as u64;
+            total = total.saturating_add(tokens);
+            if tokens > 0 {
+                match oldest_dt {
+                    None => oldest_dt = Some(started_dt),
+                    Some(cur) if started_dt < cur => oldest_dt = Some(started_dt),
+                    _ => {}
                 }
             }
         }
@@ -689,12 +828,13 @@ impl TursoStore {
             &conn,
             "SELECT total_tokens, started_at
              FROM test_token_usage
-             WHERE workspace_id = ?1 AND workflow_name = ?2
+             WHERE workspace_id = ?1 AND workflow_name = ?2 AND started_at >= ?3
              ORDER BY started_at DESC",
-            params![workspace_id, workflow_name],
+            params![workspace_id, workflow_name, sql_date_floor.as_str()],
             |row| Ok((row_i64(row, 0)?, row_str(row, 1)?)),
         )
         .await?;
+        drop(conn);
 
         for (tokens_i64, started_at) in test_rows {
             if let Ok(started_dt) =

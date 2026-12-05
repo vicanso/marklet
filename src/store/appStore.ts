@@ -3,7 +3,6 @@ import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { MarkletNative } from "marklet-native";
 import { initPreferences, L, setI18nStorageNamespace } from "../lib/i18n";
 import {
-  getDefaultHomeTab,
   hydratePreferencesFromFile,
   initUserPreferences,
   type PreferencesFilePayload,
@@ -11,7 +10,7 @@ import {
   setPreferencesResetListener,
   setPrefsStorageNamespace,
 } from "../lib/preferences";
-import { pushToast } from "../ui";
+import { pushToast, setToastSuppressed } from "../ui";
 import {
   fetchMarkletEnvDts,
   refreshActors,
@@ -30,9 +29,14 @@ import {
 } from "./evalsAndFeedbackSlice";
 import { refreshModels, refreshTools } from "./registrySlice";
 import {
+  consumeBackgroundDirtyFlags,
   handleIncomingEvent,
+  pruneStreamingOutputs,
+  refreshApprovals,
   refreshHumanInputs,
   refreshSessions,
+  refreshWorkflowLiveDetail,
+  resetHiddenRunTracking,
   selectTrace,
 } from "./runsAndEventsSlice";
 import {
@@ -45,7 +49,6 @@ import {
 import {
   apiJson,
   getActiveWorkspaceId,
-  getMcpServers,
   getPendingAttentionCount,
   type SettingsTab,
   storeSignals,
@@ -69,6 +72,7 @@ export {
   type SettingsTab,
   type ToolsTab,
   type WorkflowDirectoryFilter,
+  type WorkflowEditorSelectionTarget,
   activeSection,
   closeRunDetail,
   closeWorkflowEditor,
@@ -87,6 +91,7 @@ export {
   getDefaultModel,
   getEvalRunsForWorkflow,
   getFeedbackForRun,
+  getHiddenRunningCount,
   getKnowledgeGaps,
   getKnowledgeIndexStatuses,
   getKnowledgeIndexStatusFor,
@@ -199,8 +204,11 @@ export {
   upsertKnowledgeDocument,
 } from "./connectionsSlice";
 export {
+  type BackgroundDirtyFlags,
   cancelRun,
+  consumeBackgroundDirtyFlags,
   decideApproval,
+  handleIncomingEvent,
   refreshApprovals,
   refreshHumanInputs,
   refreshSessions,
@@ -275,6 +283,82 @@ export {
 } from "./schedulesAndSystemSlice";
 
 let stopEventListener: (() => void) | null = null;
+let stopNotificationPressListener: (() => void) | null = null;
+let bootstrapInFlight: Promise<void> | null = null;
+let bootstrapSeq = 0;
+
+export function hideMainWindowToTray() {
+  setToastSuppressed(true);
+  try {
+    MarkletNative.setUiVisible?.(false);
+  } catch {
+    // ignore on older/mocked native module
+  }
+  storeSignals.commandPaletteOpen.set(false);
+  storeSignals.newRunModalOpen.set(false);
+  pruneStreamingOutputs();
+  if (storeSignals.windowVisible()) {
+    storeSignals.windowVisible.set(false);
+  }
+}
+
+export async function syncAfterWindowReopen(): Promise<void> {
+  const dirty = consumeBackgroundDirtyFlags();
+  if (!storeSignals.booted()) return;
+  const wsId = getActiveWorkspaceId();
+  const tasks: Promise<unknown>[] = [];
+  if (dirty.workspaceAll) {
+    tasks.push(loadWorkspaceResources(wsId), refreshSessions(), refreshHealth(), refreshStats());
+  } else {
+    if (dirty.sessions) tasks.push(refreshSessions());
+    if (dirty.health) tasks.push(refreshHealth());
+    if (dirty.stats) tasks.push(refreshStats());
+    if (dirty.schedules) tasks.push(refreshSchedules(wsId));
+    if (dirty.workflows) tasks.push(refreshWorkflows(wsId));
+    if (dirty.tools) tasks.push(refreshTools(wsId));
+    if (dirty.knowledgeGaps) tasks.push(refreshKnowledgeGaps(wsId));
+    if (dirty.services) tasks.push(refreshServices(wsId));
+    if (dirty.approvals) tasks.push(refreshApprovals());
+    if (dirty.humanInputs) tasks.push(refreshHumanInputs());
+  }
+  const tid = storeSignals.selectedTraceId();
+  if (tid && (dirty.watchedTrace || (storeSignals.runDetailOpen() && dirty.sessions))) {
+    tasks.push(selectTrace(tid));
+  }
+  const liveTid = storeSignals.workflowLiveTraceId();
+  if (liveTid && liveTid !== tid && dirty.watchedTrace) {
+    tasks.push(refreshWorkflowLiveDetail(liveTid));
+  }
+  if (storeSignals.workflowEditorOpen() && (dirty.workflows || dirty.tools || dirty.workspaceAll)) {
+    tasks.push(refreshActiveWorkflowDiagnostics(wsId));
+  }
+  if (tasks.length > 0) {
+    await Promise.allSettled(tasks);
+  }
+}
+
+export function revealMainWindow() {
+  const wasHidden = !storeSignals.windowVisible();
+  setToastSuppressed(false);
+  try {
+    MarkletNative.setUiVisible?.(true);
+  } catch {
+    // ignore on older/mocked native module
+  }
+  resetHiddenRunTracking();
+  if (wasHidden) {
+    storeSignals.windowVisible.set(true);
+  }
+  if (desktopAvailable) {
+    Window.get("main")?.focus();
+    queueMicrotask(() => {
+      Window.get("main")?.focus();
+    });
+  }
+  if (wasHidden && storeSignals.booted()) {
+    void syncAfterWindowReopen();
+  }
+}
 
 export function setSettingsTab(tab: SettingsTab) {
   storeSignals.settingsTab.set(tab);
@@ -332,20 +416,6 @@ async function loadWorkspaceResources(workspaceId: string) {
   ]);
 }
 
-async function pollWhileMcpConnecting(workspaceId: string) {
-  for (let i = 0; i < 40; i += 1) {
-    if (getActiveWorkspaceId() !== workspaceId) return;
-    if (!getMcpServers().some((s) => s.state === "connecting")) return;
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    if (getActiveWorkspaceId() !== workspaceId) return;
-    await Promise.allSettled([
-      refreshTools(workspaceId),
-      refreshWorkflows(workspaceId),
-      refreshActiveWorkflowDiagnostics(workspaceId),
-    ]);
-  }
-}
-
 export async function selectWorkspace(workspaceId: string) {
   storeSignals.activeWorkspaceId.set(workspaceId);
   savePersistedWorkspaceId(workspaceId);
@@ -373,110 +443,143 @@ setPreferencesResetListener(() => {
   void refreshSchedules();
 });
 
-export async function bootstrapApp() {
-  try {
-    storeSignals.bootError.set(null);
-    const storageNs = MarkletNative.storageNamespace();
-    setI18nStorageNamespace(storageNs);
-    setPrefsStorageNamespace(storageNs);
-    await initPreferences();
-    await initUserPreferences();
-    storeSignals.section.set(getDefaultHomeTab());
-    const raw = await MarkletNative.bootstrap();
-    const info = JSON.parse(raw) as {
-      daemonUrl: string;
-      markletHome?: string;
-      mode: "in_process" | "external";
-      health: DaemonHealth;
-      workspaces: WorkspaceRecord[];
-      pendingApprovals: ApprovalRequestRecord[];
-      preferences?: Partial<PreferencesFilePayload>;
-      preferencesExists?: boolean;
-      preferencesPath?: string;
-    };
-    storeSignals.daemonUrl.set(info.daemonUrl);
-    storeSignals.daemonMode.set(info.mode);
-    storeSignals.daemonHealth.set(info.health);
-    storeSignals.workspaces.set(info.workspaces);
-    storeSignals.pendingApprovals.set(info.pendingApprovals ?? []);
-    updateDockBadge(getPendingAttentionCount());
-    void refreshHumanInputs().catch(() => {});
+export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
+  if (!opts?.force) {
+    if (storeSignals.booted()) return;
+    if (bootstrapInFlight) return bootstrapInFlight;
+  }
 
-    const fallbackPrefsPath = info.markletHome ? `${info.markletHome}/config/preferences.yaml` : "";
-    const hydrated = hydratePreferencesFromFile(
-      info.preferences,
-      Boolean(info.preferencesExists),
-      info.preferencesPath || fallbackPrefsPath,
-    );
-    storeSignals.section.set(hydrated.default_home_tab);
-    storeSignals.sidebarOpen.set(hydrated.sidebar_open);
-
-    const resolvedWs = info.workspaces.some((w) => w.id === hydrated.active_workspace_id)
-      ? hydrated.active_workspace_id
-      : (info.workspaces[0]?.id ?? "starter");
-    storeSignals.activeWorkspaceId.set(resolvedWs);
-
-    const resolvedWsFilter =
-      hydrated.sessions_workspace_filter === "all" ||
-      info.workspaces.some((w) => w.id === hydrated.sessions_workspace_filter)
-        ? hydrated.sessions_workspace_filter
-        : "all";
-    storeSignals.sessionWorkspaceFilter.set(resolvedWsFilter);
-    storeSignals.sessionStatusFilter.set(hydrated.sessions_status_filter);
-    storeSignals.sessionSourceFilter.set(hydrated.sessions_source_filter);
-    storeSignals.sessionHideEmpty.set(hydrated.sessions_hide_empty);
-    storeSignals.statsRange.set(hydrated.stats_range);
-    storeSignals.statsScope.set(hydrated.stats_scope);
-
-    if (stopEventListener) {
-      stopEventListener();
-      stopEventListener = null;
-    }
-    stopEventListener = MarkletNative.on("event", (jsonStr) => {
+  bootstrapSeq += 1;
+  const seq = bootstrapSeq;
+  const run = (async () => {
+    try {
+      storeSignals.bootError.set(null);
+      const visible = storeSignals.windowVisible();
+      setToastSuppressed(!visible);
       try {
-        const evt = JSON.parse(jsonStr) as RunEvent;
-        handleIncomingEvent(evt);
+        MarkletNative.setUiVisible?.(visible);
       } catch {
-        // ignore malformed event payload
+        // ignore on older/mocked native module
       }
-    });
+      const storageNs = MarkletNative.storageNamespace();
+      setI18nStorageNamespace(storageNs);
+      setPrefsStorageNamespace(storageNs);
+      const [, , raw] = await Promise.all([
+        initPreferences(),
+        initUserPreferences(),
+        MarkletNative.bootstrap(),
+      ]);
+      const info = JSON.parse(raw) as {
+        daemonUrl: string;
+        markletHome?: string;
+        mode: "in_process" | "external";
+        health: DaemonHealth;
+        workspaces: WorkspaceRecord[];
+        pendingApprovals: ApprovalRequestRecord[];
+        preferences?: Partial<PreferencesFilePayload>;
+        preferencesExists?: boolean;
+        preferencesPath?: string;
+      };
+      storeSignals.daemonUrl.set(info.daemonUrl);
+      storeSignals.daemonMode.set(info.mode);
+      storeSignals.daemonHealth.set(info.health);
+      storeSignals.workspaces.set(info.workspaces);
+      storeSignals.pendingApprovals.set(info.pendingApprovals ?? []);
+      updateDockBadge(getPendingAttentionCount());
+      void refreshHumanInputs().catch(() => {});
 
-    if (desktopAvailable) {
-      Notifications.on("press", ({ id }) => {
-        storeSignals.windowVisible.set(true);
-        Window.get("main")?.focus();
-        if (id.startsWith("trace:")) {
-          void openRunDetail(id.slice("trace:".length));
-        } else {
-          storeSignals.section.set("sessions");
+      const fallbackPrefsPath = info.markletHome ? `${info.markletHome}/config/preferences.yaml` : "";
+      const hydrated = hydratePreferencesFromFile(
+        info.preferences,
+        Boolean(info.preferencesExists),
+        info.preferencesPath || fallbackPrefsPath,
+      );
+      storeSignals.section.set(hydrated.default_home_tab);
+      storeSignals.sidebarOpen.set(hydrated.sidebar_open);
+
+      const resolvedWs = info.workspaces.some((w) => w.id === hydrated.active_workspace_id)
+        ? hydrated.active_workspace_id
+        : (info.workspaces[0]?.id ?? "starter");
+      storeSignals.activeWorkspaceId.set(resolvedWs);
+
+      const resolvedWsFilter =
+        hydrated.sessions_workspace_filter === "all" ||
+        info.workspaces.some((w) => w.id === hydrated.sessions_workspace_filter)
+          ? hydrated.sessions_workspace_filter
+          : "all";
+      storeSignals.sessionWorkspaceFilter.set(resolvedWsFilter);
+      storeSignals.sessionStatusFilter.set(hydrated.sessions_status_filter);
+      storeSignals.sessionSourceFilter.set(hydrated.sessions_source_filter);
+      storeSignals.sessionHideEmpty.set(hydrated.sessions_hide_empty);
+      storeSignals.statsRange.set(hydrated.stats_range);
+      storeSignals.statsScope.set(hydrated.stats_scope);
+
+      if (stopEventListener) {
+        stopEventListener();
+        stopEventListener = null;
+      }
+      stopEventListener = MarkletNative.on("event", (jsonStr) => {
+        try {
+          const evt = JSON.parse(jsonStr) as RunEvent;
+          handleIncomingEvent(evt);
+        } catch {
+          // ignore malformed event payload
         }
       });
-    }
 
-    await Promise.all([
-      refreshSessions(),
-      refreshWorkflows(resolvedWs),
-      refreshTools(resolvedWs),
-      refreshModels(resolvedWs),
-    ]);
-    storeSignals.booted.set(true);
-    void Promise.allSettled([
-      refreshConnections(resolvedWs),
-      refreshActors(resolvedWs),
-      refreshWorkspaceConfig(resolvedWs),
-      fetchMarkletEnvDts(),
-      refreshWorkspaceTests(resolvedWs),
-      refreshWorkspaceEvals(resolvedWs),
-      refreshKnowledgeGaps(resolvedWs),
-      refreshSecrets(resolvedWs),
-      refreshSchedules(resolvedWs),
-      refreshServices(resolvedWs),
-      refreshStats(),
-    ]);
-    void pollWhileMcpConnecting(resolvedWs);
-  } catch (err) {
-    storeSignals.bootError.set(err instanceof Error ? err.message : String(err));
-  }
+      if (desktopAvailable) {
+        if (stopNotificationPressListener) {
+          stopNotificationPressListener();
+          stopNotificationPressListener = null;
+        }
+        stopNotificationPressListener = Notifications.on("press", ({ id }) => {
+          revealMainWindow();
+          if (id.startsWith("trace:")) {
+            void openRunDetail(id.slice("trace:".length));
+          } else {
+            storeSignals.section.set("sessions");
+          }
+        });
+      }
+
+      const overviewFirst = hydrated.default_home_tab === "overview";
+      const criticalFetches: Promise<unknown>[] = [
+        refreshSessions(),
+        refreshWorkflows(resolvedWs),
+        refreshTools(resolvedWs),
+        refreshModels(resolvedWs),
+      ];
+      if (overviewFirst) {
+        criticalFetches.push(refreshStats(), refreshSchedules(resolvedWs));
+      }
+      await Promise.all(criticalFetches);
+      storeSignals.booted.set(true);
+      const deferredFetches: Promise<unknown>[] = [
+        refreshConnections(resolvedWs),
+        refreshActors(resolvedWs),
+        refreshWorkspaceConfig(resolvedWs),
+        fetchMarkletEnvDts(),
+        refreshWorkspaceTests(resolvedWs),
+        refreshWorkspaceEvals(resolvedWs),
+        refreshKnowledgeGaps(resolvedWs),
+        refreshSecrets(resolvedWs),
+        refreshServices(resolvedWs),
+      ];
+      if (!overviewFirst) {
+        deferredFetches.push(refreshSchedules(resolvedWs), refreshStats());
+      }
+      void Promise.allSettled(deferredFetches);
+    } catch (err) {
+      storeSignals.bootError.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (bootstrapSeq === seq) {
+        bootstrapInFlight = null;
+      }
+    }
+  })();
+
+  bootstrapInFlight = run;
+  return run;
 }
 
 export async function registerWorkspacePath(path: string, name?: string): Promise<void> {

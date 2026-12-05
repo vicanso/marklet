@@ -128,7 +128,9 @@ pub async fn discover_healthy_daemon(marklet_home: &Path) -> Option<DaemonDiscov
     let raw = std::fs::read_to_string(path).ok()?;
     let info: DaemonDiscovery = serde_json::from_str(&raw).ok()?;
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(600))
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(150))
+        .timeout(Duration::from_millis(300))
         .build()
         .ok()?;
     let resp = client

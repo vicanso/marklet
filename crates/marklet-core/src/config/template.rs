@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -180,7 +181,8 @@ impl PartialExpandError {
 pub const MAX_PARTIAL_DEPTH: usize = 5;
 
 pub fn has_partial_syntax(text: &str) -> bool {
-    let re = Regex::new(r"\{\{\s*>[^}]*\}\}").expect("valid partial regex");
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\{\{\s*>[^}]*\}\}").expect("valid partial regex"));
     re.is_match(text)
 }
 
@@ -235,7 +237,10 @@ fn expand_prompt_partials_inner(
     if !template.contains("{{") {
         return Ok(template.to_string());
     }
-    let re = Regex::new(r"\{\{\s*>\s*([^\}]*?)\s*\}\}").expect("valid partial include regex");
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"\{\{\s*>\s*([^\}]*?)\s*\}\}").expect("valid partial include regex")
+    });
     if !re.is_match(template) {
         return Ok(template.to_string());
     }
@@ -525,7 +530,9 @@ fn expand_each_blocks(template: &str, ctx: &RunContext) -> Result<String, Templa
     if !template.contains("{{#each") {
         return Ok(template.to_string());
     }
-    let open_re = Regex::new(r"\{\{\s*#each\s+([a-zA-Z0-9_.-]+)\s*\}\}").expect("valid regex");
+    static OPEN_RE: OnceLock<Regex> = OnceLock::new();
+    let open_re =
+        OPEN_RE.get_or_init(|| Regex::new(r"\{\{\s*#each\s+([a-zA-Z0-9_.-]+)\s*\}\}").expect("valid regex"));
     let mut cur = template.to_string();
     while let Some(cap) = open_re.captures(&cur) {
         let m = cap.get(0).expect("full match");
@@ -568,8 +575,9 @@ fn expand_each_blocks(template: &str, ctx: &RunContext) -> Result<String, Templa
 }
 
 pub fn render_string(template: &str, ctx: &RunContext) -> Result<String, TemplateError> {
+    static RE: OnceLock<Regex> = OnceLock::new();
     let expanded = expand_each_blocks(template, ctx)?;
-    let re = Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)(\?)?\s*\}\}").expect("valid regex");
+    let re = RE.get_or_init(|| Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)(\?)?\s*\}\}").expect("valid regex"));
     let mut missing: Option<String> = None;
     let out = re.replace_all(&expanded, |caps: &regex::Captures| {
         let path = &caps[1];
@@ -593,7 +601,8 @@ pub fn render_string(template: &str, ctx: &RunContext) -> Result<String, Templat
 }
 
 pub fn render_string_strict(template: &str, ctx: &RunContext) -> Result<String, TemplateError> {
-    let re = Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}").expect("valid regex");
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}").expect("valid regex"));
     let mut missing: Option<String> = None;
     let out = re.replace_all(template, |caps: &regex::Captures| {
         let path = &caps[1];
@@ -614,7 +623,9 @@ pub fn render_string_strict(template: &str, ctx: &RunContext) -> Result<String, 
 }
 
 pub fn render_json_value(value: &Value, ctx: &RunContext) -> Result<Value, TemplateError> {
-    let exact_re = Regex::new(r"^\{\{\s*([a-zA-Z0-9_.-]+)(\?)?\s*\}\}$").expect("valid regex");
+    static EXACT_RE: OnceLock<Regex> = OnceLock::new();
+    let exact_re =
+        EXACT_RE.get_or_init(|| Regex::new(r"^\{\{\s*([a-zA-Z0-9_.-]+)(\?)?\s*\}\}$").expect("valid regex"));
     match value {
         Value::String(s) => {
             if let Some(caps) = exact_re.captures(s.trim()) {
@@ -657,7 +668,8 @@ pub fn render_tool_args(args: &BTreeMap<String, Value>, ctx: &RunContext) -> Res
 }
 
 pub fn extract_input_fields_from_str(text: &str) -> Vec<String> {
-    let re = Regex::new(r"\{\{\s*input\.([a-zA-Z0-9_]+)").expect("valid regex");
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\{\{\s*input\.([a-zA-Z0-9_]+)").expect("valid regex"));
     let mut seen = BTreeSet::new();
     for caps in re.captures_iter(text) {
         seen.insert(caps[1].to_string());

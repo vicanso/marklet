@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::Value;
@@ -165,9 +166,12 @@ fn validate_parallel_groups(
         *group_total_counts.entry(sp.group.as_str()).or_insert(0) += sp.end - sp.start + 1;
     }
 
-    let tmpl_block_re = Regex::new(r"\{\{([\s\S]*?)\}\}").expect("regex");
-    let step_ref_re = Regex::new(r"\bsteps\.([A-Za-z0-9_-]+)").expect("regex");
-    let ctx_ref_re = Regex::new(r"\bcontext\.([A-Za-z0-9_-]+)").expect("regex");
+    static TMPL_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
+    static STEP_REF_RE: OnceLock<Regex> = OnceLock::new();
+    static CTX_REF_RE: OnceLock<Regex> = OnceLock::new();
+    let tmpl_block_re = TMPL_BLOCK_RE.get_or_init(|| Regex::new(r"\{\{([\s\S]*?)\}\}").expect("regex"));
+    let step_ref_re = STEP_REF_RE.get_or_init(|| Regex::new(r"\bsteps\.([A-Za-z0-9_-]+)").expect("regex"));
+    let ctx_ref_re = CTX_REF_RE.get_or_init(|| Regex::new(r"\bcontext\.([A-Za-z0-9_-]+)").expect("regex"));
 
     for sp in &parallel_spans {
         let first_id = &wf.steps[sp.start].id;
@@ -339,9 +343,13 @@ fn validate_partials_and_field_refs(
     step_index: &HashMap<String, usize>,
     diags: &mut Vec<WorkflowDiagnostic>,
 ) {
-    let wf_out_field_re =
-        Regex::new(r"\{\{\s*steps\.([A-Za-z0-9_.-]+)\.output\.([A-Za-z0-9_-]+)").expect("regex");
-    let ctx_sel_re = Regex::new(r"\{\{\s*context\.([A-Za-z0-9_.-]+)(\?)?\s*\}\}").expect("regex");
+    static WF_OUT_FIELD_RE: OnceLock<Regex> = OnceLock::new();
+    static CTX_SEL_RE: OnceLock<Regex> = OnceLock::new();
+    let wf_out_field_re = WF_OUT_FIELD_RE.get_or_init(|| {
+        Regex::new(r"\{\{\s*steps\.([A-Za-z0-9_.-]+)\.output\.([A-Za-z0-9_-]+)").expect("regex")
+    });
+    let ctx_sel_re = CTX_SEL_RE
+        .get_or_init(|| Regex::new(r"\{\{\s*context\.([A-Za-z0-9_.-]+)(\?)?\s*\}\}").expect("regex"));
     let mut yaml_scan_texts: Vec<(u32, String)> = Vec::new();
     for step in &wf.steps {
         let line = wf.step_lines.get(&step.id).copied().unwrap_or(1);

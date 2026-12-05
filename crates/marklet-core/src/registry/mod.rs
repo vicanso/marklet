@@ -51,7 +51,7 @@ use self::connections::{
     ConnectionToolOp, SourceRecord, ACTIVE_CALL_SOURCES, ACTIVE_CONNECTION_CALLS,
 };
 use self::http::execute_http_tool;
-use self::mcp::{McpPool, McpServerStatus};
+use self::mcp::{McpPool, McpServerState, McpServerStatus};
 use self::ts::{execute_ts_tool_with_context, TsExecContext};
 use crate::engine::runner::{current_eval_sandbox, current_test_sandbox};
 use crate::store::starter::default_marklet_home;
@@ -479,8 +479,10 @@ impl ToolRegistry {
             .mcp_pool
             .connect_if_not_connected(server_name, resolver, redactor)
             .await?;
-        let ws = self.workspace_dir.read().await.clone();
-        self.refresh_tools_from_pool(tools_file, &ws).await;
+        if status.state == McpServerState::Connected {
+            let ws = self.workspace_dir.read().await.clone();
+            self.refresh_tools_from_pool(tools_file, &ws).await;
+        }
         Ok(status)
     }
 

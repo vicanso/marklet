@@ -150,52 +150,48 @@ pub fn infer_input_fields_with_workspace(
         .collect()
 }
 
-pub fn collect_workspace_workflow_names(wf_dir: &Path) -> HashSet<String> {
+/// Collects both workflow names/file stems and parsed contracts in a single pass over `wf_dir`.
+pub fn collect_workspace_workflow_names_and_contracts(
+    wf_dir: &Path,
+) -> (HashSet<String>, HashMap<String, ParsedWorkflow>) {
     let mut names = HashSet::new();
+    let mut map = HashMap::new();
     let Ok(entries) = std::fs::read_dir(wf_dir) else {
-        return names;
+        return (names, map);
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) != Some("md") {
             continue;
         }
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            names.insert(stem.to_string());
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string);
+        if let Some(stem) = &stem {
+            names.insert(stem.clone());
         }
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(parsed) = parse_workflow_markdown(&raw) {
                 if !parsed.name.trim().is_empty() {
-                    names.insert(parsed.name);
+                    names.insert(parsed.name.clone());
+                    map.insert(parsed.name.clone(), parsed.clone());
+                }
+                if let Some(stem) = stem {
+                    map.entry(stem).or_insert(parsed);
                 }
             }
         }
     }
-    names
+    (names, map)
+}
+
+pub fn collect_workspace_workflow_names(wf_dir: &Path) -> HashSet<String> {
+    collect_workspace_workflow_names_and_contracts(wf_dir).0
 }
 
 pub fn collect_workspace_workflows(wf_dir: &Path) -> HashMap<String, ParsedWorkflow> {
-    let mut map = HashMap::new();
-    let Ok(entries) = std::fs::read_dir(wf_dir) else {
-        return map;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("md") {
-            continue;
-        }
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(parsed) = parse_workflow_markdown(&raw) {
-                if !parsed.name.trim().is_empty() {
-                    map.insert(parsed.name.clone(), parsed.clone());
-                }
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    map.entry(stem.to_string()).or_insert(parsed);
-                }
-            }
-        }
-    }
-    map
+    collect_workspace_workflow_names_and_contracts(wf_dir).1
 }
 
 /// Match a step `tools` whitelist entry (`*`, `<mcp>.*`, or exact tool name) against a concrete tool name.

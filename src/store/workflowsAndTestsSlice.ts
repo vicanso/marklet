@@ -31,18 +31,35 @@ export async function refreshWorkflows(workspaceId: string = getActiveWorkspaceI
   const stillExists = current && res.workflows.some((w) => w.name === current);
   const prevDetail = getWorkflowDetail();
   const draftIsDirty = prevDetail !== null && getWorkflowDraft() !== prevDetail.raw_markdown;
+  const editorOpen = storeSignals.workflowEditorOpen();
   if (!stillExists) {
     if (res.workflows.length > 0) {
-      await openWorkflow(res.workflows[0].name, workspaceId);
+      const nextName = res.workflows[0].name;
+      if (editorOpen) {
+        await openWorkflow(nextName, workspaceId);
+      } else {
+        storeSignals.selectedWorkflowName.set(nextName);
+        storeSignals.workflowDetail.set(null);
+        storeSignals.workflowDraft.set("");
+      }
     } else {
       storeSignals.selectedWorkflowName.set(null);
       storeSignals.workflowDetail.set(null);
       storeSignals.workflowDraft.set("");
     }
-  } else if (current && !draftIsDirty) {
-    await openWorkflow(current, workspaceId);
-  } else if (current && draftIsDirty) {
-    void validateWorkflowDraft(getWorkflowDraft(), current, workspaceId);
+  } else if (current) {
+    if (editorOpen) {
+      if (prevDetail === null) {
+        await openWorkflow(current, workspaceId);
+      } else if (!draftIsDirty) {
+        await refreshActiveWorkflowDiagnostics(workspaceId);
+      } else {
+        void validateWorkflowDraft(getWorkflowDraft(), current, workspaceId);
+      }
+    } else if (prevDetail !== null && !draftIsDirty) {
+      storeSignals.workflowDetail.set(null);
+      storeSignals.workflowDraft.set("");
+    }
   }
 }
 

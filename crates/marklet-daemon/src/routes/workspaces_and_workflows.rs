@@ -18,6 +18,13 @@ use crate::DaemonState;
 use super::api_err;
 
 pub(super) async fn health(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
+    if state.shutdown_done.load(Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "shutting_down" })),
+        )
+            .into_response();
+    }
     let pending_approvals = state
         .store
         .list_pending_approvals()
@@ -62,6 +69,7 @@ pub(super) async fn health(State(state): State<Arc<DaemonState>>) -> impl IntoRe
         "mcp_connected": mcp_connected,
         "mcp_total": mcp_total
     }))
+    .into_response()
 }
 
 pub(super) async fn events_sse(

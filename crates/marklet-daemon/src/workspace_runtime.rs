@@ -160,6 +160,14 @@ impl DaemonState {
         if self.shutdown_done.swap(true, Ordering::SeqCst) {
             return;
         }
+        let discovery_path = self.marklet_home.join("daemon.json");
+        if let Ok(raw) = std::fs::read_to_string(&discovery_path) {
+            if let Ok(info) = serde_json::from_str::<DaemonDiscovery>(&raw) {
+                if info.pid == std::process::id() {
+                    let _ = std::fs::remove_file(&discovery_path);
+                }
+            }
+        }
         {
             let mut sched_stop = self._scheduler_stop.write().await;
             if let Some(tx) = sched_stop.take() {
@@ -187,15 +195,6 @@ impl DaemonState {
             }
         }
         self.services.shutdown_all().await;
-
-        let discovery_path = self.marklet_home.join("daemon.json");
-        if let Ok(raw) = std::fs::read_to_string(&discovery_path) {
-            if let Ok(info) = serde_json::from_str::<DaemonDiscovery>(&raw) {
-                if info.pid == std::process::id() {
-                    let _ = std::fs::remove_file(&discovery_path);
-                }
-            }
-        }
     }
 
     /// Starts the workspace `workflows/` and `config/` filesystem watcher.
@@ -441,12 +440,9 @@ impl DaemonState {
                     {
                         let servers = rt_bg.registry.mcp_statuses().await;
                         let _ = state.events_tx.send(RunEvent::McpStatusChanged {
-                            workspace_id: ws_id.clone(),
+                            workspace_id: ws_id,
                             servers,
                         });
-                        let _ = state
-                            .events_tx
-                            .send(RunEvent::WorkspaceChanged { workspace_id: ws_id });
                     }
                 }
             }))
@@ -624,9 +620,6 @@ impl DaemonState {
                     let _ = events_tx.send(RunEvent::McpStatusChanged {
                         workspace_id: workspace_id.clone(),
                         servers,
-                    });
-                    let _ = events_tx.send(RunEvent::WorkspaceChanged {
-                        workspace_id: workspace_id.clone(),
                     });
                     if all_connected {
                         return;

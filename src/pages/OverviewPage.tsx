@@ -253,7 +253,11 @@ export function OverviewPage() {
     };
   };
 
-  const showOnboarding = () => !getOnboardingDismissed() && (stats()?.total_runs ?? 0) === 0;
+  const showOnboarding = () =>
+    !getOnboardingDismissed() &&
+    stats() !== null &&
+    stats()!.total_runs === 0 &&
+    getRuns().length === 0;
 
   const handleRestartService = async (svc: ManagedServiceStatus) => {
     if (serviceActionId()) return;

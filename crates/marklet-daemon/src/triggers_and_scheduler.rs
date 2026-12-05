@@ -12,7 +12,7 @@ use marklet_core::config::schedule::{
 };
 use marklet_core::config::template::{render_string, render_tool_args, RunContext};
 use marklet_core::config::workflow::{
-    collect_workspace_workflow_names, collect_workspace_workflows, parse_workflow_markdown,
+    collect_workspace_workflow_names_and_contracts, parse_workflow_markdown,
     validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
 };
 use marklet_core::config::workspace::resolve_effective_token_budget;
@@ -86,8 +86,8 @@ impl DaemonState {
                 let approval_tools = rt.registry.approval_gated_names().await;
                 let tool_output_schemas = rt.registry.tool_output_schemas().await;
                 let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
-                let avail_wfs = collect_workspace_workflow_names(&wf_dir);
-                let wf_contracts = collect_workspace_workflows(&wf_dir);
+                let (avail_wfs, wf_contracts) =
+                    collect_workspace_workflow_names_and_contracts(&wf_dir);
                 let configured_mcp = rt.configured_mcp_servers();
                 if let Ok(entries) = std::fs::read_dir(&wf_dir) {
                     for entry in entries.flatten() {

@@ -2,10 +2,12 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::StreamExt;
+use marklet_core::engine::events::RunEvent;
 use marklet_core::store::starter::{
     default_marklet_home, default_storage_namespace, marklet_env_name,
 };
@@ -17,6 +19,7 @@ use serde_json::{json, Value};
 
 static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static ENGINE_HANDLE: OnceLock<tokio::sync::Mutex<Option<NativeEngineHandle>>> = OnceLock::new();
+static UI_VISIBLE: AtomicBool = AtomicBool::new(true);
 
 fn tokio_rt() -> &'static tokio::runtime::Runtime {
     marklet_core::ensure_tls_provider();
@@ -65,12 +68,19 @@ impl MarkletNative {
     /// Connects to a healthy local `marklet serve` daemon or starts an in-process daemon,
     /// ensuring the starter workspace exists, and returns bootstrap JSON state.
     pub async fn bootstrap() -> Result<String, String> {
+        UI_VISIBLE.store(true, Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio_rt().spawn(async move {
             let res = bootstrap_inner().await;
             let _ = tx.send(res);
         });
         rx.await.map_err(|e| format!("bootstrap task cancelled: {e}"))?
+    }
+
+    /// Notifies the native event bridge whether the main workbench window is currently open,
+    /// allowing intermediate step/stream events to be dropped while minimized to the system tray.
+    pub fn set_ui_visible(visible: bool) {
+        UI_VISIBLE.store(visible, Ordering::Relaxed);
     }
 
     /// Dispatches a REST API request (`GET`, `POST`, `PUT`, `DELETE`) against the local
@@ -167,6 +177,7 @@ async fn bootstrap_inner() -> Result<String, String> {
             if !force_inprocess {
                 if let Some(found) = discover_healthy_daemon(&marklet_home).await {
                     let client = reqwest::Client::builder()
+                        .no_proxy()
                         .timeout(Duration::from_secs(30))
                         .build()
                         .map_err(|e| e.to_string())?;
@@ -212,12 +223,16 @@ async fn bootstrap_inner() -> Result<String, String> {
         NativeEngineHandle::External { daemon_url, .. } => ("external", daemon_url.clone()),
     };
 
-    let health_raw = request_with_handle(&handle, "GET", "/api/v1/health", None).await?;
-    let ws_raw = request_with_handle(&handle, "GET", "/api/v1/workspaces", None).await?;
-    let apr_raw = request_with_handle(&handle, "GET", "/api/v1/approvals", None).await?;
-    let prefs_raw = request_with_handle(&handle, "GET", "/api/v1/preferences", None)
-        .await
-        .ok();
+    let (health_res, ws_res, apr_res, prefs_res) = tokio::join!(
+        request_with_handle(&handle, "GET", "/api/v1/health", None),
+        request_with_handle(&handle, "GET", "/api/v1/workspaces", None),
+        request_with_handle(&handle, "GET", "/api/v1/approvals", None),
+        request_with_handle(&handle, "GET", "/api/v1/preferences", None),
+    );
+    let health_raw = health_res?;
+    let ws_raw = ws_res?;
+    let apr_raw = apr_res?;
+    let prefs_raw = prefs_res.ok();
 
     let health: Value = serde_json::from_str(&health_raw).unwrap_or(Value::Null);
     let ws_val: Value = serde_json::from_str(&ws_raw).unwrap_or(json!({ "workspaces": [] }));
@@ -311,6 +326,38 @@ fn extract_error_message(text: &str, status: u16) -> String {
     }
 }
 
+fn should_forward_event(evt: &RunEvent) -> bool {
+    if UI_VISIBLE.load(Ordering::Relaxed) {
+        return true;
+    }
+    !matches!(
+        evt,
+        RunEvent::StepStarted { .. }
+            | RunEvent::StepStreamDelta { .. }
+            | RunEvent::StepFinished { .. }
+    )
+}
+
+fn should_forward_sse_json(trimmed: &str) -> bool {
+    if UI_VISIBLE.load(Ordering::Relaxed) {
+        return true;
+    }
+    if trimmed.contains("\"step_started\"")
+        || trimmed.contains("\"step_stream_delta\"")
+        || trimmed.contains("\"step_finished\"")
+    {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if matches!(
+                val.get("event").and_then(Value::as_str),
+                Some("step_started" | "step_stream_delta" | "step_finished")
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 async fn run_event_forwarder(
     msg_tx: tokio::sync::mpsc::UnboundedSender<String>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
@@ -343,6 +390,9 @@ async fn run_event_forwarder(
                         evt_res = rx.recv() => {
                             match evt_res {
                                 Ok(evt) => {
+                                    if !should_forward_event(&evt) {
+                                        continue;
+                                    }
                                     if let Ok(json_str) = serde_json::to_string(&evt) {
                                         if msg_tx.send(json_str).is_err() {
                                             return;
@@ -386,7 +436,10 @@ async fn run_event_forwarder(
                                 buf.drain(..=nl_idx);
                                 if let Some(data) = line.strip_prefix("data:") {
                                     let trimmed = data.trim();
-                                    if !trimmed.is_empty() && msg_tx.send(trimmed.to_string()).is_err() {
+                                    if !trimmed.is_empty()
+                                        && should_forward_sse_json(trimmed)
+                                        && msg_tx.send(trimmed.to_string()).is_err()
+                                    {
                                         return;
                                     }
                                 }

@@ -24,26 +24,27 @@ import {
   getActiveWorkspaceId,
   getBootError,
   getDaemonHealth,
+  getHiddenRunningCount,
   getPendingApprovals,
   getPendingHumanInputs,
   getServiceStatuses,
   getSessions,
-  getStatsOverview,
   getWorkflows,
   getWorkspaces,
+  hideMainWindowToTray,
   isBooted,
   isCommandPaletteOpen,
   isSidebarOpen,
   isWindowVisible,
   openRunDetail,
   openWorkflowEditor,
+  revealMainWindow,
   selectSection,
   setCommandPaletteOpen,
   setNewRunModalOpen,
   setSettingsTab,
   setSidebarOpen,
   setToolsTab,
-  setWindowVisible,
   setWorkflowDirectoryFilter,
   startWorkflowRun,
 } from "./src/store/appStore";
@@ -61,8 +62,6 @@ import {
 } from "./src/ui";
 
 function WorkbenchShell() {
-  void bootstrapApp();
-
   keymap.bind({
     "mod+b": () => setSidebarOpen(!isSidebarOpen()),
     "mod+k": () => setCommandPaletteOpen(!isCommandPaletteOpen()),
@@ -278,7 +277,7 @@ function WorkbenchShell() {
                     <Button
                       variant="primary"
                       label={L("Retry", "重试")}
-                      onPress={() => void bootstrapApp()}
+                      onPress={() => void bootstrapApp({ force: true })}
                     />
                   }
                 />
@@ -319,6 +318,8 @@ function WorkbenchShell() {
 }
 
 function App() {
+  void bootstrapApp();
+
   if (desktopAvailable) {
     let quitting = false;
     const shutdownAndQuit = async () => {
@@ -338,11 +339,6 @@ function App() {
     };
 
     Application.setQuitMode("explicit");
-    const revealMainWindow = () => {
-      setWindowVisible(true);
-      Window.get("main")?.focus();
-    };
-
     Application.on("reopen", revealMainWindow);
     Application.on("quitRequest", () => {
       void shutdownAndQuit();
@@ -352,32 +348,6 @@ function App() {
     effect(() => {
       const langPref = getLangPref();
       const themePref = getThemePref();
-      const workspaces = getWorkspaces();
-      const activeWsId = getActiveWorkspaceId();
-      const activeWs =
-        workspaces.find((w) => w.id === activeWsId) ?? workspaces[0] ?? null;
-      const daemonHealth = getDaemonHealth();
-      const bootError = getBootError();
-      const serviceStatuses = getServiceStatuses();
-      const statsOverview = getStatsOverview();
-      const pendingApprovals = getPendingApprovals();
-      const pendingHumanInputs = getPendingHumanInputs();
-      const pinnedPresets = getQuickRunPresets().filter((p) => p.pinned);
-      const sessions = getSessions();
-      const workflows = getWorkflows();
-
-      const liveSessionsCount = sessions.filter(
-        (s) =>
-          s.status === "running" ||
-          s.status === "queued" ||
-          s.status === "waiting_approval" ||
-          s.status === "waiting_input",
-      ).length;
-      const runningCount = Math.max(
-        daemonHealth?.active_runs ?? 0,
-        statsOverview?.active_runs?.length ?? 0,
-        liveSessionsCount,
-      );
 
       Menu.setApplicationMenu([
         {
@@ -389,6 +359,7 @@ function App() {
               label: L("Settings…", "设置…"),
               shortcut: "mod+,",
               onSelect: () => {
+                revealMainWindow();
                 setCustomizeTabActive(false);
                 selectSection("settings");
               },
@@ -419,19 +390,44 @@ function App() {
         {
           label: L("Workflow", "工作流"),
           submenu: [
-            { label: L("New Run…", "新建运行…"), shortcut: "mod+n", onSelect: () => setNewRunModalOpen(true) },
-            { label: L("Command Palette…", "命令面板…"), shortcut: "mod+k", onSelect: () => setCommandPaletteOpen(true) },
-            { label: L("Toggle Sidebar", "切换侧栏"), shortcut: "mod+b", onSelect: () => setSidebarOpen(!isSidebarOpen()) },
+            {
+              label: L("New Run…", "新建运行…"),
+              shortcut: "mod+n",
+              onSelect: () => {
+                revealMainWindow();
+                setNewRunModalOpen(true);
+              },
+            },
+            {
+              label: L("Command Palette…", "命令面板…"),
+              shortcut: "mod+k",
+              onSelect: () => {
+                revealMainWindow();
+                setCommandPaletteOpen(true);
+              },
+            },
+            {
+              label: L("Toggle Sidebar", "切换侧栏"),
+              shortcut: "mod+b",
+              onSelect: () => {
+                revealMainWindow();
+                setSidebarOpen(!isSidebarOpen());
+              },
+            },
             { type: "separator" },
             {
               label: L("Overview", "概览"),
               shortcut: "mod+1",
-              onSelect: () => selectSection("overview"),
+              onSelect: () => {
+                revealMainWindow();
+                selectSection("overview");
+              },
             },
             {
               label: L("Runs", "运行记录"),
               shortcut: "mod+2",
               onSelect: () => {
+                revealMainWindow();
                 selectSection("sessions");
                 closeRunDetail();
               },
@@ -440,11 +436,19 @@ function App() {
               label: L("Workflows", "工作流"),
               shortcut: "mod+3",
               onSelect: () => {
+                revealMainWindow();
                 selectSection("workflows");
                 closeWorkflowEditor();
               },
             },
-            { label: L("Tools & Connections", "工具与连接"), shortcut: "mod+4", onSelect: () => selectSection("tools") },
+            {
+              label: L("Tools & Connections", "工具与连接"),
+              shortcut: "mod+4",
+              onSelect: () => {
+                revealMainWindow();
+                selectSection("tools");
+              },
+            },
           ],
         },
         {
@@ -460,6 +464,35 @@ function App() {
           ],
         },
       ]);
+    });
+
+    effect(() => {
+      void getLangPref();
+      const workspaces = getWorkspaces();
+      const activeWsId = getActiveWorkspaceId();
+      const activeWs =
+        workspaces.find((w) => w.id === activeWsId) ?? workspaces[0] ?? null;
+      const daemonHealth = getDaemonHealth();
+      const bootError = getBootError();
+      const serviceStatuses = getServiceStatuses();
+      const pendingApprovals = getPendingApprovals();
+      const pendingHumanInputs = getPendingHumanInputs();
+      const pinnedPresets = getQuickRunPresets().filter((p) => p.pinned);
+      const sessions = getSessions();
+      const workflows = getWorkflows();
+      const visible = isWindowVisible();
+      const hiddenRunning = getHiddenRunningCount();
+
+      const liveSessionsCount = sessions.filter(
+        (s) =>
+          s.status === "running" ||
+          s.status === "queued" ||
+          s.status === "waiting_approval" ||
+          s.status === "waiting_input",
+      ).length;
+      const runningCount = visible
+        ? Math.max(daemonHealth?.active_runs ?? 0, liveSessionsCount)
+        : Math.max(hiddenRunning, liveSessionsCount);
 
       const tray = buildTrayDescriptor(
         {
@@ -542,9 +575,14 @@ function App() {
       open={isWindowVisible()}
       closeOnPress={false}
       restoreBounds
-      onClosePress={() => setWindowVisible(false)}
+      onClosePress={() => hideMainWindowToTray()}
+      onOpenChange={(ev) => {
+        if (!ev.open) hideMainWindowToTray();
+      }}
     >
-      <WorkbenchShell />
+      <If when={isWindowVisible()}>
+        <WorkbenchShell />
+      </If>
     </Window>
   );
 }

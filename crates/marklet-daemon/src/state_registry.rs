@@ -709,9 +709,6 @@ impl DaemonState {
                 workspace_id: workspace_id.to_string(),
                 servers,
             });
-            let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
-                workspace_id: workspace_id.to_string(),
-            });
         }
         if still_offline {
             self.maybe_spawn_mcp_reconnect(workspace_id, rt.clone()).await;

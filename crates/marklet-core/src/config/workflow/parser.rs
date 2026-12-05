@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 use regex::Regex;
 
@@ -42,6 +43,21 @@ fn frontmatter_schedule_has_conversation(yaml_str: &str) -> bool {
         }
     }
     false
+}
+
+fn step_id_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"^\s*-\s*id:\s*["']?([A-Za-z0-9_.-]+)["']?"#).expect("regex"))
+}
+
+fn heading_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^##\s+([A-Za-z0-9_.-]+)\s*$").expect("regex"))
+}
+
+fn h2_any_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*##\s+").expect("regex"))
 }
 
 pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<WorkflowDiagnostic>> {
@@ -104,7 +120,7 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
     };
 
     let mut step_lines = HashMap::new();
-    let step_id_re = Regex::new(r#"^\s*-\s*id:\s*["']?([A-Za-z0-9_.-]+)["']?"#).expect("regex");
+    let step_id_re = step_id_regex();
     for (idx, line) in lines[1..fm_end_idx].iter().enumerate() {
         if let Some(cap) = step_id_re.captures(line) {
             step_lines.insert(cap[1].to_string(), (idx + 1) as u32);
@@ -112,8 +128,8 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
     }
 
     let mut prompts = BTreeMap::new();
-    let heading_re = Regex::new(r"^##\s+([A-Za-z0-9_.-]+)\s*$").expect("regex");
-    let h2_any_re = Regex::new(r"^\s*##\s+").expect("regex");
+    let heading_re = heading_regex();
+    let h2_any_re = h2_any_regex();
     let mut has_h2_heading = false;
     let mut current_heading: Option<(String, u32, Vec<String>)> = None;
 

@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use marklet_core::config::schedule::ScheduleKind;
 use marklet_core::config::workflow::{
-    collect_workspace_workflow_names, collect_workspace_workflows, infer_input_fields_with_workspace,
+    collect_workspace_workflow_names_and_contracts, infer_input_fields_with_workspace,
     parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity, ParsedWorkflow,
     TokenBudgetStatus, WorkflowValidationOptions,
 };
@@ -54,8 +54,6 @@ impl DaemonState {
         let approval_tools = rt.registry.approval_gated_names().await;
         let tool_output_schemas = rt.registry.tool_output_schemas().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
-        let avail_wfs = collect_workspace_workflow_names(&wf_dir);
-        let wf_contracts = collect_workspace_workflows(&wf_dir);
         let configured_mcp = rt.configured_mcp_servers();
 
         let mut entries: Vec<_> = std::fs::read_dir(&wf_dir)
@@ -65,14 +63,32 @@ impl DaemonState {
             .collect();
         entries.sort_by_key(|e| e.file_name());
 
-        let mut list = Vec::new();
+        let mut avail_wfs = HashSet::new();
+        let mut wf_contracts: HashMap<String, ParsedWorkflow> = HashMap::new();
+        let mut parsed_entries = Vec::with_capacity(entries.len());
         for entry in entries {
             let file_name = entry.file_name().to_string_lossy().to_string();
             let fallback_name = file_name.trim_end_matches(".md").to_string();
+            avail_wfs.insert(fallback_name.clone());
             let raw = std::fs::read_to_string(entry.path()).unwrap_or_default();
-            match parse_workflow_markdown(&raw) {
+            let parsed_res = parse_workflow_markdown(&raw);
+            if let Ok(parsed) = &parsed_res {
+                if !parsed.name.trim().is_empty() {
+                    avail_wfs.insert(parsed.name.clone());
+                    wf_contracts.insert(parsed.name.clone(), parsed.clone());
+                }
+                wf_contracts
+                    .entry(fallback_name.clone())
+                    .or_insert_with(|| parsed.clone());
+            }
+            parsed_entries.push((file_name, fallback_name, parsed_res));
+        }
+
+        let ws_path = Path::new(&rt.workspace.path);
+        let mut list = Vec::with_capacity(parsed_entries.len());
+        for (file_name, fallback_name, parsed_res) in parsed_entries {
+            match parsed_res {
                 Ok(parsed) => {
-                    let ws_path = Path::new(&rt.workspace.path);
                     let diags = validate_workflow_with_options(
                         &parsed,
                         &WorkflowValidationOptions {
@@ -123,6 +139,7 @@ impl DaemonState {
                         warning_count,
                         inputs,
                         schedule,
+                        triggers: parsed.triggers,
                         token_budget_status,
                         callable_as_tool,
                     });
@@ -139,6 +156,7 @@ impl DaemonState {
                         warning_count: 0,
                         inputs: Vec::new(),
                         schedule: None,
+                        triggers: Vec::new(),
                         token_budget_status: None,
                         callable_as_tool: false,
                     });
@@ -181,8 +199,7 @@ impl DaemonState {
         let tool_output_schemas = rt.registry.tool_output_schemas().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
         let wf_dir = Path::new(&rt.workspace.path).join("workflows");
-        let mut avail_wfs = collect_workspace_workflow_names(&wf_dir);
-        let mut wf_contracts = collect_workspace_workflows(&wf_dir);
+        let (mut avail_wfs, mut wf_contracts) = collect_workspace_workflow_names_and_contracts(&wf_dir);
         let configured_mcp = rt.configured_mcp_servers();
         match parse_workflow_markdown(raw) {
             Ok(parsed) => {
@@ -361,8 +378,7 @@ impl DaemonState {
         let wf_dir = ws_path.join("workflows");
         let reg_tools = rt.registry.registered_names().await;
         let approval_tools = rt.registry.approval_gated_names().await;
-        let avail_wfs = collect_workspace_workflow_names(&wf_dir);
-        let wf_contracts = collect_workspace_workflows(&wf_dir);
+        let (avail_wfs, wf_contracts) = collect_workspace_workflow_names_and_contracts(&wf_dir);
         let configured_mcp = rt.configured_mcp_servers();
 
         let diagnostics = validate_workspace_test_files(

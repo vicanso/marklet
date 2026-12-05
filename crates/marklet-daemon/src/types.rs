@@ -7,7 +7,7 @@ use marklet_core::config::schedule::{NormalizedScheduleRule, ScheduleFirePreview
 use marklet_core::config::schedules::ManagedServiceConfig;
 use marklet_core::config::tools::{McpServerConfig, ToolConfig};
 use marklet_core::config::workflow::{
-    InferredInputField, ParsedWorkflow, TokenBudgetStatus, WorkflowDiagnostic,
+    InferredInputField, ParsedWorkflow, TokenBudgetStatus, TriggerConfig, WorkflowDiagnostic,
 };
 use marklet_core::engine::events::{ApprovalRequestRecord, RunOrigin, RunStatus};
 use marklet_core::llm::TokenUsage;
@@ -89,6 +89,8 @@ pub struct WorkflowSummary {
     pub inputs: Vec<InferredInputField>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<ScheduleSummary>,
+    #[serde(default)]
+    pub triggers: Vec<TriggerConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget_status: Option<TokenBudgetStatus>,
     #[serde(default)]

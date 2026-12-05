@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use regex::Regex;
@@ -59,7 +60,8 @@ pub fn validate_tool_args(schema: &Value, args: &Value) -> Result<(), String> {
 }
 
 pub fn render_tool_param_template(template: &str, args: &Value) -> Result<String, String> {
-    let re = Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)(\?)?\s*\}\}").expect("valid regex");
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)(\?)?\s*\}\}").expect("valid regex"));
     let mut missing: Option<String> = None;
     let out = re.replace_all(template, |caps: &regex::Captures| {
         let key = &caps[1];
@@ -82,7 +84,8 @@ pub fn render_tool_param_template(template: &str, args: &Value) -> Result<String
 }
 
 fn standalone_optional_placeholder_missing(template: &str, args: &Value) -> bool {
-    let re = Regex::new(r"^\s*\{\{\s*([a-zA-Z0-9_.-]+)\?\s*\}\}\s*$").expect("valid regex");
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^\s*\{\{\s*([a-zA-Z0-9_.-]+)\?\s*\}\}\s*$").expect("valid regex"));
     let Some(caps) = re.captures(template) else {
         return false;
     };

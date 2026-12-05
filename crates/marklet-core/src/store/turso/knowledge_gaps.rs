@@ -7,12 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::config::actors::Actor;
-use crate::engine::events::{RunRecord, StepExecutionRecord};
+use crate::engine::events::RunOrigin;
 
 use super::evals_and_feedback::{row_to_feedback, FeedbackRecord};
 use super::rows::{
-    collect_descendant_trace_ids, preview_input, query_all, row_str, row_to_run, row_to_step,
-    RUN_SELECT_COLS, STEP_SELECT_COLS,
+    collect_descendant_trace_ids_with, parse_run_actor, parse_run_origin, preview_input, query_all,
+    row_opt_str, row_str,
 };
 use super::sqlite_shim::params;
 use super::TursoStore;
@@ -79,13 +79,22 @@ pub fn extract_gap_question(input: &JsonValue) -> String {
     preview_input(input)
 }
 
-pub(crate) fn step_has_meta_empty(step: &StepExecutionRecord) -> bool {
-    if !matches!(step.step_type.as_str(), "tool" | "llm") {
+#[derive(Deserialize)]
+struct MinimalToolCallMeta {
+    #[serde(default)]
+    retrieval_empty: Option<bool>,
+}
+
+fn check_retrieval_empty_flags<I>(step_type: &str, flags: I) -> bool
+where
+    I: IntoIterator<Item = Option<bool>>,
+{
+    if !matches!(step_type, "tool" | "llm") {
         return false;
     }
     let mut saw_retrieval = false;
-    for tc in &step.tool_calls {
-        if let Some(is_empty) = tc.retrieval_empty {
+    for flag in flags {
+        if let Some(is_empty) = flag {
             saw_retrieval = true;
             if !is_empty {
                 return false;
@@ -95,14 +104,32 @@ pub(crate) fn step_has_meta_empty(step: &StepExecutionRecord) -> bool {
     saw_retrieval
 }
 
-fn step_has_citation_error(step: &StepExecutionRecord) -> bool {
-    step.error
-        .as_deref()
-        .is_some_and(|e| e.trim_start().starts_with("citation_"))
+fn raw_step_has_meta_empty(step_type: &str, tool_calls_json: &str) -> bool {
+    if !matches!(step_type, "tool" | "llm") {
+        return false;
+    }
+    let parsed = serde_json::from_str::<Vec<MinimalToolCallMeta>>(tool_calls_json).unwrap_or_default();
+    check_retrieval_empty_flags(
+        step_type,
+        parsed.into_iter().map(|tc| tc.retrieval_empty),
+    )
 }
 
-fn run_group_key_for_run(run: &RunRecord) -> (String, String) {
-    let sample = extract_gap_question(&run.input_json);
+struct LightGapRunRow {
+    trace_id: String,
+    workflow_name: String,
+    source: String,
+    parent_trace_id: Option<String>,
+    error: Option<String>,
+    started_at: String,
+    origin: RunOrigin,
+    input_json_raw: String,
+    actor_json_raw: Option<String>,
+}
+
+fn run_group_key_for_light_run(run: &LightGapRunRow) -> (String, String) {
+    let input_json = serde_json::from_str::<JsonValue>(&run.input_json_raw).unwrap_or(JsonValue::Null);
+    let sample = extract_gap_question(&input_json);
     let mut key = normalize_gap_key(&sample);
     if key.is_empty() {
         key = format!("empty:{}", run.workflow_name);
@@ -137,18 +164,44 @@ impl TursoStore {
         let cutoff = Utc::now() - Duration::days(days.clamp(1, 365));
         let conn = self.conn.lock().await;
 
-        let run_sql = format!(
-            "SELECT {RUN_SELECT_COLS} FROM runs WHERE workspace_id = ?1 ORDER BY started_at DESC"
-        );
-        let all_runs = query_all(&conn, &run_sql, params![workspace_id], row_to_run).await?;
+        let all_runs = query_all(
+            &conn,
+            "SELECT trace_id, workflow_name, source, parent_trace_id, error, started_at, origin_json, input_json, actor_json
+             FROM runs
+             WHERE workspace_id = ?1
+             ORDER BY started_at DESC",
+            params![workspace_id],
+            |r| {
+                let source = row_str(r, 2)?;
+                let origin_json = row_opt_str(r, 6)?;
+                let origin = parse_run_origin(origin_json.as_deref(), &source);
+                Ok(LightGapRunRow {
+                    trace_id: row_str(r, 0)?,
+                    workflow_name: row_str(r, 1)?,
+                    source,
+                    parent_trace_id: row_opt_str(r, 3)?,
+                    error: row_opt_str(r, 4)?,
+                    started_at: row_str(r, 5)?,
+                    origin,
+                    input_json_raw: row_str(r, 7)?,
+                    actor_json_raw: row_opt_str(r, 8)?,
+                })
+            },
+        )
+        .await?;
 
-        let excluded_ids = collect_descendant_trace_ids(&all_runs, |r| {
-            r.origin.is_isolated()
-                || r.origin.kind == "test"
-                || r.source.eq_ignore_ascii_case("eval")
-                || r.source.eq_ignore_ascii_case("debug")
-        });
-        let non_eval_runs: Vec<RunRecord> = all_runs
+        let excluded_ids = collect_descendant_trace_ids_with(
+            &all_runs,
+            |r| r.trace_id.as_str(),
+            |r| r.parent_trace_id.as_deref(),
+            |r| {
+                r.origin.is_isolated()
+                    || r.origin.kind == "test"
+                    || r.source.eq_ignore_ascii_case("eval")
+                    || r.source.eq_ignore_ascii_case("debug")
+            },
+        );
+        let non_eval_runs: Vec<LightGapRunRow> = all_runs
             .into_iter()
             .filter(|r| !excluded_ids.contains(&r.trace_id))
             .collect();
@@ -181,10 +234,51 @@ impl TursoStore {
             |r| Ok((row_str(r, 0)?, row_str(r, 1)?)),
         )
         .await?;
+
+        let candidate_steps = query_all(
+            &conn,
+            "SELECT s.trace_id, s.step_type, s.tool_calls_json, s.error
+             FROM run_steps s
+             JOIN runs r ON r.trace_id = s.trace_id
+             WHERE r.workspace_id = ?1
+               AND (
+                 (s.step_type IN ('tool', 'llm') AND INSTR(s.tool_calls_json, '\"retrieval_empty\"') > 0)
+                 OR (s.error IS NOT NULL AND INSTR(s.error, 'citation_') > 0)
+               )
+             ORDER BY s.trace_id ASC, s.step_index ASC, s.id ASC",
+            params![workspace_id],
+            |r| {
+                Ok((
+                    row_str(r, 0)?,
+                    row_str(r, 1)?,
+                    row_str(r, 2)?,
+                    row_opt_str(r, 3)?,
+                ))
+            },
+        )
+        .await?;
+        drop(conn);
+
         let mut dismissals: HashMap<String, DateTime<Utc>> = HashMap::new();
         for (gk, ts) in dismissal_rows {
             if let Some(dt) = parse_utc(&ts) {
                 dismissals.insert(gk, dt);
+            }
+        }
+
+        let mut step_signals_by_trace: HashMap<String, (bool, Option<String>)> = HashMap::new();
+        for (trace_id, step_type, tool_calls_json, error) in candidate_steps {
+            let meta_empty = raw_step_has_meta_empty(&step_type, &tool_calls_json);
+            let citation_err = error.filter(|e| e.trim_start().starts_with("citation_"));
+            if !meta_empty && citation_err.is_none() {
+                continue;
+            }
+            let entry = step_signals_by_trace.entry(trace_id).or_insert((false, None));
+            if meta_empty {
+                entry.0 = true;
+            }
+            if entry.1.is_none() && citation_err.is_some() {
+                entry.1 = citation_err;
             }
         }
 
@@ -198,9 +292,6 @@ impl TursoStore {
             }
         }
 
-        let step_sql = format!(
-            "SELECT {STEP_SELECT_COLS} FROM run_steps WHERE trace_id = ?1 ORDER BY step_index ASC, id ASC"
-        );
         let mut groups: BTreeMap<String, GapAcc> = BTreeMap::new();
 
         for run in &non_eval_runs {
@@ -244,15 +335,14 @@ impl TursoStore {
                 if let Some(list) = fb_by_run.get(tid) {
                     run_fbs.extend(list.iter());
                 }
-                let steps = query_all(&conn, &step_sql, params![tid.as_str()], row_to_step).await?;
-                for st in steps {
-                    if step_has_meta_empty(&st) {
+                if let Some((step_empty, step_cit_err)) = step_signals_by_trace.get(tid) {
+                    if *step_empty {
                         has_empty = true;
                     }
-                    if step_has_citation_error(&st) {
+                    if let Some(err) = step_cit_err {
                         has_citation = true;
                         if first_citation_err.is_none() {
-                            first_citation_err = st.error.clone();
+                            first_citation_err = Some(err.clone());
                         }
                     }
                 }
@@ -263,7 +353,7 @@ impl TursoStore {
                 continue;
             }
 
-            let (group_key, sample_question) = run_group_key_for_run(run);
+            let (group_key, sample_question) = run_group_key_for_light_run(run);
             if let Some(dismissed_dt) = dismissals.get(&group_key) {
                 let active_auto = (has_empty || has_citation) && started_dt > *dismissed_dt;
                 let active_fb = run_fbs
@@ -313,11 +403,16 @@ impl TursoStore {
                     }
                 }
             }
+            let actor = parse_run_actor(
+                run.actor_json_raw.as_deref(),
+                &run.origin,
+                &run.source,
+            );
             acc.runs.push(KnowledgeGapRunRef {
                 trace_id: run.trace_id.clone(),
                 workflow_name: run.workflow_name.clone(),
                 started_at: run.started_at.clone(),
-                actor: run.actor.clone(),
+                actor,
                 error: first_citation_err.or_else(|| run.error.clone()),
                 feedback_id: latest_fb.map(|f| f.id.clone()),
             });

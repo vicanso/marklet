@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -270,6 +270,11 @@ pub struct SecretResolver {
     dotenv_values: BTreeMap<String, String>,
 }
 
+fn env_var_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("valid regex"))
+}
+
 impl SecretResolver {
     pub fn new(marklet_home: PathBuf, workspace_dir: Option<&Path>) -> Self {
         let mut dotenv_values = BTreeMap::new();
@@ -317,7 +322,7 @@ impl SecretResolver {
         raw: &str,
         redactor: &SecretRedactor,
     ) -> Result<String, SecretError> {
-        let re = Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("valid regex");
+        let re = env_var_regex();
         let mut missing: Option<String> = None;
         let out = re.replace_all(raw, |caps: &regex::Captures| {
             let var_name = &caps[1];
@@ -377,7 +382,7 @@ impl SecretResolver {
 }
 
 pub fn extract_env_var_names(raw: &str) -> Vec<String> {
-    let re = Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("valid regex");
+    let re = env_var_regex();
     let mut seen = BTreeSet::new();
     for cap in re.captures_iter(raw) {
         seen.insert(cap[1].to_string());

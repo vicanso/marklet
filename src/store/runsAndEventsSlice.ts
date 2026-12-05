@@ -1,7 +1,8 @@
-import { Notifications } from "nsh";
+import { Notifications, untracked } from "nsh";
 import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { L } from "../lib/i18n";
 import { savePersistedSessionFilters } from "../lib/preferences";
+import { isTerminalRunStatus } from "../lib/statusFormat";
 import { dismissToast, pushToast } from "../ui";
 import { refreshActors, refreshConnections, refreshWorkspaceConfig } from "./connectionsSlice";
 import {
@@ -30,6 +31,7 @@ import {
   getSessionStatusFilter,
   getSessionWorkspaceFilter,
   getWorkflowLiveTraceId,
+  isWindowVisible,
   storeSignals,
   updateDockBadge,
 } from "./state";
@@ -49,13 +51,214 @@ import {
   refreshWorkspaceTests,
 } from "./workflowsAndTestsSlice";
 
+export interface BackgroundDirtyFlags {
+  sessions: boolean;
+  health: boolean;
+  stats: boolean;
+  schedules: boolean;
+  workflows: boolean;
+  tools: boolean;
+  knowledgeGaps: boolean;
+  services: boolean;
+  approvals: boolean;
+  humanInputs: boolean;
+  workspaceAll: boolean;
+  watchedTrace: boolean;
+}
+
+const MAX_TERMINAL_LIVE_RUNS = 60;
 let notificationPermissionAsked = false;
+const activeHiddenRunIds = new Set<string>();
+let hiddenRunningTimer: ReturnType<typeof setTimeout> | null = null;
+let mcpStatusRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+const backgroundDirty: BackgroundDirtyFlags = {
+  sessions: false,
+  health: false,
+  stats: false,
+  schedules: false,
+  workflows: false,
+  tools: false,
+  knowledgeGaps: false,
+  services: false,
+  approvals: false,
+  humanInputs: false,
+  workspaceAll: false,
+  watchedTrace: false,
+};
+
+export function consumeBackgroundDirtyFlags(): BackgroundDirtyFlags {
+  const snapshot: BackgroundDirtyFlags = { ...backgroundDirty };
+  backgroundDirty.sessions = false;
+  backgroundDirty.health = false;
+  backgroundDirty.stats = false;
+  backgroundDirty.schedules = false;
+  backgroundDirty.workflows = false;
+  backgroundDirty.tools = false;
+  backgroundDirty.knowledgeGaps = false;
+  backgroundDirty.services = false;
+  backgroundDirty.approvals = false;
+  backgroundDirty.humanInputs = false;
+  backgroundDirty.workspaceAll = false;
+  backgroundDirty.watchedTrace = false;
+  return snapshot;
+}
+
+function addHiddenActiveRun(traceId: string) {
+  activeHiddenRunIds.add(traceId);
+  if (untracked(storeSignals.hiddenRunningCount) > 0) {
+    storeSignals.hiddenRunningCount.set(activeHiddenRunIds.size);
+    return;
+  }
+  if (!hiddenRunningTimer) {
+    hiddenRunningTimer = setTimeout(() => {
+      hiddenRunningTimer = null;
+      if (activeHiddenRunIds.size > 0 && !untracked(isWindowVisible)) {
+        storeSignals.hiddenRunningCount.set(activeHiddenRunIds.size);
+      }
+    }, 1000);
+  }
+}
+
+function removeHiddenActiveRun(traceId: string) {
+  activeHiddenRunIds.delete(traceId);
+  if (activeHiddenRunIds.size === 0) {
+    if (hiddenRunningTimer) {
+      clearTimeout(hiddenRunningTimer);
+      hiddenRunningTimer = null;
+    }
+    if (untracked(storeSignals.hiddenRunningCount) !== 0) {
+      storeSignals.hiddenRunningCount.set(0);
+    }
+  } else if (untracked(storeSignals.hiddenRunningCount) > 0) {
+    storeSignals.hiddenRunningCount.set(activeHiddenRunIds.size);
+  }
+}
+
+export function resetHiddenRunTracking() {
+  activeHiddenRunIds.clear();
+  if (hiddenRunningTimer) {
+    clearTimeout(hiddenRunningTimer);
+    hiddenRunningTimer = null;
+  }
+  if (mcpStatusRefreshTimer) {
+    clearTimeout(mcpStatusRefreshTimer);
+    mcpStatusRefreshTimer = null;
+  }
+  if (untracked(storeSignals.hiddenRunningCount) !== 0) {
+    storeSignals.hiddenRunningCount.set(0);
+  }
+}
+
+function scheduleMcpStatusRefresh(workspaceId: string) {
+  if (mcpStatusRefreshTimer) {
+    clearTimeout(mcpStatusRefreshTimer);
+  }
+  mcpStatusRefreshTimer = setTimeout(() => {
+    mcpStatusRefreshTimer = null;
+    if (!untracked(isWindowVisible)) {
+      backgroundDirty.tools = true;
+      backgroundDirty.workflows = true;
+      backgroundDirty.health = true;
+      return;
+    }
+    if (untracked(getActiveWorkspaceId) === workspaceId) {
+      void refreshTools(workspaceId);
+      void refreshWorkflows(workspaceId);
+    }
+    void refreshHealth();
+  }, 120);
+}
 
 function recordLiveRun(run: RunRecord) {
-  storeSignals.liveRunRecords.update((prev) => ({
-    ...prev,
-    [run.trace_id]: run,
-  }));
+  const selectedId = untracked(getSelectedTraceId);
+  const liveId = untracked(getWorkflowLiveTraceId);
+  storeSignals.liveRunRecords.update((prev) => {
+    const next: Record<string, RunRecord> = {
+      ...prev,
+      [run.trace_id]: run,
+    };
+    const entries = Object.entries(next);
+    if (entries.length <= MAX_TERMINAL_LIVE_RUNS) {
+      return next;
+    }
+    const terminalEvictable: [string, RunRecord][] = [];
+    for (const [id, rec] of entries) {
+      if (isTerminalRunStatus(rec.status) && id !== selectedId && id !== liveId) {
+        terminalEvictable.push([id, rec]);
+      }
+    }
+    if (terminalEvictable.length <= MAX_TERMINAL_LIVE_RUNS) {
+      return next;
+    }
+    terminalEvictable.sort((a, b) => b[1].started_at.localeCompare(a[1].started_at));
+    for (const [id] of terminalEvictable.slice(MAX_TERMINAL_LIVE_RUNS)) {
+      delete next[id];
+    }
+    return next;
+  });
+}
+
+function clearStreamingOutput(traceId: string) {
+  if (!(traceId in untracked(storeSignals.streamingOutputs))) return;
+  storeSignals.streamingOutputs.update((prev) => {
+    if (!(traceId in prev)) return prev;
+    const next = { ...prev };
+    delete next[traceId];
+    return next;
+  });
+}
+
+export function pruneStreamingOutputs() {
+  const live = untracked(storeSignals.liveRunRecords);
+  storeSignals.streamingOutputs.update((prev) => {
+    let changed = false;
+    const next: Record<string, string> = {};
+    for (const [traceId, text] of Object.entries(prev)) {
+      const rec = live[traceId];
+      if (activeHiddenRunIds.has(traceId) || (rec && !isTerminalRunStatus(rec.status))) {
+        next[traceId] = text;
+      } else {
+        changed = true;
+      }
+    }
+    return changed ? next : prev;
+  });
+}
+
+function upsertTraySessionFromFinishedRun(r: RunRecord) {
+  if (r.parent_trace_id) return;
+  const originKind = (r.origin?.kind || r.source || "").trim().toLowerCase();
+  if (originKind === "debug" || originKind === "eval") return;
+  if (
+    (r.source === "schedule" || originKind === "schedule") &&
+    r.status === "completed" &&
+    (r.total_tokens?.total_tokens ?? 0) === 0
+  ) {
+    return;
+  }
+
+  storeSignals.sessions.update((prev) => {
+    const existing = prev.find((s) => s.session_id === r.session_id);
+    const merged: SessionSummary = {
+      session_id: r.session_id,
+      latest_trace_id: r.trace_id,
+      workspace_id: r.workspace_id,
+      workspace_name: r.workspace_name,
+      workflow_name: r.workflow_name,
+      source: r.source,
+      origin: r.origin ?? null,
+      status: r.status,
+      run_count: (existing?.run_count ?? 0) + 1,
+      pending_approvals: existing?.pending_approvals ?? 0,
+      input_preview: existing?.input_preview ?? "",
+      output_preview: (r.final_output ?? r.error ?? "").slice(0, 160),
+      total_tokens: r.total_tokens,
+      latency_ms: r.latency_ms,
+      started_at: existing?.started_at ?? r.started_at,
+      updated_at: r.finished_at ?? r.started_at,
+    };
+    return [merged, ...prev.filter((s) => s.session_id !== r.session_id)].slice(0, 50);
+  });
 }
 
 export async function setRunsOriginFilter(
@@ -137,7 +340,12 @@ export async function refreshSessions() {
   storeSignals.runs.set(res.runs);
 
   if (!getSelectedTraceId() && res.runs.length > 0) {
-    await selectTrace(res.runs[0].trace_id);
+    const firstId = res.runs[0].trace_id;
+    if (storeSignals.runDetailOpen()) {
+      await selectTrace(firstId);
+    } else {
+      storeSignals.selectedTraceId.set(firstId);
+    }
   }
 }
 
@@ -307,13 +515,15 @@ export async function submitHumanInput(
 }
 
 async function notifyPendingApproval(apr: ApprovalRequestRecord) {
-  pushToast({
-    id: `apr_${apr.approval_id}`,
-    title: L(`Approval needed: ${apr.tool_name}`, `等待审批：${apr.tool_name}`),
-    description: `${apr.workflow_name} · ${apr.step_id}`,
-    tone: "warning",
-    timeoutMs: 8000,
-  });
+  if (untracked(isWindowVisible)) {
+    pushToast({
+      id: `apr_${apr.approval_id}`,
+      title: L(`Approval needed: ${apr.tool_name}`, `等待审批：${apr.tool_name}`),
+      description: `${apr.workflow_name} · ${apr.step_id}`,
+      tone: "warning",
+      timeoutMs: 8000,
+    });
+  }
 
   if (!desktopAvailable) return;
   try {
@@ -347,7 +557,138 @@ function refreshIfWatchingTrace(traceId: string) {
   }
 }
 
+function isWatchingTrace(traceId: string): boolean {
+  return (
+    traceId === untracked(getSelectedTraceId) || traceId === untracked(getWorkflowLiveTraceId)
+  );
+}
+
+function handleHiddenIncomingEvent(evt: RunEvent) {
+  switch (evt.event) {
+    case "run_started": {
+      const r = evt.data.run;
+      recordLiveRun(r);
+      addHiddenActiveRun(r.trace_id);
+      backgroundDirty.sessions = true;
+      backgroundDirty.health = true;
+      backgroundDirty.stats = true;
+      if (isWatchingTrace(r.trace_id)) {
+        backgroundDirty.watchedTrace = true;
+      }
+      break;
+    }
+    case "step_started":
+    case "step_stream_delta":
+    case "step_finished": {
+      if (isWatchingTrace(evt.data.trace_id)) {
+        backgroundDirty.watchedTrace = true;
+      }
+      break;
+    }
+    case "approval_requested": {
+      const apr = evt.data.approval;
+      backgroundDirty.sessions = true;
+      backgroundDirty.stats = true;
+      backgroundDirty.watchedTrace = true;
+      void refreshApprovals();
+      void notifyPendingApproval(apr);
+      break;
+    }
+    case "approval_resolved": {
+      const apr = evt.data.approval;
+      dismissToast(`apr_${apr.approval_id}`);
+      backgroundDirty.sessions = true;
+      backgroundDirty.stats = true;
+      backgroundDirty.watchedTrace = true;
+      void refreshApprovals();
+      break;
+    }
+    case "human_input_requested": {
+      const req = evt.data;
+      storeSignals.pendingHumanInputs.update((list) => {
+        const filtered = list.filter((item) => item.request_id !== req.request_id);
+        return [{ ...req, created_at: new Date().toISOString() }, ...filtered];
+      });
+      updateDockBadge(untracked(getPendingAttentionCount));
+      backgroundDirty.sessions = true;
+      backgroundDirty.watchedTrace = true;
+      void refreshHumanInputs();
+      break;
+    }
+    case "human_input_resolved": {
+      const ev = evt.data;
+      storeSignals.pendingHumanInputs.update((list) =>
+        list.filter((item) => item.request_id !== ev.request_id),
+      );
+      updateDockBadge(untracked(getPendingAttentionCount));
+      backgroundDirty.sessions = true;
+      backgroundDirty.watchedTrace = true;
+      void refreshHumanInputs();
+      break;
+    }
+    case "run_finished": {
+      const r = evt.data.run;
+      removeHiddenActiveRun(r.trace_id);
+      recordLiveRun(r);
+      clearStreamingOutput(r.trace_id);
+      backgroundDirty.sessions = true;
+      backgroundDirty.health = true;
+      backgroundDirty.stats = true;
+      if (
+        r.source === "schedule" ||
+        untracked(getScheduleStatuses).some((s) => s.workflow_name === r.workflow_name) ||
+        (r.total_tokens?.total_tokens ?? 0) > 0
+      ) {
+        backgroundDirty.schedules = true;
+      }
+      const activeWsId = untracked(getActiveWorkspaceId);
+      if ((r.total_tokens?.total_tokens ?? 0) > 0 && r.workspace_id === activeWsId) {
+        backgroundDirty.workflows = true;
+      }
+      if (
+        r.workspace_id === activeWsId &&
+        r.origin?.kind !== "eval" &&
+        r.origin?.kind !== "debug"
+      ) {
+        backgroundDirty.knowledgeGaps = true;
+      }
+      if (isWatchingTrace(r.trace_id)) {
+        backgroundDirty.watchedTrace = true;
+      }
+      upsertTraySessionFromFinishedRun(r);
+      break;
+    }
+    case "mcp_status_changed": {
+      if (evt.data.workspace_id === untracked(getActiveWorkspaceId)) {
+        storeSignals.mcpServers.set(evt.data.servers);
+        backgroundDirty.tools = true;
+        backgroundDirty.workflows = true;
+      }
+      backgroundDirty.health = true;
+      break;
+    }
+    case "workspace_changed": {
+      if (evt.data.workspace_id === untracked(getActiveWorkspaceId)) {
+        backgroundDirty.workspaceAll = true;
+      }
+      backgroundDirty.stats = true;
+      break;
+    }
+    case "service_status_changed": {
+      if (evt.data.workspace_id === untracked(getActiveWorkspaceId)) {
+        void refreshServices(evt.data.workspace_id);
+      }
+      break;
+    }
+  }
+}
+
 export function handleIncomingEvent(evt: RunEvent) {
+  if (!untracked(isWindowVisible)) {
+    handleHiddenIncomingEvent(evt);
+    return;
+  }
+
   switch (evt.event) {
     case "run_started": {
       const r = evt.data.run;
@@ -360,21 +701,20 @@ export function handleIncomingEvent(evt: RunEvent) {
         getSelectedTraceId() === r.trace_id ||
         (!getSelectedTraceId() && r.origin?.kind !== "debug" && r.origin?.kind !== "eval")
       ) {
-        void selectTrace(r.trace_id);
+        if (storeSignals.runDetailOpen()) {
+          void selectTrace(r.trace_id);
+        } else {
+          storeSignals.selectedTraceId.set(r.trace_id);
+        }
       }
       refreshIfWatchingTrace(r.trace_id);
       storeSignals.conversationRevision.update((n) => n + 1);
-      if (r.source === "cli" || r.source === "http" || r.source === "schedule") {
+      if ((r.source === "cli" || r.source === "http") && r.origin?.kind !== "schedule") {
         pushToast({
-          title:
-            r.source === "schedule"
-              ? r.workflow_name.startsWith("job:")
-                ? L("Scheduled task triggered", "定时任务已触发")
-                : L("Scheduled workflow triggered", "定时工作流已触发")
-              : L(
-                  `External ${r.source.toUpperCase()} run started`,
-                  `外部 ${r.source.toUpperCase()} 运行已启动`,
-                ),
+          title: L(
+            `External ${r.source.toUpperCase()} run started`,
+            `外部 ${r.source.toUpperCase()} 运行已启动`,
+          ),
           description: `${r.workflow_name} (${r.trace_id})`,
           tone: "info",
         });
@@ -394,7 +734,6 @@ export function handleIncomingEvent(evt: RunEvent) {
       break;
     }
     case "step_finished": {
-      void refreshStats();
       refreshIfWatchingTrace(evt.data.trace_id);
       break;
     }
@@ -441,6 +780,7 @@ export function handleIncomingEvent(evt: RunEvent) {
     case "run_finished": {
       const r = evt.data.run;
       recordLiveRun(r);
+      clearStreamingOutput(r.trace_id);
       void refreshSessions();
       void refreshHealth();
       void refreshStats();
@@ -475,11 +815,10 @@ export function handleIncomingEvent(evt: RunEvent) {
     case "mcp_status_changed": {
       if (evt.data.workspace_id === getActiveWorkspaceId()) {
         storeSignals.mcpServers.set(evt.data.servers);
-        void refreshTools(evt.data.workspace_id);
-        void refreshWorkflows(evt.data.workspace_id);
-        void refreshActiveWorkflowDiagnostics(evt.data.workspace_id);
+        scheduleMcpStatusRefresh(evt.data.workspace_id);
+      } else {
+        void refreshHealth();
       }
-      void refreshHealth();
       break;
     }
     case "workspace_changed": {
