@@ -5950,11 +5950,93 @@ test("suppresses background UI refreshes and toasts while hidden to tray", () =>
   }
 });
 
+test(
+  "renders engine storage footprint, updates retention preferences, and runs cleanup",
+  async () => {
+    let appRef: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      const app = await open("./App.tsx", {
+        platform: "macos",
+        width: 1320,
+        height: 840,
+      });
+      appRef = app;
 
+      await app.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app.press("id:nav-settings");
+      await app.waitFor("id:settings-tab-engine", { timeout: 10_000 });
+      await app.press("id:settings-tab-engine");
 
+      await app.waitFor("id:settings-engine-retention-card", { timeout: 10_000 });
+      await app.scroll("id:settings-engine-retention-card", 450);
+      await app.waitFor("id:storage-footprint-summary", { timeout: 10_000 });
+      await app.waitFor("id:storage-cleanup-btn", { timeout: 10_000 });
 
+      await app.waitUntil(
+        () =>
+          app.texts().some(
+            (t) => t.includes("SQLite") || t.includes("数据库"),
+          ),
+        { timeout: 10_000 },
+      );
 
+      expect(app.accessibility("id:retention-empty-patrol-24")?.selected).toBe(true);
+      expect(app.accessibility("id:retention-skip-empty-jsonl")?.checked).toBe("true");
 
+      await app.press("id:retention-empty-patrol-6");
+      await app.waitUntil(
+        () => app.accessibility("id:retention-empty-patrol-6")?.selected === true,
+        { timeout: 5_000 },
+      );
 
+      await app.press("id:retention-runs-days-14");
+      await app.waitUntil(
+        () => app.accessibility("id:retention-runs-days-14")?.selected === true,
+        { timeout: 5_000 },
+      );
 
+      await app.press("id:retention-skip-empty-jsonl");
+      await app.waitUntil(
+        () => app.accessibility("id:retention-skip-empty-jsonl")?.checked === "false",
+        { timeout: 5_000 },
+      );
+
+      const readStoredRetention = () => {
+        const entry = Object.entries(app.storage()).find(([k]) =>
+          k.endsWith("marklet.prefs.v1"),
+        );
+        return entry ? JSON.parse(entry[1])?.retention : null;
+      };
+      await app.waitUntil(
+        () => readStoredRetention()?.emptyPatrolRetentionHours === 6,
+        { timeout: 5_000 },
+      );
+      expect(readStoredRetention()).toEqual({
+        emptyPatrolRetentionHours: 6,
+        runRetentionDays: 14,
+        traceLogRetentionDays: 7,
+        skipEmptyPatrolTraceLogs: false,
+      });
+
+      await app.press("id:storage-cleanup-btn");
+      await app.waitUntil(
+        () =>
+          app.texts().some(
+            (t) =>
+              t.includes("Storage cleanup complete") ||
+              t.includes("存储清理完成"),
+          ),
+        { timeout: 10_000 },
+      );
+
+      await app.press("id:settings-tab-customize");
+      await app.waitFor("id:pref-reset-btn", { timeout: 10_000 });
+      await app.press("id:pref-reset-btn");
+      await app.wait(200);
+    } finally {
+      appRef?.dispose();
+    }
+  },
+  30_000,
+);
 

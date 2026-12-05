@@ -3,8 +3,8 @@ use chrono::{DateTime, Utc};
 use crate::engine::events::{RunDetail, RunRecord, RunStatus, StepExecutionRecord};
 
 use super::rows::{
-    collect_descendant_trace_ids, parse_origin_filter, query_all, query_optional, row_str,
-    row_to_approval, row_to_run, row_to_step, row_to_workspace, summarize_trace_steps,
+    collect_descendant_trace_ids, parse_origin_filter, query_all, query_optional, row_i64,
+    row_str, row_to_approval, row_to_run, row_to_step, row_to_workspace, summarize_trace_steps,
     APPROVAL_SELECT_COLS, EFFECTIVE_ORIGIN_KIND_SQL, RUN_SELECT_COLS, STEP_SELECT_COLS,
 };
 use super::sqlite_shim::{params, Value};
@@ -629,6 +629,18 @@ impl TursoStore {
             |row| row_str(row, 0),
         )
         .await
+    }
+
+    pub async fn has_child_runs(&self, trace_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().await;
+        let found = query_optional(
+            &conn,
+            "SELECT 1 FROM runs WHERE parent_trace_id = ?1 LIMIT 1",
+            params![trace_id],
+            |row| row_i64(row, 0),
+        )
+        .await?;
+        Ok(found.is_some())
     }
 
     pub async fn cancel_run_row(

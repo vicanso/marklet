@@ -2,6 +2,7 @@ mod approvals_and_stats;
 pub mod conversations;
 pub mod evals_and_feedback;
 pub mod knowledge_gaps;
+pub mod retention;
 mod rows;
 mod runs_and_steps;
 mod sqlite_shim;
@@ -25,6 +26,7 @@ pub use evals_and_feedback::{
     FeedbackRecord,
 };
 pub use knowledge_gaps::{KnowledgeGapGroup, KnowledgeGapRunRef, KnowledgeGapSignals};
+pub use retention::{DbStorageCounts, StorePruneResult};
 pub use rows::preview_input as preview_run_input;
 pub use runs_and_steps::RunListFilter;
 use rows::ensure_column;
@@ -341,6 +343,11 @@ impl TursoStore {
         ensure_column(&conn, "run_steps", "parallel_group", "TEXT").await?;
         ensure_column(&conn, "run_steps", "citations_json", "TEXT").await?;
         ensure_column(&conn, "approvals", "edited_args_json", "TEXT").await?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs(parent_trace_id) WHERE parent_trace_id IS NOT NULL;",
+        )
+        .await
+        .map_err(|e| e.to_string())?;
 
         Ok(Self {
             conn: Mutex::new(conn),

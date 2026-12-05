@@ -148,6 +148,7 @@ pub struct RunTaskState {
     pub actor: Option<Actor>,
     pub conversation: Option<crate::engine::conversation::ConversationContext>,
     pub test_mode: bool,
+    pub deferred_trace_steps: Option<Arc<Mutex<Vec<crate::engine::events::StepExecutionRecord>>>>,
 }
 
 tokio::task_local! {

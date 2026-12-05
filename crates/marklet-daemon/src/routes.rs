@@ -38,10 +38,11 @@ use registry_and_secrets::{
     upsert_model_route, upsert_tool_route,
 };
 use runs_and_schedules::{
-    cancel_run_route, decide_approval, delete_service_route, get_run_detail, get_session_detail,
-    get_stats_route, list_approvals, list_human_inputs, list_schedules_route, list_services_route,
-    list_sessions, preview_schedule_route, restart_service_route, save_schedules_yaml_route,
-    start_run, start_service_route, stop_service_route, submit_human_input, toggle_service_route,
+    cancel_run_route, cleanup_storage_route, decide_approval, delete_service_route, get_run_detail,
+    get_session_detail, get_stats_route, get_storage_stats_route, list_approvals,
+    list_human_inputs, list_schedules_route, list_services_route, list_sessions,
+    preview_schedule_route, restart_service_route, save_schedules_yaml_route, start_run,
+    start_service_route, stop_service_route, submit_human_input, toggle_service_route,
     upsert_service_route, webhook_trigger_route,
 };
 use workspaces_and_workflows::{
@@ -246,6 +247,8 @@ pub fn router(state: Arc<DaemonState>) -> Router {
             "/api/v1/preferences",
             get(get_preferences_route).put(save_preferences_route),
         )
+        .route("/api/v1/storage", get(get_storage_stats_route))
+        .route("/api/v1/storage/cleanup", post(cleanup_storage_route))
         .route("/api/v1/sessions", get(list_sessions))
         .route("/api/v1/sessions/{session_id}", get(get_session_detail))
         .route("/api/v1/runs", get(list_sessions).post(start_run))

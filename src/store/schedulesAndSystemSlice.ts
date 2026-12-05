@@ -1,6 +1,8 @@
 import { L } from "../lib/i18n";
 import { savePersistedStatsRange, savePersistedStatsScope } from "../lib/preferences";
+import { formatBytes } from "../lib/statusFormat";
 import { pushToast } from "../ui";
+import { refreshSessions } from "./runsAndEventsSlice";
 import {
   apiJson,
   getActiveWorkspaceId,
@@ -20,6 +22,8 @@ import type {
   StatsOverview,
   StatsRange,
   StatsScope,
+  StorageCleanupResult,
+  StorageStatsOverview,
   WorkflowDetail,
 } from "./types";
 import { refreshWorkflows } from "./workflowsAndTestsSlice";
@@ -31,6 +35,35 @@ export async function refreshHealth() {
   } catch {
     // ignore transient poll failure
   }
+}
+
+export async function refreshStorageStats(): Promise<StorageStatsOverview | null> {
+  try {
+    const res = await apiJson<{ storage: StorageStatsOverview }>("GET", "/api/v1/storage");
+    storeSignals.storageStats.set(res.storage);
+    return res.storage;
+  } catch {
+    return null;
+  }
+}
+
+export async function cleanupStorage(vacuum = true): Promise<StorageCleanupResult | null> {
+  const res = await apiJson<{ result: StorageCleanupResult }>(
+    "POST",
+    "/api/v1/storage/cleanup",
+    { vacuum },
+  );
+  storeSignals.storageStats.set(res.result.storage);
+  await Promise.allSettled([refreshSessions(), refreshStats(), refreshSchedules()]);
+  pushToast({
+    title: L("Storage cleanup complete", "存储清理完成"),
+    description: L(
+      `Removed ${res.result.deleted_runs} runs, ${res.result.deleted_log_files} log files (${formatBytes(res.result.freed_bytes)} freed).`,
+      `已清理 ${res.result.deleted_runs} 条运行记录、${res.result.deleted_log_files} 个日志文件，释放 ${formatBytes(res.result.freed_bytes)} 空间。`,
+    ),
+    tone: "success",
+  });
+  return res.result;
 }
 
 export async function refreshStats() {

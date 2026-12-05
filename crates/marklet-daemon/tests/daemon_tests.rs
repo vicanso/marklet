@@ -5414,3 +5414,261 @@ parent:{{steps.call_sub.output}}
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn storage_retention_pruning_skip_empty_jsonl_and_vacuum() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon init");
+
+    // 1. Create empty_patrol (0 tokens) and alert_patrol (LLM >0 tokens) in starter workspace
+    let empty_wf = json!({
+        "name": "empty_patrol",
+        "content": "---\nname: empty_patrol\nmodel: mock-smart\nsteps:\n  - id: done\n    type: end\n---\n\n## done\nok\n"
+    })
+    .to_string();
+    let (st_ew, raw_ew) = state
+        .in_process_request("POST", "/api/v1/workspaces/starter/workflows", Some(empty_wf))
+        .await
+        .unwrap();
+    assert_eq!(st_ew, 200, "create empty_patrol failed: {raw_ew}");
+
+    let alert_wf = json!({
+        "name": "alert_patrol",
+        "content": "---\nname: alert_patrol\nmodel: mock-smart\nsteps:\n  - id: answer\n    type: llm\n    terminal: true\n---\n\n## answer\nInspect alert {{input.msg}}\n"
+    })
+    .to_string();
+    let (st_aw, raw_aw) = state
+        .in_process_request("POST", "/api/v1/workspaces/starter/workflows", Some(alert_wf))
+        .await
+        .unwrap();
+    assert_eq!(st_aw, 200, "create alert_patrol failed: {raw_aw}");
+
+    let poll_completed = |tid: String| {
+        let state_c = state.clone();
+        async move {
+            for _ in 0..60 {
+                let (_, det_raw) = state_c
+                    .in_process_request("GET", &format!("/api/v1/runs/{tid}"), None)
+                    .await
+                    .unwrap();
+                let det: Value = serde_json::from_str(&det_raw).unwrap();
+                if det["detail"]["run"]["status"] == "completed" {
+                    return det;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("run {tid} did not complete in time");
+        }
+    };
+
+    // 2. Execute empty_patrol 2 times as schedule -> must succeed with 0 tokens and write NO JSONL logs
+    for idx in 0..2 {
+        let run_req = json!({
+            "workspace_id": "starter",
+            "workflow_name": "empty_patrol",
+            "source": "schedule",
+            "origin": { "kind": "schedule", "trigger_id": "empty_patrol" },
+            "input": { "tick": idx }
+        })
+        .to_string();
+        let (st, raw) = state
+            .in_process_request("POST", "/api/v1/runs", Some(run_req))
+            .await
+            .unwrap();
+        assert_eq!(st, 202, "{raw}");
+        let tid = serde_json::from_str::<Value>(&raw).unwrap()["run"]["trace_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let det = poll_completed(tid).await;
+        assert_eq!(det["detail"]["run"]["total_tokens"]["total_tokens"], 0);
+    }
+
+    // Seed 2 older (30h ago) empty patrols on empty_patrol and 1 older (30h ago) >0-token patrol on alert_patrol
+    let now = chrono::Utc::now();
+    for (tid, wf, tokens) in [
+        ("trc_seed_ep_old_1", "empty_patrol", 0u64),
+        ("trc_seed_ep_old_2", "empty_patrol", 0u64),
+        ("trc_seed_alert_old", "alert_patrol", 25u64),
+    ] {
+        let started = (now - chrono::Duration::hours(30)).to_rfc3339();
+        let finished = (now - chrono::Duration::hours(30) + chrono::Duration::seconds(1)).to_rfc3339();
+        let run = marklet_core::engine::events::RunRecord {
+            trace_id: tid.to_string(),
+            session_id: format!("sess_{tid}"),
+            workspace_id: "starter".to_string(),
+            workspace_name: "Starter Workspace".to_string(),
+            workflow_name: wf.to_string(),
+            source: "schedule".to_string(),
+            origin: marklet_core::engine::events::RunOrigin {
+                kind: "schedule".to_string(),
+                trigger_id: Some(wf.to_string()),
+            },
+            actor: marklet_core::config::actors::Actor::local(),
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Completed,
+            input_json: json!({ "seeded": tid }),
+            final_output: Some("ok".to_string()),
+            error: None,
+            total_tokens: marklet_core::llm::TokenUsage {
+                prompt_tokens: tokens,
+                completion_tokens: 0,
+                total_tokens: tokens,
+                ..Default::default()
+            },
+            latency_ms: 5,
+            started_at: started.clone(),
+            finished_at: Some(finished.clone()),
+        };
+        let mut step = marklet_core::engine::events::StepExecutionRecord {
+            id: 0,
+            trace_id: tid.to_string(),
+            step_index: 0,
+            step_id: "done".to_string(),
+            step_type: "end".to_string(),
+            status: RunStatus::Completed,
+            model: None,
+            input_summary: "in".to_string(),
+            output_text: "ok".to_string(),
+            output_json: None,
+            tool_calls: Vec::new(),
+            citations: Vec::new(),
+            branch_decision: None,
+            token_usage: marklet_core::llm::TokenUsage::default(),
+            reasoning_text: None,
+            attempts: 1,
+            latency_ms: 2,
+            error: None,
+            started_at: started,
+            finished_at: Some(finished),
+            parallel_group: None,
+        };
+        state.store.insert_run(&run).await.unwrap();
+        step.id = state.store.insert_step(&step).await.unwrap();
+        state.store.finish_step(&step).await.unwrap();
+        state.store.finish_run(&run).await.unwrap();
+    }
+
+    let starter_ws = state
+        .store
+        .list_workspaces()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| w.id == "starter")
+        .expect("starter workspace");
+    let logs_dir = std::path::PathBuf::from(&starter_ws.path).join("logs");
+    let (empty_log_files, _) =
+        marklet_core::store::trace_jsonl::workspace_trace_logs_usage(std::path::Path::new(
+            &starter_ws.path,
+        ));
+    assert_eq!(
+        empty_log_files, 0,
+        "empty scheduled patrols should skip writing traces-*.jsonl"
+    );
+
+    // 3. Execute alert_patrol once as schedule -> consumes >0 tokens and DOES write traces-*.jsonl
+    let alert_req = json!({
+        "workspace_id": "starter",
+        "workflow_name": "alert_patrol",
+        "source": "schedule",
+        "origin": { "kind": "schedule", "trigger_id": "alert_patrol" },
+        "input": { "msg": "cpu high" }
+    })
+    .to_string();
+    let (st_al, raw_al) = state
+        .in_process_request("POST", "/api/v1/runs", Some(alert_req))
+        .await
+        .unwrap();
+    assert_eq!(st_al, 202, "{raw_al}");
+    let alert_tid = serde_json::from_str::<Value>(&raw_al).unwrap()["run"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let alert_det = poll_completed(alert_tid).await;
+    assert!(
+        alert_det["detail"]["run"]["total_tokens"]["total_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "alert_patrol should consume >0 tokens: {alert_det}"
+    );
+
+    let (after_alert_files, _) =
+        marklet_core::store::trace_jsonl::workspace_trace_logs_usage(std::path::Path::new(
+            &starter_ws.path,
+        ));
+    assert_eq!(
+        after_alert_files, 1,
+        "non-empty scheduled patrol should flush traces-*.jsonl"
+    );
+
+    // 4. Plant an expired JSONL file and verify GET /api/v1/storage
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    let expired_log = logs_dir.join("traces-2020-01-01.jsonl");
+    std::fs::write(&expired_log, b"{\"expired\":true}\n").unwrap();
+
+    let (st_stor1, raw_stor1) = state
+        .in_process_request("GET", "/api/v1/storage", None)
+        .await
+        .unwrap();
+    assert_eq!(st_stor1, 200, "{raw_stor1}");
+    let stor1: Value = serde_json::from_str(&raw_stor1).unwrap();
+    assert_eq!(stor1["storage"]["runs_count"], 6, "{stor1}");
+    assert_eq!(stor1["storage"]["empty_patrol_runs_count"], 4, "{stor1}");
+    assert_eq!(stor1["storage"]["trace_log_files"], 2, "{stor1}");
+
+    // 5. Verify default 24h retention and round-trip PUT /api/v1/preferences
+    let (st_pref, raw_pref) = state
+        .in_process_request("GET", "/api/v1/preferences", None)
+        .await
+        .unwrap();
+    assert_eq!(st_pref, 200, "{raw_pref}");
+    let mut prefs_val = serde_json::from_str::<Value>(&raw_pref).unwrap()["preferences"].clone();
+    assert_eq!(
+        prefs_val["retention"]["empty_patrol_retention_hours"], 24,
+        "{prefs_val}"
+    );
+    prefs_val["retention"]["empty_patrol_retention_hours"] = json!(24);
+    prefs_val["retention"]["trace_log_retention_days"] = json!(7);
+
+    let (st_save_pref, raw_save_pref) = state
+        .in_process_request("PUT", "/api/v1/preferences", Some(prefs_val.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(st_save_pref, 200, "{raw_save_pref}");
+
+    // 6. POST /api/v1/storage/cleanup with vacuum: true compacts DB & prunes >24h empty patrols + expired log
+    let (st_clean, raw_clean) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/storage/cleanup",
+            Some(json!({ "vacuum": true }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_clean, 200, "{raw_clean}");
+    let clean_v: Value = serde_json::from_str(&raw_clean).unwrap();
+    assert_eq!(clean_v["result"]["vacuumed"], true, "{clean_v}");
+    assert_eq!(
+        clean_v["result"]["storage"]["empty_patrol_runs_count"], 2,
+        "{clean_v}"
+    );
+    assert_eq!(clean_v["result"]["storage"]["runs_count"], 4, "{clean_v}");
+    assert_eq!(
+        clean_v["result"]["storage"]["trace_log_files"], 1,
+        "{clean_v}"
+    );
+    assert!(!expired_log.exists());
+
+    state.shutdown().await;
+}

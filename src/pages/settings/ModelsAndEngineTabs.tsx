@@ -1,10 +1,17 @@
 import { Clipboard, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { formatProviderLabel } from "../../lib/modelI18n";
-import { getEditorFontSize, getPreferencesFilePath } from "../../lib/preferences";
+import {
+  getEditorFontSize,
+  getPreferencesFilePath,
+  getRetentionPolicy,
+  updateRetentionPolicy,
+} from "../../lib/preferences";
+import { formatBytes, formatIntComma } from "../../lib/statusFormat";
 import { formatDuration } from "../../lib/time";
 import { extractModelSecretKey } from "../../lib/workflowSerializer";
 import {
+  cleanupStorage,
   deleteModel,
   getActiveWorkspaceId,
   getDaemonHealth,
@@ -15,6 +22,8 @@ import {
   getModelsYamlDraft,
   getSandboxAllowedHosts,
   getSecrets,
+  getStorageStats,
+  refreshStorageStats,
   refreshTools,
   saveModelsYaml,
   saveSandboxAllowedHosts,
@@ -37,6 +46,7 @@ import {
   Segmented,
   SettingsGroup,
   SettingsItem,
+  Switch,
 } from "../../ui";
 import { SandboxNetworkCard } from "../tools/SandboxNetworkCard";
 
@@ -318,7 +328,25 @@ export function ModelsSettingsTab(props: {
 
 export function EngineSettingsTab() {
   const savingSandboxHosts = signal(false);
+  const cleaningStorage = signal(false);
   void refreshTools().catch(() => {});
+  void refreshStorageStats().catch(() => {});
+
+  const handleCleanupStorage = async () => {
+    if (cleaningStorage()) return;
+    cleaningStorage.set(true);
+    try {
+      await cleanupStorage(true);
+    } catch (err) {
+      pushToast({
+        title: L("Storage cleanup failed", "存储清理失败"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      cleaningStorage.set(false);
+    }
+  };
 
   const handleSaveSandboxHosts = async (hosts: string[]) => {
     if (savingSandboxHosts()) return;
@@ -443,6 +471,165 @@ export function EngineSettingsTab() {
         saving={savingSandboxHosts()}
         onSave={(hosts) => void handleSaveSandboxHosts(hosts)}
       />
+
+      <SettingsGroup
+        testID="settings-engine-retention-card"
+        title={L("Storage & Data Retention", "存储与数据清理")}
+        hint={L(
+          "Automatically expires 0-token scheduled patrols, older run history, and JSONL trace logs, and lets you compact SQLite pages.",
+          "自动按时清理 0 Token 定时空巡检、过期运行记录与 JSONL 轨迹日志，并支持压缩 SQLite 空间。",
+        )}
+      >
+        <>
+          <SettingsItem first>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                <Text style={{ fontSize: 14, color: colors.text }}>
+                  {L("Local storage footprint", "当前本地存储占用")}
+                </Text>
+                <Text testID="storage-footprint-summary" style={{ fontSize: 12.5, color: colors.muted }}>
+                  {(() => {
+                    const st = getStorageStats();
+                    if (!st) return L("Calculating database and trace log size…", "正在统计数据库与日志占用…");
+                    const dbTotal = st.db_bytes + st.wal_bytes;
+                    return L(
+                      `Total ${formatBytes(st.total_bytes)} · SQLite ${formatBytes(dbTotal)} (${formatIntComma(st.runs_count)} runs, ${formatIntComma(st.empty_patrol_runs_count)} empty patrols) · JSONL ${formatBytes(st.trace_logs_bytes)} (${st.trace_log_files} files)`,
+                      `共 ${formatBytes(st.total_bytes)} · 数据库 ${formatBytes(dbTotal)}（${formatIntComma(st.runs_count)} 条运行，含 ${formatIntComma(st.empty_patrol_runs_count)} 条空巡检）· JSONL 日志 ${formatBytes(st.trace_logs_bytes)}（${st.trace_log_files} 个文件）`,
+                    );
+                  })()}
+                </Text>
+              </View>
+              <Button
+                size="sm"
+                variant="outline"
+                icon="trash"
+                testID="storage-cleanup-btn"
+                label={L("Clean Up & Compact", "立即清理并压缩")}
+                loading={cleaningStorage()}
+                onPress={() => void handleCleanupStorage()}
+              />
+            </View>
+          </SettingsItem>
+          <SettingsItem>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+              <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
+                <Text style={{ fontSize: 14, color: colors.text }}>
+                  {L("Empty patrol retention", "空巡检保留时长")}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                  {L(
+                    "How long to keep completed 0-token scheduled checks.",
+                    "已完成且未消耗 Token 的定时空巡检保留时长。",
+                  )}
+                </Text>
+              </View>
+              <View testID="retention-empty-patrol">
+                <Segmented
+                  size="small"
+                  value={String(
+                    [6, 24, 72, 0].includes(getRetentionPolicy().emptyPatrolRetentionHours)
+                      ? getRetentionPolicy().emptyPatrolRetentionHours
+                      : 24,
+                  )}
+                  options={[
+                    { value: "6", label: L("6h", "6 小时"), testID: "retention-empty-patrol-6" },
+                    { value: "24", label: L("24h", "24 小时"), testID: "retention-empty-patrol-24" },
+                    { value: "72", label: L("72h", "72 小时"), testID: "retention-empty-patrol-72" },
+                    { value: "0", label: L("Same as runs", "同常规"), testID: "retention-empty-patrol-0" },
+                  ]}
+                  onChange={(v) => updateRetentionPolicy({ emptyPatrolRetentionHours: Number(v) })}
+                />
+              </View>
+            </View>
+          </SettingsItem>
+          <SettingsItem>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={{ fontSize: 14, color: colors.text }}>
+                  {L("Skip empty patrol JSONL logs", "跳过空巡检 JSONL 日志写入")}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                  {L(
+                    "Only write disk trace JSONL for scheduled patrols when they fail, consume tokens, or trigger sub-workflows.",
+                    "定时巡检未出错、未消耗 Token 且未触发子工作流时，不写入磁盘 traces-*.jsonl 文件。",
+                  )}
+                </Text>
+              </View>
+              <Switch
+                testID="retention-skip-empty-jsonl"
+                checked={getRetentionPolicy().skipEmptyPatrolTraceLogs}
+                onChange={(checked) => updateRetentionPolicy({ skipEmptyPatrolTraceLogs: checked })}
+              />
+            </View>
+          </SettingsItem>
+          <SettingsItem>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+              <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
+                <Text style={{ fontSize: 14, color: colors.text }}>
+                  {L("Run history retention", "运行记录保留时长")}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                  {L(
+                    "Unresolved negative-feedback runs are preserved automatically.",
+                    "带有未处理负反馈（差评）的运行记录会自动豁免保留。",
+                  )}
+                </Text>
+              </View>
+              <View testID="retention-runs-days">
+                <Segmented
+                  size="small"
+                  value={String(
+                    [7, 14, 30, 90, 0].includes(getRetentionPolicy().runRetentionDays)
+                      ? getRetentionPolicy().runRetentionDays
+                      : 30,
+                  )}
+                  options={[
+                    { value: "7", label: L("7d", "7 天"), testID: "retention-runs-days-7" },
+                    { value: "14", label: L("14d", "14 天"), testID: "retention-runs-days-14" },
+                    { value: "30", label: L("30d", "30 天"), testID: "retention-runs-days-30" },
+                    { value: "90", label: L("90d", "90 天"), testID: "retention-runs-days-90" },
+                    { value: "0", label: L("Forever", "永久"), testID: "retention-runs-days-0" },
+                  ]}
+                  onChange={(v) => updateRetentionPolicy({ runRetentionDays: Number(v) })}
+                />
+              </View>
+            </View>
+          </SettingsItem>
+          <SettingsItem>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+              <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
+                <Text style={{ fontSize: 14, color: colors.text }}>
+                  {L("Trace log retention", "JSONL 日志保留时长")}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                  {L(
+                    "Automatically prunes expired workspaces/*/logs/traces-*.jsonl files.",
+                    "自动清理超过期限的 workspaces/*/logs/traces-*.jsonl 历史日志文件。",
+                  )}
+                </Text>
+              </View>
+              <View testID="retention-logs-days">
+                <Segmented
+                  size="small"
+                  value={String(
+                    [3, 7, 14, 30, 0].includes(getRetentionPolicy().traceLogRetentionDays)
+                      ? getRetentionPolicy().traceLogRetentionDays
+                      : 7,
+                  )}
+                  options={[
+                    { value: "3", label: L("3d", "3 天"), testID: "retention-logs-days-3" },
+                    { value: "7", label: L("7d", "7 天"), testID: "retention-logs-days-7" },
+                    { value: "14", label: L("14d", "14 天"), testID: "retention-logs-days-14" },
+                    { value: "30", label: L("30d", "30 天"), testID: "retention-logs-days-30" },
+                    { value: "0", label: L("Forever", "永久"), testID: "retention-logs-days-0" },
+                  ]}
+                  onChange={(v) => updateRetentionPolicy({ traceLogRetentionDays: Number(v) })}
+                />
+              </View>
+            </View>
+          </SettingsItem>
+        </>
+      </SettingsGroup>
 
       <SettingsGroup
         title={L("CLI & HTTP examples", "CLI 与 HTTP 调用示例")}

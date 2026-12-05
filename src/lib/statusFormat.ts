@@ -140,6 +140,15 @@ export function formatCompactTokens(n: number): string {
   return formatIntComma(n);
 }
 
+/** Human-readable byte size formatter (`0 B`, `12.4 KB`, `54.2 MB`, `1.20 GB`). */
+export function formatBytes(bytes?: number | null): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 /** Localize a run's RunOrigin kind (with legacy `source` fallback) into canonical bilingual labels. */
 export function localizeOriginKind(source: string, origin?: RunOrigin | null): string {
   const kind = (origin?.kind || source || "").trim().toLowerCase();

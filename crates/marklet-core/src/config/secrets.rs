@@ -300,6 +300,10 @@ impl SecretResolver {
         &self.store
     }
 
+    pub fn marklet_home(&self) -> &Path {
+        &self.store.marklet_home
+    }
+
     pub fn resolve_var(&self, key: &str) -> (Option<String>, SecretSource) {
         if let Ok(val) = std::env::var(key) {
             if !val.is_empty() {

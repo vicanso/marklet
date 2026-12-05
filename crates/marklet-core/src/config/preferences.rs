@@ -11,8 +11,60 @@ fn default_true() -> bool {
     true
 }
 
+fn default_run_retention_days() -> u32 {
+    30
+}
+
+fn default_empty_patrol_retention_hours() -> u32 {
+    24
+}
+
+fn default_trace_log_retention_days() -> u32 {
+    7
+}
+
 fn default_empty_object() -> serde_json::Value {
     serde_json::json!({})
+}
+
+/// Tiered retention configuration for SQLite run history and JSONL trace logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetentionPolicyConfig {
+    #[serde(default = "default_run_retention_days")]
+    pub run_retention_days: u32,
+    #[serde(default = "default_empty_patrol_retention_hours")]
+    pub empty_patrol_retention_hours: u32,
+    #[serde(default = "default_trace_log_retention_days")]
+    pub trace_log_retention_days: u32,
+    #[serde(default = "default_true")]
+    pub skip_empty_patrol_trace_logs: bool,
+}
+
+impl Default for RetentionPolicyConfig {
+    fn default() -> Self {
+        Self {
+            run_retention_days: default_run_retention_days(),
+            empty_patrol_retention_hours: default_empty_patrol_retention_hours(),
+            trace_log_retention_days: default_trace_log_retention_days(),
+            skip_empty_patrol_trace_logs: true,
+        }
+    }
+}
+
+impl RetentionPolicyConfig {
+    /// Clamps retention counts and TTL bounds while keeping `0` as "unlimited/keep forever".
+    pub fn sanitize(&mut self) {
+        if self.run_retention_days > 0 {
+            self.run_retention_days = self.run_retention_days.clamp(1, 3650);
+        }
+        if self.empty_patrol_retention_hours > 0 {
+            self.empty_patrol_retention_hours = self.empty_patrol_retention_hours.clamp(1, 8760);
+        }
+        if self.trace_log_retention_days > 0 {
+            self.trace_log_retention_days = self.trace_log_retention_days.clamp(1, 365);
+        }
+    }
 }
 
 fn normalize_enum(slot: &mut String, allowed: &[&str], fallback: &str) {
@@ -101,6 +153,8 @@ pub struct UserPreferencesFile {
     pub stats_scope: String,
     pub schedules_filter: String,
     pub tools_source_filter: String,
+    #[serde(default)]
+    pub retention: RetentionPolicyConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quick_run_presets: Vec<QuickRunPresetConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -134,6 +188,7 @@ impl Default for UserPreferencesFile {
             stats_scope: "workspace".to_string(),
             schedules_filter: "all".to_string(),
             tools_source_filter: "used".to_string(),
+            retention: RetentionPolicyConfig::default(),
             quick_run_presets: Vec::new(),
             custom_templates: Vec::new(),
             extra: BTreeMap::new(),
@@ -202,6 +257,7 @@ impl UserPreferencesFile {
             &["used", "all", "local", "mcp"],
             "used",
         );
+        self.retention.sanitize();
 
         for preset in &mut self.quick_run_presets {
             if !preset.input.is_object() {
@@ -376,5 +432,42 @@ mod tests {
         let (prefs, exists) = load_preferences_with_status(dir.path());
         assert!(!exists);
         assert_eq!(prefs, UserPreferencesFile::default());
+    }
+
+    #[test]
+    fn retention_policy_roundtrips_and_sanitizes() {
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("preferences.yaml"),
+            "retention:\n  run_retention_days: 99999\n  empty_patrol_retention_hours: 99999\n  trace_log_retention_days: 900\n  skip_empty_patrol_trace_logs: false\n",
+        )
+        .unwrap();
+
+        let (prefs, exists) = load_preferences_with_status(dir.path());
+        assert!(exists);
+        assert_eq!(prefs.retention.run_retention_days, 3650);
+        assert_eq!(prefs.retention.empty_patrol_retention_hours, 8760);
+        assert_eq!(prefs.retention.trace_log_retention_days, 365);
+        assert!(!prefs.retention.skip_empty_patrol_trace_logs);
+
+        assert_eq!(
+            UserPreferencesFile::default()
+                .retention
+                .empty_patrol_retention_hours,
+            24
+        );
+
+        let mut custom = UserPreferencesFile::default();
+        custom.retention.run_retention_days = 0;
+        custom.retention.empty_patrol_retention_hours = 6;
+        custom.retention.trace_log_retention_days = 14;
+        save_preferences(dir.path(), &custom).unwrap();
+        let (reloaded, _) = load_preferences_with_status(dir.path());
+        assert_eq!(reloaded.retention.run_retention_days, 0);
+        assert_eq!(reloaded.retention.empty_patrol_retention_hours, 6);
+        assert_eq!(reloaded.retention.trace_log_retention_days, 14);
+        assert!(reloaded.retention.skip_empty_patrol_trace_logs);
     }
 }

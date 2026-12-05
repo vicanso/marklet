@@ -30,6 +30,7 @@ import type {
   StatsOverview,
   StatsRange,
   StatsScope,
+  StorageStatsOverview,
   TestCaseResult,
   TestFileDiagnostic,
   ToolConfig,
@@ -136,6 +137,7 @@ export const storeSignals = {
   serviceStatuses: signal<ManagedServiceStatus[]>([]),
   schedulesYamlDraft: signal<string>(""),
   statsLoading: signal(false),
+  storageStats: signal<StorageStatsOverview | null>(null),
 
   newRunModalOpen: signal(false),
   commandPaletteOpen: signal(false),
@@ -266,6 +268,7 @@ export const getManagedServices = () => storeSignals.managedServices();
 export const getServiceStatuses = () => storeSignals.serviceStatuses();
 export const getSchedulesYamlDraft = () => storeSignals.schedulesYamlDraft();
 export const isStatsLoading = () => storeSignals.statsLoading();
+export const getStorageStats = () => storeSignals.storageStats();
 
 export const isNewRunModalOpen = () => storeSignals.newRunModalOpen();
 export const isCommandPaletteOpen = () => storeSignals.commandPaletteOpen();

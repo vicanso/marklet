@@ -1018,4 +1018,24 @@ export interface SaveTestCaseResult {
   workflow_name: string;
 }
 
+export interface StorageStatsOverview {
+  db_bytes: number;
+  wal_bytes: number;
+  trace_logs_bytes: number;
+  trace_log_files: number;
+  total_bytes: number;
+  runs_count: number;
+  empty_patrol_runs_count: number;
+  steps_count: number;
+}
+
+export interface StorageCleanupResult {
+  deleted_runs: number;
+  deleted_steps: number;
+  deleted_log_files: number;
+  freed_bytes: number;
+  vacuumed: boolean;
+  storage: StorageStatsOverview;
+}
+
 export * from "./evalTypes";

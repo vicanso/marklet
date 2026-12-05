@@ -27,6 +27,14 @@ use super::control_and_state::{
     handle_loop_budget_exceeded, record_and_publish_step_finish, resolve_on_error_routing,
     LoopBudgetDisposition, OnErrorDisposition,
 };
+
+#[inline(never)]
+fn should_skip_empty_patrol_trace_logs(marklet_home: &Path) -> bool {
+    crate::config::preferences::load_preferences_with_status(marklet_home)
+        .0
+        .retention
+        .skip_empty_patrol_trace_logs
+}
 use super::parallel_group::{execute_parallel_group_step, ParallelGroupDisposition};
 
 /// Executes a workflow run with default origin inferred from `params.source`.
@@ -319,6 +327,10 @@ pub async fn execute_workflow_run_with_ticket(
     let state_workspace_id = run.workspace_id.clone();
     let state_wf_name = run.workflow_name.clone();
     let state_origin = Some(run.origin.clone());
+    let defer_patrol_jsonl = !in_sandbox
+        && state_origin.as_ref().is_some_and(|o| o.kind == "schedule")
+        && params.parent_trace_id.is_none()
+        && should_skip_empty_patrol_trace_logs(params.resolver.marklet_home());
     let run_future = Box::pin(execute_workflow_steps_loop(
         &params,
         run,
@@ -354,6 +366,8 @@ pub async fn execute_workflow_run_with_ticket(
     state.actor = Some(resolved_actor);
     state.conversation = active_conversation;
     state.test_mode = state.test_mode || current_test_sandbox().is_some();
+    state.deferred_trace_steps =
+        defer_patrol_jsonl.then(|| Arc::new(std::sync::Mutex::new(Vec::new())));
     let run_store = params.store.clone();
     crate::registry::connections::ACTIVE_RUN_STORE
         .scope(
@@ -771,9 +785,54 @@ async fn execute_workflow_steps_loop(
     }
 
     params.store.finish_run(&run).await?;
+    if let Some(buf) = crate::registry::connections::current_run_state()
+        .filter(|s| s.run_id == run.trace_id)
+        .and_then(|s| s.deferred_trace_steps)
+    {
+        flush_deferred_patrol_traces(buf, params, &run, ws_path).await;
+    }
     let _ = params.events_tx.send(RunEvent::RunFinished { run: run.clone() });
 
     Ok(run)
+}
+
+#[inline(never)]
+async fn flush_deferred_patrol_traces(
+    buf: Arc<std::sync::Mutex<Vec<crate::engine::events::StepExecutionRecord>>>,
+    params: &ExecuteRunParams,
+    run: &RunRecord,
+    ws_path: &Path,
+) {
+    let buffered_steps = buf
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    if buffered_steps.is_empty() {
+        return;
+    }
+    let non_empty = run.status != RunStatus::Completed
+        || run.total_tokens.total_tokens > 0
+        || buffered_steps.iter().any(|s| {
+            s.status != RunStatus::Completed
+                || s.token_usage.total_tokens > 0
+                || s.tool_calls.iter().any(|tc| tc.child_trace_id.is_some())
+        })
+        || params
+            .store
+            .has_child_runs(&run.trace_id)
+            .await
+            .unwrap_or(false);
+    if non_empty {
+        for step in &buffered_steps {
+            let _ = crate::store::trace_jsonl::append_step_trace(
+                ws_path,
+                &run.workflow_name,
+                &run.session_id,
+                step,
+                &params.redactor,
+            );
+        }
+    }
 }
 
 fn validate_workflow_output_contract(

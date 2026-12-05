@@ -35,8 +35,8 @@ pub use triggers_and_scheduler::check_multi_rule_schedule_due;
 pub use types::{
     default_daemon_port, DaemonConfig, DaemonDiscovery, ManagedServicesOverview, ModelUsageStats,
     ModelsOverview, RunConversationInput, ScheduleItemKind, ScheduleStatusItem, ScheduleSummary,
-    StartRunRequest, StatsOverview, ToolsOverview, WorkflowDetail, WorkflowSummary,
-    DEFAULT_DAEMON_PORT, DEFAULT_DEV_DAEMON_PORT,
+    StartRunRequest, StatsOverview, StorageCleanupResult, StorageStatsOverview, ToolsOverview,
+    WorkflowDetail, WorkflowSummary, DEFAULT_DAEMON_PORT, DEFAULT_DEV_DAEMON_PORT,
 };
 pub use workspace_runtime::WorkspaceRuntime;
 
@@ -57,6 +57,7 @@ pub struct DaemonState {
     pub listen_url: RwLock<Option<String>>,
     pub mcp_reconnect_interval: Arc<RwLock<Duration>>,
     pub(crate) prefs_lock: tokio::sync::Mutex<()>,
+    pub(crate) storage_cleanup_lock: tokio::sync::Mutex<()>,
     pub(crate) shutdown_done: Arc<AtomicBool>,
     pub(crate) _watcher_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub(crate) _trigger_watcher_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,

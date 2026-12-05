@@ -319,13 +319,22 @@ pub(super) async fn record_and_publish_step_finish(
 
     params.store.finish_step(step_record).await?;
     if current_test_sandbox().is_none() {
-        let _ = append_step_trace(
-            ws_path,
-            &run.workflow_name,
-            &run.session_id,
-            step_record,
-            &params.redactor,
-        );
+        let buffered = crate::registry::connections::current_run_state()
+            .filter(|s| s.run_id == run.trace_id)
+            .and_then(|s| s.deferred_trace_steps);
+        if let Some(buf) = buffered {
+            if let Ok(mut guard) = buf.lock() {
+                guard.push(step_record.clone());
+            }
+        } else {
+            let _ = append_step_trace(
+                ws_path,
+                &run.workflow_name,
+                &run.session_id,
+                step_record,
+                &params.redactor,
+            );
+        }
     }
     let _ = params.events_tx.send(RunEvent::StepFinished {
         trace_id: run.trace_id.clone(),

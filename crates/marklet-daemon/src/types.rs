@@ -295,3 +295,27 @@ pub(crate) fn normalize_opt_string(value: Option<String>) -> Option<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
+
+/// Snapshot of SQLite database and JSONL trace log storage consumption.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageStatsOverview {
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub trace_logs_bytes: u64,
+    pub trace_log_files: usize,
+    pub total_bytes: u64,
+    pub runs_count: usize,
+    pub empty_patrol_runs_count: usize,
+    pub steps_count: usize,
+}
+
+/// Summary returned after executing history pruning, trace log cleanup, and optional VACUUM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageCleanupResult {
+    pub deleted_runs: usize,
+    pub deleted_steps: usize,
+    pub deleted_log_files: usize,
+    pub freed_bytes: u64,
+    pub vacuumed: bool,
+    pub storage: StorageStatsOverview,
+}

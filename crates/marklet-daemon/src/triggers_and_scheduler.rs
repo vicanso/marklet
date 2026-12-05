@@ -46,6 +46,7 @@ impl DaemonState {
             ticker.tick().await;
             let mut last_interval_fire: HashMap<(String, String), Instant> = HashMap::new();
             let mut last_cron_minute: HashMap<(String, String), i64> = HashMap::new();
+            let mut last_storage_cleanup = Instant::now();
 
             loop {
                 tokio::select! {
@@ -57,6 +58,10 @@ impl DaemonState {
                         state
                             .run_scheduler_tick(&mut last_interval_fire, &mut last_cron_minute)
                             .await;
+                        if last_storage_cleanup.elapsed() >= Duration::from_secs(600) {
+                            last_storage_cleanup = Instant::now();
+                            let _ = state.run_storage_cleanup(false).await;
+                        }
                     }
                 }
             }

@@ -40,11 +40,13 @@ import {
   selectTrace,
 } from "./runsAndEventsSlice";
 import {
+  cleanupStorage,
   refreshHealth,
   refreshSchedules,
   refreshSecrets,
   refreshServices,
   refreshStats,
+  refreshStorageStats,
 } from "./schedulesAndSystemSlice";
 import {
   apiJson,
@@ -131,6 +133,7 @@ export {
   getStatsOverview,
   getStatsRange,
   getStatsScope,
+  getStorageStats,
   getStreamingText,
   getTestResultsByKey,
   getToolConfigFiles,
@@ -262,6 +265,7 @@ export {
   upsertTool,
 } from "./registrySlice";
 export {
+  cleanupStorage,
   deleteManagedService,
   previewSchedule,
   refreshHealth,
@@ -269,6 +273,7 @@ export {
   refreshSecrets,
   refreshServices,
   refreshStats,
+  refreshStorageStats,
   removeSecret,
   restartManagedService,
   saveSchedulesYaml,
@@ -364,6 +369,7 @@ export function setSettingsTab(tab: SettingsTab) {
   storeSignals.settingsTab.set(tab);
   if (tab === "engine") {
     void refreshHealth();
+    void refreshStorageStats();
   }
 }
 

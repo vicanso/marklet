@@ -28,6 +28,7 @@ use tower::ServiceExt;
 
 use crate::routes;
 use crate::services::ManagedServiceStatus;
+use crate::types::{StorageCleanupResult, StorageStatsOverview};
 use crate::types::{
     normalize_opt_string, ManagedServicesOverview, ModelUsageStats, ScheduleItemKind,
     ScheduleStatusItem, StartRunRequest, StatsOverview,
@@ -702,6 +703,89 @@ impl DaemonState {
 
         items.sort_by(|a, b| a.display_name.cmp(&b.display_name));
         Ok(items)
+    }
+
+    /// Computes SQLite database, WAL, and workspace JSONL trace log storage usage.
+    pub async fn get_storage_stats(&self) -> Result<StorageStatsOverview, String> {
+        let db_path = self.marklet_home.join("state.db");
+        let wal_path = self.marklet_home.join("state.db-wal");
+        let db_bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+        let wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+        let counts = self.store.storage_counts().await?;
+        let workspaces = self.store.list_workspaces().await?;
+        let mut trace_log_files = 0usize;
+        let mut trace_logs_bytes = 0u64;
+        for ws in &workspaces {
+            let (files, bytes) =
+                marklet_core::store::trace_jsonl::workspace_trace_logs_usage(Path::new(&ws.path));
+            trace_log_files += files;
+            trace_logs_bytes = trace_logs_bytes.saturating_add(bytes);
+        }
+
+        let total_bytes = db_bytes
+            .saturating_add(wal_bytes)
+            .saturating_add(trace_logs_bytes);
+        Ok(StorageStatsOverview {
+            db_bytes,
+            wal_bytes,
+            trace_logs_bytes,
+            trace_log_files,
+            total_bytes,
+            runs_count: counts.runs_count,
+            empty_patrol_runs_count: counts.empty_patrol_runs_count,
+            steps_count: counts.steps_count,
+        })
+    }
+
+    /// Applies tiered retention pruning across SQLite and JSONL trace logs, optionally running VACUUM.
+    pub async fn run_storage_cleanup(
+        &self,
+        request_vacuum: bool,
+    ) -> Result<StorageCleanupResult, String> {
+        let _guard = self.storage_cleanup_lock.lock().await;
+        let before = self.get_storage_stats().await?;
+        let prefs =
+            marklet_core::config::preferences::load_preferences_with_status(&self.marklet_home).0;
+
+        let prune_res = self.store.prune_history(&prefs.retention).await?;
+        let workspaces = self.store.list_workspaces().await?;
+        let mut deleted_log_files = 0usize;
+        for ws in &workspaces {
+            let (files_removed, _) =
+                marklet_core::store::trace_jsonl::prune_workspace_trace_logs(
+                    Path::new(&ws.path),
+                    prefs.retention.trace_log_retention_days,
+                );
+            deleted_log_files += files_removed;
+        }
+
+        let should_vacuum = (request_vacuum || prune_res.deleted_runs >= 200)
+            && self.active_runs.load(Ordering::Relaxed) == 0;
+        let mut vacuumed = false;
+        if should_vacuum && self.store.compact_database().await.is_ok() {
+            vacuumed = true;
+        }
+
+        let storage = self.get_storage_stats().await?;
+        let freed_bytes = before.total_bytes.saturating_sub(storage.total_bytes);
+
+        if prune_res.deleted_runs > 0 {
+            for ws in workspaces {
+                let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+                    workspace_id: ws.id,
+                });
+            }
+        }
+
+        Ok(StorageCleanupResult {
+            deleted_runs: prune_res.deleted_runs,
+            deleted_steps: prune_res.deleted_steps,
+            deleted_log_files,
+            freed_bytes,
+            vacuumed,
+            storage,
+        })
     }
 
     /// Dispatches an in-process HTTP request against the daemon Axum router (zero TCP overhead).

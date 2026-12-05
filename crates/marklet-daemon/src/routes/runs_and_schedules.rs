@@ -503,3 +503,37 @@ pub(super) async fn submit_human_input(
         .map_err(decide_err)?;
     Ok(Json(json!({ "human_input": record })))
 }
+
+#[derive(Deserialize)]
+pub(super) struct CleanupStorageBody {
+    #[serde(default = "default_true")]
+    vacuum: bool,
+}
+
+impl Default for CleanupStorageBody {
+    fn default() -> Self {
+        Self { vacuum: true }
+    }
+}
+
+pub(super) async fn get_storage_stats_route(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let storage = state
+        .get_storage_stats()
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({ "storage": storage })))
+}
+
+pub(super) async fn cleanup_storage_route(
+    State(state): State<Arc<DaemonState>>,
+    body: Option<Json<CleanupStorageBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let vacuum = body.map(|b| b.vacuum).unwrap_or(true);
+    let result = state
+        .run_storage_cleanup(vacuum)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({ "result": result })))
+}

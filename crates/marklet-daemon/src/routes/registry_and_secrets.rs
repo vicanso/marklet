@@ -452,6 +452,10 @@ pub(super) async fn save_preferences_route(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let st = state.clone();
+    tokio::spawn(async move {
+        let _ = st.run_storage_cleanup(false).await;
+    });
     Ok(Json(json!({
         "preferences": saved,
         "exists": true,

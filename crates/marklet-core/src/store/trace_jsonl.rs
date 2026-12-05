@@ -2,7 +2,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
-use chrono::Local;
+use chrono::{Duration, Local, NaiveDate};
 use serde::Serialize;
 
 use crate::config::secrets::SecretRedactor;
@@ -107,6 +107,74 @@ pub fn append_step_trace(
     Ok(())
 }
 
+fn parse_trace_log_date(file_name: &str) -> Option<NaiveDate> {
+    let rest = file_name.strip_prefix("traces-")?;
+    let date_part = rest.strip_suffix(".jsonl")?;
+    if date_part.len() != 10 {
+        return None;
+    }
+    NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()
+}
+
+/// Counts `traces-*.jsonl` files and sums their byte size inside `workspace_dir/logs`.
+pub fn workspace_trace_logs_usage(workspace_dir: &Path) -> (usize, u64) {
+    let logs_dir = workspace_dir.join("logs");
+    let Ok(entries) = std::fs::read_dir(logs_dir) else {
+        return (0, 0);
+    };
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if parse_trace_log_date(name_str).is_none() {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                files += 1;
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (files, bytes)
+}
+
+/// Deletes `traces-YYYY-MM-DD.jsonl` files older than `keep_days` (`0` keeps forever).
+pub fn prune_workspace_trace_logs(workspace_dir: &Path, keep_days: u32) -> (usize, u64) {
+    if keep_days == 0 {
+        return (0, 0);
+    }
+    let logs_dir = workspace_dir.join("logs");
+    let Ok(entries) = std::fs::read_dir(logs_dir) else {
+        return (0, 0);
+    };
+    let cutoff = Local::now().date_naive() - Duration::days(i64::from(keep_days.saturating_sub(1)));
+    let mut deleted = 0usize;
+    let mut freed = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(file_date) = parse_trace_log_date(name_str) else {
+            continue;
+        };
+        if file_date >= cutoff {
+            continue;
+        }
+        let path = entry.path();
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        if std::fs::remove_file(&path).is_ok() {
+            deleted += 1;
+            freed = freed.saturating_add(size);
+        }
+    }
+    (deleted, freed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +259,50 @@ mod tests {
         assert!(src["path"].as_str().unwrap().contains("[REDACTED]"));
         assert!(src["sheet"].as_str().unwrap().contains("[REDACTED]"));
         assert!(src["title"].as_str().unwrap().contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn prune_workspace_trace_logs_and_usage_keeps_recent_days() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let logs_dir = dir.path().join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+
+        let today = chrono::Utc::now().date_naive();
+        let d2 = today - chrono::Duration::days(2);
+        let d10 = today - chrono::Duration::days(10);
+
+        let f_today = logs_dir.join(format!("traces-{}.jsonl", today.format("%Y-%m-%d")));
+        let f_2d = logs_dir.join(format!("traces-{}.jsonl", d2.format("%Y-%m-%d")));
+        let f_10d = logs_dir.join(format!("traces-{}.jsonl", d10.format("%Y-%m-%d")));
+        let f_other = logs_dir.join("notes.txt");
+
+        std::fs::write(&f_today, b"{\"today\":true}\n").unwrap();
+        std::fs::write(&f_2d, b"{\"recent\":true}\n").unwrap();
+        std::fs::write(&f_10d, b"{\"expired\":true}\n").unwrap();
+        std::fs::write(&f_other, b"keep unrelated file").unwrap();
+
+        let expected_old_bytes = std::fs::metadata(&f_10d).unwrap().len();
+        let expected_kept_bytes =
+            std::fs::metadata(&f_today).unwrap().len() + std::fs::metadata(&f_2d).unwrap().len();
+
+        let (count, total_bytes) = workspace_trace_logs_usage(dir.path());
+        assert_eq!(count, 3);
+        assert_eq!(total_bytes, expected_kept_bytes + expected_old_bytes);
+
+        // 0 means keep forever
+        assert_eq!(prune_workspace_trace_logs(dir.path(), 0), (0, 0));
+
+        // 7-day retention removes only the 10-day-old traces file
+        let (removed_files, removed_bytes) = prune_workspace_trace_logs(dir.path(), 7);
+        assert_eq!(removed_files, 1);
+        assert_eq!(removed_bytes, expected_old_bytes);
+        assert!(f_today.exists());
+        assert!(f_2d.exists());
+        assert!(!f_10d.exists());
+        assert!(f_other.exists());
+
+        let (after_count, after_bytes) = workspace_trace_logs_usage(dir.path());
+        assert_eq!(after_count, 2);
+        assert_eq!(after_bytes, expected_kept_bytes);
     }
 }

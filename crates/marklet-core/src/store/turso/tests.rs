@@ -193,3 +193,284 @@ async fn migrates_legacy_db_and_preserves_granular_usage() {
     let updated = store.get_run_detail("trc_granular").await.unwrap().unwrap();
     assert_eq!(updated.run.status, RunStatus::Completed);
 }
+
+#[tokio::test]
+async fn tiered_retention_pruning_and_vacuum_preserve_valuable_runs() {
+    use crate::config::actors::Actor;
+    use crate::config::preferences::RetentionPolicyConfig;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("retention.db");
+    let store = TursoStore::open(&db_path).await.unwrap();
+
+    store
+        .upsert_workspace(&WorkspaceRecord {
+            id: "ws1".to_string(),
+            name: "WS 1".to_string(),
+            path: dir.path().to_string_lossy().to_string(),
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let now = chrono::Utc::now();
+
+    let insert_run_with_step = |trace_id: &str,
+                                wf: &str,
+                                source: &str,
+                                origin_kind: &str,
+                                parent: Option<&str>,
+                                status: RunStatus,
+                                total_tokens: u64,
+                                age: chrono::Duration| {
+        let started_at = (now - age).to_rfc3339();
+        let finished_at = if matches!(
+            status,
+            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+        ) {
+            Some((now - age + chrono::Duration::seconds(1)).to_rfc3339())
+        } else {
+            None
+        };
+        let run = RunRecord {
+            trace_id: trace_id.to_string(),
+            session_id: format!("sess_{}", parent.unwrap_or(trace_id)),
+            workspace_id: "ws1".to_string(),
+            workspace_name: "WS 1".to_string(),
+            workflow_name: wf.to_string(),
+            source: source.to_string(),
+            origin: RunOrigin {
+                kind: origin_kind.to_string(),
+                trigger_id: Some(wf.to_string()),
+            },
+            actor: Actor::local(),
+            parent_trace_id: parent.map(str::to_string),
+            conversation_key: None,
+            conversation_owner: None,
+            status,
+            input_json: serde_json::json!({ "id": trace_id }),
+            final_output: Some("ok".to_string()),
+            error: if status == RunStatus::Failed {
+                Some("boom".to_string())
+            } else {
+                None
+            },
+            total_tokens: TokenUsage {
+                prompt_tokens: total_tokens,
+                completion_tokens: 0,
+                total_tokens,
+                ..Default::default()
+            },
+            latency_ms: 10,
+            started_at: started_at.clone(),
+            finished_at: finished_at.clone(),
+        };
+        let step = StepExecutionRecord {
+            id: 0,
+            trace_id: trace_id.to_string(),
+            step_index: 0,
+            step_id: "step_1".to_string(),
+            step_type: "end".to_string(),
+            status,
+            model: None,
+            input_summary: "in".to_string(),
+            output_text: "out".to_string(),
+            output_json: None,
+            tool_calls: Vec::new(),
+            citations: Vec::new(),
+            branch_decision: None,
+            token_usage: TokenUsage::default(),
+            reasoning_text: None,
+            attempts: 1,
+            latency_ms: 5,
+            error: None,
+            started_at,
+            finished_at,
+            parallel_group: None,
+        };
+        (run, step)
+    };
+
+    // 5 empty completed 0-token scheduled patrols on wf_patrol spanning >24h (36h, 30h, 25h) and <24h (12h, 1h)
+    for (idx, hours_ago) in [36, 30, 25, 12, 1].into_iter().enumerate() {
+        let tid = format!("trc_ep_{}", idx + 1);
+        let (run, mut step) = insert_run_with_step(
+            &tid,
+            "wf_patrol",
+            "schedule",
+            "schedule",
+            None,
+            RunStatus::Completed,
+            0,
+            chrono::Duration::hours(hours_ago),
+        );
+        store.insert_run(&run).await.unwrap();
+        step.id = store.insert_step(&step).await.unwrap();
+        store.finish_step(&step).await.unwrap();
+        store.finish_run(&run).await.unwrap();
+    }
+
+    // Scheduled runs (30h old, i.e. >24h and <30d) that must NOT be treated as empty patrols:
+    // failed run, >0-token run, and parent run with workflow_call child
+    for (tid, status, tokens, parent) in [
+        ("trc_sched_failed", RunStatus::Failed, 0u64, None),
+        ("trc_sched_tokens", RunStatus::Completed, 42u64, None),
+        ("trc_sched_parent", RunStatus::Completed, 0u64, None),
+        (
+            "trc_sched_child",
+            RunStatus::Completed,
+            0u64,
+            Some("trc_sched_parent"),
+        ),
+    ] {
+        let origin_kind = if parent.is_some() {
+            "workflow_call"
+        } else {
+            "schedule"
+        };
+        let source = if parent.is_some() {
+            "subworkflow:wf_patrol"
+        } else {
+            "schedule"
+        };
+        let (run, mut step) = insert_run_with_step(
+            tid,
+            "wf_patrol",
+            source,
+            origin_kind,
+            parent,
+            status,
+            tokens,
+            chrono::Duration::hours(30),
+        );
+        store.insert_run(&run).await.unwrap();
+        step.id = store.insert_step(&step).await.unwrap();
+        store.finish_step(&step).await.unwrap();
+        store.finish_run(&run).await.unwrap();
+    }
+
+    // Old (45d) run trees & active run:
+    // - trc_old_drop + child -> should be deleted (>30d)
+    // - trc_old_down_fb + child (unresolved down feedback on child) -> entire tree preserved
+    // - trc_old_active (waiting_approval) -> preserved
+    for (tid, parent, status) in [
+        ("trc_old_drop", None, RunStatus::Completed),
+        ("trc_old_drop_child", Some("trc_old_drop"), RunStatus::Completed),
+        ("trc_old_down_fb", None, RunStatus::Completed),
+        (
+            "trc_old_down_child",
+            Some("trc_old_down_fb"),
+            RunStatus::Completed,
+        ),
+        ("trc_old_active", None, RunStatus::WaitingApproval),
+    ] {
+        let origin_kind = if parent.is_some() {
+            "workflow_call"
+        } else {
+            "manual"
+        };
+        let (run, mut step) = insert_run_with_step(
+            tid,
+            "wf_manual",
+            "studio",
+            origin_kind,
+            parent,
+            status,
+            15,
+            chrono::Duration::days(45),
+        );
+        store.insert_run(&run).await.unwrap();
+        step.id = store.insert_step(&step).await.unwrap();
+        if matches!(status, RunStatus::Completed) {
+            store.finish_step(&step).await.unwrap();
+            store.finish_run(&run).await.unwrap();
+        }
+    }
+
+    store
+        .insert_feedback(
+            "ws1",
+            "trc_old_down_child",
+            "down",
+            Some("needs correction"),
+            &Actor::local(),
+            "studio",
+        )
+        .await
+        .unwrap();
+
+    store
+        .record_test_token_usage(
+            "ws1",
+            "wf_budget_only",
+            500,
+            &(now - chrono::Duration::days(45)).to_rfc3339(),
+        )
+        .await
+        .unwrap();
+    store
+        .record_test_token_usage(
+            "ws1",
+            "wf_budget_only",
+            120,
+            &(now - chrono::Duration::days(1)).to_rfc3339(),
+        )
+        .await
+        .unwrap();
+
+    let before_counts = store.storage_counts().await.unwrap();
+    assert_eq!(before_counts.runs_count, 14);
+    assert_eq!(before_counts.empty_patrol_runs_count, 5);
+    assert_eq!(before_counts.steps_count, 14);
+
+    let prune_res = store
+        .prune_history(&RetentionPolicyConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(prune_res.deleted_runs, 5);
+    assert_eq!(prune_res.deleted_steps, 5);
+
+    let after_counts = store.storage_counts().await.unwrap();
+    assert_eq!(after_counts.runs_count, 9);
+    assert_eq!(after_counts.empty_patrol_runs_count, 2);
+    assert_eq!(after_counts.steps_count, 9);
+
+    for removed in [
+        "trc_ep_1",
+        "trc_ep_2",
+        "trc_ep_3",
+        "trc_old_drop",
+        "trc_old_drop_child",
+    ] {
+        assert!(
+            store.get_run_detail(removed).await.unwrap().is_none(),
+            "{removed} should be pruned"
+        );
+    }
+    for kept in [
+        "trc_ep_4",
+        "trc_ep_5",
+        "trc_sched_failed",
+        "trc_sched_tokens",
+        "trc_sched_parent",
+        "trc_sched_child",
+        "trc_old_down_fb",
+        "trc_old_down_child",
+        "trc_old_active",
+    ] {
+        assert!(
+            store.get_run_detail(kept).await.unwrap().is_some(),
+            "{kept} should be preserved"
+        );
+    }
+
+    let remaining_test_tokens = store
+        .workflow_tokens_since("ws1", "wf_budget_only", "2020-01-01T00:00:00Z", None)
+        .await
+        .unwrap();
+    assert_eq!(remaining_test_tokens, 120);
+
+    store.compact_database().await.unwrap();
+    let post_vacuum_counts = store.storage_counts().await.unwrap();
+    assert_eq!(post_vacuum_counts.runs_count, 9);
+}

@@ -21,6 +21,13 @@ export type StatsScopePref = "workspace" | "all";
 export type SchedulesFilter = "all" | "services" | "workflows";
 export type ToolsSourceFilter = "used" | "all" | "local" | "mcp";
 
+export interface RetentionPolicyPrefs {
+  runRetentionDays: number;
+  emptyPatrolRetentionHours: number;
+  traceLogRetentionDays: number;
+  skipEmptyPatrolTraceLogs: boolean;
+}
+
 export interface SidebarSectionVisibility {
   quickRuns: boolean;
   approvals: boolean;
@@ -73,6 +80,12 @@ export interface PreferencesFilePayload {
   stats_scope: StatsScopePref;
   schedules_filter: SchedulesFilter;
   tools_source_filter: ToolsSourceFilter;
+  retention?: {
+    run_retention_days: number;
+    empty_patrol_retention_hours: number;
+    trace_log_retention_days: number;
+    skip_empty_patrol_trace_logs: boolean;
+  };
   quick_run_presets: {
     id: string;
     title: string;
@@ -137,7 +150,15 @@ interface PersistedPrefs {
   statsScope: StatsScopePref;
   schedulesFilter: SchedulesFilter;
   toolsSourceFilter: ToolsSourceFilter;
+  retention: RetentionPolicyPrefs;
 }
+
+const DEFAULT_RETENTION_POLICY: RetentionPolicyPrefs = {
+  runRetentionDays: 30,
+  emptyPatrolRetentionHours: 24,
+  traceLogRetentionDays: 7,
+  skipEmptyPatrolTraceLogs: true,
+};
 
 const DEFAULT_SIDEBAR_SECTIONS: SidebarSectionVisibility = {
   quickRuns: true,
@@ -167,6 +188,7 @@ const DEFAULT_PREFS: PersistedPrefs = {
   statsScope: "workspace",
   schedulesFilter: "all",
   toolsSourceFilter: "used",
+  retention: { ...DEFAULT_RETENTION_POLICY },
 };
 
 const uiDensity = signal<UiDensity>(DEFAULT_PREFS.density);
@@ -190,6 +212,7 @@ const statsRangePref = signal<StatsRangePref>(DEFAULT_PREFS.statsRange);
 const statsScopePref = signal<StatsScopePref>(DEFAULT_PREFS.statsScope);
 const schedulesFilter = signal<SchedulesFilter>(DEFAULT_PREFS.schedulesFilter);
 const toolsSourceFilter = signal<ToolsSourceFilter>(DEFAULT_PREFS.toolsSourceFilter);
+const retentionPolicy = signal<RetentionPolicyPrefs>({ ...DEFAULT_RETENTION_POLICY });
 const preferencesFilePath = signal<string>("");
 
 const customTemplates = signal<CustomWorkflowTemplate[]>([]);
@@ -235,11 +258,13 @@ function snapshotPrefs(): PersistedPrefs {
     statsScope: statsScopePref(),
     schedulesFilter: schedulesFilter(),
     toolsSourceFilter: toolsSourceFilter(),
+    retention: { ...retentionPolicy() },
   };
 }
 
 function buildPreferencesFilePayload(): PreferencesFilePayload {
   const sec = sidebarSections();
+  const ret = retentionPolicy();
   return {
     language: getLangPref(),
     theme: getThemePref(),
@@ -268,6 +293,12 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
     stats_scope: statsScopePref(),
     schedules_filter: schedulesFilter(),
     tools_source_filter: toolsSourceFilter(),
+    retention: {
+      run_retention_days: ret.runRetentionDays,
+      empty_patrol_retention_hours: ret.emptyPatrolRetentionHours,
+      trace_log_retention_days: ret.traceLogRetentionDays,
+      skip_empty_patrol_trace_logs: ret.skipEmptyPatrolTraceLogs,
+    },
     quick_run_presets: quickRunPresets().map((p) => ({
       id: p.id,
       title: p.title,
@@ -360,6 +391,27 @@ function isValidToolsSourceFilter(v: unknown): v is ToolsSourceFilter {
   return v === "used" || v === "all" || v === "local" || v === "mcp";
 }
 
+function sanitizeRetentionPolicy(raw?: Partial<RetentionPolicyPrefs> | null): RetentionPolicyPrefs {
+  const runDaysRaw = typeof raw?.runRetentionDays === "number" ? Math.round(raw.runRetentionDays) : DEFAULT_RETENTION_POLICY.runRetentionDays;
+  const patrolHoursRaw =
+    typeof raw?.emptyPatrolRetentionHours === "number"
+      ? Math.round(raw.emptyPatrolRetentionHours)
+      : DEFAULT_RETENTION_POLICY.emptyPatrolRetentionHours;
+  const logDaysRaw =
+    typeof raw?.traceLogRetentionDays === "number"
+      ? Math.round(raw.traceLogRetentionDays)
+      : DEFAULT_RETENTION_POLICY.traceLogRetentionDays;
+  return {
+    runRetentionDays: runDaysRaw <= 0 ? 0 : Math.min(3650, runDaysRaw),
+    emptyPatrolRetentionHours: patrolHoursRaw <= 0 ? 0 : Math.min(8760, patrolHoursRaw),
+    traceLogRetentionDays: logDaysRaw <= 0 ? 0 : Math.min(365, logDaysRaw),
+    skipEmptyPatrolTraceLogs:
+      typeof raw?.skipEmptyPatrolTraceLogs === "boolean"
+        ? raw.skipEmptyPatrolTraceLogs
+        : DEFAULT_RETENTION_POLICY.skipEmptyPatrolTraceLogs,
+  };
+}
+
 export async function initUserPreferences(): Promise<void> {
   filePersistenceReady = false;
   hadLegacyStorageData = false;
@@ -431,6 +483,9 @@ export async function initUserPreferences(): Promise<void> {
         }
         if (isValidToolsSourceFilter(parsed.toolsSourceFilter)) {
           toolsSourceFilter.set(parsed.toolsSourceFilter);
+        }
+        if (parsed.retention && typeof parsed.retention === "object") {
+          retentionPolicy.set(sanitizeRetentionPolicy(parsed.retention));
         }
       } catch {
         // Ignore malformed persisted preferences
@@ -565,6 +620,16 @@ export function hydratePreferencesFromFile(
     }
     if (isValidToolsSourceFilter(filePrefs.tools_source_filter)) {
       toolsSourceFilter.set(filePrefs.tools_source_filter);
+    }
+    if (filePrefs.retention && typeof filePrefs.retention === "object") {
+      retentionPolicy.set(
+        sanitizeRetentionPolicy({
+          runRetentionDays: filePrefs.retention.run_retention_days,
+          emptyPatrolRetentionHours: filePrefs.retention.empty_patrol_retention_hours,
+          traceLogRetentionDays: filePrefs.retention.trace_log_retention_days,
+          skipEmptyPatrolTraceLogs: filePrefs.retention.skip_empty_patrol_trace_logs,
+        }),
+      );
     }
 
     if (Array.isArray(filePrefs.quick_run_presets)) {
@@ -738,6 +803,15 @@ export function setToolsSourceFilter(next: ToolsSourceFilter): void {
   persistPrefs();
 }
 
+export function getRetentionPolicy(): RetentionPolicyPrefs {
+  return retentionPolicy();
+}
+
+export function updateRetentionPolicy(patch: Partial<RetentionPolicyPrefs>): void {
+  retentionPolicy.set(sanitizeRetentionPolicy({ ...retentionPolicy(), ...patch }));
+  persistPrefs();
+}
+
 export function savePersistedWorkspaceId(workspaceId: string): void {
   const trimmed = workspaceId.trim();
   if (!trimmed) return;
@@ -862,6 +936,7 @@ export function resetPreferences(): void {
   statsScopePref.set(DEFAULT_PREFS.statsScope);
   schedulesFilter.set(DEFAULT_PREFS.schedulesFilter);
   toolsSourceFilter.set(DEFAULT_PREFS.toolsSourceFilter);
+  retentionPolicy.set({ ...DEFAULT_RETENTION_POLICY });
   void Storage.removeItem(scopedKey(PREFS_STORAGE_KEY)).catch(() => {});
   enqueueFileSave();
   resetListener?.();

@@ -125,6 +125,7 @@ impl DaemonState {
             listen_url: RwLock::new(None),
             mcp_reconnect_interval: Arc::new(RwLock::new(default_mcp_reconnect_interval())),
             prefs_lock: tokio::sync::Mutex::new(()),
+            storage_cleanup_lock: tokio::sync::Mutex::new(()),
             shutdown_done: Arc::new(AtomicBool::new(false)),
             _watcher_stop: RwLock::new(None),
             _trigger_watcher_stop: RwLock::new(None),
@@ -151,6 +152,14 @@ impl DaemonState {
         state.start_knowledge_watcher().await;
         if std::env::var("MARKLET_DISABLE_SCHEDULER").ok().as_deref() != Some("1") {
             state.start_scheduler().await;
+            let state_cleanup = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if state_cleanup.shutdown_done.load(Ordering::SeqCst) {
+                    return;
+                }
+                let _ = state_cleanup.run_storage_cleanup(false).await;
+            });
         }
         Ok(state)
     }
