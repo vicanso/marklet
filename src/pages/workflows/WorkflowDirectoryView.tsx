@@ -48,8 +48,14 @@ import {
   pushToast,
   SearchField,
   Segmented,
+  size,
   Switch,
 } from "../../ui";
+
+const WORKFLOW_COL_MIN_W = 200;
+const AUTORUN_COL_W = 248;
+const STATUS_COL_W = 184;
+const ACTIONS_COL_W = size.controlSm * 4 + 2 * 3;
 
 export interface WorkflowDirectoryViewProps {
   onOpenNewWorkflow: () => void;
@@ -365,24 +371,47 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                     borderBottomColor: cardEdge(),
                   }}
                 >
-                  <Text style={{ flex: 1, minWidth: 160, fontSize: 12, fontWeight: "600", color: colors.muted }}>
+                  <Text
+                    testID="wf-dir-col-workflow"
+                    style={{
+                      flex: 1,
+                      minWidth: WORKFLOW_COL_MIN_W,
+                      fontSize: 12,
+                      fontWeight: "600",
+                      color: colors.muted,
+                      numberOfLines: 1,
+                    }}
+                  >
                     {L("Workflow", "工作流")}
                   </Text>
-                  <Text style={{ width: 148, fontSize: 12, fontWeight: "600", color: colors.muted }}>
+                  <Text
+                    testID="wf-dir-col-autorun"
+                    style={{
+                      width: AUTORUN_COL_W,
+                      flexShrink: 0,
+                      fontSize: 12,
+                      fontWeight: "600",
+                      color: colors.muted,
+                      numberOfLines: 1,
+                    }}
+                  >
                     {L("Auto-run", "自动运行")}
                   </Text>
                   <Text
+                    testID="wf-dir-col-status"
                     style={{
-                      minWidth: 120,
+                      width: STATUS_COL_W,
+                      flexShrink: 0,
                       textAlign: "right",
                       fontSize: 12,
                       fontWeight: "600",
                       color: colors.muted,
+                      numberOfLines: 1,
                     }}
                   >
                     {L("Status", "配置与状态")}
                   </Text>
-                  <View style={{ width: 102 }} />
+                  <View style={{ width: ACTIONS_COL_W, flexShrink: 0 }} />
                 </View>
 
                 <Each of={filteredWorkflows()} key={(w) => w.file_name}>
@@ -397,6 +426,10 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                       trigs().filter((t) => (t.type ?? "").toLowerCase() === "file_watch");
                     const activeWebhook = () => webhookTrigs().some((t) => t.enabled !== false);
                     const activeFileWatch = () => fileWatchTrigs().some((t) => t.enabled !== false);
+                    const scheduleLabel = () =>
+                      wf().schedule!.enabled
+                        ? L(`Schedule · ${wf().schedule!.expression}`, `定时 · ${wf().schedule!.expression}`)
+                        : L(`Paused · ${wf().schedule!.expression}`, `已暂停 · ${wf().schedule!.expression}`);
 
                     return (
                       <View
@@ -425,7 +458,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                           activeStyle={{ transform: [{ scale: press.row }] }}
                           style={{
                             flex: 1,
-                            minWidth: 200,
+                            minWidth: WORKFLOW_COL_MIN_W,
                             flexDirection: "row",
                             alignItems: "center",
                             gap: 12,
@@ -489,7 +522,9 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                         <View
                           testID={`wf-autorun-${wf().name}`}
                           style={{
-                            width: 148,
+                            width: AUTORUN_COL_W,
+                            minWidth: 0,
+                            overflow: "hidden",
                             flexDirection: "row",
                             alignItems: "center",
                             flexWrap: "wrap",
@@ -498,7 +533,15 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                           }}
                         >
                           <If when={Boolean(wf().schedule)}>
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 6,
+                                maxWidth: "100%",
+                                minWidth: 0,
+                              }}
+                            >
                               <Switch
                                 testID={`wf-dir-schedule-toggle-${wf().name}`}
                                 label={L(
@@ -510,13 +553,11 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                                 onChange={(checked) => void handleToggleSchedule(wf().name, checked)}
                               />
                               <Badge
+                                testID={`wf-autorun-schedule-badge-${wf().name}`}
                                 size="sm"
                                 variant={wf().schedule!.enabled ? "info" : "neutral"}
-                                label={
-                                  wf().schedule!.enabled
-                                    ? L(`Schedule · ${wf().schedule!.expression}`, `定时 · ${wf().schedule!.expression}`)
-                                    : L(`Paused · ${wf().schedule!.expression}`, `已暂停 · ${wf().schedule!.expression}`)
-                                }
+                                label={scheduleLabel()}
+                                tooltip={scheduleLabel()}
                               />
                             </View>
                           </If>
@@ -541,8 +582,11 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
 
                         {/* Metadata & Validation Status */}
                         <View
+                          testID={`wf-status-${wf().name}`}
                           style={{
-                            minWidth: 120,
+                            width: STATUS_COL_W,
+                            minWidth: 0,
+                            overflow: "hidden",
                             flexDirection: "row",
                             alignItems: "center",
                             justifyContent: "flex-end",
@@ -567,6 +611,8 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                         {/* Quick Row Actions (sibling views) */}
                         <View
                           style={{
+                            width: ACTIONS_COL_W,
+                            justifyContent: "flex-end",
                             flexDirection: "row",
                             alignItems: "center",
                             gap: 2,

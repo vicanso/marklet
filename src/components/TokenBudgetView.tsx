@@ -29,13 +29,15 @@ export interface TokenBudgetBadgeProps {
 
 /** Compact semantic badge displaying live rolling-window token usage or tripped-breaker state. */
 export function TokenBudgetBadge(props: TokenBudgetBadgeProps) {
+  const label = () => formatBudgetBadgeLabel(props.status!);
   return (
     <If when={Boolean(props.status?.enabled)}>
-      <View testID={props.testID}>
+      <View testID={props.testID} style={{ flexShrink: 1, minWidth: 0 }}>
         <Badge
           size={props.size ?? "sm"}
           variant={budgetBadgeVariant(props.status!)}
-          label={formatBudgetBadgeLabel(props.status!)}
+          label={label()}
+          tooltip={label()}
         />
       </View>
     </If>

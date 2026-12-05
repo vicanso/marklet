@@ -6040,3 +6040,107 @@ test(
   30_000,
 );
 
+test(
+  "keeps long multi-rule schedule badges inside Auto-run column without overlapping Status column",
+  async () => {
+    let appRef: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      const app = await open("./App.tsx", {
+        platform: "macos",
+        width: 1320,
+        height: 840,
+      });
+      appRef = app;
+
+      const fixtures: Array<[string, string]> = [
+        [
+          "patrol_window",
+          [
+            "---",
+            "name: patrol_window",
+            "title: 监控-接口异常巡检",
+            "model: mock-smart",
+            'schedule: { enabled: true, rules: [{ days: ["mon-fri"], window: "08:30-19:00", every: "5m" }, { days: ["sat-sun"], window: "09:00-18:00", every: "30m" }] }',
+            'token_budget: { window: "24h", max_tokens: 2000000 }',
+            "---",
+            "",
+            "Monitor {{input.question}}",
+          ].join("\n"),
+        ],
+        [
+          "patrol_extreme",
+          [
+            "---",
+            "name: patrol_extreme",
+            "title: 超长定时规则巡检测试",
+            "model: mock-smart",
+            'schedule: { enabled: true, rules: [{ days: ["mon", "tue", "wed", "thu", "fri"], window: "08:30-12:00", every: "15s" }, { days: ["sat"], window: "10:00-14:00", every: "1m" }, { every: "1h" }] }',
+            'token_budget: { window: "24h", max_tokens: 2000000 }',
+            "---",
+            "",
+            "Monitor {{input.question}}",
+          ].join("\n"),
+        ],
+      ];
+
+      await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+      await app.press("id:nav-workflows");
+
+      for (const [name, md] of fixtures) {
+        await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+        await app.press("id:new-workflow-btn");
+        await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+        await app.type("id:wf-chooser-title-input", name);
+        await app.press("id:wf-chooser-create-btn");
+        await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
+        await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+        await app.press("id:wf-view-source");
+        await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+        await app.clear("id:wf-markdown-editor");
+        await app.type("id:wf-markdown-editor", md);
+        await app.press("id:save-workflow-btn");
+        await app.waitUntil(
+          () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+          { timeout: 10_000 },
+        );
+        await app.press("id:nav-workflows");
+      }
+
+      await app.waitFor("id:wf-dir-col-autorun", { timeout: 10_000 });
+      await app.waitFor("id:wf-autorun-patrol_window", { timeout: 10_000 });
+      await app.waitFor("id:wf-autorun-patrol_extreme", { timeout: 10_000 });
+      await app.waitFor("id:wf-autorun-schedule-badge-patrol_window", { timeout: 10_000 });
+      await app.waitFor("id:wf-autorun-schedule-badge-patrol_extreme", { timeout: 10_000 });
+      await app.waitFor("id:wf-list-budget-patrol_window", { timeout: 10_000 });
+      await app.waitFor("id:wf-list-budget-patrol_extreme", { timeout: 10_000 });
+
+      const headerAutorun = app.layout("id:wf-dir-col-autorun")!;
+      const headerStatus = app.layout("id:wf-dir-col-status")!;
+      expect(headerAutorun).not.toBeNull();
+      expect(headerStatus).not.toBeNull();
+
+      for (const wfName of ["patrol_window", "patrol_extreme"]) {
+        const autorunBox = app.layout(`id:wf-autorun-${wfName}`)!;
+        const badgeBox = app.layout(`id:wf-autorun-schedule-badge-${wfName}`)!;
+        const statusBox = app.layout(`id:wf-status-${wfName}`)!;
+        expect(autorunBox).not.toBeNull();
+        expect(badgeBox).not.toBeNull();
+        expect(statusBox).not.toBeNull();
+
+        expect(badgeBox.x + badgeBox.width).toBeLessThanOrEqual(
+          autorunBox.x + autorunBox.width + 0.5,
+        );
+        expect(autorunBox.x + autorunBox.width + 4).toBeLessThanOrEqual(statusBox.x);
+        expect(Math.abs(headerAutorun.x - autorunBox.x)).toBeLessThanOrEqual(1);
+        expect(
+          Math.abs(headerStatus.x + headerStatus.width - (statusBox.x + statusBox.width)),
+        ).toBeLessThanOrEqual(1);
+      }
+    } finally {
+      appRef?.dispose();
+    }
+  },
+  60_000,
+);
+
+
