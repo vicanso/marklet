@@ -146,6 +146,7 @@ export const storeSignals = {
   commandPaletteOpen: signal(false),
   windowVisible: signal(true),
   hiddenRunningCount: signal(0),
+  trayMaturedTraceIds: signal<string[]>([]),
   sidebarOpen: signal(true),
   panels: signal<PanelEntry[]>([]),
   activePanelName: signal<string | null>(null),
@@ -288,6 +289,8 @@ export const isNewRunModalOpen = () => storeSignals.newRunModalOpen();
 export const isCommandPaletteOpen = () => storeSignals.commandPaletteOpen();
 export const isWindowVisible = () => storeSignals.windowVisible();
 export const getHiddenRunningCount = () => storeSignals.hiddenRunningCount();
+export const getTrayMaturedTraceIds = () => storeSignals.trayMaturedTraceIds();
+export const getTrayRunningCount = () => storeSignals.trayMaturedTraceIds().length;
 export const isSidebarOpen = () => storeSignals.sidebarOpen();
 export const getPanels = () => storeSignals.panels();
 export const getActivePanelName = () => storeSignals.activePanelName();

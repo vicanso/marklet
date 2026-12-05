@@ -17,6 +17,7 @@ export interface TrayMenuState {
   daemonHealth?: DaemonHealth | null;
   bootError?: string | null;
   runningCount: number;
+  maturedRunningTraceIds?: readonly string[];
   serviceStatuses: readonly ManagedServiceStatus[];
   pendingApprovals: readonly ApprovalRequestRecord[];
   pendingHumanInputs: readonly HumanInputRequestRecord[];
@@ -198,8 +199,21 @@ export function buildTrayDescriptor(
     });
   }
 
+  const maturedRunningSet = state.maturedRunningTraceIds
+    ? new Set(state.maturedRunningTraceIds)
+    : null;
   const recentRuns = state.sessions
-    .filter((s) => !isIsolatedOrigin(s.source, s.origin?.kind))
+    .filter((s) => {
+      if (isIsolatedOrigin(s.source, s.origin?.kind)) return false;
+      if (
+        maturedRunningSet &&
+        (s.status === "running" || s.status === "queued") &&
+        !maturedRunningSet.has(s.latest_trace_id)
+      ) {
+        return false;
+      }
+      return true;
+    })
     .slice(0, MAX_TRAY_RECENT_RUNS);
 
   if (recentRuns.length > 0) {

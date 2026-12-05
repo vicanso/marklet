@@ -27,7 +27,6 @@ import {
   getActiveWorkspaceId,
   getBootError,
   getDaemonHealth,
-  getHiddenRunningCount,
   getPanelColumnWidth,
   getPanelSnapshots,
   getPendingApprovals,
@@ -36,6 +35,7 @@ import {
   getSelectedWorkflowName,
   getServiceStatuses,
   getSessions,
+  getTrayMaturedTraceIds,
   getWorkflowLiveTraceId,
   getWorkflows,
   getWorkspaces,
@@ -548,19 +548,8 @@ function App() {
       const pinnedPresets = getQuickRunPresets().filter((p) => p.pinned);
       const sessions = getSessions();
       const workflows = getWorkflows();
-      const visible = isWindowVisible();
-      const hiddenRunning = getHiddenRunningCount();
-
-      const liveSessionsCount = sessions.filter(
-        (s) =>
-          s.status === "running" ||
-          s.status === "queued" ||
-          s.status === "waiting_approval" ||
-          s.status === "waiting_input",
-      ).length;
-      const runningCount = visible
-        ? Math.max(daemonHealth?.active_runs ?? 0, liveSessionsCount)
-        : Math.max(hiddenRunning, liveSessionsCount);
+      const maturedRunningTraceIds = getTrayMaturedTraceIds();
+      const runningCount = maturedRunningTraceIds.length;
 
       const tray = buildTrayDescriptor(
         {
@@ -568,6 +557,7 @@ function App() {
           daemonHealth,
           bootError,
           runningCount,
+          maturedRunningTraceIds,
           serviceStatuses,
           pendingApprovals,
           pendingHumanInputs,

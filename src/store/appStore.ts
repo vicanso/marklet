@@ -173,6 +173,8 @@ export {
   getTestResultsByKey,
   getToolConfigFiles,
   getToolConfigs,
+  getTrayMaturedTraceIds,
+  getTrayRunningCount,
   getTools,
   getToolsTab,
   getToolUsedBy,
@@ -244,6 +246,7 @@ export {
 } from "./connectionsSlice";
 export {
   type BackgroundDirtyFlags,
+  TRAY_RUNNING_DELAY_MS,
   cancelRun,
   consumeBackgroundDirtyFlags,
   decideApproval,
@@ -251,11 +254,14 @@ export {
   refreshApprovals,
   refreshHumanInputs,
   refreshSessions,
+  resetTrayRunTracking,
   selectTrace,
   setRunsOriginFilter,
   setSessionFilters,
   startWorkflowRun,
   submitHumanInput,
+  trackTrayRunFinished,
+  trackTrayRunStarted,
 } from "./runsAndEventsSlice";
 export {
   createWorkflow,

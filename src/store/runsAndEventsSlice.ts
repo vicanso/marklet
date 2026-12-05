@@ -67,10 +67,13 @@ export interface BackgroundDirtyFlags {
   watchedTrace: boolean;
 }
 
+export const TRAY_RUNNING_DELAY_MS = 1000;
 const MAX_TERMINAL_LIVE_RUNS = 60;
 let notificationPermissionAsked = false;
-const activeHiddenRunIds = new Set<string>();
-let hiddenRunningTimer: ReturnType<typeof setTimeout> | null = null;
+const activeTrayRuns = new Map<
+  string,
+  { timer: ReturnType<typeof setTimeout> | null; matured: boolean }
+>();
 let mcpStatusRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 const backgroundDirty: BackgroundDirtyFlags = {
   sessions: false,
@@ -104,49 +107,87 @@ export function consumeBackgroundDirtyFlags(): BackgroundDirtyFlags {
   return snapshot;
 }
 
-function addHiddenActiveRun(traceId: string) {
-  activeHiddenRunIds.add(traceId);
-  if (untracked(storeSignals.hiddenRunningCount) > 0) {
-    storeSignals.hiddenRunningCount.set(activeHiddenRunIds.size);
-    return;
+function isTrayIgnoredOrigin(source?: string | null, originKind?: string | null): boolean {
+  const kind = (originKind || source || "").trim().toLowerCase();
+  return kind === "debug" || kind === "eval";
+}
+
+function publishTrayMaturedRuns() {
+  const nextIds: string[] = [];
+  for (const [traceId, entry] of activeTrayRuns) {
+    if (entry.matured) nextIds.push(traceId);
   }
-  if (!hiddenRunningTimer) {
-    hiddenRunningTimer = setTimeout(() => {
-      hiddenRunningTimer = null;
-      if (activeHiddenRunIds.size > 0 && !untracked(isWindowVisible)) {
-        storeSignals.hiddenRunningCount.set(activeHiddenRunIds.size);
-      }
-    }, 1000);
+  const prev = untracked(storeSignals.trayMaturedTraceIds);
+  const changed =
+    prev.length !== nextIds.length || prev.some((id, idx) => id !== nextIds[idx]);
+  if (changed) {
+    storeSignals.trayMaturedTraceIds.set(nextIds);
+  }
+  if (untracked(storeSignals.hiddenRunningCount) !== nextIds.length) {
+    storeSignals.hiddenRunningCount.set(nextIds.length);
   }
 }
 
-function removeHiddenActiveRun(traceId: string) {
-  activeHiddenRunIds.delete(traceId);
-  if (activeHiddenRunIds.size === 0) {
-    if (hiddenRunningTimer) {
-      clearTimeout(hiddenRunningTimer);
-      hiddenRunningTimer = null;
+export function trackTrayRunStarted(
+  run: Pick<RunRecord, "trace_id" | "parent_trace_id" | "source" | "origin">,
+  delayMs: number = TRAY_RUNNING_DELAY_MS,
+) {
+  if (!run.trace_id || run.parent_trace_id) return;
+  if (isTrayIgnoredOrigin(run.source, run.origin?.kind)) return;
+  if (activeTrayRuns.has(run.trace_id)) return;
+
+  const waitMs = Math.max(0, delayMs);
+  if (waitMs === 0) {
+    activeTrayRuns.set(run.trace_id, { timer: null, matured: true });
+    publishTrayMaturedRuns();
+    return;
+  }
+
+  const entry: { timer: ReturnType<typeof setTimeout> | null; matured: boolean } = {
+    timer: null,
+    matured: false,
+  };
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    if (activeTrayRuns.get(run.trace_id) !== entry) return;
+    entry.matured = true;
+    publishTrayMaturedRuns();
+  }, waitMs);
+  activeTrayRuns.set(run.trace_id, entry);
+}
+
+export function trackTrayRunFinished(traceId: string) {
+  const entry = activeTrayRuns.get(traceId);
+  if (!entry) return;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  activeTrayRuns.delete(traceId);
+  if (entry.matured) {
+    publishTrayMaturedRuns();
+  }
+}
+
+export function resetTrayRunTracking() {
+  for (const entry of activeTrayRuns.values()) {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
     }
-    if (untracked(storeSignals.hiddenRunningCount) !== 0) {
-      storeSignals.hiddenRunningCount.set(0);
-    }
-  } else if (untracked(storeSignals.hiddenRunningCount) > 0) {
-    storeSignals.hiddenRunningCount.set(activeHiddenRunIds.size);
+  }
+  activeTrayRuns.clear();
+  if (untracked(storeSignals.trayMaturedTraceIds).length > 0) {
+    storeSignals.trayMaturedTraceIds.set([]);
+  }
+  if (untracked(storeSignals.hiddenRunningCount) !== 0) {
+    storeSignals.hiddenRunningCount.set(0);
   }
 }
 
 export function resetHiddenRunTracking() {
-  activeHiddenRunIds.clear();
-  if (hiddenRunningTimer) {
-    clearTimeout(hiddenRunningTimer);
-    hiddenRunningTimer = null;
-  }
   if (mcpStatusRefreshTimer) {
     clearTimeout(mcpStatusRefreshTimer);
     mcpStatusRefreshTimer = null;
-  }
-  if (untracked(storeSignals.hiddenRunningCount) !== 0) {
-    storeSignals.hiddenRunningCount.set(0);
   }
 }
 
@@ -216,7 +257,7 @@ export function pruneStreamingOutputs() {
     const next: Record<string, string> = {};
     for (const [traceId, text] of Object.entries(prev)) {
       const rec = live[traceId];
-      if (activeHiddenRunIds.has(traceId) || (rec && !isTerminalRunStatus(rec.status))) {
+      if (activeTrayRuns.has(traceId) || (rec && !isTerminalRunStatus(rec.status))) {
         next[traceId] = text;
       } else {
         changed = true;
@@ -339,6 +380,48 @@ export async function refreshSessions() {
   );
   storeSignals.sessions.set(res.sessions);
   storeSignals.runs.set(res.runs);
+
+  for (const run of res.runs) {
+    if (isTerminalRunStatus(run.status)) {
+      trackTrayRunFinished(run.trace_id);
+    }
+  }
+  const unfilteredSessions =
+    ws === "all" &&
+    st === "all" &&
+    src === "all" &&
+    (!origin || origin === "all") &&
+    !q;
+  if (unfilteredSessions) {
+    const activeIds = new Set<string>();
+    for (const s of res.sessions) {
+      const live =
+        s.status === "running" ||
+        s.status === "queued" ||
+        s.status === "waiting_approval" ||
+        s.status === "waiting_input";
+      if (!live) {
+        trackTrayRunFinished(s.latest_trace_id);
+        continue;
+      }
+      if (isTrayIgnoredOrigin(s.source, s.origin?.kind)) continue;
+      activeIds.add(s.latest_trace_id);
+      if (!activeTrayRuns.has(s.latest_trace_id)) {
+        const startedMs = Date.parse(s.started_at);
+        const elapsedMs = Number.isFinite(startedMs) ? Math.max(0, Date.now() - startedMs) : 0;
+        const remainingMs = Math.max(0, TRAY_RUNNING_DELAY_MS - elapsedMs);
+        trackTrayRunStarted(
+          {
+            trace_id: s.latest_trace_id,
+            parent_trace_id: null,
+            source: s.source,
+            origin: s.origin,
+          },
+          remainingMs,
+        );
+      }
+    }
+  }
 
   if (!getSelectedTraceId() && res.runs.length > 0) {
     const firstId = res.runs[0].trace_id;
@@ -569,7 +652,7 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
     case "run_started": {
       const r = evt.data.run;
       recordLiveRun(r);
-      addHiddenActiveRun(r.trace_id);
+      trackTrayRunStarted(r);
       backgroundDirty.sessions = true;
       backgroundDirty.health = true;
       backgroundDirty.stats = true;
@@ -629,7 +712,7 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
     }
     case "run_finished": {
       const r = evt.data.run;
-      removeHiddenActiveRun(r.trace_id);
+      trackTrayRunFinished(r.trace_id);
       recordLiveRun(r);
       clearStreamingOutput(r.trace_id);
       backgroundDirty.sessions = true;
@@ -697,6 +780,7 @@ export function handleIncomingEvent(evt: RunEvent) {
     case "run_started": {
       const r = evt.data.run;
       recordLiveRun(r);
+      trackTrayRunStarted(r);
       storeSignals.streamingOutputs.update((prev) => ({ ...prev, [r.trace_id]: "" }));
       void refreshSessions();
       void refreshHealth();
@@ -783,6 +867,7 @@ export function handleIncomingEvent(evt: RunEvent) {
     }
     case "run_finished": {
       const r = evt.data.run;
+      trackTrayRunFinished(r.trace_id);
       recordLiveRun(r);
       clearStreamingOutput(r.trace_id);
       void refreshSessions();

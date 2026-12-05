@@ -89,9 +89,12 @@ import {
   consumeBackgroundDirtyFlags,
   getHiddenRunningCount,
   getSessions,
+  getTrayMaturedTraceIds,
+  getTrayRunningCount,
   handleIncomingEvent,
   hideMainWindowToTray,
   isWindowVisible,
+  resetTrayRunTracking,
   revealMainWindow,
 } from "./src/store/appStore";
 import { storeSignals } from "./src/store/state";
@@ -6275,6 +6278,133 @@ test(
   },
   60_000,
 );
+
+test("delays tray running state by 1s and suppresses sub-1s runs across visible/hidden windows", async () => {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const prevVisible = isWindowVisible();
+  const prevSessions = getSessions();
+  const prevLiveRuns = { ...storeSignals.liveRunRecords() };
+
+  const mkRun = (traceId: string, status: "running" | "completed"): RunRecord => ({
+    trace_id: traceId,
+    session_id: `sess_${traceId}`,
+    workspace_id: "starter",
+    workspace_name: "Starter",
+    workflow_name: "ops_diagnose",
+    source: "studio",
+    origin: { kind: "manual" },
+    status,
+    input_json: {},
+    final_output: status === "completed" ? "done" : undefined,
+    total_tokens: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    latency_ms: status === "completed" ? 120 : 0,
+    started_at: "2026-12-05T10:00:00Z",
+    finished_at: status === "completed" ? "2026-12-05T10:00:01Z" : undefined,
+  });
+
+  const noop = () => {};
+  const trayCb: TrayMenuCallbacks = {
+    onShowWindow: noop,
+    onOpenOverview: noop,
+    onOpenRunsList: noop,
+    onOpenRunDetail: noop,
+    onOpenEngineSettings: noop,
+    onOpenBackgroundServices: noop,
+    onNewRun: noop,
+    onLaunchPreset: noop,
+    onQuit: noop,
+  };
+
+  try {
+    resetTrayRunTracking();
+    storeSignals.windowVisible.set(true);
+
+    // 1. Sub-1s run while window is visible never surfaces in tray title or Recent Runs
+    handleIncomingEvent({ event: "run_started", data: { run: mkRun("trc_fast_vis", "running") } });
+    expect(getTrayRunningCount()).toBe(0);
+    await wait(200);
+    expect(getTrayRunningCount()).toBe(0);
+
+    const fastTray = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: {
+          status: "ok",
+          version: "0.1.0",
+          pid: 101,
+          uptime_secs: 5,
+          workspaces_count: 1,
+          active_runs: 1,
+          pending_approvals: 0,
+          mcp_connected: 0,
+          mcp_total: 0,
+        },
+        bootError: null,
+        runningCount: getTrayRunningCount(),
+        maturedRunningTraceIds: getTrayMaturedTraceIds(),
+        serviceStatuses: [],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [
+          {
+            session_id: "sess_trc_fast_vis",
+            latest_trace_id: "trc_fast_vis",
+            workspace_id: "starter",
+            workspace_name: "Starter",
+            workflow_name: "ops_diagnose",
+            source: "studio",
+            origin: { kind: "manual" },
+            status: "running",
+            run_count: 1,
+            pending_approvals: 0,
+            input_preview: "",
+            output_preview: "",
+            total_tokens: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+            latency_ms: 0,
+            started_at: "2026-12-05T10:00:00Z",
+            updated_at: "2026-12-05T10:00:00Z",
+          },
+        ],
+        workflows: [],
+      },
+      trayCb,
+    );
+    expect(fastTray.title).toBeUndefined();
+    const recentSub = fastTray.menu.find(
+      (m): m is Extract<MenuItem, { label?: string }> =>
+        typeof m === "object" && m !== null && "label" in m && m.label === "Recent Runs (None yet)",
+    );
+    expect(recentSub?.disabled).toBe(true);
+
+    handleIncomingEvent({ event: "run_finished", data: { run: mkRun("trc_fast_vis", "completed") } });
+    expect(getTrayRunningCount()).toBe(0);
+
+    // 2. Long (>= 1s) run matures at ~1s; overlapping <1s run does not bump matured count
+    handleIncomingEvent({ event: "run_started", data: { run: mkRun("trc_slow", "running") } });
+    expect(getTrayRunningCount()).toBe(0);
+    await wait(1150);
+    expect(getTrayRunningCount()).toBe(1);
+    expect(getTrayMaturedTraceIds()).toEqual(["trc_slow"]);
+
+    storeSignals.windowVisible.set(false);
+    handleIncomingEvent({ event: "run_started", data: { run: mkRun("trc_fast_2", "running") } });
+    await wait(150);
+    expect(getTrayRunningCount()).toBe(1);
+    handleIncomingEvent({ event: "run_finished", data: { run: mkRun("trc_fast_2", "completed") } });
+    expect(getTrayRunningCount()).toBe(1);
+
+    handleIncomingEvent({ event: "run_finished", data: { run: mkRun("trc_slow", "completed") } });
+    expect(getTrayRunningCount()).toBe(0);
+    expect(getTrayMaturedTraceIds()).toEqual([]);
+  } finally {
+    resetTrayRunTracking();
+    consumeBackgroundDirtyFlags();
+    storeSignals.sessions.set(prevSessions);
+    storeSignals.liveRunRecords.set(prevLiveRuns);
+    storeSignals.windowVisible.set(prevVisible);
+  }
+});
 
 
 
