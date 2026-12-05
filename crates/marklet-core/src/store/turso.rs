@@ -296,6 +296,7 @@ pub struct TursoStore {
     pub(super) _db: Database,
     pub(super) conn: Mutex<Connection>,
     pub(super) conversation_coordinator: Arc<ConversationCoordinator>,
+    pub(super) l1_kv: std::sync::Mutex<tool_kv::L1KvCache>,
 }
 
 impl TursoStore {
@@ -369,6 +370,7 @@ impl TursoStore {
             _db: db,
             conn: Mutex::new(conn),
             conversation_coordinator: Arc::new(ConversationCoordinator::new()),
+            l1_kv: std::sync::Mutex::new(tool_kv::L1KvCache::default()),
         })
     }
 }

@@ -12,7 +12,9 @@ use marklet_core::config::connections::{
     upsert_connection_item, validate_connections_diagnostics_with_models, ConnectionConfig,
     ConnectionKind, ConnectionsYamlFile, CONNECTIONS_YAML_REL_PATH,
 };
+use marklet_core::config::kv_cache::resolve_effective_kv_cache;
 use marklet_core::config::models::ModelConfig;
+use marklet_core::config::preferences::load_preferences_with_status;
 use marklet_core::config::workflow::DiagnosticSeverity;
 use marklet_core::config::workspace::{
     load_workspace_config_file, resolve_workspace_config, save_workspace_config_file,
@@ -348,6 +350,8 @@ impl DaemonState {
         let file = load_workspace_config_file(ws_dir)?;
         let diags = validate_workspace_config(&file);
         let resolved = resolve_workspace_config(&file).unwrap_or_else(|_| rt.workspace_config.clone());
+        let global_kv = load_preferences_with_status(&self.marklet_home).0.kv_cache;
+        let effective_kv = resolve_effective_kv_cache(&global_kv, resolved.kv_cache.as_ref());
         Ok(json!({
             "timezone": resolved.timezone,
             "week_start": resolved.week_start.as_str(),
@@ -355,6 +359,8 @@ impl DaemonState {
             "configured_week_start": file.week_start,
             "default_token_budget": resolved.default_token_budget,
             "configured_default_token_budget": file.default_token_budget,
+            "kv_cache": effective_kv,
+            "configured_kv_cache": file.kv_cache,
             "diagnostics": diags,
         }))
     }
@@ -362,15 +368,23 @@ impl DaemonState {
     pub async fn save_workspace_time_config(
         &self,
         workspace_id: &str,
-        body: WorkspaceConfigFile,
+        mut body: WorkspaceConfigFile,
     ) -> Result<Value, String> {
         let rt = self.ensure_runtime(workspace_id).await?;
         let ws_dir = Path::new(&rt.workspace.path);
+        let existing_file = load_workspace_config_file(ws_dir).unwrap_or_default();
+        body.kv_cache = match body.kv_cache.map(|k| k.sanitized()) {
+            None => existing_file.kv_cache,
+            Some(k) if k.mode.as_deref() == Some("inherit") => None,
+            Some(k) => Some(k),
+        };
         let resolved = save_workspace_config_file(ws_dir, &body)?;
         let _ = self.reload_workspace(workspace_id).await?;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),
         });
+        let global_kv = load_preferences_with_status(&self.marklet_home).0.kv_cache;
+        let effective_kv = resolve_effective_kv_cache(&global_kv, resolved.kv_cache.as_ref());
         Ok(json!({
             "timezone": resolved.timezone,
             "week_start": resolved.week_start.as_str(),
@@ -378,6 +392,8 @@ impl DaemonState {
             "configured_week_start": body.week_start,
             "default_token_budget": resolved.default_token_budget,
             "configured_default_token_budget": body.default_token_budget,
+            "kv_cache": effective_kv,
+            "configured_kv_cache": body.kv_cache,
             "diagnostics": [],
         }))
     }

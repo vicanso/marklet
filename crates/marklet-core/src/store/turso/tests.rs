@@ -479,3 +479,301 @@ async fn tiered_retention_pruning_and_vacuum_preserve_valuable_runs() {
     let post_vacuum_counts = store.storage_counts().await.unwrap();
     assert_eq!(post_vacuum_counts.runs_count, 9);
 }
+
+#[tokio::test]
+async fn tool_kv_two_tier_scopes_nx_256kib_eviction_and_prune() {
+    use super::tool_kv::{KvScope, KvSetOptions};
+    use crate::config::preferences::RetentionPolicyConfig;
+    use serde_json::json;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("kv_state.db");
+    let store = TursoStore::open(&db_path).await.unwrap();
+    let ws_a = dir.path().join("ws_a");
+    let ws_b = dir.path().join("ws_b");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    let now = "2026-06-01T00:00:00Z".to_string();
+    store
+        .upsert_workspace(&WorkspaceRecord {
+            id: "ws_kv_a".to_string(),
+            name: "WS A".to_string(),
+            path: ws_a.to_string_lossy().to_string(),
+            created_at: now.clone(),
+        })
+        .await
+        .unwrap();
+    store
+        .upsert_workspace(&WorkspaceRecord {
+            id: "ws_kv_b".to_string(),
+            name: "WS B".to_string(),
+            path: ws_b.to_string_lossy().to_string(),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+
+    // 1. memory_only stays in L1 and skips L2 persistence
+    let set_mem = store
+        .kv_set_scoped(
+            "ws_kv_a",
+            "tool_alpha",
+            "ephemeral",
+            &json!({"fast": true}),
+            KvSetOptions {
+                ttl_ms: 10_000,
+                scope: KvScope::Tool,
+                nx: false,
+                memory_only: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(set_mem);
+    assert_eq!(
+        store
+            .kv_get_scoped("ws_kv_a", "tool_alpha", KvScope::Tool, "ephemeral")
+            .await
+            .unwrap(),
+        Some(json!({"fast": true}))
+    );
+    {
+        let conn = store.conn.lock().await;
+        let mut rows = conn.query("SELECT COUNT(*) FROM tool_kv", ()).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<i64>(0).unwrap(), 0);
+    }
+
+    // 2. Write-through L2 persists across a fresh store (L1 backfill on miss)
+    assert!(store
+        .kv_set_scoped(
+            "ws_kv_a",
+            "tool_alpha",
+            "persisted",
+            &json!(42),
+            KvSetOptions {
+                ttl_ms: 60_000,
+                scope: KvScope::Tool,
+                nx: true,
+                memory_only: false,
+            },
+        )
+        .await
+        .unwrap());
+    let store2 = TursoStore::open(&db_path).await.unwrap();
+    assert_eq!(
+        store2
+            .kv_get_scoped("ws_kv_a", "tool_alpha", KvScope::Tool, "persisted")
+            .await
+            .unwrap(),
+        Some(json!(42))
+    );
+
+    // 3. nx semantics + fast TTL expiry
+    assert!(store
+        .kv_set_scoped(
+            "ws_kv_a",
+            "tool_alpha",
+            "lock_key",
+            &json!("holder_1"),
+            KvSetOptions {
+                ttl_ms: 60,
+                scope: KvScope::Tool,
+                nx: true,
+                memory_only: false,
+            },
+        )
+        .await
+        .unwrap());
+    assert!(!store
+        .kv_set_scoped(
+            "ws_kv_a",
+            "tool_alpha",
+            "lock_key",
+            &json!("holder_2"),
+            KvSetOptions {
+                ttl_ms: 60_000,
+                scope: KvScope::Tool,
+                nx: true,
+                memory_only: false,
+            },
+        )
+        .await
+        .unwrap());
+    tokio::time::sleep(std::time::Duration::from_millis(85)).await;
+    assert_eq!(
+        store
+            .kv_get_scoped("ws_kv_a", "tool_alpha", KvScope::Tool, "lock_key")
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(store
+        .kv_set_scoped(
+            "ws_kv_a",
+            "tool_alpha",
+            "lock_key",
+            &json!("holder_2"),
+            KvSetOptions {
+                ttl_ms: 60_000,
+                scope: KvScope::Tool,
+                nx: true,
+                memory_only: false,
+            },
+        )
+        .await
+        .unwrap());
+
+    // 4. Scope isolation: tool vs workspace, plus workspace A vs workspace B
+    assert!(store
+        .kv_set_scoped(
+            "ws_kv_a",
+            "tool_alpha",
+            "shared",
+            &json!("from_alpha"),
+            KvSetOptions {
+                ttl_ms: 60_000,
+                scope: KvScope::Workspace,
+                nx: false,
+                memory_only: false,
+            },
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        store
+            .kv_get_scoped("ws_kv_a", "tool_beta", KvScope::Workspace, "shared")
+            .await
+            .unwrap(),
+        Some(json!("from_alpha"))
+    );
+    assert_eq!(
+        store
+            .kv_get_scoped("ws_kv_a", "tool_beta", KvScope::Tool, "shared")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .kv_get_scoped("ws_kv_b", "tool_alpha", KvScope::Workspace, "shared")
+            .await
+            .unwrap(),
+        None
+    );
+
+    // 5. 256 KiB payload support vs rejection above 256 KiB
+    let big_ok = "x".repeat(250_000);
+    assert!(store
+        .kv_set_scoped(
+            "ws_kv_a",
+            "tool_alpha",
+            "big_ok",
+            &json!(big_ok),
+            KvSetOptions {
+                ttl_ms: 60_000,
+                scope: KvScope::Tool,
+                nx: false,
+                memory_only: false,
+            },
+        )
+        .await
+        .unwrap());
+    let too_big = "y".repeat(270_000);
+    let err_big = store
+        .kv_set_scoped(
+            "ws_kv_a",
+            "tool_alpha",
+            "too_big",
+            &json!(too_big),
+            KvSetOptions {
+                ttl_ms: 60_000,
+                scope: KvScope::Tool,
+                nx: false,
+                memory_only: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err_big.contains("kv_value_too_large"), "{err_big}");
+
+    // 6. Auto-eviction above 2,000 keys per scope (evicts earliest-expiring first, never errors)
+    for i in 0..2_005usize {
+        let ttl = if i < 10 { 5_000 } else { 600_000 };
+        store
+            .kv_set_scoped(
+                "ws_kv_b",
+                "tool_evict",
+                &format!("k_{i:04}"),
+                &json!(i),
+                KvSetOptions {
+                    ttl_ms: ttl,
+                    scope: KvScope::Tool,
+                    nx: false,
+                    memory_only: false,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .kv_get_scoped("ws_kv_b", "tool_evict", KvScope::Tool, "k_0000")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .kv_get_scoped("ws_kv_b", "tool_evict", KvScope::Tool, "k_2004")
+            .await
+            .unwrap(),
+        Some(json!(2004))
+    );
+    {
+        let conn = store.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT COUNT(*) FROM tool_kv WHERE workspace_id = 'ws_kv_b' AND tool_name = 'tool_evict'",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<i64>(0).unwrap(), 2_000);
+    }
+
+    // 7. prune_history sweeps expired tool_kv rows
+    assert!(store
+        .kv_set_scoped(
+            "ws_kv_a",
+            "tool_sweep",
+            "will_expire",
+            &json!("bye"),
+            KvSetOptions {
+                ttl_ms: 40,
+                scope: KvScope::Tool,
+                nx: false,
+                memory_only: false,
+            },
+        )
+        .await
+        .unwrap());
+    tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+    store
+        .prune_history(&RetentionPolicyConfig::default())
+        .await
+        .unwrap();
+    {
+        let conn = store.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT COUNT(*) FROM tool_kv WHERE workspace_id = 'ws_kv_a' AND tool_name = 'tool_sweep'",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<i64>(0).unwrap(), 0);
+    }
+}

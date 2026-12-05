@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -11,9 +11,7 @@ use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::workflow::{DiagnosticSeverity, ParsedWorkflow, WorkflowDiagnostic};
 use crate::engine::conversation::{ConversationContext, ConversationTurnView};
 use crate::registry::ToolRegistry;
-use crate::store::turso::tool_kv::{
-    serialize_kv_value, validate_kv_key, MAX_KV_KEYS_PER_TOOL,
-};
+use crate::store::turso::tool_kv::{InMemoryKvOverlay, KvScope, KvSetOptions};
 use crate::store::turso::{TursoStore, WorkspaceRecord};
 
 fn default_empty_obj() -> Value {
@@ -239,15 +237,6 @@ fn build_cursor_map(entries: &BTreeMap<String, MockEntry>) -> HashMap<String, Mo
         .collect()
 }
 
-#[derive(Debug, Clone)]
-enum InMemoryKvEntry {
-    Present {
-        value: Value,
-        expires_at: DateTime<Utc>,
-    },
-    Deleted,
-}
-
 pub struct TestSandbox {
     pub case_name: String,
     pub allow_real: HashSet<String>,
@@ -258,8 +247,7 @@ pub struct TestSandbox {
     workflow_mocks: Mutex<HashMap<String, MockCursor>>,
     approvals_triggered: Mutex<Vec<String>>,
     captured_root_context: Mutex<Option<Value>>,
-    seeded_kv: BTreeMap<String, Value>,
-    kv_overrides: Mutex<HashMap<(String, String), InMemoryKvEntry>>,
+    kv_overlay: Mutex<InMemoryKvOverlay>,
     conversation_turns: Mutex<HashMap<(String, String), Vec<ConversationTurnView>>>,
     root_conversation_appended: Mutex<bool>,
 }
@@ -276,8 +264,7 @@ impl TestSandbox {
             workflow_mocks: Mutex::new(build_cursor_map(&case.mocks.workflows)),
             approvals_triggered: Mutex::new(Vec::new()),
             captured_root_context: Mutex::new(None),
-            seeded_kv: case.fixtures.kv.clone(),
-            kv_overrides: Mutex::new(HashMap::new()),
+            kv_overlay: Mutex::new(InMemoryKvOverlay::new(case.fixtures.kv.clone())),
             conversation_turns: Mutex::new(HashMap::new()),
             root_conversation_appended: Mutex::new(false),
         }
@@ -405,25 +392,45 @@ impl TestSandbox {
             .expect("root_conversation_appended mutex")
     }
 
+    pub fn kv_get_scoped(
+        &self,
+        tool_name: &str,
+        scope: KvScope,
+        key: &str,
+    ) -> Result<Option<Value>, String> {
+        self.kv_overlay
+            .lock()
+            .expect("kv_overlay mutex")
+            .get(tool_name, scope, key)
+    }
+
+    pub fn kv_set_scoped(
+        &self,
+        tool_name: &str,
+        key: &str,
+        value: &Value,
+        opts: KvSetOptions,
+    ) -> Result<bool, String> {
+        self.kv_overlay
+            .lock()
+            .expect("kv_overlay mutex")
+            .set(tool_name, key, value, opts)
+    }
+
+    pub fn kv_delete_scoped(
+        &self,
+        tool_name: &str,
+        scope: KvScope,
+        key: &str,
+    ) -> Result<(), String> {
+        self.kv_overlay
+            .lock()
+            .expect("kv_overlay mutex")
+            .delete(tool_name, scope, key)
+    }
+
     pub fn kv_get(&self, tool_name: &str, key: &str) -> Result<Option<Value>, String> {
-        validate_kv_key(key)?;
-        let now = Utc::now();
-        let mut guard = self.kv_overrides.lock().expect("kv_overrides mutex");
-        let k = (tool_name.to_string(), key.to_string());
-        if let Some(entry) = guard.get(&k).cloned() {
-            return match entry {
-                InMemoryKvEntry::Deleted => Ok(None),
-                InMemoryKvEntry::Present { value, expires_at } => {
-                    if expires_at <= now {
-                        guard.insert(k, InMemoryKvEntry::Deleted);
-                        Ok(None)
-                    } else {
-                        Ok(Some(value))
-                    }
-                }
-            };
-        }
-        Ok(self.seeded_kv.get(key).cloned())
+        self.kv_get_scoped(tool_name, KvScope::Tool, key)
     }
 
     pub fn kv_set(
@@ -433,74 +440,22 @@ impl TestSandbox {
         value: &Value,
         ttl_ms: u64,
     ) -> Result<(), String> {
-        validate_kv_key(key)?;
-        let _ = serialize_kv_value(value)?;
-        let now = Utc::now();
-        let ttl_i64 = i64::try_from(ttl_ms)
-            .map_err(|_| "kv_invalid_ttl: TTL exceeds supported range".to_string())?;
-        let expires_at = now + Duration::milliseconds(ttl_i64);
-        let mut guard = self.kv_overrides.lock().expect("kv_overrides mutex");
-
-        // Purge expired per-tool entries before evaluating quota.
-        guard.retain(|(t, _), entry| {
-            if t != tool_name {
-                return true;
-            }
-            match entry {
-                InMemoryKvEntry::Deleted => true,
-                InMemoryKvEntry::Present { expires_at, .. } => *expires_at > now,
-            }
-        });
-
-        let target_key = (tool_name.to_string(), key.to_string());
-        let already_active = match guard.get(&target_key) {
-            Some(InMemoryKvEntry::Present { .. }) => true,
-            Some(InMemoryKvEntry::Deleted) => false,
-            None => self.seeded_kv.contains_key(key),
-        };
-        if !already_active {
-            let mut active_keys: HashSet<&str> = self
-                .seeded_kv
-                .keys()
-                .map(String::as_str)
-                .collect();
-            for ((t, k), entry) in guard.iter() {
-                if t == tool_name {
-                    match entry {
-                        InMemoryKvEntry::Deleted => {
-                            active_keys.remove(k.as_str());
-                        }
-                        InMemoryKvEntry::Present { .. } => {
-                            active_keys.insert(k.as_str());
-                        }
-                    }
-                }
-            }
-            if active_keys.len() >= MAX_KV_KEYS_PER_TOOL {
-                return Err(format!(
-                    "kv_quota_exceeded: tool `{tool_name}` reached limit of {MAX_KV_KEYS_PER_TOOL} keys"
-                ));
-            }
-        }
-
-        guard.insert(
-            target_key,
-            InMemoryKvEntry::Present {
-                value: value.clone(),
-                expires_at,
+        let _ = self.kv_set_scoped(
+            tool_name,
+            key,
+            value,
+            KvSetOptions {
+                ttl_ms,
+                scope: KvScope::Tool,
+                nx: false,
+                memory_only: false,
             },
-        );
+        )?;
         Ok(())
     }
 
     pub fn kv_delete(&self, tool_name: &str, key: &str) -> Result<(), String> {
-        validate_kv_key(key)?;
-        let mut guard = self.kv_overrides.lock().expect("kv_overrides mutex");
-        guard.insert(
-            (tool_name.to_string(), key.to_string()),
-            InMemoryKvEntry::Deleted,
-        );
-        Ok(())
+        self.kv_delete_scoped(tool_name, KvScope::Tool, key)
     }
 
     pub fn next_tool_mock(&self, tool_name: &str) -> Option<TestMockOutcome> {

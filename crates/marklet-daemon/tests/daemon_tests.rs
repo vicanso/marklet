@@ -5672,3 +5672,149 @@ async fn storage_retention_pruning_skip_empty_jsonl_and_vacuum() {
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn kv_cache_inheritance_override_preservation_and_test_connection() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon init");
+
+    // 1. Default workspace-config inherits global local KV cache
+    let (st0, raw0) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/workspace-config", None)
+        .await
+        .unwrap();
+    assert_eq!(st0, 200, "{raw0}");
+    let v0: Value = serde_json::from_str(&raw0).unwrap();
+    assert_eq!(v0["kv_cache"]["backend"], "local", "{v0}");
+    assert_eq!(v0["kv_cache"]["inherited"], true, "{v0}");
+
+    // 2. Update global preferences KV cache -> starter workspace inherits it & secret ref is discovered
+    let (st_pref, raw_pref) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/preferences",
+            Some(
+                json!({
+                    "kv_cache": {
+                        "backend": "redis",
+                        "redis_url": "${KV_REDIS_SECRET}",
+                        "key_prefix": "acme",
+                        "timeout_ms": 2200,
+                        "fallback": "local"
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_pref, 200, "{raw_pref}");
+
+    let (st1, raw1) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/workspace-config", None)
+        .await
+        .unwrap();
+    assert_eq!(st1, 200, "{raw1}");
+    let v1: Value = serde_json::from_str(&raw1).unwrap();
+    assert_eq!(v1["kv_cache"]["backend"], "redis", "{v1}");
+    assert_eq!(v1["kv_cache"]["redis_url"], "${KV_REDIS_SECRET}", "{v1}");
+    assert_eq!(v1["kv_cache"]["key_prefix"], "acme", "{v1}");
+    assert_eq!(v1["kv_cache"]["timeout_ms"], 2200, "{v1}");
+    assert_eq!(v1["kv_cache"]["fallback"], "local", "{v1}");
+    assert_eq!(v1["kv_cache"]["inherited"], true, "{v1}");
+
+    let (st_sec, raw_sec) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/secrets", None)
+        .await
+        .unwrap();
+    assert_eq!(st_sec, 200, "{raw_sec}");
+    assert!(raw_sec.contains("KV_REDIS_SECRET"), "{raw_sec}");
+
+    // 3. Workspace override to local -> inherited == false, preserved on partial timezone-only PUT
+    let (st2, raw2) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/workspace-config",
+            Some(json!({ "kv_cache": { "mode": "local" } }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st2, 200, "{raw2}");
+    let v2: Value = serde_json::from_str(&raw2).unwrap();
+    assert_eq!(v2["kv_cache"]["backend"], "local", "{v2}");
+    assert_eq!(v2["kv_cache"]["inherited"], false, "{v2}");
+
+    let (st3, raw3) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/workspace-config",
+            Some(json!({ "timezone": "Asia/Tokyo" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st3, 200, "{raw3}");
+    let v3: Value = serde_json::from_str(&raw3).unwrap();
+    assert_eq!(v3["timezone"], "Asia/Tokyo", "{v3}");
+    assert_eq!(v3["kv_cache"]["backend"], "local", "{v3}");
+    assert_eq!(v3["kv_cache"]["inherited"], false, "{v3}");
+
+    // 4. Reset workspace back to inherit -> global redis takes over again
+    let (st4, raw4) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/workspace-config",
+            Some(json!({ "kv_cache": { "mode": "inherit" } }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st4, 200, "{raw4}");
+    let v4: Value = serde_json::from_str(&raw4).unwrap();
+    assert_eq!(v4["kv_cache"]["backend"], "redis", "{v4}");
+    assert_eq!(v4["kv_cache"]["inherited"], true, "{v4}");
+
+    // 5. POST /api/v1/kv-cache/test validates local & failed redis connectivity safely
+    let (st_test_local, raw_test_local) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/kv-cache/test",
+            Some(json!({ "backend": "local" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_test_local, 200, "{raw_test_local}");
+    let tl: Value = serde_json::from_str(&raw_test_local).unwrap();
+    assert_eq!(tl["ok"], true, "{tl}");
+
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead.local_addr().unwrap().port();
+    drop(dead);
+    let (st_test_err, raw_test_err) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/kv-cache/test",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "backend": "redis",
+                    "redis_url": format!("redis://:secret_pw@127.0.0.1:{dead_port}/0"),
+                    "timeout_ms": 200
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_test_err, 200, "{raw_test_err}");
+    let te: Value = serde_json::from_str(&raw_test_err).unwrap();
+    assert_eq!(te["ok"], false, "{te}");
+    assert!(!raw_test_err.contains("secret_pw"), "{te}");
+
+    state.shutdown().await;
+}

@@ -82,6 +82,7 @@ pub(super) async fn execute_ts_sandbox(
         connections: exec_ctx.connections,
         workspace_dir: workspace_dir.to_path_buf(),
         workspace_id: exec_ctx.workspace_id,
+        workspace_config: exec_ctx.workspace_config.clone(),
         marklet_home: exec_ctx
             .marklet_home
             .unwrap_or_else(crate::store::starter::default_marklet_home),

@@ -15,9 +15,12 @@ import type {
   KnowledgeSearchResult,
   KnowledgeUpsertInput,
   KnowledgeUpsertResult,
+  KvCacheBackend,
+  KvConnectionTestResult,
   SqlIntrospectResponse,
   WeekStart,
   WorkflowTokenBudget,
+  WorkspaceKvCacheConfigInput,
   WorkspaceTimeConfig,
 } from "./types";
 import { refreshActiveWorkflowDiagnostics, refreshWorkflows } from "./workflowsAndTestsSlice";
@@ -321,8 +324,10 @@ export async function saveWorkspaceConfig(
     timezone?: string | null;
     week_start?: WeekStart | null;
     default_token_budget?: WorkflowTokenBudget | null;
+    kv_cache?: WorkspaceKvCacheConfigInput | null;
   },
   workspaceId: string = getActiveWorkspaceId(),
+  toastTitle?: string,
 ): Promise<WorkspaceTimeConfig> {
   const res = await apiJson<WorkspaceTimeConfig>(
     "PUT",
@@ -336,10 +341,19 @@ export async function saveWorkspaceConfig(
     refreshHealth(),
   ]);
   pushToast({
-    title: L("Saved workspace timezone & settings", "已保存工作区时区与设置"),
+    title: toastTitle ?? L("Saved workspace timezone & settings", "已保存工作区时区与设置"),
     tone: "success",
   });
   return res;
+}
+
+export async function testKvCacheConnection(body: {
+  workspace_id?: string | null;
+  backend: KvCacheBackend;
+  redis_url: string;
+  timeout_ms?: number;
+}): Promise<KvConnectionTestResult> {
+  return await apiJson<KvConnectionTestResult>("POST", "/api/v1/kv-cache/test", body);
 }
 
 export async function generateWorkspaceTypes(

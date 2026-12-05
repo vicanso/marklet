@@ -1,0 +1,817 @@
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::Value;
+use tokio::sync::RwLock;
+
+use crate::config::kv_cache::{
+    split_redis_urls, EffectiveKvBackend, EffectiveKvCacheConfig, EffectiveKvFallback,
+};
+use crate::config::secrets::{SecretRedactor, SecretResolver};
+
+use super::turso::tool_kv::{
+    serialize_kv_value, validate_kv_key, KvScope, KvSetOptions,
+};
+use super::turso::TursoStore;
+
+const MAX_POOLED_REDIS_CLIENTS: usize = 32;
+
+#[derive(Clone)]
+enum PooledRedisConn {
+    Standalone(redis::aio::ConnectionManager),
+    Cluster(redis::cluster_async::ClusterConnection),
+}
+
+type PoolKey = (bool, Vec<String>, u64);
+
+fn redis_pool() -> &'static RwLock<HashMap<PoolKey, PooledRedisConn>> {
+    static POOL: OnceLock<RwLock<HashMap<PoolKey, PooledRedisConn>>> = OnceLock::new();
+    POOL.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KvConnectionTestResult {
+    pub ok: bool,
+    pub mode: String,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+/// Builds the full prefixed key for Redis / Redis Cluster isolation.
+pub fn build_redis_kv_key(
+    prefix: &str,
+    workspace_id: &str,
+    tool_name: &str,
+    scope: KvScope,
+    key: &str,
+) -> String {
+    let clean_prefix = prefix.trim().trim_end_matches(':');
+    let pfx = if clean_prefix.is_empty() {
+        "marklet"
+    } else {
+        clean_prefix
+    };
+    match scope {
+        KvScope::Tool => format!("{pfx}:{workspace_id}:tool:{tool_name}:{key}"),
+        KvScope::Workspace => format!("{pfx}:{workspace_id}:ws:{key}"),
+    }
+}
+
+fn register_url_passwords(urls: &[String], redactor: &SecretRedactor) {
+    for raw in urls {
+        if let Some((_, rest)) = raw.split_once("://")
+            && let Some((userinfo, _)) = rest.split_once('@')
+        {
+            if let Some((_, pass)) = userinfo.split_once(':') {
+                redactor.register(pass);
+            } else if !userinfo.is_empty() {
+                redactor.register(userinfo);
+            }
+        }
+    }
+}
+
+fn resolve_redis_targets(
+    backend: EffectiveKvBackend,
+    raw_url: &str,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<(bool, Vec<String>), String> {
+    if raw_url.trim().is_empty() {
+        return Err("kv_redis_config_error: redis_url is empty".to_string());
+    }
+    let resolved = resolver
+        .resolve_secret_ref(raw_url, redactor)
+        .map_err(|e| format!("kv_redis_secret_error: {e}"))?;
+    let mut urls = Vec::new();
+    for part in split_redis_urls(&resolved) {
+        let item = resolver
+            .resolve_secret_ref(&part, redactor)
+            .map_err(|e| format!("kv_redis_secret_error: {e}"))?;
+        for sub in split_redis_urls(&item) {
+            urls.push(sub);
+        }
+    }
+    if urls.is_empty() {
+        return Err("kv_redis_config_error: redis_url resolved empty".to_string());
+    }
+    register_url_passwords(&urls, redactor);
+    if !urls
+        .iter()
+        .all(|u| u.starts_with("redis://") || u.starts_with("rediss://"))
+    {
+        return Err(
+            "kv_redis_config_error: redis_url entries must use redis:// or rediss://".to_string(),
+        );
+    }
+    let is_cluster = backend == EffectiveKvBackend::RedisCluster || urls.len() > 1;
+    Ok((is_cluster, urls))
+}
+
+async fn connect_redis_fresh(
+    is_cluster: bool,
+    urls: &[String],
+    timeout_ms: u64,
+) -> Result<PooledRedisConn, String> {
+    crate::ensure_tls_provider();
+    let timeout = Duration::from_millis(timeout_ms.clamp(100, 30_000));
+    if is_cluster {
+        let client = redis::cluster::ClusterClient::builder(urls.iter().cloned())
+            .connection_timeout(timeout)
+            .response_timeout(timeout)
+            .retries(1)
+            .build()
+            .map_err(|e| format!("kv_redis_connect_error: {e}"))?;
+        let conn = tokio::time::timeout(timeout, client.get_async_connection())
+            .await
+            .map_err(|_| format!("kv_redis_timeout: cluster connect timed out after {timeout_ms}ms"))?
+            .map_err(|e| format!("kv_redis_connect_error: {e}"))?;
+        Ok(PooledRedisConn::Cluster(conn))
+    } else {
+        let client = redis::Client::open(urls[0].as_str())
+            .map_err(|e| format!("kv_redis_connect_error: {e}"))?;
+        let cfg = redis::aio::ConnectionManagerConfig::new()
+            .set_number_of_retries(1)
+            .set_connection_timeout(Some(timeout))
+            .set_response_timeout(Some(timeout));
+        let mgr = tokio::time::timeout(timeout, redis::aio::ConnectionManager::new_with_config(client, cfg))
+            .await
+            .map_err(|_| format!("kv_redis_timeout: connect timed out after {timeout_ms}ms"))?
+            .map_err(|e| format!("kv_redis_connect_error: {e}"))?;
+        Ok(PooledRedisConn::Standalone(mgr))
+    }
+}
+
+async fn acquire_redis_conn(
+    is_cluster: bool,
+    urls: &[String],
+    timeout_ms: u64,
+) -> Result<(PoolKey, PooledRedisConn), String> {
+    let key: PoolKey = (is_cluster, urls.to_vec(), timeout_ms);
+    if let Some(existing) = redis_pool().read().await.get(&key).cloned() {
+        return Ok((key, existing));
+    }
+    let fresh = connect_redis_fresh(is_cluster, urls, timeout_ms).await?;
+    let mut guard = redis_pool().write().await;
+    if let Some(existing) = guard.get(&key).cloned() {
+        return Ok((key, existing));
+    }
+    if guard.len() >= MAX_POOLED_REDIS_CLIENTS {
+        guard.clear();
+    }
+    guard.insert(key.clone(), fresh.clone());
+    Ok((key, fresh))
+}
+
+async fn evict_redis_conn(key: &PoolKey) {
+    redis_pool().write().await.remove(key);
+}
+
+async fn exec_redis_cmd<T: redis::FromRedisValue>(
+    conn: &mut PooledRedisConn,
+    cmd: &redis::Cmd,
+    timeout_ms: u64,
+) -> Result<T, String> {
+    let timeout = Duration::from_millis(timeout_ms.clamp(100, 30_000));
+    match conn {
+        PooledRedisConn::Standalone(mgr) => {
+            tokio::time::timeout(timeout, cmd.query_async::<T>(mgr))
+                .await
+                .map_err(|_| format!("kv_redis_timeout: command timed out after {timeout_ms}ms"))?
+                .map_err(|e| format!("kv_redis_error: {e}"))
+        }
+        PooledRedisConn::Cluster(cluster) => {
+            tokio::time::timeout(timeout, cmd.query_async::<T>(cluster))
+                .await
+                .map_err(|_| format!("kv_redis_timeout: cluster command timed out after {timeout_ms}ms"))?
+                .map_err(|e| format!("kv_redis_error: {e}"))
+        }
+    }
+}
+
+/// Tests connectivity to a configured Redis or Redis Cluster endpoint with `PING`.
+pub async fn test_kv_redis_connection(
+    backend: EffectiveKvBackend,
+    raw_url: &str,
+    timeout_ms: u64,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<KvConnectionTestResult, String> {
+    if backend == EffectiveKvBackend::Local {
+        return Ok(KvConnectionTestResult {
+            ok: true,
+            mode: "local".to_string(),
+            latency_ms: 0,
+            message: "Local L1 memory + Turso cache active".to_string(),
+        });
+    }
+    let (is_cluster, urls) = resolve_redis_targets(backend, raw_url, resolver, redactor)?;
+    let mode_label = if is_cluster { "redis_cluster" } else { "redis" };
+    let t0 = Instant::now();
+    let mut conn = match connect_redis_fresh(is_cluster, &urls, timeout_ms).await {
+        Ok(c) => c,
+        Err(e) => return Err(redactor.redact_str(&e)),
+    };
+    let pong: String = match exec_redis_cmd(&mut conn, &redis::cmd("PING"), timeout_ms).await {
+        Ok(p) => p,
+        Err(e) => return Err(redactor.redact_str(&e)),
+    };
+    let latency_ms = t0.elapsed().as_millis() as u64;
+    Ok(KvConnectionTestResult {
+        ok: true,
+        mode: mode_label.to_string(),
+        latency_ms,
+        message: format!("{mode_label} PING -> {pong} ({latency_ms}ms)"),
+    })
+}
+
+async fn run_redis_cmd_with_policy<T: redis::FromRedisValue>(
+    cfg: &EffectiveKvCacheConfig,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+    cmd: redis::Cmd,
+) -> Result<T, String> {
+    let (is_cluster, urls) =
+        resolve_redis_targets(cfg.backend, &cfg.redis_url, resolver, redactor)?;
+    let (pool_key, mut conn) =
+        acquire_redis_conn(is_cluster, &urls, cfg.timeout_ms).await?;
+    match exec_redis_cmd(&mut conn, &cmd, cfg.timeout_ms).await {
+        Ok(v) => Ok(v),
+        Err(err) => {
+            evict_redis_conn(&pool_key).await;
+            Err(redactor.redact_str(&err))
+        }
+    }
+}
+
+fn require_local_store<'a>(store: Option<&'a Arc<TursoStore>>) -> Result<&'a Arc<TursoStore>, String> {
+    store.ok_or_else(|| {
+        "kv_store_unavailable: TursoStore is not attached for local cache".to_string()
+    })
+}
+
+/// Reads an entry from configured KV cache (Redis/Cluster or Local L1+L2), honoring fallback policy.
+pub async fn kv_engine_get(
+    cfg: &EffectiveKvCacheConfig,
+    store: Option<&Arc<TursoStore>>,
+    workspace_id: &str,
+    tool_name: &str,
+    scope: KvScope,
+    key: &str,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<Option<Value>, String> {
+    validate_kv_key(key)?;
+    if cfg.backend == EffectiveKvBackend::Local {
+        return require_local_store(store)?
+            .kv_get_scoped(workspace_id, tool_name, scope, key)
+            .await;
+    }
+
+    let full_key = build_redis_kv_key(&cfg.key_prefix, workspace_id, tool_name, scope, key);
+    let mut cmd = redis::cmd("GET");
+    cmd.arg(&full_key);
+    match run_redis_cmd_with_policy::<Option<String>>(cfg, resolver, redactor, cmd).await {
+        Ok(Some(raw)) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| format!("kv_decode_error: failed to parse cached JSON: {e}")),
+        Ok(None) => Ok(None),
+        Err(err) => {
+            let redacted = redactor.redact_str(&err);
+            if cfg.fallback == EffectiveKvFallback::Local
+                && let Some(local) = store
+            {
+                eprintln!("[marklet-kv] redis get failed, falling back to local cache: {redacted}");
+                return local.kv_get_scoped(workspace_id, tool_name, scope, key).await;
+            }
+            Err(redacted)
+        }
+    }
+}
+
+/// Stores an entry in configured KV cache with mandatory TTL and optional `nx` / `memoryOnly`.
+#[allow(clippy::too_many_arguments)]
+pub async fn kv_engine_set(
+    cfg: &EffectiveKvCacheConfig,
+    store: Option<&Arc<TursoStore>>,
+    workspace_id: &str,
+    tool_name: &str,
+    key: &str,
+    value: &Value,
+    opts: KvSetOptions,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<bool, String> {
+    validate_kv_key(key)?;
+    let encoded = serialize_kv_value(value)?;
+    if opts.ttl_ms < 1_000 {
+        return Err("kv_invalid_ttl: ttl must be at least 1s".to_string());
+    }
+    if cfg.backend == EffectiveKvBackend::Local {
+        return require_local_store(store)?
+            .kv_set_scoped(workspace_id, tool_name, key, value, opts)
+            .await;
+    }
+
+    let full_key = build_redis_kv_key(&cfg.key_prefix, workspace_id, tool_name, opts.scope, key);
+    let mut cmd = redis::cmd("SET");
+    cmd.arg(&full_key).arg(&encoded).arg("PX").arg(opts.ttl_ms);
+    if opts.nx {
+        cmd.arg("NX");
+    }
+    match run_redis_cmd_with_policy::<redis::Value>(cfg, resolver, redactor, cmd).await {
+        Ok(redis::Value::Okay) => Ok(true),
+        Ok(redis::Value::SimpleString(s)) if s.eq_ignore_ascii_case("OK") => Ok(true),
+        Ok(redis::Value::Nil) => Ok(false),
+        Ok(other) => Err(format!("kv_redis_error: unexpected SET response {other:?}")),
+        Err(err) => {
+            let redacted = redactor.redact_str(&err);
+            if cfg.fallback == EffectiveKvFallback::Local
+                && let Some(local) = store
+            {
+                eprintln!("[marklet-kv] redis set failed, falling back to local cache: {redacted}");
+                return local
+                    .kv_set_scoped(workspace_id, tool_name, key, value, opts)
+                    .await;
+            }
+            Err(redacted)
+        }
+    }
+}
+
+/// Deletes an entry from configured KV cache, honoring fallback policy.
+pub async fn kv_engine_delete(
+    cfg: &EffectiveKvCacheConfig,
+    store: Option<&Arc<TursoStore>>,
+    workspace_id: &str,
+    tool_name: &str,
+    scope: KvScope,
+    key: &str,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<(), String> {
+    validate_kv_key(key)?;
+    if cfg.backend == EffectiveKvBackend::Local {
+        return require_local_store(store)?
+            .kv_delete_scoped(workspace_id, tool_name, scope, key)
+            .await;
+    }
+
+    let full_key = build_redis_kv_key(&cfg.key_prefix, workspace_id, tool_name, scope, key);
+    let mut cmd = redis::cmd("DEL");
+    cmd.arg(&full_key);
+    match run_redis_cmd_with_policy::<i64>(cfg, resolver, redactor, cmd).await {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let redacted = redactor.redact_str(&err);
+            if cfg.fallback == EffectiveKvFallback::Local
+                && let Some(local) = store
+            {
+                eprintln!("[marklet-kv] redis delete failed, falling back to local cache: {redacted}");
+                return local
+                    .kv_delete_scoped(workspace_id, tool_name, scope, key)
+                    .await;
+            }
+            Err(redacted)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::turso::WorkspaceRecord;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex as TokioMutex;
+
+    async fn read_resp_command<R: AsyncBufReadExt + Unpin>(
+        reader: &mut R,
+    ) -> Option<Vec<String>> {
+        let mut header = String::new();
+        loop {
+            header.clear();
+            let n = reader.read_line(&mut header).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            let trimmed = header.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix('*') {
+                let count: usize = rest.parse().ok()?;
+                let mut args = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let mut len_line = String::new();
+                    reader.read_line(&mut len_line).await.ok()?;
+                    let len_trim = len_line.trim_end_matches(&['\r', '\n'][..]);
+                    let len: usize = len_trim.strip_prefix('$')?.parse().ok()?;
+                    let mut buf = vec![0u8; len + 2];
+                    reader.read_exact(&mut buf).await.ok()?;
+                    args.push(String::from_utf8_lossy(&buf[..len]).to_string());
+                }
+                return Some(args);
+            }
+            return Some(
+                trimmed
+                    .split_whitespace()
+                    .map(ToString::to_string)
+                    .collect(),
+            );
+        }
+    }
+
+    async fn spawn_mock_resp2_server() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let store: Arc<TokioMutex<HashMap<String, (String, Instant)>>> =
+            Arc::new(TokioMutex::new(HashMap::new()));
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let store = store.clone();
+                tokio::spawn(async move {
+                    let (rx, mut tx) = socket.into_split();
+                    let mut reader = BufReader::new(rx);
+                    while let Some(args) = read_resp_command(&mut reader).await {
+                        if args.is_empty() {
+                            continue;
+                        }
+                        let cmd = args[0].to_ascii_uppercase();
+                        let reply: Vec<u8> = match cmd.as_str() {
+                            "HELLO" => b"-ERR unknown command 'HELLO'\r\n".to_vec(),
+                            "CLIENT" | "SELECT" => b"+OK\r\n".to_vec(),
+                            "QUIT" => {
+                                let _ = tx.write_all(b"+OK\r\n").await;
+                                break;
+                            }
+                            "AUTH" => {
+                                if args.last().map(String::as_str) == Some("badpass") {
+                                    b"-WRONGPASS invalid secret badpass\r\n".to_vec()
+                                } else {
+                                    b"+OK\r\n".to_vec()
+                                }
+                            }
+                            "PING" => b"+PONG\r\n".to_vec(),
+                            "GET" => {
+                                let mut map = store.lock().await;
+                                let now = Instant::now();
+                                if let Some(entry) = map.get(&args[1])
+                                    && now >= entry.1
+                                {
+                                    map.remove(&args[1]);
+                                }
+                                if let Some((val, _)) = map.get(&args[1]) {
+                                    format!("${}\r\n{}\r\n", val.len(), val).into_bytes()
+                                } else {
+                                    b"$-1\r\n".to_vec()
+                                }
+                            }
+                            "SET" => {
+                                let key = args[1].clone();
+                                let val = args[2].clone();
+                                let mut ttl_ms: u64 = 60_000;
+                                let mut nx = false;
+                                let mut idx = 3usize;
+                                while idx < args.len() {
+                                    match args[idx].to_ascii_uppercase().as_str() {
+                                        "PX" if idx + 1 < args.len() => {
+                                            ttl_ms = args[idx + 1].parse().unwrap_or(60_000);
+                                            idx += 2;
+                                        }
+                                        "EX" if idx + 1 < args.len() => {
+                                            ttl_ms =
+                                                args[idx + 1].parse::<u64>().unwrap_or(60) * 1000;
+                                            idx += 2;
+                                        }
+                                        "NX" => {
+                                            nx = true;
+                                            idx += 1;
+                                        }
+                                        _ => idx += 1,
+                                    }
+                                }
+                                let mut map = store.lock().await;
+                                let now = Instant::now();
+                                if let Some(entry) = map.get(&key)
+                                    && now >= entry.1
+                                {
+                                    map.remove(&key);
+                                }
+                                if nx && map.contains_key(&key) {
+                                    b"$-1\r\n".to_vec()
+                                } else {
+                                    map.insert(
+                                        key,
+                                        (val, now + Duration::from_millis(ttl_ms)),
+                                    );
+                                    b"+OK\r\n".to_vec()
+                                }
+                            }
+                            "DEL" => {
+                                let mut map = store.lock().await;
+                                let mut removed = 0usize;
+                                for k in args.iter().skip(1) {
+                                    if map.remove(k).is_some() {
+                                        removed += 1;
+                                    }
+                                }
+                                format!(":{removed}\r\n").into_bytes()
+                            }
+                            _ => b"-ERR unsupported mock cmd\r\n".to_vec(),
+                        };
+                        if tx.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn kv_engine_redis_mock_ttl_nx_redaction_and_fallback_policy() {
+        let (port, _srv) = spawn_mock_resp2_server().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let ws_dir = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let store = Arc::new(TursoStore::open(&dir.path().join("state.db")).await.unwrap());
+        let now = "2026-06-01T00:00:00Z".to_string();
+        store
+            .upsert_workspace(&WorkspaceRecord {
+                id: "ws_redis".to_string(),
+                name: "Redis WS".to_string(),
+                path: ws_dir.to_string_lossy().to_string(),
+                created_at: now,
+            })
+            .await
+            .unwrap();
+
+        let redactor = SecretRedactor::new();
+        redactor.register("supersecret_pw");
+        redactor.register("badpass");
+        let unsafe_var = "MARKLET_TEST_REDIS_URL_99";
+        let secret_url = format!("redis://:supersecret_pw@127.0.0.1:{port}/0");
+        // Safety: test-only unique env var name
+        unsafe { std::env::set_var(unsafe_var, &secret_url) };
+        let resolver = SecretResolver::new(home.clone(), Some(&ws_dir));
+
+        let ping = test_kv_redis_connection(
+            EffectiveKvBackend::Redis,
+            &format!("${{{unsafe_var}}}"),
+            1_500,
+            &resolver,
+            &redactor,
+        )
+        .await
+        .unwrap();
+        assert!(ping.ok, "{ping:?}");
+        assert_eq!(ping.mode, "redis");
+
+        let cfg = EffectiveKvCacheConfig {
+            backend: EffectiveKvBackend::Redis,
+            redis_url: format!("${{{unsafe_var}}}"),
+            key_prefix: "testpfx".to_string(),
+            timeout_ms: 1_500,
+            fallback: EffectiveKvFallback::Error,
+            inherited: false,
+        };
+
+        assert!(kv_engine_set(
+            &cfg,
+            Some(&store),
+            "ws_redis",
+            "my_tool",
+            "k1",
+            &json!({"n": 1}),
+            KvSetOptions {
+                ttl_ms: 1_000,
+                scope: KvScope::Tool,
+                nx: true,
+                memory_only: false,
+            },
+            &resolver,
+            &redactor,
+        )
+        .await
+        .unwrap());
+        assert!(!kv_engine_set(
+            &cfg,
+            Some(&store),
+            "ws_redis",
+            "my_tool",
+            "k1",
+            &json!({"n": 2}),
+            KvSetOptions {
+                ttl_ms: 1_000,
+                scope: KvScope::Tool,
+                nx: true,
+                memory_only: false,
+            },
+            &resolver,
+            &redactor,
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            kv_engine_get(
+                &cfg,
+                Some(&store),
+                "ws_redis",
+                "my_tool",
+                KvScope::Tool,
+                "k1",
+                &resolver,
+                &redactor,
+            )
+            .await
+            .unwrap(),
+            Some(json!({"n": 1}))
+        );
+        assert_eq!(
+            kv_engine_get(
+                &cfg,
+                Some(&store),
+                "ws_redis",
+                "my_tool",
+                KvScope::Workspace,
+                "k1",
+                &resolver,
+                &redactor,
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        assert_eq!(
+            kv_engine_get(
+                &cfg,
+                Some(&store),
+                "ws_redis",
+                "my_tool",
+                KvScope::Tool,
+                "k1",
+                &resolver,
+                &redactor,
+            )
+            .await
+            .unwrap(),
+            None
+        );
+
+        assert!(kv_engine_set(
+            &cfg,
+            Some(&store),
+            "ws_redis",
+            "tool_a",
+            "shared",
+            &json!("hello"),
+            KvSetOptions {
+                ttl_ms: 5_000,
+                scope: KvScope::Workspace,
+                nx: false,
+                memory_only: false,
+            },
+            &resolver,
+            &redactor,
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            kv_engine_get(
+                &cfg,
+                Some(&store),
+                "ws_redis",
+                "tool_b",
+                KvScope::Workspace,
+                "shared",
+                &resolver,
+                &redactor,
+            )
+            .await
+            .unwrap(),
+            Some(json!("hello"))
+        );
+        kv_engine_delete(
+            &cfg,
+            Some(&store),
+            "ws_redis",
+            "tool_b",
+            KvScope::Workspace,
+            "shared",
+            &resolver,
+            &redactor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            kv_engine_get(
+                &cfg,
+                Some(&store),
+                "ws_redis",
+                "tool_a",
+                KvScope::Workspace,
+                "shared",
+                &resolver,
+                &redactor,
+            )
+            .await
+            .unwrap(),
+            None
+        );
+
+        // Password error must be redacted
+        let bad_auth = test_kv_redis_connection(
+            EffectiveKvBackend::Redis,
+            &format!("redis://:badpass@127.0.0.1:{port}/0"),
+            1_000,
+            &resolver,
+            &redactor,
+        )
+        .await
+        .unwrap_err();
+        assert!(!bad_auth.contains("badpass"), "{bad_auth}");
+
+        // Closed port -> Fail-fast error, while fallback: local succeeds via TursoStore
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let err_cfg = EffectiveKvCacheConfig {
+            backend: EffectiveKvBackend::Redis,
+            redis_url: format!("redis://127.0.0.1:{dead_port}/0"),
+            key_prefix: "testpfx".to_string(),
+            timeout_ms: 200,
+            fallback: EffectiveKvFallback::Error,
+            inherited: false,
+        };
+        assert!(kv_engine_set(
+            &err_cfg,
+            Some(&store),
+            "ws_redis",
+            "tool_a",
+            "fb_key",
+            &json!("err"),
+            KvSetOptions {
+                ttl_ms: 5_000,
+                scope: KvScope::Tool,
+                nx: false,
+                memory_only: false,
+            },
+            &resolver,
+            &redactor,
+        )
+        .await
+        .is_err());
+
+        let fallback_cfg = EffectiveKvCacheConfig {
+            fallback: EffectiveKvFallback::Local,
+            ..err_cfg
+        };
+        assert!(kv_engine_set(
+            &fallback_cfg,
+            Some(&store),
+            "ws_redis",
+            "tool_a",
+            "fb_key",
+            &json!("degraded"),
+            KvSetOptions {
+                ttl_ms: 5_000,
+                scope: KvScope::Tool,
+                nx: false,
+                memory_only: false,
+            },
+            &resolver,
+            &redactor,
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            kv_engine_get(
+                &fallback_cfg,
+                Some(&store),
+                "ws_redis",
+                "tool_a",
+                KvScope::Tool,
+                "fb_key",
+                &resolver,
+                &redactor,
+            )
+            .await
+            .unwrap(),
+            Some(json!("degraded"))
+        );
+    }
+}

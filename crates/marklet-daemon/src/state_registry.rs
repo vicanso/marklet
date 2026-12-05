@@ -540,6 +540,14 @@ impl DaemonState {
                 "config/schedules.yaml",
                 ws_path.join("config/schedules.yaml"),
             ),
+            (
+                "config/workspace.yaml",
+                ws_path.join("config/workspace.yaml"),
+            ),
+            (
+                "global preferences.yaml",
+                self.marklet_home.join("config/preferences.yaml"),
+            ),
         ] {
             if let Ok(raw) = std::fs::read_to_string(path) {
                 for key in extract_env_var_names(&raw) {

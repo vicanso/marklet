@@ -6143,4 +6143,76 @@ test(
   60_000,
 );
 
+test(
+  "configures global Engine KV cache defaults and workspace KV override",
+  async () => {
+    let appRef: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      const app1 = await open("./App.tsx", {
+        platform: "macos",
+        width: 1320,
+        height: 840,
+      });
+      appRef = app1;
+
+      await app1.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app1.press("id:nav-settings");
+      await app1.waitFor("id:settings-tab-engine", { timeout: 10_000 });
+      await app1.press("id:settings-tab-engine");
+      await app1.waitFor("id:settings-engine-kv-card", { timeout: 10_000 });
+
+      await app1.press("id:engine-kv-mode-redis");
+      await app1.waitFor("id:engine-kv-url-input", { timeout: 10_000 });
+      await app1.clear("id:engine-kv-url-input");
+      await app1.type("id:engine-kv-url-input", "redis://127.0.0.1:6399/0");
+      await app1.press("id:engine-kv-save-btn");
+      await app1.waitUntil(
+        () =>
+          app1.texts().some(
+            (t) =>
+              t.includes("Saved global KV cache defaults") ||
+              t.includes("已保存全局 KV 缓存默认配置"),
+          ),
+        { timeout: 10_000 },
+      );
+
+      await app1.press("id:settings-tab-workspaces");
+      await app1.waitFor("id:workspace-kv-settings", { timeout: 10_000 });
+      await app1.press("id:ws-kv-mode-local");
+      await app1.press("id:ws-kv-save-btn");
+      await app1.waitUntil(
+        () =>
+          app1.texts().some(
+            (t) =>
+              t.includes("Saved workspace KV cache") ||
+              t.includes("已保存工作区 KV 缓存"),
+          ),
+        { timeout: 10_000 },
+      );
+
+      await app1.wait(200);
+      app1.dispose();
+      appRef = null;
+
+      const app2 = await open("./App.tsx", {
+        platform: "macos",
+        width: 1320,
+        height: 840,
+      });
+      appRef = app2;
+
+      await app2.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app2.press("id:nav-settings");
+      await app2.waitFor("id:settings-tab-engine", { timeout: 10_000 });
+      await app2.press("id:settings-tab-engine");
+      await app2.waitFor("id:engine-kv-url-input", { timeout: 10_000 });
+      expect(app2.value("id:engine-kv-url-input")).toBe("redis://127.0.0.1:6399/0");
+    } finally {
+      appRef?.dispose();
+    }
+  },
+  60_000,
+);
+
+
 

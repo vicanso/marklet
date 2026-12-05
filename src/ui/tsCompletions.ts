@@ -104,7 +104,7 @@ function extractGlobals(dtsText: string): EditorCompletionItem[] {
       label: "ctx",
       kind: "variable",
       detail: "MarkletCtx",
-      documentation: "Marklet tool runtime context (`ctx.conn`, `ctx.log`, `ctx.run`, `ctx.kv`, `ctx.fetch`).",
+      documentation: "Marklet tool runtime context (`ctx.conn`, `ctx.log`, `ctx.run`, `ctx.kv` (TTL/Redis/Cluster), `ctx.fetch`).",
     },
   ];
   const seen = new Set<string>(["ctx"]);

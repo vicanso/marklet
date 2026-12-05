@@ -28,6 +28,17 @@ export interface RetentionPolicyPrefs {
   skipEmptyPatrolTraceLogs: boolean;
 }
 
+export type KvCacheBackendPref = "local" | "redis" | "redis_cluster";
+export type KvFallbackPolicyPref = "error" | "local";
+
+export interface GlobalKvCachePrefs {
+  backend: KvCacheBackendPref;
+  redisUrl: string;
+  keyPrefix: string;
+  timeoutMs: number;
+  fallback: KvFallbackPolicyPref;
+}
+
 export interface SidebarSectionVisibility {
   quickRuns: boolean;
   approvals: boolean;
@@ -85,6 +96,13 @@ export interface PreferencesFilePayload {
     empty_patrol_retention_hours: number;
     trace_log_retention_days: number;
     skip_empty_patrol_trace_logs: boolean;
+  };
+  kv_cache?: {
+    backend: string;
+    redis_url: string;
+    key_prefix: string;
+    timeout_ms: number;
+    fallback: string;
   };
   quick_run_presets: {
     id: string;
@@ -151,6 +169,7 @@ interface PersistedPrefs {
   schedulesFilter: SchedulesFilter;
   toolsSourceFilter: ToolsSourceFilter;
   retention: RetentionPolicyPrefs;
+  kvCache: GlobalKvCachePrefs;
 }
 
 const DEFAULT_RETENTION_POLICY: RetentionPolicyPrefs = {
@@ -158,6 +177,14 @@ const DEFAULT_RETENTION_POLICY: RetentionPolicyPrefs = {
   emptyPatrolRetentionHours: 24,
   traceLogRetentionDays: 7,
   skipEmptyPatrolTraceLogs: true,
+};
+
+const DEFAULT_KV_CACHE_PREFS: GlobalKvCachePrefs = {
+  backend: "local",
+  redisUrl: "",
+  keyPrefix: "marklet",
+  timeoutMs: 1500,
+  fallback: "error",
 };
 
 const DEFAULT_SIDEBAR_SECTIONS: SidebarSectionVisibility = {
@@ -189,6 +216,7 @@ const DEFAULT_PREFS: PersistedPrefs = {
   schedulesFilter: "all",
   toolsSourceFilter: "used",
   retention: { ...DEFAULT_RETENTION_POLICY },
+  kvCache: { ...DEFAULT_KV_CACHE_PREFS },
 };
 
 const uiDensity = signal<UiDensity>(DEFAULT_PREFS.density);
@@ -213,6 +241,7 @@ const statsScopePref = signal<StatsScopePref>(DEFAULT_PREFS.statsScope);
 const schedulesFilter = signal<SchedulesFilter>(DEFAULT_PREFS.schedulesFilter);
 const toolsSourceFilter = signal<ToolsSourceFilter>(DEFAULT_PREFS.toolsSourceFilter);
 const retentionPolicy = signal<RetentionPolicyPrefs>({ ...DEFAULT_RETENTION_POLICY });
+const kvCachePrefs = signal<GlobalKvCachePrefs>({ ...DEFAULT_KV_CACHE_PREFS });
 const preferencesFilePath = signal<string>("");
 
 const customTemplates = signal<CustomWorkflowTemplate[]>([]);
@@ -259,12 +288,14 @@ function snapshotPrefs(): PersistedPrefs {
     schedulesFilter: schedulesFilter(),
     toolsSourceFilter: toolsSourceFilter(),
     retention: { ...retentionPolicy() },
+    kvCache: { ...kvCachePrefs() },
   };
 }
 
 function buildPreferencesFilePayload(): PreferencesFilePayload {
   const sec = sidebarSections();
   const ret = retentionPolicy();
+  const kv = kvCachePrefs();
   return {
     language: getLangPref(),
     theme: getThemePref(),
@@ -298,6 +329,13 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
       empty_patrol_retention_hours: ret.emptyPatrolRetentionHours,
       trace_log_retention_days: ret.traceLogRetentionDays,
       skip_empty_patrol_trace_logs: ret.skipEmptyPatrolTraceLogs,
+    },
+    kv_cache: {
+      backend: kv.backend,
+      redis_url: kv.redisUrl,
+      key_prefix: kv.keyPrefix,
+      timeout_ms: kv.timeoutMs,
+      fallback: kv.fallback,
     },
     quick_run_presets: quickRunPresets().map((p) => ({
       id: p.id,
@@ -412,6 +450,34 @@ function sanitizeRetentionPolicy(raw?: Partial<RetentionPolicyPrefs> | null): Re
   };
 }
 
+function normalizeKvBackendPref(v: unknown): KvCacheBackendPref {
+  const s = typeof v === "string" ? v.trim().toLowerCase() : "";
+  if (s === "redis") return "redis";
+  if (s === "redis_cluster" || s === "cluster") return "redis_cluster";
+  return "local";
+}
+
+function sanitizeKvCachePrefs(raw?: Partial<GlobalKvCachePrefs> | null): GlobalKvCachePrefs {
+  const backend = normalizeKvBackendPref(raw?.backend);
+  const redisUrl = typeof raw?.redisUrl === "string" ? raw.redisUrl.trim() : "";
+  const prefixRaw = typeof raw?.keyPrefix === "string" ? raw.keyPrefix.trim() : "";
+  const timeoutRaw =
+    typeof raw?.timeoutMs === "number" && Number.isFinite(raw.timeoutMs)
+      ? Math.round(raw.timeoutMs)
+      : DEFAULT_KV_CACHE_PREFS.timeoutMs;
+  const fallback: KvFallbackPolicyPref =
+    typeof raw?.fallback === "string" && raw.fallback.trim().toLowerCase() === "local"
+      ? "local"
+      : "error";
+  return {
+    backend,
+    redisUrl,
+    keyPrefix: prefixRaw || DEFAULT_KV_CACHE_PREFS.keyPrefix,
+    timeoutMs: Math.min(30_000, Math.max(100, timeoutRaw)),
+    fallback,
+  };
+}
+
 export async function initUserPreferences(): Promise<void> {
   filePersistenceReady = false;
   hadLegacyStorageData = false;
@@ -486,6 +552,9 @@ export async function initUserPreferences(): Promise<void> {
         }
         if (parsed.retention && typeof parsed.retention === "object") {
           retentionPolicy.set(sanitizeRetentionPolicy(parsed.retention));
+        }
+        if (parsed.kvCache && typeof parsed.kvCache === "object") {
+          kvCachePrefs.set(sanitizeKvCachePrefs(parsed.kvCache));
         }
       } catch {
         // Ignore malformed persisted preferences
@@ -628,6 +697,17 @@ export function hydratePreferencesFromFile(
           emptyPatrolRetentionHours: filePrefs.retention.empty_patrol_retention_hours,
           traceLogRetentionDays: filePrefs.retention.trace_log_retention_days,
           skipEmptyPatrolTraceLogs: filePrefs.retention.skip_empty_patrol_trace_logs,
+        }),
+      );
+    }
+    if (filePrefs.kv_cache && typeof filePrefs.kv_cache === "object") {
+      kvCachePrefs.set(
+        sanitizeKvCachePrefs({
+          backend: normalizeKvBackendPref(filePrefs.kv_cache.backend),
+          redisUrl: filePrefs.kv_cache.redis_url,
+          keyPrefix: filePrefs.kv_cache.key_prefix,
+          timeoutMs: filePrefs.kv_cache.timeout_ms,
+          fallback: filePrefs.kv_cache.fallback === "local" ? "local" : "error",
         }),
       );
     }
@@ -812,6 +892,18 @@ export function updateRetentionPolicy(patch: Partial<RetentionPolicyPrefs>): voi
   persistPrefs();
 }
 
+export function getKvCachePrefs(): GlobalKvCachePrefs {
+  return kvCachePrefs();
+}
+
+export async function updateKvCachePrefs(patch: Partial<GlobalKvCachePrefs>): Promise<void> {
+  kvCachePrefs.set(sanitizeKvCachePrefs({ ...kvCachePrefs(), ...patch }));
+  persistPrefs();
+  if (filePersistenceReady) {
+    await writeChain;
+  }
+}
+
 export function savePersistedWorkspaceId(workspaceId: string): void {
   const trimmed = workspaceId.trim();
   if (!trimmed) return;
@@ -937,6 +1029,7 @@ export function resetPreferences(): void {
   schedulesFilter.set(DEFAULT_PREFS.schedulesFilter);
   toolsSourceFilter.set(DEFAULT_PREFS.toolsSourceFilter);
   retentionPolicy.set({ ...DEFAULT_RETENTION_POLICY });
+  kvCachePrefs.set({ ...DEFAULT_KV_CACHE_PREFS });
   void Storage.removeItem(scopedKey(PREFS_STORAGE_KEY)).catch(() => {});
   enqueueFileSave();
   resetListener?.();

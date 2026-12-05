@@ -48,6 +48,7 @@ import {
   SettingsItem,
   Switch,
 } from "../../ui";
+import { GlobalKvCacheCard } from "../../components/KvCacheSettingsCard";
 import { SandboxNetworkCard } from "../tools/SandboxNetworkCard";
 
 export function ModelsSettingsTab(props: {
@@ -471,6 +472,8 @@ export function EngineSettingsTab() {
         saving={savingSandboxHosts()}
         onSave={(hosts) => void handleSaveSandboxHosts(hosts)}
       />
+
+      <GlobalKvCacheCard />
 
       <SettingsGroup
         testID="settings-engine-retention-card"

@@ -202,6 +202,7 @@ export {
   saveConnectionsYaml,
   saveWorkspaceConfig,
   searchKnowledgePreview,
+  testKvCacheConnection,
   testWorkspaceConnection,
   upsertConnection,
   upsertKnowledgeDocument,

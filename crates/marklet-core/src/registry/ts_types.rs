@@ -116,10 +116,17 @@ interface MarkletRunInfo {
   readonly conversation: ConversationView | null;
 }
 
+interface MarkletKvSetOptions {
+  readonly ttl: string;
+  readonly scope?: "tool" | "workspace";
+  readonly nx?: boolean;
+  readonly memoryOnly?: boolean;
+}
+
 interface MarkletKvStore {
-  get<T = unknown>(key: string): Promise<T | null>;
-  set(key: string, value: unknown, opts: { ttl: string }): Promise<void>;
-  delete(key: string): Promise<void>;
+  get<T = unknown>(key: string, opts?: { readonly scope?: "tool" | "workspace" }): Promise<T | null>;
+  set(key: string, value: unknown, opts: MarkletKvSetOptions): Promise<boolean>;
+  delete(key: string, opts?: { readonly scope?: "tool" | "workspace" }): Promise<void>;
 }
 
 interface MarkletCtx {

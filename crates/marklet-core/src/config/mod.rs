@@ -1,6 +1,7 @@
 pub mod actors;
 pub mod connections;
 pub mod connections_validate;
+pub mod kv_cache;
 pub mod models;
 pub mod preferences;
 pub mod schedule;

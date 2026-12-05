@@ -294,6 +294,16 @@ impl TursoStore {
             }
         }
 
+        let now_kv = crate::store::turso::tool_kv::format_kv_timestamp(Utc::now());
+        conn.execute(
+            "DELETE FROM tool_kv WHERE expires_at <= ?1",
+            turso::params![now_kv],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        drop(conn);
+        self.purge_expired_l1_kv();
+
         Ok(StorePruneResult {
             deleted_runs,
             deleted_steps,

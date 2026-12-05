@@ -945,6 +945,8 @@ fn marklet_env_dts_is_deterministic_ambient_declarations() {
     let dts2 = generate_marklet_env_dts();
     assert_eq!(dts1, dts2);
     assert!(dts1.contains("interface MarkletCtx"));
+    assert!(dts1.contains("interface MarkletKvSetOptions"));
+    assert!(dts1.contains("interface MarkletKvStore"));
     assert!(dts1.contains("interface HttpConn"));
     assert!(dts1.contains("interface SqlConn"));
     assert!(dts1.contains("interface FilesConn"));
@@ -964,4 +966,161 @@ fn marklet_env_dts_is_deterministic_ambient_declarations() {
     assert!(!top_level_lines
         .iter()
         .any(|l| l.starts_with("export ") || l.starts_with("import ")));
+}
+
+#[tokio::test]
+async fn ctx_kv_nx_workspace_scope_and_eval_sandbox_isolation() {
+    use marklet_core::config::tools::load_tools_file;
+    use marklet_core::engine::runner::execute_workflow_run_in_eval_sandbox;
+    use marklet_core::evals::{EvalCase, EvalSandbox};
+    use std::sync::atomic::AtomicU64;
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    let (store, ws_rec) = setup_store(&tmp).await;
+    fs::create_dir_all(ws.join("config")).unwrap();
+    fs::write(
+        ws.join("config/models.yaml"),
+        "default: mock-fast\nmodels:\n  mock-fast:\n    provider: mock\n    model_id: mock-fast\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: kv_writer
+    type: ts
+    runtime: sandbox
+    description: test nx and workspace kv
+    code: |
+      export default async function (input: { key?: string; holder?: string }, ctx) {
+        const k = input.key ?? "ws_lock";
+        const first = await ctx.kv.set(k, { holder: input.holder ?? "w1" }, { ttl: "30s", scope: "workspace", nx: true });
+        const second = await ctx.kv.set(k, { holder: "w2" }, { ttl: "30s", scope: "workspace", nx: true });
+        await ctx.kv.set("local_only", "secret_a", { ttl: "30s", memoryOnly: true });
+        return { first, second };
+      }
+  - name: kv_reader
+    type: ts
+    runtime: sandbox
+    description: read shared workspace kv
+    code: |
+      export default async function (_input: unknown, ctx) {
+        const wsVal = await ctx.kv.get("ws_lock", { scope: "workspace" });
+        const toolVal = await ctx.kv.get("local_only");
+        return { wsVal, toolVal };
+      }
+"#,
+    )
+    .unwrap();
+
+    let tools_file = load_tools_file(ws).unwrap();
+    let resolver = Arc::new(SecretResolver::new(ws.to_path_buf(), Some(ws)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+    registry.attach_store(ws_rec.id.clone(), store.clone()).await;
+    registry.attach_marklet_home(ws.to_path_buf()).await;
+    let models = load_models_for_workspace(ws, Some(ws)).unwrap();
+    registry.attach_models(models.clone()).await;
+    registry.load_local_and_seed_mcp(ws, &tools_file).await;
+
+    let w_res = registry
+        .execute_tool_detailed("kv_writer", &json!({}), &resolver, &redactor, None)
+        .await;
+    assert!(w_res.outcome.is_ok(), "{}", w_res.outcome.into_tool_content());
+    let wv: Value = serde_json::from_str(&w_res.outcome.into_tool_content()).unwrap();
+    assert_eq!(wv["first"], json!(true));
+    assert_eq!(wv["second"], json!(false));
+
+    let r_res = registry
+        .execute_tool_detailed("kv_reader", &json!({}), &resolver, &redactor, None)
+        .await;
+    assert!(r_res.outcome.is_ok(), "{}", r_res.outcome.into_tool_content());
+    let rv: Value = serde_json::from_str(&r_res.outcome.into_tool_content()).unwrap();
+    assert_eq!(rv["wsVal"], json!({ "holder": "w1" }));
+    assert_eq!(rv["toolVal"], Value::Null);
+
+    // EvalSandbox isolation: eval run clears production view cleanly and never writes to persistent store
+    let wf = parse_workflow_markdown(
+        r#"---
+name: kv_eval_wf
+model: mock-fast
+tools: [kv_writer]
+steps:
+  - id: run_writer
+    type: tool
+    tool: kv_writer
+    args:
+      key: eval_only_lock
+      holder: eval_runner
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+    let case = EvalCase {
+        id: "eval_kv_1".to_string(),
+        input: json!({}),
+        actor: None,
+        conversation: None,
+        inputs: BTreeMap::new(),
+        expect: Default::default(),
+    };
+    let eb = Arc::new(EvalSandbox::new(
+        &case,
+        None,
+        Arc::new(AtomicU64::new(0)),
+        None,
+    ));
+    let (events_tx, _) = broadcast::channel(16);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let eval_run = execute_workflow_run_in_eval_sandbox(
+        ExecuteRunParams {
+            trace_id: "trc_eval_kv".to_string(),
+            session_id: "sess_eval_kv".to_string(),
+            workspace: ws_rec.clone(),
+            workflow: wf,
+            input: json!({}),
+            source: "eval".to_string(),
+            models,
+            default_model: Some("mock-fast".to_string()),
+            registry,
+            resolver,
+            redactor,
+            store: store.clone(),
+            approval_broker: broker,
+            events_tx,
+            approval_timeout_ms: 5000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+            actor: None,
+            conversation_key: None,
+        },
+        None,
+        eb.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(eval_run.status, RunStatus::Completed);
+    let eval_lock = eb
+        .kv_get_scoped(
+            "kv_writer",
+            marklet_core::store::turso::tool_kv::KvScope::Workspace,
+            "eval_only_lock",
+        )
+        .unwrap();
+    assert_eq!(eval_lock, Some(json!({ "holder": "eval_runner" })));
+    // Production store must never receive writes made inside EvalSandbox
+    assert_eq!(
+        store
+            .kv_get_scoped(
+                &ws_rec.id,
+                "kv_writer",
+                marklet_core::store::turso::tool_kv::KvScope::Workspace,
+                "eval_only_lock"
+            )
+            .await
+            .unwrap(),
+        None
+    );
 }

@@ -4,13 +4,16 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
+use marklet_core::config::kv_cache::{EffectiveKvBackend, DEFAULT_KV_TIMEOUT_MS};
 use marklet_core::config::models::ModelConfig;
 use marklet_core::config::preferences::{
     load_preferences_with_status, preferences_file_path, save_preferences, UserPreferencesFile,
 };
+use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::tools::{McpServerConfig, ToolConfig};
 use marklet_core::engine::events::RunEvent;
 use marklet_core::llm::build_provider;
+use marklet_core::store::kv_engine::{test_kv_redis_connection, KvConnectionTestResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -461,4 +464,70 @@ pub(super) async fn save_preferences_route(
         "exists": true,
         "path": path.to_string_lossy(),
     })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct TestKvCacheBody {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    pub backend: String,
+    #[serde(default)]
+    pub redis_url: String,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+pub(super) async fn test_kv_cache_route(
+    State(state): State<Arc<DaemonState>>,
+    Json(body): Json<TestKvCacheBody>,
+) -> Result<Json<KvConnectionTestResult>, (StatusCode, Json<Value>)> {
+    let backend = EffectiveKvBackend::parse_str(&body.backend).ok_or_else(|| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid kv_cache backend '{}'", body.backend),
+        )
+    })?;
+    let timeout_ms = body.timeout_ms.unwrap_or(DEFAULT_KV_TIMEOUT_MS).clamp(100, 30_000);
+    if let Some(ws_id) = body.workspace_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(rt) = state.ensure_runtime(ws_id).await {
+            let result = match test_kv_redis_connection(
+                backend,
+                &body.redis_url,
+                timeout_ms,
+                &rt.resolver,
+                &rt.redactor,
+            )
+            .await
+            {
+                Ok(ok) => ok,
+                Err(message) => KvConnectionTestResult {
+                    ok: false,
+                    mode: backend.as_str().to_string(),
+                    latency_ms: 0,
+                    message,
+                },
+            };
+            return Ok(Json(result));
+        }
+    }
+    let resolver = SecretResolver::new(state.marklet_home.clone(), None);
+    let redactor = SecretRedactor::new();
+    let result = match test_kv_redis_connection(
+        backend,
+        &body.redis_url,
+        timeout_ms,
+        &resolver,
+        &redactor,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(message) => KvConnectionTestResult {
+            ok: false,
+            mode: backend.as_str().to_string(),
+            latency_ms: 0,
+            message,
+        },
+    };
+    Ok(Json(result))
 }

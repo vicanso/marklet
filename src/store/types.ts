@@ -684,6 +684,34 @@ export interface WorkspaceConfigDiagnostic {
   field?: string | null;
 }
 
+export type KvCacheBackend = "local" | "redis" | "redis_cluster";
+export type KvCacheMode = "inherit" | KvCacheBackend;
+export type KvFallbackPolicy = "error" | "local";
+
+export interface EffectiveKvCacheConfig {
+  backend: KvCacheBackend;
+  redis_url: string;
+  key_prefix: string;
+  timeout_ms: number;
+  fallback: KvFallbackPolicy;
+  inherited: boolean;
+}
+
+export interface WorkspaceKvCacheConfigInput {
+  mode?: KvCacheMode | null;
+  redis_url?: string | null;
+  key_prefix?: string | null;
+  timeout_ms?: number | null;
+  fallback?: KvFallbackPolicy | null;
+}
+
+export interface KvConnectionTestResult {
+  ok: boolean;
+  mode: string;
+  latency_ms: number;
+  message: string;
+}
+
 export interface WorkspaceTimeConfig {
   timezone: string;
   week_start: WeekStart;
@@ -691,6 +719,8 @@ export interface WorkspaceTimeConfig {
   configured_week_start?: string | null;
   default_token_budget?: WorkflowTokenBudget | null;
   configured_default_token_budget?: WorkflowTokenBudget | null;
+  kv_cache?: EffectiveKvCacheConfig | null;
+  configured_kv_cache?: WorkspaceKvCacheConfigInput | null;
   diagnostics: WorkspaceConfigDiagnostic[];
 }
 

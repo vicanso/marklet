@@ -6,6 +6,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::engine::conversation::{ConversationContext, ConversationTurnView};
+use crate::store::turso::tool_kv::{InMemoryKvOverlay, KvScope, KvSetOptions};
 use crate::testing::TestConversationTurn;
 
 use super::types::{EvalCase, EvalInterceptedCall};
@@ -18,6 +19,7 @@ pub struct EvalSandbox {
     sql_results: Mutex<Vec<(String, Vec<Value>)>>,
     suite_tokens: Arc<AtomicU64>,
     max_tokens: Option<u64>,
+    kv_overlay: Mutex<InMemoryKvOverlay>,
     conversation_turns: Mutex<HashMap<(String, String), Vec<ConversationTurnView>>>,
 }
 
@@ -36,8 +38,46 @@ impl EvalSandbox {
             sql_results: Mutex::new(Vec::new()),
             suite_tokens,
             max_tokens,
+            kv_overlay: Mutex::new(InMemoryKvOverlay::default()),
             conversation_turns: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn kv_get_scoped(
+        &self,
+        tool_name: &str,
+        scope: KvScope,
+        key: &str,
+    ) -> Result<Option<Value>, String> {
+        self.kv_overlay
+            .lock()
+            .expect("eval kv_overlay mutex")
+            .get(tool_name, scope, key)
+    }
+
+    pub fn kv_set_scoped(
+        &self,
+        tool_name: &str,
+        key: &str,
+        value: &Value,
+        opts: KvSetOptions,
+    ) -> Result<bool, String> {
+        self.kv_overlay
+            .lock()
+            .expect("eval kv_overlay mutex")
+            .set(tool_name, key, value, opts)
+    }
+
+    pub fn kv_delete_scoped(
+        &self,
+        tool_name: &str,
+        scope: KvScope,
+        key: &str,
+    ) -> Result<(), String> {
+        self.kv_overlay
+            .lock()
+            .expect("eval kv_overlay mutex")
+            .delete(tool_name, scope, key)
     }
 
     pub fn get_input(&self, workflow_name: &str, depth: usize, step_id: &str) -> Option<Value> {

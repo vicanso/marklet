@@ -26,6 +26,7 @@ jsonschema.workspace = true
 md-5.workspace = true
 pdf-extract.workspace = true
 quickjs-jit.workspace = true
+redis.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["http2", "gzip", "charset", "system-proxy"] }
 rustls.workspace = true

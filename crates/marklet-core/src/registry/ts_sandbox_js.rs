@@ -80,18 +80,26 @@ pub(super) fn build_sandbox_bootstrap(
   }}
 
   const __kv = Object.freeze({{
-    async get(key) {{
-      return unwrapBridge(global.__marklet_kv_get(String(key ?? "")));
+    async get(key, opts) {{
+      const scope = opts && typeof opts === "object" && opts.scope !== undefined ? String(opts.scope) : "";
+      return unwrapBridge(global.__marklet_kv_get(String(key ?? ""), scope));
     }},
     async set(key, value, opts) {{
       if (!opts || typeof opts !== "object" || typeof opts.ttl !== "string" || !opts.ttl.trim()) {{
         throw new Error("kv_ttl_required: ctx.kv.set requires {{ ttl }} duration string");
       }}
-      const serialized = value === undefined ? "null" : JSON.stringify(value);
-      unwrapBridge(global.__marklet_kv_set(String(key ?? ""), serialized, opts.ttl));
+      const serialized = JSON.stringify(value) ?? "null";
+      const optsJson = JSON.stringify({{
+        ttl: opts.ttl,
+        scope: opts.scope !== undefined ? String(opts.scope) : "tool",
+        nx: Boolean(opts.nx),
+        memoryOnly: Boolean(opts.memoryOnly),
+      }});
+      return Boolean(unwrapBridge(global.__marklet_kv_set(String(key ?? ""), serialized, optsJson)));
     }},
-    async delete(key) {{
-      unwrapBridge(global.__marklet_kv_delete(String(key ?? "")));
+    async delete(key, opts) {{
+      const scope = opts && typeof opts === "object" && opts.scope !== undefined ? String(opts.scope) : "";
+      unwrapBridge(global.__marklet_kv_delete(String(key ?? ""), scope));
     }},
   }});
 

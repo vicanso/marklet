@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use super::kv_cache::GlobalKvCacheConfig;
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn default_true() -> bool {
@@ -155,6 +157,8 @@ pub struct UserPreferencesFile {
     pub tools_source_filter: String,
     #[serde(default)]
     pub retention: RetentionPolicyConfig,
+    #[serde(default)]
+    pub kv_cache: GlobalKvCacheConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quick_run_presets: Vec<QuickRunPresetConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -189,6 +193,7 @@ impl Default for UserPreferencesFile {
             schedules_filter: "all".to_string(),
             tools_source_filter: "used".to_string(),
             retention: RetentionPolicyConfig::default(),
+            kv_cache: GlobalKvCacheConfig::default(),
             quick_run_presets: Vec::new(),
             custom_templates: Vec::new(),
             extra: BTreeMap::new(),
@@ -258,6 +263,7 @@ impl UserPreferencesFile {
             "used",
         );
         self.retention.sanitize();
+        self.kv_cache.sanitize();
 
         for preset in &mut self.quick_run_presets {
             if !preset.input.is_object() {
@@ -469,5 +475,25 @@ mod tests {
         assert_eq!(reloaded.retention.empty_patrol_retention_hours, 6);
         assert_eq!(reloaded.retention.trace_log_retention_days, 14);
         assert!(reloaded.retention.skip_empty_patrol_trace_logs);
+    }
+
+    #[test]
+    fn kv_cache_preferences_roundtrip_and_sanitization() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut custom = UserPreferencesFile::default();
+        custom.kv_cache.backend = "CLUSTER".to_string();
+        custom.kv_cache.redis_url = "  ${REDIS_CLUSTER_NODES}  ".to_string();
+        custom.kv_cache.key_prefix = " prod:app ".to_string();
+        custom.kv_cache.timeout_ms = 99_999;
+        custom.kv_cache.fallback = "LOCAL".to_string();
+
+        save_preferences(dir.path(), &custom).unwrap();
+        let (loaded, exists) = load_preferences_with_status(dir.path());
+        assert!(exists);
+        assert_eq!(loaded.kv_cache.backend, "redis_cluster");
+        assert_eq!(loaded.kv_cache.redis_url, "${REDIS_CLUSTER_NODES}");
+        assert_eq!(loaded.kv_cache.key_prefix, "prod:app");
+        assert_eq!(loaded.kv_cache.timeout_ms, 30_000);
+        assert_eq!(loaded.kv_cache.fallback, "local");
     }
 }

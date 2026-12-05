@@ -35,6 +35,7 @@ import {
   ToggleChipGroup,
 } from "../../ui";
 import { ActorGroupsCard } from "./ActorGroupsCard";
+import { WorkspaceKvCacheCard } from "../../components/KvCacheSettingsCard";
 
 const COMMON_TIMEZONES = [
   "UTC",
@@ -114,10 +115,12 @@ export function WorkspacesSettingsTab() {
     }
     savingTimeConfig.set(true);
     try {
+      const cfg = getWorkspaceConfig();
       await saveWorkspaceConfig({
         timezone: trimmedTz,
         week_start: weekStartDraft(),
-        default_token_budget: getWorkspaceConfig()?.configured_default_token_budget ?? buildDefaultTokenBudgetPayload(),
+        default_token_budget: cfg?.configured_default_token_budget ?? buildDefaultTokenBudgetPayload(),
+        kv_cache: cfg?.configured_kv_cache ?? undefined,
       });
     } catch (err) {
       timeConfigError.set(err instanceof Error ? err.message : String(err));
@@ -146,6 +149,7 @@ export function WorkspacesSettingsTab() {
         timezone: cfg?.configured_timezone ?? cfg?.timezone ?? (tzDraft().trim() || null),
         week_start: (cfg?.configured_week_start as WeekStart | undefined) ?? weekStartDraft(),
         default_token_budget: payload,
+        kv_cache: cfg?.configured_kv_cache ?? undefined,
       });
     } catch (err) {
       budgetConfigError.set(err instanceof Error ? err.message : String(err));
@@ -440,6 +444,8 @@ export function WorkspacesSettingsTab() {
           </View>
         </SettingsItem>
       </SettingsGroup>
+
+      <WorkspaceKvCacheCard />
 
       <ActorGroupsCard />
 

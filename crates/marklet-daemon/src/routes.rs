@@ -34,8 +34,8 @@ use registry_and_secrets::{
     delete_tool_route, generate_workspace_types, get_marklet_env_dts, get_models,
     get_preferences_route, get_tools, get_tools_raw, list_secrets, reconnect_mcp, save_models,
     save_preferences_route, save_sandbox_network_route, save_tools, save_tools_raw,
-    set_default_model_route, set_secret, test_model, test_tool, upsert_mcp_route,
-    upsert_model_route, upsert_tool_route,
+    set_default_model_route, set_secret, test_kv_cache_route, test_model, test_tool,
+    upsert_mcp_route, upsert_model_route, upsert_tool_route,
 };
 use runs_and_schedules::{
     cancel_run_route, cleanup_storage_route, decide_approval, delete_service_route, get_run_detail,
@@ -247,6 +247,7 @@ pub fn router(state: Arc<DaemonState>) -> Router {
             "/api/v1/preferences",
             get(get_preferences_route).put(save_preferences_route),
         )
+        .route("/api/v1/kv-cache/test", post(test_kv_cache_route))
         .route("/api/v1/storage", get(get_storage_stats_route))
         .route("/api/v1/storage/cleanup", post(cleanup_storage_route))
         .route("/api/v1/sessions", get(list_sessions))

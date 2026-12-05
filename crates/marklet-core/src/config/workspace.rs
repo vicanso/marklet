@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
+use super::kv_cache::{validate_workspace_kv_cache, WorkspaceKvCacheConfigFile};
 use super::workflow::{
     parse_token_budget, DiagnosticSeverity, NormalizedTokenBudget, ParsedWorkflow,
     WorkflowTokenBudgetInput,
@@ -80,6 +81,8 @@ pub struct WorkspaceConfigFile {
     pub week_start: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_token_budget: Option<WorkflowTokenBudgetInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache: Option<WorkspaceKvCacheConfigFile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,6 +91,8 @@ pub struct WorkspaceConfig {
     pub week_start: WeekStart,
     #[serde(default = "default_workspace_token_budget")]
     pub default_token_budget: NormalizedTokenBudget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache: Option<WorkspaceKvCacheConfigFile>,
 }
 
 impl Default for WorkspaceConfig {
@@ -96,6 +101,7 @@ impl Default for WorkspaceConfig {
             timezone: system_iana_timezone(),
             week_start: WeekStart::Monday,
             default_token_budget: default_workspace_token_budget(),
+            kv_cache: None,
         }
     }
 }
@@ -168,6 +174,9 @@ pub fn validate_workspace_config(file: &WorkspaceConfigFile) -> Vec<WorkspaceCon
             });
         }
     }
+    if let Some(kv_cfg) = &file.kv_cache {
+        diags.extend(validate_workspace_kv_cache(kv_cfg));
+    }
     diags
 }
 
@@ -199,10 +208,12 @@ pub fn resolve_workspace_config(
         Some(spec) => parse_token_budget(spec).unwrap_or_else(|_| default_workspace_token_budget()),
         None => default_workspace_token_budget(),
     };
+    let kv_cache = file.kv_cache.as_ref().map(WorkspaceKvCacheConfigFile::sanitized);
     Ok(WorkspaceConfig {
         timezone,
         week_start,
         default_token_budget,
+        kv_cache,
     })
 }
 

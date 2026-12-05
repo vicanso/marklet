@@ -7,12 +7,16 @@ use rquickjs::{Ctx, Function, Result as QjsResult};
 use serde_json::{json, Map, Value};
 
 use crate::config::connections::{ConnectionAccess, ConnectionConfig, ConnectionKind};
+use crate::config::kv_cache::{resolve_effective_kv_cache, EffectiveKvCacheConfig};
 use crate::config::models::ModelConfig;
+use crate::config::preferences::load_preferences_with_status;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::sql_check::{validate_sql_ast, SqlAstError};
 use crate::config::workflow::parse_kv_ttl_ms;
+use crate::config::workspace::WorkspaceConfig;
 use crate::evals::EvalSandbox;
-use crate::store::turso::tool_kv::{serialize_kv_value, validate_kv_key};
+use crate::store::kv_engine::{kv_engine_delete, kv_engine_get, kv_engine_set};
+use crate::store::turso::tool_kv::{serialize_kv_value, validate_kv_key, KvScope, KvSetOptions};
 use crate::store::turso::TursoStore;
 use crate::testing::TestSandbox;
 
@@ -32,6 +36,7 @@ pub struct SandboxBridgeDeps {
     pub connections: BTreeMap<String, ConnectionConfig>,
     pub workspace_dir: PathBuf,
     pub workspace_id: String,
+    pub workspace_config: WorkspaceConfig,
     pub marklet_home: PathBuf,
     pub models: BTreeMap<String, ModelConfig>,
     pub http_client: reqwest::Client,
@@ -356,17 +361,47 @@ fn handle_conn_call(
     }
 }
 
-fn handle_kv_get(deps: &SandboxBridgeDeps, key: &str) -> String {
+fn effective_kv_config(deps: &SandboxBridgeDeps) -> EffectiveKvCacheConfig {
+    let (prefs, _) = load_preferences_with_status(&deps.marklet_home);
+    resolve_effective_kv_cache(&prefs.kv_cache, deps.workspace_config.kv_cache.as_ref())
+}
+
+#[derive(serde::Deserialize)]
+struct KvSetBridgeOpts {
+    #[serde(default)]
+    ttl: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    nx: bool,
+    #[serde(default, rename = "memoryOnly")]
+    memory_only: bool,
+}
+
+fn handle_kv_get(deps: &SandboxBridgeDeps, key: &str, scope_raw: &str) -> String {
     if let Err(e) = validate_kv_key(key) {
         return err_json(&e);
     }
+    let scope = match KvScope::parse_str(scope_raw) {
+        Ok(s) => s,
+        Err(e) => return err_json(&e),
+    };
     let res = if let Some(sb) = &deps.test_sandbox {
-        sb.kv_get(&deps.tool_name, key)
-    } else if let Some(store) = &deps.store {
-        deps.rt_handle
-            .block_on(store.kv_get(&deps.workspace_id, &deps.tool_name, key))
+        sb.kv_get_scoped(&deps.tool_name, scope, key)
+    } else if let Some(eb) = &deps.eval_sandbox {
+        eb.kv_get_scoped(&deps.tool_name, scope, key)
     } else {
-        Err("kv_store_unavailable: TursoStore is not attached to ToolRegistry".to_string())
+        let cfg = effective_kv_config(deps);
+        deps.rt_handle.block_on(kv_engine_get(
+            &cfg,
+            deps.store.as_ref(),
+            &deps.workspace_id,
+            &deps.tool_name,
+            scope,
+            key,
+            &deps.resolver,
+            &deps.redactor,
+        ))
     };
     match res {
         Ok(Some(v)) => ok_json(v),
@@ -375,12 +410,25 @@ fn handle_kv_get(deps: &SandboxBridgeDeps, key: &str) -> String {
     }
 }
 
-fn handle_kv_set(deps: &SandboxBridgeDeps, key: &str, value_json: &str, ttl: &str) -> String {
+fn handle_kv_set(
+    deps: &SandboxBridgeDeps,
+    key: &str,
+    value_json: &str,
+    opts_json: &str,
+) -> String {
     if let Err(e) = validate_kv_key(key) {
         return err_json(&e);
     }
-    let ttl_ms = match parse_kv_ttl_ms(ttl) {
+    let parsed_opts: KvSetBridgeOpts = match serde_json::from_str(opts_json) {
+        Ok(o) => o,
+        Err(e) => return err_json(&format!("kv_invalid_options: invalid options: {e}")),
+    };
+    let ttl_ms = match parse_kv_ttl_ms(&parsed_opts.ttl) {
         Ok(ms) => ms,
+        Err(e) => return err_json(&e),
+    };
+    let scope = match KvScope::parse_str(&parsed_opts.scope) {
+        Ok(s) => s,
         Err(e) => return err_json(&e),
     };
     let val: Value = match serde_json::from_str(value_json) {
@@ -391,31 +439,60 @@ fn handle_kv_set(deps: &SandboxBridgeDeps, key: &str, value_json: &str, ttl: &st
         return err_json(&e);
     }
 
+    let opts = KvSetOptions {
+        ttl_ms,
+        scope,
+        nx: parsed_opts.nx,
+        memory_only: parsed_opts.memory_only,
+    };
     let res = if let Some(sb) = &deps.test_sandbox {
-        sb.kv_set(&deps.tool_name, key, &val, ttl_ms)
-    } else if let Some(store) = &deps.store {
-        deps.rt_handle
-            .block_on(store.kv_set(&deps.workspace_id, &deps.tool_name, key, &val, ttl_ms))
+        sb.kv_set_scoped(&deps.tool_name, key, &val, opts)
+    } else if let Some(eb) = &deps.eval_sandbox {
+        eb.kv_set_scoped(&deps.tool_name, key, &val, opts)
     } else {
-        Err("kv_store_unavailable: TursoStore is not attached to ToolRegistry".to_string())
+        let cfg = effective_kv_config(deps);
+        deps.rt_handle.block_on(kv_engine_set(
+            &cfg,
+            deps.store.as_ref(),
+            &deps.workspace_id,
+            &deps.tool_name,
+            key,
+            &val,
+            opts,
+            &deps.resolver,
+            &deps.redactor,
+        ))
     };
     match res {
-        Ok(()) => ok_json(Value::Null),
+        Ok(stored) => ok_json(Value::Bool(stored)),
         Err(e) => err_json(&deps.redactor.redact_str(&e)),
     }
 }
 
-fn handle_kv_delete(deps: &SandboxBridgeDeps, key: &str) -> String {
+fn handle_kv_delete(deps: &SandboxBridgeDeps, key: &str, scope_raw: &str) -> String {
     if let Err(e) = validate_kv_key(key) {
         return err_json(&e);
     }
+    let scope = match KvScope::parse_str(scope_raw) {
+        Ok(s) => s,
+        Err(e) => return err_json(&e),
+    };
     let res = if let Some(sb) = &deps.test_sandbox {
-        sb.kv_delete(&deps.tool_name, key)
-    } else if let Some(store) = &deps.store {
-        deps.rt_handle
-            .block_on(store.kv_delete(&deps.workspace_id, &deps.tool_name, key))
+        sb.kv_delete_scoped(&deps.tool_name, scope, key)
+    } else if let Some(eb) = &deps.eval_sandbox {
+        eb.kv_delete_scoped(&deps.tool_name, scope, key)
     } else {
-        Err("kv_store_unavailable: TursoStore is not attached to ToolRegistry".to_string())
+        let cfg = effective_kv_config(deps);
+        deps.rt_handle.block_on(kv_engine_delete(
+            &cfg,
+            deps.store.as_ref(),
+            &deps.workspace_id,
+            &deps.tool_name,
+            scope,
+            key,
+            &deps.resolver,
+            &deps.redactor,
+        ))
     };
     match res {
         Ok(()) => ok_json(Value::Null),
@@ -449,8 +526,8 @@ pub fn register_conn_kv_natives<'js>(
     let d3 = deps.clone();
     g.set(
         "__marklet_kv_get",
-        Function::new(ctx.clone(), move |key: String| -> String {
-            handle_kv_get(&d3, &key)
+        Function::new(ctx.clone(), move |key: String, scope: String| -> String {
+            handle_kv_get(&d3, &key, &scope)
         })?,
     )?;
 
@@ -459,16 +536,16 @@ pub fn register_conn_kv_natives<'js>(
         "__marklet_kv_set",
         Function::new(
             ctx.clone(),
-            move |key: String, value_json: String, ttl: String| -> String {
-                handle_kv_set(&d4, &key, &value_json, &ttl)
+            move |key: String, value_json: String, opts_json: String| -> String {
+                handle_kv_set(&d4, &key, &value_json, &opts_json)
             },
         )?,
     )?;
 
     g.set(
         "__marklet_kv_delete",
-        Function::new(ctx.clone(), move |key: String| -> String {
-            handle_kv_delete(&deps, &key)
+        Function::new(ctx.clone(), move |key: String, scope: String| -> String {
+            handle_kv_delete(&deps, &key, &scope)
         })?,
     )?;
 
