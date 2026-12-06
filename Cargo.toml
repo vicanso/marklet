@@ -20,6 +20,7 @@ marklet-daemon = { path = "crates/marklet-daemon" }
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.23"
+block2 = "0.6"
 calamine = "0.39"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
@@ -36,6 +37,10 @@ jiff = { version = "1.1", default-features = false, features = ["std", "serde", 
 jsonschema = { version = "0.64", default-features = false }
 md-5 = "0.11"
 notify = "9"
+notify-rust = "4.18"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSError", "NSObject", "NSString", "std"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter", "block2", "std"] }
 pdf-extract = "0.12"
 quickjs-jit = { version = "0.14.2", default-features = false, features = ["std", "loader"] }
 redis = { version = "1.0.5", default-features = false, features = ["aio", "tokio-comp", "tokio-rustls-comp", "connection-manager", "cluster-async"] }
@@ -57,6 +62,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = "0.7"
 tower = "0.5"
 tower-http = { version = "0.7", features = ["cors"] }
+tracing = "0.1"
 turso = { version = "0.8.4", default-features = false }
 turso_sdk_kit = { version = "0.8.4", default-features = false }
 uuid = { version = "1", features = ["v4"] }
