@@ -21,6 +21,7 @@ interface PanelNavHandler {
 
 let navHandler: PanelNavHandler | null = null;
 const inFlightMounts = new Map<string, Promise<PanelStateSnapshot | null>>();
+const panelEventQueues = new Map<string, Promise<void>>();
 
 export function setPanelNavHandler(handler: PanelNavHandler): void {
   navHandler = handler;
@@ -65,7 +66,14 @@ export function setPanelColumnWidth(width: number): void {
   savePersistedPanelColumnWidth(clamped);
 }
 
-export function applyPanelSnapshot(snap: PanelStateSnapshot): void {
+export function applyPanelSnapshot(
+  snap: PanelStateSnapshot,
+  opts?: { resetRevision?: boolean },
+): void {
+  const prevSnap = untracked(storeSignals.panelSnapshots)[snap.panel_name];
+  if (!opts?.resetRevision && prevSnap && snap.revision < prevSnap.revision) {
+    return;
+  }
   storeSignals.panelSnapshots.update((prev) => ({
     ...prev,
     [snap.panel_name]: snap,
@@ -127,7 +135,7 @@ export async function mountPanel(
         },
       );
       if (workspaceId === untracked(getActiveWorkspaceId)) {
-        applyPanelSnapshot(res.snapshot);
+        applyPanelSnapshot(res.snapshot, { resetRevision: true });
       }
       return res.snapshot;
     } catch (err) {
@@ -171,7 +179,7 @@ export async function reloadPanel(
       },
     );
     if (workspaceId === untracked(getActiveWorkspaceId)) {
-      applyPanelSnapshot(res.snapshot);
+      applyPanelSnapshot(res.snapshot, { resetRevision: true });
     }
     return res.snapshot;
   } catch (err) {
@@ -213,31 +221,44 @@ export async function fetchPanelSnapshot(
   }
 }
 
-export async function dispatchPanelUiEvent(
+export function dispatchPanelUiEvent(
   name: string,
   handlerId: string,
   value?: unknown,
   workspaceId: string = untracked(getActiveWorkspaceId),
 ): Promise<void> {
-  try {
-    const res = await apiJson<{ snapshot: PanelStateSnapshot }>(
-      "POST",
-      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/panels/${encodeURIComponent(name)}/event`,
-      {
-        handler_id: handlerId,
-        value: value === undefined ? null : value,
-      },
-    );
-    if (workspaceId === untracked(getActiveWorkspaceId)) {
-      applyPanelSnapshot(res.snapshot);
-    }
-  } catch (err) {
-    pushToast({
-      title: L(`Panel action failed (${name})`, `面板交互失败 (${name})`),
-      description: err instanceof Error ? err.message : String(err),
-      tone: "danger",
+  const queueKey = `${workspaceId}:${name}`;
+  const prev = panelEventQueues.get(queueKey) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      try {
+        const res = await apiJson<{ snapshot: PanelStateSnapshot }>(
+          "POST",
+          `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/panels/${encodeURIComponent(name)}/event`,
+          {
+            handler_id: handlerId,
+            value: value === undefined ? null : value,
+          },
+        );
+        if (workspaceId === untracked(getActiveWorkspaceId)) {
+          applyPanelSnapshot(res.snapshot);
+        }
+      } catch (err) {
+        pushToast({
+          title: L(`Panel action failed (${name})`, `面板交互失败 (${name})`),
+          description: err instanceof Error ? err.message : String(err),
+          tone: "danger",
+        });
+      }
     });
-  }
+  const tracked = next.finally(() => {
+    if (panelEventQueues.get(queueKey) === tracked) {
+      panelEventQueues.delete(queueKey);
+    }
+  });
+  panelEventQueues.set(queueKey, tracked);
+  return tracked;
 }
 
 export function selectPanelTab(name: string): void {

@@ -633,7 +633,7 @@ async function notifyPendingApproval(apr: ApprovalRequestRecord) {
 }
 
 function isDaemonConnected(): boolean {
-  return untracked(storeSignals.booted) || Boolean(untracked(storeSignals.daemonUrl));
+  return untracked(storeSignals.booted) || untracked(storeSignals.daemonHealth) !== null;
 }
 
 function refreshIfWatchingTrace(traceId: string) {

@@ -626,21 +626,29 @@ pub(super) fn build_panel_bootstrap(
     }}
   }}
 
-  function __sanitizeJsonValue(val, depth) {{
+  function __allocCbId(cbPrefix) {{
+    if (!cbPrefix) return "cb_" + (__nextCbId++);
+    if (!__handlers.has(cbPrefix)) return cbPrefix;
+    let n = 2;
+    while (__handlers.has(cbPrefix + "~" + n)) n += 1;
+    return cbPrefix + "~" + n;
+  }}
+
+  function __sanitizeJsonValue(val, depth, cbPrefix) {{
     if (depth > 8) return null;
     if (val === null || val === undefined) return null;
     const t = typeof val;
     if (t === "string" || t === "boolean") return val;
     if (t === "number") return Number.isFinite(val) ? val : null;
     if (t === "function") {{
-      const cbId = "cb_" + (__nextCbId++);
+      const cbId = __allocCbId(cbPrefix);
       __handlers.set(cbId, val);
       return {{ __cb: cbId }};
     }}
     if (Array.isArray(val)) {{
       const out = [];
-      for (const item of val) {{
-        out.push(__sanitizeJsonValue(item, depth + 1));
+      for (let i = 0; i < val.length; i += 1) {{
+        out.push(__sanitizeJsonValue(val[i], depth + 1, cbPrefix ? `${{cbPrefix}}[${{i}}]` : ""));
       }}
       return out;
     }}
@@ -649,7 +657,7 @@ pub(super) fn build_panel_bootstrap(
       for (const k of Object.keys(val)) {{
         const v = val[k];
         if (v !== undefined) {{
-          obj[k] = __sanitizeJsonValue(v, depth + 1);
+          obj[k] = __sanitizeJsonValue(v, depth + 1, cbPrefix ? `${{cbPrefix}}.${{k}}` : "");
         }}
       }}
       return obj;
@@ -657,14 +665,14 @@ pub(super) fn build_panel_bootstrap(
     return String(val);
   }}
 
-  function __serializeProps(rawProps) {{
+  function __serializeProps(rawProps, cbBase) {{
     const out = {{}};
     if (!rawProps || typeof rawProps !== "object") return out;
     for (const k of Object.keys(rawProps)) {{
       if (k === "children" || k === "key") continue;
       const v = rawProps[k];
       if (v !== undefined) {{
-        out[k] = __sanitizeJsonValue(v, 0);
+        out[k] = __sanitizeJsonValue(v, 0, cbBase ? `${{cbBase}}:${{k}}` : "");
       }}
     }}
     return out;
@@ -784,7 +792,7 @@ pub(super) fn build_panel_bootstrap(
       const explicitKey = Object.prototype.hasOwnProperty.call(props, "key") && props.key !== undefined
         ? String(props.key)
         : path;
-      const serProps = __serializeProps(props);
+      const serProps = __serializeProps(props, `cb:${{explicitKey}}:${{tag.__hostTag}}`);
       const children = [];
       if (Object.prototype.hasOwnProperty.call(props, "children")) {{
         __materialize(props.children, path, children);

@@ -421,7 +421,7 @@ export function WorkspacePanelColumn() {
                   root={() => activeSnap()?.root ?? null}
                   onInvoke={(handlerId, val) => {
                     const n = activeName();
-                    if (n) void dispatchPanelUiEvent(n, handlerId, val);
+                    if (n) return dispatchPanelUiEvent(n, handlerId, val);
                   }}
                 />
               </Scroll>

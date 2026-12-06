@@ -1,4 +1,4 @@
-import { Image, Scroll, Text, View, type JSX, type ViewStyle } from "nsh";
+import { effect, Image, Scroll, signal, Text, untracked, View, type JSX, type ViewStyle } from "nsh";
 import { Bar, Grid, Line, Plot, PlotAxis } from "nsh/base/plot";
 import { L } from "../../lib/i18n";
 import type { PanelUiNode } from "../../store/types";
@@ -40,7 +40,7 @@ import {
 } from "../../ui";
 import { corner, font, space } from "../../ui/tokens";
 
-type InvokeFn = (handlerId: string, value?: unknown) => void;
+type InvokeFn = (handlerId: string, value?: unknown) => Promise<void> | void;
 
 const TOKEN_COLORS = colors as unknown as Record<string, string>;
 
@@ -269,6 +269,64 @@ function PanelPlotWidget(props: { node: () => PanelUiNode; kind: "bar" | "line" 
   );
 }
 
+function usePanelTextDraft(node: () => PanelUiNode, onInvoke: InvokeFn) {
+  const p = () => node().props ?? {};
+  const remoteValue = () => String(p().value ?? "");
+  const draft = signal(untracked(remoteValue));
+  const inFlight = signal(0);
+
+  effect(() => {
+    const nextRemote = remoteValue();
+    if (inFlight() === 0) {
+      draft.set(nextRemote);
+    }
+  });
+
+  const handleChange = (val: string) => {
+    draft.set(val);
+    const cbId = extractCallbackId(p().onChange);
+    if (!cbId) return;
+    inFlight.update((n) => n + 1);
+    Promise.resolve(onInvoke(cbId, val)).finally(() => {
+      inFlight.update((n) => Math.max(0, n - 1));
+    });
+  };
+
+  return { p, draft, handleChange };
+}
+
+function PanelInputWidget(props: { node: () => PanelUiNode; onInvoke: InvokeFn }): JSX.Element {
+  const { p, draft, handleChange } = usePanelTextDraft(props.node, props.onInvoke);
+  return (
+    <Input
+      testID={typeof p().testID === "string" ? (p().testID as string) : undefined}
+      value={draft()}
+      placeholder={typeof p().placeholder === "string" ? (p().placeholder as string) : undefined}
+      masked={Boolean(p().masked)}
+      readonly={Boolean(p().readonly)}
+      style={resolveStyle(p().style)}
+      onChange={handleChange}
+      onSubmit={zeroArgCallbackFn(p().onSubmit, props.onInvoke)}
+    />
+  );
+}
+
+function PanelTextareaWidget(props: { node: () => PanelUiNode; onInvoke: InvokeFn }): JSX.Element {
+  const { p, draft, handleChange } = usePanelTextDraft(props.node, props.onInvoke);
+  return (
+    <Textarea
+      testID={typeof p().testID === "string" ? (p().testID as string) : undefined}
+      value={draft()}
+      placeholder={typeof p().placeholder === "string" ? (p().placeholder as string) : undefined}
+      monospace={Boolean(p().monospace)}
+      minHeight={typeof p().minHeight === "number" ? (p().minHeight as number) : undefined}
+      readonly={Boolean(p().readonly)}
+      style={resolveStyle(p().style)}
+      onChange={handleChange}
+    />
+  );
+}
+
 function PanelNodeView(props: { node: () => PanelUiNode; onInvoke: InvokeFn }): JSX.Element {
   const n = props.node;
   const kind = () => n().kind;
@@ -411,32 +469,10 @@ function PanelNodeView(props: { node: () => PanelUiNode; onInvoke: InvokeFn }): 
       );
 
     case "Input":
-      return (
-        <Input
-          testID={testId()}
-          value={String(p().value ?? "")}
-          placeholder={typeof p().placeholder === "string" ? (p().placeholder as string) : undefined}
-          masked={Boolean(p().masked)}
-          readonly={Boolean(p().readonly)}
-          style={resolveStyle(p().style)}
-          onChange={callbackFn<string>(p().onChange, props.onInvoke) ?? (() => {})}
-          onSubmit={zeroArgCallbackFn(p().onSubmit, props.onInvoke)}
-        />
-      );
+      return <PanelInputWidget node={n} onInvoke={props.onInvoke} />;
 
     case "Textarea":
-      return (
-        <Textarea
-          testID={testId()}
-          value={String(p().value ?? "")}
-          placeholder={typeof p().placeholder === "string" ? (p().placeholder as string) : undefined}
-          monospace={Boolean(p().monospace)}
-          minHeight={typeof p().minHeight === "number" ? (p().minHeight as number) : undefined}
-          readonly={Boolean(p().readonly)}
-          style={resolveStyle(p().style)}
-          onChange={callbackFn<string>(p().onChange, props.onInvoke) ?? (() => {})}
-        />
-      );
+      return <PanelTextareaWidget node={n} onInvoke={props.onInvoke} />;
 
     case "NumberField":
       return (
