@@ -632,7 +632,12 @@ async function notifyPendingApproval(apr: ApprovalRequestRecord) {
   }
 }
 
+function isDaemonConnected(): boolean {
+  return untracked(storeSignals.booted) || Boolean(untracked(storeSignals.daemonUrl));
+}
+
 function refreshIfWatchingTrace(traceId: string) {
+  if (!isDaemonConnected()) return;
   if (traceId === getSelectedTraceId()) {
     void selectTrace(traceId);
   }
@@ -648,6 +653,7 @@ function isWatchingTrace(traceId: string): boolean {
 }
 
 function handleHiddenIncomingEvent(evt: RunEvent) {
+  const daemonReady = isDaemonConnected();
   switch (evt.event) {
     case "run_started": {
       const r = evt.data.run;
@@ -674,7 +680,9 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       backgroundDirty.sessions = true;
       backgroundDirty.stats = true;
       backgroundDirty.watchedTrace = true;
-      void refreshApprovals();
+      if (daemonReady) {
+        void refreshApprovals();
+      }
       void notifyPendingApproval(apr);
       break;
     }
@@ -684,7 +692,9 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       backgroundDirty.sessions = true;
       backgroundDirty.stats = true;
       backgroundDirty.watchedTrace = true;
-      void refreshApprovals();
+      if (daemonReady) {
+        void refreshApprovals();
+      }
       break;
     }
     case "human_input_requested": {
@@ -696,7 +706,9 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       updateDockBadge(untracked(getPendingAttentionCount));
       backgroundDirty.sessions = true;
       backgroundDirty.watchedTrace = true;
-      void refreshHumanInputs();
+      if (daemonReady) {
+        void refreshHumanInputs();
+      }
       break;
     }
     case "human_input_resolved": {
@@ -707,7 +719,9 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       updateDockBadge(untracked(getPendingAttentionCount));
       backgroundDirty.sessions = true;
       backgroundDirty.watchedTrace = true;
-      void refreshHumanInputs();
+      if (daemonReady) {
+        void refreshHumanInputs();
+      }
       break;
     }
     case "run_finished": {
@@ -762,7 +776,7 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       break;
     }
     case "service_status_changed": {
-      if (evt.data.workspace_id === untracked(getActiveWorkspaceId)) {
+      if (daemonReady && evt.data.workspace_id === untracked(getActiveWorkspaceId)) {
         void refreshServices(evt.data.workspace_id);
       }
       break;
@@ -776,20 +790,24 @@ export function handleIncomingEvent(evt: RunEvent) {
     return;
   }
 
+  const daemonReady = isDaemonConnected();
+
   switch (evt.event) {
     case "run_started": {
       const r = evt.data.run;
       recordLiveRun(r);
       trackTrayRunStarted(r);
       storeSignals.streamingOutputs.update((prev) => ({ ...prev, [r.trace_id]: "" }));
-      void refreshSessions();
-      void refreshHealth();
-      void refreshStats();
+      if (daemonReady) {
+        void refreshSessions();
+        void refreshHealth();
+        void refreshStats();
+      }
       if (
         getSelectedTraceId() === r.trace_id ||
         (!getSelectedTraceId() && r.origin?.kind !== "debug" && r.origin?.kind !== "eval")
       ) {
-        if (storeSignals.runDetailOpen()) {
+        if (storeSignals.runDetailOpen() && daemonReady) {
           void selectTrace(r.trace_id);
         } else {
           storeSignals.selectedTraceId.set(r.trace_id);
@@ -827,9 +845,11 @@ export function handleIncomingEvent(evt: RunEvent) {
     }
     case "approval_requested": {
       const apr = evt.data.approval;
-      void refreshApprovals();
-      void refreshSessions();
-      void refreshStats();
+      if (daemonReady) {
+        void refreshApprovals();
+        void refreshSessions();
+        void refreshStats();
+      }
       refreshIfWatchingTrace(apr.trace_id);
       void notifyPendingApproval(apr);
       break;
@@ -837,8 +857,10 @@ export function handleIncomingEvent(evt: RunEvent) {
     case "approval_resolved": {
       const apr = evt.data.approval;
       dismissToast(`apr_${apr.approval_id}`);
-      void refreshApprovals();
-      void refreshStats();
+      if (daemonReady) {
+        void refreshApprovals();
+        void refreshStats();
+      }
       refreshIfWatchingTrace(apr.trace_id);
       break;
     }
@@ -849,8 +871,10 @@ export function handleIncomingEvent(evt: RunEvent) {
         return [{ ...req, created_at: new Date().toISOString() }, ...filtered];
       });
       updateDockBadge(getPendingAttentionCount());
-      void refreshHumanInputs();
-      void refreshSessions();
+      if (daemonReady) {
+        void refreshHumanInputs();
+        void refreshSessions();
+      }
       refreshIfWatchingTrace(req.trace_id);
       break;
     }
@@ -860,8 +884,10 @@ export function handleIncomingEvent(evt: RunEvent) {
         list.filter((item) => item.request_id !== ev.request_id),
       );
       updateDockBadge(getPendingAttentionCount());
-      void refreshHumanInputs();
-      void refreshSessions();
+      if (daemonReady) {
+        void refreshHumanInputs();
+        void refreshSessions();
+      }
       refreshIfWatchingTrace(ev.trace_id);
       break;
     }
@@ -870,25 +896,27 @@ export function handleIncomingEvent(evt: RunEvent) {
       trackTrayRunFinished(r.trace_id);
       recordLiveRun(r);
       clearStreamingOutput(r.trace_id);
-      void refreshSessions();
-      void refreshHealth();
-      void refreshStats();
-      if (
-        r.source === "schedule" ||
-        getScheduleStatuses().some((s) => s.workflow_name === r.workflow_name) ||
-        (r.total_tokens?.total_tokens ?? 0) > 0
-      ) {
-        void refreshSchedules();
-      }
-      if ((r.total_tokens?.total_tokens ?? 0) > 0 && r.workspace_id === getActiveWorkspaceId()) {
-        void refreshWorkflows(r.workspace_id);
-      }
-      if (
-        r.workspace_id === getActiveWorkspaceId() &&
-        r.origin?.kind !== "eval" &&
-        r.origin?.kind !== "debug"
-      ) {
-        void refreshKnowledgeGaps(r.workspace_id);
+      if (daemonReady) {
+        void refreshSessions();
+        void refreshHealth();
+        void refreshStats();
+        if (
+          r.source === "schedule" ||
+          getScheduleStatuses().some((s) => s.workflow_name === r.workflow_name) ||
+          (r.total_tokens?.total_tokens ?? 0) > 0
+        ) {
+          void refreshSchedules();
+        }
+        if ((r.total_tokens?.total_tokens ?? 0) > 0 && r.workspace_id === getActiveWorkspaceId()) {
+          void refreshWorkflows(r.workspace_id);
+        }
+        if (
+          r.workspace_id === getActiveWorkspaceId() &&
+          r.origin?.kind !== "eval" &&
+          r.origin?.kind !== "debug"
+        ) {
+          void refreshKnowledgeGaps(r.workspace_id);
+        }
       }
       refreshIfWatchingTrace(r.trace_id);
       storeSignals.conversationRevision.update((n) => n + 1);
@@ -904,13 +932,16 @@ export function handleIncomingEvent(evt: RunEvent) {
     case "mcp_status_changed": {
       if (evt.data.workspace_id === getActiveWorkspaceId()) {
         storeSignals.mcpServers.set(evt.data.servers);
-        scheduleMcpStatusRefresh(evt.data.workspace_id);
-      } else {
+        if (daemonReady) {
+          scheduleMcpStatusRefresh(evt.data.workspace_id);
+        }
+      } else if (daemonReady) {
         void refreshHealth();
       }
       break;
     }
     case "workspace_changed": {
+      if (!daemonReady) break;
       if (evt.data.workspace_id === getActiveWorkspaceId()) {
         void refreshWorkflows(evt.data.workspace_id);
         void refreshTools(evt.data.workspace_id);
@@ -935,12 +966,14 @@ export function handleIncomingEvent(evt: RunEvent) {
       break;
     }
     case "panel_updated": {
+      if (!daemonReady) break;
       if (evt.data.workspace_id === getActiveWorkspaceId()) {
         void fetchPanelSnapshot(evt.data.panel_name, evt.data.workspace_id);
       }
       break;
     }
     case "service_status_changed": {
+      if (!daemonReady) break;
       if (evt.data.workspace_id === getActiveWorkspaceId()) {
         void refreshServices(evt.data.workspace_id);
       }

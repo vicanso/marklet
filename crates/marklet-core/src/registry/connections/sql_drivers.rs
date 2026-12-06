@@ -122,8 +122,8 @@ async fn run_sqlite_query(
 ) -> Result<SqlQueryOutput, String> {
     let target = resolve_sqlite_target(workspace_dir, resolved_url)?;
     let read_only = access == ConnectionAccess::Read;
-    let path_str = match target {
-        ResolvedSqliteTarget::Memory => ":memory:".to_string(),
+    let (path_str, is_file) = match target {
+        ResolvedSqliteTarget::Memory => (":memory:".to_string(), false),
         ResolvedSqliteTarget::File(path) => {
             if read_only && !path.exists() {
                 return Err(format!(
@@ -134,7 +134,7 @@ async fn run_sqlite_query(
             if !read_only && let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            path.to_string_lossy().to_string()
+            (path.to_string_lossy().to_string(), true)
         }
     };
 
@@ -151,7 +151,7 @@ async fn run_sqlite_query(
             io: None,
             db_file: None,
             page_codec: None,
-            open_flags: if read_only {
+            open_flags: if read_only && is_file {
                 turso::core::OpenFlags::ReadOnly
             } else {
                 turso::core::OpenFlags::default()
@@ -511,5 +511,45 @@ mod tests {
         .await
         .expect("SELECT should still succeed");
         assert_eq!(verify.rows, vec![json!({ "id": 1, "note": "initial" })]);
+    }
+
+    #[tokio::test]
+    async fn read_only_memory_sqlite_connects_and_rejects_writes() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path();
+
+        let select_out = run_driver_query(
+            SqlDriver::Sqlite,
+            ws,
+            ":memory:",
+            "SELECT 1 AS ok",
+            &[],
+            10,
+            5_000,
+            ConnectionAccess::Read,
+        )
+        .await
+        .expect(":memory: read-only SELECT should succeed");
+        assert_eq!(select_out.rows, vec![json!({ "ok": 1 })]);
+
+        let write_err = run_driver_query(
+            SqlDriver::Sqlite,
+            ws,
+            ":memory:",
+            "CREATE TABLE t (x INT)",
+            &[],
+            10,
+            5_000,
+            ConnectionAccess::Read,
+        )
+        .await
+        .err()
+        .expect("CREATE TABLE must fail on read-only :memory: SQLite connection");
+        let write_lower = write_err.to_lowercase();
+        assert!(
+            write_err.contains("sql_execution_error:")
+                && (write_lower.contains("readonly") || write_lower.contains("query_only")),
+            "unexpected create error: {write_err}"
+        );
     }
 }

@@ -5842,10 +5842,27 @@ test(
       timeout: 5_000,
     });
 
-    // Navigate to Sessions and launch starter demo, then verify Run Detail restores across close/reopen
+    // Navigate to Sessions and launch starter demo (or start after_sale_qa via New Run when prior runs hide onboarding), then verify Run Detail restores across close/reopen
     await app.press("id:nav-sessions");
-    await app.waitFor("id:onboarding-demo-btn", { timeout: 10_000 });
-    await app.press("id:onboarding-demo-btn");
+    await app.waitFor("id:sessions-new-run-btn", { timeout: 10_000 });
+    if (app.shows("id:onboarding-demo-btn")) {
+      await app.press("id:onboarding-demo-btn");
+    } else {
+      await app.press("id:sessions-new-run-btn");
+      await app.waitFor("id:new-run-workflow-select", { timeout: 10_000 });
+      const afterSaleOption =
+        "after_sale_qa — 售后问题短上下文查询、意图路由与受控退款审批演示工作流";
+      if (!app.texts().includes(afterSaleOption)) {
+        await app.press("id:new-run-workflow-select");
+        await app.waitFor(`text:${afterSaleOption}`, { timeout: 5_000 });
+        await app.press(`text:${afterSaleOption}`);
+      }
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("订单号")),
+        { timeout: 10_000 },
+      );
+      await app.press("id:modal-start-run-btn");
+    }
     await app.waitFor("id:approve-btn", { timeout: 20_000 });
     expect(app.shows("id:run-execution-flow")).toBe(true);
 
