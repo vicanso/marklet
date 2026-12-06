@@ -48,18 +48,20 @@ export function schedulePresetLabel(expr: string): string {
 
 /** Compact summary badge text for single or multi-rule schedules. */
 export function formatScheduleBadgeLabel(schedule: WorkflowScheduleModel): string {
+  const nets = (schedule.network ?? []).map((n) => n.trim()).filter(Boolean);
+  const netSuffix = nets.length > 0 ? ` · @${nets.join(",")}` : "";
   if (isMultiRuleSchedule(schedule)) {
     const rules = schedule.rules ?? [];
     if (rules.length > 1) {
-      return L(`${rules.length} time-window rules`, `${rules.length} 条时段规则`);
+      return `${L(`${rules.length} time-window rules`, `${rules.length} 条时段规则`)}${netSuffix}`;
     }
     const only = rules[0];
     if (only) {
       const prefix = [only.days.join(","), only.window].filter(Boolean).join(" ");
-      return prefix ? `${prefix} · ${only.expression}` : only.expression;
+      return `${prefix ? `${prefix} · ${only.expression}` : only.expression}${netSuffix}`;
     }
   }
-  return schedule.expression || "every 5m";
+  return `${schedule.expression || "every 5m"}${netSuffix}`;
 }
 
 /** Compact local timestamp formatter for predicted schedule fire previews. */

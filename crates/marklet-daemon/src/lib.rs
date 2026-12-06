@@ -7,6 +7,7 @@ mod file_watch_matcher;
 mod knowledge_ops;
 mod state_connections;
 mod state_evals;
+mod state_networks;
 mod state_panels;
 mod state_registry;
 mod state_runs_and_services;
@@ -33,12 +34,15 @@ use tokio_util::sync::CancellationToken;
 use crate::services::ServiceManager;
 
 pub use state_panels::{DaemonPanelEntry, PanelSourceResponse};
-pub use triggers_and_scheduler::check_multi_rule_schedule_due;
+pub use triggers_and_scheduler::{
+    check_multi_rule_schedule_due, commit_multi_rule_schedule_due, peek_multi_rule_schedule_due,
+};
 pub use types::{
     default_daemon_port, DaemonConfig, DaemonDiscovery, ManagedServicesOverview, ModelUsageStats,
-    ModelsOverview, RunConversationInput, ScheduleItemKind, ScheduleStatusItem, ScheduleSummary,
-    StartRunRequest, StatsOverview, StorageCleanupResult, StorageStatsOverview, ToolsOverview,
-    WorkflowDetail, WorkflowSummary, DEFAULT_DAEMON_PORT, DEFAULT_DEV_DAEMON_PORT,
+    ModelsOverview, NetworkProfileOverviewItem, NetworksOverview, RunConversationInput,
+    ScheduleItemKind, ScheduleNetworkStatus, ScheduleStatusItem, ScheduleSummary, StartRunRequest,
+    StatsOverview, StorageCleanupResult, StorageStatsOverview, ToolsOverview, WorkflowDetail,
+    WorkflowSummary, DEFAULT_DAEMON_PORT, DEFAULT_DEV_DAEMON_PORT,
 };
 pub use workspace_runtime::WorkspaceRuntime;
 
@@ -59,6 +63,8 @@ pub struct DaemonState {
     pub listen_url: RwLock<Option<String>>,
     pub mcp_reconnect_interval: Arc<RwLock<Duration>>,
     pub(crate) prefs_lock: tokio::sync::Mutex<()>,
+    pub(crate) networks_lock: tokio::sync::Mutex<()>,
+    pub(crate) network_eval_cache: RwLock<state_networks::NetworkEvalCache>,
     pub(crate) storage_cleanup_lock: tokio::sync::Mutex<()>,
     pub(crate) shutdown_done: Arc<AtomicBool>,
     pub(crate) _watcher_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,

@@ -21,6 +21,7 @@ import type {
   McpServerConfig,
   McpServerStatus,
   ModelConfig,
+  NetworksOverview,
   PanelDiagnostic,
   PanelEntry,
   PanelStateSnapshot,
@@ -45,7 +46,14 @@ import type {
   WorkspaceTimeConfig,
 } from "./types";
 
-export type SettingsTab = "general" | "workspaces" | "models" | "secrets" | "engine" | "gallery";
+export type SettingsTab =
+  | "general"
+  | "workspaces"
+  | "models"
+  | "networks"
+  | "secrets"
+  | "engine"
+  | "gallery";
 export type WorkflowDirectoryFilter = "all" | "autorun";
 export type ToolsTab = "connections" | "tools" | "services";
 export type WorkflowEditorSelectionTarget =
@@ -130,6 +138,8 @@ export const storeSignals = {
   models: signal<ModelConfig[]>([]),
   defaultModel: signal<string | null>(null),
   modelsYamlDraft: signal<string>(""),
+  networksOverview: signal<NetworksOverview | null>(null),
+  networksYamlDraft: signal<string>(""),
   secrets: signal<SecretInfo[]>([]),
 
   statsOverview: signal<StatsOverview | null>(null),
@@ -278,6 +288,8 @@ export const getMarkletEnvDts = () => storeSignals.markletEnvDts();
 export const getModels = () => storeSignals.models();
 export const getDefaultModel = () => storeSignals.defaultModel();
 export const getModelsYamlDraft = () => storeSignals.modelsYamlDraft();
+export const getNetworksOverview = () => storeSignals.networksOverview();
+export const getNetworksYamlDraft = () => storeSignals.networksYamlDraft();
 export const getSecrets = () => storeSignals.secrets();
 
 export const getStatsOverview = () => storeSignals.statsOverview();
@@ -389,6 +401,10 @@ export function setActorsYamlDraft(content: string) {
 
 export function setModelsYamlDraft(content: string) {
   storeSignals.modelsYamlDraft.set(content);
+}
+
+export function setNetworksYamlDraft(content: string) {
+  storeSignals.networksYamlDraft.set(content);
 }
 
 export async function apiJson<T>(method: string, path: string, body?: unknown): Promise<T> {

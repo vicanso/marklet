@@ -2754,8 +2754,10 @@ dependencies = [
  "hmac",
  "htmd",
  "hyper-rustls",
+ "ipnet",
  "jiff 1.1.0",
  "jsonschema",
+ "libc",
  "md-5 0.11.0",
  "notify-rust",
  "objc2",
@@ -2782,7 +2784,9 @@ dependencies = [
  "tracing",
  "turso",
  "turso_sdk_kit",
+ "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

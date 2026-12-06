@@ -31,6 +31,7 @@ pub struct WorkflowValidationOptions<'a> {
     pub workspace_dir: Option<&'a Path>,
     pub connections: Option<&'a [ConnectionConfig]>,
     pub actors: Option<&'a ActorsYamlFile>,
+    pub configured_networks: Option<&'a HashSet<String>>,
 }
 
 pub(super) fn diag(
@@ -153,8 +154,26 @@ pub fn validate_workflow_with_context(
             workspace_dir: None,
             connections: None,
             actors: None,
+            configured_networks: None,
         },
     )
+}
+
+fn find_frontmatter_schedule_line(wf: &ParsedWorkflow) -> u32 {
+    for (idx, line) in wf.raw_markdown.lines().enumerate().skip(1) {
+        if idx as u32 >= wf.frontmatter_end_line {
+            break;
+        }
+        if !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && line
+                .strip_prefix("schedule:")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return idx as u32;
+        }
+    }
+    2.min(wf.frontmatter_end_line.saturating_sub(1))
 }
 
 pub fn validate_workflow_with_options(
@@ -222,11 +241,27 @@ pub fn validate_workflow_with_options(
 
     if let Some(err) = &wf.schedule_error {
         diags.push(diag(
-            2,
+            find_frontmatter_schedule_line(wf),
             DiagnosticSeverity::Error,
             "INVALID_SCHEDULE",
             format!("Invalid workflow `schedule`: {err}"),
         ));
+    }
+
+    if let (Some(sched), Some(configured)) = (&wf.schedule, opts.configured_networks) {
+        let sched_line = find_frontmatter_schedule_line(wf);
+        for net_name in &sched.network {
+            if !configured.contains(net_name) {
+                diags.push(diag(
+                    sched_line,
+                    DiagnosticSeverity::Warning,
+                    "UNKNOWN_SCHEDULE_NETWORK",
+                    format!(
+                        "Schedule requires network `{net_name}`, which is not configured in global config/networks.yaml (will remain blocked until configured)"
+                    ),
+                ));
+            }
+        }
     }
 
     if let Some(err) = &wf.token_budget_error {

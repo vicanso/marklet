@@ -66,6 +66,7 @@ import {
 import {
   cleanupStorage,
   refreshHealth,
+  refreshNetworks,
   refreshSchedules,
   refreshSecrets,
   refreshServices,
@@ -142,6 +143,8 @@ export {
   getMcpUsedBy,
   getModels,
   getModelsYamlDraft,
+  getNetworksOverview,
+  getNetworksYamlDraft,
   getPendingApprovalCount,
   getPendingApprovals,
   getPendingAttentionCount,
@@ -213,6 +216,7 @@ export {
   setConnectionsYamlDraft,
   setGroupBySession,
   setModelsYamlDraft,
+  setNetworksYamlDraft,
   setNewRunModalOpen,
   setSchedulesYamlDraft,
   setSidebarOpen,
@@ -310,8 +314,10 @@ export {
 export {
   cleanupStorage,
   deleteManagedService,
+  deleteNetworkProfile,
   previewSchedule,
   refreshHealth,
+  refreshNetworks,
   refreshSchedules,
   refreshSecrets,
   refreshServices,
@@ -319,15 +325,18 @@ export {
   refreshStorageStats,
   removeSecret,
   restartManagedService,
+  saveNetworksYaml,
   saveSchedulesYaml,
   saveSecret,
   setStatsRange,
   setStatsScope,
   startManagedService,
   stopManagedService,
+  testNetworkProfile,
   toggleManagedService,
   toggleWorkflowSchedule,
   upsertManagedService,
+  upsertNetworkProfile,
 } from "./schedulesAndSystemSlice";
 export {
   closePanelSourceEditor,
@@ -444,9 +453,13 @@ export function revealMainWindow() {
 
 export function setSettingsTab(tab: SettingsTab) {
   storeSignals.settingsTab.set(tab);
-  if (tab === "engine" && (storeSignals.booted() || storeSignals.daemonHealth() !== null)) {
+  const ready = storeSignals.booted() || storeSignals.daemonHealth() !== null;
+  if (!ready) return;
+  if (tab === "engine") {
     void refreshHealth();
     void refreshStorageStats();
+  } else if (tab === "networks") {
+    void refreshNetworks();
   }
 }
 
@@ -487,6 +500,7 @@ export function selectSection(next: AppSection) {
   } else if (next === "workflows") {
     void refreshWorkflows();
     void refreshSchedules();
+    void refreshNetworks();
   } else if (next === "tools") {
     void refreshTools();
     void refreshConnections().catch(() => {});
@@ -665,7 +679,7 @@ export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
       if (overviewFirst) {
         criticalFetches.push(refreshStats(), refreshSchedules(resolvedWs));
       } else if (workflowsFirst) {
-        criticalFetches.push(refreshSchedules(resolvedWs));
+        criticalFetches.push(refreshSchedules(resolvedWs), refreshNetworks());
       } else if (toolsFirst) {
         criticalFetches.push(
           refreshConnections(resolvedWs).catch(() => {}),
@@ -683,6 +697,7 @@ export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
         refreshWorkspaceEvals(resolvedWs),
         refreshKnowledgeGaps(resolvedWs),
         refreshSecrets(resolvedWs),
+        ...(workflowsFirst ? [] : [refreshNetworks()]),
         ...(toolsFirst ? [] : [refreshServices(resolvedWs)]),
       ];
       if (!overviewFirst) {

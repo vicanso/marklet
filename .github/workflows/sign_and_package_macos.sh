@@ -23,6 +23,31 @@ require_env() {
   fi
 }
 
+trim_var() {
+  local name="$1"
+  local val="${!name:-}"
+  val="${val//$'\r'/}"
+  val="${val//$'\n'/}"
+  val="$(printf '%s' "$val" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  printf -v "$name" '%s' "$val"
+}
+
+validate_notary_creds() {
+  trim_var AC_USERNAME
+  trim_var AC_PASSWORD
+  trim_var AC_TEAM_ID
+  require_env AC_USERNAME
+  require_env AC_PASSWORD
+  require_env AC_TEAM_ID
+  case "$AC_USERNAME" in
+    *@*.*) ;;
+    *)
+      echo "::error::AC_USERNAME does not look like an Apple ID email address (expected user@example.com)" >&2
+      exit 1
+      ;;
+  esac
+}
+
 codesign_with_retry() {
   local attempt
   for attempt in 1 2 3 4 5; do
@@ -59,9 +84,7 @@ staple_with_retry() {
 preflight() {
   require_env MACOS_CERTIFICATE
   require_env MACOS_CERTIFICATE_PWD
-  require_env AC_USERNAME
-  require_env AC_PASSWORD
-  require_env AC_TEAM_ID
+  validate_notary_creds
 
   xcrun notarytool history \
     --apple-id "$AC_USERNAME" \
@@ -102,9 +125,7 @@ package_macos() {
   require_env TAR_NAME
   require_env MACOS_CERTIFICATE
   require_env MACOS_CERTIFICATE_PWD
-  require_env AC_USERNAME
-  require_env AC_PASSWORD
-  require_env AC_TEAM_ID
+  validate_notary_creds
 
   local script_dir repo_root
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

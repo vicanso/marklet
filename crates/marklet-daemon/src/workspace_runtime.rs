@@ -125,6 +125,8 @@ impl DaemonState {
             listen_url: RwLock::new(None),
             mcp_reconnect_interval: Arc::new(RwLock::new(default_mcp_reconnect_interval())),
             prefs_lock: tokio::sync::Mutex::new(()),
+            networks_lock: tokio::sync::Mutex::new(()),
+            network_eval_cache: RwLock::new(crate::state_networks::NetworkEvalCache::default()),
             storage_cleanup_lock: tokio::sync::Mutex::new(()),
             shutdown_done: Arc::new(AtomicBool::new(false)),
             _watcher_stop: RwLock::new(None),

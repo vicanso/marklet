@@ -453,6 +453,12 @@ export function OverviewAutorunHealthSection(props: {
               const budget = () => sched().token_budget_status ?? null;
               const tripped = () => Boolean(budget()?.enabled && budget()?.exceeded);
               const skipped = () => Boolean(sched().last_skip_reason) || tripped();
+              const netStatus = () => sched().network_status ?? null;
+              const netDisplayList = () => {
+                const unconfigured = sched().unconfigured_networks ?? [];
+                const required = sched().network ?? [];
+                return (unconfigured.length > 0 ? unconfigured : required).join(", ");
+              };
               return (
                 <SettingsItem
                   compact
@@ -474,9 +480,13 @@ export function OverviewAutorunHealthSection(props: {
                         tripped()
                           ? "error"
                           : sched().enabled
-                            ? sched().last_run_status
-                              ? runStatusIndicator(sched().last_run_status)
-                              : "online"
+                            ? netStatus() === "unconfigured"
+                              ? "waiting"
+                              : netStatus() === "waiting"
+                                ? "idle"
+                                : sched().last_run_status
+                                  ? runStatusIndicator(sched().last_run_status)
+                                  : "online"
                             : "idle"
                       }
                     />
@@ -498,6 +508,39 @@ export function OverviewAutorunHealthSection(props: {
                             size="sm"
                             variant="neutral"
                             label={L(`Active: ${sched().active_rule_label!}`, `命中：${sched().active_rule_label!}`)}
+                          />
+                        </If>
+                        <If when={sched().enabled && netStatus() === "waiting"}>
+                          <Badge
+                            size="sm"
+                            variant="neutral"
+                            testID={`overview-sched-net-waiting-${sched().workflow_name}`}
+                            label={L(
+                              `Waiting for network: ${netDisplayList()}`,
+                              `等待网络：${netDisplayList()}`,
+                            )}
+                          />
+                        </If>
+                        <If when={sched().enabled && netStatus() === "unconfigured"}>
+                          <Badge
+                            size="sm"
+                            variant="warn"
+                            testID={`overview-sched-net-unconfigured-${sched().workflow_name}`}
+                            label={L(
+                              `Unconfigured network: ${netDisplayList()}`,
+                              `网络未配置：${netDisplayList()}`,
+                            )}
+                          />
+                        </If>
+                        <If when={sched().enabled && netStatus() === "matched" && Boolean(sched().matched_network)}>
+                          <Badge
+                            size="sm"
+                            variant="neutral"
+                            testID={`overview-sched-net-matched-${sched().workflow_name}`}
+                            label={L(
+                              `Network: ${sched().matched_network!}`,
+                              `网络：${sched().matched_network!}`,
+                            )}
                           />
                         </If>
                         <TokenBudgetBadge status={budget()} size="sm" />

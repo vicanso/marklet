@@ -12,6 +12,7 @@ export interface WorkflowScheduleModel {
   expression: string;
   input?: Record<string, unknown>;
   rules?: ScheduleRuleModel[];
+  network?: string[];
 }
 
 export type ScheduleApiSpec =
@@ -21,6 +22,7 @@ export type ScheduleApiSpec =
       every?: string;
       cron?: string;
       input?: Record<string, unknown>;
+      network?: string | string[];
       rules?: Array<{
         days?: string[];
         window?: string;
@@ -38,6 +40,16 @@ export function isIntervalExpression(expr: string): boolean {
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+export function normalizeScheduleNetworkList(raw: unknown): string[] | undefined {
+  const list = Array.isArray(raw)
+    ? raw.filter((v): v is string => typeof v === "string")
+    : typeof raw === "string"
+      ? [raw]
+      : [];
+  const deduped = Array.from(new Set(list.map((s) => s.trim()).filter(Boolean)));
+  return deduped.length > 0 ? deduped : undefined;
 }
 
 /** Whether a schedule model uses multiple rules or per-rule day/window/input constraints. */
@@ -70,6 +82,7 @@ export function scheduleApiToModel(raw: unknown, enabledFallback = true): Workfl
 
   if (isPlainObject(raw)) {
     const enabled = typeof raw.enabled === "boolean" ? raw.enabled : enabledFallback;
+    const network = normalizeScheduleNetworkList(raw.network ?? raw.networks);
     const baseInput =
       isPlainObject(raw.input) && Object.keys(raw.input).length > 0
         ? (JSON.parse(JSON.stringify(raw.input)) as Record<string, unknown>)
@@ -122,6 +135,7 @@ export function scheduleApiToModel(raw: unknown, enabledFallback = true): Workfl
           mode: primary.mode,
           expression: primary.expression,
           input: baseInput,
+          network,
           rules: multi ? rules : undefined,
         };
       }
@@ -143,6 +157,7 @@ export function scheduleApiToModel(raw: unknown, enabledFallback = true): Workfl
       mode,
       expression: expr,
       input: baseInput,
+      network,
     };
   }
 
@@ -165,6 +180,12 @@ export function scheduleModelToApiSpec(
   const includeInput = opts?.includeInput ?? true;
   const hasBaseInput =
     includeInput && Boolean(model.input && Object.keys(model.input).length > 0);
+  const networks = normalizeScheduleNetworkList(model.network);
+  const networkVal = networks
+    ? networks.length === 1
+      ? networks[0]
+      : networks
+    : undefined;
 
   if (isMultiRuleSchedule(model)) {
     const apiRules = (model.rules ?? []).map((r) => {
@@ -195,15 +216,17 @@ export function scheduleModelToApiSpec(
     const out: {
       enabled?: boolean;
       input?: Record<string, unknown>;
+      network?: string | string[];
       rules: typeof apiRules;
     } = { rules: apiRules };
     if (includeEnabled) out.enabled = model.enabled;
+    if (networkVal !== undefined) out.network = networkVal;
     if (hasBaseInput && model.input) out.input = model.input;
     return out;
   }
 
   const expr = (model.expression || model.rules?.[0]?.expression || "").trim();
-  if ((!includeEnabled || model.enabled) && !hasBaseInput) {
+  if ((!includeEnabled || model.enabled) && !hasBaseInput && networkVal === undefined) {
     return expr;
   }
 
@@ -213,6 +236,7 @@ export function scheduleModelToApiSpec(
     every?: string;
     cron?: string;
     input?: Record<string, unknown>;
+    network?: string | string[];
   } = {};
   if (isInterval) {
     out.every = expr;
@@ -220,6 +244,7 @@ export function scheduleModelToApiSpec(
     out.cron = expr;
   }
   if (includeEnabled) out.enabled = model.enabled;
+  if (networkVal !== undefined) out.network = networkVal;
   if (hasBaseInput && model.input) out.input = model.input;
   return out;
 }

@@ -33,8 +33,10 @@ globset = "0.4"
 hmac = "0.13"
 htmd = "0.7"
 hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http1", "http2", "tls12", "logging"] }
+ipnet = "2.12"
 jiff = { version = "1.1", default-features = false, features = ["std", "serde", "tz-system", "tz-fat", "tzdb-bundle-platform", "tzdb-zoneinfo", "tzdb-concatenated"] }
 jsonschema = { version = "0.64", default-features = false }
+libc = "0.2"
 md-5 = "0.11"
 notify = "9"
 notify-rust = "4.18"
@@ -65,7 +67,9 @@ tower-http = { version = "0.7", features = ["cors"] }
 tracing = "0.1"
 turso = { version = "0.8.4", default-features = false }
 turso_sdk_kit = { version = "0.8.4", default-features = false }
+url = "2.5"
 uuid = { version = "1", features = ["v4"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }
 
 [profile.dev.package.turso_core]
 opt-level = 2

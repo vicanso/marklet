@@ -1,5 +1,6 @@
 import { effect, Scroll, signal, View } from "nsh";
 import { ModelEditorDialog } from "../components/ModelEditorDialog";
+import { NetworkEditorDialog } from "../components/NetworkEditorDialog";
 import { QuickRunPresetDialog } from "../components/QuickRunPresetDialog";
 import { L } from "../lib/i18n";
 import {
@@ -16,7 +17,7 @@ import {
   setSidebarOpen,
   type SettingsTab,
 } from "../store/appStore";
-import type { ModelConfig } from "../store/types";
+import type { ModelConfig, NetworkProfileOverviewItem } from "../store/types";
 import {
   Button,
   Column,
@@ -29,6 +30,7 @@ import {
 } from "../ui";
 import { CustomizeSettingsTab, GeneralSettingsTab } from "./settings/GeneralAndCustomizeTabs";
 import { EngineSettingsTab, ModelsSettingsTab } from "./settings/ModelsAndEngineTabs";
+import { NetworksSettingsTab } from "./settings/NetworksSettingsTab";
 import { SecretsSettingsTab, WorkspacesSettingsTab } from "./settings/WorkspacesAndSecretsTabs";
 import { UiGalleryPage } from "./UiGalleryPage";
 
@@ -37,6 +39,8 @@ type SettingsViewTab = SettingsTab | "customize";
 export function SettingsPage() {
   const modelDialogOpen = signal(false);
   const editingModel = signal<ModelConfig | null>(null);
+  const networkDialogOpen = signal(false);
+  const editingNetwork = signal<NetworkProfileOverviewItem | null>(null);
   const presetDialogOpen = signal(false);
   const editingPreset = signal<QuickRunPreset | null>(null);
   const secretDialogOpen = signal(false);
@@ -84,6 +88,7 @@ export function SettingsPage() {
       { value: "customize", label: L("Customize", "自定义"), testID: "settings-tab-customize" },
       { value: "workspaces", label: L("Workspaces", "工作区"), testID: "settings-tab-workspaces" },
       { value: "models", label: L("Models", "模型"), testID: "settings-tab-models" },
+      { value: "networks", label: L("Networks", "网络"), testID: "settings-tab-networks" },
       { value: "secrets", label: L("Secrets", "凭据"), testID: "settings-tab-secrets" },
       { value: "engine", label: L("Engine", "引擎"), testID: "settings-tab-engine" },
     ];
@@ -166,6 +171,19 @@ export function SettingsPage() {
             />
           </If>
 
+          <If when={activeTab() === "networks"}>
+            <NetworksSettingsTab
+              onNewNetwork={() => {
+                editingNetwork.set(null);
+                networkDialogOpen.set(true);
+              }}
+              onEditNetwork={(item) => {
+                editingNetwork.set(item);
+                networkDialogOpen.set(true);
+              }}
+            />
+          </If>
+
           <If when={activeTab() === "secrets"}>
             <SecretsSettingsTab onOpenSecretModal={openSecretModal} />
           </If>
@@ -184,6 +202,12 @@ export function SettingsPage() {
         open={modelDialogOpen()}
         initial={editingModel()}
         onOpenChange={(open) => modelDialogOpen.set(open)}
+      />
+
+      <NetworkEditorDialog
+        open={networkDialogOpen()}
+        initial={editingNetwork()}
+        onOpenChange={(open) => networkDialogOpen.set(open)}
       />
 
       <QuickRunPresetDialog

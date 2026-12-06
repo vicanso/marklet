@@ -73,7 +73,7 @@ jobs:
 
   app-macos:
     needs: prepare
-    timeout-minutes: 60
+    timeout-minutes: 120
     runs-on: macos-latest
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -353,7 +353,7 @@ jobs:
 
   app-windows:
     needs: prepare
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:

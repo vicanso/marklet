@@ -3,6 +3,7 @@ pub mod connections;
 pub mod connections_validate;
 pub mod kv_cache;
 pub mod models;
+pub mod networks;
 pub mod preferences;
 pub mod schedule;
 pub mod schedules;

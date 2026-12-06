@@ -34,6 +34,50 @@ where
     })
 }
 
+fn normalize_network_list(items: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn deserialize_network_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NetworkInput {
+        One(String),
+        Many(Vec<String>),
+    }
+    let opt = Option::<NetworkInput>::deserialize(deserializer)?;
+    Ok(match opt {
+        None => Vec::new(),
+        Some(NetworkInput::One(s)) => normalize_network_list(&[s]),
+        Some(NetworkInput::Many(v)) => normalize_network_list(&v),
+    })
+}
+
+fn serialize_network_vec<S>(networks: &[String], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if networks.len() == 1 {
+        serializer.serialize_str(&networks[0])
+    } else {
+        networks.serialize(serializer)
+    }
+}
+
 fn is_empty_object(v: &Value) -> bool {
     match v {
         Value::Null => true,
@@ -72,6 +116,27 @@ pub struct WorkflowScheduleSpec {
     pub input: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<Vec<ScheduleRuleSpec>>,
+    #[serde(
+        default,
+        alias = "networks",
+        deserialize_with = "deserialize_network_vec",
+        serialize_with = "serialize_network_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub network: Vec<String>,
+}
+
+impl Default for WorkflowScheduleSpec {
+    fn default() -> Self {
+        Self {
+            cron: None,
+            every: None,
+            enabled: true,
+            input: default_input(),
+            rules: None,
+            network: Vec::new(),
+        }
+    }
 }
 
 fn default_enabled() -> bool {
@@ -117,6 +182,8 @@ pub struct NormalizedSchedule {
     pub input: Value,
     #[serde(default)]
     pub rules: Vec<NormalizedScheduleRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,9 +344,18 @@ pub fn parse_schedule(input: &WorkflowScheduleInput) -> Result<NormalizedSchedul
                 kind,
                 input: default_input(),
                 rules: vec![rule],
+                network: Vec::new(),
             })
         }
         WorkflowScheduleInput::Detailed(spec) => {
+            let network = normalize_network_list(&spec.network);
+            for net_name in &network {
+                if !crate::config::networks::is_valid_network_name(net_name) {
+                    return Err(format!(
+                        "invalid schedule network `{net_name}` (use 1-64 chars of `[a-z0-9_-]`, starting with a letter or digit)"
+                    ));
+                }
+            }
             let cron = spec
                 .cron
                 .as_deref()
@@ -320,6 +396,7 @@ pub fn parse_schedule(input: &WorkflowScheduleInput) -> Result<NormalizedSchedul
                     kind: primary_kind,
                     input: base_input,
                     rules,
+                    network,
                 });
             }
 
@@ -338,6 +415,7 @@ pub fn parse_schedule(input: &WorkflowScheduleInput) -> Result<NormalizedSchedul
                 kind,
                 input: base_input,
                 rules: vec![single_rule],
+                network,
             })
         }
     }

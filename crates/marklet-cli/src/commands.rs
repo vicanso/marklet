@@ -12,6 +12,7 @@ use marklet_core::config::connections::{
 use marklet_core::config::models::{
     load_default_model_for_workspace, load_models_for_workspace, validate_default_model_is_chat,
 };
+use marklet_core::config::networks::{load_networks_file, GLOBAL_NETWORKS_REL_PATH};
 use marklet_core::config::schedules::{check_deprecated_scheduled_jobs, migrate_scheduled_jobs};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::tools::{
@@ -112,7 +113,7 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
     let resolver = SecretResolver::new(marklet_home.clone(), Some(&ws_dir));
     let redactor = SecretRedactor::new();
     let registry = ToolRegistry::new(ws_dir.clone());
-    registry.attach_marklet_home(marklet_home).await;
+    registry.attach_marklet_home(marklet_home.clone()).await;
     registry
         .reload(&ws_dir, &tools_file, &resolver, &redactor)
         .await;
@@ -133,6 +134,14 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
     }
 
     let mut total_errors = 0usize;
+    let configured_networks: HashSet<String> = match load_networks_file(&marklet_home) {
+        Ok((file, _)) => file.networks.keys().cloned().collect(),
+        Err(err) => {
+            total_errors += 1;
+            println!("ERR {GLOBAL_NETWORKS_REL_PATH} [INVALID_NETWORKS_CONFIG] {err}");
+            HashSet::new()
+        }
+    };
     match load_workspace_config_file(&ws_dir) {
         Err(err) => {
             total_errors += 1;
@@ -300,6 +309,7 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
                         workspace_dir: Some(&ws_dir),
                         connections: Some(&connections_file.connections),
                         actors: Some(&actors_file),
+                        configured_networks: Some(&configured_networks),
                     },
                 );
                 if diags.is_empty() {

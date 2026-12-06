@@ -604,6 +604,8 @@ impl DaemonState {
         let workspaces = self.store.list_workspaces().await?;
         let last_fire_map = self.scheduler_last_fire.read().await.clone();
         let last_skip_map = self.scheduler_last_skip.read().await.clone();
+        let networks_file = self.load_networks_yaml_best_effort();
+        let interfaces = marklet_core::config::networks::list_active_local_interfaces();
         let now_local = Local::now();
         let mut items = Vec::new();
 
@@ -671,6 +673,13 @@ impl DaemonState {
                             _ => None,
                         };
                         let last_skip_reason = last_skip_map.get(&key).cloned();
+                        let (network_status, matched_network, unconfigured_networks) = self
+                            .evaluate_schedule_network_gate(
+                                &networks_file,
+                                &sched.network,
+                                &interfaces,
+                            )
+                            .await;
 
                         items.push(ScheduleStatusItem {
                             kind: ScheduleItemKind::Workflow,
@@ -695,6 +704,10 @@ impl DaemonState {
                             token_budget_status,
                             default_input,
                             last_skip_reason,
+                            network: sched.network.clone(),
+                            network_status,
+                            matched_network,
+                            unconfigured_networks,
                         });
                     }
                 }

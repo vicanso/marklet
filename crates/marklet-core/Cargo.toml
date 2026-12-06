@@ -21,6 +21,7 @@ globset.workspace = true
 hmac.workspace = true
 htmd.workspace = true
 hyper-rustls.workspace = true
+ipnet.workspace = true
 jiff.workspace = true
 jsonschema.workspace = true
 md-5.workspace = true
@@ -44,7 +45,14 @@ tokio-util.workspace = true
 tracing.workspace = true
 turso.workspace = true
 turso_sdk_kit.workspace = true
+url.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true

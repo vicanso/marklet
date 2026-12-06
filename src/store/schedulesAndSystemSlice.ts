@@ -16,6 +16,9 @@ import type {
   ManagedServiceConfig,
   ManagedServicesOverview,
   ManagedServiceStatus,
+  NetworkProfileEntry,
+  NetworksOverview,
+  NetworkProfileTestResult,
   SchedulePreviewResult,
   ScheduleStatusItem,
   SecretInfo,
@@ -336,4 +339,96 @@ export async function toggleWorkflowSchedule(
       : L(`Paused schedule for ${workflowName}`, `已暂停定时工作流 ${workflowName}`),
     tone: enabled ? "success" : "info",
   });
+}
+
+function applyNetworksOverview(overview: NetworksOverview) {
+  storeSignals.networksOverview.set(overview);
+  storeSignals.networksYamlDraft.set(overview.raw_yaml ?? "");
+}
+
+export async function refreshNetworks(): Promise<NetworksOverview | null> {
+  try {
+    const overview = await apiJson<NetworksOverview>("GET", "/api/v1/networks");
+    applyNetworksOverview(overview);
+    return overview;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveNetworksYaml(rawYaml: string): Promise<NetworksOverview> {
+  const overview = await apiJson<NetworksOverview>("PUT", "/api/v1/networks", {
+    raw_yaml: rawYaml,
+  });
+  applyNetworksOverview(overview);
+  void Promise.allSettled([refreshSchedules(), refreshWorkflows()]);
+  pushToast({
+    title: L("Saved config/networks.yaml", "已保存全局网络配置 networks.yaml"),
+    tone: "success",
+  });
+  return overview;
+}
+
+export async function upsertNetworkProfile(opts: {
+  previousName?: string | null;
+  name: string;
+  label?: string | null;
+  cidrs: string[];
+  probes: string[];
+  exclude_vpn: boolean;
+}): Promise<NetworksOverview> {
+  const overview = await apiJson<NetworksOverview>("PUT", "/api/v1/networks/item", {
+    previous_name: opts.previousName || undefined,
+    name: opts.name,
+    label: opts.label?.trim() || undefined,
+    cidrs: opts.cidrs,
+    probes: opts.probes,
+    exclude_vpn: opts.exclude_vpn,
+  });
+  applyNetworksOverview(overview);
+  void Promise.allSettled([refreshSchedules(), refreshWorkflows()]);
+  pushToast({
+    title: opts.previousName
+      ? L(`Updated network "${opts.name}"`, `已更新网络档案“${opts.name}”`)
+      : L(`Added network "${opts.name}"`, `已添加网络档案“${opts.name}”`),
+    tone: "success",
+  });
+  return overview;
+}
+
+export async function deleteNetworkProfile(name: string): Promise<NetworksOverview> {
+  const overview = await apiJson<NetworksOverview>(
+    "DELETE",
+    `/api/v1/networks/item/${encodeURIComponent(name)}`,
+  );
+  applyNetworksOverview(overview);
+  void Promise.allSettled([refreshSchedules(), refreshWorkflows()]);
+  pushToast({
+    title: L(`Deleted network "${name}"`, `已删除网络档案“${name}”`),
+    tone: "info",
+  });
+  return overview;
+}
+
+export async function testNetworkProfile(opts: {
+  name?: string | null;
+  profile?: NetworkProfileEntry | null;
+}): Promise<NetworkProfileTestResult> {
+  const result = await apiJson<NetworkProfileTestResult>("POST", "/api/v1/networks/test", {
+    name: opts.name || undefined,
+    profile: opts.profile || undefined,
+  });
+  if (opts.name && !opts.profile) {
+    storeSignals.networksOverview.update((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        networks: prev.networks.map((item) =>
+          item.name === opts.name ? { ...item, status: result } : item,
+        ),
+      };
+    });
+    void refreshSchedules();
+  }
+  return result;
 }

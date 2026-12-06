@@ -2208,6 +2208,7 @@ Tiered body untouched.
                 input: None,
             },
         ]),
+        ..Default::default()
     }))
     .unwrap();
     let local_dt = |hh: u32, mm: u32, ss: u32| {
@@ -6025,3 +6026,275 @@ export default function OpsPanel(ctx: PanelCtx) {
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn networks_crud_live_test_and_schedule_gating() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cfg = DaemonConfig::default();
+    cfg.marklet_home = home.path().to_path_buf();
+    let state = DaemonState::initialize(cfg).await.unwrap();
+
+    // 1. Write two scheduled workflows gated by `office` (`every 10s` and `cron * * * * *`)
+    let interval_md = r#"---
+name: office_interval
+model: mock-smart
+schedule:
+  every: "10s"
+  enabled: true
+  network: office
+---
+Interval office check.
+"#;
+    let cron_md = r#"---
+name: office_cron
+model: mock-smart
+schedule:
+  cron: "* * * * *"
+  enabled: true
+  network: office
+---
+Cron office check.
+"#;
+    for (wf_name, md) in [("office_interval", interval_md), ("office_cron", cron_md)] {
+        let (st, raw) = state
+            .in_process_request(
+                "PUT",
+                &format!("/api/v1/workspaces/starter/workflows/{wf_name}"),
+                Some(serde_json::json!({ "content": md }).to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{raw}");
+    }
+
+    // 2. While `office` is unconfigured, `list_schedules` reports `unconfigured` and workflow detail emits Warning
+    let detail = state
+        .get_workflow_detail("starter", "office_interval")
+        .await
+        .unwrap();
+    assert!(
+        detail
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "UNKNOWN_SCHEDULE_NETWORK"),
+        "expected UNKNOWN_SCHEDULE_NETWORK warning: {:?}",
+        detail.diagnostics
+    );
+
+    let (st_sched0, raw_sched0) = state
+        .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
+        .await
+        .unwrap();
+    assert_eq!(st_sched0, 200, "{raw_sched0}");
+    let v_sched0: Value = serde_json::from_str(&raw_sched0).unwrap();
+    let s0 = v_sched0["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["workflow_name"] == "office_interval")
+        .unwrap();
+    assert_eq!(s0["network_status"], "unconfigured", "{s0}");
+    assert_eq!(s0["unconfigured_networks"], json!(["office"]), "{s0}");
+
+    // 3. Configure `office` with an unreachable closed port -> `waiting`, and test scheduler skips without updating interval fire
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let (st_up1, raw_up1) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/networks/item",
+            Some(
+                json!({
+                    "name": "office",
+                    "label": "Office LAN",
+                    "cidrs": [],
+                    "probes": [format!("tcp://127.0.0.1:{closed_port}")],
+                    "exclude_vpn": false
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_up1, 200, "{raw_up1}");
+    let up1_v: Value = serde_json::from_str(&raw_up1).unwrap();
+    let office_item = up1_v["networks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "office")
+        .unwrap();
+    assert_eq!(office_item["status"]["matched"], false, "{office_item}");
+    assert!(
+        office_item["referenced_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("office_interval")),
+        "{office_item}"
+    );
+
+    let (st_sched1, raw_sched1) = state
+        .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
+        .await
+        .unwrap();
+    assert_eq!(st_sched1, 200, "{raw_sched1}");
+    let v_sched1: Value = serde_json::from_str(&raw_sched1).unwrap();
+    let s1 = v_sched1["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["workflow_name"] == "office_interval")
+        .unwrap();
+    assert_eq!(s1["network_status"], "waiting", "{s1}");
+
+    // Scheduler tick while waiting: seed interval 30s overdue; neither interval nor cron should launch
+    let mut last_interval = std::collections::HashMap::new();
+    let overdue_ts = std::time::Instant::now() - std::time::Duration::from_secs(30);
+    last_interval.insert(
+        ("starter".to_string(), "wf:office_interval".to_string()),
+        overdue_ts,
+    );
+    let mut last_cron = std::collections::HashMap::new();
+    state.run_scheduler_tick(&mut last_interval, &mut last_cron).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    assert!(
+        state
+            .store
+            .latest_run_for_workflow("starter", "office_interval")
+            .await
+            .unwrap()
+            .is_none(),
+        "overdue interval run must wait until office network matches"
+    );
+    assert!(
+        state
+            .store
+            .latest_run_for_workflow("starter", "office_cron")
+            .await
+            .unwrap()
+            .is_none(),
+        "cron run must skip when office network does not match"
+    );
+    // Cron minute was marked as skipped; interval timestamp was left overdue for immediate catch-up
+    assert_eq!(
+        last_interval
+            .get(&("starter".to_string(), "wf:office_interval".to_string()))
+            .copied(),
+        Some(overdue_ts)
+    );
+    assert!(
+        last_cron.contains_key(&("starter".to_string(), "wf:office_cron".to_string())),
+        "cron minute should be recorded when skipped"
+    );
+
+    // 4. Bring up a real local TCP listener & update `office` -> `matched`
+    let open_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let open_port = open_listener.local_addr().unwrap().port();
+    let accept_handle = std::thread::spawn(move || {
+        for _ in 0..8 {
+            if let Ok((_sock, _)) = open_listener.accept() {}
+        }
+    });
+
+    let (st_up2, raw_up2) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/networks/item",
+            Some(
+                json!({
+                    "previous_name": "office",
+                    "name": "office",
+                    "label": "Office LAN",
+                    "cidrs": [],
+                    "probes": [format!("tcp://127.0.0.1:{open_port}")],
+                    "exclude_vpn": false
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_up2, 200, "{raw_up2}");
+
+    let (st_test, raw_test) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/networks/test",
+            Some(json!({ "name": "office" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_test, 200, "{raw_test}");
+    let test_v: Value = serde_json::from_str(&raw_test).unwrap();
+    assert_eq!(test_v["matched"], true, "{test_v}");
+
+    let (st_sched2, raw_sched2) = state
+        .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
+        .await
+        .unwrap();
+    assert_eq!(st_sched2, 200, "{raw_sched2}");
+    let v_sched2: Value = serde_json::from_str(&raw_sched2).unwrap();
+    let s2 = v_sched2["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["workflow_name"] == "office_interval")
+        .unwrap();
+    assert_eq!(s2["network_status"], "matched", "{s2}");
+    assert_eq!(s2["matched_network"], "office", "{s2}");
+
+    // Scheduler tick after network recovery: overdue `every` catches up immediately; missed `cron` minute does not
+    state.run_scheduler_tick(&mut last_interval, &mut last_cron).await;
+    let mut caught_up = false;
+    for _ in 0..20 {
+        if state
+            .store
+            .latest_run_for_workflow("starter", "office_interval")
+            .await
+            .unwrap()
+            .is_some()
+        {
+            caught_up = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(caught_up, "overdue interval schedule should catch up immediately upon network recovery");
+    assert!(
+        state
+            .store
+            .latest_run_for_workflow("starter", "office_cron")
+            .await
+            .unwrap()
+            .is_none(),
+        "skipped cron minute should not retroactively run in the same minute"
+    );
+
+    // 5. Toggling schedule enabled preserves `network: office`
+    let toggled_off = state
+        .toggle_workflow_schedule("starter", "office_interval", false)
+        .await
+        .unwrap();
+    assert_eq!(toggled_off.parsed.as_ref().unwrap().schedule.as_ref().unwrap().enabled, false);
+    assert_eq!(
+        toggled_off.parsed.as_ref().unwrap().schedule.as_ref().unwrap().network,
+        vec!["office".to_string()]
+    );
+
+    // 6. Delete network profile cleanup
+    let (st_del, raw_del) = state
+        .in_process_request("DELETE", "/api/v1/networks/item/office", None)
+        .await
+        .unwrap();
+    assert_eq!(st_del, 200, "{raw_del}");
+    let del_v: Value = serde_json::from_str(&raw_del).unwrap();
+    assert!(del_v["networks"].as_array().unwrap().is_empty(), "{del_v}");
+
+    drop(accept_handle);
+    state.shutdown().await;
+}
+

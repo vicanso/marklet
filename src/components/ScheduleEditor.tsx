@@ -4,12 +4,14 @@ import { schedulePresetLabel } from "../lib/workflowI18n";
 import {
   isIntervalExpression,
   isMultiRuleSchedule,
+  normalizeScheduleNetworkList,
   type ScheduleApiSpec,
   scheduleApiToModel,
   scheduleModelToApiSpec,
   type ScheduleRuleModel,
   type WorkflowScheduleModel,
 } from "../lib/workflowSerializer";
+import { getNetworksOverview, selectSection, setSettingsTab } from "../store/appStore";
 import type { SchedulePreviewResult } from "../store/types";
 import {
   Button,
@@ -231,6 +233,7 @@ export function ScheduleEditor(props: ScheduleEditorProps) {
         mode: first?.mode ?? cur.mode,
         expression: first?.expression || cur.expression || "every 5m",
         input: cur.input,
+        network: cur.network,
         rules: undefined,
       });
     }
@@ -493,6 +496,93 @@ export function ScheduleEditor(props: ScheduleEditorProps) {
           />
         </Field>
       </If>
+
+      {/* Execution Network Gate (optional, configured globally in Settings -> Networks) */}
+      <Field
+        label={L("Execution network (optional)", "执行网络限制（可选）")}
+        description={L(
+          "Only trigger when matched by a global network profile (Settings → Networks). Manual runs are unaffected.",
+          "仅当本机命中指定全局网络档案（设置 → 网络）时自动执行；手动或调试运行不受限制。",
+        )}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+          <ToggleChipGroup>
+            <ToggleChip
+              showCheck
+              tone="neutral"
+              testID="sched-network-any"
+              label={L("Any network", "不限网络")}
+              pressed={(normalizeScheduleNetworkList(props.value.network) ?? []).length === 0}
+              onChange={() => props.onChange({ ...props.value, network: undefined })}
+            />
+            <Each
+              of={(() => {
+                const configured = getNetworksOverview()?.networks ?? [];
+                const configuredNames = new Set(configured.map((n) => n.name));
+                const selected = normalizeScheduleNetworkList(props.value.network) ?? [];
+                const extras = selected
+                  .filter((name) => !configuredNames.has(name))
+                  .map((name) => ({
+                    name,
+                    label: null as string | null,
+                    configured: false,
+                  }));
+                return [
+                  ...configured.map((n) => ({
+                    name: n.name,
+                    label: n.label ?? null,
+                    configured: true,
+                  })),
+                  ...extras,
+                ];
+              })()}
+              key={(opt) => opt.name}
+            >
+              {(opt) => {
+                const isSelected = () =>
+                  (normalizeScheduleNetworkList(props.value.network) ?? []).includes(opt().name);
+                const chipLabel = () =>
+                  opt().configured
+                    ? opt().label
+                      ? `${opt().name} · ${opt().label!}`
+                      : opt().name
+                    : `${opt().name} (${L("unconfigured", "未配置")})`;
+                return (
+                  <ToggleChip
+                    showCheck
+                    tone="neutral"
+                    testID={`sched-network-chip-${opt().name}`}
+                    label={chipLabel()}
+                    pressed={isSelected()}
+                    onChange={() => {
+                      const cur = normalizeScheduleNetworkList(props.value.network) ?? [];
+                      const exists = cur.includes(opt().name);
+                      const next = exists
+                        ? cur.filter((n) => n !== opt().name)
+                        : [...cur, opt().name];
+                      props.onChange({
+                        ...props.value,
+                        network: next.length > 0 ? next : undefined,
+                      });
+                    }}
+                  />
+                );
+              }}
+            </Each>
+          </ToggleChipGroup>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="settings"
+            label={L("Manage networks…", "管理网络…")}
+            testID="sched-manage-networks-btn"
+            onPress={() => {
+              selectSection("settings");
+              setSettingsTab("networks");
+            }}
+          />
+        </View>
+      </Field>
 
       <SchedulePreviewPanel
         visible={Boolean(props.previewFetcher) && (Boolean(previewResult()) || previewLoading())}

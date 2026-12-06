@@ -270,6 +270,7 @@ export type ScheduleInputSpec =
       every?: string;
       cron?: string;
       input?: Record<string, unknown>;
+      network?: string | string[];
       rules?: Array<{
         days?: string[];
         window?: string;
@@ -284,6 +285,7 @@ export interface WorkflowSchedule {
   enabled: boolean;
   input?: Record<string, unknown>;
   rules?: ScheduleRule[];
+  network?: string[];
 }
 
 export interface WorkflowTokenBudget {
@@ -350,6 +352,7 @@ export interface StepDefinition {
 export interface ScheduleSummary {
   expression: string;
   enabled: boolean;
+  network?: string[];
 }
 
 export interface TriggerConfig {
@@ -929,6 +932,56 @@ export interface ManagedServicesOverview {
   raw_yaml: string;
 }
 
+export type ScheduleNetworkStatus = "matched" | "waiting" | "unconfigured";
+
+export interface LocalNetInterface {
+  name: string;
+  ip: string;
+  is_vpn: boolean;
+}
+
+export interface ProbeCheckDetail {
+  target: string;
+  ok: boolean;
+  status_code?: number | null;
+  latency_ms: number;
+  detail: string;
+}
+
+export interface NetworkProfileTestResult {
+  matched: boolean;
+  reason: string;
+  matched_cidr?: string | null;
+  matched_interface?: string | null;
+  matched_ip?: string | null;
+  probe_results: ProbeCheckDetail[];
+  duration_ms: number;
+}
+
+export interface NetworkProfileEntry {
+  label?: string | null;
+  cidrs: string[];
+  probes: string[];
+  exclude_vpn: boolean;
+}
+
+export interface NetworkProfileOverviewItem {
+  name: string;
+  label?: string | null;
+  cidrs: string[];
+  probes: string[];
+  exclude_vpn: boolean;
+  referenced_by: string[];
+  status: NetworkProfileTestResult;
+}
+
+export interface NetworksOverview {
+  path: string;
+  raw_yaml: string;
+  interfaces: LocalNetInterface[];
+  networks: NetworkProfileOverviewItem[];
+}
+
 export interface ScheduleStatusItem {
   kind?: "workflow";
   item_id?: string;
@@ -952,6 +1005,10 @@ export interface ScheduleStatusItem {
   default_input?: Record<string, unknown> | null;
   last_skip_reason?: string | null;
   token_budget_status?: TokenBudgetStatus | null;
+  network?: string[];
+  network_status?: ScheduleNetworkStatus | null;
+  matched_network?: string | null;
+  unconfigured_networks?: string[];
 }
 
 export interface SecretInfo {

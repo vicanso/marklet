@@ -426,10 +426,13 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                       trigs().filter((t) => (t.type ?? "").toLowerCase() === "file_watch");
                     const activeWebhook = () => webhookTrigs().some((t) => t.enabled !== false);
                     const activeFileWatch = () => fileWatchTrigs().some((t) => t.enabled !== false);
-                    const scheduleLabel = () =>
-                      wf().schedule!.enabled
-                        ? L(`Schedule · ${wf().schedule!.expression}`, `定时 · ${wf().schedule!.expression}`)
-                        : L(`Paused · ${wf().schedule!.expression}`, `已暂停 · ${wf().schedule!.expression}`);
+                    const scheduleLabel = () => {
+                      const nets = (wf().schedule!.network ?? []).map((n) => n.trim()).filter(Boolean);
+                      const netSuffix = nets.length > 0 ? ` · @${nets.join(",")}` : "";
+                      return wf().schedule!.enabled
+                        ? `${L(`Schedule · ${wf().schedule!.expression}`, `定时 · ${wf().schedule!.expression}`)}${netSuffix}`
+                        : `${L(`Paused · ${wf().schedule!.expression}`, `已暂停 · ${wf().schedule!.expression}`)}${netSuffix}`;
+                    };
 
                     return (
                       <View

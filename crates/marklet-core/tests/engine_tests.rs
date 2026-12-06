@@ -3663,6 +3663,7 @@ fn ordered_multi_rule_schedule_validation_priority_preview_and_yaml_roundtrip() 
         enabled: true,
         input: json!({}),
         rules: Some(vec![]),
+        ..Default::default()
     }))
     .is_err());
     assert!(parse_schedule(&WorkflowScheduleInput::Detailed(WorkflowScheduleSpec {
@@ -3674,6 +3675,7 @@ fn ordered_multi_rule_schedule_validation_priority_preview_and_yaml_roundtrip() 
             every: Some("10s".to_string()),
             ..Default::default()
         }]),
+        ..Default::default()
     }))
     .is_err());
     assert!(parse_schedule(&WorkflowScheduleInput::Detailed(WorkflowScheduleSpec {
@@ -3686,6 +3688,7 @@ fn ordered_multi_rule_schedule_validation_priority_preview_and_yaml_roundtrip() 
             every: Some("1m".to_string()),
             ..Default::default()
         }]),
+        ..Default::default()
     }))
     .is_err());
     assert!(parse_schedule(&WorkflowScheduleInput::Detailed(WorkflowScheduleSpec {
@@ -3698,6 +3701,7 @@ fn ordered_multi_rule_schedule_validation_priority_preview_and_yaml_roundtrip() 
             every: Some("1m".to_string()),
             ..Default::default()
         }]),
+        ..Default::default()
     }))
     .is_err());
 
@@ -3731,6 +3735,7 @@ fn ordered_multi_rule_schedule_validation_priority_preview_and_yaml_roundtrip() 
                 input: Some(json!({ "weekend": true })),
             },
         ]),
+        ..Default::default()
     }))
     .expect("valid multi-rule schedule");
     assert_eq!(sched.rules.len(), 3);
@@ -3791,6 +3796,7 @@ fn ordered_multi_rule_schedule_validation_priority_preview_and_yaml_roundtrip() 
                 input: None,
             },
         ]),
+        ..Default::default()
     }))
     .unwrap();
 
@@ -12847,3 +12853,94 @@ eval_ok
     assert_eq!(stats_after_dbg.total_runs, 5);
     assert_eq!(stats_after_dbg.tokens.total_tokens, 50);
 }
+
+#[test]
+fn schedule_network_parsing_and_warning_diagnostics() {
+    use marklet_core::config::workflow::{
+        parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity,
+        WorkflowValidationOptions,
+    };
+
+    let md_single = r#"---
+name: office_sync
+schedule:
+  every: "5m"
+  network: office
+model: mock-smart
+---
+Sync on office network.
+"#;
+    let wf_single = parse_workflow_markdown(md_single).expect("parse single network");
+    assert_eq!(
+        wf_single.schedule.as_ref().unwrap().network,
+        vec!["office".to_string()]
+    );
+
+    let md_multi = r#"---
+name: multi_net
+schedule:
+  cron: "0 9 * * 1-5"
+  network:
+    - office
+    - lab
+    - office
+model: mock-smart
+---
+Sync on multiple networks.
+"#;
+    let wf_multi = parse_workflow_markdown(md_multi).expect("parse multi network");
+    assert_eq!(
+        wf_multi.schedule.as_ref().unwrap().network,
+        vec!["office".to_string(), "lab".to_string()]
+    );
+
+    let md_bad = r#"---
+name: bad_net
+schedule:
+  every: "5m"
+  network: "Invalid Space"
+model: mock-smart
+---
+Bad net.
+"#;
+    let wf_bad = parse_workflow_markdown(md_bad).expect("parses with schedule_error");
+    assert!(wf_bad.schedule_error.is_some());
+
+    // Configured networks: empty -> UNKNOWN_SCHEDULE_NETWORK Warning (not Error)
+    let empty_nets = HashSet::new();
+    let models = HashSet::from(["mock-smart".to_string()]);
+    let diags = validate_workflow_with_options(
+        &wf_single,
+        &WorkflowValidationOptions {
+            registered_models: Some(&models),
+            configured_networks: Some(&empty_nets),
+            ..Default::default()
+        },
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "UNKNOWN_SCHEDULE_NETWORK" && d.severity == DiagnosticSeverity::Warning),
+        "expected warning when office network is not configured: {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d.severity == DiagnosticSeverity::Error),
+        "missing network should not emit Error: {diags:?}"
+    );
+
+    // When `office` is configured -> no warning
+    let configured_nets = HashSet::from(["office".to_string()]);
+    let clean_diags = validate_workflow_with_options(
+        &wf_single,
+        &WorkflowValidationOptions {
+            registered_models: Some(&models),
+            configured_networks: Some(&configured_nets),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !clean_diags.iter().any(|d| d.code == "UNKNOWN_SCHEDULE_NETWORK"),
+        "unexpected warning when office is configured: {clean_diags:?}"
+    );
+}
+

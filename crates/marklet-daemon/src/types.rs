@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use marklet_core::config::actors::Actor;
 use marklet_core::config::models::{ModelConfig, ModelProviderKind, PricingCurrency};
+use marklet_core::config::networks::{LocalNetInterface, NetworkProfileTestResult};
 use marklet_core::config::schedule::{NormalizedScheduleRule, ScheduleFirePreview};
 use marklet_core::config::schedules::ManagedServiceConfig;
 use marklet_core::config::tools::{McpServerConfig, ToolConfig};
@@ -72,6 +73,8 @@ pub struct DaemonDiscovery {
 pub struct ScheduleSummary {
     pub expression: String,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network: Vec<String>,
 }
 
 /// Directory listing entry for a workspace workflow.
@@ -189,6 +192,43 @@ pub struct ManagedServicesOverview {
     pub raw_yaml: String,
 }
 
+/// Live network-gate state for a scheduled workflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleNetworkStatus {
+    Matched,
+    Waiting,
+    Unconfigured,
+}
+
+/// Configured global network profile with workflow references and current evaluation state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkProfileOverviewItem {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub cidrs: Vec<String>,
+    #[serde(default)]
+    pub probes: Vec<String>,
+    #[serde(default)]
+    pub exclude_vpn: bool,
+    #[serde(default)]
+    pub referenced_by: Vec<String>,
+    pub status: NetworkProfileTestResult,
+}
+
+/// Machine-local network profile overview backed by `<marklet_home>/config/networks.yaml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworksOverview {
+    pub path: String,
+    pub raw_yaml: String,
+    #[serde(default)]
+    pub interfaces: Vec<LocalNetInterface>,
+    #[serde(default)]
+    pub networks: Vec<NetworkProfileOverviewItem>,
+}
+
 /// Live schedule status, active rule preview, and budget state for a scheduled workflow.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleStatusItem {
@@ -223,6 +263,14 @@ pub struct ScheduleStatusItem {
     pub default_input: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_skip_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_status: Option<ScheduleNetworkStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_network: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconfigured_networks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

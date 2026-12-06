@@ -1148,3 +1148,72 @@ export default function BadPanel() {
         "{bad_stdout}"
     );
 }
+
+#[test]
+fn cli_check_warns_on_unconfigured_schedule_network_and_passes_when_configured() {
+    let bin = env!("CARGO_BIN_EXE_marklet");
+    let home = TempDirGuard::new("marklet_cli_net_home");
+    let ws = TempDirGuard::new("marklet_cli_net_ws");
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::create_dir_all(ws.path().join("workflows")).unwrap();
+    std::fs::write(ws.path().join("config/tools.yaml"), "tools: []\n").unwrap();
+    std::fs::write(
+        ws.path().join("config/models.yaml"),
+        "default: mock-smart\nmodels:\n  mock-smart:\n    provider: mock\n    model_id: mock-smart\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("workflows/office_sync.md"),
+        r#"---
+name: office_sync
+model: mock-smart
+schedule:
+  every: "5m"
+  network: office
+---
+Sync on office network.
+"#,
+    )
+    .unwrap();
+
+    // Without global networks.yaml: exit 0 (CI-safe), prints Warning UNKNOWN_SCHEDULE_NETWORK
+    let warn_out = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        warn_out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&warn_out.stdout),
+        String::from_utf8_lossy(&warn_out.stderr)
+    );
+    let warn_stdout = String::from_utf8_lossy(&warn_out.stdout);
+    assert!(
+        warn_stdout.contains("WRN office_sync.md:") && warn_stdout.contains("UNKNOWN_SCHEDULE_NETWORK"),
+        "{warn_stdout}"
+    );
+
+    // Define `office` in global <marklet_home>/config/networks.yaml -> OK with no warning
+    std::fs::create_dir_all(home.path().join("config")).unwrap();
+    std::fs::write(
+        home.path().join("config/networks.yaml"),
+        "networks:\n  office:\n    cidrs:\n      - \"10.20.0.0/16\"\n",
+    )
+    .unwrap();
+    let ok_out = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(ok_stdout.contains("OK  office_sync.md"), "{ok_stdout}");
+}

@@ -83,6 +83,8 @@ import {
   type EditableWorkflowDoc,
   isChatModel,
   parsedToEditableDoc,
+  scheduleApiToModel,
+  scheduleModelToApiSpec,
   serializeWorkflowMarkdown,
 } from "./src/lib/workflowSerializer";
 import {
@@ -6422,6 +6424,120 @@ test("delays tray running state by 1s and suppresses sub-1s runs across visible/
     storeSignals.windowVisible.set(prevVisible);
   }
 });
+
+test("serializes and hydrates schedule.network while keeping unrestricted schedules compact", () => {
+  const plainModel = scheduleApiToModel({ every: "5m", enabled: true });
+  expect(plainModel.network).toBeUndefined();
+  expect(scheduleModelToApiSpec(plainModel)).toBe("5m");
+  expect(scheduleModelToApiSpec(scheduleApiToModel("every 5m"))).toBe("every 5m");
+
+  const gatedModel = scheduleApiToModel({
+    every: "10m",
+    enabled: true,
+    network: "office",
+  });
+  expect(gatedModel.network).toEqual(["office"]);
+  expect(scheduleModelToApiSpec(gatedModel)).toEqual({
+    every: "10m",
+    enabled: true,
+    network: "office",
+  });
+
+  const multiNetModel = scheduleApiToModel({
+    cron: "0 9 * * 1-5",
+    enabled: true,
+    network: ["office", "lab"],
+  });
+  expect(multiNetModel.network).toEqual(["office", "lab"]);
+  expect(scheduleModelToApiSpec(multiNetModel)).toEqual({
+    cron: "0 9 * * 1-5",
+    enabled: true,
+    network: ["office", "lab"],
+  });
+
+  const doc: EditableWorkflowDoc = {
+    name: "office_daily",
+    title: "Office Daily",
+    description: "Runs only at office",
+    model: "mock-smart",
+    is_single_prompt: true,
+    max_tool_steps: 4,
+    max_workflow_steps: 10,
+    schedule: gatedModel,
+    token_budget: null,
+    triggers: [],
+    allowed_actors: [],
+    conversation: null,
+    input_schema: null,
+    output_schema: null,
+    steps: [
+      {
+        id: "main",
+        type: "llm",
+        terminal: true,
+      },
+    ],
+    prompts: { main: "Summarize today." },
+  };
+  const md = serializeWorkflowMarkdown(doc);
+  expect(md).toContain("schedule:");
+  expect(md).toContain("network: office");
+});
+
+test(
+  "configures global network profile in Settings and selects it on a Workflow Schedule",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-settings", { timeout: 15_000 });
+    await app.press("id:nav-settings");
+    await app.waitFor("id:settings-tab-networks", { timeout: 10_000 });
+    await app.press("id:settings-tab-networks");
+    await app.waitFor("id:add-network-btn", { timeout: 10_000 });
+
+    // Create global network profile `office` via modal + live draft test
+    await app.press("id:add-network-btn");
+    await app.waitFor("id:network-editor-dialog", { timeout: 10_000 });
+    await app.type("id:network-editor-name", "office");
+    await app.type("id:network-editor-label", "Office LAN");
+    await app.type("id:network-editor-cidrs", "10.20.0.0/16");
+
+    await app.press("id:network-editor-test-btn");
+    await app.waitFor("id:network-editor-test-result", { timeout: 10_000 });
+
+    await app.press("id:network-editor-save-btn");
+    await app.waitUntil(() => !app.shows("id:network-editor-dialog"), { timeout: 10_000 });
+    await app.waitFor("id:network-item-office", { timeout: 10_000 });
+
+    // Open a workflow and verify `office` appears directly inside ScheduleEditor across workspace
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+    await app.press("id:workflow-item-after_sale_qa");
+    await app.waitFor("id:wf-node-start", { timeout: 10_000 });
+    await app.press("id:wf-node-start");
+    await app.waitFor("id:wf-schedule-toggle", { timeout: 10_000 });
+    await app.press("id:wf-schedule-toggle");
+    await app.waitFor("id:sched-network-chip-office", { timeout: 10_000 });
+    await app.press("id:sched-network-chip-office");
+
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("@office")),
+      { timeout: 10_000 },
+    );
+
+    // Clean up test mutations so workspace remains clean for subsequent tests
+    await app.press("id:wf-schedule-clear-btn");
+    await app.press("id:nav-settings");
+    await app.waitFor("id:settings-tab-networks", { timeout: 10_000 });
+    await app.press("id:settings-tab-networks");
+    await app.waitFor("id:delete-network-office", { timeout: 10_000 });
+  },
+  60_000,
+);
 
 
 

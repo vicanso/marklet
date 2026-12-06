@@ -1,6 +1,7 @@
 mod connections;
 mod conversations;
 mod evals_and_feedback;
+mod networks;
 mod panels;
 mod registry_and_secrets;
 mod runs_and_schedules;
@@ -28,6 +29,10 @@ use evals_and_feedback::{
     add_eval_case_route, dismiss_knowledge_gap_route, get_eval_results_route,
     list_knowledge_gaps_route, list_workspace_evals_route, list_workspace_feedback_route,
     run_workspace_eval_route, submit_feedback_route,
+};
+use networks::{
+    delete_network_profile_route, get_networks_route, save_networks_yaml_route,
+    test_network_profile_route, upsert_network_profile_route,
 };
 use panels::{
     create_panel_route, delete_panel_route, dispatch_panel_event_route, dispose_panels_route,
@@ -253,6 +258,16 @@ pub fn router(state: Arc<DaemonState>) -> Router {
             "/api/v1/preferences",
             get(get_preferences_route).put(save_preferences_route),
         )
+        .route(
+            "/api/v1/networks",
+            get(get_networks_route).put(save_networks_yaml_route),
+        )
+        .route("/api/v1/networks/item", put(upsert_network_profile_route))
+        .route(
+            "/api/v1/networks/item/{name}",
+            delete(delete_network_profile_route),
+        )
+        .route("/api/v1/networks/test", post(test_network_profile_route))
         .route("/api/v1/kv-cache/test", post(test_kv_cache_route))
         .route("/api/v1/storage", get(get_storage_stats_route))
         .route("/api/v1/storage/cleanup", post(cleanup_storage_route))

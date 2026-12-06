@@ -328,6 +328,7 @@ fn job_schedule_to_workflow_spec(
                     enabled,
                     input: Value::Null,
                     rules: None,
+                    network: Vec::new(),
                 },
                 ScheduleKind::Cron(_) => WorkflowScheduleSpec {
                     cron: Some(trimmed.to_string()),
@@ -335,6 +336,7 @@ fn job_schedule_to_workflow_spec(
                     enabled,
                     input: Value::Null,
                     rules: None,
+                    network: Vec::new(),
                 },
             }
         }

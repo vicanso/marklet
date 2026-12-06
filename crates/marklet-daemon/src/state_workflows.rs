@@ -85,6 +85,7 @@ impl DaemonState {
         }
 
         let ws_path = Path::new(&rt.workspace.path);
+        let configured_networks = self.load_configured_network_names();
         let mut list = Vec::with_capacity(parsed_entries.len());
         for (file_name, fallback_name, parsed_res) in parsed_entries {
             match parsed_res {
@@ -104,6 +105,7 @@ impl DaemonState {
                             workspace_dir: Some(ws_path),
                             connections: Some(&rt.connections_file.connections),
                             actors: Some(&rt.actors_file),
+                            configured_networks: Some(&configured_networks),
                         },
                     );
                     let error_count = diags
@@ -118,6 +120,7 @@ impl DaemonState {
                     let schedule = parsed.schedule.as_ref().map(|s| ScheduleSummary {
                         expression: s.expression.clone(),
                         enabled: s.enabled,
+                        network: s.network.clone(),
                     });
                     let token_budget_status = self
                         .compute_token_budget_status(workspace_id, &rt.workspace_config, &parsed)
@@ -210,6 +213,7 @@ impl DaemonState {
                 wf_contracts.insert(parsed.name.clone(), parsed.clone());
                 wf_contracts.insert(stem.clone(), parsed.clone());
 
+                let configured_networks = self.load_configured_network_names();
                 let mut diagnostics = validate_workflow_with_options(
                     &parsed,
                     &WorkflowValidationOptions {
@@ -225,6 +229,7 @@ impl DaemonState {
                         workspace_dir: Some(ws_path),
                         connections: Some(&rt.connections_file.connections),
                         actors: Some(&rt.actors_file),
+                        configured_networks: Some(&configured_networks),
                     },
                 );
                 let tctx = TestValidationContext {
