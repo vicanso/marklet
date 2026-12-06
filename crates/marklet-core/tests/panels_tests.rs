@@ -580,12 +580,19 @@ export default function TimerPanel() {
     let (timer_bundle, _) = load_single_panel_bundle(ws, "timer_loop", &conns).unwrap();
     let sess = PanelSessionHandle::spawn(timer_bundle, base_deps, PanelWorkbenchState::default());
 
-    tokio::time::sleep(Duration::from_millis(90)).await;
-    let snap_t1 = sess.get_snapshot().await.unwrap();
-    assert!(snap_t1.error.is_none(), "{:?}", snap_t1.error);
-    let t1: usize = collect_text(find_node(snap_t1.root.as_ref().unwrap(), "ticks").unwrap())
-        .parse()
-        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut t1: usize = 0;
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let snap_t1 = sess.get_snapshot().await.unwrap();
+        assert!(snap_t1.error.is_none(), "{:?}", snap_t1.error);
+        t1 = collect_text(find_node(snap_t1.root.as_ref().unwrap(), "ticks").unwrap())
+            .parse()
+            .unwrap();
+        if t1 >= 1 {
+            break;
+        }
+    }
     assert!(t1 >= 1, "expected timer ticks > 0, got {t1}");
 
     sess.set_paused(true);

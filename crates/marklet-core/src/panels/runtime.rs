@@ -736,6 +736,39 @@ fn run_panel_thread(
     drain_and_publish(true, paused, false);
     let _ = ready_tx.send(());
 
+    let flush_due_timers = |paused_val: bool| {
+        if paused_val {
+            return;
+        }
+        let due_ids = timer_state.take_due(Instant::now());
+        if !due_ids.is_empty() {
+            *call_deadline.lock().unwrap() =
+                Some(Instant::now() + Duration::from_millis(PANEL_CALL_BUDGET_MS));
+            let timer_res = ctx.with(|qctx| -> Result<(), String> {
+                let fire_fn: Function = qctx
+                    .globals()
+                    .get("__marklet_fire_timer")
+                    .catch(&qctx)
+                    .map_err(|e| format_qjs_error(&qctx, e))?;
+                for id in due_ids {
+                    fire_fn
+                        .call::<_, ()>((id,))
+                        .catch(&qctx)
+                        .map_err(|e| format_qjs_error(&qctx, e))?;
+                }
+                Ok(())
+            });
+            *call_deadline.lock().unwrap() = None;
+            if let Err(e) = timer_res {
+                publish_error(e, paused_val);
+            } else {
+                drain_and_publish(false, paused_val, true);
+            }
+        } else if rt.is_job_pending() {
+            drain_and_publish(false, paused_val, true);
+        }
+    };
+
     loop {
         let mut wait_timeout = Duration::from_millis(50);
         if !paused
@@ -836,6 +869,7 @@ fn run_panel_thread(
                 }
             }
             Ok(PanelCmd::GetSnapshot { reply }) => {
+                flush_due_timers(paused);
                 let mut g = latest.lock().expect("latest");
                 let snap = g.clone();
                 g.nav_commands.clear();
@@ -845,34 +879,6 @@ fn run_panel_thread(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
 
-        if !paused {
-            let due_ids = timer_state.take_due(Instant::now());
-            if !due_ids.is_empty() {
-                *call_deadline.lock().unwrap() =
-                    Some(Instant::now() + Duration::from_millis(PANEL_CALL_BUDGET_MS));
-                let timer_res = ctx.with(|qctx| -> Result<(), String> {
-                    let fire_fn: Function = qctx
-                        .globals()
-                        .get("__marklet_fire_timer")
-                        .catch(&qctx)
-                        .map_err(|e| format_qjs_error(&qctx, e))?;
-                    for id in due_ids {
-                        fire_fn
-                            .call::<_, ()>((id,))
-                            .catch(&qctx)
-                            .map_err(|e| format_qjs_error(&qctx, e))?;
-                    }
-                    Ok(())
-                });
-                *call_deadline.lock().unwrap() = None;
-                if let Err(e) = timer_res {
-                    publish_error(e, paused);
-                } else {
-                    drain_and_publish(false, paused, true);
-                }
-            } else if rt.is_job_pending() {
-                drain_and_publish(false, paused, true);
-            }
-        }
+        flush_due_timers(paused);
     }
 }
