@@ -176,9 +176,25 @@ impl MarkletNative {
 }
 
 async fn shutdown_inner() {
+    if std::env::var("MARKLET_KEEP_ENGINE_ALIVE").as_deref() == Ok("1") {
+        let state = {
+            let slot = engine_slot().lock().await;
+            match slot.as_ref() {
+                Some(NativeEngineHandle::InProcess { state, .. }) if !state.is_shutting_down() => {
+                    Some(state.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(state) = state {
+            let _ = state.dispose_panels(None).await;
+        }
+        return;
+    }
+
     let handle = {
-        let slot = engine_slot().lock().await;
-        slot.clone()
+        let mut slot = engine_slot().lock().await;
+        slot.take()
     };
     if let Some(NativeEngineHandle::InProcess { state, .. }) = handle {
         state.shutdown().await;
@@ -192,6 +208,11 @@ async fn bootstrap_inner() -> Result<String, String> {
 
     {
         let mut slot = engine_slot().lock().await;
+        if let Some(NativeEngineHandle::InProcess { state, .. }) = slot.as_ref()
+            && state.is_shutting_down()
+        {
+            *slot = None;
+        }
         if slot.is_none() {
             if !force_inprocess {
                 if let Some(found) = discover_healthy_daemon(&marklet_home).await {
@@ -283,7 +304,12 @@ async fn request_inner(
     body: Option<String>,
 ) -> Result<String, String> {
     let handle = {
-        let slot = engine_slot().lock().await;
+        let mut slot = engine_slot().lock().await;
+        if let Some(NativeEngineHandle::InProcess { state, .. }) = slot.as_ref()
+            && state.is_shutting_down()
+        {
+            *slot = None;
+        }
         slot.clone()
     };
     let Some(handle) = handle else {

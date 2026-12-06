@@ -297,6 +297,7 @@ fn is_executable_shebang_script(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
+#[allow(dead_code)]
 fn is_executable_shebang_script(_path: &Path) -> bool {
     false
 }

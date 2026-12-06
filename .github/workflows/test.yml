@@ -17,6 +17,9 @@ env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: 1.100.0
   NSH_VERSION: v0.8.1
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   test:
@@ -39,9 +42,12 @@ jobs:
           - name: windows-arm64
             os: windows-11-arm
             nsh_platform: windows-arm64
-            target: aarch64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v7
+
+      - name: Free disk space on Linux runner
+        if: matrix.name == 'linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
 
       - name: Install Linux GTK 4, GStreamer, and LLVM dependencies
         if: matrix.name == 'linux'
@@ -95,13 +101,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - name: Ensure target
-        if: matrix.target != ''
-        shell: pwsh
-        run: |
-          rustup target add ${{ matrix.target }}
-          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_BUILD_TARGET=${{ matrix.target }}"
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -187,4 +186,4 @@ jobs:
           cargo run -p marklet-cli --features sql-remote -- check --workspace examples/data-qa-workspace
           tmp_home="$(mktemp -d)"
           trap 'rm -rf "$tmp_home"' EXIT
-          MARKLET_HOME="$tmp_home" MARKLET_FORCE_INPROCESS=1 MARKLET_DISABLE_HTTP_BIND=1 nsh test ./App.test.tsx
+          MARKLET_HOME="$tmp_home" MARKLET_FORCE_INPROCESS=1 MARKLET_DISABLE_HTTP_BIND=1 MARKLET_KEEP_ENGINE_ALIVE=1 nsh test ./App.test.tsx

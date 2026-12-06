@@ -157,9 +157,12 @@ impl DaemonState {
         state.start_panel_event_forwarder().await;
         if std::env::var("MARKLET_DISABLE_SCHEDULER").ok().as_deref() != Some("1") {
             state.start_scheduler().await;
-            let state_cleanup = state.clone();
+            let state_cleanup = Arc::downgrade(&state);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(3)).await;
+                let Some(state_cleanup) = state_cleanup.upgrade() else {
+                    return;
+                };
                 if state_cleanup.shutdown_done.load(Ordering::SeqCst) {
                     return;
                 }
@@ -167,6 +170,11 @@ impl DaemonState {
             });
         }
         Ok(state)
+    }
+
+    /// Returns true once `shutdown` has been initiated for this daemon state.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown_done.load(Ordering::SeqCst)
     }
 
     /// Stops scheduler/watchers, shuts down managed services, and removes the PID discovery file.
