@@ -177,9 +177,14 @@ export const storeSignals = {
 };
 
 let workflowDraftRevision = 0;
+let sidebarToggledBeforeBoot = false;
 
 export function getWorkflowDraftRevision(): number {
   return workflowDraftRevision;
+}
+
+export function wasSidebarToggledBeforeBoot(): boolean {
+  return sidebarToggledBeforeBoot;
 }
 
 export const activeSection = () => storeSignals.section();
@@ -313,6 +318,9 @@ export function setWindowVisible(next: boolean) {
 }
 
 export function setSidebarOpen(next: boolean) {
+  if (!storeSignals.booted()) {
+    sidebarToggledBeforeBoot = true;
+  }
   storeSignals.sidebarOpen.set(next);
   savePersistedSidebarOpen(next);
 }

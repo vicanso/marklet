@@ -79,6 +79,7 @@ import {
   type SettingsTab,
   storeSignals,
   updateDockBadge,
+  wasSidebarToggledBeforeBoot,
 } from "./state";
 import type {
   ApprovalRequestRecord,
@@ -359,6 +360,7 @@ let stopEventListener: (() => void) | null = null;
 let stopNotificationPressListener: (() => void) | null = null;
 let bootstrapInFlight: Promise<void> | null = null;
 let bootstrapSeq = 0;
+let sectionSelectedBeforeBoot = false;
 
 export function hideMainWindowToTray() {
   setToastSuppressed(true);
@@ -442,19 +444,25 @@ export function revealMainWindow() {
 
 export function setSettingsTab(tab: SettingsTab) {
   storeSignals.settingsTab.set(tab);
-  if (tab === "engine") {
+  if (tab === "engine" && (storeSignals.booted() || storeSignals.daemonHealth() !== null)) {
     void refreshHealth();
     void refreshStorageStats();
   }
 }
 
 export async function openRunDetail(traceId: string) {
+  if (!storeSignals.booted()) {
+    sectionSelectedBeforeBoot = true;
+  }
   storeSignals.section.set("sessions");
   storeSignals.runDetailOpen.set(true);
   await selectTrace(traceId);
 }
 
 export async function openWorkflowEditor(name: string) {
+  if (!storeSignals.booted()) {
+    sectionSelectedBeforeBoot = true;
+  }
   storeSignals.section.set("workflows");
   storeSignals.workflowChooserOpen.set(false);
   storeSignals.workflowEditorOpen.set(true);
@@ -462,7 +470,13 @@ export async function openWorkflowEditor(name: string) {
 }
 
 export function selectSection(next: AppSection) {
+  if (!storeSignals.booted()) {
+    sectionSelectedBeforeBoot = true;
+  }
   storeSignals.section.set(next);
+  if (!storeSignals.booted() && storeSignals.daemonHealth() === null) {
+    return;
+  }
   if (next === "settings") {
     void refreshHealth();
   } else if (next === "overview") {
@@ -583,8 +597,12 @@ export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
         Boolean(info.preferencesExists),
         info.preferencesPath || fallbackPrefsPath,
       );
-      storeSignals.section.set(hydrated.default_home_tab);
-      storeSignals.sidebarOpen.set(hydrated.sidebar_open);
+      if (!sectionSelectedBeforeBoot) {
+        storeSignals.section.set(hydrated.default_home_tab);
+      }
+      if (!wasSidebarToggledBeforeBoot()) {
+        storeSignals.sidebarOpen.set(hydrated.sidebar_open);
+      }
       storeSignals.panelColumnOpen.set(getPersistedPanelColumnOpen());
       storeSignals.panelColumnWidth.set(getPersistedPanelColumnWidth());
 
@@ -633,7 +651,10 @@ export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
         });
       }
 
-      const overviewFirst = hydrated.default_home_tab === "overview";
+      const initialSection = storeSignals.section();
+      const overviewFirst = initialSection === "overview";
+      const workflowsFirst = initialSection === "workflows";
+      const toolsFirst = initialSection === "tools";
       const criticalFetches: Promise<unknown>[] = [
         refreshSessions(),
         refreshWorkflows(resolvedWs),
@@ -643,11 +664,18 @@ export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
       ];
       if (overviewFirst) {
         criticalFetches.push(refreshStats(), refreshSchedules(resolvedWs));
+      } else if (workflowsFirst) {
+        criticalFetches.push(refreshSchedules(resolvedWs));
+      } else if (toolsFirst) {
+        criticalFetches.push(
+          refreshConnections(resolvedWs).catch(() => {}),
+          refreshServices(resolvedWs),
+        );
       }
       await Promise.all(criticalFetches);
       storeSignals.booted.set(true);
       const deferredFetches: Promise<unknown>[] = [
-        refreshConnections(resolvedWs),
+        ...(toolsFirst ? [] : [refreshConnections(resolvedWs)]),
         refreshActors(resolvedWs),
         refreshWorkspaceConfig(resolvedWs),
         fetchMarkletEnvDts(),
@@ -655,10 +683,13 @@ export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
         refreshWorkspaceEvals(resolvedWs),
         refreshKnowledgeGaps(resolvedWs),
         refreshSecrets(resolvedWs),
-        refreshServices(resolvedWs),
+        ...(toolsFirst ? [] : [refreshServices(resolvedWs)]),
       ];
       if (!overviewFirst) {
-        deferredFetches.push(refreshSchedules(resolvedWs), refreshStats());
+        deferredFetches.push(refreshStats());
+        if (!workflowsFirst) {
+          deferredFetches.push(refreshSchedules(resolvedWs));
+        }
       }
       void Promise.allSettled(deferredFetches);
     } catch (err) {
