@@ -43,7 +43,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSA
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter", "block2", "std"] }
 pdf-extract = "0.12"
 quickjs-jit = { version = "0.14.2", default-features = false, features = ["std", "loader"] }
-redis = { version = "1.0.5", default-features = false, features = ["aio", "tokio-comp", "tokio-rustls-comp", "connection-manager", "cluster-async"] }
+redis = { version = "1.8.3", default-features = false, features = ["aio", "tokio-comp", "tokio-rustls-comp", "connection-manager", "cluster-async"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
