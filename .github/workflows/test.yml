@@ -25,7 +25,7 @@ jobs:
   test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -105,6 +105,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: test-${{ matrix.name }}
+          cache-on-failure: true
 
       - name: Install NSH CLI (${{ env.NSH_VERSION }}) on macOS & Linux
         if: matrix.name == 'macos' || matrix.name == 'linux'
