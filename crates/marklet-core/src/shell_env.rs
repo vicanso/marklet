@@ -6,15 +6,21 @@
 //! once (with a strict timeout) and merges well-known user bin directories without
 //! mutating the process environment.
 
+#[cfg(unix)]
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(any(unix, test))]
 const PATH_START_MARKER: &str = "__MARKLET_PATH_START__";
+#[cfg(any(unix, test))]
 const PATH_END_MARKER: &str = "__MARKLET_PATH_END__";
+#[cfg(unix)]
 const SHELL_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 static EFFECTIVE_PATH: OnceLock<OsString> = OnceLock::new();
@@ -258,7 +264,7 @@ fn sorted_nvm_node_bins(home: &Path) -> Vec<PathBuf> {
     found.into_iter().map(|(_, _, p)| p).collect()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 fn extract_between_sentinels(raw: &str) -> Option<String> {
     let start = raw.rfind(PATH_START_MARKER)?;
     let after_start = &raw[start + PATH_START_MARKER.len()..];
@@ -359,7 +365,9 @@ fn run_shell_probe(shell: &Path, args: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use tempfile::tempdir;
 
     #[test]

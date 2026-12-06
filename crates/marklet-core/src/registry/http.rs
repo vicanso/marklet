@@ -330,7 +330,9 @@ mod tests {
         });
         let resolver = SecretResolver::new(dir.path().to_path_buf(), None);
         let redactor = SecretRedactor::new();
-        let outcome = execute_http_tool(&reqwest::Client::new(), &cfg, &args, &resolver, &redactor).await;
+        crate::ensure_tls_provider();
+        let client = reqwest::Client::new();
+        let outcome = execute_http_tool(&client, &cfg, &args, &resolver, &redactor).await;
         srv.abort();
 
         assert!(outcome.is_ok(), "{outcome:?}");

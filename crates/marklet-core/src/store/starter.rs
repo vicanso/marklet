@@ -191,6 +191,8 @@ fn make_executable(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
     }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 #[cfg(test)]

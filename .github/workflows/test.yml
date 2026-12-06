@@ -41,7 +41,7 @@ jobs:
             nsh_platform: windows-arm64
             target: aarch64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux GTK 4, GStreamer, and LLVM dependencies
         if: matrix.name == 'linux'

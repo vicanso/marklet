@@ -68,6 +68,8 @@ fn send_sigterm(pid: u32) {
             .stderr(Stdio::null())
             .status();
     }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 async fn read_pipe_all<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Vec<u8> {

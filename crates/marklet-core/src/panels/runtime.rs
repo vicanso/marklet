@@ -365,6 +365,7 @@ fn run_panel_thread(
         }
     };
 
+    crate::ensure_tls_provider();
     let declared_conns: HashSet<String> = bundle.meta.connections.iter().cloned().collect();
     let bridge_deps = Arc::new(SandboxBridgeDeps {
         tool_name: format!("panel:{panel_name}"),
