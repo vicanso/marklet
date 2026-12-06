@@ -24,6 +24,7 @@ PORT ?=
 SIGN ?=
 ARCH ?=
 OFFLINE ?=
+CLI_FEATURES ?= --features sql-remote
 
 ifeq ($(OFFLINE),1)
   CARGO_OFFLINE_FLAG := --offline
@@ -47,7 +48,7 @@ endif
 
 VERSION := $(shell sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
 
-.PHONY: help dev dev-isolated example-db check test test-rust test-ui test-native build cli daemon bundle-app bundle bloat sync-version clean
+.PHONY: help dev dev-isolated example-db check test test-rust test-ui test-native build cli daemon bundle-app bundle bloat sync-version tag nightly clean
 
 help:
 	@printf "Marklet Makefile (host target: %s, version: %s)\n\n" "$(TARGET)" "$(VERSION)"
@@ -67,6 +68,8 @@ help:
 	@printf "  make bundle          打包当前系统桌面应用 (nsh package) + Release CLI\n"
 	@printf "  make bloat           按 crate 统计 Release CLI 二进制体积占比 (cargo bloat)\n"
 	@printf "  make sync-version    将 Cargo.toml 版本号 (%s) 同步到 nsh.json 与 ext/marklet-native\n" "$(VERSION)"
+	@printf "  make tag             基于当前版本号创建注解标签 v%s\n" "$(VERSION)"
+	@printf "  make nightly         将 nightly 标签推送到 origin 触发预发布构建\n"
 	@printf "  make clean           清理构建输出目录与 Cargo target\n\n"
 	@printf "Variables:\n"
 	@printf "  TARGET=%s    DEV_HOME=%s    DEV_PORT=%s    OUT_DIR=%s    OFFLINE=1\n" "$(TARGET)" "$(DEV_HOME)" "$(DEV_PORT)" "$(OUT_DIR)"
@@ -118,7 +121,7 @@ cli:
 	@cargo_home="$${CARGO_HOME:-$$HOME/.cargo}"; \
 	rustup_home="$${RUSTUP_HOME:-$$HOME/.rustup}"; \
 	RUSTFLAGS="--remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$$cargo_home=/cargo --remap-path-prefix=$$rustup_home=/rustup $(RELEASE_RUSTFLAGS) $${RUSTFLAGS:-}" \
-	cargo build --release -p marklet-cli $(CARGO_OFFLINE_FLAG)
+	cargo build --release -p marklet-cli $(CLI_FEATURES) $(CARGO_OFFLINE_FLAG)
 
 daemon:
 	MARKLET_ENV=dev MARKLET_HOME="$(DEV_HOME)" MARKLET_PORT="$(DEV_PORT)" cargo run -p marklet-cli $(CARGO_OFFLINE_FLAG) -- serve --port $(DEV_PORT)
@@ -148,7 +151,7 @@ bundle:
 	@printf "\nArtifacts ready:\n  App bundle: %s\n  CLI binary: %s/release/marklet\n" "$(OUT_DIR)" "$(CARGO_TARGET_DIR)"
 
 bloat:
-	cargo bloat --release --crates -p marklet-cli $(CARGO_OFFLINE_FLAG)
+	cargo bloat --release --crates -p marklet-cli $(CLI_FEATURES) $(CARGO_OFFLINE_FLAG)
 
 sync-version:
 	@test -n "$(VERSION)" || { echo "could not read version from Cargo.toml"; exit 1; }
@@ -156,6 +159,24 @@ sync-version:
 	@sed -i.bak -E 's/^(version = ")[^"]*"/\1$(VERSION)"/' ext/marklet-native/Cargo.toml && rm -f ext/marklet-native/Cargo.toml.bak
 	@grep -q '^  "version": "$(VERSION)"' nsh.json || { echo "failed to set version in nsh.json"; exit 1; }
 	@echo "synced version -> $(VERSION)"
+
+tag:
+	git tag -a v$(VERSION) -m "version $(VERSION)"
+	@echo "created v$(VERSION) — push it with: git push origin v$(VERSION)"
+
+nightly:
+	@if [ -n "$$(git status --porcelain)" ]; then \
+		echo "working tree is dirty — commit or stash changes before make nightly" >&2; \
+		exit 1; \
+	fi
+	git tag -f nightly HEAD
+	@remote_sha=$$(git ls-remote --tags origin refs/tags/nightly | awk '{print $$1}'); \
+	head_sha=$$(git rev-parse HEAD); \
+	if [ "$$remote_sha" = "$$head_sha" ]; then \
+		git push origin :refs/tags/nightly; \
+	fi
+	git push -f origin refs/tags/nightly
+	@echo "triggered nightly build for $$(git rev-parse --short=7 HEAD)"
 
 clean:
 	rm -rf $(OUT_DIR)

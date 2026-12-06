@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
-default = []
+default = ["sql-remote"]
 sql-remote = ["marklet-core/sql-remote", "marklet-daemon/sql-remote"]
 
 [dependencies]
