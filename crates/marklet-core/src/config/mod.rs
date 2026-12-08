@@ -7,6 +7,7 @@ pub mod networks;
 pub mod preferences;
 pub mod schedule;
 pub mod schedules;
+pub mod schema_cache;
 pub mod secrets;
 pub mod sql_check;
 pub mod template;

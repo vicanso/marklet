@@ -76,7 +76,20 @@ impl SandboxTimerState {
     }
 
     pub fn cancel(&self, id: u64) {
-        self.active.lock().expect("timer active mutex").remove(&id);
+        let mut active = self.active.lock().expect("timer active mutex");
+        active.remove(&id);
+        let active_len = active.len();
+        drop(active);
+
+        let mut heap = self.heap.lock().expect("timer heap mutex");
+        if heap.len() > active_len.saturating_mul(2).saturating_add(64) {
+            let active = self.active.lock().expect("timer active mutex");
+            let retained: Vec<Reverse<TimerEntry>> = heap
+                .drain()
+                .filter(|entry| active.contains(&entry.0.id))
+                .collect();
+            *heap = BinaryHeap::from(retained);
+        }
     }
 
     pub fn take_due(&self, now: Instant) -> Vec<u64> {

@@ -1,7 +1,7 @@
-import { Notifications, signal } from "nsh";
+import { batch, Notifications, signal, untracked } from "nsh";
 import { isAvailable as desktopAvailable } from "nsh/desktop";
 import { MarkletNative } from "marklet-native";
-import { savePersistedSidebarOpen } from "../lib/preferences";
+import { type DetachedPanelPref, savePersistedSidebarOpen } from "../lib/preferences";
 import type {
   ActorsConfigDiagnostic,
   AppSection,
@@ -73,22 +73,25 @@ export const storeSignals = {
   workspaces: signal<WorkspaceRecord[]>([]),
   activeWorkspaceId: signal<string>("starter"),
   sessionWorkspaceFilter: signal<string>("all"),
+  sessionWorkflowFilter: signal<string>("all"),
   sessionStatusFilter: signal<string>("all"),
   sessionSourceFilter: signal<string>("all"),
   runsOriginFilter: signal<string>("all"),
   runsIncludeDebug: signal<boolean>(false),
   sessionHideEmpty: signal<boolean>(false),
   sessionSearchQuery: signal<string>(""),
+  sessionsPageLimit: signal<number>(100),
+  sessionsHasMore: signal<boolean>(false),
+  sessionsLoading: signal<boolean>(false),
   groupBySession: signal<boolean>(true),
   workflowDirectoryFilter: signal<WorkflowDirectoryFilter>("all"),
-  toolsTab: signal<ToolsTab>("connections"),
+  toolsTab: signal<ToolsTab>("tools"),
 
   sessions: signal<SessionSummary[]>([]),
   runs: signal<RunRecord[]>([]),
   liveRunRecords: signal<Record<string, RunRecord>>({}),
   selectedTraceId: signal<string | null>(null),
   selectedDetail: signal<RunDetail | null>(null),
-  streamingOutputs: signal<Record<string, string>>({}),
   pendingApprovals: signal<ApprovalRequestRecord[]>([]),
   pendingHumanInputs: signal<HumanInputRequestRecord[]>([]),
 
@@ -159,16 +162,20 @@ export const storeSignals = {
   trayMaturedTraceIds: signal<string[]>([]),
   sidebarOpen: signal(true),
   panels: signal<PanelEntry[]>([]),
+  panelsByWorkspace: signal<Record<string, PanelEntry[]>>({}),
   activePanelName: signal<string | null>(null),
   panelSnapshots: signal<Record<string, PanelStateSnapshot>>({}),
+  detachedPanels: signal<DetachedPanelPref[]>([]),
   panelColumnOpen: signal(true),
   panelColumnWidth: signal(340),
+  panelAutoCollapsed: signal(false),
   panelEmptyDrawerOpen: signal(false),
   panelSourceDrawerOpen: signal(false),
   panelSourceDraft: signal(""),
   panelSourceDiagnostics: signal<PanelDiagnostic[]>([]),
   panelSourceSaving: signal(false),
   panelLoading: signal(false),
+  panelLoadingKeys: signal<Record<string, boolean>>({}),
   runDetailOpen: signal(false),
   workflowEditorOpen: signal(false),
   workflowChooserOpen: signal(false),
@@ -207,12 +214,16 @@ export const getDaemonHealth = () => storeSignals.daemonHealth();
 export const getWorkspaces = () => storeSignals.workspaces();
 export const getActiveWorkspaceId = () => storeSignals.activeWorkspaceId();
 export const getSessionWorkspaceFilter = () => storeSignals.sessionWorkspaceFilter();
+export const getSessionWorkflowFilter = () => storeSignals.sessionWorkflowFilter();
 export const getSessionStatusFilter = () => storeSignals.sessionStatusFilter();
 export const getSessionSourceFilter = () => storeSignals.sessionSourceFilter();
 export const getRunsOriginFilter = () => storeSignals.runsOriginFilter();
 export const getRunsIncludeDebug = () => storeSignals.runsIncludeDebug();
 export const getSessionHideEmpty = () => storeSignals.sessionHideEmpty();
 export const getSessionSearchQuery = () => storeSignals.sessionSearchQuery();
+export const getSessionsPageLimit = () => storeSignals.sessionsPageLimit();
+export const getSessionsHasMore = () => storeSignals.sessionsHasMore();
+export const isSessionsLoading = () => storeSignals.sessionsLoading();
 export const isGroupBySession = () => storeSignals.groupBySession();
 export const getWorkflowDirectoryFilter = () => storeSignals.workflowDirectoryFilter();
 export const getToolsTab = () => storeSignals.toolsTab();
@@ -222,8 +233,56 @@ export const getRuns = () => storeSignals.runs();
 export const getLiveRunRecords = () => storeSignals.liveRunRecords();
 export const getSelectedTraceId = () => storeSignals.selectedTraceId();
 export const getSelectedDetail = () => storeSignals.selectedDetail();
-export const getStreamingText = (traceId: string) =>
-  storeSignals.streamingOutputs()[traceId] ?? "";
+
+const createStreamSignal = () => signal<string>("");
+type StreamSignal = ReturnType<typeof createStreamSignal>;
+const streamingByTrace = new Map<string, StreamSignal>();
+
+function getOrCreateStreamSignal(traceId: string): StreamSignal {
+  let sig = streamingByTrace.get(traceId);
+  if (!sig) {
+    sig = createStreamSignal();
+    streamingByTrace.set(traceId, sig);
+  }
+  return sig;
+}
+
+export const getStreamingText = (traceId: string): string =>
+  getOrCreateStreamSignal(traceId)();
+
+export function setStreamingText(traceId: string, text: string) {
+  const sig = getOrCreateStreamSignal(traceId);
+  if (untracked(sig) !== text) {
+    sig.set(text);
+  }
+}
+
+export function appendStreamingText(traceId: string, delta: string) {
+  if (!delta) return;
+  getOrCreateStreamSignal(traceId).update((prev) => prev + delta);
+}
+
+export function clearStreamingText(traceId: string) {
+  const sig = streamingByTrace.get(traceId);
+  if (!sig) return;
+  if (untracked(sig) !== "") {
+    sig.set("");
+  }
+  streamingByTrace.delete(traceId);
+}
+
+export function pruneStreamingText(keepTraceIds: (traceId: string) => boolean) {
+  batch(() => {
+    for (const [traceId, sig] of Array.from(streamingByTrace.entries())) {
+      if (keepTraceIds(traceId)) continue;
+      if (untracked(sig) !== "") {
+        sig.set("");
+      }
+      streamingByTrace.delete(traceId);
+    }
+  });
+}
+
 export const getPendingApprovals = () => storeSignals.pendingApprovals();
 export const getPendingHumanInputs = () => storeSignals.pendingHumanInputs();
 export const getPendingRunWaitsCount = () =>
@@ -310,16 +369,21 @@ export const getTrayMaturedTraceIds = () => storeSignals.trayMaturedTraceIds();
 export const getTrayRunningCount = () => storeSignals.trayMaturedTraceIds().length;
 export const isSidebarOpen = () => storeSignals.sidebarOpen();
 export const getPanels = () => storeSignals.panels();
+export const getPanelsByWorkspace = () => storeSignals.panelsByWorkspace();
 export const getActivePanelName = () => storeSignals.activePanelName();
 export const getPanelSnapshots = () => storeSignals.panelSnapshots();
+export const getDetachedPanels = () => storeSignals.detachedPanels();
 export const isPanelColumnOpen = () => storeSignals.panelColumnOpen();
 export const getPanelColumnWidth = () => storeSignals.panelColumnWidth();
+export const isPanelAutoCollapsed = () => storeSignals.panelAutoCollapsed();
 export const isPanelEmptyDrawerOpen = () => storeSignals.panelEmptyDrawerOpen();
 export const isPanelSourceDrawerOpen = () => storeSignals.panelSourceDrawerOpen();
 export const getPanelSourceDraft = () => storeSignals.panelSourceDraft();
 export const getPanelSourceDiagnostics = () => storeSignals.panelSourceDiagnostics();
 export const isPanelSourceSaving = () => storeSignals.panelSourceSaving();
-export const isPanelLoading = () => storeSignals.panelLoading();
+export const isPanelLoading = () =>
+  storeSignals.panelLoading() || Object.values(storeSignals.panelLoadingKeys()).some(Boolean);
+export const getPanelLoadingKeys = () => storeSignals.panelLoadingKeys();
 export const isRunDetailOpen = () => storeSignals.runDetailOpen();
 export const isWorkflowEditorOpen = () => storeSignals.workflowEditorOpen();
 export const isWorkflowChooserOpen = () => storeSignals.workflowChooserOpen();
@@ -342,16 +406,18 @@ export function closeRunDetail() {
 }
 
 export function closeWorkflowEditor() {
-  storeSignals.workflowEditorOpen.set(false);
-  storeSignals.workflowChooserOpen.set(false);
-  storeSignals.workflowEditorTopTab.set("flow");
-  storeSignals.workflowEditorViewMode.set(null);
-  storeSignals.workflowEditorPanelMode.set("configure");
-  storeSignals.workflowEditorDebugSubMode.set("single");
-  storeSignals.workflowEditorSelectedTarget.set({ kind: "workflow" });
-  storeSignals.workflowPaneTab.set("run");
-  storeSignals.workflowEditorCapturedKey.set("");
-  storeSignals.workflowEditorHydratedInputKey.set("");
+  batch(() => {
+    storeSignals.workflowEditorOpen.set(false);
+    storeSignals.workflowChooserOpen.set(false);
+    storeSignals.workflowEditorTopTab.set("flow");
+    storeSignals.workflowEditorViewMode.set(null);
+    storeSignals.workflowEditorPanelMode.set("configure");
+    storeSignals.workflowEditorDebugSubMode.set("single");
+    storeSignals.workflowEditorSelectedTarget.set({ kind: "workflow" });
+    storeSignals.workflowPaneTab.set("run");
+    storeSignals.workflowEditorCapturedKey.set("");
+    storeSignals.workflowEditorHydratedInputKey.set("");
+  });
 }
 
 export function setWorkflowChooserOpen(next: boolean) {

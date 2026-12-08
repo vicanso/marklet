@@ -823,15 +823,14 @@ async fn flush_deferred_patrol_traces(
             .await
             .unwrap_or(false);
     if non_empty {
-        for step in &buffered_steps {
-            let _ = crate::store::trace_jsonl::append_step_trace(
-                ws_path,
-                &run.workflow_name,
-                &run.session_id,
-                step,
-                &params.redactor,
-            );
-        }
+        let _ = crate::store::trace_jsonl::append_step_traces_async(
+            ws_path.to_path_buf(),
+            run.workflow_name.clone(),
+            run.session_id.clone(),
+            buffered_steps,
+            params.redactor.as_ref().clone(),
+        )
+        .await;
     }
 }
 
@@ -848,7 +847,7 @@ fn validate_workflow_output_contract(
             ));
         }
     };
-    let validator = match jsonschema::validator_for(schema) {
+    let validator = match crate::config::schema_cache::cached_validator(schema) {
         Ok(v) => v,
         Err(err) => {
             return Some(format!(

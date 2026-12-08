@@ -70,6 +70,7 @@ export function NewRunDialog() {
   };
 
   effect(() => {
+    if (!isNewRunModalOpen()) return;
     const det = getWorkflowDetail();
     if (!det || det.name !== chosenWorkflow()) return;
     const override = pendingPresetInput();

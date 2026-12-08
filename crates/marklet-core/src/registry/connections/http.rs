@@ -236,7 +236,6 @@ pub async fn execute_connection_http_tool(
 pub(crate) struct HttpRawResponse {
     pub(crate) status: u16,
     pub(crate) headers: BTreeMap<String, String>,
-    pub(crate) raw_text: String,
     pub(crate) redacted_text: String,
     pub(crate) parsed_json: Option<Value>,
     pub(crate) method: String,
@@ -301,7 +300,7 @@ pub(crate) async fn execute_http_raw(
         .map_err(|e| format!("HTTP request failed: {e}"))?;
     let (status, resp_headers, bytes) =
         read_response_bounded(resp, conn.effective_max_response_bytes()).await?;
-    let raw_text = String::from_utf8_lossy(&bytes).to_string();
+    let raw_text = String::from_utf8_lossy(&bytes);
     let redacted_text = redactor.redact_str(&raw_text);
     let parsed_json = serde_json::from_str::<Value>(&raw_text)
         .ok()
@@ -310,7 +309,6 @@ pub(crate) async fn execute_http_raw(
     Ok(HttpRawResponse {
         status,
         headers: resp_headers,
-        raw_text,
         redacted_text,
         parsed_json,
         method: method.as_str().to_string(),
@@ -348,7 +346,7 @@ pub async fn execute_derived_http_request(
         return ToolExecOutcome::Error(format!(
             "ERROR (HTTP {}): {}",
             raw.status,
-            redactor.redact_str(raw.raw_text.trim())
+            raw.redacted_text.trim()
         ));
     }
 

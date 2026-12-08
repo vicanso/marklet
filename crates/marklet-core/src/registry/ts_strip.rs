@@ -10,7 +10,18 @@ mod scanners;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::{Mutex, OnceLock};
+
+use sha2::{Digest, Sha256};
+
+const TS_STRIP_CACHE_CAP: usize = 64;
+
+fn ts_strip_cache() -> &'static Mutex<HashMap<[u8; 32], StrippedModule>> {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], StrippedModule>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 use imports::{handle_export_stmt, handle_import_stmt};
 use lexer::{tokenize, Tok, TokKind};
@@ -40,6 +51,12 @@ pub fn strip_typescript_for_sandbox(source: &str) -> Result<String, String> {
 
 /// Strip TypeScript type syntax while preserving ES module `import` / `export` structure.
 pub fn strip_typescript_module(source: &str) -> Result<StrippedModule, String> {
+    let key: [u8; 32] = Sha256::digest(source.as_bytes()).into();
+    if let Ok(cache) = ts_strip_cache().lock()
+        && let Some(hit) = cache.get(&key)
+    {
+        return Ok(hit.clone());
+    }
     let toks = tokenize(source)?;
     let mut erasures: Vec<Range<usize>> = Vec::new();
     let mut replacements: Vec<(Range<usize>, String)> = Vec::new();
@@ -47,10 +64,17 @@ pub fn strip_typescript_module(source: &str) -> Result<StrippedModule, String> {
 
     process_tokens(source, &toks, true, &mut erasures, &mut replacements, &mut imports)?;
 
-    Ok(StrippedModule {
+    let out = StrippedModule {
         js: apply_edits(source, &erasures, &replacements),
         imports,
-    })
+    };
+    if let Ok(mut cache) = ts_strip_cache().lock() {
+        if cache.len() >= TS_STRIP_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, out.clone());
+    }
+    Ok(out)
 }
 
 fn apply_edits(source: &str, erasures: &[Range<usize>], replacements: &[(Range<usize>, String)]) -> String {

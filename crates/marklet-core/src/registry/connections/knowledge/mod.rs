@@ -21,8 +21,10 @@ use crate::llm::build_provider;
 use crate::registry::ToolExecOutcome;
 
 use super::{emit_source, ConnectionToolOp, SourceRecord};
-use index::{index_dir_for, index_lock_for, load_persisted_index, reindex_connection_locked};
-use search::rank_chunks;
+use index::{
+    index_dir_for, index_lock_for, load_cached_index, reindex_connection_locked,
+};
+use search::rank_cached_chunks;
 
 pub use docs::{
     delete_knowledge_document, upsert_knowledge_document, validate_doc_id, KnowledgeDeleteResult,
@@ -115,22 +117,30 @@ pub async fn search_knowledge(
     }
 
     let idx_dir = index_dir_for(marklet_home, workspace_id, &conn.name);
-    let idx = {
-        let lock = index_lock_for(&idx_dir);
-        let _guard = lock.lock().await;
-        match load_persisted_index(&idx_dir)? {
-            Some(existing) => existing,
-            None => {
-                reindex_connection_locked(
-                    &idx_dir,
-                    workspace_dir,
-                    conn,
-                    models,
-                    resolver,
-                    redactor,
-                )
-                .await?;
-                load_persisted_index(&idx_dir)?.unwrap_or_default()
+    let cached_idx = match load_cached_index(&idx_dir)? {
+        Some(cached) => cached,
+        None => {
+            let lock = index_lock_for(&idx_dir);
+            let _guard = lock.lock().await;
+            match load_cached_index(&idx_dir)? {
+                Some(existing) => existing,
+                None => {
+                    reindex_connection_locked(
+                        &idx_dir,
+                        workspace_dir,
+                        conn,
+                        models,
+                        resolver,
+                        redactor,
+                    )
+                    .await?;
+                    match load_cached_index(&idx_dir)? {
+                        Some(built) => built,
+                        None => std::sync::Arc::new(
+                            index::CachedKnowledgeIndex::from_persisted(Default::default()),
+                        ),
+                    }
+                }
             }
         }
     };
@@ -157,7 +167,7 @@ pub async fn search_knowledge(
         None
     };
 
-    let ranked = rank_chunks(&idx, trimmed_query, query_vec.as_deref(), k, path_prefix);
+    let ranked = rank_cached_chunks(&cached_idx, trimmed_query, query_vec.as_deref(), k, path_prefix);
     let mut hits = Vec::with_capacity(ranked.len());
     for item in ranked {
         let title = redactor.redact_str(&item.chunk.title);

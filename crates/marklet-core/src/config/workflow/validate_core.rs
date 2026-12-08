@@ -325,7 +325,7 @@ pub fn validate_workflow_with_options(
     }
 
     if let Some(schema) = &wf.input_schema {
-        if let Err(err) = jsonschema::validator_for(schema) {
+        if let Err(err) = crate::config::schema_cache::cached_validator(schema) {
             diags.push(diag(
                 3,
                 DiagnosticSeverity::Error,
@@ -337,7 +337,7 @@ pub fn validate_workflow_with_options(
 
     let mut wf_output_schema_valid = false;
     if let Some(schema) = &wf.output_schema {
-        match jsonschema::validator_for(schema) {
+        match crate::config::schema_cache::cached_validator(schema) {
             Ok(_) => wf_output_schema_valid = true,
             Err(err) => {
                 diags.push(diag(

@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use crate::config::connections::{
     load_connections_yaml, ConnectionAccess, ConnectionKind, ConnectionsYamlFile,
@@ -110,6 +110,7 @@ pub struct ToolRegistry {
     mcp_pool: Arc<McpPool>,
     http_client: reqwest::Client,
     store: RwLock<Option<Arc<TursoStore>>>,
+    rebuild_lock: AsyncMutex<()>,
 }
 
 impl ToolRegistry {
@@ -126,8 +127,9 @@ impl ToolRegistry {
             workspace_config: RwLock::new(WorkspaceConfig::default()),
             sandbox_allowed_hosts: RwLock::new(Vec::new()),
             mcp_pool: Arc::new(McpPool::new()),
-            http_client: reqwest::Client::new(),
+            http_client: ts_http::shared_http_client(),
             store: RwLock::new(None),
+            rebuild_lock: AsyncMutex::new(()),
         }
     }
 
@@ -203,8 +205,8 @@ impl ToolRegistry {
             .seed_connecting_servers(tools_file.mcp_servers.clone(), workspace_dir)
             .await;
 
+        let _guard = self.rebuild_lock.lock().await;
         let next = build_registered_map(&tools_file.tools, &connections.connections, Vec::new());
-        *self.local_tools.write().await = tools_file.tools.clone();
         *self.local_tools.write().await = tools_file.tools.clone();
         *self.connections.write().await = connections;
         *self.workspace_config.write().await = ws_cfg;
@@ -250,15 +252,71 @@ impl ToolRegistry {
             .reload_servers(tools_file.mcp_servers.clone(), workspace_dir, resolver, redactor)
             .await;
 
+        let marklet_home = self.effective_marklet_home().await;
+        if let Ok(loaded_models) = load_models_for_workspace(&marklet_home, Some(workspace_dir)) {
+            *self.models.write().await = loaded_models;
+        }
+        let _guard = self.rebuild_lock.lock().await;
         let next = build_registered_map(
             &tools_file.tools,
             &connections.connections,
             self.mcp_pool.all_discovered_tools().await,
         );
-        let marklet_home = self.effective_marklet_home().await;
-        if let Ok(loaded_models) = load_models_for_workspace(&marklet_home, Some(workspace_dir)) {
-            *self.models.write().await = loaded_models;
+        *self.local_tools.write().await = tools_file.tools.clone();
+        *self.connections.write().await = connections;
+        *self.workspace_config.write().await = ws_cfg;
+        *self.tools.write().await = next;
+        *self.sandbox_allowed_hosts.write().await = tools_file.sandbox_network.allowed_hosts.clone();
+    }
+
+    /// Synchronizes workspace tools, connections, and MCP servers while preserving unchanged live MCP connections.
+    pub async fn sync_with_connections(
+        &self,
+        workspace_dir: &Path,
+        tools_file: &ToolsYamlFile,
+        connections: ConnectionsYamlFile,
+        ws_cfg: WorkspaceConfig,
+        force_reconnect_names: &HashSet<String>,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) {
+        {
+            let mut ws = self.workspace_dir.write().await;
+            *ws = workspace_dir.to_path_buf();
         }
+        register_connection_secrets(&connections.connections, resolver, redactor);
+        {
+            // Publish updated local tools & connections before awaiting slow MCP handshakes so
+            // any concurrent MCP discovery rebuild observes the latest local tool definitions.
+            let _guard = self.rebuild_lock.lock().await;
+            let next = build_registered_map(
+                &tools_file.tools,
+                &connections.connections,
+                self.mcp_pool.all_discovered_tools().await,
+            );
+            *self.local_tools.write().await = tools_file.tools.clone();
+            *self.connections.write().await = connections.clone();
+            *self.workspace_config.write().await = ws_cfg.clone();
+            *self.tools.write().await = next;
+            *self.sandbox_allowed_hosts.write().await =
+                tools_file.sandbox_network.allowed_hosts.clone();
+        }
+        self.mcp_pool
+            .sync_servers_preserving_unchanged(
+                tools_file.mcp_servers.clone(),
+                workspace_dir,
+                force_reconnect_names,
+                resolver,
+                redactor,
+            )
+            .await;
+
+        let _guard = self.rebuild_lock.lock().await;
+        let next = build_registered_map(
+            &tools_file.tools,
+            &connections.connections,
+            self.mcp_pool.all_discovered_tools().await,
+        );
         *self.local_tools.write().await = tools_file.tools.clone();
         *self.connections.write().await = connections;
         *self.workspace_config.write().await = ws_cfg;
@@ -356,6 +414,7 @@ impl ToolRegistry {
     }
 
     async fn rebuild_registered_from_cached(&self) {
+        let _guard = self.rebuild_lock.lock().await;
         let local_tools = self.local_tools.read().await.clone();
         let connections = self.connections.read().await.connections.clone();
         let next = build_registered_map(
@@ -453,8 +512,8 @@ impl ToolRegistry {
     pub async fn reconnect_mcp(
         &self,
         server_name: &str,
-        tools_file: &ToolsYamlFile,
-        workspace_dir: &Path,
+        _tools_file: &ToolsYamlFile,
+        _workspace_dir: &Path,
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
     ) -> Result<McpServerStatus, String> {
@@ -462,8 +521,7 @@ impl ToolRegistry {
             .mcp_pool
             .reconnect(server_name, resolver, redactor)
             .await?;
-        self.refresh_tools_from_pool(tools_file, workspace_dir)
-            .await;
+        self.rebuild_registered_from_cached().await;
         Ok(status)
     }
 
@@ -471,7 +529,7 @@ impl ToolRegistry {
     pub async fn connect_mcp_if_needed(
         &self,
         server_name: &str,
-        tools_file: &ToolsYamlFile,
+        _tools_file: &ToolsYamlFile,
         resolver: &SecretResolver,
         redactor: &SecretRedactor,
     ) -> Result<McpServerStatus, String> {
@@ -480,32 +538,9 @@ impl ToolRegistry {
             .connect_if_not_connected(server_name, resolver, redactor)
             .await?;
         if status.state == McpServerState::Connected {
-            let ws = self.workspace_dir.read().await.clone();
-            self.refresh_tools_from_pool(tools_file, &ws).await;
+            self.rebuild_registered_from_cached().await;
         }
         Ok(status)
-    }
-
-    async fn refresh_tools_from_pool(&self, tools_file: &ToolsYamlFile, workspace_dir: &Path) {
-        let connections = self.connections.read().await.connections.clone();
-        let next = build_registered_map(
-            &tools_file.tools,
-            &connections,
-            self.mcp_pool.all_discovered_tools().await,
-        );
-        let _ = workspace_dir;
-        {
-            let mut local = self.local_tools.write().await;
-            *local = tools_file.tools.clone();
-        }
-        {
-            let mut guard = self.tools.write().await;
-            *guard = next;
-        }
-        {
-            let mut allowlist = self.sandbox_allowed_hosts.write().await;
-            *allowlist = tools_file.sandbox_network.allowed_hosts.clone();
-        }
     }
 
     pub async fn test_connection_by_name(

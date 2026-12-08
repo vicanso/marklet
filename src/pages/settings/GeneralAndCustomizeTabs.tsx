@@ -8,6 +8,7 @@ import {
   getDefaultEditorMode,
   getDefaultHomeTab,
   getEditorFontSize,
+  getNotificationPrefs,
   getOnboardingDismissed,
   getQuickRunPresets,
   getRecentRunsLimit,
@@ -15,6 +16,7 @@ import {
   getShowTestRunnerByDefault,
   getSidebarSections,
   getUiDensity,
+  type NotificationModePref,
   type QuickRunPreset,
   removeCustomTemplate,
   removeQuickRunPreset,
@@ -22,6 +24,7 @@ import {
   setDefaultEditorMode,
   setDefaultHomeTab,
   setEditorFontSize,
+  setNotificationMode,
   setOnboardingDismissed,
   setRecentRunsLimit,
   setShowDevGallery,
@@ -29,6 +32,7 @@ import {
   setSidebarSections,
   setUiDensity,
   type UiDensity,
+  updateNotificationPrefs,
 } from "../../lib/preferences";
 import {
   Badge,
@@ -45,6 +49,8 @@ import {
 } from "../../ui";
 
 export function GeneralSettingsTab() {
+  const notif = () => getNotificationPrefs();
+
   return (
     <View style={{ gap: 28 }}>
       <SettingsGroup
@@ -119,6 +125,86 @@ export function GeneralSettingsTab() {
             },
           ]}
         />
+      </SettingsGroup>
+
+      <SettingsGroup
+        title={L("System Notifications", "系统通知")}
+        hint={L(
+          "Receive OS alerts when workflows fail or pause for approval and input.",
+          "在工作流运行失败或等待授权审批、人工输入时发送系统通知。",
+        )}
+      >
+        <>
+          <SettingsItem first>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>
+                  {L("Notification Mode", "通知模式")}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                  {L(
+                    "Show banner with sound, silent banner only, or mute all OS notifications.",
+                    "选择正常提示音横幅、无声静音横幅，或静默关闭所有系统通知。",
+                  )}
+                </Text>
+              </View>
+              <Segmented
+                size="small"
+                value={notif().mode}
+                options={[
+                  { value: "enabled", label: L("Normal", "正常"), testID: "pref-notif-mode-enabled" },
+                  { value: "silent", label: L("Silent", "静音"), testID: "pref-notif-mode-silent" },
+                  { value: "muted", label: L("Muted", "静默关闭"), testID: "pref-notif-mode-muted" },
+                ]}
+                onChange={(v) => setNotificationMode(v as NotificationModePref)}
+              />
+            </View>
+          </SettingsItem>
+
+          <SettingsItem>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>
+                  {L("Failed runs", "任务失败通知")}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                  {L(
+                    "Alert when a top-level workflow run fails (excludes debug, eval, and sub-runs).",
+                    "工作流任务运行失败时通知（自动排除调试、评测及子工作流）。",
+                  )}
+                </Text>
+              </View>
+              <Switch
+                testID="pref-notif-failure-switch"
+                checked={notif().onFailure}
+                disabled={notif().mode === "muted"}
+                onChange={(checked) => updateNotificationPrefs({ onFailure: checked })}
+              />
+            </View>
+          </SettingsItem>
+
+          <SettingsItem>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>
+                  {L("Approvals & human input", "授权审批与人工输入")}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                  {L(
+                    "Alert when a workflow pauses waiting for tool approval or user input.",
+                    "任务暂停等待工具授权审批或人工输入时通知。",
+                  )}
+                </Text>
+              </View>
+              <Switch
+                testID="pref-notif-approval-switch"
+                checked={notif().onApproval}
+                disabled={notif().mode === "muted"}
+                onChange={(checked) => updateNotificationPrefs({ onApproval: checked })}
+              />
+            </View>
+          </SettingsItem>
+        </>
       </SettingsGroup>
 
       <SettingsGroup

@@ -1,4 +1,4 @@
-import { Notifications } from "nsh";
+import { batch, Notifications, untracked } from "nsh";
 import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { MarkletNative } from "marklet-native";
 import { initPreferences, L, setI18nStorageNamespace } from "../lib/i18n";
@@ -8,6 +8,7 @@ import {
   hydratePreferencesFromFile,
   initUserPreferences,
   type PreferencesFilePayload,
+  savePersistedDetachedPanels,
   savePersistedWorkspaceId,
   setPreferencesResetListener,
   setPrefsStorageNamespace,
@@ -34,21 +35,37 @@ import {
   createStarterPanel,
   currentWorkbenchState,
   deleteWorkspacePanel,
+  detachPanel,
+  detachedPanelWindowId,
   dispatchPanelUiEvent,
   disposeAllPanels,
+  disposeNonDetachedPanels,
+  dockAllDetachedPanels,
+  dockPanel,
   fetchPanelSnapshot,
+  focusDetachedPanel,
+  getDockedPanels,
+  getPanelEntry,
+  getPanelSnapshot,
   isPanelCapableSection,
+  isPanelDetached,
+  isPanelKeyLoading,
   isRightPanelVisible,
   mountPanel,
   openPanelSourceEditor,
+  panelKey,
   refreshPanels,
   reloadPanel,
+  reportPanelViewport,
+  restorePersistedDetachedPanels,
   savePanelSource,
   selectPanelTab,
   setPanelColumnWidth,
+  setPanelHostHandler,
   setPanelNavHandler,
   setPanelSourceDraft,
   syncPanelWorkbenchContext,
+  toggleDetachedPanelAlwaysOnTop,
   togglePanelColumn,
 } from "./panelsSlice";
 import { refreshModels, refreshTools } from "./registrySlice";
@@ -110,11 +127,15 @@ export {
   getActorsYamlDraft,
   getActivePanelName,
   getBootError,
+  getDetachedPanels,
   getPanelColumnWidth,
+  getPanelLoadingKeys,
   getPanels,
+  getPanelsByWorkspace,
   getPanelSnapshots,
   getPanelSourceDiagnostics,
   getPanelSourceDraft,
+  isPanelAutoCollapsed,
   isPanelColumnOpen,
   isPanelEmptyDrawerOpen,
   isPanelLoading,
@@ -165,8 +186,11 @@ export {
   getSessionHideEmpty,
   getSessions,
   getSessionSearchQuery,
+  getSessionsHasMore,
+  getSessionsPageLimit,
   getSessionSourceFilter,
   getSessionStatusFilter,
+  getSessionWorkflowFilter,
   getSessionWorkspaceFilter,
   getSettingsTab,
   getStatsOverview,
@@ -205,6 +229,7 @@ export {
   isKnowledgeGapsLoading,
   isNewRunModalOpen,
   isRunDetailOpen,
+  isSessionsLoading,
   isSidebarOpen,
   isStatsLoading,
   isTestsRunning,
@@ -256,6 +281,8 @@ export {
   consumeBackgroundDirtyFlags,
   decideApproval,
   handleIncomingEvent,
+  loadMoreSessions,
+  reconcileTrayRunsWithHealth,
   refreshApprovals,
   refreshHumanInputs,
   refreshSessions,
@@ -343,26 +370,60 @@ export {
   createStarterPanel,
   currentWorkbenchState,
   deleteWorkspacePanel,
+  detachPanel,
+  detachedPanelWindowId,
   dispatchPanelUiEvent,
   disposeAllPanels,
+  disposeNonDetachedPanels,
+  dockAllDetachedPanels,
+  dockPanel,
   fetchPanelSnapshot,
+  focusDetachedPanel,
+  getDockedPanels,
+  getPanelEntry,
+  getPanelSnapshot,
   isPanelCapableSection,
+  isPanelDetached,
+  isPanelKeyLoading,
   isRightPanelVisible,
   mountPanel,
   openPanelSourceEditor,
+  panelKey,
   refreshPanels,
   reloadPanel,
+  reportPanelViewport,
+  restorePersistedDetachedPanels,
   savePanelSource,
   selectPanelTab,
   setPanelColumnWidth,
   setPanelSourceDraft,
   syncPanelWorkbenchContext,
+  toggleDetachedPanelAlwaysOnTop,
   togglePanelColumn,
 } from "./panelsSlice";
 
 setPanelNavHandler({
-  openRun: openRunDetail,
-  openWorkflow: openWorkflowEditor,
+  openRun: async (traceId) => {
+    revealMainWindow();
+    await openRunDetail(traceId);
+  },
+  openWorkflow: async (workflowName, workspaceId) => {
+    revealMainWindow();
+    if (workspaceId && workspaceId !== getActiveWorkspaceId()) {
+      await selectWorkspace(workspaceId);
+    }
+    await openWorkflowEditor(workflowName);
+  },
+});
+
+setPanelHostHandler({
+  revealMainWindow,
+  selectWorkspace,
+  ensurePanelCapableSection: () => {
+    if (!isPanelCapableSection(storeSignals.section())) {
+      storeSignals.section.set("overview");
+    }
+  },
 });
 
 let stopEventListener: (() => void) | null = null;
@@ -373,14 +434,19 @@ let sectionSelectedBeforeBoot = false;
 
 export function hideMainWindowToTray() {
   setToastSuppressed(true);
+  const hasDetached = storeSignals.detachedPanels().length > 0;
   try {
-    MarkletNative.setUiVisible?.(false);
+    MarkletNative.setUiVisible?.(hasDetached);
   } catch {
     // ignore on older/mocked native module
   }
   storeSignals.commandPaletteOpen.set(false);
   storeSignals.newRunModalOpen.set(false);
-  void disposeAllPanels();
+  if (hasDetached) {
+    void disposeNonDetachedPanels();
+  } else {
+    void disposeAllPanels();
+  }
   pruneStreamingOutputs();
   if (storeSignals.windowVisible()) {
     storeSignals.windowVisible.set(false);
@@ -393,9 +459,14 @@ export async function syncAfterWindowReopen(): Promise<void> {
   const wsId = getActiveWorkspaceId();
   const tasks: Promise<unknown>[] = [];
   if (dirty.workspaceAll) {
-    tasks.push(loadWorkspaceResources(wsId), refreshSessions(), refreshHealth(), refreshStats());
+    tasks.push(
+      loadWorkspaceResources(wsId),
+      refreshSessions({ silent: true }),
+      refreshHealth(),
+      refreshStats(),
+    );
   } else {
-    if (dirty.sessions) tasks.push(refreshSessions());
+    if (dirty.sessions) tasks.push(refreshSessions({ silent: true }));
     if (dirty.health) tasks.push(refreshHealth());
     if (dirty.stats) tasks.push(refreshStats());
     if (dirty.schedules) tasks.push(refreshSchedules(wsId));
@@ -419,7 +490,7 @@ export async function syncAfterWindowReopen(): Promise<void> {
   }
   if (isRightPanelVisible()) {
     const activePanel = storeSignals.activePanelName();
-    if (activePanel && !storeSignals.panelSnapshots()[activePanel]) {
+    if (activePanel && !getPanelSnapshot(activePanel, wsId)) {
       tasks.push(mountPanel(activePanel, wsId));
     }
   }
@@ -470,6 +541,30 @@ export async function openRunDetail(traceId: string) {
   storeSignals.section.set("sessions");
   storeSignals.runDetailOpen.set(true);
   await selectTrace(traceId);
+}
+
+/** Jumps to Runs filtered to `workflowName` and refreshes immediately. */
+export async function openWorkflowRunHistory(workflowName: string) {
+  const trimmed = workflowName.trim();
+  if (!trimmed) return;
+  if (!storeSignals.booted()) {
+    sectionSelectedBeforeBoot = true;
+  }
+  batch(() => {
+    storeSignals.runDetailOpen.set(false);
+    storeSignals.selectedTraceId.set(null);
+    storeSignals.selectedDetail.set(null);
+    storeSignals.sessionWorkflowFilter.set(trimmed);
+    storeSignals.sessionStatusFilter.set("all");
+    storeSignals.sessionSourceFilter.set("all");
+    storeSignals.runsOriginFilter.set("all");
+    storeSignals.runsIncludeDebug.set(false);
+    storeSignals.sessionSearchQuery.set("");
+    storeSignals.sessionsPageLimit.set(100);
+    storeSignals.sessionsLoading.set(true);
+    selectSection("sessions");
+  });
+  await refreshSessions();
 }
 
 export async function openWorkflowEditor(name: string) {
@@ -527,37 +622,79 @@ async function loadWorkspaceResources(workspaceId: string) {
 }
 
 export async function selectWorkspace(workspaceId: string) {
-  storeSignals.activeWorkspaceId.set(workspaceId);
-  savePersistedWorkspaceId(workspaceId);
-  storeSignals.selectedWorkflowName.set(null);
-  storeSignals.workflowDetail.set(null);
-  storeSignals.liveRunRecords.set({});
-  storeSignals.panelSnapshots.set({});
-  storeSignals.panelSourceDrawerOpen.set(false);
-  storeSignals.panelEmptyDrawerOpen.set(false);
-  storeSignals.activePanelName.set(null);
+  const detachedKeys = new Set(
+    storeSignals.detachedPanels().map((d) => panelKey(d.workspaceId, d.panelName)),
+  );
+  batch(() => {
+    storeSignals.activeWorkspaceId.set(workspaceId);
+    savePersistedWorkspaceId(workspaceId);
+    storeSignals.selectedWorkflowName.set(null);
+    storeSignals.workflowDetail.set(null);
+    storeSignals.sessionWorkflowFilter.set("all");
+    storeSignals.sessionsPageLimit.set(100);
+    storeSignals.sessionsHasMore.set(false);
+    storeSignals.liveRunRecords.set({});
+    storeSignals.panelSnapshots.update((prev) => {
+      if (detachedKeys.size === 0) return {};
+      const kept: typeof prev = {};
+      for (const [k, snap] of Object.entries(prev)) {
+        if (detachedKeys.has(k)) kept[k] = snap;
+      }
+      return kept;
+    });
+    storeSignals.panelSourceDrawerOpen.set(false);
+    storeSignals.panelEmptyDrawerOpen.set(false);
+    storeSignals.panelAutoCollapsed.set(false);
+    storeSignals.activePanelName.set(null);
+  });
   await loadWorkspaceResources(workspaceId);
+  batch(() => {
+    const panelsInWs = storeSignals.panels();
+    const dockedInWs = getDockedPanels(workspaceId);
+    if (panelsInWs.length > 0 && dockedInWs.length === 0) {
+      storeSignals.panelAutoCollapsed.set(true);
+      storeSignals.panelColumnOpen.set(false);
+    } else {
+      storeSignals.panelAutoCollapsed.set(false);
+      storeSignals.panelColumnOpen.set(getPersistedPanelColumnOpen());
+    }
+  });
   await refreshStats();
   void syncPanelWorkbenchContext(workspaceId);
 }
 
 setPreferencesResetListener(() => {
-  storeSignals.sidebarOpen.set(true);
-  storeSignals.panelColumnOpen.set(true);
-  storeSignals.panelColumnWidth.set(340);
-  storeSignals.sessionWorkspaceFilter.set("all");
-  storeSignals.sessionStatusFilter.set("all");
-  storeSignals.sessionSourceFilter.set("all");
-  storeSignals.runsOriginFilter.set("all");
-  storeSignals.runsIncludeDebug.set(false);
-  storeSignals.sessionHideEmpty.set(false);
-  storeSignals.workflowDirectoryFilter.set("all");
-  storeSignals.toolsTab.set("connections");
-  storeSignals.statsRange.set("7d");
-  storeSignals.statsScope.set("workspace");
+  const activeWs = untracked(getActiveWorkspaceId);
+  batch(() => {
+    storeSignals.sidebarOpen.set(true);
+    storeSignals.panelColumnOpen.set(true);
+    storeSignals.panelColumnWidth.set(340);
+    storeSignals.detachedPanels.set([]);
+    storeSignals.panelAutoCollapsed.set(false);
+    if (!untracked(storeSignals.activePanelName)) {
+      const firstDocked = getDockedPanels(activeWs)[0]?.name ?? null;
+      if (firstDocked) {
+        storeSignals.activePanelName.set(firstDocked);
+      }
+    }
+    storeSignals.sessionWorkspaceFilter.set("all");
+    storeSignals.sessionWorkflowFilter.set("all");
+    storeSignals.sessionStatusFilter.set("all");
+    storeSignals.sessionSourceFilter.set("all");
+    storeSignals.runsOriginFilter.set("all");
+    storeSignals.runsIncludeDebug.set(false);
+    storeSignals.sessionHideEmpty.set(false);
+    storeSignals.sessionsPageLimit.set(100);
+    storeSignals.sessionsHasMore.set(false);
+    storeSignals.workflowDirectoryFilter.set("all");
+    storeSignals.toolsTab.set("tools");
+    storeSignals.statsRange.set("7d");
+    storeSignals.statsScope.set("workspace");
+  });
   void refreshSessions();
   void refreshStats();
   void refreshSchedules();
+  void syncPanelWorkbenchContext(activeWs);
 });
 
 export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
@@ -597,45 +734,48 @@ export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
         preferencesExists?: boolean;
         preferencesPath?: string;
       };
-      storeSignals.daemonUrl.set(info.daemonUrl);
-      storeSignals.daemonMode.set(info.mode);
-      storeSignals.daemonHealth.set(info.health);
-      storeSignals.workspaces.set(info.workspaces);
-      storeSignals.pendingApprovals.set(info.pendingApprovals ?? []);
-      updateDockBadge(getPendingAttentionCount());
-      void refreshHumanInputs().catch(() => {});
-
       const fallbackPrefsPath = info.markletHome ? `${info.markletHome}/config/preferences.yaml` : "";
-      const hydrated = hydratePreferencesFromFile(
-        info.preferences,
-        Boolean(info.preferencesExists),
-        info.preferencesPath || fallbackPrefsPath,
-      );
-      if (!sectionSelectedBeforeBoot) {
-        storeSignals.section.set(hydrated.default_home_tab);
-      }
-      if (!wasSidebarToggledBeforeBoot()) {
-        storeSignals.sidebarOpen.set(hydrated.sidebar_open);
-      }
-      storeSignals.panelColumnOpen.set(getPersistedPanelColumnOpen());
-      storeSignals.panelColumnWidth.set(getPersistedPanelColumnWidth());
+      let resolvedWs = info.workspaces[0]?.id ?? "starter";
+      batch(() => {
+        storeSignals.daemonUrl.set(info.daemonUrl);
+        storeSignals.daemonMode.set(info.mode);
+        storeSignals.daemonHealth.set(info.health);
+        storeSignals.workspaces.set(info.workspaces);
+        storeSignals.pendingApprovals.set(info.pendingApprovals ?? []);
+        updateDockBadge(getPendingAttentionCount());
 
-      const resolvedWs = info.workspaces.some((w) => w.id === hydrated.active_workspace_id)
-        ? hydrated.active_workspace_id
-        : (info.workspaces[0]?.id ?? "starter");
-      storeSignals.activeWorkspaceId.set(resolvedWs);
+        const hydrated = hydratePreferencesFromFile(
+          info.preferences,
+          Boolean(info.preferencesExists),
+          info.preferencesPath || fallbackPrefsPath,
+        );
+        if (!sectionSelectedBeforeBoot) {
+          storeSignals.section.set(hydrated.default_home_tab);
+        }
+        if (!wasSidebarToggledBeforeBoot()) {
+          storeSignals.sidebarOpen.set(hydrated.sidebar_open);
+        }
+        storeSignals.panelColumnOpen.set(getPersistedPanelColumnOpen());
+        storeSignals.panelColumnWidth.set(getPersistedPanelColumnWidth());
 
-      const resolvedWsFilter =
-        hydrated.sessions_workspace_filter === "all" ||
-        info.workspaces.some((w) => w.id === hydrated.sessions_workspace_filter)
-          ? hydrated.sessions_workspace_filter
-          : "all";
-      storeSignals.sessionWorkspaceFilter.set(resolvedWsFilter);
-      storeSignals.sessionStatusFilter.set(hydrated.sessions_status_filter);
-      storeSignals.sessionSourceFilter.set(hydrated.sessions_source_filter);
-      storeSignals.sessionHideEmpty.set(hydrated.sessions_hide_empty);
-      storeSignals.statsRange.set(hydrated.stats_range);
-      storeSignals.statsScope.set(hydrated.stats_scope);
+        resolvedWs = info.workspaces.some((w) => w.id === hydrated.active_workspace_id)
+          ? hydrated.active_workspace_id
+          : (info.workspaces[0]?.id ?? "starter");
+        storeSignals.activeWorkspaceId.set(resolvedWs);
+
+        const resolvedWsFilter =
+          hydrated.sessions_workspace_filter === "all" ||
+          info.workspaces.some((w) => w.id === hydrated.sessions_workspace_filter)
+            ? hydrated.sessions_workspace_filter
+            : "all";
+        storeSignals.sessionWorkspaceFilter.set(resolvedWsFilter);
+        storeSignals.sessionStatusFilter.set(hydrated.sessions_status_filter);
+        storeSignals.sessionSourceFilter.set(hydrated.sessions_source_filter);
+        storeSignals.sessionHideEmpty.set(hydrated.sessions_hide_empty);
+        storeSignals.statsRange.set(hydrated.stats_range);
+        storeSignals.statsScope.set(hydrated.stats_scope);
+      });
+      void refreshHumanInputs().catch(() => {});
 
       if (stopEventListener) {
         stopEventListener();
@@ -687,6 +827,8 @@ export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
         );
       }
       await Promise.all(criticalFetches);
+      const validWorkspaceIds = new Set(info.workspaces.map((w) => w.id));
+      await restorePersistedDetachedPanels(validWorkspaceIds);
       storeSignals.booted.set(true);
       const deferredFetches: Promise<unknown>[] = [
         ...(toolsFirst ? [] : [refreshConnections(resolvedWs)]),
@@ -744,6 +886,12 @@ export async function pickAndAddWorkspace(): Promise<void> {
 
 export async function removeWorkspace(id: string): Promise<void> {
   await apiJson("DELETE", `/api/v1/workspaces/${encodeURIComponent(id)}`);
+  const prevDetached = storeSignals.detachedPanels();
+  const nextDetached = prevDetached.filter((d) => d.workspaceId !== id);
+  if (nextDetached.length !== prevDetached.length) {
+    storeSignals.detachedPanels.set(nextDetached);
+    savePersistedDetachedPanels(nextDetached);
+  }
   const wsRes = await apiJson<{ workspaces: WorkspaceRecord[] }>("GET", "/api/v1/workspaces");
   storeSignals.workspaces.set(wsRes.workspaces);
   if (getActiveWorkspaceId() === id) {
@@ -751,4 +899,26 @@ export async function removeWorkspace(id: string): Promise<void> {
     await selectWorkspace(fallback);
   }
   pushToast({ title: L("Removed workspace", "已移除工作区"), tone: "info" });
+}
+
+export async function renameWorkspace(id: string, name: string): Promise<WorkspaceRecord> {
+  const trimmed = name.trim();
+  if (!trimmed) {
+    throw new Error(L("Workspace name cannot be empty.", "工作区名称不能为空。"));
+  }
+  const res = await apiJson<{ workspace: WorkspaceRecord }>(
+    "PATCH",
+    `/api/v1/workspaces/${encodeURIComponent(id)}`,
+    { name: trimmed },
+  );
+  const wsRes = await apiJson<{ workspaces: WorkspaceRecord[] }>("GET", "/api/v1/workspaces");
+  storeSignals.workspaces.set(wsRes.workspaces);
+  pushToast({
+    title: L(
+      `Renamed workspace to "${res.workspace.name}"`,
+      `已将工作区重命名为「${res.workspace.name}」`,
+    ),
+    tone: "success",
+  });
+  return res.workspace;
 }

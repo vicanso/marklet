@@ -11,7 +11,8 @@ pub const MAX_KV_KEY_CHARS: usize = 256;
 pub const MAX_KV_VALUE_BYTES: usize = 262_144;
 pub const MAX_KV_KEYS_PER_SCOPE: usize = 2_000;
 pub const MAX_KV_KEYS_PER_TOOL: usize = MAX_KV_KEYS_PER_SCOPE;
-pub const MAX_L1_KV_ENTRIES: usize = 4_096;
+pub const MAX_L1_KV_ENTRIES: usize = 1_024;
+pub const MAX_L1_KV_BYTES: usize = 8 * 1024 * 1024;
 pub const WORKSPACE_KV_OWNER: &str = "__workspace__";
 
 /// Isolation scope for `ctx.kv` entries (`tool` per-tool or `workspace` shared).
@@ -63,6 +64,7 @@ struct L1KvEntry {
     expires_at_ms: i64,
     last_access_seq: u64,
     memory_only: bool,
+    approx_bytes: usize,
 }
 
 pub(crate) enum L1KvLookup {
@@ -76,6 +78,7 @@ pub(crate) enum L1KvLookup {
 pub(crate) struct L1KvCache {
     entries: HashMap<(String, String, String), L1KvEntry>,
     seq: u64,
+    total_bytes: usize,
 }
 
 impl L1KvCache {
@@ -90,9 +93,9 @@ impl L1KvCache {
             return L1KvLookup::Miss;
         };
         if entry.expires_at_ms <= now_ms {
-            let was_mem_only = entry.memory_only;
-            self.entries.remove(&lookup_key);
-            return if was_mem_only {
+            let removed = self.entries.remove(&lookup_key).expect("checked present");
+            self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            return if removed.memory_only {
                 L1KvLookup::ExpiredMemoryOnly
             } else {
                 L1KvLookup::Miss
@@ -106,31 +109,50 @@ impl L1KvCache {
         L1KvLookup::Hit(val)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert(
         &mut self,
         workspace_id: &str,
         owner: &str,
         key: &str,
         value: Value,
+        approx_value_bytes: usize,
         expires_at_ms: i64,
         memory_only: bool,
         now_ms: i64,
     ) {
-        self.entries.retain(|_, v| v.expires_at_ms > now_ms);
+        self.purge_expired(now_ms);
         let cache_key = (workspace_id.to_string(), owner.to_string(), key.to_string());
-        while !self.entries.contains_key(&cache_key) && self.entries.len() >= MAX_L1_KV_ENTRIES {
-            if let Some(victim) = self
+        let entry_bytes = workspace_id.len() + owner.len() + key.len() + approx_value_bytes;
+        if let Some(prev) = self.entries.remove(&cache_key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_L1_KV_ENTRIES
+                || self.total_bytes.saturating_add(entry_bytes) > MAX_L1_KV_BYTES)
+        {
+            // Prefer evicting L2-backed entries first so `memory_only` items aren't lost early.
+            let victim = self
                 .entries
                 .iter()
+                .filter(|(_, entry)| !entry.memory_only)
                 .min_by_key(|(_, entry)| entry.last_access_seq)
-                .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&victim);
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_access_seq)
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(victim_key) = victim {
+                if let Some(removed) = self.entries.remove(&victim_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                }
             } else {
                 break;
             }
         }
         let seq = self.next_seq();
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.entries.insert(
             cache_key,
             L1KvEntry {
@@ -138,17 +160,23 @@ impl L1KvCache {
                 expires_at_ms,
                 last_access_seq: seq,
                 memory_only,
+                approx_bytes: entry_bytes,
             },
         );
     }
 
     pub(crate) fn remove(&mut self, workspace_id: &str, owner: &str, key: &str) {
-        self.entries
-            .remove(&(workspace_id.to_string(), owner.to_string(), key.to_string()));
+        if let Some(removed) =
+            self.entries
+                .remove(&(workspace_id.to_string(), owner.to_string(), key.to_string()))
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+        }
     }
 
     pub(crate) fn purge_expired(&mut self, now_ms: i64) {
         self.entries.retain(|_, v| v.expires_at_ms > now_ms);
+        self.total_bytes = self.entries.values().map(|v| v.approx_bytes).sum();
     }
 }
 
@@ -242,7 +270,16 @@ impl TursoStore {
             && exp_ms > now_ms
         {
             let mut l1 = self.l1_kv.lock().expect("l1_kv mutex");
-            l1.insert(workspace_id, owner, key, parsed.clone(), exp_ms, false, now_ms);
+            l1.insert(
+                workspace_id,
+                owner,
+                key,
+                parsed.clone(),
+                value_json.len(),
+                exp_ms,
+                false,
+                now_ms,
+            );
         }
         Ok(Some(parsed))
     }
@@ -258,6 +295,7 @@ impl TursoStore {
     ) -> Result<bool, String> {
         validate_kv_key(key)?;
         let encoded = serialize_kv_value(value)?;
+        let encoded_len = encoded.len();
         let now_dt = Utc::now();
         let now_ms = now_dt.timestamp_millis();
         let now = format_kv_timestamp(now_dt);
@@ -304,6 +342,7 @@ impl TursoStore {
                 owner,
                 key,
                 value.clone(),
+                encoded_len,
                 expires_at_ms,
                 true,
                 now_ms,
@@ -386,6 +425,7 @@ impl TursoStore {
             owner,
             key,
             value.clone(),
+            encoded_len,
             expires_at_ms,
             false,
             now_ms,
@@ -631,5 +671,78 @@ impl InMemoryKvOverlay {
         self.overrides
             .insert((owner, key.to_string()), OverlayKvEntry::Deleted);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn l1_kv_enforces_byte_budget_and_prefers_evicting_l2_entries() {
+        let mut cache = L1KvCache::default();
+        let now = 1_000_i64;
+        let ttl = 60_000_i64;
+        let chunk_bytes = MAX_KV_VALUE_BYTES;
+
+        // First insert a memory_only entry so it is older than subsequent L2 entries.
+        cache.insert(
+            "ws",
+            "tool",
+            "mem_key",
+            json!({"m": 1}),
+            100,
+            now + ttl,
+            true,
+            now,
+        );
+
+        // Fill with large L2-backed entries until byte budget triggers eviction.
+        let count_needed = (MAX_L1_KV_BYTES / chunk_bytes) + 4;
+        for i in 0..count_needed {
+            cache.insert(
+                "ws",
+                "tool",
+                &format!("k_{i}"),
+                json!({"i": i}),
+                chunk_bytes,
+                now + ttl,
+                false,
+                now,
+            );
+            assert!(cache.total_bytes <= MAX_L1_KV_BYTES);
+        }
+
+        // The older `memory_only` entry was preserved while L2-backed LRU entries were evicted.
+        assert!(matches!(
+            cache.get("ws", "tool", "mem_key", now),
+            L1KvLookup::Hit(_)
+        ));
+    }
+
+    #[test]
+    fn l1_kv_total_bytes_stays_accurate_across_overwrite_remove_and_expiry() {
+        let mut cache = L1KvCache::default();
+        let now = 1_000_i64;
+        cache.insert("w", "o", "a", json!(1), 500, now + 100, false, now);
+        assert_eq!(cache.total_bytes, 3 + 500);
+
+        // Overwrite same key updates total_bytes cleanly.
+        cache.insert("w", "o", "a", json!(2), 200, now + 100, false, now);
+        assert_eq!(cache.total_bytes, 3 + 200);
+
+        // Expiring on read subtracts bytes.
+        assert!(matches!(cache.get("w", "o", "a", now + 200), L1KvLookup::Miss));
+        assert_eq!(cache.total_bytes, 0);
+
+        // Re-insert one active and one short-lived entry, then purge_expired + remove.
+        cache.insert("w", "o", "keep", json!(1), 300, now + 1_000, false, now);
+        cache.insert("w", "o", "drop", json!(1), 400, now + 50, false, now);
+        cache.purge_expired(now + 100);
+        assert_eq!(cache.total_bytes, 6 + 300);
+
+        cache.remove("w", "o", "keep");
+        assert_eq!(cache.total_bytes, 0);
     }
 }

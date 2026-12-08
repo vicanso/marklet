@@ -5,7 +5,7 @@ use chrono::Utc;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::template::{render_string, render_tool_args, RunContext};
+use crate::config::template::{render_string_with_scope, render_tool_args_with_scope, TemplateScope};
 use crate::config::workflow::{parse_workflow_markdown, resolve_case_map, ParsedWorkflow, StepDefinition};
 use crate::llm::TokenUsage;
 use crate::registry::bash::{truncate_chars, ToolExecOutcome};
@@ -34,11 +34,11 @@ pub(super) async fn execute_tool_attempt(
     params: &ExecuteRunParams,
     run: &RunRecord,
     step_def: &StepDefinition,
-    ctx: &RunContext,
+    scope: &TemplateScope<'_>,
     call_id: String,
     attempt_cancel: &Option<CancellationToken>,
 ) -> AttemptResult {
-    let (tool_name, on_val, matched_case) = match resolve_tool_target(step_def, ctx) {
+    let (tool_name, on_val, matched_case) = match resolve_tool_target(step_def, scope) {
         Ok(res) => res,
         Err(e) => {
             return AttemptResult {
@@ -66,7 +66,7 @@ pub(super) async fn execute_tool_attempt(
         _ => None,
     };
 
-    let rendered_args = match render_tool_args(&step_def.args, ctx) {
+    let rendered_args = match render_tool_args_with_scope(&step_def.args, scope) {
         Ok(args) => args,
         Err(e) => {
             return AttemptResult {
@@ -163,10 +163,10 @@ pub(super) async fn execute_workflow_attempt(
     params: &ExecuteRunParams,
     run: &RunRecord,
     step_def: &StepDefinition,
-    ctx: &RunContext,
+    scope: &TemplateScope<'_>,
     attempt_cancel: &Option<CancellationToken>,
 ) -> AttemptResult {
-    match execute_single_subworkflow(params, run, step_def, ctx, attempt_cancel).await {
+    match execute_single_subworkflow(params, run, step_def, scope, attempt_cancel).await {
         Err(e) => AttemptResult {
             outcome: AttemptOutcome::FatalFailure {
                 error: e,
@@ -282,9 +282,10 @@ async fn execute_single_tool(
         .get_tool_info_or_connect(tool_name, &params.resolver, &params.redactor)
         .await;
     let requires_approval = tool_info.as_ref().map(|t| t.require_approval).unwrap_or(false);
-    let orig_args = rendered_args.clone();
     let mut effective_args = rendered_args;
-    let mut was_edited = false;
+    let mut orig_args: Option<Value> = None;
+    let orig_redacted_ver = params.redactor.version();
+    let orig_redacted = params.redactor.redact_json(&effective_args);
 
     if let Some(sb) = current_test_sandbox() {
         if let Some(mock_outcome) = sb.next_tool_mock(tool_name) {
@@ -336,7 +337,7 @@ async fn execute_single_tool(
                 trace_entry: Some(ToolCallTrace {
                     call_id,
                     tool_name: tool_name.to_string(),
-                    arguments: params.redactor.redact_json(&effective_args),
+                    arguments: orig_redacted,
                     original_args: None,
                     edited: false,
                     output_summary: truncate_chars(&content, 500),
@@ -368,7 +369,7 @@ async fn execute_single_tool(
                 trace_entry: Some(ToolCallTrace {
                     call_id,
                     tool_name: tool_name.to_string(),
-                    arguments: params.redactor.redact_json(&effective_args),
+                    arguments: orig_redacted,
                     original_args: None,
                     edited: false,
                     output_summary: truncate_chars(&err_msg, 500),
@@ -397,7 +398,7 @@ async fn execute_single_tool(
                 trace_entry: Some(ToolCallTrace {
                     call_id,
                     tool_name: tool_name.to_string(),
-                    arguments: params.redactor.redact_json(&effective_args),
+                    arguments: orig_redacted,
                     original_args: None,
                     edited: false,
                     output_summary: truncate_chars(&err_msg, 500),
@@ -429,7 +430,7 @@ async fn execute_single_tool(
             trace_entry: Some(ToolCallTrace {
                 call_id,
                 tool_name: tool_name.to_string(),
-                arguments: params.redactor.redact_json(&effective_args),
+                arguments: orig_redacted,
                 original_args: None,
                 edited: false,
                 output_summary: truncate_chars(&blocked_content, 500),
@@ -461,7 +462,7 @@ async fn execute_single_tool(
                 &run.workflow_name,
                 step_id,
                 tool_name,
-                params.redactor.redact_json(&effective_args),
+                orig_redacted.clone(),
                 tool_info.as_ref().map(|t| t.parameters.clone()),
                 params.approval_timeout_ms,
             ) => Some(d),
@@ -497,7 +498,7 @@ async fn execute_single_tool(
                         trace_entry: Some(ToolCallTrace {
                             call_id,
                             tool_name: tool_name.to_string(),
-                            arguments: params.redactor.redact_json(&effective_args),
+                            arguments: orig_redacted,
                             original_args: None,
                             edited: false,
                             output_summary: format!("APPROVAL_DENIED: {reason}"),
@@ -513,8 +514,7 @@ async fn execute_single_tool(
                     };
                 }
                 if let Some(edited_args) = decision.edited_args {
-                    effective_args = edited_args;
-                    was_edited = true;
+                    orig_args = Some(std::mem::replace(&mut effective_args, edited_args));
                 }
             }
         }
@@ -591,6 +591,25 @@ async fn execute_single_tool(
                 Some(st) => (st.executed_sql, st.limit_applied, st.row_count, st.result_preview),
                 None => (None, None, None, None),
             };
+            let (arguments, original_args) = match orig_args {
+                None => (
+                    if params.redactor.version() == orig_redacted_ver {
+                        orig_redacted
+                    } else {
+                        params.redactor.redact_json(&effective_args)
+                    },
+                    None,
+                ),
+                Some(orig) => (
+                    params.redactor.redact_json(&effective_args),
+                    Some(if params.redactor.version() == orig_redacted_ver {
+                        orig_redacted
+                    } else {
+                        params.redactor.redact_json(&orig)
+                    }),
+                ),
+            };
+            let was_edited = original_args.is_some();
             SingleToolExecResult {
                 status: if ok {
                     RunStatus::Completed
@@ -601,8 +620,8 @@ async fn execute_single_tool(
                 trace_entry: Some(ToolCallTrace {
                     call_id,
                     tool_name: tool_name.to_string(),
-                    arguments: params.redactor.redact_json(&effective_args),
-                    original_args: was_edited.then(|| params.redactor.redact_json(&orig_args)),
+                    arguments,
+                    original_args,
                     edited: was_edited,
                     output_summary: truncate_chars(&content, 500),
                     status: if ok { "ok" } else { "error" }.to_string(),
@@ -629,17 +648,17 @@ async fn execute_single_subworkflow(
     params: &ExecuteRunParams,
     parent_run: &RunRecord,
     step_def: &StepDefinition,
-    ctx: &RunContext,
+    scope: &TemplateScope<'_>,
     attempt_cancel: &Option<CancellationToken>,
 ) -> Result<(RunRecord, Option<String>, Option<String>), String> {
-    let (target_wf_name, on_val, matched_case) = resolve_sub_workflow_name(step_def, ctx)?;
-    let child_input = render_tool_args(&step_def.args, ctx).map_err(|e| e.to_string())?;
+    let (target_wf_name, on_val, matched_case) = resolve_sub_workflow_name(step_def, scope)?;
+    let child_input = render_tool_args_with_scope(&step_def.args, scope).map_err(|e| e.to_string())?;
     let ws_path = Path::new(&params.workspace.path);
     let child_wf = load_workspace_workflow(ws_path, &target_wf_name)?;
     let child_conversation_key = match &step_def.conversation {
         None => None,
         Some(conv_cfg) => {
-            let rendered = render_string(&conv_cfg.key, ctx).map_err(|e| e.to_string())?;
+            let rendered = render_string_with_scope(&conv_cfg.key, scope).map_err(|e| e.to_string())?;
             let trimmed = rendered.trim().to_string();
             if trimmed.is_empty() {
                 return Err(format!(
@@ -667,7 +686,7 @@ async fn execute_single_subworkflow(
     let child_actor = match &step_def.actor {
         None => parent_run.actor.clone(),
         Some(actor_map) => {
-            let rendered_id = render_string(&actor_map.id, ctx).map_err(|e| e.to_string())?;
+            let rendered_id = render_string_with_scope(&actor_map.id, scope).map_err(|e| e.to_string())?;
             let trimmed_id = rendered_id.trim().to_string();
             if trimmed_id.is_empty() {
                 return Err(format!(
@@ -678,7 +697,7 @@ async fn execute_single_subworkflow(
             let display_name = match &actor_map.display_name {
                 None => None,
                 Some(dn_tpl) => {
-                    let r = render_string(dn_tpl, ctx).map_err(|e| e.to_string())?;
+                    let r = render_string_with_scope(dn_tpl, scope).map_err(|e| e.to_string())?;
                     let t = r.trim().to_string();
                     if t.is_empty() {
                         None
@@ -777,7 +796,7 @@ async fn execute_single_subworkflow(
                         match serde_json::from_str::<Value>(&redacted)
                             .map_err(|e| format!("output_schema_violation: {e}"))
                             .and_then(|parsed| {
-                                let validator = jsonschema::validator_for(schema)
+                                let validator = crate::config::schema_cache::cached_validator(schema)
                                     .map_err(|e| format!("output_schema_violation: {e}"))?;
                                 let errs: Vec<String> = validator
                                     .iter_errors(&parsed)
@@ -878,7 +897,7 @@ async fn execute_single_subworkflow(
 
 fn resolve_tool_target(
     step_def: &StepDefinition,
-    ctx: &RunContext,
+    scope: &TemplateScope<'_>,
 ) -> Result<(String, Option<String>, Option<String>), String> {
     if let Some(static_tpl) = step_def
         .tool
@@ -890,7 +909,7 @@ fn resolve_tool_target(
     }
 
     let on_tpl = step_def.on.as_deref().unwrap_or("");
-    let on_val = render_string(on_tpl, ctx).map_err(|e| e.to_string())?;
+    let on_val = render_string_with_scope(on_tpl, scope).map_err(|e| e.to_string())?;
     let trimmed = on_val.trim().to_string();
     if let Some((matched_case, target)) = resolve_case_map(&step_def.cases, &trimmed) {
         return Ok((target.clone(), Some(trimmed), Some(matched_case)));
@@ -903,7 +922,7 @@ fn resolve_tool_target(
 
 fn resolve_sub_workflow_name(
     step_def: &StepDefinition,
-    ctx: &RunContext,
+    scope: &TemplateScope<'_>,
 ) -> Result<(String, Option<String>, Option<String>), String> {
     if let Some(static_tpl) = step_def
         .workflow
@@ -911,7 +930,7 @@ fn resolve_sub_workflow_name(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let rendered = render_string(static_tpl, ctx).map_err(|e| e.to_string())?;
+        let rendered = render_string_with_scope(static_tpl, scope).map_err(|e| e.to_string())?;
         let trimmed = rendered.trim().to_string();
         if trimmed.is_empty() {
             return Err(format!(
@@ -923,7 +942,7 @@ fn resolve_sub_workflow_name(
     }
 
     let on_tpl = step_def.on.as_deref().unwrap_or("");
-    let on_val = render_string(on_tpl, ctx).map_err(|e| e.to_string())?;
+    let on_val = render_string_with_scope(on_tpl, scope).map_err(|e| e.to_string())?;
     let trimmed = on_val.trim().to_string();
     if let Some((matched_case, target)) = resolve_case_map(&step_def.cases, &trimmed) {
         return Ok((target.clone(), Some(trimmed), Some(matched_case)));

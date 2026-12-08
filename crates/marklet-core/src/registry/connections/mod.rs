@@ -339,21 +339,7 @@ pub fn rewrite_source_ids_in_value(val: &mut Value, replacements: &[(String, Str
 }
 
 pub fn redact_json_strings(val: Value, redactor: &SecretRedactor) -> Value {
-    match val {
-        Value::String(s) => Value::String(redactor.redact_str(&s)),
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(|v| redact_json_strings(v, redactor))
-                .collect(),
-        ),
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, v)| (k, redact_json_strings(v, redactor)))
-                .collect(),
-        ),
-        other => other,
-    }
+    redactor.redact_json_strings(val)
 }
 
 pub fn resolve_connection_secret_str(

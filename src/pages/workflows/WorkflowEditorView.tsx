@@ -1,4 +1,4 @@
-import { keymap, Scroll, signal, Text, View } from "nsh";
+import { computed, keymap, Scroll, signal, Text, View } from "nsh";
 import { TokenBudgetBadge } from "../../components/TokenBudgetView";
 import {
   cleanDisallowedFieldsInDoc,
@@ -35,6 +35,7 @@ import {
   getWorkspaceEvalSuites,
   getWorkspaceTestSuites,
   isSidebarOpen,
+  openWorkflowRunHistory,
   reconnectMcpServer,
   selectSection,
   setSettingsTab,
@@ -126,10 +127,11 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
   const allDiagnostics = () => getWorkflowDetail()?.diagnostics ?? [];
   const parsedWorkflow = () => getWorkflowDetail()?.parsed ?? null;
 
-  const resolvedDiagnostics = (): ResolvedDiagnosticInfo[] =>
-    allDiagnostics().map((d) => resolveDiagnosticInfo(d, parsedWorkflow()));
+  const resolvedDiagnostics = computed<ResolvedDiagnosticInfo[]>(() =>
+    allDiagnostics().map((d) => resolveDiagnosticInfo(d, parsedWorkflow())),
+  );
 
-  const editorDiagnostics = (): EditorDiagnostic[] =>
+  const editorDiagnostics = computed<EditorDiagnostic[]>(() =>
     allDiagnostics().map((d) => ({
       range: {
         start: { line: d.line, column: d.column },
@@ -138,11 +140,15 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
       severity: d.severity,
       message: `[${d.code}] ${d.message}`,
       code: d.code,
-    }));
+    })),
+  );
 
-  const errorCount = () => allDiagnostics().filter((d) => d.severity === "error").length;
-  const nonVisualizable = () =>
-    hasNonVisualizableDiagnostics(allDiagnostics(), parsedWorkflow());
+  const errorCount = computed(() =>
+    allDiagnostics().filter((d) => d.severity === "error").length,
+  );
+  const nonVisualizable = computed(() =>
+    hasNonVisualizableDiagnostics(allDiagnostics(), parsedWorkflow()),
+  );
 
   const currentWfCanonicalName = () =>
     getWorkflowDetail()?.parsed?.name || getSelectedWorkflowName() || "";
@@ -150,7 +156,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
   const currentFileStem = () =>
     getWorkflowDetail()?.file_name?.replace(/\.md$/, "");
 
-  const testCaseCount = () => {
+  const testCaseCount = computed(() => {
     const selected = getSelectedWorkflowName();
     const canonical = currentWfCanonicalName();
     const stem = currentFileStem();
@@ -161,9 +167,9 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
         (stem && s.file_name === `${stem}.test.yaml`),
     );
     return suite?.cases.length ?? 0;
-  };
+  });
 
-  const evalCaseCount = () => {
+  const evalCaseCount = computed(() => {
     const selected = getSelectedWorkflowName();
     const canonical = currentWfCanonicalName();
     const stem = currentFileStem();
@@ -174,7 +180,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
         (stem && s.file_name === `${stem}.eval.yaml`),
     );
     return suite?.cases.length ?? 0;
-  };
+  });
 
   const locateDiagnosticTarget = (info: ResolvedDiagnosticInfo) => {
     problemsOpen.set(false);
@@ -609,6 +615,16 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
             </DropdownMenu>
           </If>
 
+          <IconButton
+            icon="activity"
+            size="sm"
+            label={L("Run history", "运行记录")}
+            testID="wf-editor-runs-btn"
+            onPress={() => {
+              const name = currentWfCanonicalName();
+              if (name) void openWorkflowRunHistory(name);
+            }}
+          />
           <IconButton
             icon="bookmark"
             size="sm"

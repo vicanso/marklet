@@ -38,6 +38,7 @@ tools:
     type: http
     description: >-
       通过企业微信群机器人 Webhook URL 发送 markdown_v2 格式通知，多个通知地址以 "," 分隔时会依次向每个地址发送消息。
+      markdown_v2 不支持在 content 中使用 `<@userid>` @群成员扩展语法（该扩展语法仅适用于 text / markdown 类型消息）。
       content 必须严格遵守企微 markdown_v2 支持的语法子集：
       1-6级标题（# 后需带空格）、*斜体*、**加粗**、无序/有序列表（支持缩进子列表）、
       1-3级引用（> / >> / >>>）、链接 [文字](url) 与图片 ![alt](url)、分割线 ---、
@@ -61,7 +62,7 @@ tools:
           description: "企业微信群机器人 Webhook 通知地址（多个地址以 \",\" 分隔，将依次发送多条），例如 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
         content:
           type: string
-          description: "markdown_v2 格式消息正文（仅支持 1-6级标题且#后加空格、*斜体*、**加粗**、无序/有序列表、1-3级引用、链接/图片、---分割线、行内/独立代码块、表格）"
+          description: "markdown_v2 格式消息正文（仅支持 1-6级标题且#后加空格、*斜体*、**加粗**、无序/有序列表、1-3级引用、链接/图片、---分割线、行内/独立代码块、表格；不支持 <@userid> @群成员扩展语法，@群成员需改用 text 或 markdown 消息类型）"
       required:
         - webhook_url
         - content

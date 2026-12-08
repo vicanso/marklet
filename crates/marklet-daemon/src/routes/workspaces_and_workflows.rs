@@ -27,30 +27,34 @@ pub(super) async fn health(State(state): State<Arc<DaemonState>>) -> impl IntoRe
     }
     let pending_approvals = state
         .store
-        .list_pending_approvals()
+        .count_pending_approvals()
         .await
-        .map(|v| v.len())
         .unwrap_or(0);
     let url = state.listen_url.read().await.clone();
-    let ws_count = state
-        .store
-        .list_workspaces()
-        .await
-        .map(|w| w.len())
-        .unwrap_or(0);
+    let runtime_list: Vec<_> = {
+        let runtimes = state.runtimes.read().await;
+        runtimes.values().cloned().collect()
+    };
+    let ws_count = if runtime_list.is_empty() {
+        state
+            .store
+            .list_workspaces()
+            .await
+            .map(|w| w.len())
+            .unwrap_or(0)
+    } else {
+        runtime_list.len()
+    };
     let mut mcp_connected = 0usize;
     let mut mcp_total = 0usize;
-    {
-        let runtimes = state.runtimes.read().await;
-        for rt in runtimes.values() {
-            for srv in rt.registry.mcp_statuses().await {
-                mcp_total += 1;
-                if matches!(
-                    srv.state,
-                    marklet_core::registry::mcp::McpServerState::Connected
-                ) {
-                    mcp_connected += 1;
-                }
+    for rt in runtime_list {
+        for srv in rt.registry.mcp_statuses().await {
+            mcp_total += 1;
+            if matches!(
+                srv.state,
+                marklet_core::registry::mcp::McpServerState::Connected
+            ) {
+                mcp_connected += 1;
             }
         }
     }
@@ -120,6 +124,30 @@ pub(super) async fn create_workspace(
     Ok(Json(json!({ "workspace": ws })))
 }
 
+#[derive(Deserialize)]
+pub(super) struct UpdateWorkspaceBody {
+    name: String,
+}
+
+pub(super) async fn update_workspace(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateWorkspaceBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let ws = state
+        .rename_workspace(&id, &body.name)
+        .await
+        .map_err(|e| {
+            let code = if e.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            api_err(code, e)
+        })?;
+    Ok(Json(json!({ "workspace": ws })))
+}
+
 pub(super) async fn delete_workspace(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
@@ -130,16 +158,51 @@ pub(super) async fn delete_workspace(
             "Cannot remove the built-in starter workspace",
         ));
     }
+    let mut ws_path = state
+        .store
+        .get_workspace(&id)
+        .await
+        .ok()
+        .flatten()
+        .map(|w| std::path::PathBuf::from(w.path));
     state
         .store
         .delete_workspace(&id)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    {
+    let removed_rt = {
         let mut guard = state.runtimes.write().await;
+        guard.remove(&id)
+    };
+    if ws_path.is_none() {
+        ws_path = removed_rt.map(|rt| std::path::PathBuf::from(&rt.workspace.path));
+    }
+    state.services.remove_workspace_services(&id).await;
+    state.dispose_panels(Some(&id)).await;
+    if let Some(dir) = ws_path {
+        let mut cache = state.workflow_dir_cache.write().await;
+        cache.remove(&dir.join("workflows"));
+    }
+    {
+        let mut guard = state.active_panel_workbench.write().await;
         guard.remove(&id);
     }
+    {
+        let mut guard = state.active_panel_workspace.write().await;
+        if guard.as_deref() == Some(id.as_str()) {
+            *guard = None;
+        }
+    }
+    {
+        let mut guard = state.self_config_write_until.write().await;
+        guard.remove(&id);
+    }
+    {
+        let mut guard = state.self_panel_write_until.write().await;
+        guard.retain(|(ws_id, _), _| ws_id != &id);
+    }
     state.refresh_trigger_watchers().await;
+    state.refresh_knowledge_watchers().await;
     Ok(Json(json!({ "deleted": id })))
 }
 

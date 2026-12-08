@@ -4,13 +4,21 @@ import type {
   DaemonHealth,
   HumanInputRequestRecord,
   ManagedServiceStatus,
+  RunRecord,
   SessionSummary,
   WorkflowSummary,
 } from "../store/types";
 import { L } from "./i18n";
-import type { QuickRunPreset } from "./preferences";
+import type { NotificationModePref, QuickRunPreset } from "./preferences";
 import { runStatusLabel } from "./statusFormat";
 import { formatDuration } from "./time";
+
+export interface TrayMenuDetachedPanel {
+  workspaceId: string;
+  panelName: string;
+  title?: string;
+  workspaceName?: string;
+}
 
 export interface TrayMenuState {
   workspaceName?: string | null;
@@ -18,12 +26,20 @@ export interface TrayMenuState {
   bootError?: string | null;
   runningCount: number;
   maturedRunningTraceIds?: readonly string[];
+  liveRunRecords?: Readonly<
+    Record<string, Pick<RunRecord, "trace_id" | "workflow_name" | "started_at" | "status">>
+  >;
   serviceStatuses: readonly ManagedServiceStatus[];
   pendingApprovals: readonly ApprovalRequestRecord[];
   pendingHumanInputs: readonly HumanInputRequestRecord[];
   pinnedPresets: readonly QuickRunPreset[];
   sessions: readonly SessionSummary[];
   workflows: readonly WorkflowSummary[];
+  nowMs?: number;
+  crashedServiceTtlMs?: number;
+  recentRunMaxAgeMs?: number;
+  notificationMode?: NotificationModePref;
+  detachedPanels?: readonly TrayMenuDetachedPanel[];
 }
 
 export interface TrayMenuCallbacks {
@@ -35,6 +51,9 @@ export interface TrayMenuCallbacks {
   onOpenBackgroundServices: () => void;
   onNewRun: () => void;
   onLaunchPreset: (preset: QuickRunPreset) => void;
+  onSetNotificationMode?: (mode: NotificationModePref) => void;
+  onFocusDetachedPanel?: (workspaceId: string, panelName: string) => void;
+  onDockAllDetachedPanels?: () => void;
   onQuit: () => void;
 }
 
@@ -42,10 +61,78 @@ export interface TrayDescriptor {
   tooltip: string;
   title: TrayTitleRun[] | undefined;
   menu: MenuItem[];
+  nextExpiryAtMs: number | null;
 }
 
+export const TRAY_CRASHED_SERVICE_TTL_MS = 10 * 60 * 1000;
+export const TRAY_RECENT_RUN_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 const MAX_TRAY_PENDING_ITEMS = 6;
 const MAX_TRAY_RECENT_RUNS = 5;
+
+function parseIsoMs(value?: string | null): number | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function sessionTimestampMs(s: SessionSummary): number | null {
+  return parseIsoMs(s.updated_at) ?? parseIsoMs(s.started_at);
+}
+
+function formatTrayRelativeTime(tsMs: number | null, nowMs: number): string {
+  if (tsMs === null) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - tsMs) / 1000));
+  if (diffSec < 60) return L("just now", "刚刚");
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return L(`${mins}m ago`, `${mins} 分钟前`);
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return L(`${hours}h ago`, `${hours} 小时前`);
+  const days = Math.floor(hours / 24);
+  return L(`${days}d ago`, `${days} 天前`);
+}
+
+function nextRecentRunRefreshAtMs(
+  tsMs: number | null,
+  nowMs: number,
+  maxAgeMs: number,
+): number | null {
+  if (tsMs === null || maxAgeMs <= 0) return null;
+  const expiresAt = tsMs + maxAgeMs;
+  if (expiresAt <= nowMs) return null;
+  const elapsedMs = Math.max(0, nowMs - tsMs);
+  const stepMs = elapsedMs < 3_600_000 ? 60_000 : elapsedMs < 86_400_000 ? 3_600_000 : 86_400_000;
+  const nextTick = tsMs + (Math.floor(elapsedMs / stepMs) + 1) * stepMs;
+  return Math.min(nextTick, expiresAt);
+}
+
+function serviceCrashTimestampMs(svc: ManagedServiceStatus): number | null {
+  return parseIsoMs(svc.stopped_at) ?? parseIsoMs(svc.started_at);
+}
+
+function isFreshCrashedService(
+  svc: ManagedServiceStatus,
+  nowMs: number,
+  ttlMs: number,
+): boolean {
+  if (svc.state !== "crashed") return false;
+  const ts = serviceCrashTimestampMs(svc);
+  if (ts === null) return true;
+  return nowMs - ts < ttlMs;
+}
+
+function isActivePendingApproval(apr: ApprovalRequestRecord, nowMs: number): boolean {
+  if (apr.status && apr.status !== "pending") return false;
+  const exp = parseIsoMs(apr.expires_at);
+  if (exp !== null && exp <= nowMs) return false;
+  return true;
+}
+
+function isActivePendingHumanInput(req: HumanInputRequestRecord, nowMs: number): boolean {
+  const exp = parseIsoMs(req.expires_at);
+  if (exp !== null && exp <= nowMs) return false;
+  return true;
+}
 
 function isIsolatedOrigin(source?: string | null, originKind?: string | null): boolean {
   const kind = (originKind || source || "").trim().toLowerCase();
@@ -64,15 +151,43 @@ export function buildTrayDescriptor(
   }
   const resolveWfTitle = (name: string) => wfTitleByName.get(name) ?? name;
 
+  const nowMs = state.nowMs ?? Date.now();
+  const crashedTtlMs = Math.max(0, state.crashedServiceTtlMs ?? TRAY_CRASHED_SERVICE_TTL_MS);
+  const recentMaxAgeMs = Math.max(0, state.recentRunMaxAgeMs ?? TRAY_RECENT_RUN_MAX_AGE_MS);
+
   const engineHealthy = Boolean(
     state.daemonHealth &&
       (!state.daemonHealth.status || state.daemonHealth.status === "ok") &&
       !state.bootError,
   );
-  const crashedServices = state.serviceStatuses.filter((s) => s.state === "crashed");
-  const pendingCount =
-    state.pendingApprovals.length + state.pendingHumanInputs.length;
+  const crashedServices = state.serviceStatuses.filter((s) =>
+    isFreshCrashedService(s, nowMs, crashedTtlMs),
+  );
+  const activePendingApprovals = state.pendingApprovals.filter((apr) =>
+    isActivePendingApproval(apr, nowMs),
+  );
+  const activePendingHumanInputs = state.pendingHumanInputs.filter((req) =>
+    isActivePendingHumanInput(req, nowMs),
+  );
+  const pendingCount = activePendingApprovals.length + activePendingHumanInputs.length;
   const runningCount = Math.max(0, state.runningCount);
+
+  let nextExpiryAtMs: number | null = null;
+  const considerExpiry = (ts: number | null) => {
+    if (ts !== null && ts > nowMs && (nextExpiryAtMs === null || ts < nextExpiryAtMs)) {
+      nextExpiryAtMs = ts;
+    }
+  };
+  for (const svc of crashedServices) {
+    const ts = serviceCrashTimestampMs(svc);
+    if (ts !== null) considerExpiry(ts + crashedTtlMs);
+  }
+  for (const apr of activePendingApprovals) {
+    considerExpiry(parseIsoMs(apr.expires_at));
+  }
+  for (const req of activePendingHumanInputs) {
+    considerExpiry(parseIsoMs(req.expires_at));
+  }
 
   let title: TrayTitleRun[] | undefined;
   if (!engineHealthy || crashedServices.length > 0) {
@@ -81,6 +196,49 @@ export function buildTrayDescriptor(
     title = [{ text: L(` ${pendingCount} pending`, ` ${pendingCount} 待处理`) }];
   } else if (runningCount > 0) {
     title = [{ text: L(` ${runningCount} running`, ` ${runningCount} 运行中`) }];
+  }
+
+  const activeRunningItems: Array<{
+    traceId: string;
+    workflowTitle: string;
+    startedAtMs: number | null;
+  }> = [];
+  if (runningCount > 0) {
+    const sessionByTraceId = new Map<string, SessionSummary>();
+    for (const s of state.sessions) {
+      sessionByTraceId.set(s.latest_trace_id, s);
+    }
+    const seenTraceIds = new Set<string>();
+    for (const traceId of state.maturedRunningTraceIds ?? []) {
+      if (!traceId || seenTraceIds.has(traceId)) continue;
+      const liveRec = state.liveRunRecords?.[traceId];
+      const sess = sessionByTraceId.get(traceId);
+      const wfName = liveRec?.workflow_name ?? sess?.workflow_name;
+      if (!wfName) continue;
+      seenTraceIds.add(traceId);
+      activeRunningItems.push({
+        traceId,
+        workflowTitle: resolveWfTitle(wfName),
+        startedAtMs: parseIsoMs(liveRec?.started_at ?? sess?.started_at),
+      });
+    }
+    if (activeRunningItems.length === 0 && !state.maturedRunningTraceIds) {
+      for (const s of state.sessions) {
+        if (isIsolatedOrigin(s.source, s.origin?.kind)) continue;
+        const isLive =
+          s.status === "running" ||
+          s.status === "queued" ||
+          s.status === "waiting_approval" ||
+          s.status === "waiting_input";
+        if (!isLive || seenTraceIds.has(s.latest_trace_id)) continue;
+        seenTraceIds.add(s.latest_trace_id);
+        activeRunningItems.push({
+          traceId: s.latest_trace_id,
+          workflowTitle: resolveWfTitle(s.workflow_name),
+          startedAtMs: parseIsoMs(s.started_at),
+        });
+      }
+    }
   }
 
   let statusItem: MenuItem;
@@ -101,16 +259,53 @@ export function buildTrayDescriptor(
       onSelect: actions.onOpenBackgroundServices,
     };
   } else if (runningCount > 0) {
-    statusItem = {
-      label:
-        runningCount === 1
-          ? L("Engine Healthy · 1 running — View Runs…", "引擎正常 · 1 条正在运行 — 查看…")
-          : L(
-              `Engine Healthy · ${runningCount} running — View Runs…`,
-              `引擎正常 · ${runningCount} 条正在运行 — 查看…`,
-            ),
-      onSelect: actions.onOpenRunsList,
-    };
+    if (runningCount === 1 && activeRunningItems.length === 1) {
+      const only = activeRunningItems[0];
+      statusItem = {
+        label: L(
+          `Running: ${only.workflowTitle} — View…`,
+          `正在运行：${only.workflowTitle} — 查看…`,
+        ),
+        onSelect: () => actions.onOpenRunDetail(only.traceId),
+      };
+    } else if (activeRunningItems.length > 0) {
+      const visibleActive = activeRunningItems.slice(0, MAX_TRAY_RECENT_RUNS);
+      for (const item of visibleActive) {
+        considerExpiry(nextRecentRunRefreshAtMs(item.startedAtMs, nowMs, recentMaxAgeMs));
+      }
+      statusItem = {
+        label: L(
+          `Running (${runningCount}): ${visibleActive[0].workflowTitle} +${runningCount - 1}`,
+          `正在运行 (${runningCount})：${visibleActive[0].workflowTitle} 等`,
+        ),
+        submenu: [
+          ...visibleActive.map((item) => {
+            const rel = formatTrayRelativeTime(item.startedAtMs, nowMs);
+            const timeText = rel ? ` · ${rel}` : "";
+            return {
+              label: `${item.workflowTitle}${timeText}`,
+              onSelect: () => actions.onOpenRunDetail(item.traceId),
+            } satisfies MenuItem;
+          }),
+          { type: "separator" },
+          {
+            label: L("View All Runs…", "查看全部运行记录…"),
+            onSelect: actions.onOpenRunsList,
+          },
+        ],
+      };
+    } else {
+      statusItem = {
+        label:
+          runningCount === 1
+            ? L("Engine Healthy · 1 running — View Runs…", "引擎正常 · 1 条正在运行 — 查看…")
+            : L(
+                `Engine Healthy · ${runningCount} running — View Runs…`,
+                `引擎正常 · ${runningCount} 条正在运行 — 查看…`,
+              ),
+        onSelect: actions.onOpenRunsList,
+      };
+    }
   } else {
     const wsLabel = state.workspaceName?.trim();
     statusItem = {
@@ -137,7 +332,7 @@ export function buildTrayDescriptor(
     });
 
     const combinedPending: Array<{ createdAt: string; item: MenuItem }> = [
-      ...state.pendingApprovals.map((apr) => ({
+      ...activePendingApprovals.map((apr) => ({
         createdAt: apr.created_at,
         item: {
           label: L(
@@ -147,7 +342,7 @@ export function buildTrayDescriptor(
           onSelect: () => actions.onOpenRunDetail(apr.trace_id),
         } satisfies MenuItem,
       })),
-      ...state.pendingHumanInputs.map((req) => ({
+      ...activePendingHumanInputs.map((req) => ({
         createdAt: req.created_at,
         item: {
           label: L(
@@ -212,9 +407,15 @@ export function buildTrayDescriptor(
       ) {
         return false;
       }
+      const ts = sessionTimestampMs(s);
+      if (ts !== null && nowMs - ts >= recentMaxAgeMs) return false;
       return true;
     })
     .slice(0, MAX_TRAY_RECENT_RUNS);
+
+  for (const s of recentRuns) {
+    considerExpiry(nextRecentRunRefreshAtMs(sessionTimestampMs(s), nowMs, recentMaxAgeMs));
+  }
 
   if (recentRuns.length > 0) {
     menu.push({
@@ -223,8 +424,10 @@ export function buildTrayDescriptor(
         ...recentRuns.map((s) => {
           const statusText = runStatusLabel(s.status);
           const durText = s.latency_ms > 0 ? ` · ${formatDuration(s.latency_ms)}` : "";
+          const relText = formatTrayRelativeTime(sessionTimestampMs(s), nowMs);
+          const timeText = relText ? ` · ${relText}` : "";
           return {
-            label: `${resolveWfTitle(s.workflow_name)} — ${statusText}${durText}`,
+            label: `${resolveWfTitle(s.workflow_name)} — ${statusText}${durText}${timeText}`,
             onSelect: () => actions.onOpenRunDetail(s.latest_trace_id),
           } satisfies MenuItem;
         }),
@@ -242,6 +445,46 @@ export function buildTrayDescriptor(
     });
   }
 
+  const detachedPanels = state.detachedPanels ?? [];
+  if (
+    detachedPanels.length > 0 &&
+    (actions.onFocusDetachedPanel || actions.onDockAllDetachedPanels)
+  ) {
+    const subItems: MenuItem[] = detachedPanels.map((p) => {
+      const displayTitle = p.title?.trim() || p.panelName;
+      const wsLabel = p.workspaceName?.trim();
+      return {
+        label: wsLabel ? `${displayTitle} (${wsLabel})` : displayTitle,
+        onSelect: () => actions.onFocusDetachedPanel?.(p.workspaceId, p.panelName),
+      };
+    });
+    if (actions.onDockAllDetachedPanels) {
+      subItems.push({ type: "separator" });
+      subItems.push({
+        label: L("Dock All to Main Window", "全部收回主窗口"),
+        onSelect: actions.onDockAllDetachedPanels,
+      });
+    }
+    menu.push({ type: "separator" });
+    menu.push({
+      label: L(
+        `Detached Panels (${detachedPanels.length})`,
+        `独立面板窗口 (${detachedPanels.length})`,
+      ),
+      submenu: subItems,
+    });
+  }
+
+  if (actions.onSetNotificationMode) {
+    menu.push({ type: "separator" });
+    const muted = state.notificationMode === "muted";
+    menu.push({
+      label: L("Mute System Notifications", "静默系统通知（免打扰）"),
+      checked: muted,
+      onSelect: () => actions.onSetNotificationMode!(muted ? "enabled" : "muted"),
+    });
+  }
+
   menu.push({ type: "separator" });
   menu.push({
     label: L("Quit Marklet", "退出 Marklet"),
@@ -252,5 +495,6 @@ export function buildTrayDescriptor(
     tooltip: L("Marklet Workflow Engine", "Marklet 工作流引擎"),
     title,
     menu,
+    nextExpiryAtMs,
   };
 }

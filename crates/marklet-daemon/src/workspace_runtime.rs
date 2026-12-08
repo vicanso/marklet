@@ -90,6 +90,8 @@ impl WorkspaceRuntime {
     }
 }
 
+const EVENT_BROADCAST_CAPACITY: usize = 128;
+
 impl DaemonState {
     /// Opens SQLite state, seeds the starter workspace, loads runtimes, and starts background watchers.
     pub async fn initialize(config: DaemonConfig) -> Result<Arc<Self>, String> {
@@ -103,7 +105,7 @@ impl DaemonState {
         store.recover_orphaned_runs().await?;
         ensure_starter_workspace(&config.marklet_home, &store).await?;
 
-        let (events_tx, _) = broadcast::channel(512);
+        let (events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let approval_broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
         let services = Arc::new(ServiceManager::new(events_tx.clone()));
 
@@ -124,6 +126,10 @@ impl DaemonState {
             approval_timeout_ms: config.approval_timeout_ms,
             listen_url: RwLock::new(None),
             mcp_reconnect_interval: Arc::new(RwLock::new(default_mcp_reconnect_interval())),
+            in_process_router: std::sync::Mutex::new(None),
+            workflow_dir_cache: RwLock::new(HashMap::new()),
+            self_config_write_until: RwLock::new(HashMap::new()),
+            self_panel_write_until: RwLock::new(HashMap::new()),
             prefs_lock: tokio::sync::Mutex::new(()),
             networks_lock: tokio::sync::Mutex::new(()),
             network_eval_cache: RwLock::new(crate::state_networks::NetworkEvalCache::default()),
@@ -146,11 +152,16 @@ impl DaemonState {
         });
 
         let workspaces = state.store.list_workspaces().await?;
-        for ws in workspaces {
-            if Path::new(&ws.path).exists() {
-                let _ = state.initialize_workspace_fast(&ws.id).await;
-            }
-        }
+        let init_futs = workspaces
+            .into_iter()
+            .filter(|ws| Path::new(&ws.path).exists())
+            .map(|ws| {
+                let state = state.clone();
+                async move {
+                    let _ = state.initialize_workspace_fast(&ws.id).await;
+                }
+            });
+        futures::future::join_all(init_futs).await;
         state.refresh_trigger_watchers().await;
 
         state.start_file_watcher().await;
@@ -226,6 +237,52 @@ impl DaemonState {
         }
         self.dispose_panels(None).await;
         self.services.shutdown_all().await;
+        if let Ok(mut guard) = self.in_process_router.lock() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) async fn mark_self_config_write(&self, workspace_id: &str) {
+        let mut guard = self.self_config_write_until.write().await;
+        guard.insert(
+            workspace_id.to_string(),
+            Instant::now() + Duration::from_millis(1500),
+        );
+    }
+
+    pub(crate) async fn consume_self_config_write(&self, workspace_id: &str) -> bool {
+        let mut guard = self.self_config_write_until.write().await;
+        let now = Instant::now();
+        guard.retain(|_, until| *until > now);
+        guard.remove(workspace_id).is_some()
+    }
+
+    pub(crate) async fn mark_self_panel_write(&self, workspace_id: &str, panel_name: &str) {
+        let mut guard = self.self_panel_write_until.write().await;
+        let now = Instant::now();
+        guard.retain(|_, until| *until > now);
+        guard.insert(
+            (workspace_id.to_string(), panel_name.to_string()),
+            now + Duration::from_millis(1500),
+        );
+    }
+
+    pub(crate) async fn is_self_panel_write(&self, workspace_id: &str, panel_name: &str) -> bool {
+        let mut guard = self.self_panel_write_until.write().await;
+        let now = Instant::now();
+        guard.retain(|_, until| *until > now);
+        guard
+            .get(&(workspace_id.to_string(), panel_name.to_string()))
+            .is_some_and(|until| *until > now)
+    }
+
+    pub(crate) async fn has_self_panel_write(&self, workspace_id: &str) -> bool {
+        let mut guard = self.self_panel_write_until.write().await;
+        let now = Instant::now();
+        guard.retain(|_, until| *until > now);
+        guard
+            .iter()
+            .any(|((ws_id, _), until)| ws_id == workspace_id && *until > now)
     }
 
     /// Starts the workspace `workflows/` and `config/` filesystem watcher.
@@ -321,7 +378,12 @@ impl DaemonState {
             }
         }
         if let Some(name) = changed.file_name().and_then(|n| n.to_str()) {
-            if name.ends_with(".db") || name.ends_with(".db-wal") || name.ends_with(".db-shm") {
+            if name.ends_with(".db")
+                || name.ends_with(".db-wal")
+                || name.ends_with(".db-shm")
+                || name == "marklet-panel.d.ts"
+                || name == "marklet-env.d.ts"
+            {
                 return true;
             }
         }
@@ -353,20 +415,66 @@ impl DaemonState {
                 .filter(|p| p.starts_with(&ws_path) && !Self::is_ignored_fs_change(&ws_path, p))
                 .collect();
             if !relevant_paths.is_empty() && reloaded.insert(ws.id.clone()) {
+                if relevant_paths
+                    .iter()
+                    .any(|p| p.extension().and_then(|x| x.to_str()) == Some("md"))
+                {
+                    let mut cache = self.workflow_dir_cache.write().await;
+                    cache.remove(&ws_path.join("workflows"));
+                }
+                let config_dir = ws_path.join("config");
                 let touches_config = relevant_paths
                     .iter()
-                    .any(|p| p.starts_with(ws_path.join("config")));
-                if touches_config {
+                    .any(|p| p.starts_with(&config_dir));
+                let suppressed_config = if touches_config {
+                    self.consume_self_config_write(&ws.id).await
+                } else {
+                    false
+                };
+                if touches_config && !suppressed_config {
                     let _ = self.reload_workspace(&ws.id).await;
                 }
+                let mut any_unsuppressed = false;
+                let mut saw_panel_dir = false;
                 for p in &relevant_paths {
-                    if p.starts_with(&panels_dir) && *p != &panels_dir {
-                        self.dispose_panel_by_path(&ws.id, p).await;
+                    if p.starts_with(&config_dir) {
+                        if !suppressed_config {
+                            any_unsuppressed = true;
+                        }
+                        continue;
                     }
+                    if **p == panels_dir {
+                        saw_panel_dir = true;
+                        continue;
+                    }
+                    if p.starts_with(&panels_dir) {
+                        if p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.ends_with(".d.ts"))
+                        {
+                            continue;
+                        }
+                        let is_self = if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                            self.is_self_panel_write(&ws.id, stem).await
+                        } else {
+                            false
+                        };
+                        if !is_self {
+                            any_unsuppressed = true;
+                            self.dispose_panel_by_path(&ws.id, p).await;
+                        }
+                        continue;
+                    }
+                    any_unsuppressed = true;
                 }
-                let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
-                    workspace_id: ws.id,
-                });
+                if saw_panel_dir && !self.has_self_panel_write(&ws.id).await {
+                    any_unsuppressed = true;
+                }
+                if any_unsuppressed {
+                    let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+                        workspace_id: ws.id,
+                    });
+                }
             }
         }
         if paths
@@ -543,6 +651,24 @@ impl DaemonState {
 
     /// Reloads tools, MCP connections, schedules/services, and models for `workspace_id`.
     pub async fn reload_workspace(&self, workspace_id: &str) -> Result<Arc<WorkspaceRuntime>, String> {
+        self.reload_workspace_inner(workspace_id, None).await
+    }
+
+    /// Reloads workspace runtime after `secret_key` changed, reconnecting only MCP servers referencing it.
+    pub async fn reload_workspace_for_secret(
+        &self,
+        workspace_id: &str,
+        secret_key: &str,
+    ) -> Result<Arc<WorkspaceRuntime>, String> {
+        self.reload_workspace_inner(workspace_id, Some(secret_key))
+            .await
+    }
+
+    async fn reload_workspace_inner(
+        &self,
+        workspace_id: &str,
+        changed_secret_key: Option<&str>,
+    ) -> Result<Arc<WorkspaceRuntime>, String> {
         let cfg = self.load_workspace_configs(workspace_id).await?;
         let allow_autostart =
             std::env::var("MARKLET_DISABLE_SERVICES").ok().as_deref() != Some("1");
@@ -558,24 +684,47 @@ impl DaemonState {
             )
             .await;
 
-        let registry = Arc::new(ToolRegistry::new(cfg.ws_dir.clone()));
+        let prev_rt = {
+            let guard = self.runtimes.read().await;
+            guard.get(workspace_id).cloned()
+        };
+        let force_reconnect_names: HashSet<String> = match changed_secret_key {
+            Some(key) => cfg
+                .tools_file
+                .mcp_servers
+                .iter()
+                .filter(|srv| srv.references_secret(key))
+                .map(|srv| srv.name.clone())
+                .collect(),
+            None => HashSet::new(),
+        };
+
+        let registry = if let Some(prev) = prev_rt.as_ref() {
+            prev.registry.clone()
+        } else {
+            let r = Arc::new(ToolRegistry::new(cfg.ws_dir.clone()));
+            r.attach_store(workspace_id.to_string(), self.store.clone())
+                .await;
+            r.attach_marklet_home(self.marklet_home.clone()).await;
+            r
+        };
         registry
-            .attach_store(workspace_id.to_string(), self.store.clone())
-            .await;
-        registry
-            .attach_marklet_home(self.marklet_home.clone())
-            .await;
-        registry
-            .reload_with_connections(
+            .sync_with_connections(
                 &cfg.ws_dir,
                 &cfg.tools_file,
                 cfg.connections_file.clone(),
                 cfg.workspace_config.clone(),
+                &force_reconnect_names,
                 &cfg.resolver,
                 &cfg.redactor,
             )
             .await;
         registry.attach_models(cfg.models.clone()).await;
+
+        let connections_changed = prev_rt
+            .as_ref()
+            .map(|prev| prev.connections_file != cfg.connections_file)
+            .unwrap_or(true);
 
         let rt = Arc::new(WorkspaceRuntime {
             workspace: cfg.ws,
@@ -607,9 +756,13 @@ impl DaemonState {
             self.spawn_mcp_reconnect_if_needed(workspace_id.to_string(), rt.clone());
         }
 
-        self.spawn_workspace_knowledge_indexing(workspace_id.to_string(), rt.clone());
-        self.refresh_trigger_watchers().await;
-        self.refresh_knowledge_watchers().await;
+        if connections_changed {
+            self.spawn_workspace_knowledge_indexing(workspace_id.to_string(), rt.clone());
+            self.refresh_knowledge_watchers().await;
+        }
+        if changed_secret_key.is_none() {
+            self.refresh_trigger_watchers().await;
+        }
         Ok(rt)
     }
 
@@ -799,6 +952,58 @@ impl DaemonState {
             workspace_id: rec.id.clone(),
         });
         Ok(rec)
+    }
+
+    /// Renames a registered workspace's display name without altering its ID, disk path, or live connections.
+    pub async fn rename_workspace(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> Result<WorkspaceRecord, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("workspace name cannot be empty".to_string());
+        }
+        if trimmed.chars().count() > 80 {
+            return Err("workspace name must be 80 characters or fewer".to_string());
+        }
+        let existing = self
+            .store
+            .get_workspace(id)
+            .await?
+            .ok_or_else(|| format!("workspace `{id}` not found"))?;
+        let updated = WorkspaceRecord {
+            name: trimmed.to_string(),
+            ..existing
+        };
+        self.store.upsert_workspace(&updated).await?;
+        {
+            let mut guard = self.runtimes.write().await;
+            if let Some(existing_rt) = guard.get(id).cloned() {
+                let updated_rt = Arc::new(WorkspaceRuntime {
+                    workspace: updated.clone(),
+                    tools_file: existing_rt.tools_file.clone(),
+                    connections_file: existing_rt.connections_file.clone(),
+                    actors_file: existing_rt.actors_file.clone(),
+                    workspace_config: existing_rt.workspace_config.clone(),
+                    schedules_file: existing_rt.schedules_file.clone(),
+                    registry: existing_rt.registry.clone(),
+                    models: existing_rt.models.clone(),
+                    default_model: existing_rt.default_model.clone(),
+                    resolver: existing_rt.resolver.clone(),
+                    redactor: existing_rt.redactor.clone(),
+                    mcp_reconnect_active: AtomicBool::new(
+                        existing_rt.mcp_reconnect_active.load(Ordering::SeqCst),
+                    ),
+                });
+                guard.insert(id.to_string(), updated_rt);
+            }
+        }
+        self.services.update_workspace_name(id, &updated.name).await;
+        let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+            workspace_id: updated.id.clone(),
+        });
+        Ok(updated)
     }
 }
 

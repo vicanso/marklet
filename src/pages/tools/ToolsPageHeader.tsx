@@ -147,8 +147,8 @@ export function ToolsPageHeader(props: {
           size="small"
           value={props.tab}
           options={[
-            { value: "connections", label: L("Connections", "连接"), testID: "tools-tab-connections" },
             { value: "tools", label: L("Tools", "工具"), testID: "tools-tab-tools" },
+            { value: "connections", label: L("Connections", "连接"), testID: "tools-tab-connections" },
             { value: "services", label: L("Background Services", "后台服务"), testID: "tools-tab-services" },
           ]}
           onChange={(id) => props.onSelectTab(id as ToolsPageTab)}

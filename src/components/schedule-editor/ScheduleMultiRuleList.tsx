@@ -20,7 +20,7 @@ import {
   ToggleChipGroup,
 } from "../../ui";
 
-const RULE_INTERVAL_PRESETS = ["every 10s", "every 1m", "every 5m", "every 30m"] as const;
+const RULE_INTERVAL_PRESETS = ["every 5s", "every 10s", "every 1m", "every 5m", "every 30m"] as const;
 
 const WINDOW_PRESETS = [
   { value: "08:00-18:00", labelEn: "08:00-18:00", labelZh: "08:00-18:00" },

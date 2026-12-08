@@ -6,13 +6,13 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::config::template::{
-    expand_prompt_partials, render_json_value, render_string, EvidenceEntry, RunContext,
-    StepOutputValue,
+    expand_prompt_partials, render_json_value_with_scope, render_string, render_string_with_scope,
+    EvidenceEntry, RunContext, StepOutputValue, TemplateScope,
 };
 use crate::config::workflow::{resolve_case_map, StepDefinition, StepType, END_TARGET_ID};
 use crate::llm::TokenUsage;
 use crate::registry::bash::truncate_chars;
-use crate::store::trace_jsonl::append_step_trace;
+use crate::store::trace_jsonl::append_step_traces_async;
 
 use super::super::events::{
     BranchDecision, CitationRecord, RunEvent, RunRecord, RunStatus, StepExecutionRecord,
@@ -327,13 +327,14 @@ pub(super) async fn record_and_publish_step_finish(
                 guard.push(step_record.clone());
             }
         } else {
-            let _ = append_step_trace(
-                ws_path,
-                &run.workflow_name,
-                &run.session_id,
-                step_record,
-                &params.redactor,
-            );
+            let _ = append_step_traces_async(
+                ws_path.to_path_buf(),
+                run.workflow_name.clone(),
+                run.session_id.clone(),
+                vec![step_record.clone()],
+                params.redactor.as_ref().clone(),
+            )
+            .await;
         }
     }
     let _ = params.events_tx.send(RunEvent::StepFinished {
@@ -505,7 +506,8 @@ pub(super) fn resolve_foreach_items(
     let Some(expr) = foreach_expr.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(Vec::new());
     };
-    let val = render_json_value(&Value::String(expr.to_string()), ctx).map_err(|e| e.to_string())?;
+    let val = render_json_value_with_scope(&Value::String(expr.to_string()), &TemplateScope::new(ctx))
+        .map_err(|e| e.to_string())?;
     match val {
         Value::Array(arr) => Ok(arr),
         Value::Null => Ok(Vec::new()),
@@ -525,12 +527,12 @@ pub(super) fn resolve_foreach_items(
 
 pub(super) fn eval_optional_checkpoint(
     tpl: Option<&str>,
-    ctx: &RunContext,
+    scope: &TemplateScope<'_>,
 ) -> Result<Option<String>, String> {
     let Some(raw) = tpl.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let rendered = render_string(raw, ctx).map_err(|e| e.to_string())?;
+    let rendered = render_string_with_scope(raw, scope).map_err(|e| e.to_string())?;
     let trimmed = rendered.trim().to_string();
     if trimmed.is_empty() {
         Ok(None)
@@ -541,14 +543,14 @@ pub(super) fn eval_optional_checkpoint(
 
 pub(super) fn eval_set_state_entries(
     set_state: &BTreeMap<String, Value>,
-    snapshot: &RunContext,
+    scope: &TemplateScope<'_>,
 ) -> Result<Vec<(String, Value)>, String> {
     if set_state.is_empty() {
         return Ok(Vec::new());
     }
     let mut entries = Vec::with_capacity(set_state.len());
     for (k, v) in set_state {
-        let rendered = render_json_value(v, snapshot).map_err(|e| e.to_string())?;
+        let rendered = render_json_value_with_scope(v, scope).map_err(|e| e.to_string())?;
         entries.push((k.clone(), rendered));
     }
     Ok(entries)
@@ -562,11 +564,24 @@ pub(super) fn apply_set_state(
         return Ok(());
     }
     // Render against pre-update context so keys inside one step don't depend on iteration order.
-    let snapshot = ctx.clone();
-    for (k, v) in eval_set_state_entries(set_state, &snapshot)? {
+    let entries = eval_set_state_entries(set_state, &TemplateScope::new(ctx))?;
+    for (k, v) in entries {
         ctx.state.insert(k, v);
     }
     Ok(())
+}
+
+fn usize_decimal_digits(n: usize) -> usize {
+    if n == 0 {
+        1
+    } else {
+        n.ilog10() as usize + 1
+    }
+}
+
+fn formatted_entry_chars(e: &EvidenceEntry) -> usize {
+    // `[<step_id> #<visit>]\n<text>`
+    5 + e.step_id.chars().count() + usize_decimal_digits(e.visit) + e.text.chars().count()
 }
 
 pub(super) fn append_evidence_entry(
@@ -584,24 +599,23 @@ pub(super) fn append_evidence_entry(
     if max_chars == 0 {
         return;
     }
-    while ctx.context_entries.len() > 1 {
-        let total: usize = ctx
-            .context_entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| e.formatted().chars().count() + if i > 0 { 2 } else { 0 })
-            .sum();
-        if total <= max_chars {
-            break;
+    let n = ctx.context_entries.len();
+    if n > 1 {
+        let lengths: Vec<usize> = ctx.context_entries.iter().map(formatted_entry_chars).collect();
+        let mut total = lengths.iter().sum::<usize>() + 2 * (n - 1);
+        let mut drop_count = 0usize;
+        while n - drop_count > 1 && total > max_chars {
+            total -= lengths[drop_count] + 2;
+            drop_count += 1;
         }
-        ctx.context_entries.remove(0);
+        if drop_count > 0 {
+            ctx.context_entries.drain(0..drop_count);
+        }
     }
     if ctx.context_entries.len() == 1 {
         if let Some(only) = ctx.context_entries.first_mut() {
-            if only.formatted().chars().count() > max_chars {
-                let header_len = format!("[{} #{}]\n", only.step_id, only.visit)
-                    .chars()
-                    .count();
+            if formatted_entry_chars(only) > max_chars {
+                let header_len = 5 + only.step_id.chars().count() + usize_decimal_digits(only.visit);
                 let avail = max_chars.saturating_sub(header_len + 14);
                 only.text = format!("{}...[truncated]", truncate_chars(&only.text, avail));
             }

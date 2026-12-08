@@ -1,8 +1,14 @@
-import { Notifications, untracked } from "nsh";
+import { batch, Notifications, untracked } from "nsh";
 import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { L } from "../lib/i18n";
-import { savePersistedSessionFilters } from "../lib/preferences";
+import { getNotificationPrefs, savePersistedSessionFilters } from "../lib/preferences";
 import { isTerminalRunStatus } from "../lib/statusFormat";
+import {
+  planApprovalNotification,
+  planFailureNotification,
+  planHumanInputNotification,
+  type SystemNotificationPlan,
+} from "../lib/systemNotifications";
 import { dismissToast, pushToast } from "../ui";
 import { refreshActors, refreshConnections, refreshWorkspaceConfig } from "./connectionsSlice";
 import {
@@ -10,7 +16,13 @@ import {
   refreshRunFeedback,
   refreshWorkspaceEvals,
 } from "./evalsAndFeedbackSlice";
-import { fetchPanelSnapshot, refreshPanels, reloadPanel } from "./panelsSlice";
+import {
+  fetchPanelSnapshot,
+  getPanelSnapshot,
+  isPanelDetached,
+  refreshPanels,
+  reloadPanel,
+} from "./panelsSlice";
 import { refreshTools } from "./registrySlice";
 import {
   refreshHealth,
@@ -20,6 +32,8 @@ import {
 } from "./schedulesAndSystemSlice";
 import {
   apiJson,
+  appendStreamingText,
+  clearStreamingText,
   getActiveWorkspaceId,
   getPendingAttentionCount,
   getRunsIncludeDebug,
@@ -28,11 +42,17 @@ import {
   getSelectedTraceId,
   getSessionHideEmpty,
   getSessionSearchQuery,
+  getSessionsHasMore,
+  getSessionsPageLimit,
   getSessionSourceFilter,
   getSessionStatusFilter,
+  getSessionWorkflowFilter,
   getSessionWorkspaceFilter,
   getWorkflowLiveTraceId,
+  getWorkflows,
   isWindowVisible,
+  pruneStreamingText,
+  setStreamingText,
   storeSignals,
   updateDockBadge,
 } from "./state";
@@ -68,13 +88,27 @@ export interface BackgroundDirtyFlags {
 }
 
 export const TRAY_RUNNING_DELAY_MS = 1000;
-const MAX_TERMINAL_LIVE_RUNS = 60;
+const MAX_TERMINAL_LIVE_RUNS = 24;
+const MAX_TERMINAL_TRAY_RUN_IDS = 256;
 let notificationPermissionAsked = false;
 const activeTrayRuns = new Map<
   string,
-  { timer: ReturnType<typeof setTimeout> | null; matured: boolean }
+  { timer: ReturnType<typeof setTimeout> | null; matured: boolean; trackedAtMs: number }
 >();
+const terminalTrayRunIds = new Set<string>();
+let sessionsFetchSeq = 0;
 let mcpStatusRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+const watchedTraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const workspaceChangedTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let visibleEventRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+const visibleDirty = {
+  sessions: false,
+  health: false,
+  stats: false,
+  schedules: false,
+  workflowsWs: new Set<string>(),
+  knowledgeGapsWs: new Set<string>(),
+};
 const backgroundDirty: BackgroundDirtyFlags = {
   sessions: false,
   health: false,
@@ -128,24 +162,44 @@ function publishTrayMaturedRuns() {
   }
 }
 
+function rememberTerminalTrayRun(traceId: string) {
+  if (!traceId) return;
+  terminalTrayRunIds.delete(traceId);
+  terminalTrayRunIds.add(traceId);
+  while (terminalTrayRunIds.size > MAX_TERMINAL_TRAY_RUN_IDS) {
+    const oldest = terminalTrayRunIds.values().next().value;
+    if (oldest === undefined) break;
+    terminalTrayRunIds.delete(oldest);
+  }
+}
+
 export function trackTrayRunStarted(
   run: Pick<RunRecord, "trace_id" | "parent_trace_id" | "source" | "origin">,
   delayMs: number = TRAY_RUNNING_DELAY_MS,
 ) {
   if (!run.trace_id || run.parent_trace_id) return;
   if (isTrayIgnoredOrigin(run.source, run.origin?.kind)) return;
+  if (terminalTrayRunIds.has(run.trace_id)) return;
+  const existingLive = untracked(storeSignals.liveRunRecords)[run.trace_id];
+  if (existingLive && isTerminalRunStatus(existingLive.status)) return;
   if (activeTrayRuns.has(run.trace_id)) return;
 
+  const trackedAtMs = Date.now();
   const waitMs = Math.max(0, delayMs);
   if (waitMs === 0) {
-    activeTrayRuns.set(run.trace_id, { timer: null, matured: true });
+    activeTrayRuns.set(run.trace_id, { timer: null, matured: true, trackedAtMs });
     publishTrayMaturedRuns();
     return;
   }
 
-  const entry: { timer: ReturnType<typeof setTimeout> | null; matured: boolean } = {
+  const entry: {
+    timer: ReturnType<typeof setTimeout> | null;
+    matured: boolean;
+    trackedAtMs: number;
+  } = {
     timer: null,
     matured: false,
+    trackedAtMs,
   };
   entry.timer = setTimeout(() => {
     entry.timer = null;
@@ -157,6 +211,7 @@ export function trackTrayRunStarted(
 }
 
 export function trackTrayRunFinished(traceId: string) {
+  rememberTerminalTrayRun(traceId);
   const entry = activeTrayRuns.get(traceId);
   if (!entry) return;
   if (entry.timer) {
@@ -169,6 +224,18 @@ export function trackTrayRunFinished(traceId: string) {
   }
 }
 
+export function reconcileTrayRunsWithHealth(
+  activeRunsCount: number,
+  fetchStartedAtMs: number,
+) {
+  if (activeRunsCount > 0 || activeTrayRuns.size === 0) return;
+  for (const [traceId, entry] of [...activeTrayRuns.entries()]) {
+    if (entry.trackedAtMs <= fetchStartedAtMs) {
+      trackTrayRunFinished(traceId);
+    }
+  }
+}
+
 export function resetTrayRunTracking() {
   for (const entry of activeTrayRuns.values()) {
     if (entry.timer) {
@@ -176,6 +243,7 @@ export function resetTrayRunTracking() {
     }
   }
   activeTrayRuns.clear();
+  terminalTrayRunIds.clear();
   if (untracked(storeSignals.trayMaturedTraceIds).length > 0) {
     storeSignals.trayMaturedTraceIds.set([]);
   }
@@ -189,6 +257,148 @@ export function resetHiddenRunTracking() {
     clearTimeout(mcpStatusRefreshTimer);
     mcpStatusRefreshTimer = null;
   }
+  for (const timer of watchedTraceTimers.values()) {
+    clearTimeout(timer);
+  }
+  watchedTraceTimers.clear();
+  for (const timer of workspaceChangedTimers.values()) {
+    clearTimeout(timer);
+  }
+  workspaceChangedTimers.clear();
+  if (visibleEventRefreshTimer) {
+    clearTimeout(visibleEventRefreshTimer);
+    visibleEventRefreshTimer = null;
+  }
+  visibleDirty.sessions = false;
+  visibleDirty.health = false;
+  visibleDirty.stats = false;
+  visibleDirty.schedules = false;
+  visibleDirty.workflowsWs.clear();
+  visibleDirty.knowledgeGapsWs.clear();
+}
+
+function scheduleVisibleEventRefresh(opts: {
+  sessions?: boolean;
+  health?: boolean;
+  stats?: boolean;
+  schedules?: boolean;
+  workflowsWs?: string;
+  knowledgeGapsWs?: string;
+}) {
+  if (opts.sessions) visibleDirty.sessions = true;
+  if (opts.health) visibleDirty.health = true;
+  if (opts.stats) visibleDirty.stats = true;
+  if (opts.schedules) visibleDirty.schedules = true;
+  if (opts.workflowsWs) visibleDirty.workflowsWs.add(opts.workflowsWs);
+  if (opts.knowledgeGapsWs) visibleDirty.knowledgeGapsWs.add(opts.knowledgeGapsWs);
+
+  if (visibleEventRefreshTimer) return;
+  visibleEventRefreshTimer = setTimeout(() => {
+    visibleEventRefreshTimer = null;
+    if (!isDaemonConnected()) return;
+    if (!untracked(isWindowVisible)) {
+      if (visibleDirty.sessions) backgroundDirty.sessions = true;
+      if (visibleDirty.health) backgroundDirty.health = true;
+      if (visibleDirty.stats) backgroundDirty.stats = true;
+      if (visibleDirty.schedules) backgroundDirty.schedules = true;
+      if (visibleDirty.workflowsWs.has(getActiveWorkspaceId())) backgroundDirty.workflows = true;
+      if (visibleDirty.knowledgeGapsWs.has(getActiveWorkspaceId())) {
+        backgroundDirty.knowledgeGaps = true;
+      }
+      visibleDirty.sessions = false;
+      visibleDirty.health = false;
+      visibleDirty.stats = false;
+      visibleDirty.schedules = false;
+      visibleDirty.workflowsWs.clear();
+      visibleDirty.knowledgeGapsWs.clear();
+      return;
+    }
+
+    const doSessions = visibleDirty.sessions;
+    const doHealth = visibleDirty.health;
+    const doStats = visibleDirty.stats;
+    const doSchedules = visibleDirty.schedules;
+    const wfWsList = [...visibleDirty.workflowsWs];
+    const kgWsList = [...visibleDirty.knowledgeGapsWs];
+    visibleDirty.sessions = false;
+    visibleDirty.health = false;
+    visibleDirty.stats = false;
+    visibleDirty.schedules = false;
+    visibleDirty.workflowsWs.clear();
+    visibleDirty.knowledgeGapsWs.clear();
+
+    const activeWs = getActiveWorkspaceId();
+    if (doSessions) void refreshSessions({ silent: true });
+    if (doHealth) void refreshHealth();
+    if (doStats) void refreshStats();
+    if (doSchedules) void refreshSchedules();
+    for (const wsId of wfWsList) {
+      if (wsId === activeWs) void refreshWorkflows(wsId);
+    }
+    for (const wsId of kgWsList) {
+      if (wsId === activeWs) void refreshKnowledgeGaps(wsId);
+    }
+  }, 200);
+}
+
+function scheduleWorkspaceChangedRefresh(workspaceId: string) {
+  const prev = workspaceChangedTimers.get(workspaceId);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    workspaceChangedTimers.delete(workspaceId);
+    if (!isDaemonConnected()) return;
+    if (!untracked(isWindowVisible)) {
+      backgroundDirty.workflows = true;
+      backgroundDirty.tools = true;
+      backgroundDirty.schedules = true;
+      backgroundDirty.stats = true;
+      backgroundDirty.knowledgeGaps = true;
+      return;
+    }
+    if (workspaceId === getActiveWorkspaceId()) {
+      void refreshWorkflows(workspaceId);
+      void refreshTools(workspaceId);
+      void refreshConnections(workspaceId).catch(() => {});
+      void refreshActors(workspaceId).catch(() => {});
+      void refreshWorkspaceConfig(workspaceId).catch(() => {});
+      void refreshWorkspaceTests(workspaceId);
+      void refreshWorkspaceEvals(workspaceId);
+      void refreshKnowledgeGaps(workspaceId);
+      void refreshActiveWorkflowDiagnostics(workspaceId);
+      void refreshSchedules(workspaceId);
+      void refreshServices(workspaceId);
+      void refreshPanels(workspaceId).then((list) => {
+        const activePanel = untracked(storeSignals.activePanelName);
+        const entry = activePanel ? list.find((p) => p.name === activePanel) : null;
+        if (activePanel && getPanelSnapshot(activePanel, workspaceId) && entry && !entry.mounted) {
+          void reloadPanel(activePanel, workspaceId);
+        }
+        for (const p of list) {
+          if (
+            untracked(() => isPanelDetached(p.name, workspaceId)) &&
+            getPanelSnapshot(p.name, workspaceId) &&
+            !p.mounted
+          ) {
+            void reloadPanel(p.name, workspaceId);
+          }
+        }
+      });
+    } else if (untracked(storeSignals.detachedPanels).some((d) => d.workspaceId === workspaceId)) {
+      void refreshPanels(workspaceId).then((list) => {
+        for (const p of list) {
+          if (
+            untracked(() => isPanelDetached(p.name, workspaceId)) &&
+            getPanelSnapshot(p.name, workspaceId) &&
+            !p.mounted
+          ) {
+            void reloadPanel(p.name, workspaceId);
+          }
+        }
+      });
+    }
+    void refreshStats();
+  }, 300);
+  workspaceChangedTimers.set(workspaceId, timer);
 }
 
 function scheduleMcpStatusRefresh(workspaceId: string) {
@@ -241,29 +451,14 @@ function recordLiveRun(run: RunRecord) {
 }
 
 function clearStreamingOutput(traceId: string) {
-  if (!(traceId in untracked(storeSignals.streamingOutputs))) return;
-  storeSignals.streamingOutputs.update((prev) => {
-    if (!(traceId in prev)) return prev;
-    const next = { ...prev };
-    delete next[traceId];
-    return next;
-  });
+  clearStreamingText(traceId);
 }
 
 export function pruneStreamingOutputs() {
   const live = untracked(storeSignals.liveRunRecords);
-  storeSignals.streamingOutputs.update((prev) => {
-    let changed = false;
-    const next: Record<string, string> = {};
-    for (const [traceId, text] of Object.entries(prev)) {
-      const rec = live[traceId];
-      if (activeTrayRuns.has(traceId) || (rec && !isTerminalRunStatus(rec.status))) {
-        next[traceId] = text;
-      } else {
-        changed = true;
-      }
-    }
-    return changed ? next : prev;
+  pruneStreamingText((traceId) => {
+    const rec = live[traceId];
+    return activeTrayRuns.has(traceId) || Boolean(rec && !isTerminalRunStatus(rec.status));
   });
 }
 
@@ -308,15 +503,20 @@ export async function setRunsOriginFilter(
   opts?: { includeDebug?: boolean },
 ) {
   const normalized = origin.trim() || "all";
-  storeSignals.runsOriginFilter.set(normalized);
-  if (opts?.includeDebug !== undefined) {
-    storeSignals.runsIncludeDebug.set(opts.includeDebug);
-  }
+  batch(() => {
+    storeSignals.runsOriginFilter.set(normalized);
+    if (opts?.includeDebug !== undefined) {
+      storeSignals.runsIncludeDebug.set(opts.includeDebug);
+    }
+    storeSignals.sessionsPageLimit.set(100);
+    storeSignals.sessionsLoading.set(true);
+  });
   await refreshSessions();
 }
 
 export async function setSessionFilters(opts: {
   workspaceId?: string;
+  workflow?: string;
   status?: string;
   source?: string;
   origin?: string;
@@ -324,13 +524,20 @@ export async function setSessionFilters(opts: {
   hideEmpty?: boolean;
   q?: string;
 }) {
-  if (opts.workspaceId !== undefined) storeSignals.sessionWorkspaceFilter.set(opts.workspaceId);
-  if (opts.status !== undefined) storeSignals.sessionStatusFilter.set(opts.status);
-  if (opts.source !== undefined) storeSignals.sessionSourceFilter.set(opts.source);
-  if (opts.origin !== undefined) storeSignals.runsOriginFilter.set(opts.origin.trim() || "all");
-  if (opts.includeDebug !== undefined) storeSignals.runsIncludeDebug.set(opts.includeDebug);
-  if (opts.hideEmpty !== undefined) storeSignals.sessionHideEmpty.set(opts.hideEmpty);
-  if (opts.q !== undefined) storeSignals.sessionSearchQuery.set(opts.q);
+  batch(() => {
+    if (opts.workspaceId !== undefined) storeSignals.sessionWorkspaceFilter.set(opts.workspaceId);
+    if (opts.workflow !== undefined) {
+      storeSignals.sessionWorkflowFilter.set(opts.workflow.trim() || "all");
+    }
+    if (opts.status !== undefined) storeSignals.sessionStatusFilter.set(opts.status);
+    if (opts.source !== undefined) storeSignals.sessionSourceFilter.set(opts.source);
+    if (opts.origin !== undefined) storeSignals.runsOriginFilter.set(opts.origin.trim() || "all");
+    if (opts.includeDebug !== undefined) storeSignals.runsIncludeDebug.set(opts.includeDebug);
+    if (opts.hideEmpty !== undefined) storeSignals.sessionHideEmpty.set(opts.hideEmpty);
+    if (opts.q !== undefined) storeSignals.sessionSearchQuery.set(opts.q);
+    storeSignals.sessionsPageLimit.set(100);
+    storeSignals.sessionsLoading.set(true);
+  });
   if (
     opts.workspaceId !== undefined ||
     opts.status !== undefined ||
@@ -347,9 +554,21 @@ export async function setSessionFilters(opts: {
   await refreshSessions();
 }
 
-export async function refreshSessions() {
+export async function loadMoreSessions(step = 200) {
+  const nextLimit = Math.min(5000, getSessionsPageLimit() + Math.max(50, step));
+  storeSignals.sessionsPageLimit.set(nextLimit);
+  await refreshSessions({ silent: true });
+}
+
+export async function refreshSessions(opts?: { silent?: boolean }) {
+  const fetchSeq = ++sessionsFetchSeq;
+  const fetchStartedAtMs = Date.now();
+  if (!opts?.silent) {
+    storeSignals.sessionsLoading.set(true);
+  }
   const params: string[] = [];
   const ws = getSessionWorkspaceFilter();
+  const wf = getSessionWorkflowFilter().trim();
   const st = getSessionStatusFilter();
   const src = getSessionSourceFilter();
   const origin = getRunsOriginFilter().trim();
@@ -361,7 +580,9 @@ export async function refreshSessions() {
       .includes("debug");
   const hideEmpty = getSessionHideEmpty();
   const q = getSessionSearchQuery().trim();
+  const limit = getSessionsPageLimit();
   if (ws && ws !== "all") params.push(`workspace_id=${encodeURIComponent(ws)}`);
+  if (wf && wf !== "all") params.push(`workflow=${encodeURIComponent(wf)}`);
   if (st && st !== "all") params.push(`status=${encodeURIComponent(st)}`);
   if (origin && origin !== "all") {
     params.push(`origin=${encodeURIComponent(origin)}`);
@@ -372,63 +593,82 @@ export async function refreshSessions() {
   params.push("top_level=true");
   if (hideEmpty) params.push("hide_empty=true");
   if (q) params.push(`q=${encodeURIComponent(q)}`);
+  params.push(`limit=${limit}`);
   const qs = params.length > 0 ? `?${params.join("&")}` : "";
 
-  const res = await apiJson<{ sessions: SessionSummary[]; runs: RunRecord[] }>(
-    "GET",
-    `/api/v1/sessions${qs}`,
-  );
-  storeSignals.sessions.set(res.sessions);
-  storeSignals.runs.set(res.runs);
+  try {
+    const res = await apiJson<{
+      sessions: SessionSummary[];
+      runs: RunRecord[];
+      has_more?: boolean;
+    }>("GET", `/api/v1/sessions${qs}`);
+    if (fetchSeq !== sessionsFetchSeq) return;
+    batch(() => {
+      storeSignals.sessions.set(res.sessions);
+      storeSignals.runs.set(res.runs);
+      storeSignals.sessionsHasMore.set(Boolean(res.has_more));
+      storeSignals.sessionsLoading.set(false);
+    });
 
-  for (const run of res.runs) {
-    if (isTerminalRunStatus(run.status)) {
-      trackTrayRunFinished(run.trace_id);
-    }
-  }
-  const unfilteredSessions =
-    ws === "all" &&
-    st === "all" &&
-    src === "all" &&
-    (!origin || origin === "all") &&
-    !q;
-  if (unfilteredSessions) {
-    const activeIds = new Set<string>();
-    for (const s of res.sessions) {
-      const live =
-        s.status === "running" ||
-        s.status === "queued" ||
-        s.status === "waiting_approval" ||
-        s.status === "waiting_input";
-      if (!live) {
-        trackTrayRunFinished(s.latest_trace_id);
-        continue;
-      }
-      if (isTrayIgnoredOrigin(s.source, s.origin?.kind)) continue;
-      activeIds.add(s.latest_trace_id);
-      if (!activeTrayRuns.has(s.latest_trace_id)) {
-        const startedMs = Date.parse(s.started_at);
-        const elapsedMs = Number.isFinite(startedMs) ? Math.max(0, Date.now() - startedMs) : 0;
-        const remainingMs = Math.max(0, TRAY_RUNNING_DELAY_MS - elapsedMs);
-        trackTrayRunStarted(
-          {
-            trace_id: s.latest_trace_id,
-            parent_trace_id: null,
-            source: s.source,
-            origin: s.origin,
-          },
-          remainingMs,
-        );
+    for (const run of res.runs) {
+      if (isTerminalRunStatus(run.status)) {
+        trackTrayRunFinished(run.trace_id);
       }
     }
-  }
+    const unfilteredSessions =
+      ws === "all" &&
+      (!wf || wf === "all") &&
+      st === "all" &&
+      src === "all" &&
+      (!origin || origin === "all") &&
+      !q;
+    if (unfilteredSessions) {
+      const activeIds = new Set<string>();
+      for (const s of res.sessions) {
+        const live =
+          s.status === "running" ||
+          s.status === "queued" ||
+          s.status === "waiting_approval" ||
+          s.status === "waiting_input";
+        if (!live) {
+          trackTrayRunFinished(s.latest_trace_id);
+          continue;
+        }
+        if (isTrayIgnoredOrigin(s.source, s.origin?.kind)) continue;
+        activeIds.add(s.latest_trace_id);
+        if (!activeTrayRuns.has(s.latest_trace_id)) {
+          const startedMs = Date.parse(s.started_at);
+          const elapsedMs = Number.isFinite(startedMs) ? Math.max(0, Date.now() - startedMs) : 0;
+          const remainingMs = Math.max(0, TRAY_RUNNING_DELAY_MS - elapsedMs);
+          trackTrayRunStarted(
+            {
+              trace_id: s.latest_trace_id,
+              parent_trace_id: null,
+              source: s.source,
+              origin: s.origin,
+            },
+            remainingMs,
+          );
+        }
+      }
+      for (const [traceId, entry] of [...activeTrayRuns.entries()]) {
+        if (!activeIds.has(traceId) && entry.trackedAtMs <= fetchStartedAtMs) {
+          trackTrayRunFinished(traceId);
+        }
+      }
+    }
 
-  if (!getSelectedTraceId() && res.runs.length > 0) {
-    const firstId = res.runs[0].trace_id;
-    if (storeSignals.runDetailOpen()) {
-      await selectTrace(firstId);
-    } else {
-      storeSignals.selectedTraceId.set(firstId);
+    if (!getSelectedTraceId() && res.runs.length > 0) {
+      const firstId = res.runs[0].trace_id;
+      if (storeSignals.runDetailOpen()) {
+        await selectTrace(firstId);
+      } else {
+        storeSignals.selectedTraceId.set(firstId);
+      }
+    }
+  } finally {
+    if (fetchSeq === sessionsFetchSeq && untracked(storeSignals.sessionsLoading)) {
+      storeSignals.sessionsLoading.set(false);
     }
   }
 }
@@ -492,15 +732,17 @@ export async function startWorkflowRun(opts: {
     ...(opts.actor ? { actor: opts.actor } : {}),
     ...(opts.conversation ? { conversation: opts.conversation } : {}),
   });
-  storeSignals.workflowLiveTraceId.set(res.run.trace_id);
-  storeSignals.selectedTraceId.set(res.run.trace_id);
-  recordLiveRun(res.run);
-  if (opts.switchToSessions) {
-    storeSignals.section.set("sessions");
-    storeSignals.runDetailOpen.set(true);
-  }
-  await refreshSessions();
-  await selectTrace(res.run.trace_id);
+  batch(() => {
+    storeSignals.workflowLiveTraceId.set(res.run.trace_id);
+    storeSignals.selectedTraceId.set(res.run.trace_id);
+    recordLiveRun(res.run);
+    if (opts.switchToSessions) {
+      storeSignals.section.set("sessions");
+      storeSignals.runDetailOpen.set(true);
+    }
+  });
+  await refreshSessions({ silent: true });
+  await refreshWatchedTrace(res.run.trace_id, { skipFeedback: true });
   return res.run;
 }
 
@@ -510,7 +752,7 @@ export async function cancelRun(traceId: string): Promise<void> {
     `/api/v1/runs/${encodeURIComponent(traceId)}/cancel`,
   );
   recordLiveRun(res.run);
-  await Promise.all([refreshSessions(), refreshApprovals(), refreshHealth(), refreshStats()]);
+  await Promise.all([refreshSessions({ silent: true }), refreshApprovals(), refreshHealth(), refreshStats()]);
   if (getSelectedTraceId() === traceId) {
     await selectTrace(traceId);
   }
@@ -598,6 +840,35 @@ export async function submitHumanInput(
   });
 }
 
+async function deliverSystemNotification(plan: SystemNotificationPlan | null) {
+  if (!plan || !desktopAvailable) return;
+  try {
+    if (plan.requestAttention) {
+      const win = Window.get("main");
+      if (win && !win.state()?.focused) {
+        win.requestAttention({ critical: false });
+      }
+    }
+    if (!notificationPermissionAsked) {
+      notificationPermissionAsked = true;
+      await Notifications.requestPermission();
+    }
+    await Notifications.show({
+      id: plan.id,
+      title: plan.title,
+      body: plan.body,
+      silent: plan.silent,
+    });
+  } catch {
+    // Notifications return "unavailable" inside unbundled `nsh run` hosts
+  }
+}
+
+function closeTraceNotification(traceId: string) {
+  if (!desktopAvailable || !traceId) return;
+  void Notifications.close(`trace:${traceId}`).catch(() => {});
+}
+
 async function notifyPendingApproval(apr: ApprovalRequestRecord) {
   if (untracked(isWindowVisible)) {
     pushToast({
@@ -609,41 +880,88 @@ async function notifyPendingApproval(apr: ApprovalRequestRecord) {
     });
   }
 
-  if (!desktopAvailable) return;
-  try {
-    const win = Window.get("main");
-    if (win && !win.state()?.focused) {
-      win.requestAttention({ critical: false });
-    }
-    if (!notificationPermissionAsked) {
-      notificationPermissionAsked = true;
-      await Notifications.requestPermission();
-    }
-    await Notifications.show({
-      id: `trace:${apr.trace_id}`,
-      title: L("Marklet Approval Required", "Marklet 需要审批"),
-      body: L(
-        `${apr.workflow_name} wants to run ${apr.tool_name}`,
-        `${apr.workflow_name} 请求运行 ${apr.tool_name}`,
-      ),
+  const plan = planApprovalNotification(apr, getNotificationPrefs(), untracked(getWorkflows));
+  await deliverSystemNotification(plan);
+}
+
+async function notifyPendingHumanInput(
+  req: Pick<HumanInputRequestRecord, "request_id" | "trace_id" | "workflow_name" | "step_id" | "prompt">,
+) {
+  if (untracked(isWindowVisible)) {
+    pushToast({
+      id: `inp_${req.request_id}`,
+      title: L(`Input needed: ${req.workflow_name}`, `等待人工输入：${req.workflow_name}`),
+      description: req.step_id,
+      tone: "warning",
+      timeoutMs: 8000,
     });
-  } catch {
-    // Notifications return "unavailable" inside unbundled `nsh run` hosts
   }
+
+  const plan = planHumanInputNotification(req, getNotificationPrefs(), untracked(getWorkflows));
+  await deliverSystemNotification(plan);
+}
+
+async function notifyFailedRun(run: RunRecord) {
+  const plan = planFailureNotification(run, getNotificationPrefs(), untracked(getWorkflows));
+  await deliverSystemNotification(plan);
 }
 
 function isDaemonConnected(): boolean {
   return untracked(storeSignals.booted) || untracked(storeSignals.daemonHealth) !== null;
 }
 
-function refreshIfWatchingTrace(traceId: string) {
+async function refreshWatchedTrace(traceId: string, opts?: { skipFeedback?: boolean }) {
+  const watchSelected = untracked(getSelectedTraceId) === traceId;
+  const watchLive = untracked(getWorkflowLiveTraceId) === traceId;
+  if (!watchSelected && !watchLive) return;
+  try {
+    const res = await apiJson<{ detail: RunDetail }>(
+      "GET",
+      `/api/v1/runs/${encodeURIComponent(traceId)}`,
+    );
+    batch(() => {
+      if (untracked(getSelectedTraceId) === traceId) {
+        storeSignals.selectedDetail.set(res.detail);
+      }
+      if (untracked(getWorkflowLiveTraceId) === traceId) {
+        storeSignals.workflowLiveDetail.set(res.detail);
+      }
+      recordLiveRun(res.detail.run);
+    });
+    if (!opts?.skipFeedback && isTerminalRunStatus(res.detail.run.status)) {
+      void refreshRunFeedback(res.detail.run.workspace_id, res.detail.run.trace_id);
+    }
+  } catch {
+    // ignore transient fetch errors while watching
+  }
+}
+
+function refreshIfWatchingTrace(
+  traceId: string,
+  opts?: { immediate?: boolean; skipFeedback?: boolean },
+) {
   if (!isDaemonConnected()) return;
-  if (traceId === getSelectedTraceId()) {
-    void selectTrace(traceId);
+  const watchSelected = untracked(getSelectedTraceId) === traceId;
+  const watchLive = untracked(getWorkflowLiveTraceId) === traceId;
+  if (!watchSelected && !watchLive) return;
+
+  if (opts?.immediate) {
+    const pending = watchedTraceTimers.get(traceId);
+    if (pending) {
+      clearTimeout(pending);
+      watchedTraceTimers.delete(traceId);
+    }
+    void refreshWatchedTrace(traceId, { skipFeedback: opts.skipFeedback });
+    return;
   }
-  if (traceId === getWorkflowLiveTraceId()) {
-    void refreshWorkflowLiveDetail(traceId);
-  }
+
+  if (watchedTraceTimers.has(traceId)) return;
+  const timer = setTimeout(() => {
+    watchedTraceTimers.delete(traceId);
+    if (!isDaemonConnected()) return;
+    void refreshWatchedTrace(traceId, { skipFeedback: opts?.skipFeedback ?? true });
+  }, 100);
+  watchedTraceTimers.set(traceId, timer);
 }
 
 function isWatchingTrace(traceId: string): boolean {
@@ -689,6 +1007,7 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
     case "approval_resolved": {
       const apr = evt.data.approval;
       dismissToast(`apr_${apr.approval_id}`);
+      closeTraceNotification(apr.trace_id);
       backgroundDirty.sessions = true;
       backgroundDirty.stats = true;
       backgroundDirty.watchedTrace = true;
@@ -709,10 +1028,13 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       if (daemonReady) {
         void refreshHumanInputs();
       }
+      void notifyPendingHumanInput(req);
       break;
     }
     case "human_input_resolved": {
       const ev = evt.data;
+      dismissToast(`inp_${ev.request_id}`);
+      closeTraceNotification(ev.trace_id);
       storeSignals.pendingHumanInputs.update((list) =>
         list.filter((item) => item.request_id !== ev.request_id),
       );
@@ -754,6 +1076,9 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
         backgroundDirty.watchedTrace = true;
       }
       upsertTraySessionFromFinishedRun(r);
+      if (r.status === "failed") {
+        void notifyFailedRun(r);
+      }
       break;
     }
     case "mcp_status_changed": {
@@ -769,10 +1094,33 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       if (evt.data.workspace_id === untracked(getActiveWorkspaceId)) {
         backgroundDirty.workspaceAll = true;
       }
+      if (
+        daemonReady &&
+        untracked(storeSignals.detachedPanels).some((d) => d.workspaceId === evt.data.workspace_id)
+      ) {
+        const wsId = evt.data.workspace_id;
+        void refreshPanels(wsId).then((list) => {
+          for (const p of list) {
+            if (
+              untracked(() => isPanelDetached(p.name, wsId)) &&
+              getPanelSnapshot(p.name, wsId) &&
+              !p.mounted
+            ) {
+              void reloadPanel(p.name, wsId);
+            }
+          }
+        });
+      }
       backgroundDirty.stats = true;
       break;
     }
     case "panel_updated": {
+      if (
+        daemonReady &&
+        untracked(() => isPanelDetached(evt.data.panel_name, evt.data.workspace_id))
+      ) {
+        void fetchPanelSnapshot(evt.data.panel_name, evt.data.workspace_id);
+      }
       break;
     }
     case "service_status_changed": {
@@ -795,26 +1143,26 @@ export function handleIncomingEvent(evt: RunEvent) {
   switch (evt.event) {
     case "run_started": {
       const r = evt.data.run;
-      recordLiveRun(r);
-      trackTrayRunStarted(r);
-      storeSignals.streamingOutputs.update((prev) => ({ ...prev, [r.trace_id]: "" }));
-      if (daemonReady) {
-        void refreshSessions();
-        void refreshHealth();
-        void refreshStats();
-      }
-      if (
-        getSelectedTraceId() === r.trace_id ||
-        (!getSelectedTraceId() && r.origin?.kind !== "debug" && r.origin?.kind !== "eval")
-      ) {
-        if (storeSignals.runDetailOpen() && daemonReady) {
-          void selectTrace(r.trace_id);
-        } else {
-          storeSignals.selectedTraceId.set(r.trace_id);
+      batch(() => {
+        recordLiveRun(r);
+        trackTrayRunStarted(r);
+        setStreamingText(r.trace_id, "");
+        if (
+          getSelectedTraceId() === r.trace_id ||
+          (!getSelectedTraceId() && r.origin?.kind !== "debug" && r.origin?.kind !== "eval")
+        ) {
+          if (!storeSignals.runDetailOpen() || !daemonReady) {
+            storeSignals.selectedTraceId.set(r.trace_id);
+          } else {
+            storeSignals.selectedTraceId.set(r.trace_id);
+          }
         }
+        storeSignals.conversationRevision.update((n) => n + 1);
+      });
+      if (daemonReady) {
+        scheduleVisibleEventRefresh({ sessions: true, health: true, stats: true });
       }
-      refreshIfWatchingTrace(r.trace_id);
-      storeSignals.conversationRevision.update((n) => n + 1);
+      refreshIfWatchingTrace(r.trace_id, { immediate: true, skipFeedback: true });
       if ((r.source === "cli" || r.source === "http") && r.origin?.kind !== "schedule") {
         pushToast({
           title: L(
@@ -828,40 +1176,36 @@ export function handleIncomingEvent(evt: RunEvent) {
       break;
     }
     case "step_started": {
-      refreshIfWatchingTrace(evt.data.trace_id);
+      refreshIfWatchingTrace(evt.data.trace_id, { skipFeedback: true });
       break;
     }
     case "step_stream_delta": {
-      const tid = evt.data.trace_id;
-      storeSignals.streamingOutputs.update((prev) => ({
-        ...prev,
-        [tid]: (prev[tid] ?? "") + evt.data.delta,
-      }));
+      appendStreamingText(evt.data.trace_id, evt.data.delta);
       break;
     }
     case "step_finished": {
-      refreshIfWatchingTrace(evt.data.trace_id);
+      refreshIfWatchingTrace(evt.data.trace_id, { skipFeedback: true });
       break;
     }
     case "approval_requested": {
       const apr = evt.data.approval;
       if (daemonReady) {
         void refreshApprovals();
-        void refreshSessions();
-        void refreshStats();
+        scheduleVisibleEventRefresh({ sessions: true, stats: true });
       }
-      refreshIfWatchingTrace(apr.trace_id);
+      refreshIfWatchingTrace(apr.trace_id, { immediate: true, skipFeedback: true });
       void notifyPendingApproval(apr);
       break;
     }
     case "approval_resolved": {
       const apr = evt.data.approval;
       dismissToast(`apr_${apr.approval_id}`);
+      closeTraceNotification(apr.trace_id);
       if (daemonReady) {
         void refreshApprovals();
-        void refreshStats();
+        scheduleVisibleEventRefresh({ stats: true });
       }
-      refreshIfWatchingTrace(apr.trace_id);
+      refreshIfWatchingTrace(apr.trace_id, { immediate: true, skipFeedback: true });
       break;
     }
     case "human_input_requested": {
@@ -873,59 +1217,63 @@ export function handleIncomingEvent(evt: RunEvent) {
       updateDockBadge(getPendingAttentionCount());
       if (daemonReady) {
         void refreshHumanInputs();
-        void refreshSessions();
+        scheduleVisibleEventRefresh({ sessions: true });
       }
-      refreshIfWatchingTrace(req.trace_id);
+      refreshIfWatchingTrace(req.trace_id, { immediate: true, skipFeedback: true });
+      void notifyPendingHumanInput(req);
       break;
     }
     case "human_input_resolved": {
       const ev = evt.data;
+      dismissToast(`inp_${ev.request_id}`);
+      closeTraceNotification(ev.trace_id);
       storeSignals.pendingHumanInputs.update((list) =>
         list.filter((item) => item.request_id !== ev.request_id),
       );
       updateDockBadge(getPendingAttentionCount());
       if (daemonReady) {
         void refreshHumanInputs();
-        void refreshSessions();
+        scheduleVisibleEventRefresh({ sessions: true });
       }
-      refreshIfWatchingTrace(ev.trace_id);
+      refreshIfWatchingTrace(ev.trace_id, { immediate: true, skipFeedback: true });
       break;
     }
     case "run_finished": {
       const r = evt.data.run;
-      trackTrayRunFinished(r.trace_id);
-      recordLiveRun(r);
-      clearStreamingOutput(r.trace_id);
+      batch(() => {
+        trackTrayRunFinished(r.trace_id);
+        recordLiveRun(r);
+        clearStreamingOutput(r.trace_id);
+        storeSignals.conversationRevision.update((n) => n + 1);
+      });
       if (daemonReady) {
-        void refreshSessions();
-        void refreshHealth();
-        void refreshStats();
-        if (
+        const needSchedules =
           r.source === "schedule" ||
           getScheduleStatuses().some((s) => s.workflow_name === r.workflow_name) ||
-          (r.total_tokens?.total_tokens ?? 0) > 0
-        ) {
-          void refreshSchedules();
-        }
-        if ((r.total_tokens?.total_tokens ?? 0) > 0 && r.workspace_id === getActiveWorkspaceId()) {
-          void refreshWorkflows(r.workspace_id);
-        }
-        if (
+          (r.total_tokens?.total_tokens ?? 0) > 0;
+        const needWorkflows =
+          (r.total_tokens?.total_tokens ?? 0) > 0 && r.workspace_id === getActiveWorkspaceId();
+        const needKnowledgeGaps =
           r.workspace_id === getActiveWorkspaceId() &&
           r.origin?.kind !== "eval" &&
-          r.origin?.kind !== "debug"
-        ) {
-          void refreshKnowledgeGaps(r.workspace_id);
-        }
+          r.origin?.kind !== "debug";
+        scheduleVisibleEventRefresh({
+          sessions: true,
+          health: true,
+          stats: true,
+          schedules: needSchedules,
+          workflowsWs: needWorkflows ? r.workspace_id : undefined,
+          knowledgeGapsWs: needKnowledgeGaps ? r.workspace_id : undefined,
+        });
       }
-      refreshIfWatchingTrace(r.trace_id);
-      storeSignals.conversationRevision.update((n) => n + 1);
+      refreshIfWatchingTrace(r.trace_id, { immediate: true });
       if (r.status === "failed") {
         pushToast({
           title: L(`Run failed: ${r.workflow_name}`, `运行失败：${r.workflow_name}`),
           description: r.error ?? L("Check step trace for details", "请查看步骤追踪详情"),
           tone: "danger",
         });
+        void notifyFailedRun(r);
       }
       break;
     }
@@ -936,38 +1284,21 @@ export function handleIncomingEvent(evt: RunEvent) {
           scheduleMcpStatusRefresh(evt.data.workspace_id);
         }
       } else if (daemonReady) {
-        void refreshHealth();
+        scheduleVisibleEventRefresh({ health: true });
       }
       break;
     }
     case "workspace_changed": {
       if (!daemonReady) break;
-      if (evt.data.workspace_id === getActiveWorkspaceId()) {
-        void refreshWorkflows(evt.data.workspace_id);
-        void refreshTools(evt.data.workspace_id);
-        void refreshConnections(evt.data.workspace_id).catch(() => {});
-        void refreshActors(evt.data.workspace_id).catch(() => {});
-        void refreshWorkspaceConfig(evt.data.workspace_id).catch(() => {});
-        void refreshWorkspaceTests(evt.data.workspace_id);
-        void refreshWorkspaceEvals(evt.data.workspace_id);
-        void refreshKnowledgeGaps(evt.data.workspace_id);
-        void refreshActiveWorkflowDiagnostics(evt.data.workspace_id);
-        void refreshSchedules(evt.data.workspace_id);
-        void refreshServices(evt.data.workspace_id);
-        void refreshPanels(evt.data.workspace_id).then(() => {
-          const activePanel = untracked(storeSignals.activePanelName);
-          const snaps = untracked(storeSignals.panelSnapshots);
-          if (activePanel && snaps[activePanel]) {
-            void reloadPanel(activePanel, evt.data.workspace_id);
-          }
-        });
-      }
-      void refreshStats();
+      scheduleWorkspaceChangedRefresh(evt.data.workspace_id);
       break;
     }
     case "panel_updated": {
       if (!daemonReady) break;
-      if (evt.data.workspace_id === getActiveWorkspaceId()) {
+      if (
+        evt.data.workspace_id === getActiveWorkspaceId() ||
+        untracked(() => isPanelDetached(evt.data.panel_name, evt.data.workspace_id))
+      ) {
         void fetchPanelSnapshot(evt.data.panel_name, evt.data.workspace_id);
       }
       break;

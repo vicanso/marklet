@@ -1,4 +1,4 @@
-import { type JSX, signal, Text, View } from "nsh";
+import { computed, type JSX, signal, Text, View } from "nsh";
 import { L, localizeActor } from "../lib/i18n";
 import type { EditableWorkflowDoc } from "../lib/serializer/schemaAndVars";
 import {
@@ -95,33 +95,45 @@ export function computeEffectiveRunMetrics(detail: RunDetail): EffectiveRunMetri
   }
 
   const runTok = detail.run.total_tokens;
-  if (runTok.total_tokens > 0 || runTok.prompt_tokens > 0 || runTok.completion_tokens > 0) {
-    return {
-      latencyMs,
-      totalTokens: runTok.total_tokens,
-      promptTokens: runTok.prompt_tokens,
-      completionTokens: runTok.completion_tokens,
-      cachedPromptTokens: runTok.cached_prompt_tokens ?? 0,
-      reasoningTokens: runTok.reasoning_tokens ?? 0,
-      estimated: Boolean(runTok.estimated),
-    };
-  }
-
   let totalTokens = 0;
   let promptTokens = 0;
   let completionTokens = 0;
   let cachedPromptTokens = 0;
   let reasoningTokens = 0;
   let estimated = Boolean(runTok.estimated);
-  for (const step of detail.steps) {
-    const u = step.token_usage;
-    if (!u) continue;
-    totalTokens += u.total_tokens ?? 0;
-    promptTokens += u.prompt_tokens ?? 0;
-    completionTokens += u.completion_tokens ?? 0;
-    cachedPromptTokens += u.cached_prompt_tokens ?? 0;
-    reasoningTokens += u.reasoning_tokens ?? 0;
-    if (u.estimated) estimated = true;
+
+  if (runTok.total_tokens > 0 || runTok.prompt_tokens > 0 || runTok.completion_tokens > 0) {
+    totalTokens = runTok.total_tokens;
+    promptTokens = runTok.prompt_tokens;
+    completionTokens = runTok.completion_tokens;
+    cachedPromptTokens = runTok.cached_prompt_tokens ?? 0;
+    reasoningTokens = runTok.reasoning_tokens ?? 0;
+  } else {
+    for (const step of detail.steps) {
+      const u = step.token_usage;
+      if (!u) continue;
+      totalTokens += u.total_tokens ?? 0;
+      promptTokens += u.prompt_tokens ?? 0;
+      completionTokens += u.completion_tokens ?? 0;
+      cachedPromptTokens += u.cached_prompt_tokens ?? 0;
+      reasoningTokens += u.reasoning_tokens ?? 0;
+      if (u.estimated) estimated = true;
+    }
+  }
+
+  for (const child of detail.child_runs ?? []) {
+    // `workflow_tool:` children are already summed into their parent run at runtime.
+    if (String(child.source ?? "").trim().toLowerCase().startsWith("workflow_tool:")) {
+      continue;
+    }
+    const cu = child.total_tokens;
+    if (!cu) continue;
+    totalTokens += cu.total_tokens ?? 0;
+    promptTokens += cu.prompt_tokens ?? 0;
+    completionTokens += cu.completion_tokens ?? 0;
+    cachedPromptTokens += cu.cached_prompt_tokens ?? 0;
+    reasoningTokens += cu.reasoning_tokens ?? 0;
+    if (cu.estimated) estimated = true;
   }
 
   return {
@@ -427,38 +439,54 @@ export function RunExecutionView(props: RunExecutionViewProps) {
     return null;
   };
 
-  const resolvedDoc = (): EditableWorkflowDoc => {
-    if (props.workflowDoc) {
-      return mergeRunStepsIntoWorkflowDoc(props.workflowDoc, props.detail);
+  let prevParsedRef: ParsedWorkflow | null = null;
+  let prevRawRef: string | undefined;
+  let prevConvertedDoc: EditableWorkflowDoc | null = null;
+  const convertParsedCached = (
+    parsed: ParsedWorkflow,
+    rawMarkdown?: string,
+  ): EditableWorkflowDoc => {
+    if (parsed === prevParsedRef && rawMarkdown === prevRawRef && prevConvertedDoc) {
+      return prevConvertedDoc;
+    }
+    prevParsedRef = parsed;
+    prevRawRef = rawMarkdown;
+    prevConvertedDoc = parsedToEditableDoc(parsed, rawMarkdown);
+    return prevConvertedDoc;
+  };
+
+  const baseDoc = computed<EditableWorkflowDoc | null>(() => {
+    if (props.workflowDoc) return props.workflowDoc;
+    if (props.workflowParsed) {
+      return convertParsedCached(props.workflowParsed);
     }
     const run = props.detail.run;
-    if (props.workflowParsed) {
-      return mergeRunStepsIntoWorkflowDoc(parsedToEditableDoc(props.workflowParsed), props.detail);
-    }
     const activeDetail = getWorkflowDetail();
     if (activeDetail?.name === run.workflow_name && activeDetail.parsed) {
-      return mergeRunStepsIntoWorkflowDoc(
-        parsedToEditableDoc(activeDetail.parsed, activeDetail.raw_markdown),
-        props.detail,
-      );
+      return convertParsedCached(activeDetail.parsed, activeDetail.raw_markdown);
     }
     const key = `${run.workspace_id}:${run.workflow_name}`;
     const cached = fetchedWorkflows()[key];
     if (cached && cached !== "missing" && cached.parsed) {
-      return mergeRunStepsIntoWorkflowDoc(
-        parsedToEditableDoc(cached.parsed, cached.raw_markdown),
-        props.detail,
-      );
+      return convertParsedCached(cached.parsed, cached.raw_markdown);
     }
     if (!props.compact) {
       scheduleWorkflowFetch(run.workspace_id, run.workflow_name);
     }
+    return null;
+  });
+
+  const resolvedDoc = computed<EditableWorkflowDoc>(() => {
+    const base = baseDoc();
+    if (base) {
+      return mergeRunStepsIntoWorkflowDoc(base, props.detail);
+    }
     return buildFallbackWorkflowDoc(props.detail);
-  };
+  });
 
   const resolvedWorkflows = () => props.workflows ?? getWorkflows();
 
-  const expandedStepIds = (): string[] => {
+  const expandedStepIds = computed<string[]>(() => {
     const traceId = props.detail.run.trace_id;
     const overrides = expandedOverrideByTrace()[traceId] ?? {};
     const defaults = new Set<string>();
@@ -478,7 +506,7 @@ export function RunExecutionView(props: RunExecutionViewProps) {
       else active.delete(id);
     }
     return [...active];
-  };
+  });
 
   const toggleExpandStep = (stepId: string) => {
     const traceId = props.detail.run.trace_id;
@@ -552,7 +580,7 @@ export function RunExecutionView(props: RunExecutionViewProps) {
     );
   };
 
-  const metrics = () => computeEffectiveRunMetrics(props.detail);
+  const metrics = computed(() => computeEffectiveRunMetrics(props.detail));
   const handleOpenChild = (tid: string) => {
     if (props.onOpenChildRun) {
       props.onOpenChildRun(tid);
@@ -796,7 +824,7 @@ export function RunExecutionView(props: RunExecutionViewProps) {
               liveRunDetail={props.detail}
               expandedStepIds={expandedStepIds()}
               onToggleExpandStep={toggleExpandStep}
-              renderExpandedStepDetail={(_stepId, execRecord, childRuns) => (
+              renderExpandedStepDetail={(_stepId, getExecRecord, getChildRuns) => (
                 <View
                   style={{
                     paddingHorizontal: 12,
@@ -807,9 +835,9 @@ export function RunExecutionView(props: RunExecutionViewProps) {
                   }}
                 >
                   <ExpandedStepTraceBody
-                    step={execRecord}
+                    step={getExecRecord()}
                     allSteps={props.detail.steps}
-                    childRuns={childRuns}
+                    childRuns={getChildRuns()}
                     parentTraceId={props.detail.run.trace_id}
                     workflows={resolvedWorkflows()}
                     onOpenChildRun={handleOpenChild}

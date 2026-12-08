@@ -166,8 +166,8 @@ pub(super) async fn execute_parallel_group_step(
         records.push((m_idx, m_def, m_visit, m_step_idx, rec));
     }
 
-    let pre_group_ctx = ctx.clone();
-    let run_seed = run.clone();
+    let ctx_ref: &RunContext = &*ctx;
+    let run_ref: &RunRecord = &*run;
     let group_cancel = params
         .cancel_token
         .as_ref()
@@ -177,13 +177,11 @@ pub(super) async fn execute_parallel_group_step(
         cancel_token: Some(group_cancel.clone()),
         ..params.clone()
     };
+    let group_params_ref = &group_params;
+    let group_cancel_ref = &group_cancel;
 
     let member_futs = records.iter().map(|(_, m_def, _, m_step_idx, rec)| {
-        let gp = group_params.clone();
-        let rs = run_seed.clone();
-        let ctx_snap = pre_group_ctx.clone();
-        let gc = group_cancel.clone();
-        let model_opt = rec.model.clone();
+        let model_opt = rec.model.as_deref();
         let s_idx = *m_step_idx;
         async move {
             let buf = std::sync::Arc::new(
@@ -193,16 +191,16 @@ pub(super) async fn execute_parallel_group_step(
                 buf.clone(),
                 async move {
                     let out = Box::pin(execute_action_step_core(
-                        &gp,
-                        &rs,
+                        group_params_ref,
+                        run_ref,
                         m_def,
-                        &ctx_snap,
-                        model_opt.as_deref(),
+                        ctx_ref,
+                        model_opt,
                         s_idx,
                     ))
                     .await;
                     if out.aborted.is_some() {
-                        gc.cancel();
+                        group_cancel_ref.cancel();
                     }
                     out
                 },

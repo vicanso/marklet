@@ -777,3 +777,653 @@ async fn tool_kv_two_tier_scopes_nx_256kib_eviction_and_prune() {
         assert_eq!(row.get::<i64>(0).unwrap(), 0);
     }
 }
+
+#[tokio::test]
+async fn migrates_origin_kind_and_retrieval_empty_backfill_and_wal_reader_pool() {
+    use std::sync::Arc;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("p1_backfill.db");
+    {
+        let db = Builder::new_local(db_path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE runs (
+                trace_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                workspace_name TEXT NOT NULL,
+                workflow_name TEXT NOT NULL,
+                source TEXT NOT NULL,
+                parent_trace_id TEXT,
+                status TEXT NOT NULL,
+                input_json TEXT NOT NULL,
+                final_output TEXT,
+                error TEXT,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                origin_json TEXT,
+                actor_json TEXT
+            );
+            CREATE TABLE run_steps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trace_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                step_id TEXT NOT NULL,
+                step_type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                model TEXT,
+                input_summary TEXT NOT NULL,
+                output_text TEXT NOT NULL,
+                output_json TEXT,
+                tool_calls_json TEXT NOT NULL,
+                branch_decision_json TEXT,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            ",
+        )
+        .await
+        .unwrap();
+
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO runs (trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, started_at, origin_json)
+             VALUES
+               ('trc_sched', 'sess_s', 'ws1', 'WS 1', 'wf', 'schedule', 'completed', '{}', ?1, NULL),
+               ('trc_dbg', 'sess_d', 'ws1', 'WS 1', 'wf', 'studio', 'completed', '{\"question\":\"dbg q\"}', ?1, '{\"kind\":\"debug\"}'),
+               ('trc_eval', 'sess_e', 'ws1', 'WS 1', 'wf', 'eval', 'completed', '{\"question\":\"eval q\"}', ?1, NULL),
+               ('trc_manual', 'sess_m', 'ws1', 'WS 1', 'wf', 'studio', 'completed', '{\"question\":\"real gap q\"}', ?1, NULL)",
+            turso::params![now.as_str()],
+        )
+        .await
+        .unwrap();
+
+        let empty_tc = serde_json::json!([{
+            "call_id": "c1",
+            "tool_name": "kb_search",
+            "arguments": {},
+            "output_summary": "[]",
+            "status": "completed",
+            "latency_ms": 5,
+            "retrieval_empty": true
+        }])
+        .to_string();
+        let mixed_tc = serde_json::json!([
+            {
+                "call_id": "c2",
+                "tool_name": "kb_search",
+                "arguments": {},
+                "output_summary": "[]",
+                "status": "completed",
+                "latency_ms": 5,
+                "retrieval_empty": true
+            },
+            {
+                "call_id": "c3",
+                "tool_name": "kb_search",
+                "arguments": {},
+                "output_summary": "[hit]",
+                "status": "completed",
+                "latency_ms": 5,
+                "retrieval_empty": false
+            }
+        ])
+        .to_string();
+        conn.execute(
+            "INSERT INTO run_steps (trace_id, step_index, step_id, step_type, status, input_summary, output_text, tool_calls_json, started_at)
+             VALUES
+               ('trc_manual', 0, 's_empty', 'tool', 'completed', 'q', '[]', ?1, ?3),
+               ('trc_dbg', 0, 's_dbg_empty', 'tool', 'completed', 'q', '[]', ?1, ?3),
+               ('trc_sched', 0, 's_mixed', 'llm', 'completed', 'q', 'ok', ?2, ?3)",
+            turso::params![empty_tc, mixed_tc, now.as_str()],
+        )
+        .await
+        .unwrap();
+    }
+
+    let store = Arc::new(TursoStore::open(&db_path).await.unwrap());
+    assert_eq!(store.read_conns.len(), 2);
+
+    // Verify backfilled origin_kind & has_retrieval_empty
+    {
+        let conn = store.read_conn().await;
+        let mut rows = conn
+            .query("SELECT trace_id, origin_kind FROM runs ORDER BY trace_id ASC", ())
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            got.push((row.get::<String>(0).unwrap(), row.get::<String>(1).unwrap()));
+        }
+        assert_eq!(
+            got,
+            vec![
+                ("trc_dbg".into(), "debug".into()),
+                ("trc_eval".into(), "eval".into()),
+                ("trc_manual".into(), "manual".into()),
+                ("trc_sched".into(), "schedule".into()),
+            ]
+        );
+
+        let mut step_rows = conn
+            .query(
+                "SELECT step_id, has_retrieval_empty FROM run_steps ORDER BY step_id ASC",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut step_flags = Vec::new();
+        while let Some(row) = step_rows.next().await.unwrap() {
+            step_flags.push((row.get::<String>(0).unwrap(), row.get::<i64>(1).unwrap()));
+        }
+        assert_eq!(
+            step_flags,
+            vec![
+                ("s_dbg_empty".into(), 1),
+                ("s_empty".into(), 1),
+                ("s_mixed".into(), 0),
+            ]
+        );
+    }
+
+    let (gaps, down_count) = store.aggregate_knowledge_gaps("ws1", 30).await.unwrap();
+    assert_eq!(down_count, 0);
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].sample_question, "real gap q");
+
+    // Verify concurrent WAL readers + writer + compact_database
+    let mut handles = Vec::new();
+    for i in 0..8usize {
+        let st = Arc::clone(&store);
+        handles.push(tokio::spawn(async move {
+            let filter = super::RunListFilter {
+                workspace_id: Some("ws1"),
+                limit: 50,
+                ..Default::default()
+            };
+            let (runs, has_more, sessions) = st
+                .list_runs_and_sessions_page_with_filter(&filter)
+                .await
+                .unwrap();
+            assert!(!has_more);
+            assert!(!runs.is_empty());
+            assert!(!sessions.is_empty());
+            let _ = st.aggregate_stats(Some("ws1"), None).await.unwrap();
+            let _ = st.aggregate_knowledge_gaps("ws1", 30).await.unwrap();
+            let _ = st.count_pending_approvals().await.unwrap();
+            let _ = st.has_inflight_run("ws1", "wf").await.unwrap();
+            i
+        }));
+    }
+    let write_store = Arc::clone(&store);
+    let writer = tokio::spawn(async move {
+        let rec = RunRecord {
+            trace_id: "trc_wal_new".into(),
+            session_id: "sess_wal".into(),
+            workspace_id: "ws1".into(),
+            workspace_name: "WS 1".into(),
+            workflow_name: "wf".into(),
+            source: "studio".into(),
+            origin: RunOrigin::from_source("studio"),
+            actor: crate::config::actors::Actor::local(),
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Completed,
+            input_json: serde_json::json!({"question": "wal q"}),
+            final_output: Some("ok".into()),
+            error: None,
+            total_tokens: TokenUsage::default(),
+            latency_ms: 1,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            finished_at: Some(chrono::Utc::now().to_rfc3339()),
+        };
+        write_store.insert_run(&rec).await.unwrap();
+    });
+    writer.await.unwrap();
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert!(store.get_run_detail("trc_wal_new").await.unwrap().is_some());
+    store.compact_database().await.unwrap();
+}
+
+#[tokio::test]
+async fn finish_step_incremental_token_rollup_and_estimated_transitions() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = TursoStore::open(&dir.path().join("state.db")).await.unwrap();
+    let started_at = chrono::Utc::now().to_rfc3339();
+    let run = RunRecord {
+        trace_id: "trc_inc_rollup".into(),
+        session_id: "sess_inc_rollup".into(),
+        workspace_id: "ws1".into(),
+        workspace_name: "WS 1".into(),
+        workflow_name: "wf_inc".into(),
+        source: "studio".into(),
+        origin: RunOrigin::from_source("studio"),
+        actor: crate::config::actors::Actor::local(),
+        parent_trace_id: None,
+        conversation_key: None,
+        conversation_owner: None,
+        status: RunStatus::Running,
+        input_json: serde_json::json!({}),
+        final_output: None,
+        error: None,
+        total_tokens: TokenUsage::default(),
+        latency_ms: 0,
+        started_at: started_at.clone(),
+        finished_at: None,
+    };
+    store.insert_run(&run).await.unwrap();
+
+    let mut step1 = StepExecutionRecord {
+        id: 0,
+        trace_id: "trc_inc_rollup".into(),
+        step_index: 0,
+        step_id: "tool_step".into(),
+        step_type: "tool".into(),
+        status: RunStatus::Running,
+        model: None,
+        input_summary: "call".into(),
+        output_text: String::new(),
+        output_json: None,
+        tool_calls: Vec::new(),
+        citations: Vec::new(),
+        branch_decision: None,
+        token_usage: TokenUsage::default(),
+        reasoning_text: None,
+        attempts: 1,
+        latency_ms: 0,
+        error: None,
+        started_at: started_at.clone(),
+        finished_at: None,
+        parallel_group: None,
+    };
+    step1.id = store.insert_step(&step1).await.unwrap();
+    step1.status = RunStatus::Completed;
+    step1.output_text = "ok".into();
+    step1.finished_at = Some(chrono::Utc::now().to_rfc3339());
+    store.finish_step(&step1).await.unwrap();
+
+    let d0 = store.get_run_detail("trc_inc_rollup").await.unwrap().unwrap();
+    assert_eq!(d0.run.total_tokens.prompt_tokens, 0);
+    assert_eq!(d0.run.total_tokens.completion_tokens, 0);
+    assert_eq!(d0.run.total_tokens.total_tokens, 0);
+    assert_eq!(d0.run.total_tokens.cached_prompt_tokens, 0);
+    assert_eq!(d0.run.total_tokens.reasoning_tokens, 0);
+    assert!(!d0.run.total_tokens.estimated);
+
+    let mut step2 = StepExecutionRecord {
+        id: 0,
+        trace_id: "trc_inc_rollup".into(),
+        step_index: 1,
+        step_id: "llm_a".into(),
+        step_type: "llm".into(),
+        status: RunStatus::Running,
+        model: Some("gpt-test".into()),
+        input_summary: "p1".into(),
+        output_text: String::new(),
+        output_json: None,
+        tool_calls: Vec::new(),
+        citations: Vec::new(),
+        branch_decision: None,
+        token_usage: TokenUsage::default(),
+        reasoning_text: None,
+        attempts: 1,
+        latency_ms: 0,
+        error: None,
+        started_at: started_at.clone(),
+        finished_at: None,
+        parallel_group: None,
+    };
+    step2.id = store.insert_step(&step2).await.unwrap();
+    step2.status = RunStatus::Completed;
+    step2.token_usage = TokenUsage {
+        prompt_tokens: 100,
+        completion_tokens: 40,
+        total_tokens: 140,
+        cached_prompt_tokens: 50,
+        reasoning_tokens: 10,
+        estimated: true,
+    };
+    store.finish_step(&step2).await.unwrap();
+
+    let mut step3 = step2.clone();
+    step3.id = 0;
+    step3.step_index = 2;
+    step3.step_id = "llm_b".into();
+    step3.token_usage = TokenUsage::default();
+    step3.status = RunStatus::Running;
+    step3.id = store.insert_step(&step3).await.unwrap();
+    step3.status = RunStatus::Completed;
+    step3.token_usage = TokenUsage {
+        prompt_tokens: 20,
+        completion_tokens: 15,
+        total_tokens: 35,
+        cached_prompt_tokens: 5,
+        reasoning_tokens: 3,
+        estimated: false,
+    };
+    store.finish_step(&step3).await.unwrap();
+
+    let d1 = store.get_run_detail("trc_inc_rollup").await.unwrap().unwrap();
+    assert_eq!(d1.run.total_tokens.prompt_tokens, 120);
+    assert_eq!(d1.run.total_tokens.completion_tokens, 55);
+    assert_eq!(d1.run.total_tokens.total_tokens, 175);
+    assert_eq!(d1.run.total_tokens.cached_prompt_tokens, 55);
+    assert_eq!(d1.run.total_tokens.reasoning_tokens, 13);
+    assert!(d1.run.total_tokens.estimated);
+
+    // Re-finish step2 with adjusted counts AND estimated: true -> false (triggers exact recompute).
+    step2.token_usage = TokenUsage {
+        prompt_tokens: 90,
+        completion_tokens: 45,
+        total_tokens: 135,
+        cached_prompt_tokens: 30,
+        reasoning_tokens: 5,
+        estimated: false,
+    };
+    store.finish_step(&step2).await.unwrap();
+
+    let d2 = store.get_run_detail("trc_inc_rollup").await.unwrap().unwrap();
+    assert_eq!(d2.run.total_tokens.prompt_tokens, 110);
+    assert_eq!(d2.run.total_tokens.completion_tokens, 60);
+    assert_eq!(d2.run.total_tokens.total_tokens, 170);
+    assert_eq!(d2.run.total_tokens.cached_prompt_tokens, 35);
+    assert_eq!(d2.run.total_tokens.reasoning_tokens, 8);
+    assert!(!d2.run.total_tokens.estimated);
+}
+
+#[tokio::test]
+async fn global_runs_filter_indexes_used_by_turso_planner() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = TursoStore::open(&dir.path().join("global_idx.db"))
+        .await
+        .unwrap();
+
+    let mk = |trace_id: &str,
+              wf: &str,
+              source: &str,
+              kind: &str,
+              status: RunStatus,
+              tokens: u64,
+              started_at: &str| RunRecord {
+        trace_id: trace_id.into(),
+        session_id: format!("sess_{trace_id}"),
+        workspace_id: "ws1".into(),
+        workspace_name: "WS 1".into(),
+        workflow_name: wf.into(),
+        source: source.into(),
+        origin: RunOrigin {
+            kind: kind.into(),
+            ..Default::default()
+        },
+        actor: crate::config::actors::Actor::local(),
+        parent_trace_id: None,
+        conversation_key: None,
+        conversation_owner: None,
+        status,
+        input_json: serde_json::json!({}),
+        final_output: Some("ok".into()),
+        error: None,
+        total_tokens: TokenUsage {
+            total_tokens: tokens,
+            ..Default::default()
+        },
+        latency_ms: 10,
+        started_at: started_at.into(),
+        finished_at: Some(started_at.into()),
+    };
+
+    for r in [
+        mk(
+            "trc_sched_empty",
+            "wf_patrol",
+            "schedule",
+            "schedule",
+            RunStatus::Completed,
+            0,
+            "2026-12-08T01:00:00Z",
+        ),
+        mk(
+            "trc_manual",
+            "wf_other",
+            "studio",
+            "manual",
+            RunStatus::Completed,
+            42,
+            "2026-12-08T02:00:00Z",
+        ),
+        mk(
+            "trc_debug",
+            "wf_other",
+            "studio",
+            "debug",
+            RunStatus::Completed,
+            10,
+            "2026-12-08T03:00:00Z",
+        ),
+        mk(
+            "trc_api",
+            "wf_target",
+            "http",
+            "api",
+            RunStatus::Failed,
+            0,
+            "2026-12-08T04:00:00Z",
+        ),
+        mk(
+            "trc_cli",
+            "wf_target",
+            "cli",
+            "cli",
+            RunStatus::Completed,
+            25,
+            "2026-12-08T05:00:00Z",
+        ),
+    ] {
+        store.insert_run(&r).await.unwrap();
+    }
+
+    {
+        let conn = store.read_conn().await;
+        for (label, sql, expected_idx) in [
+            (
+                "origin_eq_manual_hide_empty",
+                "EXPLAIN QUERY PLAN SELECT trace_id FROM runs WHERE (total_tokens > 0 OR status != 'completed' OR EXISTS (SELECT 1 FROM runs c WHERE c.parent_trace_id IS NOT NULL AND c.parent_trace_id = runs.trace_id) OR EXISTS (SELECT 1 FROM feedback f WHERE f.run_id = runs.trace_id) OR trace_id = 'trc_cli') AND parent_trace_id IS NULL AND origin_kind = 'manual' ORDER BY started_at DESC, rowid DESC LIMIT 201",
+                "idx_runs_origin_started_asc",
+            ),
+            (
+                "workflow_global",
+                "EXPLAIN QUERY PLAN SELECT trace_id FROM runs WHERE workflow_name = 'wf_target' AND parent_trace_id IS NULL AND origin_kind NOT IN ('debug', 'eval') ORDER BY started_at DESC, rowid DESC LIMIT 201",
+                "idx_runs_wf_started_asc",
+            ),
+            (
+                "status_global",
+                "EXPLAIN QUERY PLAN SELECT trace_id FROM runs WHERE status = 'failed' AND parent_trace_id IS NULL AND origin_kind NOT IN ('debug', 'eval') ORDER BY started_at DESC, rowid DESC LIMIT 201",
+                "idx_runs_status_started_asc",
+            ),
+        ] {
+            let mut rows = conn.query(sql, ()).await.unwrap();
+            let mut details = Vec::new();
+            while let Some(row) = rows.next().await.unwrap() {
+                details.push(row.get::<String>(3).unwrap_or_default());
+            }
+            assert!(
+                details.iter().any(|d| d.contains(expected_idx)),
+                "expected {label} plan to use {expected_idx}, got: {details:?}"
+            );
+            assert!(
+                !details.iter().any(|d| d.contains("TEMP B-TREE")),
+                "expected {label} plan to avoid TEMP B-TREE, got: {details:?}"
+            );
+        }
+    }
+
+    for (origin, wf, status, expected) in [
+        (Some("manual"), None, None, &["trc_manual"][..]),
+        (Some("debug"), None, None, &["trc_debug"][..]),
+        (Some("api,cli"), None, None, &["trc_cli", "trc_api"][..]),
+        (None, Some("wf_target"), None, &["trc_cli", "trc_api"][..]),
+        (None, None, Some("failed"), &["trc_api"][..]),
+    ] {
+        let filter = super::RunListFilter {
+            workspace_id: None,
+            workflow_name: wf,
+            status,
+            origin,
+            include_debug: origin == Some("debug"),
+            top_level: true,
+            hide_empty: true,
+            limit: 50,
+            ..Default::default()
+        };
+        let (runs, _, _) = store
+            .list_runs_and_sessions_page_with_filter(&filter)
+            .await
+            .unwrap();
+        let got: Vec<&str> = runs.iter().map(|r| r.trace_id.as_str()).collect();
+        assert_eq!(got, expected);
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn bench_real_state_db_copy() {
+    let Ok(db_path_str) = std::env::var("MARKLET_BENCH_DB") else {
+        return;
+    };
+    if db_path_str.trim().is_empty() {
+        return;
+    }
+    let store = TursoStore::open(&std::path::PathBuf::from(db_path_str))
+        .await
+        .expect("open benchmark db copy");
+    let counts = store.storage_counts().await.expect("storage_counts");
+    println!(
+        "BENCH counts: runs={}, steps={}, empty_patrols={}",
+        counts.runs_count, counts.steps_count, counts.empty_patrol_runs_count
+    );
+
+    let workspaces = store.list_workspaces().await.expect("list_workspaces");
+    println!("BENCH workspaces: {}", workspaces.len());
+    for ws in &workspaces {
+        println!("\n=== Workspace {} ({}) ===", ws.id, ws.name);
+        let conn = store.read_conn().await;
+        for (label, sql, need_ws) in [
+            (
+                "retrieval_empty",
+                "EXPLAIN QUERY PLAN SELECT DISTINCT s.trace_id FROM run_steps s WHERE s.has_retrieval_empty = 1",
+                false,
+            ),
+            (
+                "citation_error",
+                "EXPLAIN QUERY PLAN SELECT s.trace_id, s.step_index, s.id, s.error FROM run_steps s WHERE s.error IS NOT NULL AND INSTR(s.error, 'citation_') > 0",
+                false,
+            ),
+            (
+                "ws_origin_started_asc",
+                "EXPLAIN QUERY PLAN SELECT trace_id FROM runs WHERE workspace_id = ?1 AND origin_kind = 'schedule' ORDER BY started_at ASC",
+                true,
+            ),
+            (
+                "sessions_hide_empty",
+                "EXPLAIN QUERY PLAN SELECT trace_id FROM runs WHERE workspace_id = ?1 AND (total_tokens > 0 OR status != 'completed' OR EXISTS (SELECT 1 FROM runs c WHERE c.parent_trace_id IS NOT NULL AND c.parent_trace_id = runs.trace_id) OR EXISTS (SELECT 1 FROM feedback f WHERE f.run_id = runs.trace_id)) AND parent_trace_id IS NULL AND origin_kind NOT IN ('debug', 'eval') ORDER BY started_at DESC, rowid DESC LIMIT 201",
+                true,
+            ),
+        ] {
+            let mut rows = if need_ws {
+                conn.query(sql, turso::params![ws.id.clone()]).await
+            } else {
+                conn.query(sql, ()).await
+            }
+            .expect("explain query plan");
+            while let Some(row) = rows.next().await.expect("next eqp row") {
+                let id = row.get::<i64>(0).unwrap_or_default();
+                let parent = row.get::<i64>(1).unwrap_or_default();
+                let detail = row.get::<String>(3).unwrap_or_default();
+                println!("  EQP[{label}] id={id} parent={parent}: {detail}");
+            }
+        }
+        drop(conn);
+
+        let t_cold = std::time::Instant::now();
+        let (gaps, down_count) = store
+            .aggregate_knowledge_gaps(&ws.id, 30)
+            .await
+            .expect("aggregate_knowledge_gaps cold");
+        let cold_gaps_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+        let mut warm_gaps_ms = Vec::new();
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let _ = store
+                .aggregate_knowledge_gaps(&ws.id, 30)
+                .await
+                .expect("aggregate_knowledge_gaps warm");
+            warm_gaps_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "  aggregate_knowledge_gaps: gaps={}, down={}, cold={:.3}ms, warm={:?}ms",
+            gaps.len(),
+            down_count,
+            cold_gaps_ms,
+            warm_gaps_ms
+                .iter()
+                .map(|v| format!("{v:.3}"))
+                .collect::<Vec<_>>()
+        );
+
+        for (label, top_level, hide_empty) in [
+            ("default_runs", false, false),
+            ("sessions_top_level_hide_empty", true, true),
+        ] {
+            let filter = super::RunListFilter {
+                workspace_id: Some(&ws.id),
+                top_level,
+                hide_empty,
+                limit: 50,
+                ..Default::default()
+            };
+            let t_runs_cold = std::time::Instant::now();
+            let (runs, has_more, sessions) = store
+                .list_runs_and_sessions_page_with_filter(&filter)
+                .await
+                .expect("list_runs_and_sessions_page_with_filter cold");
+            let cold_runs_ms = t_runs_cold.elapsed().as_secs_f64() * 1000.0;
+            let mut warm_runs_ms = Vec::new();
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                let _ = store
+                    .list_runs_and_sessions_page_with_filter(&filter)
+                    .await
+                    .expect("list_runs_and_sessions_page_with_filter warm");
+                warm_runs_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            println!(
+                "  list_runs_and_sessions_page_with_filter[{label}]: runs={}, has_more={}, sessions={}, cold={:.3}ms, warm={:?}ms",
+                runs.len(),
+                has_more,
+                sessions.len(),
+                cold_runs_ms,
+                warm_runs_ms
+                    .iter()
+                    .map(|v| format!("{v:.3}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}

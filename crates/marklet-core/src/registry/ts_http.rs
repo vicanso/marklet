@@ -1,10 +1,64 @@
-use std::io;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
+
+const HTTP_POOL_MAX_IDLE_PER_HOST: usize = 4;
+const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn shared_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(HTTP_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
+}
+
+pub fn shared_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::ensure_tls_provider();
+            shared_client_builder()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
+fn shared_no_redirect_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::ensure_tls_provider();
+            shared_client_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
+pub fn shared_no_proxy_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::ensure_tls_provider();
+            shared_client_builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
+fn same_http_origin(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str().map(str::to_ascii_lowercase)
+            == b.host_str().map(str::to_ascii_lowercase)
+        && a.port_or_known_default() == b.port_or_known_default()
+}
 
 pub const MAX_SANDBOX_HTTP_REDIRECTS: usize = 10;
 pub const MAX_SANDBOX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -387,58 +441,86 @@ pub async fn execute_sandbox_http_request(
     let initial_url =
         check_sandbox_url_allowed(&req.url, workspace_allowed_hosts, tool_allowed_hosts)?;
 
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or_else(|| SandboxHttpError::Network("sandbox execution timed out".to_string()))?;
+    let ws_patterns = compile_patterns(workspace_allowed_hosts, "workspace")?;
+    let tool_patterns = compile_patterns(tool_allowed_hosts, "tool")?;
 
-    let ws_patterns = Arc::new(compile_patterns(workspace_allowed_hosts, "workspace")?);
-    let tool_patterns = Arc::new(compile_patterns(tool_allowed_hosts, "tool")?);
-    let ws_redirect = Arc::clone(&ws_patterns);
-    let tool_redirect = Arc::clone(&tool_patterns);
-
-    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() > MAX_SANDBOX_HTTP_REDIRECTS {
-            return attempt.error(io::Error::other(format!(
-                "ERR_TOO_MANY_REDIRECTS: exceeded {MAX_SANDBOX_HTTP_REDIRECTS} redirects"
-            )));
-        }
-        if let Err(err) = check_parsed_url_allowed(attempt.url(), &ws_redirect, &tool_redirect) {
-            return attempt.error(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                err.message().to_string(),
-            ));
-        }
-        attempt.follow()
-    });
-
-    crate::ensure_tls_provider();
-    let client = reqwest::Client::builder()
-        .redirect(redirect_policy)
-        .timeout(remaining.min(Duration::from_secs(120)))
-        .build()
-        .map_err(|err| SandboxHttpError::Network(format!("failed to build HTTP client: {err}")))?;
-
-    let method = reqwest::Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
+    let client = shared_no_redirect_http_client();
+    let mut method = reqwest::Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
         .map_err(|err| SandboxHttpError::InvalidRequest(format!("invalid HTTP method: {err}")))?;
 
-    let initial_url_str = initial_url.to_string();
-    let mut builder = client.request(method, initial_url);
-    for (name, value) in &req.headers {
-        builder = builder.header(name.as_str(), value.as_str());
-    }
-    if let Some(body) = req.body {
-        builder = builder.body(body);
-    }
+    let mut current_url = initial_url;
+    let mut current_headers = req.headers;
+    let mut current_body = req.body;
+    let mut hops: usize = 0;
 
-    let mut response = builder.send().await.map_err(|err| {
-        let msg = format_reqwest_error(&err);
-        if msg.contains(ERR_ACCESS_DENIED_PREFIX) {
-            SandboxHttpError::AccessDenied(msg)
-        } else {
-            SandboxHttpError::Network(msg)
+    let (mut response, redirected) = loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| SandboxHttpError::Network("sandbox execution timed out".to_string()))?;
+
+        let mut builder = client
+            .request(method.clone(), current_url.clone())
+            .timeout(remaining.min(Duration::from_secs(120)));
+        for (name, value) in &current_headers {
+            builder = builder.header(name.as_str(), value.as_str());
         }
-    })?;
+        if let Some(ref body) = current_body {
+            builder = builder.body(body.clone());
+        }
+
+        let response = builder.send().await.map_err(|err| {
+            let msg = format_reqwest_error(&err);
+            if msg.contains(ERR_ACCESS_DENIED_PREFIX) {
+                SandboxHttpError::AccessDenied(msg)
+            } else {
+                SandboxHttpError::Network(msg)
+            }
+        })?;
+
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc_hdr) = response.headers().get(reqwest::header::LOCATION)
+        {
+            hops += 1;
+            if hops > MAX_SANDBOX_HTTP_REDIRECTS {
+                return Err(SandboxHttpError::Network(format!(
+                    "ERR_TOO_MANY_REDIRECTS: exceeded {MAX_SANDBOX_HTTP_REDIRECTS} redirects"
+                )));
+            }
+            let loc_str = loc_hdr.to_str().map_err(|err| {
+                SandboxHttpError::Network(format!("invalid redirect Location header: {err}"))
+            })?;
+            let next_url = current_url.join(loc_str).map_err(|err| {
+                SandboxHttpError::Network(format!("invalid redirect URL `{loc_str}`: {err}"))
+            })?;
+            check_parsed_url_allowed(&next_url, &ws_patterns, &tool_patterns)?;
+            if !same_http_origin(&current_url, &next_url) {
+                current_headers.retain(|(name, _)| {
+                    !matches!(
+                        name.trim().to_ascii_lowercase().as_str(),
+                        "authorization" | "cookie" | "proxy-authorization"
+                    )
+                });
+            }
+            if status == 303
+                || ((status == 301 || status == 302) && method == reqwest::Method::POST)
+            {
+                method = reqwest::Method::GET;
+                current_body = None;
+                current_headers.retain(|(name, _)| {
+                    !matches!(
+                        name.trim().to_ascii_lowercase().as_str(),
+                        "content-length" | "content-type"
+                    )
+                });
+            }
+            current_url = next_url;
+            continue;
+        }
+
+        break (response, hops > 0);
+    };
 
     let status = response.status().as_u16();
     let status_text = response
@@ -447,7 +529,6 @@ pub async fn execute_sandbox_http_request(
         .unwrap_or("")
         .to_string();
     let final_url = response.url().to_string();
-    let redirected = final_url != initial_url_str;
     let headers: Vec<(String, String)> = response
         .headers()
         .iter()

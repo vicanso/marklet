@@ -830,9 +830,9 @@ fn parse_interval_expr(raw: &str) -> Result<Option<u64>, String> {
         };
     };
     let secs = val.saturating_mul(mult);
-    if secs < 10 {
+    if secs < 5 {
         return Err(format!(
-            "schedule interval `{raw}` is too short (minimum is 10s)"
+            "schedule interval `{raw}` is too short (minimum is 5s)"
         ));
     }
     Ok(Some(secs))

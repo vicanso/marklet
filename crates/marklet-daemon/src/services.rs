@@ -308,6 +308,42 @@ impl ServiceManager {
         Ok(self.build_status(&entry).await)
     }
 
+    /// Updates the cached workspace display name on all supervised services belonging to `workspace_id`.
+    pub async fn update_workspace_name(&self, workspace_id: &str, workspace_name: &str) {
+        let matching: Vec<Arc<ServiceEntry>> = {
+            let guard = self.entries.read().await;
+            guard
+                .values()
+                .filter(|e| e.workspace_id == workspace_id)
+                .cloned()
+                .collect()
+        };
+        for entry in matching {
+            {
+                let mut ctx = entry.ctx.write().await;
+                ctx.workspace_name = workspace_name.to_string();
+            }
+            self.emit_status_changed(&entry.workspace_id, &entry.service_id);
+        }
+    }
+
+    /// Stops and removes all supervised services belonging to `workspace_id`.
+    pub async fn remove_workspace_services(self: &Arc<Self>, workspace_id: &str) {
+        let removed: Vec<Arc<ServiceEntry>> = {
+            let mut guard = self.entries.write().await;
+            let keys: Vec<(String, String)> = guard
+                .keys()
+                .filter(|(ws, _)| ws == workspace_id)
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        if removed.is_empty() {
+            return;
+        }
+        join_all(removed.into_iter().map(|entry| self.stop_entry(entry, None))).await;
+    }
+
     /// Stops all supervised services with a bounded shutdown grace timeout.
     pub async fn shutdown_all(self: &Arc<Self>) {
         let all: Vec<Arc<ServiceEntry>> = {

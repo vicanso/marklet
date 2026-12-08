@@ -51,6 +51,7 @@ export interface ScheduleEditorProps {
 }
 
 const SINGLE_INTERVAL_PRESETS = [
+  { expr: "every 5s", testID: "sched-preset-5s" },
   { expr: "every 10s", testID: "sched-preset-10s" },
   { expr: "every 1m", testID: "sched-preset-1m" },
   { expr: "every 5m", testID: "sched-preset-5m" },
@@ -397,8 +398,8 @@ export function ScheduleEditor(props: ScheduleEditorProps) {
             description={
               props.value.mode === "interval"
                 ? L(
-                    "e.g. every 10s, every 5m, every 1h (minimum 10s)",
-                    "例如 every 10s、every 5m、every 1h（最小 10s）",
+                    "e.g. every 5s, every 5m, every 1h (minimum 5s)",
+                    "例如 every 5s、every 5m、every 1h（最小 5s）",
                   )
                 : L(
                     "min hour dom mon dow in local time (e.g. 0 9 * * 1-5)",

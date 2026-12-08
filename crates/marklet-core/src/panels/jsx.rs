@@ -4,7 +4,17 @@
 //! without disturbing TypeScript generic syntax (`signal<Item[]>([])`, `Array<T>`, `x as Foo<Bar>`)
 //! so `strip_typescript_module` can erase type annotations cleanly afterward.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
+
+use sha2::{Digest, Sha256};
+
+const TSX_TRANSFORM_CACHE_CAP: usize = 64;
+
+fn tsx_transform_cache() -> &'static Mutex<HashMap<[u8; 32], (String, Vec<String>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], (String, Vec<String>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrevToken {
@@ -46,24 +56,32 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     tags: BTreeSet<String>,
+    line_starts: Vec<usize>,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
+        let bytes = src.as_bytes();
+        let mut line_starts = Vec::with_capacity(64);
+        line_starts.push(0);
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
         Self {
             src,
-            bytes: src.as_bytes(),
+            bytes,
             pos: 0,
             tags: BTreeSet::new(),
+            line_starts,
         }
     }
 
     fn line_at(&self, offset: usize) -> usize {
-        self.bytes[..offset.min(self.bytes.len())]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count()
-            + 1
+        self.line_starts
+            .partition_point(|&s| s <= offset.min(self.bytes.len()))
+            .max(1)
     }
 
     fn skip_ws_and_comments_into(&mut self, out: Option<&mut String>) {
@@ -430,11 +448,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_jsx_tag_name(&mut self) -> Result<String, String> {
-        let start_line = self.line_at(self.pos);
+        let start_pos = self.pos;
         self.skip_ws_and_comments_into(None);
         let start = self.pos;
         if self.pos >= self.bytes.len() || !is_ident_start(self.bytes[self.pos]) {
-            return Err(format!("JSX syntax error on line {start_line}: expected tag name"));
+            return Err(format!(
+                "JSX syntax error on line {}: expected tag name",
+                self.line_at(start_pos)
+            ));
         }
         self.pos += 1;
         while self.pos < self.bytes.len()
@@ -448,7 +469,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_jsx_element(&mut self) -> Result<String, String> {
-        let open_line = self.line_at(self.pos);
+        let open_pos = self.pos;
         debug_assert_eq!(self.bytes[self.pos], b'<');
         self.pos += 1; // consume '<'
         self.skip_ws_and_comments_into(None);
@@ -474,7 +495,8 @@ impl<'a> Parser<'a> {
             self.skip_ws_and_comments_into(None);
             if self.pos >= self.bytes.len() {
                 return Err(format!(
-                    "JSX syntax error: unclosed `<{tag}>` started on line {open_line}"
+                    "JSX syntax error: unclosed `<{tag}>` started on line {}",
+                    self.line_at(open_pos)
                 ));
             }
             if self.bytes[self.pos] == b'/' && self.bytes.get(self.pos + 1) == Some(&b'>') {
@@ -629,7 +651,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_jsx_children(&mut self, expected_tag: &str) -> Result<String, String> {
-        let open_line = self.line_at(self.pos);
+        let open_pos = self.pos;
         let mut child_exprs: Vec<String> = Vec::new();
         let n = self.bytes.len();
         let mut text_start = self.pos;
@@ -637,7 +659,8 @@ impl<'a> Parser<'a> {
         loop {
             if self.pos >= n {
                 return Err(format!(
-                    "JSX syntax error: expected closing `</{expected_tag}>` for element opened on line {open_line}"
+                    "JSX syntax error: expected closing `</{expected_tag}>` for element opened on line {}",
+                    self.line_at(open_pos)
                 ));
             }
             let b = self.bytes[self.pos];
@@ -761,8 +784,21 @@ fn normalize_jsx_text(raw: &str) -> Option<String> {
 
 /// Transforms TSX syntax into TypeScript (preserving TS types for `ts_strip` and collecting JSX tags).
 pub fn transform_tsx_to_ts(source: &str) -> Result<(String, Vec<String>), String> {
+    let key: [u8; 32] = Sha256::digest(source.as_bytes()).into();
+    if let Ok(cache) = tsx_transform_cache().lock()
+        && let Some(hit) = cache.get(&key)
+    {
+        return Ok(hit.clone());
+    }
     let mut parser = Parser::new(source);
     let mut out = String::with_capacity(source.len() + 128);
     parser.parse_code_until(false, &mut out)?;
-    Ok((out, parser.tags.into_iter().collect()))
+    let result = (out, parser.tags.into_iter().collect::<Vec<_>>());
+    if let Ok(mut cache) = tsx_transform_cache().lock() {
+        if cache.len() >= TSX_TRANSFORM_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
+    }
+    Ok(result)
 }

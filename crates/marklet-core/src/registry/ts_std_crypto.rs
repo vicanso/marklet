@@ -164,7 +164,7 @@ pub(super) fn register_crypto_text_schema_natives<'js>(ctx: &Ctx<'js>) -> QjsRes
                 Ok(v) => v,
                 Err(e) => return err_json(&format!("invalid JSON value: {e}")),
             };
-            let validator = match jsonschema::validator_for(&schema) {
+            let validator = match crate::config::schema_cache::cached_validator_from_str(&schema_json, &schema) {
                 Ok(v) => v,
                 Err(e) => return err_json(&format!("invalid schema: {e}")),
             };

@@ -47,7 +47,7 @@ pub fn validate_value_against_schema(
     if !instance.is_object() {
         return Err(format!("{label} must be a JSON object"));
     }
-    let validator = jsonschema::validator_for(schema)
+    let validator = crate::config::schema_cache::cached_validator(schema)
         .map_err(|e| format!("invalid JSON schema for {label}: {e}"))?;
     let errors: Vec<String> = validator
         .iter_errors(instance)

@@ -1,15 +1,18 @@
-import { cleanup, colorScheme, effect, keymap, mount, Text, View } from "nsh";
-import { Application, isAvailable as desktopAvailable, Menu, Tray, Window } from "nsh/desktop";
+import { cleanup, colorScheme, effect, keymap, mount, signal, Text, untracked, View } from "nsh";
+import { Application, isAvailable as desktopAvailable, Menu, type MenuItem, Tray, Window } from "nsh/desktop";
 import { MarkletNative } from "marklet-native";
 import trayIcon from "./assets/tray.svg";
 import { NewRunDialog } from "./src/components/NewRunDialog";
+import { DetachedPanelWindow } from "./src/components/panels/DetachedPanelWindow";
 import { WorkspacePanelColumn } from "./src/components/panels/WorkspacePanelColumn";
 import { Sidebar } from "./src/components/Sidebar";
 import { getLangPref, getThemePref, L, setLangPref, setThemePref, toggleTheme } from "./src/lib/i18n";
 import {
   flushPreferencesSave,
+  getNotificationPrefs,
   getQuickRunPresets,
   setCustomizeTabActive,
+  setNotificationMode,
 } from "./src/lib/preferences";
 import { buildTrayDescriptor } from "./src/lib/trayMenu";
 import { OverviewPage } from "./src/pages/OverviewPage";
@@ -23,11 +26,19 @@ import {
   closeRunDetail,
   closeWorkflowEditor,
   createStarterPanel,
+  detachPanel,
+  dockAllDetachedPanels,
+  focusDetachedPanel,
   getActivePanelName,
   getActiveWorkspaceId,
   getBootError,
   getDaemonHealth,
+  getDetachedPanels,
+  getDockedPanels,
+  getLiveRunRecords,
   getPanelColumnWidth,
+  getPanelEntry,
+  getPanelSnapshot,
   getPanelSnapshots,
   getPendingApprovals,
   getPendingHumanInputs,
@@ -49,6 +60,7 @@ import {
   mountPanel,
   openRunDetail,
   openWorkflowEditor,
+  panelKey,
   revealMainWindow,
   selectSection,
   setCommandPaletteOpen,
@@ -103,8 +115,17 @@ function WorkbenchShell() {
     const _run = getSelectedTraceId() ?? getWorkflowLiveTraceId();
     const visible = isRightPanelVisible();
     const activePanel = getActivePanelName();
-    void syncPanelWorkbenchContext(wsId);
-    if (visible && activePanel && !getPanelSnapshots()[activePanel]) {
+    const snaps = untracked(getPanelSnapshots);
+    const detached = untracked(getDetachedPanels);
+    if (visible || Object.keys(snaps).length > 0 || detached.length > 0) {
+      void syncPanelWorkbenchContext(wsId);
+    }
+    if (
+      visible &&
+      activePanel &&
+      !detached.some((d) => d.workspaceId === wsId && d.panelName === activePanel) &&
+      !untracked(() => getPanelSnapshot(activePanel, wsId))
+    ) {
       void mountPanel(activePanel, wsId);
     }
   });
@@ -192,6 +213,51 @@ function WorkbenchShell() {
         group: actionGroup,
         keywords: ["language", "system", "系统"],
       },
+      {
+        id: "action:toggle-notif-mute",
+        label:
+          getNotificationPrefs().mode === "muted"
+            ? L("Unmute System Notifications", "恢复系统通知")
+            : L("Mute System Notifications", "静默系统通知（免打扰）"),
+        group: actionGroup,
+        keywords: ["notify", "notification", "silent", "mute", "dnd", "通知", "静默", "免打扰"],
+      },
+      ...(desktopAvailable
+        ? (() => {
+            const wsId = getActiveWorkspaceId();
+            const activePanel = getActivePanelName();
+            const canDetach =
+              Boolean(activePanel) &&
+              getDockedPanels(wsId).some((p) => p.name === activePanel);
+            const detached = getDetachedPanels();
+            const items: CommandItem[] = [];
+            if (canDetach && activePanel) {
+              const entry = getPanelEntry(activePanel, wsId);
+              const title = entry?.title?.trim() || activePanel;
+              items.push({
+                id: "action:detach-panel",
+                label: L(
+                  `Detach Panel "${title}" to Window`,
+                  `将面板「${title}」脱离为独立窗口`,
+                ),
+                group: actionGroup,
+                keywords: ["panel", "detach", "popout", "window", "面板", "脱离", "独立窗口"],
+              });
+            }
+            if (detached.length > 0) {
+              items.push({
+                id: "action:dock-all-panels",
+                label: L(
+                  `Dock All Detached Panels (${detached.length})`,
+                  `将全部独立面板收回主窗口 (${detached.length})`,
+                ),
+                group: actionGroup,
+                keywords: ["panel", "dock", "return", "window", "面板", "收回", "主窗口"],
+              });
+            }
+            return items;
+          })()
+        : []),
     ];
     for (const preset of getQuickRunPresets().filter((p) => p.pinned)) {
       items.push({
@@ -261,6 +327,16 @@ function WorkbenchShell() {
       setLangPref("en");
     } else if (id === "action:lang-system") {
       setLangPref("system");
+    } else if (id === "action:toggle-notif-mute") {
+      setNotificationMode(getNotificationPrefs().mode === "muted" ? "enabled" : "muted");
+    } else if (id === "action:detach-panel") {
+      const wsId = getActiveWorkspaceId();
+      const activePanel = getActivePanelName();
+      if (activePanel && getDockedPanels(wsId).some((p) => p.name === activePanel)) {
+        void detachPanel(activePanel, wsId);
+      }
+    } else if (id === "action:dock-all-panels") {
+      void dockAllDetachedPanels({ focusMain: true });
     } else if (id.startsWith("preset:")) {
       const presetId = id.slice(7);
       const preset = getQuickRunPresets().find((p) => p.id === presetId);
@@ -374,12 +450,14 @@ function WorkbenchShell() {
       </View>
 
       <NewRunDialog />
-      <CommandPalette
-        open={isCommandPaletteOpen()}
-        items={commandItems()}
-        onOpenChange={(open) => setCommandPaletteOpen(open)}
-        onSelect={handleCommandSelect}
-      />
+      <If when={isCommandPaletteOpen()}>
+        <CommandPalette
+          open={isCommandPaletteOpen()}
+          items={commandItems()}
+          onOpenChange={(open) => setCommandPaletteOpen(open)}
+          onSelect={handleCommandSelect}
+        />
+      </If>
       <AppToastStack />
     </View>
   );
@@ -390,9 +468,20 @@ function App() {
 
   if (desktopAvailable) {
     let quitting = false;
+    const trayClockTick = signal(0);
+    let trayExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearTrayExpiryTimer = () => {
+      if (trayExpiryTimer !== null) {
+        clearTimeout(trayExpiryTimer);
+        trayExpiryTimer = null;
+      }
+    };
+    cleanup(clearTrayExpiryTimer);
+
     const shutdownAndQuit = async () => {
       if (quitting) return;
       quitting = true;
+      clearTrayExpiryTimer();
       try {
         await flushPreferencesSave();
       } catch {
@@ -416,6 +505,7 @@ function App() {
     effect(() => {
       const langPref = getLangPref();
       const themePref = getThemePref();
+      const notifMode = getNotificationPrefs().mode;
 
       Menu.setApplicationMenu([
         {
@@ -446,6 +536,14 @@ function App() {
                 { label: L("Follow System", "跟随系统"), checked: langPref === "system", onSelect: () => setLangPref("system") },
                 { label: "English", checked: langPref === "en", onSelect: () => setLangPref("en") },
                 { label: "简体中文", checked: langPref === "zh", onSelect: () => setLangPref("zh") },
+              ],
+            },
+            {
+              label: L("Notifications", "系统通知"),
+              submenu: [
+                { label: L("Normal", "正常"), checked: notifMode === "enabled", onSelect: () => setNotificationMode("enabled") },
+                { label: L("Silent", "静音"), checked: notifMode === "silent", onSelect: () => setNotificationMode("silent") },
+                { label: L("Muted (Do Not Disturb)", "静默关闭（免打扰）"), checked: notifMode === "muted", onSelect: () => setNotificationMode("muted") },
               ],
             },
             { type: "separator" },
@@ -531,11 +629,43 @@ function App() {
             { role: "selectAll" },
           ],
         },
+        {
+          label: L("Window", "窗口"),
+          submenu: (() => {
+            const detached = getDetachedPanels();
+            const wsNameById = new Map(getWorkspaces().map((w) => [w.id, w.name]));
+            const items: MenuItem[] = [
+              {
+                label: L("Show Main Window", "显示主窗口"),
+                onSelect: () => revealMainWindow(),
+              },
+            ];
+            if (detached.length > 0) {
+              items.push({ type: "separator" });
+              for (const d of detached) {
+                const title = getPanelEntry(d.panelName, d.workspaceId)?.title?.trim() || d.panelName;
+                const wsName = wsNameById.get(d.workspaceId);
+                items.push({
+                  label: wsName ? `${title} (${wsName})` : title,
+                  onSelect: () => focusDetachedPanel(d.panelName, d.workspaceId),
+                });
+              }
+              items.push({ type: "separator" });
+              items.push({
+                label: L("Dock All Panels to Main Window", "全部面板收回主窗口"),
+                onSelect: () => void dockAllDetachedPanels({ focusMain: true }),
+              });
+            }
+            return items;
+          })(),
+        },
       ]);
     });
 
     effect(() => {
       void getLangPref();
+      void trayClockTick();
+      const nowMs = Date.now();
       const workspaces = getWorkspaces();
       const activeWsId = getActiveWorkspaceId();
       const activeWs =
@@ -550,6 +680,15 @@ function App() {
       const workflows = getWorkflows();
       const maturedRunningTraceIds = getTrayMaturedTraceIds();
       const runningCount = maturedRunningTraceIds.length;
+      const liveRunRecords = runningCount > 0 ? getLiveRunRecords() : undefined;
+      const notificationMode = getNotificationPrefs().mode;
+      const wsNameById = new Map(workspaces.map((w) => [w.id, w.name]));
+      const trayDetachedPanels = getDetachedPanels().map((d) => ({
+        workspaceId: d.workspaceId,
+        panelName: d.panelName,
+        title: getPanelEntry(d.panelName, d.workspaceId)?.title,
+        workspaceName: wsNameById.get(d.workspaceId),
+      }));
 
       const tray = buildTrayDescriptor(
         {
@@ -558,12 +697,16 @@ function App() {
           bootError,
           runningCount,
           maturedRunningTraceIds,
+          liveRunRecords,
           serviceStatuses,
           pendingApprovals,
           pendingHumanInputs,
           pinnedPresets,
           sessions,
           workflows,
+          nowMs,
+          notificationMode,
+          detachedPanels: trayDetachedPanels,
         },
         {
           onShowWindow: revealMainWindow,
@@ -612,6 +755,10 @@ function App() {
               });
             });
           },
+          onSetNotificationMode: (mode) => setNotificationMode(mode),
+          onFocusDetachedPanel: (workspaceId, panelName) =>
+            focusDetachedPanel(panelName, workspaceId),
+          onDockAllDetachedPanels: () => void dockAllDetachedPanels({ focusMain: true }),
           onQuit: () => void shutdownAndQuit(),
         },
       );
@@ -622,26 +769,48 @@ function App() {
         title: tray.title,
         menu: tray.menu,
       });
+
+      clearTrayExpiryTimer();
+      if (tray.nextExpiryAtMs !== null) {
+        const delayMs = Math.max(50, Math.min(tray.nextExpiryAtMs - nowMs + 50, 2_147_483_647));
+        trayExpiryTimer = setTimeout(() => {
+          trayExpiryTimer = null;
+          trayClockTick.update((n) => n + 1);
+        }, delayMs);
+      }
     });
   }
 
   return (
-    <Window
-      id="main"
-      title="Marklet"
-      titleBar={{ style: "hidden", height: size.bar }}
-      open={isWindowVisible()}
-      closeOnPress={false}
-      restoreBounds
-      onClosePress={() => hideMainWindowToTray()}
-      onOpenChange={(ev) => {
-        if (!ev.open) hideMainWindowToTray();
-      }}
-    >
-      <If when={isWindowVisible()}>
-        <WorkbenchShell />
+    <>
+      <Window
+        id="main"
+        title="Marklet"
+        titleBar={{ style: "hidden", height: size.bar }}
+        open={isWindowVisible()}
+        closeOnPress={false}
+        restoreBounds
+        onClosePress={() => hideMainWindowToTray()}
+        onOpenChange={(ev) => {
+          if (!ev.open) hideMainWindowToTray();
+        }}
+      >
+        <If when={isWindowVisible()}>
+          <WorkbenchShell />
+        </If>
+      </Window>
+      <If when={desktopAvailable && isBooted()}>
+        <Each of={getDetachedPanels()} key={(d) => panelKey(d.workspaceId, d.panelName)}>
+          {(d) => (
+            <DetachedPanelWindow
+              workspaceId={d().workspaceId}
+              panelName={d().panelName}
+              alwaysOnTop={d().alwaysOnTop}
+            />
+          )}
+        </Each>
       </If>
-    </Window>
+    </>
   );
 }
 

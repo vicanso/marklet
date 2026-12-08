@@ -12,8 +12,8 @@ use marklet_core::config::schedule::{
 };
 use marklet_core::config::template::{render_string, render_tool_args, RunContext};
 use marklet_core::config::workflow::{
-    collect_workspace_workflow_names_and_contracts, parse_workflow_markdown,
-    validate_workflow_with_options, DiagnosticSeverity, WorkflowValidationOptions,
+    parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity, ParsedWorkflow,
+    WorkflowValidationOptions,
 };
 use marklet_core::config::workspace::resolve_effective_token_budget;
 use marklet_core::engine::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
@@ -68,6 +68,100 @@ impl DaemonState {
         });
     }
 
+    pub(crate) async fn get_cached_workspace_workflows(
+        &self,
+        wf_dir: &Path,
+    ) -> Arc<crate::CachedWorkflowDir> {
+        let Ok(entries) = std::fs::read_dir(wf_dir) else {
+            return Arc::new(crate::CachedWorkflowDir {
+                fingerprint: Vec::new(),
+                workflows: Vec::new(),
+                resolved_names: Vec::new(),
+                avail_names: HashSet::new(),
+                contracts: HashMap::new(),
+            });
+        };
+
+        let mut files: Vec<(String, PathBuf, u64, Option<std::time::SystemTime>)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(file_name) = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let meta = entry.metadata().ok();
+            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified = meta.and_then(|m| m.modified().ok());
+            files.push((file_name, path, len, modified));
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let fingerprint: Vec<(String, u64, Option<std::time::SystemTime>)> =
+            files.iter().map(|(n, _, l, m)| (n.clone(), *l, *m)).collect();
+
+        {
+            let cache = self.workflow_dir_cache.read().await;
+            if let Some(hit) = cache.get(wf_dir)
+                && hit.fingerprint == fingerprint
+            {
+                return Arc::clone(hit);
+            }
+        }
+
+        let mut workflows: Vec<Arc<ParsedWorkflow>> = Vec::with_capacity(files.len());
+        let mut resolved_names: Vec<String> = Vec::with_capacity(files.len());
+        let mut avail_names = HashSet::new();
+        let mut contracts: HashMap<String, ParsedWorkflow> = HashMap::new();
+        for (_, path, _, _) in files {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string);
+            if let Some(stem) = &stem {
+                avail_names.insert(stem.clone());
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(parsed) = parse_workflow_markdown(&raw) else {
+                continue;
+            };
+            let resolved_name = if parsed.name.trim().is_empty() {
+                stem.clone().unwrap_or_default()
+            } else {
+                parsed.name.clone()
+            };
+            if !parsed.name.trim().is_empty() {
+                avail_names.insert(parsed.name.clone());
+                contracts.insert(parsed.name.clone(), parsed.clone());
+            }
+            if let Some(stem) = stem {
+                contracts.entry(stem).or_insert_with(|| parsed.clone());
+            }
+            resolved_names.push(resolved_name);
+            workflows.push(Arc::new(parsed));
+        }
+
+        let built = Arc::new(crate::CachedWorkflowDir {
+            fingerprint,
+            workflows,
+            resolved_names,
+            avail_names,
+            contracts,
+        });
+        {
+            let mut cache = self.workflow_dir_cache.write().await;
+            cache.insert(wf_dir.to_path_buf(), Arc::clone(&built));
+        }
+        built
+    }
+
     /// Runs one scheduler tick across all workspaces, returning immediately after spawning due runs.
     pub async fn run_scheduler_tick(
         self: &Arc<Self>,
@@ -77,185 +171,208 @@ impl DaemonState {
         let Ok(workspaces) = self.store.list_workspaces().await else {
             return;
         };
-        let networks_file = self.load_networks_yaml_best_effort();
-        let configured_networks: HashSet<String> = networks_file.networks.keys().cloned().collect();
-        let interfaces = marklet_core::config::networks::list_active_local_interfaces();
         let now_local = Local::now();
         let minute_key = now_local.timestamp().div_euclid(60);
         let now_inst = Instant::now();
 
+        let mut networks_ctx: Option<(
+            marklet_core::config::networks::NetworksYamlFile,
+            HashSet<String>,
+            Vec<marklet_core::config::networks::LocalNetInterface>,
+        )> = None;
+
         for ws in workspaces {
+            let wf_dir = Path::new(&ws.path).join("workflows");
+            if !wf_dir.exists() {
+                continue;
+            }
+            let cached_wfs = self.get_cached_workspace_workflows(&wf_dir).await;
+            let has_enabled_schedule = cached_wfs
+                .workflows
+                .iter()
+                .any(|p| p.schedule.as_ref().is_some_and(|s| s.enabled));
+            if !has_enabled_schedule {
+                continue;
+            }
+
             let Ok(rt) = self.ensure_runtime(&ws.id).await else {
                 continue;
             };
+            let mut ws_validation_ctx: Option<(
+                HashSet<String>,
+                HashSet<String>,
+                HashMap<String, Value>,
+                HashSet<String>,
+                HashSet<String>,
+            )> = None;
 
-            let wf_dir = Path::new(&ws.path).join("workflows");
-            if wf_dir.exists() {
-                let reg_tools = rt.registry.registered_names().await;
-                let approval_tools = rt.registry.approval_gated_names().await;
-                let tool_output_schemas = rt.registry.tool_output_schemas().await;
-                let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
-                let (avail_wfs, wf_contracts) =
-                    collect_workspace_workflow_names_and_contracts(&wf_dir);
-                let configured_mcp = rt.configured_mcp_servers();
-                if let Ok(entries) = std::fs::read_dir(&wf_dir) {
-                    for entry in entries.flatten() {
-                        if entry.path().extension().and_then(|x| x.to_str()) != Some("md") {
-                            continue;
-                        }
-                        let Ok(raw) = std::fs::read_to_string(entry.path()) else {
-                            continue;
-                        };
-                        let Ok(parsed) = parse_workflow_markdown(&raw) else {
-                            continue;
-                        };
-                        let Some(sched) = &parsed.schedule else {
-                            continue;
-                        };
-                        if !sched.enabled {
-                            continue;
-                        }
-                        let diags = validate_workflow_with_options(
-                            &parsed,
-                            &WorkflowValidationOptions {
-                                registered_tools: Some(&reg_tools),
-                                approval_gated_tools: Some(&approval_tools),
-                                registered_models: Some(&reg_models),
-                                model_configs: Some(&rt.models),
-                                default_model: rt.default_model.as_deref(),
-                                available_workflows: Some(&avail_wfs),
-                                configured_mcp_servers: Some(&configured_mcp),
-                                workflow_contracts: Some(&wf_contracts),
-                                tool_output_schemas: Some(&tool_output_schemas),
-                                workspace_dir: Some(Path::new(&ws.path)),
-                                connections: Some(&rt.connections_file.connections),
-                                actors: Some(&rt.actors_file),
-                                configured_networks: Some(&configured_networks),
-                            },
-                        );
-                        if diags.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
-                            continue;
-                        }
+            for parsed in &cached_wfs.workflows {
+                let Some(sched) = &parsed.schedule else {
+                    continue;
+                };
+                if !sched.enabled {
+                    continue;
+                }
 
-                        let key = (ws.id.clone(), format!("wf:{}", parsed.name));
-                        let Some(active_rule_idx) = peek_multi_rule_schedule_due(
-                            sched,
-                            &key,
-                            now_inst,
-                            &now_local,
-                            last_interval_fire,
-                            last_cron_minute,
-                            minute_key,
-                        ) else {
-                            continue;
-                        };
+                let key = (ws.id.clone(), format!("wf:{}", parsed.name));
+                let Some(active_rule_idx) = peek_multi_rule_schedule_due(
+                    sched,
+                    &key,
+                    now_inst,
+                    &now_local,
+                    last_interval_fire,
+                    last_cron_minute,
+                    minute_key,
+                ) else {
+                    continue;
+                };
 
-                        if !sched.network.is_empty() {
-                            let (net_status, _, _) = self
-                                .evaluate_schedule_network_gate(
-                                    &networks_file,
-                                    &sched.network,
-                                    &interfaces,
-                                )
-                                .await;
-                            if net_status != Some(ScheduleNetworkStatus::Matched) {
-                                // Cron skips missed wall-clock minutes without catch-up;
-                                // interval schedules leave `last_interval_fire` untouched so
-                                // overdue tasks fire immediately on rejoining the network.
-                                if let Some(rule) = sched.rules.get(active_rule_idx)
-                                    && matches!(rule.kind, ScheduleKind::Cron(_))
-                                {
-                                    last_cron_minute.insert(key.clone(), minute_key);
-                                }
-                                continue;
-                            }
-                        }
+                if networks_ctx.is_none() {
+                    let networks_file = self.load_networks_yaml_best_effort();
+                    let configured_networks: HashSet<String> =
+                        networks_file.networks.keys().cloned().collect();
+                    let interfaces = marklet_core::config::networks::list_active_local_interfaces();
+                    networks_ctx = Some((networks_file, configured_networks, interfaces));
+                }
+                let (networks_file, configured_networks, interfaces) = networks_ctx
+                    .as_ref()
+                    .expect("networks_ctx initialized");
 
-                        commit_multi_rule_schedule_due(
-                            sched,
-                            active_rule_idx,
-                            &key,
-                            now_inst,
-                            minute_key,
-                            last_interval_fire,
-                            last_cron_minute,
-                        );
+                if ws_validation_ctx.is_none() {
+                    let reg_tools = rt.registry.registered_names().await;
+                    let approval_tools = rt.registry.approval_gated_names().await;
+                    let tool_output_schemas = rt.registry.tool_output_schemas().await;
+                    let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
+                    let configured_mcp = rt.configured_mcp_servers();
+                    ws_validation_ctx = Some((
+                        reg_tools,
+                        approval_tools,
+                        tool_output_schemas,
+                        reg_models,
+                        configured_mcp,
+                    ));
+                }
+                let (
+                    reg_tools,
+                    approval_tools,
+                    tool_output_schemas,
+                    reg_models,
+                    configured_mcp,
+                ) = ws_validation_ctx
+                    .as_ref()
+                    .expect("ws_validation_ctx initialized");
 
-                        // Prevent overlapping scheduled runs when already active or waiting approval.
-                        if self.has_inflight_run(&ws.id, &parsed.name).await {
-                            continue;
-                        }
+                let diags = validate_workflow_with_options(
+                    parsed,
+                    &WorkflowValidationOptions {
+                        registered_tools: Some(reg_tools),
+                        approval_gated_tools: Some(approval_tools),
+                        registered_models: Some(reg_models),
+                        model_configs: Some(&rt.models),
+                        default_model: rt.default_model.as_deref(),
+                        available_workflows: Some(&cached_wfs.avail_names),
+                        configured_mcp_servers: Some(configured_mcp),
+                        workflow_contracts: Some(&cached_wfs.contracts),
+                        tool_output_schemas: Some(tool_output_schemas),
+                        workspace_dir: Some(Path::new(&ws.path)),
+                        connections: Some(&rt.connections_file.connections),
+                        actors: Some(&rt.actors_file),
+                        configured_networks: Some(configured_networks),
+                    },
+                );
+                if diags.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
+                    continue;
+                }
 
-                        if let Some((budget, _)) =
-                            resolve_effective_token_budget(&parsed, &rt.workspace_config)
+                if !sched.network.is_empty() {
+                    let (net_status, _, _) = self
+                        .evaluate_schedule_network_gate(networks_file, &sched.network, interfaces)
+                        .await;
+                    if net_status != Some(ScheduleNetworkStatus::Matched) {
+                        // Cron skips missed wall-clock minutes without catch-up;
+                        // interval schedules leave `last_interval_fire` untouched so
+                        // overdue tasks fire immediately on rejoining the network.
+                        if let Some(rule) = sched.rules.get(active_rule_idx)
+                            && matches!(rule.kind, ScheduleKind::Cron(_))
                         {
-                            if let Err(reason) = check_workflow_token_budget(
-                                &self.store,
-                                &ws.id,
-                                &parsed.name,
-                                budget,
-                                None,
-                                0,
-                            )
-                            .await
-                            {
-                                {
-                                    let mut guard = self.scheduler_last_fire.write().await;
-                                    guard.insert(key.clone(), Utc::now().to_rfc3339());
-                                }
-                                {
-                                    let mut skip_guard = self.scheduler_last_skip.write().await;
-                                    skip_guard.insert(key.clone(), reason);
-                                }
-                                continue;
-                            }
+                            last_cron_minute.insert(key.clone(), minute_key);
                         }
+                        continue;
+                    }
+                }
 
-                        {
-                            let mut skip_guard = self.scheduler_last_skip.write().await;
-                            skip_guard.remove(&key);
-                        }
+                commit_multi_rule_schedule_due(
+                    sched,
+                    active_rule_idx,
+                    &key,
+                    now_inst,
+                    minute_key,
+                    last_interval_fire,
+                    last_cron_minute,
+                );
+
+                // Prevent overlapping scheduled runs when already active or waiting approval.
+                if self.has_inflight_run(&ws.id, &parsed.name).await {
+                    continue;
+                }
+
+                if let Some((budget, _)) =
+                    resolve_effective_token_budget(parsed, &rt.workspace_config)
+                {
+                    if let Err(reason) = check_workflow_token_budget(
+                        &self.store,
+                        &ws.id,
+                        &parsed.name,
+                        budget,
+                        None,
+                        0,
+                    )
+                    .await
+                    {
                         {
                             let mut guard = self.scheduler_last_fire.write().await;
                             guard.insert(key.clone(), Utc::now().to_rfc3339());
                         }
-
-                        let state_c = Arc::clone(self);
-                        let req = StartRunRequest {
-                            workspace_id: ws.id.clone(),
-                            workflow_name: parsed.name.clone(),
-                            input: effective_rule_input(sched, active_rule_idx),
-                            session_id: None,
-                            source: "schedule".to_string(),
-                            origin: None,
-                            actor: None,
-                            conversation: None,
-                        };
-                        tokio::spawn(async move {
-                            let _ = state_c.start_run(req).await;
-                        });
+                        {
+                            let mut skip_guard = self.scheduler_last_skip.write().await;
+                            skip_guard.insert(key.clone(), reason);
+                        }
+                        continue;
                     }
                 }
+
+                {
+                    let mut skip_guard = self.scheduler_last_skip.write().await;
+                    skip_guard.remove(&key);
+                }
+                {
+                    let mut guard = self.scheduler_last_fire.write().await;
+                    guard.insert(key.clone(), Utc::now().to_rfc3339());
+                }
+
+                let state_c = Arc::clone(self);
+                let req = StartRunRequest {
+                    workspace_id: ws.id.clone(),
+                    workflow_name: parsed.name.clone(),
+                    input: effective_rule_input(sched, active_rule_idx),
+                    session_id: None,
+                    source: "schedule".to_string(),
+                    origin: None,
+                    actor: None,
+                    conversation: None,
+                };
+                tokio::spawn(async move {
+                    let _ = state_c.start_run(req).await;
+                });
             }
         }
     }
 
     async fn has_inflight_run(&self, workspace_id: &str, workflow_name: &str) -> bool {
         self.store
-            .list_runs(Some(workspace_id), None, None, 50)
+            .has_inflight_run(workspace_id, workflow_name)
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .any(|r| {
-                r.workflow_name == workflow_name
-                    && matches!(
-                        r.status,
-                        RunStatus::Queued
-                            | RunStatus::Running
-                            | RunStatus::WaitingApproval
-                            | RunStatus::WaitingInput
-                    )
-            })
+            .unwrap_or(false)
     }
 
     /// Persists a failed run record when a webhook or file-watch trigger receives invalid input.

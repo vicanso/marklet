@@ -10,7 +10,7 @@ mod workspaces_and_workflows;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
@@ -37,7 +37,8 @@ use networks::{
 use panels::{
     create_panel_route, delete_panel_route, dispatch_panel_event_route, dispose_panels_route,
     get_panel_snapshot_route, get_panel_source_route, list_panels_route, mount_panel_route,
-    reload_panel_route, save_panel_source_route, update_panel_workbench_route,
+    reload_panel_route, save_panel_source_route, update_panel_viewport_route,
+    update_panel_workbench_route,
 };
 
 use registry_and_secrets::{
@@ -60,7 +61,7 @@ use workspaces_and_workflows::{
     create_workflow, create_workspace, delete_workflow_route, delete_workspace, events_sse,
     get_workflow, health, list_workflows, list_workspace_tests_route, list_workspaces,
     run_workspace_tests_route, save_run_as_test_route, save_workflow,
-    toggle_workflow_schedule_route, validate_workflow_draft,
+    toggle_workflow_schedule_route, update_workspace, validate_workflow_draft,
 };
 
 /// Builds the Axum HTTP/SSE router for the Marklet daemon API.
@@ -69,7 +70,10 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/events", get(events_sse))
         .route("/api/v1/workspaces", get(list_workspaces).post(create_workspace))
-        .route("/api/v1/workspaces/{id}", delete(delete_workspace))
+        .route(
+            "/api/v1/workspaces/{id}",
+            patch(update_workspace).delete(delete_workspace),
+        )
         .route(
             "/api/v1/workspaces/{id}/workflows",
             get(list_workflows).post(create_workflow),
@@ -349,6 +353,10 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route(
             "/api/v1/workspaces/{id}/panels/{name}/event",
             post(dispatch_panel_event_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/panels/{name}/viewport",
+            post(update_panel_viewport_route),
         )
         .route("/api/v1/panels/dispose", post(dispose_panels_route))
         .layer(CorsLayer::permissive())

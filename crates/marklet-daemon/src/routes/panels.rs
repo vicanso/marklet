@@ -3,10 +3,11 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use marklet_core::panels::PanelWorkbenchState;
+use marklet_core::panels::{PanelViewportState, PanelWorkbenchState};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::state_panels::{keep_panels_set, PanelSessionKey};
 use crate::DaemonState;
 
 use super::api_err;
@@ -38,7 +39,11 @@ pub(super) struct MountPanelBody {
     #[serde(default)]
     workbench: Option<PanelWorkbenchState>,
     #[serde(default)]
+    viewport: Option<PanelViewportState>,
+    #[serde(default)]
     paused: bool,
+    #[serde(default)]
+    keep_panels: Vec<PanelSessionKey>,
 }
 
 #[derive(Deserialize)]
@@ -58,12 +63,18 @@ pub(super) struct UpdateWorkbenchBody {
     selected_run: Option<String>,
     #[serde(default)]
     paused: Option<bool>,
+    #[serde(default)]
+    keep_panels: Vec<PanelSessionKey>,
 }
 
 #[derive(Deserialize, Default)]
 pub(super) struct DisposePanelsBody {
     #[serde(default)]
     workspace_id: Option<String>,
+    #[serde(default)]
+    panel_name: Option<String>,
+    #[serde(default)]
+    keep_panels: Vec<PanelSessionKey>,
 }
 
 pub(super) async fn list_panels_route(
@@ -131,7 +142,14 @@ pub(super) async fn mount_panel_route(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let body = body.map(|b| b.0).unwrap_or_default();
     match state
-        .mount_workspace_panel(&id, &name, body.workbench, body.paused)
+        .mount_workspace_panel(
+            &id,
+            &name,
+            body.workbench,
+            body.viewport,
+            body.paused,
+            &body.keep_panels,
+        )
         .await
     {
         Ok(snapshot) => Ok(Json(json!({ "snapshot": snapshot }))),
@@ -146,7 +164,14 @@ pub(super) async fn reload_panel_route(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let body = body.map(|b| b.0).unwrap_or_default();
     match state
-        .reload_workspace_panel(&id, &name, body.workbench, body.paused)
+        .reload_workspace_panel(
+            &id,
+            &name,
+            body.workbench,
+            body.viewport,
+            body.paused,
+            &body.keep_panels,
+        )
         .await
     {
         Ok(snapshot) => Ok(Json(json!({ "snapshot": snapshot }))),
@@ -189,10 +214,21 @@ pub(super) async fn update_panel_workbench_route(
         selected_run: body.selected_run,
     };
     match state
-        .update_panel_workbench_context(&id, workbench, body.paused)
+        .update_panel_workbench_context(&id, workbench, body.paused, &body.keep_panels)
         .await
     {
         Ok(()) => Ok(Json(json!({ "ok": true }))),
+        Err(e) => Err(api_err(status_for_panel_err(&e), e)),
+    }
+}
+
+pub(super) async fn update_panel_viewport_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, name)): Path<(String, String)>,
+    Json(body): Json<PanelViewportState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.update_panel_viewport(&id, &name, body).await {
+        Ok(snapshot) => Ok(Json(json!({ "snapshot": snapshot }))),
         Err(e) => Err(api_err(status_for_panel_err(&e), e)),
     }
 }
@@ -201,7 +237,10 @@ pub(super) async fn dispose_panels_route(
     State(state): State<Arc<DaemonState>>,
     body: Option<Json<DisposePanelsBody>>,
 ) -> Json<Value> {
-    let ws_id = body.and_then(|b| b.0.workspace_id);
-    let disposed = state.dispose_panels(ws_id.as_deref()).await;
+    let body = body.map(|b| b.0).unwrap_or_default();
+    let keep = keep_panels_set(&body.keep_panels);
+    let disposed = state
+        .dispose_panels_scoped(body.workspace_id.as_deref(), body.panel_name.as_deref(), &keep)
+        .await;
     Json(json!({ "disposed": disposed }))
 }

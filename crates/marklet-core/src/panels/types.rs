@@ -42,12 +42,24 @@ pub struct PanelWorkbenchState {
     pub selected_run: Option<String>,
 }
 
+/// Live container viewport dimensions and detached window status observed read-only by mounted panels.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelViewportState {
+    #[serde(default)]
+    pub detached: bool,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
 /// Host navigation intent requested by a panel via `ctx.workbench.openRun(...)` / `openWorkflow(...)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PanelNavCommand {
     OpenRun { trace_id: String },
     OpenWorkflow { workflow_name: String },
+    OpenUrl { url: String },
 }
 
 /// Serialized UI tree node emitted by a mounted QuickJS panel session and rendered natively by the host.

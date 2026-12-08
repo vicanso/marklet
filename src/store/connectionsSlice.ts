@@ -1,3 +1,4 @@
+import { batch } from "nsh";
 import { L } from "../lib/i18n";
 import { pushToast } from "../ui";
 import { refreshKnowledgeGaps } from "./evalsAndFeedbackSlice";
@@ -53,12 +54,14 @@ async function refreshAllKnowledgeStatuses(
 }
 
 function applyConnectionsOverview(res: ConnectionsOverviewResponse, workspaceId: string) {
-  storeSignals.connections.set(res.connections ?? []);
-  storeSignals.connectionDiagnostics.set(res.diagnostics ?? []);
-  storeSignals.connectionFiles.set(
-    res.files && res.files.length > 0 ? res.files : ["config/connections.yaml"],
-  );
-  storeSignals.connectionsYamlDraft.set(res.raw_yaml ?? "");
+  batch(() => {
+    storeSignals.connections.set(res.connections ?? []);
+    storeSignals.connectionDiagnostics.set(res.diagnostics ?? []);
+    storeSignals.connectionFiles.set(
+      res.files && res.files.length > 0 ? res.files : ["config/connections.yaml"],
+    );
+    storeSignals.connectionsYamlDraft.set(res.raw_yaml ?? "");
+  });
   void refreshAllKnowledgeStatuses(res.connections ?? [], workspaceId);
 }
 

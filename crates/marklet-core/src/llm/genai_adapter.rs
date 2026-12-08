@@ -1,5 +1,17 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+fn shared_genai_client() -> Result<Client, LlmError> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::ensure_tls_provider();
+            Client::new().map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(LlmError::Transport)
+}
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -88,12 +100,8 @@ impl GenAiProvider {
         }
 
         crate::ensure_tls_provider();
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .build()
-            .map_err(|e| LlmError::Transport(e.to_string()))?;
-
-        let client = Client::new().map_err(|e| LlmError::Transport(e.to_string()))?;
+        let http_client = crate::registry::ts_http::shared_http_client();
+        let client = shared_genai_client()?;
 
         Ok(Self {
             client,
@@ -305,7 +313,7 @@ impl LlmProvider for GenAiProvider {
             ModelProviderKind::OpenAiCompatible | ModelProviderKind::OpenAiResponses
         ) {
             let url = format!("{}models", self.endpoint_url);
-            let mut req = self.http_client.get(&url);
+            let mut req = self.http_client.get(&url).timeout(Duration::from_secs(12));
             if !self.api_key.is_empty() {
                 req = req.bearer_auth(&self.api_key);
             }

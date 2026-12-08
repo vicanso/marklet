@@ -11,7 +11,7 @@ use crate::config::connections::{
 use crate::config::models::ModelConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 
-use super::index::{index_dir_for, index_lock_for, load_persisted_index, reindex_connection_locked};
+use super::index::{index_dir_for, index_lock_for, load_cached_index, reindex_connection_locked};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnowledgeUpsertInput {
@@ -103,8 +103,8 @@ pub async fn upsert_knowledge_document(
         .strip_prefix(workspace_dir)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| target.to_string_lossy().to_string());
-    let chunks_indexed = load_persisted_index(&idx_dir)?
-        .map(|idx| idx.chunks.iter().filter(|c| c.doc_id == doc_id).count())
+    let chunks_indexed = load_cached_index(&idx_dir)?
+        .map(|cached| cached.index.chunks.iter().filter(|c| c.doc_id == doc_id).count())
         .unwrap_or(0);
 
     Ok(KnowledgeUpsertResult {

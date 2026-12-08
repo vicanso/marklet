@@ -2,17 +2,11 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::path::Path;
-#[cfg(feature = "sql-remote")]
-use std::str::FromStr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "sql-remote")]
-use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
-#[cfg(feature = "sql-remote")]
-use sqlx::postgres::{PgConnectOptions, PgConnection};
-#[cfg(feature = "sql-remote")]
-use sqlx::{AssertSqlSafe, Connection, Row};
+use sqlx::{AssertSqlSafe, Row};
 use turso::Builder;
 
 use crate::config::connections::{
@@ -81,7 +75,18 @@ pub async fn introspect_live_sql_schema(
             SqlDriver::Postgres => {
                 #[cfg(feature = "sql-remote")]
                 {
-                    introspect_postgres(&resolved_url, table_filter, stmt_timeout_ms).await
+                    let fut: std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<Output = Result<Vec<IntrospectedTable>, String>>
+                                + Send
+                                + '_,
+                        >,
+                    > = Box::pin(introspect_postgres(
+                        &resolved_url,
+                        table_filter,
+                        stmt_timeout_ms,
+                    ));
+                    fut.await
                 }
                 #[cfg(not(feature = "sql-remote"))]
                 {
@@ -94,7 +99,18 @@ pub async fn introspect_live_sql_schema(
             SqlDriver::Mysql => {
                 #[cfg(feature = "sql-remote")]
                 {
-                    introspect_mysql(&resolved_url, table_filter, stmt_timeout_ms).await
+                    let fut: std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<Output = Result<Vec<IntrospectedTable>, String>>
+                                + Send
+                                + '_,
+                        >,
+                    > = Box::pin(introspect_mysql(
+                        &resolved_url,
+                        table_filter,
+                        stmt_timeout_ms,
+                    ));
+                    fut.await
                 }
                 #[cfg(not(feature = "sql-remote"))]
                 {
@@ -230,12 +246,8 @@ async fn introspect_postgres(
     table_filter: Option<&HashSet<String>>,
     stmt_timeout_ms: u64,
 ) -> Result<Vec<IntrospectedTable>, String> {
-    let opts = PgConnectOptions::from_str(resolved_url)
-        .map_err(|e| format!("postgres_url_error: {e}"))?;
-    let mut db = PgConnection::connect_with(&opts)
-        .await
-        .map_err(|e| format!("postgres_connect_error: {e}"))?;
-    let mut tx = db
+    let pool = super::sql_drivers::pg_pool_for(resolved_url).await?;
+    let mut tx = pool
         .begin()
         .await
         .map_err(|e| format!("postgres_tx_error: {e}"))?;
@@ -303,20 +315,16 @@ async fn introspect_mysql(
     table_filter: Option<&HashSet<String>>,
     stmt_timeout_ms: u64,
 ) -> Result<Vec<IntrospectedTable>, String> {
-    let opts = MySqlConnectOptions::from_str(resolved_url)
-        .map_err(|e| format!("mysql_url_error: {e}"))?;
-    let mut db = MySqlConnection::connect_with(&opts)
+    let pool = super::sql_drivers::mysql_pool_for(resolved_url).await?;
+    let mut tx = pool
+        .begin_with("START TRANSACTION READ ONLY")
         .await
-        .map_err(|e| format!("mysql_connect_error: {e}"))?;
+        .map_err(|e| format!("mysql_tx_error: {e}"))?;
     let _ = sqlx::query(AssertSqlSafe(format!(
         "SET SESSION max_execution_time = {stmt_timeout_ms}"
     )))
-    .execute(&mut db)
+    .execute(&mut *tx)
     .await;
-    sqlx::query("START TRANSACTION READ ONLY")
-        .execute(&mut db)
-        .await
-        .map_err(|e| format!("mysql_tx_error: {e}"))?;
 
     let rows = sqlx::query(
         "SELECT table_name, column_name, column_type \
@@ -325,7 +333,7 @@ async fn introspect_mysql(
            AND table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') \
          ORDER BY table_name, ordinal_position",
     )
-    .fetch_all(&mut db)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| format!("sql_execution_error: {e}"))?;
 
@@ -346,7 +354,7 @@ async fn introspect_mysql(
             missing: false,
         });
     }
-    let _ = sqlx::query("ROLLBACK").execute(&mut db).await;
+    let _ = tx.rollback().await;
     Ok(grouped
         .into_iter()
         .map(|(name, columns)| IntrospectedTable {

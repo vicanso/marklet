@@ -126,6 +126,7 @@ impl DaemonState {
             ensure_workspace_knowledge_dirs(ws_dir, c);
         }
         save_connections_main_yaml(ws_dir, &connections)?;
+        self.mark_self_config_write(workspace_id).await;
         let next_rt = self.reload_workspace(workspace_id).await?;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),
@@ -167,6 +168,7 @@ impl DaemonState {
             let _ = delete_connection_item(ws_dir, orig)?;
         }
         upsert_connection_item(ws_dir, conn)?;
+        self.mark_self_config_write(workspace_id).await;
         let next_rt = self.reload_workspace(workspace_id).await?;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),
@@ -185,6 +187,7 @@ impl DaemonState {
         if !removed {
             return Err(format!("connection '{name}' not found"));
         }
+        self.mark_self_config_write(workspace_id).await;
         let next_rt = self.reload_workspace(workspace_id).await?;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),
@@ -307,6 +310,7 @@ impl DaemonState {
         } else {
             save_actors_yaml(ws_dir, &file)?;
         }
+        self.mark_self_config_write(workspace_id).await;
         let _ = self.reload_workspace(workspace_id).await?;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),
@@ -379,6 +383,7 @@ impl DaemonState {
             Some(k) => Some(k),
         };
         let resolved = save_workspace_config_file(ws_dir, &body)?;
+        self.mark_self_config_write(workspace_id).await;
         let _ = self.reload_workspace(workspace_id).await?;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),

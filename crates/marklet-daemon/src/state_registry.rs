@@ -155,6 +155,7 @@ impl DaemonState {
         }
 
         write_single_tools_file(ws_dir, &target_rel, raw_yaml).map_err(|e| e.to_string())?;
+        self.mark_self_config_write(workspace_id).await;
         let next_rt = self.reload_workspace(workspace_id).await?;
         let mcp_servers = next_rt.registry.mcp_statuses().await;
         let _ = self.events_tx.send(RunEvent::McpStatusChanged {
@@ -399,6 +400,7 @@ impl DaemonState {
         let cfg_dir = Path::new(&rt.workspace.path).join("config");
         std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
         std::fs::write(cfg_dir.join("models.yaml"), raw_yaml).map_err(|e| e.to_string())?;
+        self.mark_self_config_write(workspace_id).await;
         let next_rt = self.reload_workspace(workspace_id).await?;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),

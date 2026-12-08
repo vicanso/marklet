@@ -46,10 +46,13 @@ pub(super) async fn embed_openai_http(
     let mut all_vectors = Vec::with_capacity(inputs.len());
 
     for chunk in inputs.chunks(EMBED_BATCH_SIZE) {
-        let mut req = http_client.post(&url).json(&json!({
-            "model": model_id,
-            "input": chunk,
-        }));
+        let mut req = http_client
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(12))
+            .json(&json!({
+                "model": model_id,
+                "input": chunk,
+            }));
         if !api_key.trim().is_empty() {
             req = req.bearer_auth(api_key);
         }

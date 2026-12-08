@@ -224,7 +224,8 @@ export function formatTokenUsageParts(usage: TokenUsageSummary): string[] {
 /** Collapse markdown formatting and line breaks into a single readable preview line. */
 export function cleanSingleLinePreview(text?: string | null): string {
   if (!text) return "";
-  return text
+  const sample = text.length > 600 ? text.slice(0, 600) : text;
+  return sample
     .replace(/^[#>*\s]+/gm, "")
     .replace(/[`*_~]+/g, "")
     .replace(/\s+/g, " ")

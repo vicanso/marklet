@@ -591,7 +591,7 @@ fn validate_step_type_specific(
                 Some(_) => {}
             }
             if let Some(schema) = &step.output_schema {
-                if let Err(err) = jsonschema::validator_for(schema) {
+                if let Err(err) = crate::config::schema_cache::cached_validator(schema) {
                     diags.push(diag(
                         line,
                         DiagnosticSeverity::Error,
@@ -905,7 +905,7 @@ fn validate_step_type_specific(
                                 step.id
                             ),
                         ));
-                    } else if let Err(err) = jsonschema::validator_for(schema) {
+                    } else if let Err(err) = crate::config::schema_cache::cached_validator(schema) {
                         diags.push(diag(
                             line,
                             DiagnosticSeverity::Error,

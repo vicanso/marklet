@@ -25,6 +25,7 @@ SIGN ?=
 ARCH ?=
 OFFLINE ?=
 CLI_FEATURES ?= --features sql-remote
+RUNNER_OPT_LEVEL ?= z
 
 ifeq ($(OFFLINE),1)
   CARGO_OFFLINE_FLAG := --offline
@@ -48,7 +49,7 @@ endif
 
 VERSION := $(shell sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
 
-.PHONY: help dev dev-isolated example-db check test test-rust test-ui test-native build cli daemon bundle-app bundle bloat sync-version tag nightly clean
+.PHONY: help dev dev-isolated example-db check test test-rust test-ui test-native build cli daemon bundle-app bundle bloat bench sync-version tag nightly clean
 
 help:
 	@printf "Marklet Makefile (host target: %s, version: %s)\n\n" "$(TARGET)" "$(VERSION)"
@@ -67,6 +68,7 @@ help:
 	@printf "  make bundle-app      仅打包当前系统桌面安装包到 OUT_DIR (%s)\n" "$(OUT_DIR)"
 	@printf "  make bundle          打包当前系统桌面应用 (nsh package) + Release CLI\n"
 	@printf "  make bloat           按 crate 统计 Release CLI 二进制体积占比 (cargo bloat)\n"
+	@printf "  make bench           运行 Release 性能基准对比测试 (scripts/perf-bench.sh)\n"
 	@printf "  make sync-version    将 Cargo.toml 版本号 (%s) 同步到 nsh.json 与 ext/marklet-native\n" "$(VERSION)"
 	@printf "  make tag             基于当前版本号创建注解标签 v%s\n" "$(VERSION)"
 	@printf "  make nightly         将 nightly 标签推送到 origin 触发预发布构建\n"
@@ -131,7 +133,7 @@ bundle-app:
 	@cargo_home="$${CARGO_HOME:-$$HOME/.cargo}"; \
 	rustup_home="$${RUSTUP_HOME:-$$HOME/.rustup}"; \
 	RUSTFLAGS="--remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$$cargo_home=/cargo --remap-path-prefix=$$rustup_home=/rustup $(RELEASE_RUSTFLAGS) $${RUSTFLAGS:-}" \
-	CARGO_PROFILE_RUNNER_OPT_LEVEL=z CARGO_PROFILE_RUNNER_PANIC=abort CARGO_PROFILE_RUNNER_STRIP=symbols \
+	CARGO_PROFILE_RUNNER_OPT_LEVEL=$(RUNNER_OPT_LEVEL) CARGO_PROFILE_RUNNER_PANIC=abort CARGO_PROFILE_RUNNER_STRIP=symbols \
 	nsh package $(NSH_PKG_ARGS)
 	@if [ "$(TARGET)" = "macos" ] && [ -d "$(OUT_DIR)/Marklet.app" ]; then \
 		if [ -f "assets/icon.icns" ] && [ -d "$(OUT_DIR)/Marklet.app/Contents/Resources" ]; then \
@@ -152,6 +154,9 @@ bundle:
 
 bloat:
 	cargo bloat --release --crates -p marklet-cli $(CLI_FEATURES) $(CARGO_OFFLINE_FLAG)
+
+bench:
+	./scripts/perf-bench.sh
 
 sync-version:
 	@test -n "$(VERSION)" || { echo "could not read version from Cargo.toml"; exit 1; }

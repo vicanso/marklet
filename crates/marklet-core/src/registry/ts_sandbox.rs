@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rquickjs::{CatchResultExt, Context, Function, Module, Runtime, Value as QjsValue};
+use rquickjs::{CatchResultExt, Context, Function, Module, Runtime, WriteOptions};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -14,7 +14,7 @@ use crate::config::tools::ToolConfig;
 use crate::config::workspace::WorkspaceConfig;
 
 use super::bash::{truncate_chars, ToolExecOutcome};
-use super::ts::{format_output_value, load_ts_source, resolve_tool_env, TsExecContext, TsExecResult};
+use super::ts::{format_output_value, resolve_tool_env, TsExecContext, TsExecResult};
 use super::ts_conn::{register_conn_kv_natives, SandboxBridgeDeps};
 use super::ts_globals::{register_web_globals_natives, SandboxTimerState};
 use super::ts_globals_js::SANDBOX_WEB_GLOBALS_JS_PRELUDE;
@@ -22,11 +22,61 @@ use super::ts_http::{execute_sandbox_http_bridge_json, SANDBOX_FETCH_JS_PRELUDE}
 use super::ts_modules::{
     resolve_sandbox_bundle, SandboxBundle, SandboxModuleLoader, SandboxModuleResolver, TsEntry,
 };
-use super::ts_sandbox_js::build_sandbox_bootstrap;
+use super::ts_sandbox_js::SANDBOX_BOOTSTRAP_JS;
 use super::ts_std::register_std_natives;
 
 const SANDBOX_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const SIGNAL_GRACE_MS: u64 = 200;
+
+pub(crate) fn compile_module_bytecode(name: &str, source: &str) -> Vec<u8> {
+    let rt = Runtime::new().expect("QuickJS compile runtime");
+    let ctx = Context::full(&rt).expect("QuickJS compile context");
+    ctx.with(|qctx| {
+        let module = Module::declare(qctx.clone(), name, source)
+            .catch(&qctx)
+            .unwrap_or_else(|e| panic!("QuickJS compile module `{name}` failed: {e}"));
+        module
+            .write(WriteOptions::default())
+            .unwrap_or_else(|e| panic!("QuickJS write bytecode `{name}` failed: {e}"))
+    })
+}
+
+pub(crate) fn eval_cached_module_bytecode<'js>(
+    qctx: &rquickjs::Ctx<'js>,
+    bytes: &[u8],
+    filename: &str,
+) -> Result<(), String> {
+    // SAFETY: `bytes` are produced in-process via `Module::write(WriteOptions::default())`.
+    let declared = unsafe { Module::load(qctx.clone(), bytes) }
+        .catch(qctx)
+        .map_err(|e| format!("ts sandbox prelude `{filename}` load error: {e}"))?;
+    let (_evaluated, promise) = declared
+        .eval()
+        .catch(qctx)
+        .map_err(|e| format!("ts sandbox prelude `{filename}` error: {e}"))?;
+    promise
+        .finish::<()>()
+        .catch(qctx)
+        .map_err(|e| format!("ts sandbox prelude `{filename}` finish error: {e}"))?;
+    Ok(())
+}
+
+pub(crate) fn sandbox_fetch_prelude_bytecode() -> &'static [u8] {
+    static BC: OnceLock<Vec<u8>> = OnceLock::new();
+    BC.get_or_init(|| compile_module_bytecode("marklet:sandbox_http.js", SANDBOX_FETCH_JS_PRELUDE))
+}
+
+pub(crate) fn sandbox_web_globals_prelude_bytecode() -> &'static [u8] {
+    static BC: OnceLock<Vec<u8>> = OnceLock::new();
+    BC.get_or_init(|| {
+        compile_module_bytecode("marklet:web_globals.js", SANDBOX_WEB_GLOBALS_JS_PRELUDE)
+    })
+}
+
+fn sandbox_bootstrap_bytecode() -> &'static [u8] {
+    static BC: OnceLock<Vec<u8>> = OnceLock::new();
+    BC.get_or_init(|| compile_module_bytecode("marklet:bootstrap.js", SANDBOX_BOOTSTRAP_JS))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_ts_sandbox(
@@ -53,10 +103,18 @@ pub(super) async fn execute_ts_sandbox(
             Err(issue) => return fail(format!("{}: {}", issue.code, issue.message)),
         }
     } else {
-        if let Err(e) = load_ts_source(config, workspace_dir) {
-            return fail(e);
+        let rel = config
+            .script
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if rel.is_empty() {
+            return fail(format!(
+                "ts tool `{}` requires either `script` or `code`",
+                config.name
+            ));
         }
-        let rel = config.script.as_deref().unwrap_or("");
         match resolve_sandbox_bundle(&config.name, workspace_dir, TsEntry::Script { rel_path: rel })
         {
             Ok(b) => b,
@@ -88,7 +146,7 @@ pub(super) async fn execute_ts_sandbox(
             .marklet_home
             .unwrap_or_else(crate::store::starter::default_marklet_home),
         models: exec_ctx.models,
-        http_client: reqwest::Client::new(),
+        http_client: super::ts_http::shared_http_client(),
         resolver: resolver.clone(),
         redactor: redactor.clone(),
         store: exec_ctx.store,
@@ -240,7 +298,6 @@ fn run_sandbox_blocking(
     };
 
     let logs_ref = logs.clone();
-    let bootstrap_js = build_sandbox_bootstrap(tool_name, input_json, env_json, run_json);
     let tz_str = ws_config.timezone.clone();
     let week_start = ws_config.week_start;
     let entry_id = bundle.entry_id.clone();
@@ -302,9 +359,25 @@ fn run_sandbox_blocking(
             .catch(&qctx)
             .map_err(|e| e.to_string())?;
 
-        eval_prelude(&qctx, "marklet:sandbox_http.js", SANDBOX_FETCH_JS_PRELUDE)?;
-        eval_prelude(&qctx, "marklet:web_globals.js", SANDBOX_WEB_GLOBALS_JS_PRELUDE)?;
-        eval_prelude(&qctx, "marklet:bootstrap.js", &bootstrap_js)?;
+        eval_cached_module_bytecode(
+            &qctx,
+            sandbox_fetch_prelude_bytecode(),
+            "marklet:sandbox_http.js",
+        )?;
+        eval_cached_module_bytecode(
+            &qctx,
+            sandbox_web_globals_prelude_bytecode(),
+            "marklet:web_globals.js",
+        )?;
+        eval_cached_module_bytecode(&qctx, sandbox_bootstrap_bytecode(), "marklet:bootstrap.js")?;
+        let init_fn: Function = globals
+            .get("__marklet_init_sandbox")
+            .catch(&qctx)
+            .map_err(|e| format!("ts sandbox init lookup error: {e}"))?;
+        init_fn
+            .call::<_, ()>((tool_name, input_json, env_json, run_json))
+            .catch(&qctx)
+            .map_err(|e| format!("ts sandbox init error: {e}"))?;
 
         let declared = Module::declare(qctx.clone(), entry_id.as_str(), entry_js.as_str())
             .catch(&qctx)
@@ -434,14 +507,4 @@ fn run_sandbox_blocking(
         }
     });
     (final_res, drain_logs(&logs))
-}
-
-pub(crate) fn eval_prelude<'js>(qctx: &rquickjs::Ctx<'js>, filename: &str, code: &str) -> Result<(), String> {
-    let mut opts = rquickjs::context::EvalOptions::default();
-    opts.filename = Some(filename.to_string());
-    opts.strict = true;
-    qctx.eval_with_options::<QjsValue, _>(code, opts)
-        .catch(qctx)
-        .map(|_| ())
-        .map_err(|e| format!("ts sandbox prelude `{filename}` error: {e}"))
 }

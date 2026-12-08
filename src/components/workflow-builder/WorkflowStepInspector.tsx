@@ -25,6 +25,7 @@ import {
   type DiagnosticQuickFix,
   type FieldDiagnosticSummary,
   hasFieldErrors,
+  mergeAllFieldDiagnostics,
 } from "./inspector/inlineDiagnostics";
 import { InlineFieldDiagnosticCallout } from "./inspector/InlineFieldDiagnosticCallout";
 import { LlmAdvancedSection, LlmBasicSection } from "./inspector/LlmStepSection";
@@ -106,6 +107,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
   };
 
   const diags = () => props.fieldDiagnostics ?? {};
+  const stepSummaryDiag = () => mergeAllFieldDiagnostics(diags());
   const hasAdvancedDiag = () => {
     const map = diags();
     if (hasFieldErrors(map, STEP_ADVANCED_DIAG_KEYS)) return true;
@@ -151,7 +153,7 @@ export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
       </If>
 
       <InlineFieldDiagnosticCallout
-        summary={diags().disallowed_fields ?? diags().general}
+        summary={stepSummaryDiag()}
         onApplyQuickFix={props.onApplyQuickFix}
         testIDPrefix="wf-diag-step-general"
       />

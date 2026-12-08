@@ -13,7 +13,8 @@ use marklet_core::config::workspace::WorkspaceConfig;
 use marklet_core::panels::{
     discover_workspace_panels, load_single_panel_bundle, starter_panel_template,
     transform_tsx_to_ts, validate_workspace_panels, PanelHostCallbacks, PanelNavCommand,
-    PanelRuntimeDeps, PanelSessionHandle, PanelUiNode, PanelWorkbenchState, PanelWorkflowSummary,
+    PanelRuntimeDeps, PanelSessionHandle, PanelUiNode, PanelViewportState, PanelWorkbenchState,
+    PanelWorkflowSummary,
 };
 use marklet_core::registry::ts_strip::strip_typescript_module;
 use marklet_core::store::turso::tool_kv::KvScope;
@@ -623,5 +624,269 @@ export default function TimerPanel() {
         .to_string();
     let err_snap = sess.invoke_event(spin_cb, None).await.unwrap();
     assert!(err_snap.error.is_some(), "expected interrupt error: {err_snap:?}");
+    sess.dispose();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn if_and_each_dispose_child_cleanups_and_timers_without_leaks() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    fs::create_dir_all(ws.join("config")).unwrap();
+    fs::create_dir_all(ws.join("panels")).unwrap();
+
+    fs::write(
+        ws.join("panels/lifecycle.tsx"),
+        r#"import { cleanup, Each, If, signal, Text, View } from "nsh";
+import { Button } from "marklet:ui";
+
+let nextInstanceId = 1;
+
+function IfChild(props: { onCleanupCount: () => void; onTick: () => void }) {
+  const id = nextInstanceId++;
+  const localClicks = signal(0);
+  setInterval(() => props.onTick(), 20);
+  cleanup(() => props.onCleanupCount());
+  return (
+    <View>
+      <Text testID="if-child-info">{`${id}:${localClicks()}`}</Text>
+      <Button testID="if-child-inc" label="Inc" onPress={() => localClicks.update((n) => n + 1)} />
+    </View>
+  );
+}
+
+function EachRow(props: { id: string; onCleanupCount: () => void; onRowTick: () => void }) {
+  const clicks = signal(0);
+  setInterval(() => props.onRowTick(), 20);
+  cleanup(() => props.onCleanupCount());
+  return (
+    <View>
+      <Text testID={`row-info-${props.id}`}>{`${props.id}:${clicks()}`}</Text>
+      <Button testID={`row-inc-${props.id}`} label="Inc" onPress={() => clicks.update((n) => n + 1)} />
+    </View>
+  );
+}
+
+export default function LifecyclePanel() {
+  const showIf = signal(true);
+  const ifCleanups = signal(0);
+  const ifTicks = signal(0);
+  const rows = signal(["a", "b"]);
+  const rowCleanups = signal(0);
+  const rowTicks = signal(0);
+
+  return (
+    <View>
+      <Text testID="if-cleanups">{String(ifCleanups())}</Text>
+      <Text testID="if-ticks">{String(ifTicks())}</Text>
+      <Text testID="row-cleanups">{String(rowCleanups())}</Text>
+      <Text testID="row-ticks">{String(rowTicks())}</Text>
+      <Button testID="toggle-if" label="Toggle" onPress={() => showIf.update((v) => !v)} />
+      <Button testID="remove-a" label="RemoveA" onPress={() => rows.set(["b"])} />
+      <If when={showIf()}>
+        <IfChild
+          onCleanupCount={() => ifCleanups.update((n) => n + 1)}
+          onTick={() => ifTicks.update((n) => n + 1)}
+        />
+      </If>
+      <Each of={rows()} key={(r) => r}>
+        {(item) => (
+          <EachRow
+            id={item()}
+            onCleanupCount={() => rowCleanups.update((n) => n + 1)}
+            onRowTick={() => rowTicks.update((n) => n + 1)}
+          />
+        )}
+      </Each>
+    </View>
+  );
+}
+"#,
+    )
+    .unwrap();
+
+    let conns = ConnectionsYamlFile::default();
+    let (bundle, diags) = load_single_panel_bundle(ws, "lifecycle", &conns).unwrap();
+    assert!(diags.is_empty(), "{diags:?}");
+
+    let (store, _ws_rec) = setup_ws(&tmp).await;
+    let deps = PanelRuntimeDeps {
+        workspace_id: "ws_panels".to_string(),
+        workspace_dir: ws.to_path_buf(),
+        marklet_home: ws.to_path_buf(),
+        workspace_config: WorkspaceConfig::default(),
+        connections: BTreeMap::new(),
+        resolver: SecretResolver::new(ws.to_path_buf(), Some(ws)),
+        redactor: SecretRedactor::new(),
+        store,
+        rt_handle: tokio::runtime::Handle::current(),
+        callbacks: Arc::new(MockPanelCallbacks::new()),
+    };
+    let sess = PanelSessionHandle::spawn(bundle, deps, PanelWorkbenchState::default());
+
+    let get_cb = |snap: &marklet_core::panels::PanelStateSnapshot, test_id: &str| -> String {
+        find_node(snap.root.as_ref().unwrap(), test_id)
+            .unwrap()
+            .props
+            .get("onPress")
+            .unwrap()
+            .get("__cb")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let get_num = |snap: &marklet_core::panels::PanelStateSnapshot, test_id: &str| -> usize {
+        collect_text(find_node(snap.root.as_ref().unwrap(), test_id).unwrap())
+            .parse()
+            .unwrap()
+    };
+
+    let snap0 = sess.get_snapshot().await.unwrap();
+    assert!(snap0.error.is_none(), "{:?}", snap0.error);
+    assert_eq!(
+        collect_text(find_node(snap0.root.as_ref().unwrap(), "if-child-info").unwrap()),
+        "1:0"
+    );
+
+    // Increment both `<If>` child state and surviving `<Each>` row "b"
+    let snap1 = sess
+        .invoke_event(get_cb(&snap0, "if-child-inc"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_text(find_node(snap1.root.as_ref().unwrap(), "if-child-info").unwrap()),
+        "1:1"
+    );
+    let snap2 = sess
+        .invoke_event(get_cb(&snap1, "row-inc-b"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_text(find_node(snap2.root.as_ref().unwrap(), "row-info-b").unwrap()),
+        "b:1"
+    );
+
+    // Wait for `<If>` child interval to fire at least once
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let before_off = sess.get_snapshot().await.unwrap();
+    assert!(get_num(&before_off, "if-ticks") >= 1);
+
+    // Toggle `<If>` off -> cleanup runs & interval stops
+    let off_snap = sess
+        .invoke_event(get_cb(&before_off, "toggle-if"), None)
+        .await
+        .unwrap();
+    assert_eq!(get_num(&off_snap, "if-cleanups"), 1);
+    assert!(find_node(off_snap.root.as_ref().unwrap(), "if-child-info").is_none());
+    let ticks_at_off = get_num(&off_snap, "if-ticks");
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    let still_off = sess.get_snapshot().await.unwrap();
+    assert_eq!(
+        get_num(&still_off, "if-ticks"),
+        ticks_at_off,
+        "IfChild setInterval continued ticking after <If> unmounted"
+    );
+
+    // Toggle `<If>` back on -> mounts fresh instance ("2:0", NOT stale "1:1")
+    let on_snap = sess
+        .invoke_event(get_cb(&still_off, "toggle-if"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_text(find_node(on_snap.root.as_ref().unwrap(), "if-child-info").unwrap()),
+        "2:0"
+    );
+
+    // Remove row "a" from `<Each>` -> row cleanup runs, row "b" retains state
+    let rm_snap = sess
+        .invoke_event(get_cb(&on_snap, "remove-a"), None)
+        .await
+        .unwrap();
+    assert_eq!(get_num(&rm_snap, "row-cleanups"), 1);
+    assert!(find_node(rm_snap.root.as_ref().unwrap(), "row-info-a").is_none());
+    assert_eq!(
+        collect_text(find_node(rm_snap.root.as_ref().unwrap(), "row-info-b").unwrap()),
+        "b:1"
+    );
+
+    sess.dispose();
+}
+
+#[tokio::test]
+async fn sandboxed_panel_receives_reactive_viewport_state() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    fs::create_dir_all(ws.join("panels")).unwrap();
+    fs::write(
+        ws.join("panels/adaptive.tsx"),
+        r#"import { Text, View } from "nsh";
+
+export const panel = {
+  title: "Adaptive",
+  icon: "activity",
+  order: 1,
+};
+
+export default function AdaptivePanel(ctx: PanelCtx) {
+  return (
+    <View>
+      <Text testID="vp-state">{`${ctx.viewport.detached() ? "detached" : "docked"}:${ctx.viewport.width()}x${ctx.viewport.height()}`}</Text>
+    </View>
+  );
+}
+"#,
+    )
+    .unwrap();
+
+    let conns = ConnectionsYamlFile::default();
+    let (bundle, diags) = load_single_panel_bundle(ws, "adaptive", &conns).unwrap();
+    assert!(diags.is_empty(), "{diags:?}");
+
+    let (store, _ws_rec) = setup_ws(&tmp).await;
+    let deps = PanelRuntimeDeps {
+        workspace_id: "ws_panels".to_string(),
+        workspace_dir: ws.to_path_buf(),
+        marklet_home: ws.to_path_buf(),
+        workspace_config: WorkspaceConfig::default(),
+        connections: BTreeMap::new(),
+        resolver: SecretResolver::new(ws.to_path_buf(), Some(ws)),
+        redactor: SecretRedactor::new(),
+        store,
+        rt_handle: tokio::runtime::Handle::current(),
+        callbacks: Arc::new(MockPanelCallbacks::new()),
+    };
+
+    let sess = PanelSessionHandle::spawn_with_viewport(
+        bundle,
+        deps,
+        PanelWorkbenchState::default(),
+        PanelViewportState {
+            detached: false,
+            width: 420,
+            height: 700,
+        },
+    );
+
+    let snap0 = sess.get_snapshot().await.unwrap();
+    assert!(snap0.error.is_none(), "{:?}", snap0.error);
+    assert_eq!(
+        collect_text(find_node(snap0.root.as_ref().unwrap(), "vp-state").unwrap()),
+        "docked:420x700"
+    );
+
+    let snap1 = sess
+        .update_viewport(PanelViewportState {
+            detached: true,
+            width: 1080,
+            height: 760,
+        })
+        .await
+        .unwrap();
+    assert!(snap1.error.is_none(), "{:?}", snap1.error);
+    assert_eq!(
+        collect_text(find_node(snap1.root.as_ref().unwrap(), "vp-state").unwrap()),
+        "detached:1080x760"
+    );
+
     sess.dispose();
 }

@@ -9,9 +9,8 @@ use crate::engine::events::{
 use crate::llm::TokenUsage;
 
 use super::rows::{
-    collect_descendant_trace_ids, collect_descendant_trace_ids_with, parse_run_origin,
-    preview_input, query_all, query_optional, row_i64, row_opt_str, row_str, row_to_approval,
-    row_to_run, APPROVAL_SELECT_COLS, RUN_SELECT_COLS,
+    collect_descendant_trace_ids_with, parse_run_origin, preview_input, query_all, query_optional,
+    row_i64, row_opt_str, row_str, row_to_approval, APPROVAL_SELECT_COLS,
 };
 use super::runs_and_steps::RunListFilter;
 use turso::{params, Connection, Value};
@@ -149,11 +148,58 @@ impl TursoStore {
     }
 
     pub async fn list_pending_approvals(&self) -> Result<Vec<ApprovalRequestRecord>, String> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn().await;
         let sql = format!(
             "SELECT {APPROVAL_SELECT_COLS} FROM approvals WHERE status = 'pending' ORDER BY created_at DESC"
         );
         query_all(&conn, &sql, (), row_to_approval).await
+    }
+
+    pub async fn count_pending_approvals(&self) -> Result<usize, String> {
+        let conn = self.read_conn().await;
+        let count = query_optional(
+            &conn,
+            "SELECT COUNT(*) FROM approvals WHERE status = 'pending'",
+            (),
+            |row| row_i64(row, 0),
+        )
+        .await?
+        .unwrap_or(0);
+        Ok(count.max(0) as usize)
+    }
+
+    async fn pending_approval_counts_by_session(&self) -> Result<HashMap<String, usize>, String> {
+        let conn = self.read_conn().await;
+        let rows = query_all(
+            &conn,
+            "SELECT session_id, COUNT(*) FROM approvals WHERE status = 'pending' GROUP BY session_id",
+            (),
+            |row| Ok((row_str(row, 0)?, row_i64(row, 1)?)),
+        )
+        .await?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for (sid, cnt) in rows {
+            if cnt > 0 {
+                out.insert(sid, cnt as usize);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn has_inflight_run(
+        &self,
+        workspace_id: &str,
+        workflow_name: &str,
+    ) -> Result<bool, String> {
+        let conn = self.read_conn().await;
+        let found = query_optional(
+            &conn,
+            "SELECT 1 FROM runs WHERE workspace_id = ?1 AND workflow_name = ?2 AND status IN ('queued', 'running', 'waiting_approval', 'waiting_input') LIMIT 1",
+            params![workspace_id, workflow_name],
+            |row| row_i64(row, 0),
+        )
+        .await?;
+        Ok(found.is_some())
     }
 
     pub async fn list_session_summaries(
@@ -198,203 +244,155 @@ impl TursoStore {
         &self,
         filter: &RunListFilter<'_>,
     ) -> Result<Vec<SessionSummary>, String> {
-        let runs = self
-            .list_runs_with_filter(&RunListFilter {
-                status: None,
-                query: None,
-                limit: filter.limit.max(200),
-                ..*filter
-            })
-            .await?;
-        let latest_scoped_id = if filter.hide_empty {
-            self.latest_scoped_trace_id(filter).await?
-        } else {
-            None
+        let sub_filter = RunListFilter {
+            status: None,
+            query: None,
+            offset: 0,
+            limit: filter.offset.saturating_add(filter.limit).max(200),
+            ..*filter
         };
-        let pending = self.list_pending_approvals().await?;
-        let mut pending_by_session: HashMap<String, usize> = HashMap::new();
-        for apr in pending {
-            *pending_by_session.entry(apr.session_id).or_default() += 1;
-        }
+        let (runs, pending_by_session) = tokio::try_join!(
+            self.list_runs_with_filter(&sub_filter),
+            self.pending_approval_counts_by_session(),
+        )?;
+        Ok(build_session_summaries_from_runs(
+            &runs,
+            &pending_by_session,
+            filter,
+        ))
+    }
 
-        let mut grouped: BTreeMap<String, Vec<RunRecord>> = BTreeMap::new();
-        let mut order: Vec<String> = Vec::new();
-        for r in runs {
-            if !grouped.contains_key(&r.session_id) {
-                order.push(r.session_id.clone());
-            }
-            grouped.entry(r.session_id.clone()).or_default().push(r);
-        }
-
-        let q_lower = filter
+    pub async fn list_runs_and_sessions_page_with_filter(
+        &self,
+        filter: &RunListFilter<'_>,
+    ) -> Result<(Vec<RunRecord>, bool, Vec<SessionSummary>), String> {
+        let has_status = filter
+            .status
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && s != "all");
+        let has_query = filter
             .query
-            .map(|q| q.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
 
-        let mut summaries = Vec::new();
-        for sid in order {
-            let Some(group) = grouped.get(&sid) else {
-                continue;
+        if filter.offset == 0 && !has_status && !has_query {
+            let page_limit = filter.limit.max(1);
+            let session_window = page_limit.max(200);
+            let sub_filter = RunListFilter {
+                limit: session_window,
+                ..*filter
             };
-            let latest = &group[0];
-            let earliest = &group[group.len() - 1];
-            let pending_count = pending_by_session.get(&sid).copied().unwrap_or(0);
-
-            if let Some(st) = filter
-                .status
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != "all")
-            {
-                let matches_status = if st == "waiting_approval" {
-                    matches!(
-                        latest.status,
-                        RunStatus::WaitingApproval | RunStatus::WaitingInput
-                    )
-                } else {
-                    latest.status.as_str() == st
-                };
-                if !matches_status {
-                    continue;
-                }
+            let ((mut runs, raw_has_more), pending_by_session) = tokio::try_join!(
+                self.list_runs_page_with_filter(&sub_filter),
+                self.pending_approval_counts_by_session(),
+            )?;
+            let sessions = build_session_summaries_from_runs(&runs, &pending_by_session, filter);
+            let has_more = runs.len() > page_limit || raw_has_more;
+            if runs.len() > page_limit {
+                runs.truncate(page_limit);
             }
-
-            let mut total_tokens = TokenUsage::default();
-            let mut total_latency = 0u64;
-            for r in group {
-                total_tokens.add(&r.total_tokens);
-                total_latency += r.latency_ms;
-            }
-
-            let has_latest_scoped = latest_scoped_id
-                .as_deref()
-                .is_some_and(|id| group.iter().any(|r| r.trace_id == id));
-
-            if filter.hide_empty
-                && !has_latest_scoped
-                && total_tokens.total_tokens == 0
-                && !matches!(
-                    latest.status,
-                    RunStatus::Queued
-                        | RunStatus::Running
-                        | RunStatus::WaitingApproval
-                        | RunStatus::WaitingInput
-                        | RunStatus::Failed
-                        | RunStatus::Rejected
-                )
-            {
-                continue;
-            }
-
-            let input_preview = preview_input(&latest.input_json);
-            let output_preview = latest
-                .final_output
-                .as_deref()
-                .or(latest.error.as_deref())
-                .unwrap_or("")
-                .chars()
-                .take(140)
-                .collect::<String>();
-
-            if let Some(q) = &q_lower {
-                let hay = format!(
-                    "{} {} {} {} {} {} {}",
-                    sid,
-                    latest.trace_id,
-                    latest.workflow_name,
-                    latest.workspace_name,
-                    input_preview,
-                    output_preview,
-                    latest.input_json
-                )
-                .to_ascii_lowercase();
-                if !hay.contains(q) {
-                    continue;
-                }
-            }
-
-            summaries.push(SessionSummary {
-                session_id: sid,
-                latest_trace_id: latest.trace_id.clone(),
-                workspace_id: latest.workspace_id.clone(),
-                workspace_name: latest.workspace_name.clone(),
-                workflow_name: latest.workflow_name.clone(),
-                source: latest.source.clone(),
-                origin: latest.origin.clone(),
-                status: latest.status,
-                run_count: group.len(),
-                pending_approvals: pending_count,
-                input_preview,
-                output_preview,
-                total_tokens,
-                latency_ms: total_latency,
-                started_at: earliest.started_at.clone(),
-                updated_at: latest
-                    .finished_at
-                    .clone()
-                    .unwrap_or_else(|| latest.started_at.clone()),
-            });
-
-            if summaries.len() >= filter.limit {
-                break;
-            }
+            return Ok((runs, has_more, sessions));
         }
-        Ok(summaries)
+
+        let (sessions, (runs, has_more)) = tokio::try_join!(
+            self.list_session_summaries_with_filter(filter),
+            self.list_runs_page_with_filter(filter),
+        )?;
+        Ok((runs, has_more, sessions))
     }
 
     pub async fn list_active_runs(
         &self,
         workspace_id: Option<&str>,
     ) -> Result<Vec<ActiveRunSummary>, String> {
-        let conn = self.conn.lock().await;
-        let sql = format!("SELECT {RUN_SELECT_COLS} FROM runs ORDER BY started_at DESC");
-        let all_runs = query_all(&conn, &sql, (), row_to_run).await?;
-        let excluded_ids = collect_descendant_trace_ids(&all_runs, |r| {
-            r.origin.is_isolated()
-                || r.source.eq_ignore_ascii_case("eval")
-                || r.source.eq_ignore_ascii_case("debug")
-        });
+        let conn = self.read_conn().await;
+        let ws_filter = workspace_id
+            .map(str::trim)
+            .filter(|w| !w.is_empty() && *w != "all");
+        let mut sql = "SELECT trace_id, session_id, workspace_id, workspace_name, workflow_name,
+                source, parent_trace_id, status, prompt_tokens, completion_tokens, total_tokens,
+                cached_prompt_tokens, reasoning_tokens, usage_estimated, latency_ms, started_at,
+                origin_json
+         FROM runs
+         WHERE status IN ('queued', 'running', 'waiting_approval', 'waiting_input')"
+            .to_string();
+        let mut bind: Vec<Value> = Vec::new();
+        if let Some(ws) = ws_filter {
+            bind.push(Value::from(ws));
+            sql.push_str(&format!(" AND workspace_id = ?{}", bind.len()));
+        }
+        sql.push_str(" ORDER BY started_at DESC");
+
+        let active_rows = query_all(&conn, &sql, bind, |row| {
+            Ok((
+                row_str(row, 0)?,
+                row_str(row, 1)?,
+                row_str(row, 2)?,
+                row_str(row, 3)?,
+                row_str(row, 4)?,
+                row_str(row, 5)?,
+                row_opt_str(row, 6)?,
+                row_str(row, 7)?,
+                TokenUsage {
+                    prompt_tokens: row_i64(row, 8)? as u64,
+                    completion_tokens: row_i64(row, 9)? as u64,
+                    total_tokens: row_i64(row, 10)? as u64,
+                    cached_prompt_tokens: row_i64(row, 11)? as u64,
+                    reasoning_tokens: row_i64(row, 12)? as u64,
+                    estimated: row_i64(row, 13)? != 0,
+                },
+                row_i64(row, 14)? as u64,
+                row_str(row, 15)?,
+                row_opt_str(row, 16)?,
+            ))
+        })
+        .await?;
+
         let now = Utc::now();
-        let mut out = Vec::new();
-        for run in all_runs {
-            if !matches!(
-                run.status,
-                RunStatus::Queued
-                    | RunStatus::Running
-                    | RunStatus::WaitingApproval
-                    | RunStatus::WaitingInput
-            ) {
+        let mut out = Vec::with_capacity(active_rows.len());
+        for (
+            trace_id,
+            session_id,
+            workspace_id,
+            workspace_name,
+            workflow_name,
+            source,
+            parent_trace_id,
+            status_str,
+            total_tokens,
+            latency_ms,
+            started_at,
+            origin_json,
+        ) in active_rows
+        {
+            if is_isolated_origin_or_source(origin_json.as_deref(), &source) {
                 continue;
             }
-            if excluded_ids.contains(&run.trace_id) {
+            if any_ancestor_matches(&conn, parent_trace_id, is_isolated_origin_or_source).await? {
                 continue;
-            }
-            if let Some(ws) = workspace_id {
-                if !ws.is_empty() && ws != "all" && run.workspace_id != ws {
-                    continue;
-                }
             }
             let current_step_id = query_optional(
                 &conn,
                 "SELECT step_id FROM run_steps WHERE trace_id = ?1 ORDER BY step_index DESC, id DESC LIMIT 1",
-                params![run.trace_id.as_str()],
+                params![trace_id.as_str()],
                 |row| row_str(row, 0),
             )
             .await?;
-            let elapsed_ms = DateTime::parse_from_rfc3339(&run.started_at)
+            let elapsed_ms = DateTime::parse_from_rfc3339(&started_at)
                 .map(|dt| (now - dt.with_timezone(&Utc)).num_milliseconds().max(0) as u64)
-                .unwrap_or(run.latency_ms);
+                .unwrap_or(latency_ms);
             out.push(ActiveRunSummary {
-                trace_id: run.trace_id,
-                session_id: run.session_id,
-                workspace_id: run.workspace_id,
-                workspace_name: run.workspace_name,
-                workflow_name: run.workflow_name,
-                source: run.source,
-                status: run.status,
+                trace_id,
+                session_id,
+                workspace_id,
+                workspace_name,
+                workflow_name,
+                source,
+                status: RunStatus::from_str(&status_str),
                 current_step_id,
-                started_at: run.started_at,
+                started_at,
                 elapsed_ms,
-                total_tokens: run.total_tokens,
+                total_tokens,
             });
         }
         Ok(out)
@@ -405,20 +403,42 @@ impl TursoStore {
         workspace_id: Option<&str>,
         since_iso: Option<&str>,
     ) -> Result<RawStatsAggregate, String> {
-        let conn = self.conn.lock().await;
         let since_dt = since_iso
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&Utc));
+        let ws_filter = workspace_id
+            .map(str::trim)
+            .filter(|w| !w.is_empty() && *w != "all");
+        let floor_date = since_dt.map(|min_dt| {
+            (min_dt - chrono::Duration::hours(30))
+                .format("%Y-%m-%d")
+                .to_string()
+        });
 
-        let runs = query_all(
-            &conn,
-            "SELECT trace_id, workspace_id, workspace_name, workflow_name, source, parent_trace_id,
-                    status, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
-                    reasoning_tokens, usage_estimated, latency_ms, started_at, origin_json
-             FROM runs
-             ORDER BY started_at DESC",
-            (),
-            |row| {
+        let (runs, mut excluded_ids) = {
+            let conn = self.read_conn().await;
+            let mut clauses: Vec<String> = Vec::new();
+            let mut run_params: Vec<Value> = Vec::new();
+            if let Some(ws) = ws_filter {
+                run_params.push(Value::from(ws));
+                clauses.push(format!("workspace_id = ?{}", run_params.len()));
+            }
+            if let Some(ref floor) = floor_date {
+                run_params.push(Value::from(floor.as_str()));
+                clauses.push(format!("started_at >= ?{}", run_params.len()));
+            }
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            let run_sql = format!(
+                "SELECT trace_id, workspace_id, workspace_name, workflow_name, source, parent_trace_id,
+                        status, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
+                        reasoning_tokens, usage_estimated, latency_ms, started_at, origin_json
+                 FROM runs{where_sql}"
+            );
+            let runs = query_all(&conn, &run_sql, run_params, |row| {
                 let source = row_str(row, 4)?;
                 let status_str = row_str(row, 6)?;
                 let origin_json = row_opt_str(row, 15)?;
@@ -443,19 +463,55 @@ impl TursoStore {
                     started_at: row_str(row, 14)?,
                     origin,
                 })
-            },
-        )
-        .await?;
-        let excluded_ids = collect_descendant_trace_ids_with(
-            &runs,
-            |r| r.trace_id.as_str(),
-            |r| r.parent_trace_id.as_deref(),
-            |r| {
-                r.origin.is_isolated()
-                    || r.source.eq_ignore_ascii_case("eval")
-                    || r.source.eq_ignore_ascii_case("debug")
-            },
-        );
+            })
+            .await?;
+
+            let mut excluded_ids = collect_descendant_trace_ids_with(
+                &runs,
+                |r| r.trace_id.as_str(),
+                |r| r.parent_trace_id.as_deref(),
+                |r| {
+                    r.origin.is_isolated()
+                        || r.source.eq_ignore_ascii_case("eval")
+                        || r.source.eq_ignore_ascii_case("debug")
+                },
+            );
+
+            // When SQL pushed down workspace/floor_date filters, verify any parent outside the fetched slice.
+            if ws_filter.is_some() || floor_date.is_some() {
+                let fetched_ids: std::collections::HashSet<&str> =
+                    runs.iter().map(|r| r.trace_id.as_str()).collect();
+                let mut parent_cache: HashMap<String, bool> = HashMap::new();
+                for r in &runs {
+                    if excluded_ids.contains(&r.trace_id) {
+                        continue;
+                    }
+                    let Some(ref pid) = r.parent_trace_id else {
+                        continue;
+                    };
+                    if fetched_ids.contains(pid.as_str()) {
+                        continue;
+                    }
+                    let is_excluded = if let Some(&cached) = parent_cache.get(pid) {
+                        cached
+                    } else {
+                        let res = any_ancestor_matches(
+                            &conn,
+                            Some(pid.clone()),
+                            is_isolated_origin_or_source,
+                        )
+                        .await?;
+                        parent_cache.insert(pid.clone(), res);
+                        res
+                    };
+                    if is_excluded {
+                        excluded_ids.insert(r.trace_id.clone());
+                    }
+                }
+            }
+            (runs, excluded_ids)
+        };
+        let _ = &mut excluded_ids;
 
         let mut agg = RawStatsAggregate::default();
         let mut latency_sum: u64 = 0;
@@ -468,11 +524,6 @@ impl TursoStore {
         for run in runs {
             if excluded_ids.contains(&run.trace_id) {
                 continue;
-            }
-            if let Some(ws) = workspace_id {
-                if !ws.is_empty() && ws != "all" && run.workspace_id != ws {
-                    continue;
-                }
             }
             let started_dt = DateTime::parse_from_rfc3339(&run.started_at)
                 .map(|d| d.with_timezone(&Utc))
@@ -577,35 +628,32 @@ impl TursoStore {
         if !matched_traces.is_empty() {
             let mut sql = "SELECT s.trace_id, s.model, s.prompt_tokens, s.completion_tokens, s.total_tokens, s.cached_prompt_tokens, s.reasoning_tokens, s.usage_estimated FROM run_steps s JOIN runs r ON r.trace_id = s.trace_id WHERE s.model IS NOT NULL AND TRIM(s.model) != ''".to_string();
             let mut sql_params: Vec<Value> = Vec::new();
-            let floor_date = since_dt.map(|min_dt| {
-                (min_dt - chrono::Duration::hours(30))
-                    .format("%Y-%m-%d")
-                    .to_string()
-            });
             if let Some(ref floor) = floor_date {
                 sql_params.push(Value::from(floor.as_str()));
                 sql.push_str(&format!(" AND r.started_at >= ?{}", sql_params.len()));
             }
-            if let Some(ws) = workspace_id.filter(|w| !w.is_empty() && *w != "all") {
+            if let Some(ws) = ws_filter {
                 sql_params.push(Value::from(ws));
                 sql.push_str(&format!(" AND r.workspace_id = ?{}", sql_params.len()));
             }
-            let step_rows = query_all(&conn, &sql, sql_params, |row| {
-                Ok((
-                    row_str(row, 0)?,
-                    row_opt_str(row, 1)?,
-                    TokenUsage {
-                        prompt_tokens: row_i64(row, 2)? as u64,
-                        completion_tokens: row_i64(row, 3)? as u64,
-                        total_tokens: row_i64(row, 4)? as u64,
-                        cached_prompt_tokens: row_i64(row, 5)? as u64,
-                        reasoning_tokens: row_i64(row, 6)? as u64,
-                        estimated: row_i64(row, 7)? != 0,
-                    },
-                ))
-            })
-            .await?;
-            drop(conn);
+            let step_rows = {
+                let conn = self.read_conn().await;
+                query_all(&conn, &sql, sql_params, |row| {
+                    Ok((
+                        row_str(row, 0)?,
+                        row_opt_str(row, 1)?,
+                        TokenUsage {
+                            prompt_tokens: row_i64(row, 2)? as u64,
+                            completion_tokens: row_i64(row, 3)? as u64,
+                            total_tokens: row_i64(row, 4)? as u64,
+                            cached_prompt_tokens: row_i64(row, 5)? as u64,
+                            reasoning_tokens: row_i64(row, 6)? as u64,
+                            estimated: row_i64(row, 7)? != 0,
+                        },
+                    ))
+                })
+                .await?
+            };
             let mut model_map: BTreeMap<String, RawModelStats> = BTreeMap::new();
             for (trace_id, model, token_usage) in step_rows {
                 if !matched_traces.contains_key(&trace_id) {
@@ -640,7 +688,7 @@ impl TursoStore {
         workspace_id: &str,
         workflow_name: &str,
     ) -> Result<Option<(String, String, RunStatus)>, String> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn().await;
         query_optional(
             &conn,
             "SELECT trace_id, started_at, status FROM runs WHERE workspace_id = ?1 AND workflow_name = ?2 AND source = 'schedule' ORDER BY started_at DESC LIMIT 1",
@@ -660,40 +708,56 @@ impl TursoStore {
         workspace_id: &str,
         workflow_name: &str,
     ) -> Result<Option<(String, String, RunStatus)>, String> {
-        let conn = self.conn.lock().await;
-        let candidates = query_all(
-            &conn,
-            "SELECT trace_id, started_at, status, parent_trace_id, origin_json, source
-             FROM runs
-             WHERE workspace_id = ?1 AND workflow_name = ?2
-             ORDER BY started_at DESC",
-            params![workspace_id, workflow_name],
-            |row| {
-                Ok((
-                    row_str(row, 0)?,
-                    row_str(row, 1)?,
-                    row_str(row, 2)?,
-                    row_opt_str(row, 3)?,
-                    row_opt_str(row, 4)?,
-                    row_str(row, 5)?,
-                ))
-            },
-        )
-        .await?;
-        for (trace_id, started_at, status_str, parent_trace_id, origin_json, source) in candidates {
-            if is_isolated_origin_or_source(origin_json.as_deref(), &source) {
-                continue;
+        const PAGE_SIZE: i64 = 16;
+        let conn = self.read_conn().await;
+        let mut offset: i64 = 0;
+        loop {
+            let candidates = query_all(
+                &conn,
+                "SELECT trace_id, started_at, status, parent_trace_id, origin_json, source
+                 FROM runs
+                 WHERE workspace_id = ?1 AND workflow_name = ?2
+                 ORDER BY started_at DESC
+                 LIMIT ?3 OFFSET ?4",
+                params![workspace_id, workflow_name, PAGE_SIZE, offset],
+                |row| {
+                    Ok((
+                        row_str(row, 0)?,
+                        row_str(row, 1)?,
+                        row_str(row, 2)?,
+                        row_opt_str(row, 3)?,
+                        row_opt_str(row, 4)?,
+                        row_str(row, 5)?,
+                    ))
+                },
+            )
+            .await?;
+            let count = candidates.len() as i64;
+            if count == 0 {
+                return Ok(None);
             }
-            if any_ancestor_matches(&conn, parent_trace_id, is_isolated_origin_or_source).await? {
-                continue;
+            for (trace_id, started_at, status_str, parent_trace_id, origin_json, source) in
+                candidates
+            {
+                if is_isolated_origin_or_source(origin_json.as_deref(), &source) {
+                    continue;
+                }
+                if any_ancestor_matches(&conn, parent_trace_id, is_isolated_origin_or_source)
+                    .await?
+                {
+                    continue;
+                }
+                return Ok(Some((
+                    trace_id,
+                    started_at,
+                    RunStatus::from_str(&status_str),
+                )));
             }
-            return Ok(Some((
-                trace_id,
-                started_at,
-                RunStatus::from_str(&status_str),
-            )));
+            if count < PAGE_SIZE {
+                return Ok(None);
+            }
+            offset += PAGE_SIZE;
         }
-        Ok(None)
     }
 
     /// Returns `true` if a workflow checkpoint key has already been committed for this workspace + workflow.
@@ -703,7 +767,7 @@ impl TursoStore {
         workflow_name: &str,
         checkpoint_key: &str,
     ) -> Result<bool, String> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn().await;
         let found = query_optional(
             &conn,
             "SELECT 1 FROM workflow_checkpoints WHERE workspace_id = ?1 AND workflow_name = ?2 AND checkpoint_key = ?3 LIMIT 1",
@@ -767,7 +831,7 @@ impl TursoStore {
             .format("%Y-%m-%d")
             .to_string();
 
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn().await;
         let rows = query_all(
             &conn,
             "SELECT r.trace_id,
@@ -892,4 +956,122 @@ impl TursoStore {
             .await?;
         Ok(total)
     }
+}
+
+fn build_session_summaries_from_runs(
+    runs: &[RunRecord],
+    pending_by_session: &HashMap<String, usize>,
+    filter: &RunListFilter<'_>,
+) -> Vec<SessionSummary> {
+    let mut grouped: BTreeMap<&str, Vec<&RunRecord>> = BTreeMap::new();
+    let mut order: Vec<&str> = Vec::new();
+    for r in runs {
+        let sid = r.session_id.as_str();
+        if !grouped.contains_key(sid) {
+            order.push(sid);
+        }
+        grouped.entry(sid).or_default().push(r);
+    }
+
+    let q_lower = filter
+        .query
+        .map(|q| q.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut summaries = Vec::new();
+    for sid in order {
+        let Some(group) = grouped.get(sid) else {
+            continue;
+        };
+        let latest = group[0];
+        let earliest = group[group.len() - 1];
+        let pending_count = pending_by_session.get(sid).copied().unwrap_or(0);
+
+        if let Some(st) = filter
+            .status
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
+            let matches_status = if st == "waiting_approval" {
+                matches!(
+                    latest.status,
+                    RunStatus::WaitingApproval | RunStatus::WaitingInput
+                )
+            } else {
+                latest.status.as_str() == st
+            };
+            if !matches_status {
+                continue;
+            }
+        }
+
+        let mut total_tokens = TokenUsage::default();
+        let mut total_latency = 0u64;
+        for r in group {
+            total_tokens.add(&r.total_tokens);
+            total_latency += r.latency_ms;
+        }
+
+        let input_preview = preview_input(&latest.input_json);
+        let output_preview = latest
+            .final_output
+            .as_deref()
+            .or(latest.error.as_deref())
+            .unwrap_or("")
+            .chars()
+            .take(140)
+            .collect::<String>();
+
+        if let Some(q) = &q_lower {
+            let matches_wf_meta = filter
+                .query_matched_workflows
+                .iter()
+                .any(|(ws_id, wf_name)| {
+                    ws_id == &latest.workspace_id && wf_name == &latest.workflow_name
+                });
+            if !matches_wf_meta {
+                let hay = format!(
+                    "{} {} {} {} {} {} {}",
+                    sid,
+                    latest.trace_id,
+                    latest.workflow_name,
+                    latest.workspace_name,
+                    input_preview,
+                    output_preview,
+                    latest.input_json
+                )
+                .to_lowercase();
+                if !hay.contains(q) {
+                    continue;
+                }
+            }
+        }
+
+        summaries.push(SessionSummary {
+            session_id: sid.to_string(),
+            latest_trace_id: latest.trace_id.clone(),
+            workspace_id: latest.workspace_id.clone(),
+            workspace_name: latest.workspace_name.clone(),
+            workflow_name: latest.workflow_name.clone(),
+            source: latest.source.clone(),
+            origin: latest.origin.clone(),
+            status: latest.status,
+            run_count: group.len(),
+            pending_approvals: pending_count,
+            input_preview,
+            output_preview,
+            total_tokens,
+            latency_ms: total_latency,
+            started_at: earliest.started_at.clone(),
+            updated_at: latest
+                .finished_at
+                .clone()
+                .unwrap_or_else(|| latest.started_at.clone()),
+        });
+
+        if summaries.len() >= filter.limit {
+            break;
+        }
+    }
+    summaries
 }

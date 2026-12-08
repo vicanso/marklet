@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -284,56 +285,162 @@ fn expand_prompt_partials_inner(
     Ok(out)
 }
 
+/// Borrowed template evaluation overlay avoiding full `RunContext` clones on hot paths.
+#[derive(Clone, Copy)]
+pub struct TemplateScope<'a> {
+    pub ctx: &'a RunContext,
+    pub item: Option<(&'a str, &'a Value)>,
+    pub item_index: Option<usize>,
+    pub step_output_override: Option<(&'a str, &'a str, Option<&'a Value>)>,
+    pub extra_object: Option<&'a serde_json::Map<String, Value>>,
+    pub parent: Option<&'a TemplateScope<'a>>,
+}
+
+impl<'a> TemplateScope<'a> {
+    pub fn new(ctx: &'a RunContext) -> Self {
+        Self {
+            ctx,
+            item: None,
+            item_index: None,
+            step_output_override: None,
+            extra_object: None,
+            parent: None,
+        }
+    }
+
+    pub fn with_item(&self, var_name: &'a str, val: &'a Value, idx: usize) -> Self {
+        Self {
+            ctx: self.ctx,
+            item: Some((var_name, val)),
+            item_index: Some(idx),
+            step_output_override: self.step_output_override,
+            extra_object: self.extra_object,
+            parent: self.parent,
+        }
+    }
+
+    pub fn with_step_output(
+        &self,
+        step_id: &'a str,
+        raw: &'a str,
+        parsed: Option<&'a Value>,
+    ) -> Self {
+        Self {
+            ctx: self.ctx,
+            item: self.item,
+            item_index: self.item_index,
+            step_output_override: Some((step_id, raw, parsed)),
+            extra_object: self.extra_object,
+            parent: self.parent,
+        }
+    }
+
+    fn with_each_item(&'a self, item: &'a Value, idx: usize) -> Self {
+        Self {
+            ctx: self.ctx,
+            item: Some(("this", item)),
+            item_index: Some(idx),
+            step_output_override: self.step_output_override,
+            extra_object: item.as_object(),
+            parent: Some(self),
+        }
+    }
+}
+
+fn navigate_turn_view<'a>(
+    turn: &'a crate::engine::conversation::ConversationTurnView,
+    sub: &str,
+) -> Option<Cow<'a, Value>> {
+    let (head, tail) = match sub.split_once('.') {
+        Some((h, t)) => (h, Some(t)),
+        None => (sub, None),
+    };
+    if head.is_empty() {
+        return None;
+    }
+    match head {
+        "run_id" if tail.is_none() => Some(Cow::Owned(Value::String(turn.run_id.clone()))),
+        "actor" if tail.is_none() => Some(Cow::Owned(Value::String(turn.actor.clone()))),
+        "at" if tail.is_none() => Some(Cow::Owned(Value::String(turn.at.clone()))),
+        "input" => match tail {
+            None => Some(Cow::Borrowed(&turn.input)),
+            Some(p) => navigate_json_ref(&turn.input, p).map(Cow::Borrowed),
+        },
+        "output" => match tail {
+            None => Some(Cow::Borrowed(&turn.output)),
+            Some(p) => navigate_json_ref(&turn.output, p).map(Cow::Borrowed),
+        },
+        _ => None,
+    }
+}
+
+fn lookup_extra_chain<'a>(scope: &'a TemplateScope<'a>, key: &str) -> Option<&'a Value> {
+    if let Some(parent) = scope.parent
+        && let Some(v) = lookup_extra_chain(parent, key)
+    {
+        return Some(v);
+    }
+    scope.extra_object.and_then(|obj| obj.get(key))
+}
+
 pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
+    lookup_path_in_scope(path, &TemplateScope::new(ctx)).map(Cow::into_owned)
+}
+
+pub fn lookup_path_in_scope<'a>(
+    path: &str,
+    scope: &'a TemplateScope<'a>,
+) -> Option<Cow<'a, Value>> {
+    let ctx = scope.ctx;
     let trimmed = path.trim();
     if trimmed == "conversation" {
-        return Some(Value::String(
+        return Some(Cow::Owned(Value::String(
             ctx.conversation
                 .as_ref()
                 .map(|c| c.format_markdown())
                 .unwrap_or_default(),
-        ));
+        )));
     }
     if let Some(rest) = trimmed.strip_prefix("conversation.") {
         if rest == "key" {
-            return Some(
+            return Some(Cow::Owned(
                 ctx.conversation
                     .as_ref()
                     .map(|c| Value::String(c.key.clone()))
                     .unwrap_or(Value::Null),
-            );
+            ));
         }
         if rest == "turns" {
-            return Some(
+            return Some(Cow::Owned(
                 ctx.conversation
                     .as_ref()
                     .map(|c| c.template_turns_value())
                     .unwrap_or_else(|| Value::Array(Vec::new())),
-            );
+            ));
         }
         if let Some(sub) = rest.strip_prefix("turns.") {
-            let turns_val = ctx
-                .conversation
-                .as_ref()
-                .map(|c| c.template_turns_value())
-                .unwrap_or_else(|| Value::Array(Vec::new()));
-            return navigate_json(&turns_val, sub);
+            let (idx_str, field_sub) = match sub.split_once('.') {
+                Some((h, t)) => (h, Some(t)),
+                None => (sub, None),
+            };
+            let idx: usize = idx_str.parse().ok()?;
+            let turn = ctx.conversation.as_ref()?.turns.get(idx)?;
+            return match field_sub {
+                None => Some(Cow::Owned(turn.to_template_value())),
+                Some(r) => navigate_turn_view(turn, r),
+            };
         }
         if rest == "last" {
-            return Some(
+            return Some(Cow::Owned(
                 ctx.conversation
                     .as_ref()
                     .map(|c| c.template_last_value())
                     .unwrap_or(Value::Null),
-            );
+            ));
         }
         if let Some(sub) = rest.strip_prefix("last.") {
-            let last_val = ctx
-                .conversation
-                .as_ref()
-                .map(|c| c.template_last_value())
-                .unwrap_or(Value::Null);
-            return navigate_json(&last_val, sub);
+            let turn = ctx.conversation.as_ref()?.last_turn()?;
+            return navigate_turn_view(turn, sub);
         }
         return None;
     }
@@ -344,7 +451,7 @@ pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
             .map(EvidenceEntry::formatted)
             .collect::<Vec<_>>()
             .join("\n\n");
-        return Some(Value::String(joined));
+        return Some(Cow::Owned(Value::String(joined)));
     }
     if let Some(rest) = trimmed.strip_prefix("context.") {
         if let Some(step_id) = rest.strip_suffix(".last") {
@@ -356,7 +463,7 @@ pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
                     .find(|e| e.step_id == step_id)
                     .map(|e| e.text.clone())
                     .unwrap_or_default();
-                return Some(Value::String(latest));
+                return Some(Cow::Owned(Value::String(latest)));
             }
         } else if !rest.is_empty() {
             let joined = ctx
@@ -366,70 +473,80 @@ pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
                 .map(EvidenceEntry::formatted)
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            return Some(Value::String(joined));
+            return Some(Cow::Owned(Value::String(joined)));
         }
     }
     if trimmed == "state" {
-        return Some(Value::Object(ctx.state.clone()));
+        return Some(Cow::Owned(Value::Object(ctx.state.clone())));
     }
     if let Some(rest) = trimmed.strip_prefix("state.") {
         let mut parts = rest.splitn(2, '.');
         let key = parts.next()?;
         let val = ctx.state.get(key)?;
         return match parts.next() {
-            None => Some(val.clone()),
-            Some(sub) => navigate_json(val, sub),
+            None => Some(Cow::Borrowed(val)),
+            Some(sub) => navigate_json_ref(val, sub).map(Cow::Borrowed),
         };
     }
     if trimmed == "item_index" {
-        return ctx.item_index.map(|i| Value::Number(i.into()));
+        return scope
+            .item_index
+            .or(ctx.item_index)
+            .map(|i| Cow::Owned(Value::Number(i.into())));
     }
-    if let Some((var_name, val)) = &ctx.item {
+    let active_item = scope
+        .item
+        .or_else(|| ctx.item.as_ref().map(|(k, v)| (k.as_str(), v)));
+    if let Some((var_name, val)) = active_item {
         if trimmed == var_name {
-            return Some(val.clone());
+            return Some(Cow::Borrowed(val));
         }
-        if let Some(rest) = trimmed
-            .strip_prefix(var_name.as_str())
-            .and_then(|s| s.strip_prefix('.'))
-        {
-            return navigate_json(val, rest);
+        if let Some(rest) = trimmed.strip_prefix(var_name).and_then(|s| s.strip_prefix('.')) {
+            return navigate_json_ref(val, rest).map(Cow::Borrowed);
         }
     }
     if trimmed == "loop.step_count" {
-        return Some(Value::Number(ctx.executed_steps.into()));
+        return Some(Cow::Owned(Value::Number(ctx.executed_steps.into())));
     }
     if let Some(step_id) = trimmed.strip_prefix("loop.visits.") {
         if step_id.is_empty() {
             return None;
         }
         let visits = ctx.step_visits.get(step_id).copied().unwrap_or(0);
-        return Some(Value::Number(visits.into()));
+        return Some(Cow::Owned(Value::Number(visits.into())));
     }
     if let Some(rest) = trimmed.strip_prefix("input.") {
-        return navigate_json(&ctx.input, rest);
+        return navigate_json_ref(&ctx.input, rest).map(Cow::Borrowed);
     }
     if trimmed == "run.timezone" {
-        return Some(Value::String(ctx.effective_run_timezone()));
+        return Some(Cow::Owned(Value::String(ctx.effective_run_timezone())));
     }
     if trimmed == "run.now" {
-        return Some(Value::String(ctx.effective_run_now()));
+        return Some(Cow::Owned(Value::String(ctx.effective_run_now())));
     }
     if trimmed == "run.actor" {
-        return serde_json::to_value(ctx.effective_actor()).ok();
+        let actor_val = match &ctx.actor {
+            Some(a) => serde_json::to_value(a).ok()?,
+            None => serde_json::to_value(crate::config::actors::Actor::local()).ok()?,
+        };
+        return Some(Cow::Owned(actor_val));
     }
     if let Some(rest) = trimmed.strip_prefix("run.actor.") {
-        let actor_val = serde_json::to_value(ctx.effective_actor()).ok()?;
-        return navigate_json(&actor_val, rest);
+        let actor_val = match &ctx.actor {
+            Some(a) => serde_json::to_value(a).ok()?,
+            None => serde_json::to_value(crate::config::actors::Actor::local()).ok()?,
+        };
+        return navigate_json_ref(&actor_val, rest).cloned().map(Cow::Owned);
     }
     if trimmed == "run" {
-        return Some(serde_json::json!({
+        return Some(Cow::Owned(serde_json::json!({
             "timezone": ctx.effective_run_timezone(),
             "now": ctx.effective_run_now(),
             "actor": ctx.effective_actor(),
-        }));
+        })));
     }
     if trimmed == "input" {
-        return Some(ctx.input.clone());
+        return Some(Cow::Borrowed(&ctx.input));
     }
     if let Some(rest) = trimmed.strip_prefix("steps.") {
         let mut parts = rest.splitn(3, '.');
@@ -438,15 +555,19 @@ pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
         let sub = parts.next();
         if step_id == "prev" && field == "id" {
             return match sub {
-                None => ctx
-                    .last_output_step_id
-                    .as_ref()
-                    .map(|id| Value::String(id.clone())),
+                None => scope
+                    .step_output_override
+                    .map(|(ov_id, _, _)| ov_id)
+                    .or(ctx.last_output_step_id.as_deref())
+                    .map(|id| Cow::Owned(Value::String(id.to_string()))),
                 Some(_) => None,
             };
         }
         let resolved_id = if step_id == "prev" {
-            ctx.last_output_step_id.as_deref()?
+            scope
+                .step_output_override
+                .map(|(ov_id, _, _)| ov_id)
+                .or(ctx.last_output_step_id.as_deref())?
         } else {
             step_id
         };
@@ -455,48 +576,65 @@ pub fn lookup_path(path: &str, ctx: &RunContext) -> Option<Value> {
                 None => ctx
                     .step_errors
                     .get(resolved_id)
-                    .map(|e| Value::String(e.clone())),
+                    .map(|e| Cow::Owned(Value::String(e.clone()))),
                 Some(_) => None,
             };
         }
         if field == "meta" {
             let meta = ctx.step_meta.get(resolved_id)?;
             return match sub {
-                None => Some(meta.clone()),
-                Some(sub_path) => navigate_json(meta, sub_path),
+                None => Some(Cow::Borrowed(meta)),
+                Some(sub_path) => navigate_json_ref(meta, sub_path).map(Cow::Borrowed),
             };
         }
         if field != "output" {
             return None;
         }
+        if let Some((ov_id, ov_raw, ov_parsed)) = scope.step_output_override
+            && resolved_id == ov_id
+        {
+            return match sub {
+                None => Some(match ov_parsed {
+                    Some(parsed) => Cow::Borrowed(parsed),
+                    None => Cow::Owned(Value::String(ov_raw.to_string())),
+                }),
+                Some(sub_path) => navigate_json_ref(ov_parsed?, sub_path).map(Cow::Borrowed),
+            };
+        }
         let step_out = ctx.steps.get(resolved_id)?;
         match sub {
             None => {
                 if let Some(parsed) = &step_out.parsed {
-                    Some(parsed.clone())
+                    Some(Cow::Borrowed(parsed))
                 } else {
-                    Some(Value::String(step_out.raw.clone()))
+                    Some(Cow::Owned(Value::String(step_out.raw.clone())))
                 }
             }
             Some(sub_path) => {
-                let parsed = step_out.parsed.as_ref().or_else(|| None)?;
-                navigate_json(parsed, sub_path)
+                let parsed = step_out.parsed.as_ref()?;
+                navigate_json_ref(parsed, sub_path).map(Cow::Borrowed)
             }
         }
-    } else if !ctx.extra_scope.is_empty() {
+    } else if !ctx.extra_scope.is_empty()
+        || scope.extra_object.is_some()
+        || scope.parent.is_some()
+    {
         let mut parts = trimmed.splitn(2, '.');
         let root = parts.next()?;
-        let val = ctx.extra_scope.get(root)?;
+        let val = ctx
+            .extra_scope
+            .get(root)
+            .or_else(|| lookup_extra_chain(scope, root))?;
         match parts.next() {
-            None => Some(val.clone()),
-            Some(sub) => navigate_json(val, sub),
+            None => Some(Cow::Borrowed(val)),
+            Some(sub) => navigate_json_ref(val, sub).map(Cow::Borrowed),
         }
     } else {
         None
     }
 }
 
-fn navigate_json(root: &Value, path: &str) -> Option<Value> {
+fn navigate_json_ref<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     let mut cur = root;
     for seg in path.split('.') {
         if seg.is_empty() {
@@ -513,7 +651,7 @@ fn navigate_json(root: &Value, path: &str) -> Option<Value> {
             _ => return None,
         }
     }
-    Some(cur.clone())
+    Some(cur)
 }
 
 pub fn value_to_display_string(val: &Value) -> String {
@@ -526,13 +664,16 @@ pub fn value_to_display_string(val: &Value) -> String {
     }
 }
 
-fn expand_each_blocks(template: &str, ctx: &RunContext) -> Result<String, TemplateError> {
+fn expand_each_blocks_with_scope(
+    template: &str,
+    scope: &TemplateScope<'_>,
+) -> Result<String, TemplateError> {
     if !template.contains("{{#each") {
         return Ok(template.to_string());
     }
     static OPEN_RE: OnceLock<Regex> = OnceLock::new();
-    let open_re =
-        OPEN_RE.get_or_init(|| Regex::new(r"\{\{\s*#each\s+([a-zA-Z0-9_.-]+)\s*\}\}").expect("valid regex"));
+    let open_re = OPEN_RE
+        .get_or_init(|| Regex::new(r"\{\{\s*#each\s+([a-zA-Z0-9_.-]+)\s*\}\}").expect("valid regex"));
     let mut cur = template.to_string();
     while let Some(cap) = open_re.captures(&cur) {
         let m = cap.get(0).expect("full match");
@@ -545,28 +686,25 @@ fn expand_each_blocks(template: &str, ctx: &RunContext) -> Result<String, Templa
         let body_end = body_start + rel_close;
         let close_end = body_end + "{{/each}}".len();
         let body = &cur[body_start..body_end];
+        let has_index = body.contains("{{@index}}");
 
         let mut rendered_items = String::new();
-        match lookup_path(&path, ctx) {
-            Some(Value::Array(items)) => {
-                for (idx, item) in items.iter().enumerate() {
-                    let mut item_ctx = ctx.clone();
-                    item_ctx.item = Some(("this".to_string(), item.clone()));
-                    item_ctx.item_index = Some(idx);
-                    if let Some(obj) = item.as_object() {
-                        for (k, v) in obj {
-                            item_ctx
-                                .extra_scope
-                                .entry(k.clone())
-                                .or_insert_with(|| v.clone());
+        match lookup_path_in_scope(&path, scope) {
+            Some(found) => {
+                if let Value::Array(items) = found.as_ref() {
+                    for (idx, item) in items.iter().enumerate() {
+                        let item_scope = scope.with_each_item(item, idx);
+                        if has_index {
+                            let chunk = body.replace("{{@index}}", &idx.to_string());
+                            rendered_items
+                                .push_str(&render_string_with_scope(&chunk, &item_scope)?);
+                        } else {
+                            rendered_items
+                                .push_str(&render_string_with_scope(body, &item_scope)?);
                         }
                     }
-                    let chunk = body.replace("{{@index}}", &idx.to_string());
-                    rendered_items.push_str(&render_string(&chunk, &item_ctx)?);
                 }
             }
-            Some(Value::Null) => {}
-            Some(_) => {}
             None => return Err(TemplateError::MissingVariable(path)),
         }
         cur.replace_range(start..close_end, &rendered_items);
@@ -575,15 +713,26 @@ fn expand_each_blocks(template: &str, ctx: &RunContext) -> Result<String, Templa
 }
 
 pub fn render_string(template: &str, ctx: &RunContext) -> Result<String, TemplateError> {
+    render_string_with_scope(template, &TemplateScope::new(ctx))
+}
+
+pub fn render_string_with_scope(
+    template: &str,
+    scope: &TemplateScope<'_>,
+) -> Result<String, TemplateError> {
+    if !template.contains("{{") {
+        return Ok(template.to_string());
+    }
     static RE: OnceLock<Regex> = OnceLock::new();
-    let expanded = expand_each_blocks(template, ctx)?;
-    let re = RE.get_or_init(|| Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)(\?)?\s*\}\}").expect("valid regex"));
+    let expanded = expand_each_blocks_with_scope(template, scope)?;
+    let re = RE
+        .get_or_init(|| Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)(\?)?\s*\}\}").expect("valid regex"));
     let mut missing: Option<String> = None;
     let out = re.replace_all(&expanded, |caps: &regex::Captures| {
         let path = &caps[1];
         let optional = caps.get(2).is_some();
-        if let Some(val) = lookup_path(path, ctx) {
-            value_to_display_string(&val)
+        if let Some(val) = lookup_path_in_scope(path, scope) {
+            value_to_display_string(val.as_ref())
         } else if optional || path.starts_with("input.") {
             // Optional `{{var?}}` or unprovided input fields render empty
             String::new()
@@ -601,13 +750,23 @@ pub fn render_string(template: &str, ctx: &RunContext) -> Result<String, Templat
 }
 
 pub fn render_string_strict(template: &str, ctx: &RunContext) -> Result<String, TemplateError> {
+    render_string_strict_with_scope(template, &TemplateScope::new(ctx))
+}
+
+pub fn render_string_strict_with_scope(
+    template: &str,
+    scope: &TemplateScope<'_>,
+) -> Result<String, TemplateError> {
+    if !template.contains("{{") {
+        return Ok(template.to_string());
+    }
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}").expect("valid regex"));
     let mut missing: Option<String> = None;
     let out = re.replace_all(template, |caps: &regex::Captures| {
         let path = &caps[1];
-        match lookup_path(path, ctx) {
-            Some(val) => value_to_display_string(&val),
+        match lookup_path_in_scope(path, scope) {
+            Some(val) => value_to_display_string(val.as_ref()),
             None => {
                 if missing.is_none() {
                     missing = Some(path.to_string());
@@ -623,35 +782,46 @@ pub fn render_string_strict(template: &str, ctx: &RunContext) -> Result<String, 
 }
 
 pub fn render_json_value(value: &Value, ctx: &RunContext) -> Result<Value, TemplateError> {
+    render_json_value_with_scope(value, &TemplateScope::new(ctx))
+}
+
+pub fn render_json_value_with_scope(
+    value: &Value,
+    scope: &TemplateScope<'_>,
+) -> Result<Value, TemplateError> {
     static EXACT_RE: OnceLock<Regex> = OnceLock::new();
-    let exact_re =
-        EXACT_RE.get_or_init(|| Regex::new(r"^\{\{\s*([a-zA-Z0-9_.-]+)(\?)?\s*\}\}$").expect("valid regex"));
     match value {
         Value::String(s) => {
+            if !s.contains("{{") {
+                return Ok(Value::String(s.clone()));
+            }
+            let exact_re = EXACT_RE.get_or_init(|| {
+                Regex::new(r"^\{\{\s*([a-zA-Z0-9_.-]+)(\?)?\s*\}\}$").expect("valid regex")
+            });
             if let Some(caps) = exact_re.captures(s.trim()) {
                 let path = &caps[1];
                 let optional = caps.get(2).is_some();
-                if let Some(found) = lookup_path(path, ctx) {
-                    return Ok(found);
+                if let Some(found) = lookup_path_in_scope(path, scope) {
+                    return Ok(found.into_owned());
                 }
                 if optional || path.starts_with("input.") {
                     return Ok(Value::String(String::new()));
                 }
                 return Err(TemplateError::MissingVariable(path.to_string()));
             }
-            Ok(Value::String(render_string(s, ctx)?))
+            Ok(Value::String(render_string_with_scope(s, scope)?))
         }
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(render_json_value(item, ctx)?);
+                out.push(render_json_value_with_scope(item, scope)?);
             }
             Ok(Value::Array(out))
         }
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                out.insert(k.clone(), render_json_value(v, ctx)?);
+                out.insert(k.clone(), render_json_value_with_scope(v, scope)?);
             }
             Ok(Value::Object(out))
         }
@@ -660,9 +830,16 @@ pub fn render_json_value(value: &Value, ctx: &RunContext) -> Result<Value, Templ
 }
 
 pub fn render_tool_args(args: &BTreeMap<String, Value>, ctx: &RunContext) -> Result<Value, TemplateError> {
+    render_tool_args_with_scope(args, &TemplateScope::new(ctx))
+}
+
+pub fn render_tool_args_with_scope(
+    args: &BTreeMap<String, Value>,
+    scope: &TemplateScope<'_>,
+) -> Result<Value, TemplateError> {
     let mut map = serde_json::Map::with_capacity(args.len());
     for (k, v) in args {
-        map.insert(k.clone(), render_json_value(v, ctx)?);
+        map.insert(k.clone(), render_json_value_with_scope(v, scope)?);
     }
     Ok(Value::Object(map))
 }

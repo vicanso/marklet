@@ -105,7 +105,7 @@ pub enum McpTransport {
     StreamableHttp,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
     pub transport: McpTransport,
@@ -134,6 +134,30 @@ pub struct McpServerConfig {
     pub max_output_chars: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_file: Option<String>,
+}
+
+impl McpServerConfig {
+    /// Returns whether this MCP server config references `key` via `${KEY}` or `env:KEY`.
+    pub fn references_secret(&self, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        self.command
+            .iter()
+            .chain(self.cwd.iter())
+            .chain(self.url.iter())
+            .chain(self.args.iter())
+            .chain(self.env.values())
+            .chain(self.headers.values())
+            .any(|raw| {
+                let trimmed = raw.trim();
+                trimmed.strip_prefix("env:").map(str::trim) == Some(key)
+                    || (raw.contains("${")
+                        && super::secrets::extract_env_var_names(raw)
+                            .iter()
+                            .any(|name| name == key))
+            })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,7 +434,7 @@ pub fn validate_tools_diagnostics_with_connections(
             }
         }
         if let Some(out_schema) = &tool.output_schema {
-            if let Err(err) = jsonschema::validator_for(out_schema) {
+            if let Err(err) = crate::config::schema_cache::cached_validator(out_schema) {
                 diags.push(ToolConfigDiagnostic {
                     tool_name: tool.name.clone(),
                     severity: DiagnosticSeverity::Error,
@@ -481,7 +505,7 @@ pub fn validate_tools_diagnostics_with_connections(
         }
 
         for (tool_key, out_schema) in &server.tool_output_schemas {
-            if let Err(err) = jsonschema::validator_for(out_schema) {
+            if let Err(err) = crate::config::schema_cache::cached_validator(out_schema) {
                 let qualified = if tool_key.contains('.') {
                     tool_key.clone()
                 } else {
@@ -962,7 +986,7 @@ pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError>
             }
         }
         if let Some(params) = &tool.parameters {
-            jsonschema::validator_for(params).map_err(|e| {
+            crate::config::schema_cache::cached_validator(params).map_err(|e| {
                 ToolsConfigError::Validation(format!(
                     "invalid JSON schema in tool `{}`: {}",
                     tool.name, e

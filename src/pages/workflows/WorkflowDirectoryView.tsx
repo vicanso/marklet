@@ -1,4 +1,4 @@
-import { effect, Scroll, signal, Text, View } from "nsh";
+import { computed, effect, Scroll, signal, Text, View } from "nsh";
 import {
   buildPayloadFromSchemaValues,
   initSchemaFormValues,
@@ -20,6 +20,7 @@ import {
   isWorkflowEditorOpen,
   openWorkflow,
   openWorkflowEditor,
+  openWorkflowRunHistory,
   setSidebarOpen,
   setWorkflowDirectoryFilter,
   startWorkflowRun,
@@ -55,7 +56,7 @@ import {
 const WORKFLOW_COL_MIN_W = 200;
 const AUTORUN_COL_W = 248;
 const STATUS_COL_W = 184;
-const ACTIONS_COL_W = size.controlSm * 4 + 2 * 3;
+const ACTIONS_COL_W = size.controlSm * 5 + 2 * 4;
 
 export interface WorkflowDirectoryViewProps {
   onOpenNewWorkflow: () => void;
@@ -126,9 +127,9 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
   const hasAutorun = (wf: WorkflowSummary): boolean =>
     Boolean(wf.schedule) || triggersFor(wf).length > 0;
 
-  const autorunCount = () => getWorkflows().filter((w) => hasAutorun(w)).length;
+  const autorunCount = computed(() => getWorkflows().filter((w) => hasAutorun(w)).length);
 
-  const filteredWorkflows = () => {
+  const filteredWorkflows = computed(() => {
     const q = searchQuery().trim().toLowerCase();
     const dirFilter = getWorkflowDirectoryFilter();
     return getWorkflows().filter((w) => {
@@ -141,7 +142,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
         (w.model ?? "").toLowerCase().includes(q)
       );
     });
-  };
+  });
 
   const handleToggleSchedule = async (wfName: string, enabled: boolean) => {
     if (togglingScheduleName()) return;
@@ -629,6 +630,13 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                             testID={`wf-quick-run-${wf().name}`}
                             disabled={wf().error_count > 0}
                             onPress={() => void handleQuickRunFromList(wf())}
+                          />
+                          <IconButton
+                            icon="activity"
+                            size="sm"
+                            label={L("Run history", "运行记录")}
+                            testID={`wf-runs-${wf().name}`}
+                            onPress={() => void openWorkflowRunHistory(wf().name)}
                           />
                           <IconButton
                             icon="copy"

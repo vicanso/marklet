@@ -389,6 +389,13 @@ interface PanelWorkbench {
   selectedRun(): string | null;
   openRun(traceId: string): void;
   openWorkflow(workflowName: string): void;
+  openUrl(url: string): void;
+}
+
+interface PanelViewport {
+  detached(): boolean;
+  width(): number;
+  height(): number;
 }
 
 interface PanelCtx {
@@ -430,6 +437,7 @@ interface PanelCtx {
     }>;
   };
   readonly workbench: PanelWorkbench;
+  readonly viewport: PanelViewport;
   onRunEvent(listener: (event: { event: string; [key: string]: unknown }) => void): () => void;
   hash(algo: "sha1" | "sha256", text: string): string;
   log(...args: unknown[]): void;
@@ -486,7 +494,7 @@ declare module "marklet:ui" {
   export const Segmented: (props: { value: string; options: Array<{ value: string; label: string; testID?: string }>; size?: "small" | "default"; testID?: string; onChange?: (v: string) => void }) => unknown;
   export const Switch: (props: { checked: boolean; label?: string; disabled?: boolean; testID?: string; onChange?: (checked: boolean) => void }) => unknown;
   export const Checkbox: (props: { checked: boolean; label?: string; description?: string; disabled?: boolean; testID?: string; onChange?: (checked: boolean) => void }) => unknown;
-  export const Table: (props: { columns: Array<{ key: string; title: string; numeric?: boolean; width?: number }>; data: Array<Record<string, unknown>>; height?: number; stripe?: boolean; testID?: string; onRowPress?: (row: Record<string, unknown>, index: number) => void }) => unknown;
+  export const Table: (props: { columns: Array<{ key: string; title: string; numeric?: boolean; width?: number; grow?: number; minWidth?: number }>; data: Array<Record<string, unknown>>; height?: number; stripe?: boolean; testID?: string; onRowPress?: (row: Record<string, unknown>, index: number) => void }) => unknown;
   export const Tabs: (props: { value: string; options: Array<{ value: string; label: string }>; onChange?: (v: string) => void; children?: unknown }) => unknown;
   export const Accordion: (props: { items: Array<{ key: string; title: string; subtitle?: string; content: unknown }>; multiple?: boolean }) => unknown;
   export const TextView: (props: { markdown: string }) => unknown;

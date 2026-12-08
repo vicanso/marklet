@@ -129,23 +129,49 @@ pub fn detect_ts_host_runtime() -> Result<TsHostRuntime, String> {
 
 /// Resolve an external TypeScript runtime using an optional explicit override (`"bun"`, `"node"`, or binary path).
 pub fn resolve_ts_host_runtime(override_spec: Option<&str>) -> Result<TsHostRuntime, String> {
-    if let Some(trimmed) = override_spec.map(str::trim).filter(|s| !s.is_empty()) {
-        return resolve_explicit_runtime(trimmed);
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<Option<String>, TsHostRuntime>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let key = override_spec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+        && cached.bin.is_file()
+    {
+        return Ok(cached.clone());
     }
-    if let Some(bun_bin) = find_in_path("bun")
+
+    let resolved = if let Some(trimmed) = key.as_deref() {
+        resolve_explicit_runtime(trimmed)
+    } else if let Some(bun_bin) = find_in_path("bun")
         && let Some(rt) = probe_bun(&bun_bin)
     {
-        return Ok(rt);
-    }
-    if let Some(node_bin) = find_in_path("node")
+        Ok(rt)
+    } else if let Some(node_bin) = find_in_path("node")
         && let Ok(rt) = probe_node(&node_bin)
     {
-        return Ok(rt);
+        Ok(rt)
+    } else {
+        Err(
+            "No host TypeScript runtime found: install `bun` or Node.js >= 22.6 (or set MARKLET_TS_RUNTIME)."
+                .to_string(),
+        )
+    };
+
+    if let Ok(ref rt) = resolved
+        && let Ok(mut guard) = cache.lock()
+    {
+        if guard.len() >= 16 && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(key, rt.clone());
     }
-    Err(
-        "No host TypeScript runtime found: install `bun` or Node.js >= 22.6 (or set MARKLET_TS_RUNTIME)."
-            .to_string(),
-    )
+    resolved
 }
 
 fn resolve_explicit_runtime(spec: &str) -> Result<TsHostRuntime, String> {

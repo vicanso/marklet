@@ -75,6 +75,26 @@ import { OutputNode, SinglePromptCard, StartNode } from "./StartEndNodes";
 import { FlowInsertionSlot, StepInsertPicker } from "./StepInsertPicker";
 import type { CreatedStepsPayload, LiveFlowOverlay, WorkflowFlowCanvasProps } from "./types";
 
+function orderUniqueStepDiagnostics(
+  diags: readonly WorkflowDiagnostic[],
+): WorkflowDiagnostic[] {
+  if (diags.length === 0) return [];
+  const sorted = [
+    ...diags.filter((d) => d.severity === "error"),
+    ...diags.filter((d) => d.severity !== "error"),
+  ];
+  const seen = new Set<string>();
+  const unique: WorkflowDiagnostic[] = [];
+  for (const d of sorted) {
+    const key = `${d.severity}:${d.message}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(d);
+    }
+  }
+  return unique;
+}
+
 function stepTypeIcon(type: StepDefinition["type"]): IconName {
   switch (type) {
     case "llm":
@@ -269,6 +289,8 @@ function DefaultExpandedStepDetail(props: {
   );
 }
 
+const EMPTY_WORKFLOW_DIAGNOSTICS: WorkflowDiagnostic[] = [];
+
 /**
  * Structured Indentation Flow Tree Canvas (`Start → Indented Steps/Containers → Output`)
  * shared by the Workflow Editor (Configure/Debug) and the read-only Run Detail inspection view.
@@ -279,25 +301,62 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
   const draggingStepId = signal<string | null>(null);
   const manualArmToggles = signal<Record<string, boolean>>({});
 
-  const flowTree = computed<StructuredFlowTree>(() =>
-    buildStructuredFlowTree(props.doc.is_single_prompt ? [] : props.doc.steps),
-  );
+  let prevTreeIsSingle: boolean | undefined;
+  let prevTreeSteps: StepDefinition[] | undefined;
+  let prevFlowTree: StructuredFlowTree | undefined;
+  const flowTree = computed<StructuredFlowTree>(() => {
+    const isSingle = props.doc.is_single_prompt;
+    const steps = props.doc.steps;
+    if (prevFlowTree !== undefined && prevTreeIsSingle === isSingle && prevTreeSteps === steps) {
+      return prevFlowTree;
+    }
+    prevTreeIsSingle = isSingle;
+    prevTreeSteps = steps;
+    prevFlowTree = buildStructuredFlowTree(isSingle ? [] : steps);
+    return prevFlowTree;
+  });
 
-  const geometry = computed(() =>
-    computeFlowGeometry(props.doc.is_single_prompt ? [] : props.doc.steps),
-  );
+  let prevOverlaySteps: StepDefinition[] | undefined;
+  let prevOverlayDetail: WorkflowFlowCanvasProps["liveRunDetail"] | undefined;
+  let prevOverlay: ReturnType<typeof computeLiveFlowOverlay> | undefined;
+  const overlay = computed(() => {
+    const steps = props.doc.steps;
+    const detail = props.liveRunDetail;
+    if (
+      prevOverlay !== undefined &&
+      prevOverlaySteps === steps &&
+      prevOverlayDetail === detail
+    ) {
+      return prevOverlay;
+    }
+    prevOverlaySteps = steps;
+    prevOverlayDetail = detail;
+    prevOverlay = computeLiveFlowOverlay(steps, detail);
+    return prevOverlay;
+  });
 
-  const overlay = computed(() =>
-    computeLiveFlowOverlay(props.doc.steps, props.liveRunDetail),
-  );
-
-  const stepDiagsMap = computed(() =>
-    collectStepDiagnosticsMap(
-      props.diagnostics ?? [],
-      props.parsed,
-      props.doc.steps,
-    ),
-  );
+  let prevDiagsInput: WorkflowDiagnostic[] | undefined;
+  let prevDiagsParsed: ParsedWorkflow | null | undefined;
+  let prevDiagsSteps: StepDefinition[] | undefined;
+  let prevDiagsMap: ReturnType<typeof collectStepDiagnosticsMap> | undefined;
+  const stepDiagsMap = computed(() => {
+    const diags = props.diagnostics ?? EMPTY_WORKFLOW_DIAGNOSTICS;
+    const parsed = props.parsed;
+    const steps = props.doc.steps;
+    if (
+      prevDiagsMap !== undefined &&
+      prevDiagsInput === diags &&
+      prevDiagsParsed === parsed &&
+      prevDiagsSteps === steps
+    ) {
+      return prevDiagsMap;
+    }
+    prevDiagsInput = diags;
+    prevDiagsParsed = parsed;
+    prevDiagsSteps = steps;
+    prevDiagsMap = collectStepDiagnosticsMap(diags, parsed, steps);
+    return prevDiagsMap;
+  });
 
   const indentPx = () => (props.compact ? 14 : 18);
 
@@ -595,6 +654,10 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
     const diags = () => stepDiagsMap().get(st().id) ?? [];
     const errCount = () => diags().filter((d) => d.severity === "error").length;
     const warnCount = () => diags().filter((d) => d.severity === "warning").length;
+    const orderedDiags = () => orderUniqueStepDiagnostics(diags());
+    const visibleCanvasDiags = () => orderedDiags().slice(0, isSelected() ? 3 : 1);
+    const hiddenCanvasDiagCount = () =>
+      Math.max(0, orderedDiags().length - visibleCanvasDiags().length);
 
     const execList = () => overlay()?.execByStepId.get(st().id) ?? [];
     const execRec = () => overlay()?.latestByStepId.get(st().id) ?? null;
@@ -1036,6 +1099,64 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                 </If>
               </View>
             </If>
+
+            {/* Concise Inline Diagnostic Preview */}
+            <If when={visibleCanvasDiags().length > 0}>
+              <View
+                testID={`wf-step-diag-preview-${st().id}`}
+                style={{
+                  marginTop: 2,
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                  borderRadius: corner.icon,
+                  borderCurve: "continuous",
+                  gap: 3,
+                  backgroundColor:
+                    errCount() > 0 ? alpha(colors.danger, 0.08) : tints.warn,
+                  borderWidth: 1,
+                  borderColor:
+                    errCount() > 0
+                      ? alpha(colors.danger, 0.24)
+                      : alpha(colors.warn, 0.28),
+                }}
+              >
+                <Each
+                  of={visibleCanvasDiags()}
+                  key={(d, i) => `${d.line}:${d.code}:${d.message}:${i}`}
+                >
+                  {(diag) => {
+                    const itemAccent = () =>
+                      diag().severity === "error" ? colors.danger : colors.warn;
+                    return (
+                      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 5 }}>
+                        <View style={{ paddingTop: 2 }}>
+                          <Icon name="alert" size={12} tint={itemAccent()} />
+                        </View>
+                        <Text
+                          style={{
+                            flex: 1,
+                            fontSize: 11.5,
+                            lineHeight: 16,
+                            color: itemAccent(),
+                            numberOfLines: isSelected() ? 3 : 2,
+                          }}
+                        >
+                          {diag().message}
+                        </Text>
+                      </View>
+                    );
+                  }}
+                </Each>
+                <If when={hiddenCanvasDiagCount() > 0}>
+                  <Text style={{ fontSize: 11, color: colors.faint, paddingLeft: 17 }}>
+                    {L(
+                      `+${hiddenCanvasDiagCount()} more issue(s) — select step to view all`,
+                      `另有 ${hiddenCanvasDiagCount()} 处问题，点击步骤查看全部`,
+                    )}
+                  </Text>
+                </If>
+              </View>
+            </If>
           </View>
 
           {/* Sibling Authoring Controls (Up / Down / Duplicate / Delete) */}
@@ -1112,7 +1233,7 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
         {/* Read-only Inline Expanded Step Detail */}
         <If when={isExpanded()}>
           {props.renderExpandedStepDetail ? (
-            props.renderExpandedStepDetail(st().id, execRec(), stepChildRuns())
+            props.renderExpandedStepDetail(st().id, execRec, stepChildRuns)
           ) : (
             <DefaultExpandedStepDetail
               execRecord={execRec()}
@@ -2123,8 +2244,8 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                   {props.renderExpandedStepDetail ? (
                     props.renderExpandedStepDetail(
                       "main",
-                      singlePromptExec(),
-                      singlePromptChildRuns(),
+                      singlePromptExec,
+                      singlePromptChildRuns,
                     )
                   ) : (
                     <DefaultExpandedStepDetail
@@ -2173,8 +2294,7 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
     </View>
   );
 
-  // Reference geometry & isRunActive in case debug telemetry inspects them cleanly
-  void geometry;
+  // Reference isRunActive in case debug telemetry inspects it cleanly
   void isRunActive;
 
   return (

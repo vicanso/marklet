@@ -196,7 +196,7 @@ pub async fn complete_with_structured_fallback(
             .await;
     };
 
-    let validator = jsonschema::validator_for(schema)
+    let validator = crate::config::schema_cache::cached_validator(schema)
         .map_err(|e| LlmError::Config(format!("invalid output_schema: {e}")))?;
 
     let initial_mode = match model.structured_output {

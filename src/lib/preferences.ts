@@ -1,4 +1,4 @@
-import { Storage, signal } from "nsh";
+import { batch, Storage, signal } from "nsh";
 import { MarkletNative } from "marklet-native";
 import {
   applyHydratedI18nPrefs,
@@ -37,6 +37,20 @@ export interface GlobalKvCachePrefs {
   keyPrefix: string;
   timeoutMs: number;
   fallback: KvFallbackPolicyPref;
+}
+
+export type NotificationModePref = "enabled" | "silent" | "muted";
+
+export interface NotificationPrefs {
+  mode: NotificationModePref;
+  onFailure: boolean;
+  onApproval: boolean;
+}
+
+export interface DetachedPanelPref {
+  workspaceId: string;
+  panelName: string;
+  alwaysOnTop: boolean;
 }
 
 export interface SidebarSectionVisibility {
@@ -106,6 +120,11 @@ export interface PreferencesFilePayload {
     timeout_ms: number;
     fallback: string;
   };
+  notifications?: {
+    mode: NotificationModePref;
+    on_failure: boolean;
+    on_approval: boolean;
+  };
   quick_run_presets: {
     id: string;
     title: string;
@@ -120,6 +139,11 @@ export interface PreferencesFilePayload {
     description: string;
     markdown: string;
     created_at: string;
+  }[];
+  detached_panels?: {
+    workspace_id: string;
+    panel_name: string;
+    always_on_top: boolean;
   }[];
 }
 
@@ -174,6 +198,8 @@ interface PersistedPrefs {
   toolsSourceFilter: ToolsSourceFilter;
   retention: RetentionPolicyPrefs;
   kvCache: GlobalKvCachePrefs;
+  notifications: NotificationPrefs;
+  detachedPanels: DetachedPanelPref[];
 }
 
 const DEFAULT_RETENTION_POLICY: RetentionPolicyPrefs = {
@@ -189,6 +215,12 @@ const DEFAULT_KV_CACHE_PREFS: GlobalKvCachePrefs = {
   keyPrefix: "marklet",
   timeoutMs: 1500,
   fallback: "error",
+};
+
+const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
+  mode: "enabled",
+  onFailure: true,
+  onApproval: true,
 };
 
 const DEFAULT_SIDEBAR_SECTIONS: SidebarSectionVisibility = {
@@ -223,6 +255,8 @@ const DEFAULT_PREFS: PersistedPrefs = {
   toolsSourceFilter: "used",
   retention: { ...DEFAULT_RETENTION_POLICY },
   kvCache: { ...DEFAULT_KV_CACHE_PREFS },
+  notifications: { ...DEFAULT_NOTIFICATION_PREFS },
+  detachedPanels: [],
 };
 
 const uiDensity = signal<UiDensity>(DEFAULT_PREFS.density);
@@ -254,6 +288,8 @@ const schedulesFilter = signal<SchedulesFilter>(DEFAULT_PREFS.schedulesFilter);
 const toolsSourceFilter = signal<ToolsSourceFilter>(DEFAULT_PREFS.toolsSourceFilter);
 const retentionPolicy = signal<RetentionPolicyPrefs>({ ...DEFAULT_RETENTION_POLICY });
 const kvCachePrefs = signal<GlobalKvCachePrefs>({ ...DEFAULT_KV_CACHE_PREFS });
+const notificationPrefs = signal<NotificationPrefs>({ ...DEFAULT_NOTIFICATION_PREFS });
+const detachedPanelsPref = signal<DetachedPanelPref[]>([]);
 const preferencesFilePath = signal<string>("");
 
 const customTemplates = signal<CustomWorkflowTemplate[]>([]);
@@ -303,6 +339,8 @@ function snapshotPrefs(): PersistedPrefs {
     toolsSourceFilter: toolsSourceFilter(),
     retention: { ...retentionPolicy() },
     kvCache: { ...kvCachePrefs() },
+    notifications: { ...notificationPrefs() },
+    detachedPanels: detachedPanelsPref().map((d) => ({ ...d })),
   };
 }
 
@@ -310,6 +348,7 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
   const sec = sidebarSections();
   const ret = retentionPolicy();
   const kv = kvCachePrefs();
+  const notif = notificationPrefs();
   return {
     language: getLangPref(),
     theme: getThemePref(),
@@ -353,6 +392,11 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
       timeout_ms: kv.timeoutMs,
       fallback: kv.fallback,
     },
+    notifications: {
+      mode: notif.mode,
+      on_failure: notif.onFailure,
+      on_approval: notif.onApproval,
+    },
     quick_run_presets: quickRunPresets().map((p) => ({
       id: p.id,
       title: p.title,
@@ -367,6 +411,11 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
       description: t.description,
       markdown: t.markdown,
       created_at: t.createdAt,
+    })),
+    detached_panels: detachedPanelsPref().map((d) => ({
+      workspace_id: d.workspaceId,
+      panel_name: d.panelName,
+      always_on_top: d.alwaysOnTop,
     })),
   };
 }
@@ -494,6 +543,57 @@ function sanitizeKvCachePrefs(raw?: Partial<GlobalKvCachePrefs> | null): GlobalK
   };
 }
 
+function normalizeNotificationMode(v: unknown): NotificationModePref {
+  const s = typeof v === "string" ? v.trim().toLowerCase() : "";
+  if (s === "silent") return "silent";
+  if (s === "muted") return "muted";
+  return "enabled";
+}
+
+function sanitizeNotificationPrefs(raw?: Partial<NotificationPrefs> | null): NotificationPrefs {
+  return {
+    mode: normalizeNotificationMode(raw?.mode),
+    onFailure:
+      typeof raw?.onFailure === "boolean"
+        ? raw.onFailure
+        : DEFAULT_NOTIFICATION_PREFS.onFailure,
+    onApproval:
+      typeof raw?.onApproval === "boolean"
+        ? raw.onApproval
+        : DEFAULT_NOTIFICATION_PREFS.onApproval,
+  };
+}
+
+function sanitizeDetachedPanels(raw: unknown): DetachedPanelPref[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: DetachedPanelPref[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as {
+      workspaceId?: unknown;
+      panelName?: unknown;
+      alwaysOnTop?: unknown;
+      workspace_id?: unknown;
+      panel_name?: unknown;
+      always_on_top?: unknown;
+    };
+    const ws = String(obj.workspaceId ?? obj.workspace_id ?? "").trim();
+    const panel = String(obj.panelName ?? obj.panel_name ?? "").trim();
+    if (!ws || !panel) continue;
+    const key = `${ws}::${panel}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      workspaceId: ws,
+      panelName: panel,
+      alwaysOnTop: Boolean(obj.alwaysOnTop ?? obj.always_on_top),
+    });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
 export async function initUserPreferences(): Promise<void> {
   filePersistenceReady = false;
   hadLegacyStorageData = false;
@@ -578,6 +678,12 @@ export async function initUserPreferences(): Promise<void> {
         if (parsed.kvCache && typeof parsed.kvCache === "object") {
           kvCachePrefs.set(sanitizeKvCachePrefs(parsed.kvCache));
         }
+        if (parsed.notifications && typeof parsed.notifications === "object") {
+          notificationPrefs.set(sanitizeNotificationPrefs(parsed.notifications));
+        }
+        if (Array.isArray(parsed.detachedPanels)) {
+          detachedPanelsPref.set(sanitizeDetachedPanels(parsed.detachedPanels));
+        }
       } catch {
         // Ignore malformed persisted preferences
       }
@@ -637,154 +743,169 @@ export function hydratePreferencesFromFile(
   preferencesFilePath.set(filePath ?? "");
 
   if (exists && filePrefs && typeof filePrefs === "object") {
-    const nextLang = isValidLang(filePrefs.language) ? filePrefs.language : getLangPref();
-    const nextTheme = isValidTheme(filePrefs.theme) ? filePrefs.theme : getThemePref();
-    applyHydratedI18nPrefs(nextLang, nextTheme);
+    batch(() => {
+      const nextLang = isValidLang(filePrefs.language) ? filePrefs.language : getLangPref();
+      const nextTheme = isValidTheme(filePrefs.theme) ? filePrefs.theme : getThemePref();
+      applyHydratedI18nPrefs(nextLang, nextTheme);
 
-    if (isValidDensity(filePrefs.density)) uiDensity.set(filePrefs.density);
-    if (isValidHomeTab(filePrefs.default_home_tab)) defaultHomeTab.set(filePrefs.default_home_tab);
-    if (isValidEditorMode(filePrefs.default_editor_mode)) {
-      defaultEditorMode.set(filePrefs.default_editor_mode);
-    }
-    if (isValidFontSize(filePrefs.editor_font_size)) {
-      editorFontSize.set(filePrefs.editor_font_size);
-    }
-    if (typeof filePrefs.show_test_runner_by_default === "boolean") {
-      showTestRunnerByDefault.set(filePrefs.show_test_runner_by_default);
-    }
-    if (typeof filePrefs.show_dev_gallery === "boolean") {
-      showDevGallery.set(filePrefs.show_dev_gallery);
-    }
-    if (typeof filePrefs.onboarding_dismissed === "boolean") {
-      onboardingDismissed.set(filePrefs.onboarding_dismissed);
-    }
-    if (typeof filePrefs.active_workspace_id === "string" && filePrefs.active_workspace_id.trim()) {
-      activeWorkspaceIdPref.set(filePrefs.active_workspace_id.trim());
-    }
-    if (typeof filePrefs.sidebar_open === "boolean") {
-      sidebarOpenPref.set(filePrefs.sidebar_open);
-    }
-    if (typeof filePrefs.sidebar_recent_open === "boolean") {
-      sidebarRecentOpen.set(filePrefs.sidebar_recent_open);
-    }
-    if (typeof filePrefs.panel_column_open === "boolean") {
-      panelColumnOpenPref.set(filePrefs.panel_column_open);
-    }
-    if (typeof filePrefs.panel_column_width === "number" && filePrefs.panel_column_width > 0) {
-      panelColumnWidthPref.set(clampPanelWidth(filePrefs.panel_column_width));
-    }
-    if (
-      typeof filePrefs.recent_runs_limit === "number" &&
-      filePrefs.recent_runs_limit >= 1 &&
-      filePrefs.recent_runs_limit <= 50
-    ) {
-      recentRunsLimit.set(Math.round(filePrefs.recent_runs_limit));
-    }
-    if (filePrefs.sidebar_sections && typeof filePrefs.sidebar_sections === "object") {
-      const s = filePrefs.sidebar_sections;
-      sidebarSections.set({
-        quickRuns:
-          typeof s.quick_runs === "boolean" ? s.quick_runs : DEFAULT_SIDEBAR_SECTIONS.quickRuns,
-        approvals:
-          typeof s.approvals === "boolean" ? s.approvals : DEFAULT_SIDEBAR_SECTIONS.approvals,
-        running: typeof s.running === "boolean" ? s.running : DEFAULT_SIDEBAR_SECTIONS.running,
-        recent: typeof s.recent === "boolean" ? s.recent : DEFAULT_SIDEBAR_SECTIONS.recent,
-      });
-    }
-    if (typeof filePrefs.sessions_hide_empty === "boolean") {
-      sessionHideEmptyPref.set(filePrefs.sessions_hide_empty);
-    }
-    if (isValidSessionSource(filePrefs.sessions_source_filter)) {
-      sessionSourceFilterPref.set(filePrefs.sessions_source_filter);
-    }
-    if (isValidSessionStatus(filePrefs.sessions_status_filter)) {
-      sessionStatusFilterPref.set(filePrefs.sessions_status_filter);
-    }
-    if (
-      typeof filePrefs.sessions_workspace_filter === "string" &&
-      filePrefs.sessions_workspace_filter.trim()
-    ) {
-      sessionWorkspaceFilterPref.set(filePrefs.sessions_workspace_filter.trim());
-    }
-    if (isValidStatsRange(filePrefs.stats_range)) {
-      statsRangePref.set(filePrefs.stats_range);
-    }
-    if (isValidStatsScope(filePrefs.stats_scope)) {
-      statsScopePref.set(filePrefs.stats_scope);
-    }
-    if (isValidSchedulesFilter(filePrefs.schedules_filter)) {
-      schedulesFilter.set(filePrefs.schedules_filter);
-    }
-    if (isValidToolsSourceFilter(filePrefs.tools_source_filter)) {
-      toolsSourceFilter.set(filePrefs.tools_source_filter);
-    }
-    if (filePrefs.retention && typeof filePrefs.retention === "object") {
-      retentionPolicy.set(
-        sanitizeRetentionPolicy({
-          runRetentionDays: filePrefs.retention.run_retention_days,
-          emptyPatrolRetentionHours: filePrefs.retention.empty_patrol_retention_hours,
-          traceLogRetentionDays: filePrefs.retention.trace_log_retention_days,
-          skipEmptyPatrolTraceLogs: filePrefs.retention.skip_empty_patrol_trace_logs,
-        }),
-      );
-    }
-    if (filePrefs.kv_cache && typeof filePrefs.kv_cache === "object") {
-      kvCachePrefs.set(
-        sanitizeKvCachePrefs({
-          backend: normalizeKvBackendPref(filePrefs.kv_cache.backend),
-          redisUrl: filePrefs.kv_cache.redis_url,
-          keyPrefix: filePrefs.kv_cache.key_prefix,
-          timeoutMs: filePrefs.kv_cache.timeout_ms,
-          fallback: filePrefs.kv_cache.fallback === "local" ? "local" : "error",
-        }),
-      );
-    }
+      if (isValidDensity(filePrefs.density)) uiDensity.set(filePrefs.density);
+      if (isValidHomeTab(filePrefs.default_home_tab)) defaultHomeTab.set(filePrefs.default_home_tab);
+      if (isValidEditorMode(filePrefs.default_editor_mode)) {
+        defaultEditorMode.set(filePrefs.default_editor_mode);
+      }
+      if (isValidFontSize(filePrefs.editor_font_size)) {
+        editorFontSize.set(filePrefs.editor_font_size);
+      }
+      if (typeof filePrefs.show_test_runner_by_default === "boolean") {
+        showTestRunnerByDefault.set(filePrefs.show_test_runner_by_default);
+      }
+      if (typeof filePrefs.show_dev_gallery === "boolean") {
+        showDevGallery.set(filePrefs.show_dev_gallery);
+      }
+      if (typeof filePrefs.onboarding_dismissed === "boolean") {
+        onboardingDismissed.set(filePrefs.onboarding_dismissed);
+      }
+      if (typeof filePrefs.active_workspace_id === "string" && filePrefs.active_workspace_id.trim()) {
+        activeWorkspaceIdPref.set(filePrefs.active_workspace_id.trim());
+      }
+      if (typeof filePrefs.sidebar_open === "boolean") {
+        sidebarOpenPref.set(filePrefs.sidebar_open);
+      }
+      if (typeof filePrefs.sidebar_recent_open === "boolean") {
+        sidebarRecentOpen.set(filePrefs.sidebar_recent_open);
+      }
+      if (typeof filePrefs.panel_column_open === "boolean") {
+        panelColumnOpenPref.set(filePrefs.panel_column_open);
+      }
+      if (typeof filePrefs.panel_column_width === "number" && filePrefs.panel_column_width > 0) {
+        panelColumnWidthPref.set(clampPanelWidth(filePrefs.panel_column_width));
+      }
+      if (
+        typeof filePrefs.recent_runs_limit === "number" &&
+        filePrefs.recent_runs_limit >= 1 &&
+        filePrefs.recent_runs_limit <= 50
+      ) {
+        recentRunsLimit.set(Math.round(filePrefs.recent_runs_limit));
+      }
+      if (filePrefs.sidebar_sections && typeof filePrefs.sidebar_sections === "object") {
+        const s = filePrefs.sidebar_sections;
+        sidebarSections.set({
+          quickRuns:
+            typeof s.quick_runs === "boolean" ? s.quick_runs : DEFAULT_SIDEBAR_SECTIONS.quickRuns,
+          approvals:
+            typeof s.approvals === "boolean" ? s.approvals : DEFAULT_SIDEBAR_SECTIONS.approvals,
+          running: typeof s.running === "boolean" ? s.running : DEFAULT_SIDEBAR_SECTIONS.running,
+          recent: typeof s.recent === "boolean" ? s.recent : DEFAULT_SIDEBAR_SECTIONS.recent,
+        });
+      }
+      if (typeof filePrefs.sessions_hide_empty === "boolean") {
+        sessionHideEmptyPref.set(filePrefs.sessions_hide_empty);
+      }
+      if (isValidSessionSource(filePrefs.sessions_source_filter)) {
+        sessionSourceFilterPref.set(filePrefs.sessions_source_filter);
+      }
+      if (isValidSessionStatus(filePrefs.sessions_status_filter)) {
+        sessionStatusFilterPref.set(filePrefs.sessions_status_filter);
+      }
+      if (
+        typeof filePrefs.sessions_workspace_filter === "string" &&
+        filePrefs.sessions_workspace_filter.trim()
+      ) {
+        sessionWorkspaceFilterPref.set(filePrefs.sessions_workspace_filter.trim());
+      }
+      if (isValidStatsRange(filePrefs.stats_range)) {
+        statsRangePref.set(filePrefs.stats_range);
+      }
+      if (isValidStatsScope(filePrefs.stats_scope)) {
+        statsScopePref.set(filePrefs.stats_scope);
+      }
+      if (isValidSchedulesFilter(filePrefs.schedules_filter)) {
+        schedulesFilter.set(filePrefs.schedules_filter);
+      }
+      if (isValidToolsSourceFilter(filePrefs.tools_source_filter)) {
+        toolsSourceFilter.set(filePrefs.tools_source_filter);
+      }
+      if (filePrefs.retention && typeof filePrefs.retention === "object") {
+        retentionPolicy.set(
+          sanitizeRetentionPolicy({
+            runRetentionDays: filePrefs.retention.run_retention_days,
+            emptyPatrolRetentionHours: filePrefs.retention.empty_patrol_retention_hours,
+            traceLogRetentionDays: filePrefs.retention.trace_log_retention_days,
+            skipEmptyPatrolTraceLogs: filePrefs.retention.skip_empty_patrol_trace_logs,
+          }),
+        );
+      }
+      if (filePrefs.kv_cache && typeof filePrefs.kv_cache === "object") {
+        kvCachePrefs.set(
+          sanitizeKvCachePrefs({
+            backend: normalizeKvBackendPref(filePrefs.kv_cache.backend),
+            redisUrl: filePrefs.kv_cache.redis_url,
+            keyPrefix: filePrefs.kv_cache.key_prefix,
+            timeoutMs: filePrefs.kv_cache.timeout_ms,
+            fallback: filePrefs.kv_cache.fallback === "local" ? "local" : "error",
+          }),
+        );
+      }
+      if (filePrefs.notifications && typeof filePrefs.notifications === "object") {
+        notificationPrefs.set(
+          sanitizeNotificationPrefs({
+            mode: normalizeNotificationMode(filePrefs.notifications.mode),
+            onFailure: filePrefs.notifications.on_failure,
+            onApproval: filePrefs.notifications.on_approval,
+          }),
+        );
+      }
 
-    if (Array.isArray(filePrefs.quick_run_presets)) {
-      quickRunPresets.set(
-        filePrefs.quick_run_presets
-          .filter(
-            (item) =>
-              Boolean(item) &&
-              typeof item === "object" &&
-              typeof item.id === "string" &&
-              typeof item.title === "string" &&
-              typeof item.workflow === "string",
-          )
-          .map((item) => ({
-            id: item.id,
-            title: item.title,
-            workflow: item.workflow,
-            input:
-              item.input && typeof item.input === "object" && !Array.isArray(item.input)
-                ? item.input
-                : {},
-            pinned: Boolean(item.pinned),
-            createdAt: typeof item.created_at === "string" ? item.created_at : "",
-          })),
-      );
-    }
+      if (Array.isArray(filePrefs.quick_run_presets)) {
+        quickRunPresets.set(
+          filePrefs.quick_run_presets
+            .filter(
+              (item) =>
+                Boolean(item) &&
+                typeof item === "object" &&
+                typeof item.id === "string" &&
+                typeof item.title === "string" &&
+                typeof item.workflow === "string",
+            )
+            .map((item) => ({
+              id: item.id,
+              title: item.title,
+              workflow: item.workflow,
+              input:
+                item.input && typeof item.input === "object" && !Array.isArray(item.input)
+                  ? item.input
+                  : {},
+              pinned: Boolean(item.pinned),
+              createdAt: typeof item.created_at === "string" ? item.created_at : "",
+            })),
+        );
+      }
 
-    if (Array.isArray(filePrefs.custom_templates)) {
-      customTemplates.set(
-        filePrefs.custom_templates
-          .filter(
-            (item) =>
-              Boolean(item) &&
-              typeof item === "object" &&
-              typeof item.id === "string" &&
-              typeof item.name === "string" &&
-              typeof item.markdown === "string",
-          )
-          .map((item) => ({
-            id: item.id,
-            name: item.name,
-            description: typeof item.description === "string" ? item.description : "",
-            markdown: item.markdown,
-            createdAt: typeof item.created_at === "string" ? item.created_at : "",
-          })),
-      );
-    }
+      if (Array.isArray(filePrefs.custom_templates)) {
+        customTemplates.set(
+          filePrefs.custom_templates
+            .filter(
+              (item) =>
+                Boolean(item) &&
+                typeof item === "object" &&
+                typeof item.id === "string" &&
+                typeof item.name === "string" &&
+                typeof item.markdown === "string",
+            )
+            .map((item) => ({
+              id: item.id,
+              name: item.name,
+              description: typeof item.description === "string" ? item.description : "",
+              markdown: item.markdown,
+              createdAt: typeof item.created_at === "string" ? item.created_at : "",
+            })),
+        );
+      }
+
+      if (Array.isArray(filePrefs.detached_panels)) {
+        detachedPanelsPref.set(sanitizeDetachedPanels(filePrefs.detached_panels));
+      }
+    });
 
     filePersistenceReady = true;
     void Storage.setItem(scopedKey(PREFS_STORAGE_KEY), JSON.stringify(snapshotPrefs())).catch(() => {});
@@ -932,6 +1053,19 @@ export async function updateKvCachePrefs(patch: Partial<GlobalKvCachePrefs>): Pr
   }
 }
 
+export function getNotificationPrefs(): NotificationPrefs {
+  return notificationPrefs();
+}
+
+export function updateNotificationPrefs(patch: Partial<NotificationPrefs>): void {
+  notificationPrefs.set(sanitizeNotificationPrefs({ ...notificationPrefs(), ...patch }));
+  persistPrefs();
+}
+
+export function setNotificationMode(mode: NotificationModePref): void {
+  updateNotificationPrefs({ mode });
+}
+
 export function savePersistedWorkspaceId(workspaceId: string): void {
   const trimmed = workspaceId.trim();
   if (!trimmed) return;
@@ -962,6 +1096,15 @@ export function savePersistedPanelColumnWidth(width: number): void {
   persistPrefs();
 }
 
+export function getPersistedDetachedPanels(): DetachedPanelPref[] {
+  return detachedPanelsPref();
+}
+
+export function savePersistedDetachedPanels(items: DetachedPanelPref[]): void {
+  detachedPanelsPref.set(sanitizeDetachedPanels(items));
+  persistPrefs();
+}
+
 export function savePersistedSessionFilters(opts: {
   workspaceId?: string;
   status?: string;
@@ -969,22 +1112,24 @@ export function savePersistedSessionFilters(opts: {
   hideEmpty?: boolean;
 }): void {
   let changed = false;
-  if (opts.workspaceId !== undefined) {
-    sessionWorkspaceFilterPref.set(opts.workspaceId.trim() || "all");
-    changed = true;
-  }
-  if (opts.status !== undefined && isValidSessionStatus(opts.status)) {
-    sessionStatusFilterPref.set(opts.status);
-    changed = true;
-  }
-  if (opts.source !== undefined && isValidSessionSource(opts.source)) {
-    sessionSourceFilterPref.set(opts.source);
-    changed = true;
-  }
-  if (opts.hideEmpty !== undefined) {
-    sessionHideEmptyPref.set(opts.hideEmpty);
-    changed = true;
-  }
+  batch(() => {
+    if (opts.workspaceId !== undefined) {
+      sessionWorkspaceFilterPref.set(opts.workspaceId.trim() || "all");
+      changed = true;
+    }
+    if (opts.status !== undefined && isValidSessionStatus(opts.status)) {
+      sessionStatusFilterPref.set(opts.status);
+      changed = true;
+    }
+    if (opts.source !== undefined && isValidSessionSource(opts.source)) {
+      sessionSourceFilterPref.set(opts.source);
+      changed = true;
+    }
+    if (opts.hideEmpty !== undefined) {
+      sessionHideEmptyPref.set(opts.hideEmpty);
+      changed = true;
+    }
+  });
   if (changed) {
     persistPrefs();
   }
@@ -1055,29 +1200,33 @@ export function removeQuickRunPreset(id: string): void {
 }
 
 export function resetPreferences(): void {
-  uiDensity.set(DEFAULT_PREFS.density);
-  defaultHomeTab.set(DEFAULT_PREFS.defaultHomeTab);
-  defaultEditorMode.set(DEFAULT_PREFS.defaultEditorMode);
-  editorFontSize.set(DEFAULT_PREFS.editorFontSize);
-  showTestRunnerByDefault.set(DEFAULT_PREFS.showTestRunnerByDefault);
-  showDevGallery.set(DEFAULT_PREFS.showDevGallery);
-  sidebarSections.set({ ...DEFAULT_SIDEBAR_SECTIONS });
-  recentRunsLimit.set(DEFAULT_PREFS.recentRunsLimit);
-  onboardingDismissed.set(DEFAULT_PREFS.onboardingDismissed);
-  sidebarOpenPref.set(DEFAULT_PREFS.sidebarOpen);
-  sidebarRecentOpen.set(DEFAULT_PREFS.sidebarRecentOpen);
-  panelColumnOpenPref.set(DEFAULT_PREFS.panelColumnOpen);
-  panelColumnWidthPref.set(DEFAULT_PREFS.panelColumnWidth);
-  sessionHideEmptyPref.set(DEFAULT_PREFS.sessionsHideEmpty);
-  sessionSourceFilterPref.set(DEFAULT_PREFS.sessionsSourceFilter);
-  sessionStatusFilterPref.set(DEFAULT_PREFS.sessionsStatusFilter);
-  sessionWorkspaceFilterPref.set(DEFAULT_PREFS.sessionsWorkspaceFilter);
-  statsRangePref.set(DEFAULT_PREFS.statsRange);
-  statsScopePref.set(DEFAULT_PREFS.statsScope);
-  schedulesFilter.set(DEFAULT_PREFS.schedulesFilter);
-  toolsSourceFilter.set(DEFAULT_PREFS.toolsSourceFilter);
-  retentionPolicy.set({ ...DEFAULT_RETENTION_POLICY });
-  kvCachePrefs.set({ ...DEFAULT_KV_CACHE_PREFS });
+  batch(() => {
+    uiDensity.set(DEFAULT_PREFS.density);
+    defaultHomeTab.set(DEFAULT_PREFS.defaultHomeTab);
+    defaultEditorMode.set(DEFAULT_PREFS.defaultEditorMode);
+    editorFontSize.set(DEFAULT_PREFS.editorFontSize);
+    showTestRunnerByDefault.set(DEFAULT_PREFS.showTestRunnerByDefault);
+    showDevGallery.set(DEFAULT_PREFS.showDevGallery);
+    sidebarSections.set({ ...DEFAULT_SIDEBAR_SECTIONS });
+    recentRunsLimit.set(DEFAULT_PREFS.recentRunsLimit);
+    onboardingDismissed.set(DEFAULT_PREFS.onboardingDismissed);
+    sidebarOpenPref.set(DEFAULT_PREFS.sidebarOpen);
+    sidebarRecentOpen.set(DEFAULT_PREFS.sidebarRecentOpen);
+    panelColumnOpenPref.set(DEFAULT_PREFS.panelColumnOpen);
+    panelColumnWidthPref.set(DEFAULT_PREFS.panelColumnWidth);
+    sessionHideEmptyPref.set(DEFAULT_PREFS.sessionsHideEmpty);
+    sessionSourceFilterPref.set(DEFAULT_PREFS.sessionsSourceFilter);
+    sessionStatusFilterPref.set(DEFAULT_PREFS.sessionsStatusFilter);
+    sessionWorkspaceFilterPref.set(DEFAULT_PREFS.sessionsWorkspaceFilter);
+    statsRangePref.set(DEFAULT_PREFS.statsRange);
+    statsScopePref.set(DEFAULT_PREFS.statsScope);
+    schedulesFilter.set(DEFAULT_PREFS.schedulesFilter);
+    toolsSourceFilter.set(DEFAULT_PREFS.toolsSourceFilter);
+    retentionPolicy.set({ ...DEFAULT_RETENTION_POLICY });
+    kvCachePrefs.set({ ...DEFAULT_KV_CACHE_PREFS });
+    notificationPrefs.set({ ...DEFAULT_NOTIFICATION_PREFS });
+    detachedPanelsPref.set([]);
+  });
   void Storage.removeItem(scopedKey(PREFS_STORAGE_KEY)).catch(() => {});
   enqueueFileSave();
   resetListener?.();

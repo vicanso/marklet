@@ -46,7 +46,7 @@ impl ToolExecOutcome {
 }
 
 pub fn validate_tool_args(schema: &Value, args: &Value) -> Result<(), String> {
-    let validator = jsonschema::validator_for(schema)
+    let validator = crate::config::schema_cache::cached_validator(schema)
         .map_err(|e| format!("invalid tool parameter schema: {e}"))?;
     let errors: Vec<String> = validator
         .iter_errors(args)

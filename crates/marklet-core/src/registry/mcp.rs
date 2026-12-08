@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -167,6 +167,85 @@ impl McpPool {
                 .iter()
                 .map(|cfg| self.reconnect(&cfg.name, resolver, redactor)),
         )
+        .await;
+    }
+
+    /// Synchronizes configured MCP servers while keeping unchanged live connections open.
+    pub async fn sync_servers_preserving_unchanged(
+        &self,
+        configs: Vec<McpServerConfig>,
+        workspace_dir: &Path,
+        force_reconnect_names: &HashSet<String>,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) {
+        let mut to_connect = Vec::new();
+        let mut preserved_cfgs = Vec::new();
+        let old = {
+            let mut guard = self.servers.write().await;
+            let mut next = BTreeMap::new();
+            for cfg in configs {
+                let name = cfg.name.clone();
+                let force = force_reconnect_names.contains(&name);
+                let unchanged = guard
+                    .get(&name)
+                    .map(|prev| prev.config == cfg && prev.workspace_dir == workspace_dir)
+                    .unwrap_or(false);
+                if !force && unchanged {
+                    if let Some(prev) = guard.remove(&name) {
+                        let already_connected = prev.status.state == McpServerState::Connected
+                            && prev.transport.is_some();
+                        if already_connected {
+                            preserved_cfgs.push(cfg);
+                        } else {
+                            to_connect.push((name.clone(), false));
+                        }
+                        next.insert(name, prev);
+                        continue;
+                    }
+                }
+                to_connect.push((name.clone(), force));
+                next.insert(
+                    name,
+                    ManagedServer {
+                        config: cfg.clone(),
+                        workspace_dir: workspace_dir.to_path_buf(),
+                        status: McpServerStatus {
+                            name: cfg.name,
+                            transport: cfg.transport,
+                            state: McpServerState::Connecting,
+                            tools: Vec::new(),
+                            last_error: None,
+                            connected_at: None,
+                        },
+                        discovered: Vec::new(),
+                        transport: None,
+                    },
+                );
+            }
+            std::mem::replace(&mut *guard, next)
+        };
+        drop(old);
+
+        for cfg in &preserved_cfgs {
+            for raw in cfg
+                .args
+                .iter()
+                .chain(cfg.env.values())
+                .chain(cfg.url.iter())
+                .chain(cfg.headers.values())
+            {
+                let _ = resolver.resolve_template(raw, redactor);
+            }
+        }
+
+        futures::future::join_all(to_connect.iter().map(|(name, force)| async move {
+            if *force {
+                let _ = self.reconnect(name, resolver, redactor).await;
+            } else {
+                let _ = self.connect_if_not_connected(name, resolver, redactor).await;
+            }
+        }))
         .await;
     }
 

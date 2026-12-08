@@ -5,7 +5,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::template::{expand_prompt_partials, render_string, RunContext};
+use crate::config::template::{expand_prompt_partials, render_string_with_scope, TemplateScope};
 use crate::config::workflow::StepDefinition;
 use crate::config::workspace::resolve_effective_token_budget;
 use crate::llm::{build_provider, complete_with_structured_fallback, ChatMessage, TokenUsage};
@@ -27,7 +27,7 @@ pub(super) async fn execute_llm_attempt(
     run_seed: &RunRecord,
     run_token_delta: &mut TokenUsage,
     step_def: &StepDefinition,
-    ctx: &RunContext,
+    scope: &TemplateScope<'_>,
     model_name: Option<&str>,
     attempt_cancel: &Option<CancellationToken>,
 ) -> AttemptResult {
@@ -42,7 +42,7 @@ pub(super) async fn execute_llm_attempt(
         .unwrap_or("");
     let rendered_prompt_res = expand_prompt_partials(prompt_tpl, Path::new(&params.workspace.path))
         .map_err(|e| e.to_string())
-        .and_then(|expanded| render_string(&expanded, ctx).map_err(|e| e.to_string()));
+        .and_then(|expanded| render_string_with_scope(&expanded, scope).map_err(|e| e.to_string()));
 
     if let Some(sb) = current_test_sandbox() {
         let step_key = if params.depth == 0 {

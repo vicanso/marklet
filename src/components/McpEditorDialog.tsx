@@ -219,7 +219,7 @@ export function McpEditorDialog(props: {
                         value={envText()}
                         monospace
                         minHeight={84}
-                        placeholder="API_TOKEN={{secret.API_TOKEN}}"
+                        placeholder="API_TOKEN=${API_TOKEN}"
                         onChange={(val) => envText.set(val)}
                       />
                     </Field>
@@ -289,7 +289,7 @@ export function McpEditorDialog(props: {
                         value={headersText()}
                         monospace
                         minHeight={84}
-                        placeholder="Authorization: Bearer {{secret.MCP_TOKEN}}"
+                        placeholder="Authorization: Bearer ${MCP_TOKEN}"
                         onChange={(val) => headersText.set(val)}
                       />
                     </Field>

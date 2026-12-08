@@ -359,7 +359,7 @@ pub fn validate_eval_file_with_context(
                 if let Some(step_def) = wf.steps.iter().find(|s| s.id == raw_step_id)
                     && step_def.step_type == StepType::Input
                     && let Some(form_schema) = &step_def.form_schema
-                    && let Ok(validator) = jsonschema::validator_for(form_schema)
+                    && let Ok(validator) = crate::config::schema_cache::cached_validator(form_schema)
                 {
                     let errs: Vec<String> = validator
                         .iter_errors(val)

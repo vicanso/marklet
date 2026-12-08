@@ -1,3 +1,4 @@
+import { batch } from "nsh";
 import { L } from "../lib/i18n";
 import { pushToast } from "../ui";
 import { refreshHealth, refreshSecrets } from "./schedulesAndSystemSlice";
@@ -25,21 +26,23 @@ interface ToolsOverviewResponse {
 }
 
 function applyToolsOverview(res: ToolsOverviewResponse) {
-  storeSignals.tools.set(res.tools);
-  storeSignals.mcpServers.set(res.mcp_servers);
-  if (res.tool_configs) storeSignals.toolConfigs.set(res.tool_configs);
-  if (res.mcp_server_configs) storeSignals.mcpServerConfigs.set(res.mcp_server_configs);
-  storeSignals.sandboxAllowedHosts.set(res.sandbox_allowed_hosts ?? []);
-  storeSignals.toolUsedBy.set(res.tool_used_by ?? {});
-  storeSignals.mcpUsedBy.set(res.mcp_used_by ?? {});
-  const nextFiles = res.files && res.files.length > 0 ? res.files : ["config/tools.yaml"];
-  storeSignals.toolConfigFiles.set(nextFiles);
-  if (!nextFiles.includes(getSelectedToolsFile())) {
-    storeSignals.selectedToolsFile.set(nextFiles[0] ?? "config/tools.yaml");
-  }
-  if (getSelectedToolsFile() === "config/tools.yaml") {
-    storeSignals.toolsYamlDraft.set(res.raw_yaml);
-  }
+  batch(() => {
+    storeSignals.tools.set(res.tools);
+    storeSignals.mcpServers.set(res.mcp_servers);
+    if (res.tool_configs) storeSignals.toolConfigs.set(res.tool_configs);
+    if (res.mcp_server_configs) storeSignals.mcpServerConfigs.set(res.mcp_server_configs);
+    storeSignals.sandboxAllowedHosts.set(res.sandbox_allowed_hosts ?? []);
+    storeSignals.toolUsedBy.set(res.tool_used_by ?? {});
+    storeSignals.mcpUsedBy.set(res.mcp_used_by ?? {});
+    const nextFiles = res.files && res.files.length > 0 ? res.files : ["config/tools.yaml"];
+    storeSignals.toolConfigFiles.set(nextFiles);
+    if (!nextFiles.includes(getSelectedToolsFile())) {
+      storeSignals.selectedToolsFile.set(nextFiles[0] ?? "config/tools.yaml");
+    }
+    if (getSelectedToolsFile() === "config/tools.yaml") {
+      storeSignals.toolsYamlDraft.set(res.raw_yaml);
+    }
+  });
 }
 
 export async function refreshTools(workspaceId: string = getActiveWorkspaceId()) {

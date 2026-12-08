@@ -80,7 +80,7 @@ pub(super) fn build_mocked_llm_attempt_result(
                             token_usage: TokenUsage::default(),
                         };
                     }
-                    Ok(parsed) => match jsonschema::validator_for(schema) {
+                    Ok(parsed) => match crate::config::schema_cache::cached_validator(schema) {
                         Err(e) => {
                             return AttemptResult {
                                 outcome: AttemptOutcome::FatalFailure {
@@ -583,9 +583,10 @@ async fn execute_llm_registered_tool(
         .as_ref()
         .map(|t| t.require_approval)
         .unwrap_or(false);
-    let orig_args = parsed_args.clone();
     let mut effective_args = parsed_args;
-    let mut was_edited = false;
+    let mut orig_args: Option<Value> = None;
+    let orig_redacted_ver = params.redactor.version();
+    let orig_redacted = params.redactor.redact_json(&effective_args);
 
     if let Some(sb) = sandbox_opt {
         if let Some(mock_outcome) = sb.next_tool_mock(&tc.function.name) {
@@ -621,7 +622,7 @@ async fn execute_llm_registered_tool(
                 ToolCallTrace {
                     call_id: tc.id,
                     tool_name: tc.function.name,
-                    arguments: params.redactor.redact_json(&effective_args),
+                    arguments: orig_redacted,
                     original_args: None,
                     edited: false,
                     output_summary: truncate_chars(&text, 500),
@@ -648,7 +649,7 @@ async fn execute_llm_registered_tool(
                 ToolCallTrace {
                     call_id: tc.id,
                     tool_name: tc.function.name,
-                    arguments: params.redactor.redact_json(&effective_args),
+                    arguments: orig_redacted,
                     original_args: None,
                     edited: false,
                     output_summary: truncate_chars(&err_msg, 500),
@@ -675,7 +676,7 @@ async fn execute_llm_registered_tool(
                 ToolCallTrace {
                     call_id: tc.id,
                     tool_name: tc.function.name,
-                    arguments: params.redactor.redact_json(&effective_args),
+                    arguments: orig_redacted,
                     original_args: None,
                     edited: false,
                     output_summary: truncate_chars(&err_msg, 500),
@@ -706,7 +707,7 @@ async fn execute_llm_registered_tool(
             ToolCallTrace {
                 call_id: tc.id,
                 tool_name: tc.function.name,
-                arguments: params.redactor.redact_json(&effective_args),
+                arguments: orig_redacted,
                 original_args: None,
                 edited: false,
                 output_summary: truncate_chars(&blocked_text, 500),
@@ -736,7 +737,7 @@ async fn execute_llm_registered_tool(
                 &run.workflow_name,
                 step_id,
                 &tc.function.name,
-                params.redactor.redact_json(&effective_args),
+                orig_redacted.clone(),
                 tool_info.as_ref().map(|t| t.parameters.clone()),
                 params.approval_timeout_ms,
             )
@@ -756,7 +757,7 @@ async fn execute_llm_registered_tool(
                 ToolCallTrace {
                     call_id: tc.id,
                     tool_name: tc.function.name,
-                    arguments: params.redactor.redact_json(&effective_args),
+                    arguments: orig_redacted,
                     original_args: None,
                     edited: false,
                     output_summary: msg,
@@ -772,8 +773,7 @@ async fn execute_llm_registered_tool(
             );
         }
         if let Some(edited_args) = decision.edited_args {
-            effective_args = edited_args;
-            was_edited = true;
+            orig_args = Some(std::mem::replace(&mut effective_args, edited_args));
         }
     }
 
@@ -811,14 +811,33 @@ async fn execute_llm_registered_tool(
         Some(st) => (st.executed_sql, st.limit_applied, st.row_count, st.result_preview),
         None => (None, None, None, None),
     };
+    let (arguments, original_args) = match orig_args {
+        None => (
+            if params.redactor.version() == orig_redacted_ver {
+                orig_redacted
+            } else {
+                params.redactor.redact_json(&effective_args)
+            },
+            None,
+        ),
+        Some(orig) => (
+            params.redactor.redact_json(&effective_args),
+            Some(if params.redactor.version() == orig_redacted_ver {
+                orig_redacted
+            } else {
+                params.redactor.redact_json(&orig)
+            }),
+        ),
+    };
+    let was_edited = original_args.is_some();
     (
         tc.id.clone(),
         text.clone(),
         ToolCallTrace {
             call_id: tc.id,
             tool_name: tc.function.name,
-            arguments: params.redactor.redact_json(&effective_args),
-            original_args: was_edited.then(|| params.redactor.redact_json(&orig_args)),
+            arguments,
+            original_args,
             edited: was_edited,
             output_summary: truncate_chars(&text, 500),
             status: if ok { "ok" } else { "error" }.to_string(),

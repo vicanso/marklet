@@ -47,8 +47,8 @@ export interface WorkflowFlowCanvasProps {
   onToggleExpandStep?: (stepId: string) => void;
   renderExpandedStepDetail?: (
     stepId: string,
-    execRecord?: StepExecutionRecord | null,
-    childRuns?: RunRecord[],
+    getExecRecord: () => StepExecutionRecord | null,
+    getChildRuns: () => RunRecord[],
   ) => JSX.Element | null;
   compact?: boolean;
 }

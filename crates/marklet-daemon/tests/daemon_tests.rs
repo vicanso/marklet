@@ -1611,13 +1611,13 @@ Shorthand body untouched.
 
     let mut r_child_newer = mk_run(
         "trc_child_newer",
-        "sess_s_empty_latest",
-        "schedule",
+        "sess_s_heavy",
+        "subworkflow:polled_support",
         RunStatus::Completed,
         80,
         10,
     );
-    r_child_newer.parent_trace_id = Some("trc_s_empty_latest".to_string());
+    r_child_newer.parent_trace_id = Some("trc_s_heavy".to_string());
     r_child_newer.origin = marklet_core::engine::events::RunOrigin {
         kind: "workflow_call".to_string(),
         trigger_id: None,
@@ -1711,6 +1711,104 @@ Shorthand body untouched.
     assert_eq!(
         replaced_ids,
         vec!["trc_s_empty_next", "trc_s_heavy", "trc_s_fail", "trc_m1"]
+    );
+
+    // 7. Scheduled patrol with 0 direct parent tokens that delegated LLM work to a subworkflow child
+    // must NOT be hidden by hide_empty=true and must surface the rolled-up child token usage.
+    let mut r_subwf_router = mk_run(
+        "trc_s_subwf_router",
+        "sess_s_subwf_router",
+        "schedule",
+        RunStatus::Completed,
+        0,
+        80,
+    );
+    r_subwf_router.origin = marklet_core::engine::events::RunOrigin {
+        kind: "schedule".to_string(),
+        trigger_id: None,
+    };
+    state.store.insert_run(&r_subwf_router).await.unwrap();
+
+    let mut r_subwf_worker = mk_run(
+        "trc_s_subwf_worker",
+        "sess_s_subwf_router",
+        "subworkflow:polled_support",
+        RunStatus::Completed,
+        640,
+        79,
+    );
+    r_subwf_worker.parent_trace_id = Some("trc_s_subwf_router".to_string());
+    r_subwf_worker.origin = marklet_core::engine::events::RunOrigin {
+        kind: "workflow_call".to_string(),
+        trigger_id: None,
+    };
+    state.store.insert_run(&r_subwf_worker).await.unwrap();
+
+    let (st_subwf, subwf_raw) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/sessions?workspace_id=starter&source=schedule&hide_empty=true",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_subwf, 200, "{subwf_raw}");
+    let subwf_val: Value = serde_json::from_str(&subwf_raw).unwrap();
+    let router_run = subwf_val["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["trace_id"] == "trc_s_subwf_router")
+        .expect("0-token parent patrol with subworkflow child must remain visible");
+    assert_eq!(router_run["total_tokens"]["total_tokens"], 640, "{router_run}");
+    let router_sess = subwf_val["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_id"] == "sess_s_subwf_router")
+        .expect("session summary for subworkflow patrol must remain visible");
+    assert_eq!(router_sess["total_tokens"]["total_tokens"], 640, "{router_sess}");
+
+    // 8. Verify limit + offset pagination and has_more flag
+    let (st_p1, raw_p1) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/sessions?workspace_id=starter&limit=2&offset=0",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_p1, 200, "{raw_p1}");
+    let p1: Value = serde_json::from_str(&raw_p1).unwrap();
+    assert_eq!(p1["has_more"], true, "{p1}");
+    let p1_ids: Vec<&str> = p1["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(p1_ids.len(), 2, "{p1_ids:?}");
+
+    let (st_p2, raw_p2) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/sessions?workspace_id=starter&limit=2&offset=2",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_p2, 200, "{raw_p2}");
+    let p2: Value = serde_json::from_str(&raw_p2).unwrap();
+    let p2_ids: Vec<&str> = p2["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(p2_ids.len(), 2, "{p2_ids:?}");
+    assert!(
+        p2_ids.iter().all(|id| !p1_ids.contains(id)),
+        "page 2 must not overlap page 1: p1={p1_ids:?}, p2={p2_ids:?}"
     );
 
     state.shutdown().await;
@@ -5299,6 +5397,43 @@ parent:{{steps.call_sub.output}}
         .collect();
     assert_eq!(sched_ids, vec!["trc_sched_root"]);
 
+    // Filter by workflow name & search by workflow Chinese display title
+    let (st_wf_filter, raw_wf_filter) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/sessions?workspace_id=starter&workflow=titled_parent",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_wf_filter, 200, "{raw_wf_filter}");
+    let wf_filter_ids: Vec<String> = serde_json::from_str::<Value>(&raw_wf_filter).unwrap()["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(wf_filter_ids, vec!["trc_sched_root"]);
+
+    let (st_title_q, raw_title_q) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/sessions?workspace_id=starter&q=%E5%94%AE%E5%90%8E%E9%80%80%E6%AC%BE",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_title_q, 200, "{raw_title_q}");
+    let title_q_val: Value = serde_json::from_str(&raw_title_q).unwrap();
+    let title_q_ids: Vec<String> = title_q_val["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(title_q_ids, vec!["trc_sched_root"]);
+    assert_eq!(title_q_val["sessions"].as_array().unwrap().len(), 1, "{title_q_val}");
+
     // Comma-separated origin filter
     let (_, raw_multi) = state
         .in_process_request(
@@ -6295,6 +6430,299 @@ Cron office check.
     assert!(del_v["networks"].as_array().unwrap().is_empty(), "{del_v}");
 
     drop(accept_handle);
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn daemon_rename_workspace_updates_db_runtime_and_validates() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cfg = DaemonConfig::default();
+    cfg.marklet_home = home.path().to_path_buf();
+    let state = DaemonState::initialize(cfg).await.unwrap();
+
+    let orig_path = {
+        let guard = state.runtimes.read().await;
+        guard.get("starter").unwrap().workspace.path.clone()
+    };
+
+    let (st_ok, raw_ok) = state
+        .in_process_request(
+            "PATCH",
+            "/api/v1/workspaces/starter",
+            Some(serde_json::json!({ "name": "  Ops Control  " }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_ok, 200, "{raw_ok}");
+    let v_ok: Value = serde_json::from_str(&raw_ok).unwrap();
+    assert_eq!(v_ok["workspace"]["id"], "starter", "{v_ok}");
+    assert_eq!(v_ok["workspace"]["name"], "Ops Control", "{v_ok}");
+    assert_eq!(v_ok["workspace"]["path"], orig_path, "{v_ok}");
+
+    let (st_list, raw_list) = state
+        .in_process_request("GET", "/api/v1/workspaces", None)
+        .await
+        .unwrap();
+    assert_eq!(st_list, 200, "{raw_list}");
+    let v_list: Value = serde_json::from_str(&raw_list).unwrap();
+    let starter = v_list["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "starter")
+        .unwrap();
+    assert_eq!(starter["name"], "Ops Control", "{starter}");
+
+    {
+        let guard = state.runtimes.read().await;
+        assert_eq!(guard.get("starter").unwrap().workspace.name, "Ops Control");
+    }
+
+    let (st_empty, raw_empty) = state
+        .in_process_request(
+            "PATCH",
+            "/api/v1/workspaces/starter",
+            Some(serde_json::json!({ "name": "   " }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_empty, 400, "{raw_empty}");
+
+    let (st_missing, raw_missing) = state
+        .in_process_request(
+            "PATCH",
+            "/api/v1/workspaces/does_not_exist",
+            Some(serde_json::json!({ "name": "Valid" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_missing, 404, "{raw_missing}");
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn daemon_detached_panels_survive_workspace_switch_pause_and_partial_dispose() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon init");
+
+    // 1. Register a second workspace
+    let ws2_dir = home.path().join("ws2");
+    std::fs::create_dir_all(&ws2_dir).unwrap();
+    let (st_ws2, raw_ws2) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces",
+            Some(
+                json!({
+                    "path": ws2_dir.to_string_lossy().to_string(),
+                    "name": "Second WS",
+                    "seed_if_empty": true
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(st_ws2 == 200 || st_ws2 == 201, "{st_ws2}: {raw_ws2}");
+    let v_ws2: Value = serde_json::from_str(&raw_ws2).unwrap();
+    let ws2_id = v_ws2["workspace"]["id"].as_str().unwrap().to_string();
+
+    // 2. Create panels in starter (ops, local) and ws2 (beta)
+    for (ws, name, title) in [
+        ("starter", "ops", "Ops"),
+        ("starter", "local", "Local"),
+        (ws2_id.as_str(), "beta", "Beta"),
+    ] {
+        let (st, raw) = state
+            .in_process_request(
+                "POST",
+                &format!("/api/v1/workspaces/{ws}/panels"),
+                Some(json!({ "name": name, "title": title }).to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st, 201, "{raw}");
+    }
+
+    // 3. Mount starter::ops and starter::local
+    for name in ["ops", "local"] {
+        let (st, raw) = state
+            .in_process_request(
+                "POST",
+                &format!("/api/v1/workspaces/starter/panels/{name}/mount"),
+                Some(
+                    json!({
+                        "workbench": { "active_section": "overview" },
+                        "paused": false
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{raw}");
+    }
+
+    // 4. Switch active workspace to ws2 and mount ws2::beta while protecting starter::ops
+    let (st_mount_beta, raw_mount_beta) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws2_id}/panels/beta/mount"),
+            Some(
+                json!({
+                    "workbench": { "active_section": "overview" },
+                    "paused": false,
+                    "keep_panels": [
+                        { "workspace_id": "starter", "panel_name": "ops" }
+                    ]
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_mount_beta, 200, "{raw_mount_beta}");
+
+    let (st_ops_alive, raw_ops_alive) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/panels/ops/snapshot", None)
+        .await
+        .unwrap();
+    assert_eq!(st_ops_alive, 200, "{raw_ops_alive}");
+
+    let (st_local_gone, raw_local_gone) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/panels/local/snapshot", None)
+        .await
+        .unwrap();
+    assert_ne!(st_local_gone, 200, "unprotected panel should be disposed: {raw_local_gone}");
+
+    // 5. Update workbench with paused: true while keeping both starter::ops and ws2::beta protected
+    let (st_wb, raw_wb) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws2_id}/panels/workbench"),
+            Some(
+                json!({
+                    "active_section": "settings",
+                    "paused": true,
+                    "keep_panels": [
+                        { "workspace_id": "starter", "panel_name": "ops" },
+                        { "workspace_id": ws2_id, "panel_name": "beta" }
+                    ]
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_wb, 200, "{raw_wb}");
+
+    let (st_beta_snap, raw_beta_snap) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/{ws2_id}/panels/beta/snapshot"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_beta_snap, 200, "{raw_beta_snap}");
+    let v_beta_snap: Value = serde_json::from_str(&raw_beta_snap).unwrap();
+    assert_eq!(v_beta_snap["snapshot"]["paused"], false, "{v_beta_snap}");
+
+    let (st_ops_still, raw_ops_still) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/panels/ops/snapshot", None)
+        .await
+        .unwrap();
+    assert_eq!(st_ops_still, 200, "{raw_ops_still}");
+
+    // 5b. Viewport update endpoint pushes container width/height & detached status to mounted panel
+    let (st_vp, raw_vp) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/panels/ops/viewport",
+            Some(
+                json!({
+                    "detached": true,
+                    "width": 1120,
+                    "height": 740
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_vp, 200, "{raw_vp}");
+    let v_vp: Value = serde_json::from_str(&raw_vp).unwrap();
+    assert_eq!(v_vp["snapshot"]["mounted"], true, "{v_vp}");
+
+    // 6. Partial dispose keeping starter::ops should dispose only ws2::beta
+    let (st_disp_partial, raw_disp_partial) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/panels/dispose",
+            Some(
+                json!({
+                    "keep_panels": [
+                        { "workspace_id": "starter", "panel_name": "ops" }
+                    ]
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_disp_partial, 200, "{raw_disp_partial}");
+    let v_disp_partial: Value = serde_json::from_str(&raw_disp_partial).unwrap();
+    assert_eq!(v_disp_partial["disposed"], 1, "{v_disp_partial}");
+
+    let (st_ops_kept, _) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/panels/ops/snapshot", None)
+        .await
+        .unwrap();
+    assert_eq!(st_ops_kept, 200);
+
+    let (st_beta_gone, raw_beta_gone) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/{ws2_id}/panels/beta/snapshot"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_ne!(st_beta_gone, 200, "{raw_beta_gone}");
+
+    // 7. Targeted single-panel dispose of starter::ops
+    let (st_disp_single, raw_disp_single) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/panels/dispose",
+            Some(
+                json!({
+                    "workspace_id": "starter",
+                    "panel_name": "ops"
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_disp_single, 200, "{raw_disp_single}");
+    let v_disp_single: Value = serde_json::from_str(&raw_disp_single).unwrap();
+    assert_eq!(v_disp_single["disposed"], 1, "{v_disp_single}");
+
+    let (st_ops_final, raw_ops_final) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/panels/ops/snapshot", None)
+        .await
+        .unwrap();
+    assert_ne!(st_ops_final, 200, "{raw_ops_final}");
+
     state.shutdown().await;
 }
 

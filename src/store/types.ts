@@ -1098,9 +1098,16 @@ export interface PanelWorkbenchState {
   selected_run?: string | null;
 }
 
+export interface PanelViewportState {
+  detached: boolean;
+  width: number;
+  height: number;
+}
+
 export type PanelNavCommand =
   | { kind: "open_run"; trace_id: string }
-  | { kind: "open_workflow"; workflow_name: string };
+  | { kind: "open_workflow"; workflow_name: string }
+  | { kind: "open_url"; url: string };
 
 export interface PanelUiNode {
   key: string;

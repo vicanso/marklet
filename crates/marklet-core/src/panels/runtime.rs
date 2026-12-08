@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
@@ -14,19 +14,20 @@ use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::workspace::WorkspaceConfig;
 use crate::registry::ts_conn::{register_conn_kv_natives, SandboxBridgeDeps};
 use crate::registry::ts_globals::{register_web_globals_natives, SandboxTimerState};
-use crate::registry::ts_globals_js::SANDBOX_WEB_GLOBALS_JS_PRELUDE;
-use crate::registry::ts_http::{execute_sandbox_http_bridge_json, SANDBOX_FETCH_JS_PRELUDE};
+use crate::registry::ts_http::execute_sandbox_http_bridge_json;
 use crate::registry::ts_modules::is_allowed_std_module;
-use crate::registry::ts_sandbox::{compute_hash, eval_prelude};
+use crate::registry::ts_sandbox::{
+    compile_module_bytecode, compute_hash, eval_cached_module_bytecode,
+    sandbox_fetch_prelude_bytecode, sandbox_web_globals_prelude_bytecode,
+};
 use crate::registry::ts_std::{load_std_module, register_std_natives};
 use crate::store::turso::{RunListFilter, TursoStore};
 
 use super::manifest::PanelBundleSpec;
-use super::runtime_js::{
-    build_panel_bootstrap, NSH_VIRTUAL_MODULE_JS, UI_VIRTUAL_MODULE_JS,
-};
+use super::runtime_js::{NSH_VIRTUAL_MODULE_JS, PANEL_BOOTSTRAP_JS, UI_VIRTUAL_MODULE_JS};
 use super::types::{
-    PanelNavCommand, PanelStateSnapshot, PanelUiNode, PanelWorkbenchState, PanelWorkflowSummary,
+    PanelNavCommand, PanelStateSnapshot, PanelUiNode, PanelViewportState, PanelWorkbenchState,
+    PanelWorkflowSummary,
 };
 
 const PANEL_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
@@ -75,6 +76,10 @@ enum PanelCmd {
         workbench: PanelWorkbenchState,
         reply: mpsc::Sender<PanelStateSnapshot>,
     },
+    UpdateViewport {
+        viewport: PanelViewportState,
+        reply: mpsc::Sender<PanelStateSnapshot>,
+    },
     NotifyRunEvent {
         event_json: String,
     },
@@ -93,6 +98,7 @@ pub struct PanelSessionHandle {
     pub panel_name: String,
     tx: Sender<PanelCmd>,
     latest: Arc<Mutex<PanelStateSnapshot>>,
+    paused: Arc<AtomicBool>,
 }
 
 impl PanelSessionHandle {
@@ -101,6 +107,16 @@ impl PanelSessionHandle {
         bundle: PanelBundleSpec,
         deps: PanelRuntimeDeps,
         initial_workbench: PanelWorkbenchState,
+    ) -> Self {
+        Self::spawn_with_viewport(bundle, deps, initial_workbench, PanelViewportState::default())
+    }
+
+    /// Starts a live QuickJS runtime thread for `bundle` with initial host viewport dimensions & detached status.
+    pub fn spawn_with_viewport(
+        bundle: PanelBundleSpec,
+        deps: PanelRuntimeDeps,
+        initial_workbench: PanelWorkbenchState,
+        initial_viewport: PanelViewportState,
     ) -> Self {
         let panel_name = bundle.meta.name.clone();
         let initial_snap = PanelStateSnapshot {
@@ -114,15 +130,26 @@ impl PanelSessionHandle {
             nav_commands: Vec::new(),
         };
         let latest = Arc::new(Mutex::new(initial_snap));
+        let paused = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<PanelCmd>();
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
 
         let latest_bg = latest.clone();
+        let paused_bg = paused.clone();
         let name_bg = panel_name.clone();
         std::thread::Builder::new()
             .name(format!("marklet-panel-{name_bg}"))
             .spawn(move || {
-                run_panel_thread(bundle, deps, initial_workbench, rx, latest_bg, ready_tx);
+                run_panel_thread(
+                    bundle,
+                    deps,
+                    initial_workbench,
+                    initial_viewport,
+                    rx,
+                    latest_bg,
+                    paused_bg,
+                    ready_tx,
+                );
             })
             .expect("spawn panel thread");
 
@@ -131,7 +158,12 @@ impl PanelSessionHandle {
             panel_name,
             tx,
             latest,
+            paused,
         }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     pub fn latest_snapshot(&self) -> PanelStateSnapshot {
@@ -177,6 +209,23 @@ impl PanelSessionHandle {
         .map_err(|e| format!("panel task failed: {e}"))?
     }
 
+    pub async fn update_viewport(&self, viewport: PanelViewportState) -> Result<PanelStateSnapshot, String> {
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            tx.send(PanelCmd::UpdateViewport {
+                viewport,
+                reply: reply_tx,
+            })
+            .map_err(|_| "panel session closed".to_string())?;
+            reply_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "panel viewport update timed out".to_string())
+        })
+        .await
+        .map_err(|e| format!("panel task failed: {e}"))?
+    }
+
     pub async fn get_snapshot(&self) -> Result<PanelStateSnapshot, String> {
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
@@ -196,6 +245,7 @@ impl PanelSessionHandle {
     }
 
     pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
         let _ = self.tx.send(PanelCmd::SetPaused { paused });
     }
 
@@ -230,6 +280,21 @@ impl Resolver for PanelModuleResolver {
     }
 }
 
+fn panel_bootstrap_bytecode() -> &'static [u8] {
+    static BC: OnceLock<Vec<u8>> = OnceLock::new();
+    BC.get_or_init(|| compile_module_bytecode("marklet:panel_bootstrap.js", PANEL_BOOTSTRAP_JS))
+}
+
+fn nsh_module_bytecode() -> &'static [u8] {
+    static BC: OnceLock<Vec<u8>> = OnceLock::new();
+    BC.get_or_init(|| compile_module_bytecode("nsh", NSH_VIRTUAL_MODULE_JS))
+}
+
+fn ui_module_bytecode() -> &'static [u8] {
+    static BC: OnceLock<Vec<u8>> = OnceLock::new();
+    BC.get_or_init(|| compile_module_bytecode("marklet:ui", UI_VIRTUAL_MODULE_JS))
+}
+
 struct PanelModuleLoader {
     modules: HashMap<String, String>,
 }
@@ -242,10 +307,12 @@ impl Loader for PanelModuleLoader {
         _attributes: Option<ImportAttributes<'js>>,
     ) -> QjsResult<Module<'js, rquickjs::module::Declared>> {
         if name == "nsh" {
-            return Module::declare(ctx.clone(), name, NSH_VIRTUAL_MODULE_JS);
+            // SAFETY: compiled in-process via `compile_module_bytecode`.
+            return unsafe { Module::load(ctx.clone(), nsh_module_bytecode()) };
         }
         if name == "marklet:ui" {
-            return Module::declare(ctx.clone(), name, UI_VIRTUAL_MODULE_JS);
+            // SAFETY: compiled in-process via `compile_module_bytecode`.
+            return unsafe { Module::load(ctx.clone(), ui_module_bytecode()) };
         }
         if name.starts_with("marklet:std/") {
             return load_std_module(ctx, name);
@@ -284,8 +351,10 @@ fn run_panel_thread(
     bundle: PanelBundleSpec,
     deps: PanelRuntimeDeps,
     initial_workbench: PanelWorkbenchState,
+    initial_viewport: PanelViewportState,
     rx: Receiver<PanelCmd>,
     latest: Arc<Mutex<PanelStateSnapshot>>,
+    paused_flag: Arc<AtomicBool>,
     ready_tx: Sender<()>,
 ) {
     crate::ensure_tls_provider();
@@ -377,7 +446,7 @@ fn run_panel_thread(
         workspace_config: deps.workspace_config.clone(),
         marklet_home: deps.marklet_home.clone(),
         models: BTreeMap::new(),
-        http_client: reqwest::Client::new(),
+        http_client: crate::registry::ts_http::shared_http_client(),
         resolver: deps.resolver.clone(),
         redactor: deps.redactor.clone(),
         store: Some(deps.store.clone()),
@@ -396,7 +465,7 @@ fn run_panel_thread(
     };
 
     let wb_json = serde_json::to_string(&initial_workbench).unwrap_or_else(|_| "{}".into());
-    let bootstrap_js = build_panel_bootstrap(&panel_name, &wb_json);
+    let vp_json = serde_json::to_string(&initial_viewport).unwrap_or_else(|_| "{}".into());
 
     let allowed_hosts = bundle.meta.allowed_hosts.clone();
     let deadline_clone = call_deadline.clone();
@@ -464,6 +533,10 @@ fn run_panel_thread(
                         .unwrap_or(20)
                         .clamp(1, 50) as usize;
                     let status = opts.get("status").and_then(|v| v.as_str());
+                    let workflow_name = opts
+                        .get("workflow")
+                        .or_else(|| opts.get("workflowName"))
+                        .and_then(|v| v.as_str());
                     let origin = opts.get("origin").and_then(|v| v.as_str());
                     let include_debug = opts
                         .get("includeDebug")
@@ -471,6 +544,7 @@ fn run_panel_thread(
                         .unwrap_or(false);
                     let res = rt_runs.block_on(store_runs.list_runs_with_filter(&RunListFilter {
                         workspace_id: Some(ws_id_runs.as_str()),
+                        workflow_name,
                         status,
                         source: None,
                         origin,
@@ -479,6 +553,7 @@ fn run_panel_thread(
                         hide_empty: false,
                         query: None,
                         limit,
+                        ..Default::default()
                     }));
                     match res {
                         Ok(rows) => {
@@ -607,9 +682,25 @@ fn run_panel_thread(
             .catch(&qctx)
             .map_err(|e| format_qjs_error(&qctx, e))?;
 
-        eval_prelude(&qctx, "marklet:panel_http.js", SANDBOX_FETCH_JS_PRELUDE)?;
-        eval_prelude(&qctx, "marklet:panel_web_globals.js", SANDBOX_WEB_GLOBALS_JS_PRELUDE)?;
-        eval_prelude(&qctx, "marklet:panel_bootstrap.js", &bootstrap_js)?;
+        eval_cached_module_bytecode(
+            &qctx,
+            sandbox_fetch_prelude_bytecode(),
+            "marklet:panel_http.js",
+        )?;
+        eval_cached_module_bytecode(
+            &qctx,
+            sandbox_web_globals_prelude_bytecode(),
+            "marklet:panel_web_globals.js",
+        )?;
+        eval_cached_module_bytecode(&qctx, panel_bootstrap_bytecode(), "marklet:panel_bootstrap.js")?;
+        let init_panel: Function = globals
+            .get("__marklet_init_panel")
+            .catch(&qctx)
+            .map_err(|e| format_qjs_error(&qctx, e))?;
+        init_panel
+            .call::<_, ()>((panel_name.as_str(), wb_json.as_str(), vp_json.as_str()))
+            .catch(&qctx)
+            .map_err(|e| format_qjs_error(&qctx, e))?;
 
         let declared = Module::declare(qctx.clone(), bundle.entry_id.as_str(), entry_js.as_str())
             .catch(&qctx)
@@ -770,19 +861,18 @@ fn run_panel_thread(
     };
 
     loop {
-        let mut wait_timeout = Duration::from_millis(50);
-        if !paused
-            && let Some(tw) = timer_state.next_wakeup()
-        {
-            let now = Instant::now();
-            wait_timeout = if tw <= now {
-                Duration::from_millis(1)
-            } else {
-                (tw - now).min(Duration::from_millis(50))
-            };
-        }
+        let next_msg = if paused {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else if rt.is_job_pending() {
+            rx.recv_timeout(Duration::from_millis(2))
+        } else if let Some(tw) = timer_state.next_wakeup() {
+            let wait_timeout = tw.saturating_duration_since(Instant::now());
+            rx.recv_timeout(wait_timeout)
+        } else {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
 
-        match rx.recv_timeout(wait_timeout) {
+        match next_msg {
             Ok(PanelCmd::Dispose) => {
                 *call_deadline.lock().unwrap() =
                     Some(Instant::now() + Duration::from_millis(500));
@@ -797,8 +887,14 @@ fn run_panel_thread(
             }
             Ok(PanelCmd::SetPaused { paused: next_paused }) => {
                 paused = next_paused;
-                let mut g = latest.lock().expect("latest");
-                g.paused = paused;
+                paused_flag.store(paused, Ordering::Relaxed);
+                {
+                    let mut g = latest.lock().expect("latest");
+                    g.paused = paused;
+                }
+                if paused {
+                    rt.run_gc();
+                }
             }
             Ok(PanelCmd::InvokeEvent {
                 handler_id,
@@ -853,6 +949,28 @@ fn run_panel_thread(
                 };
                 let _ = reply.send(snap);
             }
+            Ok(PanelCmd::UpdateViewport { viewport, reply }) => {
+                let vp_str = serde_json::to_string(&viewport).unwrap_or_else(|_| "{}".into());
+                *call_deadline.lock().unwrap() =
+                    Some(Instant::now() + Duration::from_millis(PANEL_CALL_BUDGET_MS));
+                let call_res = ctx.with(|qctx| -> Result<(), String> {
+                    let fn_vp: Function = qctx
+                        .globals()
+                        .get("__marklet_panel_update_viewport")
+                        .catch(&qctx)
+                        .map_err(|e| format_qjs_error(&qctx, e))?;
+                    fn_vp
+                        .call::<_, ()>((vp_str,))
+                        .catch(&qctx)
+                        .map_err(|e| format_qjs_error(&qctx, e))
+                });
+                *call_deadline.lock().unwrap() = None;
+                let snap = match call_res {
+                    Err(e) => publish_error(e, paused),
+                    Ok(()) => drain_and_publish(false, paused, false),
+                };
+                let _ = reply.send(snap);
+            }
             Ok(PanelCmd::NotifyRunEvent { event_json }) => {
                 if !paused {
                     *call_deadline.lock().unwrap() =
@@ -875,7 +993,18 @@ fn run_panel_thread(
                 g.nav_commands.clear();
                 let _ = reply.send(snap);
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                *call_deadline.lock().unwrap() =
+                    Some(Instant::now() + Duration::from_millis(500));
+                ctx.with(|qctx| {
+                    if let Ok(cb) = qctx.globals().get::<_, Function>("__marklet_panel_dispose") {
+                        let _ = cb.call::<_, ()>(());
+                    }
+                });
+                *call_deadline.lock().unwrap() = None;
+                aborted_flag.store(true, Ordering::SeqCst);
+                break;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
 

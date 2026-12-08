@@ -435,6 +435,19 @@ export function resolveDiagnosticInfo(
   };
 }
 
+function diagnosticQuickFixKey(fix: DiagnosticQuickFix): string {
+  switch (fix.kind) {
+    case "reconnect_mcp":
+      return `${fix.kind}:${fix.serverName}`;
+    case "set_terminal":
+      return `${fix.kind}:${fix.targetStepId}`;
+    case "remove_disallowed_fields":
+      return `${fix.kind}:${fix.targetStepId ?? "*"}`;
+    default:
+      return fix.kind;
+  }
+}
+
 function mergeFieldDiagnosticMap(
   items: ResolvedDiagnosticInfo[],
 ): Record<string, FieldDiagnosticSummary> {
@@ -461,14 +474,7 @@ function mergeFieldDiagnosticMap(
 
     const seenFixes = fixDedupe.get(item.fieldKey)!;
     for (const fix of item.quickFixes) {
-      const key =
-        fix.kind === "reconnect_mcp"
-          ? `${fix.kind}:${fix.serverName}`
-          : fix.kind === "set_terminal"
-            ? `${fix.kind}:${fix.targetStepId}`
-            : fix.kind === "remove_disallowed_fields"
-              ? `${fix.kind}:${fix.targetStepId ?? "*"}`
-              : fix.kind;
+      const key = diagnosticQuickFixKey(fix);
       if (!seenFixes.has(key)) {
         seenFixes.add(key);
         entry.quickFixes.push(fix);
@@ -508,6 +514,47 @@ export function collectNodeFieldDiagnostics(
     }
   }
   return mergeFieldDiagnosticMap(matched);
+}
+
+/** Merges all field diagnostics for a step (errors first, unique messages & fixes) into one top-level summary. */
+export function mergeAllFieldDiagnostics(
+  fieldMap: Record<string, FieldDiagnosticSummary> | undefined,
+): FieldDiagnosticSummary | undefined {
+  if (!fieldMap) return undefined;
+  const entries = Object.values(fieldMap);
+  if (entries.length === 0) return undefined;
+
+  const ordered = [
+    ...entries.filter((e) => e.severity === "error"),
+    ...entries.filter((e) => e.severity !== "error"),
+  ];
+
+  const messages: string[] = [];
+  const quickFixes: DiagnosticQuickFix[] = [];
+  const seenMessages = new Set<string>();
+  const seenFixes = new Set<string>();
+  let severity: "error" | "warning" = "warning";
+
+  for (const entry of ordered) {
+    if (entry.severity === "error") {
+      severity = "error";
+    }
+    for (const msg of entry.messages) {
+      if (!seenMessages.has(msg)) {
+        seenMessages.add(msg);
+        messages.push(msg);
+      }
+    }
+    for (const fix of entry.quickFixes) {
+      const key = diagnosticQuickFixKey(fix);
+      if (!seenFixes.has(key)) {
+        seenFixes.add(key);
+        quickFixes.push(fix);
+      }
+    }
+  }
+
+  return messages.length > 0 ? { severity, messages, quickFixes } : undefined;
 }
 
 export function hasFieldErrors(

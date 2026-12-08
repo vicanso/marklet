@@ -1,6 +1,7 @@
 //! Native Rust bridge between Marklet's Tokio workflow daemon and the NSH TSX workbench.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -24,7 +25,12 @@ static UI_VISIBLE: AtomicBool = AtomicBool::new(true);
 fn tokio_rt() -> &'static tokio::runtime::Runtime {
     marklet_core::ensure_tls_provider();
     TOKIO_RT.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(4);
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .max_blocking_threads(16)
             .enable_all()
             .thread_name("marklet-tokio")
             .build()
@@ -405,6 +411,75 @@ fn should_forward_sse_json(trimmed: &str) -> bool {
     true
 }
 
+const DELTA_COALESCE_MS: u64 = 20;
+
+#[derive(Debug, Clone)]
+struct PendingDelta {
+    trace_id: String,
+    session_id: String,
+    step_id: String,
+    delta: String,
+}
+
+#[derive(Default)]
+struct DeltaCoalescer {
+    order: Vec<(String, String)>,
+    entries: HashMap<(String, String), PendingDelta>,
+}
+
+impl DeltaCoalescer {
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    fn push(&mut self, trace_id: String, session_id: String, step_id: String, delta: String) {
+        let key = (trace_id.clone(), step_id.clone());
+        if let Some(existing) = self.entries.get_mut(&key) {
+            if !session_id.is_empty() {
+                existing.session_id = session_id;
+            }
+            existing.delta.push_str(&delta);
+        } else {
+            self.order.push(key.clone());
+            self.entries.insert(
+                key,
+                PendingDelta {
+                    trace_id,
+                    session_id,
+                    step_id,
+                    delta,
+                },
+            );
+        }
+    }
+
+    fn drain_events(&mut self) -> Vec<RunEvent> {
+        let mut out = Vec::with_capacity(self.order.len());
+        for key in self.order.drain(..) {
+            if let Some(entry) = self.entries.remove(&key) {
+                out.push(RunEvent::StepStreamDelta {
+                    trace_id: entry.trace_id,
+                    session_id: entry.session_id,
+                    step_id: entry.step_id,
+                    delta: entry.delta,
+                });
+            }
+        }
+        out
+    }
+
+    fn flush(&mut self, msg_tx: &tokio::sync::mpsc::UnboundedSender<String>) -> bool {
+        for evt in self.drain_events() {
+            if let Ok(json_str) = serde_json::to_string(&evt) {
+                if msg_tx.send(json_str).is_err() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 async fn run_event_forwarder(
     msg_tx: tokio::sync::mpsc::UnboundedSender<String>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
@@ -424,6 +499,11 @@ async fn run_event_forwarder(
             }
         };
 
+        let mut coalescer = DeltaCoalescer::default();
+        let flush_sleep = tokio::time::sleep(Duration::from_millis(DELTA_COALESCE_MS));
+        tokio::pin!(flush_sleep);
+        let mut flush_armed = false;
+
         match handle {
             NativeEngineHandle::InProcess { state, .. } => {
                 let mut rx = state.events_tx.subscribe();
@@ -431,6 +511,13 @@ async fn run_event_forwarder(
                     tokio::select! {
                         _ = stop_rx.changed() => {
                             if *stop_rx.borrow() {
+                                let _ = coalescer.flush(&msg_tx);
+                                return;
+                            }
+                        }
+                        _ = &mut flush_sleep, if flush_armed => {
+                            flush_armed = false;
+                            if !coalescer.flush(&msg_tx) {
                                 return;
                             }
                         }
@@ -440,14 +527,41 @@ async fn run_event_forwarder(
                                     if !should_forward_event(&evt) {
                                         continue;
                                     }
+                                    if let RunEvent::StepStreamDelta { trace_id, session_id, step_id, delta } = evt {
+                                        coalescer.push(trace_id, session_id, step_id, delta);
+                                        if !flush_armed {
+                                            flush_sleep.as_mut().reset(
+                                                tokio::time::Instant::now() + Duration::from_millis(DELTA_COALESCE_MS),
+                                            );
+                                            flush_armed = true;
+                                        }
+                                        continue;
+                                    }
+                                    if !coalescer.is_empty() {
+                                        flush_armed = false;
+                                        if !coalescer.flush(&msg_tx) {
+                                            return;
+                                        }
+                                    }
                                     if let Ok(json_str) = serde_json::to_string(&evt) {
                                         if msg_tx.send(json_str).is_err() {
                                             return;
                                         }
                                     }
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    if !coalescer.is_empty() {
+                                        flush_armed = false;
+                                        if !coalescer.flush(&msg_tx) {
+                                            return;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    let _ = coalescer.flush(&msg_tx);
+                                    return;
+                                }
                             }
                         }
                     }
@@ -470,11 +584,21 @@ async fn run_event_forwarder(
                     tokio::select! {
                         _ = stop_rx.changed() => {
                             if *stop_rx.borrow() {
+                                let _ = coalescer.flush(&msg_tx);
+                                return;
+                            }
+                        }
+                        _ = &mut flush_sleep, if flush_armed => {
+                            flush_armed = false;
+                            if !coalescer.flush(&msg_tx) {
                                 return;
                             }
                         }
                         chunk_opt = stream.next() => {
                             let Some(Ok(bytes)) = chunk_opt else {
+                                if !coalescer.is_empty() {
+                                    let _ = coalescer.flush(&msg_tx);
+                                }
                                 break;
                             };
                             buf.push_str(&String::from_utf8_lossy(&bytes));
@@ -483,10 +607,34 @@ async fn run_event_forwarder(
                                 buf.drain(..=nl_idx);
                                 if let Some(data) = line.strip_prefix("data:") {
                                     let trimmed = data.trim();
-                                    if !trimmed.is_empty()
-                                        && should_forward_sse_json(trimmed)
-                                        && msg_tx.send(trimmed.to_string()).is_err()
-                                    {
+                                    if trimmed.is_empty() || !should_forward_sse_json(trimmed) {
+                                        continue;
+                                    }
+                                    if trimmed.contains("\"step_stream_delta\"") {
+                                        if let Ok(RunEvent::StepStreamDelta {
+                                            trace_id,
+                                            session_id,
+                                            step_id,
+                                            delta,
+                                        }) = serde_json::from_str::<RunEvent>(trimmed)
+                                        {
+                                            coalescer.push(trace_id, session_id, step_id, delta);
+                                            if !flush_armed {
+                                                flush_sleep.as_mut().reset(
+                                                    tokio::time::Instant::now() + Duration::from_millis(DELTA_COALESCE_MS),
+                                                );
+                                                flush_armed = true;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    if !coalescer.is_empty() {
+                                        flush_armed = false;
+                                        if !coalescer.flush(&msg_tx) {
+                                            return;
+                                        }
+                                    }
+                                    if msg_tx.send(trimmed.to_string()).is_err() {
                                         return;
                                     }
                                 }
@@ -526,5 +674,72 @@ async fn pick_directory_inner() -> Result<Option<String>, String> {
     #[cfg(not(target_os = "macos"))]
     {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_coalescer_merges_per_trace_and_step_in_order() {
+        let mut coalescer = DeltaCoalescer::default();
+        coalescer.push("t1".into(), "s1".into(), "step_a".into(), "Hello".into());
+        coalescer.push("t2".into(), "s2".into(), "step_a".into(), "Other".into());
+        coalescer.push("t1".into(), "s1".into(), "step_a".into(), ", world!".into());
+        coalescer.push("t1".into(), "s1".into(), "step_b".into(), "Part2".into());
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(coalescer.flush(&tx));
+        assert!(coalescer.is_empty());
+
+        let mut received = Vec::new();
+        while let Ok(raw) = rx.try_recv() {
+            let evt: RunEvent = serde_json::from_str(&raw).expect("valid RunEvent JSON");
+            received.push(evt);
+        }
+        assert_eq!(received.len(), 3);
+        match &received[0] {
+            RunEvent::StepStreamDelta {
+                trace_id,
+                session_id,
+                step_id,
+                delta,
+            } => {
+                assert_eq!(trace_id, "t1");
+                assert_eq!(session_id, "s1");
+                assert_eq!(step_id, "step_a");
+                assert_eq!(delta, "Hello, world!");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &received[1] {
+            RunEvent::StepStreamDelta {
+                trace_id,
+                session_id,
+                step_id,
+                delta,
+            } => {
+                assert_eq!(trace_id, "t2");
+                assert_eq!(session_id, "s2");
+                assert_eq!(step_id, "step_a");
+                assert_eq!(delta, "Other");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &received[2] {
+            RunEvent::StepStreamDelta {
+                trace_id,
+                session_id,
+                step_id,
+                delta,
+            } => {
+                assert_eq!(trace_id, "t1");
+                assert_eq!(session_id, "s1");
+                assert_eq!(step_id, "step_b");
+                assert_eq!(delta, "Part2");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

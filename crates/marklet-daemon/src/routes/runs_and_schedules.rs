@@ -65,6 +65,8 @@ where
 #[derive(Deserialize)]
 pub(super) struct SessionsQuery {
     workspace_id: Option<String>,
+    #[serde(default, alias = "workflow_name")]
+    workflow: Option<String>,
     status: Option<String>,
     source: Option<String>,
     origin: Option<String>,
@@ -75,15 +77,64 @@ pub(super) struct SessionsQuery {
     #[serde(default, deserialize_with = "deserialize_query_bool")]
     hide_empty: bool,
     q: Option<String>,
+    offset: Option<usize>,
     limit: Option<usize>,
+}
+
+async fn resolve_query_matched_workflows(
+    state: &DaemonState,
+    workspace_id: Option<&str>,
+    q: Option<&str>,
+) -> Vec<(String, String)> {
+    let Some(q_lower) = q.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let ws_filter = workspace_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let paths: Vec<(String, std::path::PathBuf)> = {
+        let runtimes = state.runtimes.read().await;
+        runtimes
+            .iter()
+            .filter(|(ws_id, _)| ws_filter.is_none_or(|w| w == ws_id.as_str()))
+            .map(|(ws_id, rt)| {
+                (
+                    ws_id.clone(),
+                    std::path::Path::new(&rt.workspace.path).join("workflows"),
+                )
+            })
+            .collect()
+    };
+
+    let mut matched = Vec::new();
+    for (ws_id, wf_dir) in paths {
+        let cached = state.get_cached_workspace_workflows(&wf_dir).await;
+        for (parsed, wf_name) in cached.workflows.iter().zip(cached.resolved_names.iter()) {
+            let title_match = parsed
+                .title
+                .as_deref()
+                .is_some_and(|t| t.to_lowercase().contains(&q_lower));
+            let desc_match = parsed
+                .description
+                .as_deref()
+                .is_some_and(|d| d.to_lowercase().contains(&q_lower));
+            if title_match || desc_match {
+                matched.push((ws_id.clone(), wf_name.clone()));
+            }
+        }
+    }
+    matched
 }
 
 pub(super) async fn list_sessions(
     State(state): State<Arc<DaemonState>>,
     Query(q): Query<SessionsQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let matched_wfs =
+        resolve_query_matched_workflows(&state, q.workspace_id.as_deref(), q.q.as_deref()).await;
     let filter = RunListFilter {
         workspace_id: q.workspace_id.as_deref(),
+        workflow_name: q.workflow.as_deref(),
         status: q.status.as_deref(),
         source: q.source.as_deref(),
         origin: q.origin.as_deref(),
@@ -91,21 +142,19 @@ pub(super) async fn list_sessions(
         top_level: q.top_level,
         hide_empty: q.hide_empty,
         query: q.q.as_deref(),
+        query_matched_workflows: &matched_wfs,
+        offset: q.offset.unwrap_or(0),
         limit: q.limit.unwrap_or(100),
     };
-    let sessions = state
+    let (runs, has_more, sessions) = state
         .store
-        .list_session_summaries_with_filter(&filter)
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let runs = state
-        .store
-        .list_runs_with_filter(&filter)
+        .list_runs_and_sessions_page_with_filter(&filter)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({
         "sessions": sessions,
-        "runs": runs
+        "runs": runs,
+        "has_more": has_more
     })))
 }
 

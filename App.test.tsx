@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import type { MenuItem } from "nsh/desktop";
+import { MarkletNative } from "marklet-native";
 import {
   extractCitationIds,
   resolveRunOutputCitations,
@@ -61,6 +62,7 @@ import {
   resolveWorkflowDiagnostics,
   validateStepId,
 } from "./src/components/workflow-builder/helpers";
+import { mergeAllFieldDiagnostics } from "./src/components/workflow-builder/inspector/inlineDiagnostics";
 import { getLangPref, setLangPref } from "./src/lib/i18n";
 import { stepTypeLabel } from "./src/lib/workflowI18n";
 import {
@@ -76,7 +78,18 @@ import {
 } from "./src/lib/statusFormat";
 import { formatLocalClock } from "./src/lib/time";
 import { buildWorkflowTemplate, createDefaultStep } from "./src/lib/workflowTemplates";
-import { buildTrayDescriptor, type TrayMenuCallbacks } from "./src/lib/trayMenu";
+import {
+  planApprovalNotification,
+  planFailureNotification,
+  planHumanInputNotification,
+  shouldNotifyFailedRun,
+} from "./src/lib/systemNotifications";
+import {
+  buildTrayDescriptor,
+  TRAY_CRASHED_SERVICE_TTL_MS,
+  TRAY_RECENT_RUN_MAX_AGE_MS,
+  type TrayMenuCallbacks,
+} from "./src/lib/trayMenu";
 import { resolveTsCompletions } from "./src/ui/tsCompletions";
 import {
   convertToMultiStep,
@@ -96,8 +109,11 @@ import {
   handleIncomingEvent,
   hideMainWindowToTray,
   isWindowVisible,
+  reconcileTrayRunsWithHealth,
   resetTrayRunTracking,
   revealMainWindow,
+  trackTrayRunFinished,
+  trackTrayRunStarted,
 } from "./src/store/appStore";
 import { storeSignals } from "./src/store/state";
 import type {
@@ -1997,6 +2013,42 @@ test("resolves workflow diagnostics to step id and index via lines, messages, an
   ]);
 });
 
+test("mergeAllFieldDiagnostics merges step errors before warnings and deduplicates messages and quick fixes", () => {
+  expect(mergeAllFieldDiagnostics(undefined)).toBeUndefined();
+  expect(mergeAllFieldDiagnostics({})).toBeUndefined();
+
+  const merged = mergeAllFieldDiagnostics({
+    prompt: {
+      severity: "warning",
+      messages: ["Prompt warning"],
+      quickFixes: [{ kind: "open_model_settings", label: "Open models" }],
+    },
+    tools: {
+      severity: "error",
+      messages: ["Tool error", "Prompt warning"],
+      quickFixes: [
+        { kind: "reconnect_mcp", serverName: "charts", label: "Reconnect charts" },
+        { kind: "open_model_settings", label: "Open models" },
+      ],
+    },
+    general: {
+      severity: "error",
+      messages: ["Tool error"],
+      quickFixes: [
+        { kind: "reconnect_mcp", serverName: "charts", label: "Reconnect charts" },
+      ],
+    },
+  });
+
+  expect(merged).toBeDefined();
+  expect(merged!.severity).toBe("error");
+  expect(merged!.messages).toEqual(["Tool error", "Prompt warning"]);
+  expect(merged!.quickFixes.map((f) => f.kind)).toEqual([
+    "reconnect_mcp",
+    "open_model_settings",
+  ]);
+});
+
 test(
   "displays step identifier on diagnostics banner, badges failing step, and click-locates step inspector",
   async () => {
@@ -2036,6 +2088,8 @@ test(
     await app.waitFor("id:wf-problems-badge", { timeout: 10_000 });
     expect(app.shows("id:wf-diagnostics-banner")).toBe(false);
     await app.waitFor("id:wf-step-err-badge-bad_eval", { timeout: 10_000 });
+    await app.waitFor("id:wf-step-diag-preview-bad_eval", { timeout: 10_000 });
+    expect(app.texts().some((t) => t.includes("unregistered_model_xyz"))).toBe(true);
 
     // Open "N problems" popover: shows `#2 bad_eval` diagnostic without offering "View in source"
     await app.press("id:wf-problems-badge");
@@ -2053,6 +2107,7 @@ test(
     await app.press("id:wf-problem-item-bad_eval");
     await app.waitFor("id:wf-step-inspector", { timeout: 10_000 });
     expect(app.value("id:wf-step-id-input")).toBe("bad_eval");
+    await app.waitFor("id:wf-diag-step-general", { timeout: 10_000 });
     await app.waitFor("id:wf-diag-step-model", { timeout: 10_000 });
     await app.waitFor("id:wf-diag-step-model-fix-open_model_settings", { timeout: 10_000 });
   },
@@ -2135,6 +2190,67 @@ test("formatIntComma, formatTokenUsageParts, and computeEffectiveRunMetrics form
   expect(liveMetrics.estimated).toBe(true);
 });
 
+test("computeEffectiveRunMetrics rolls up subworkflow child tokens without double-counting workflow_tool children", () => {
+  const mkDetail = (
+    parentTokens: number,
+    childSource: string,
+    childTotal: number,
+  ): RunDetail => ({
+    run: {
+      trace_id: "trc_parent",
+      session_id: "sess_parent",
+      workspace_id: "ws1",
+      workspace_name: "Starter",
+      workflow_name: "patrol_router",
+      source: "schedule",
+      status: "completed",
+      input_json: {},
+      total_tokens: {
+        prompt_tokens: parentTokens > 0 ? parentTokens : 0,
+        completion_tokens: 0,
+        total_tokens: parentTokens,
+      },
+      latency_ms: 14741,
+      started_at: new Date().toISOString(),
+    },
+    steps: [],
+    approvals: [],
+    sibling_runs: [],
+    child_runs: [
+      {
+        trace_id: "trc_child",
+        session_id: "sess_parent",
+        workspace_id: "ws1",
+        workspace_name: "Starter",
+        workflow_name: "child_worker",
+        source: childSource,
+        parent_trace_id: "trc_parent",
+        status: "completed",
+        input_json: {},
+        total_tokens: {
+          prompt_tokens: 400,
+          completion_tokens: childTotal - 400,
+          total_tokens: childTotal,
+        },
+        latency_ms: 14669,
+        started_at: new Date().toISOString(),
+      },
+    ],
+  });
+
+  const subwfMetrics = computeEffectiveRunMetrics(
+    mkDetail(0, "subworkflow:patrol_router", 640),
+  );
+  expect(subwfMetrics.totalTokens).toBe(640);
+  expect(subwfMetrics.promptTokens).toBe(400);
+  expect(subwfMetrics.completionTokens).toBe(240);
+
+  const wfToolMetrics = computeEffectiveRunMetrics(
+    mkDetail(900, "workflow_tool:helper", 640),
+  );
+  expect(wfToolMetrics.totalTokens).toBe(900);
+});
+
 test(
   "displays input/output token breakdown in Run Detail & StepTimeline and rich telemetry on Runs list rows",
   async () => {
@@ -2211,7 +2327,14 @@ test(
     await app1.press("id:sessions-hide-empty-switch");
     await app1.press("id:sessions-origin-schedule");
     await app1.waitUntil(
-      () => app1.texts().some((t) => t === "No runs yet" || t === "暂无运行记录"),
+      () =>
+        app1.texts().some(
+          (t) =>
+            t === "No runs yet" ||
+            t === "暂无运行记录" ||
+            t === "No matching runs" ||
+            t === "未找到匹配的运行记录",
+        ),
       { timeout: 10_000 },
     );
 
@@ -2240,7 +2363,14 @@ test(
     await app2.press("id:nav-sessions");
     await app2.waitFor("id:sessions-new-run-btn", { timeout: 10_000 });
     await app2.waitUntil(
-      () => app2.texts().some((t) => t === "No runs yet" || t === "暂无运行记录"),
+      () =>
+        app2.texts().some(
+          (t) =>
+            t === "No runs yet" ||
+            t === "暂无运行记录" ||
+            t === "No matching runs" ||
+            t === "未找到匹配的运行记录",
+        ),
       { timeout: 10_000 },
     );
 
@@ -2447,14 +2577,12 @@ test(
     ).toBe(true);
 
     await app.press("id:nav-tools");
-    await app.waitFor("id:tools-tab-connections", { timeout: 10_000 });
+    await app.waitFor("id:tools-filter-all", { timeout: 10_000 });
     expect(app.shows("id:tools-tab-tools")).toBe(true);
+    expect(app.shows("id:tools-tab-connections")).toBe(true);
     expect(app.shows("id:tools-tab-services")).toBe(true);
     expect(app.shows("id:tools-tab-mcp")).toBe(false);
     expect(app.shows("id:tools-tab-network")).toBe(false);
-
-    await app.press("id:tools-tab-tools");
-    await app.waitFor("id:tools-filter-all", { timeout: 10_000 });
     expect(app.shows("id:tools-filter-builtin")).toBe(true);
     expect(app.shows("id:tools-filter-custom")).toBe(true);
     expect(app.shows("id:tools-filter-connection")).toBe(true);
@@ -5694,6 +5822,7 @@ test("System Tray menu descriptor covers engine health, Needs attention, Quick R
             inputs: [],
           },
         ],
+        nowMs: Date.parse("2026-12-05T07:45:00Z"),
       },
       activeRun.cb,
     );
@@ -5781,6 +5910,640 @@ test("System Tray menu descriptor covers engine health, Needs attention, Quick R
     expect(broken.title).toEqual([{ text: " Abnormal" }]);
     labelItems(broken.menu)[1].onSelect?.();
     expect(brokenRun.calls).toEqual(["engine"]);
+  } finally {
+    setLangPref(prevLang);
+  }
+});
+
+test("buildTrayDescriptor enforces timeliness for crashed services and pending attention items", () => {
+  const prevLang = getLangPref();
+  setLangPref("en");
+
+  try {
+    const nowMs = Date.parse("2026-12-07T02:21:00Z");
+    const healthyDaemon = {
+      status: "ok",
+      version: "0.1.0",
+      pid: 101,
+      uptime_secs: 1800,
+      workspaces_count: 1,
+      active_runs: 0,
+      pending_approvals: 0,
+      mcp_connected: 0,
+      mcp_total: 0,
+    };
+    const noop = () => {};
+    const cb: TrayMenuCallbacks = {
+      onShowWindow: noop,
+      onOpenOverview: noop,
+      onOpenRunsList: noop,
+      onOpenRunDetail: noop,
+      onOpenEngineSettings: noop,
+      onOpenBackgroundServices: noop,
+      onNewRun: noop,
+      onLaunchPreset: noop,
+      onQuit: noop,
+    };
+    type ActionMenuItem = Extract<MenuItem, { label?: string }>;
+    const labelItems = (items: MenuItem[]): ActionMenuItem[] =>
+      items.filter(
+        (m): m is ActionMenuItem =>
+          m !== null &&
+          m !== undefined &&
+          typeof m === "object" &&
+          !("type" in m && m.type === "separator"),
+      );
+
+    // 1. Fresh crashed service (5 minutes ago) still surfaces Abnormal and schedules TTL expiry
+    const freshStoppedIso = new Date(nowMs - 5 * 60 * 1000).toISOString();
+    const freshCrashed = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: healthyDaemon,
+        bootError: null,
+        runningCount: 0,
+        serviceStatuses: [
+          {
+            workspace_id: "ws_1",
+            workspace_name: "Starter",
+            id: "failing_worker",
+            name: "failing_worker",
+            enabled: false,
+            state: "crashed",
+            started_at: new Date(nowMs - 6 * 60 * 1000).toISOString(),
+            stopped_at: freshStoppedIso,
+            exit_code: 1,
+            restart_count: 0,
+            last_error: "exited with status 1",
+            restart_policy: "never",
+            has_stop_command: false,
+            recent_logs: [],
+          },
+        ],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [],
+        workflows: [],
+        nowMs,
+      },
+      cb,
+    );
+    expect(freshCrashed.title).toEqual([{ text: " Abnormal" }]);
+    expect(labelItems(freshCrashed.menu)[1].label).toBe("Background Services: 1 crashed — Manage…");
+    expect(freshCrashed.nextExpiryAtMs).toBe(Date.parse(freshStoppedIso) + TRAY_CRASHED_SERVICE_TTL_MS);
+
+    // 2. Expired crashed service (26 minutes ago) no longer surfaces Abnormal in tray
+    const expiredStoppedIso = new Date(nowMs - 26 * 60 * 1000).toISOString();
+    const expiredCrashed = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: healthyDaemon,
+        bootError: null,
+        runningCount: 0,
+        serviceStatuses: [
+          {
+            workspace_id: "ws_1",
+            workspace_name: "Starter",
+            id: "failing_worker",
+            name: "failing_worker",
+            enabled: false,
+            state: "crashed",
+            started_at: new Date(nowMs - 26 * 60 * 1000).toISOString(),
+            stopped_at: expiredStoppedIso,
+            exit_code: 1,
+            restart_count: 0,
+            last_error: "exited with status 1",
+            restart_policy: "never",
+            has_stop_command: false,
+            recent_logs: [],
+          },
+        ],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [],
+        workflows: [],
+        nowMs,
+      },
+      cb,
+    );
+    expect(expiredCrashed.title).toBeUndefined();
+    expect(labelItems(expiredCrashed.menu)[1].label).toBe("Engine Healthy · Starter");
+    expect(expiredCrashed.nextExpiryAtMs).toBeNull();
+
+    // 3. Crashed service with stopped_at=null falls back to started_at (26 minutes ago -> expired)
+    const fallbackExpired = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: healthyDaemon,
+        bootError: null,
+        runningCount: 0,
+        serviceStatuses: [
+          {
+            workspace_id: "ws_1",
+            workspace_name: "Starter",
+            id: "failing_worker",
+            name: "failing_worker",
+            enabled: false,
+            state: "crashed",
+            started_at: expiredStoppedIso,
+            stopped_at: null,
+            exit_code: 1,
+            restart_count: 0,
+            restart_policy: "never",
+            has_stop_command: false,
+            recent_logs: [],
+          },
+        ],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [],
+        workflows: [],
+        nowMs,
+      },
+      cb,
+    );
+    expect(fallbackExpired.title).toBeUndefined();
+    expect(fallbackExpired.nextExpiryAtMs).toBeNull();
+
+    // 4. Expired crashed service does not shadow active running workflows
+    const expiredPlusRunning = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: { ...healthyDaemon, active_runs: 1 },
+        bootError: null,
+        runningCount: 1,
+        serviceStatuses: [
+          {
+            workspace_id: "ws_1",
+            workspace_name: "Starter",
+            id: "failing_worker",
+            name: "failing_worker",
+            enabled: false,
+            state: "crashed",
+            stopped_at: expiredStoppedIso,
+            restart_count: 0,
+            restart_policy: "never",
+            has_stop_command: false,
+            recent_logs: [],
+          },
+        ],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [],
+        workflows: [],
+        nowMs,
+      },
+      cb,
+    );
+    expect(expiredPlusRunning.title).toEqual([{ text: " 1 running" }]);
+
+    // 5. Expired approvals/human inputs are filtered out; nextExpiryAtMs tracks earliest unexpired item
+    const freshApprovalExp = nowMs + 90_000;
+    const freshCrashStopped = nowMs - 2 * 60 * 1000;
+    const mixedPending = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: healthyDaemon,
+        bootError: null,
+        runningCount: 0,
+        serviceStatuses: [
+          {
+            workspace_id: "ws_1",
+            workspace_name: "Starter",
+            id: "svc_fresh",
+            name: "svc_fresh",
+            enabled: true,
+            state: "crashed",
+            stopped_at: new Date(freshCrashStopped).toISOString(),
+            restart_count: 1,
+            restart_policy: "on_failure",
+            has_stop_command: false,
+            recent_logs: [],
+          },
+        ],
+        pendingApprovals: [
+          {
+            approval_id: "apr_old",
+            trace_id: "trc_old",
+            session_id: "sess_old",
+            workspace_id: "ws_1",
+            workflow_name: "wf_a",
+            step_id: "s1",
+            tool_name: "old_tool",
+            arguments: {},
+            status: "pending",
+            created_at: new Date(nowMs - 3_600_000).toISOString(),
+            expires_at: new Date(nowMs).toISOString(),
+          },
+          {
+            approval_id: "apr_live",
+            trace_id: "trc_live",
+            session_id: "sess_live",
+            workspace_id: "ws_1",
+            workflow_name: "wf_a",
+            step_id: "s2",
+            tool_name: "live_tool",
+            arguments: {},
+            status: "pending",
+            created_at: new Date(nowMs - 60_000).toISOString(),
+            expires_at: new Date(freshApprovalExp).toISOString(),
+          },
+        ],
+        pendingHumanInputs: [
+          {
+            request_id: "hi_old",
+            trace_id: "trc_hi_old",
+            session_id: "sess_hi_old",
+            workspace_id: "ws_1",
+            workflow_name: "wf_b",
+            step_id: "ask_old",
+            form_schema: {},
+            created_at: new Date(nowMs - 1_200_000).toISOString(),
+            expires_at: new Date(nowMs - 10_000).toISOString(),
+          },
+        ],
+        pinnedPresets: [],
+        sessions: [],
+        workflows: [],
+        nowMs,
+      },
+      cb,
+    );
+    const mixedRows = labelItems(mixedPending.menu);
+    expect(mixedRows.some((m) => m.label === "Needs Attention (1)" && m.disabled)).toBe(true);
+    expect(mixedRows.some((m) => m.label?.includes("live_tool"))).toBe(true);
+    expect(mixedRows.some((m) => m.label?.includes("old_tool"))).toBe(false);
+    expect(mixedRows.some((m) => m.label?.includes("ask_old"))).toBe(false);
+    expect(mixedPending.nextExpiryAtMs).toBe(freshApprovalExp);
+  } finally {
+    setLangPref(prevLang);
+  }
+});
+
+test("buildTrayDescriptor formats relative timestamps on Recent Runs and filters runs older than 3 days", () => {
+  const prevLang = getLangPref();
+  const nowMs = Date.parse("2026-12-07T05:31:00Z");
+  const noop = () => {};
+  const cb: TrayMenuCallbacks = {
+    onShowWindow: noop,
+    onOpenOverview: noop,
+    onOpenRunsList: noop,
+    onOpenRunDetail: noop,
+    onOpenEngineSettings: noop,
+    onOpenBackgroundServices: noop,
+    onNewRun: noop,
+    onLaunchPreset: noop,
+    onQuit: noop,
+  };
+  const healthyDaemon = {
+    status: "ok",
+    version: "0.1.0",
+    pid: 101,
+    uptime_secs: 1800,
+    workspaces_count: 1,
+    active_runs: 0,
+    pending_approvals: 0,
+    mcp_connected: 0,
+    mcp_total: 0,
+  };
+  const mkSession = (id: string, workflow: string, ageMs: number, latencyMs = 1200) => {
+    const ts = new Date(nowMs - ageMs).toISOString();
+    return {
+      session_id: `sess_${id}`,
+      latest_trace_id: `trc_${id}`,
+      workspace_id: "ws_1",
+      workspace_name: "Starter",
+      workflow_name: workflow,
+      source: "schedule",
+      status: "completed" as const,
+      run_count: 1,
+      pending_approvals: 0,
+      input_preview: "",
+      output_preview: "",
+      total_tokens: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      latency_ms: latencyMs,
+      started_at: ts,
+      updated_at: ts,
+    };
+  };
+  type ActionMenuItem = Extract<MenuItem, { label?: string }>;
+  const labelItems = (
+    items: readonly (false | MenuItem | null | undefined)[],
+  ): ActionMenuItem[] =>
+    items.filter(
+      (m): m is ActionMenuItem =>
+        m !== null &&
+        m !== undefined &&
+        typeof m === "object" &&
+        !("type" in m && m.type === "separator"),
+    );
+
+  try {
+    const sessions = [
+      mkSession("now", "wf_patrol", 20 * 1000, 15),
+      mkSession("hour", "wf_patrol", 65 * 60 * 1000, 14_700),
+      mkSession("day", "wf_err", 25 * 60 * 60 * 1000, 5200),
+      mkSession("edge_in", "wf_patrol", TRAY_RECENT_RUN_MAX_AGE_MS - 3_600_000, 500),
+      mkSession("exact_3d", "wf_err", TRAY_RECENT_RUN_MAX_AGE_MS, 500),
+      mkSession("old", "wf_err", TRAY_RECENT_RUN_MAX_AGE_MS + 60_000, 500),
+    ];
+
+    setLangPref("zh");
+    const zhTray = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: healthyDaemon,
+        bootError: null,
+        runningCount: 0,
+        serviceStatuses: [],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions,
+        workflows: [],
+        nowMs,
+      },
+      cb,
+    );
+    const zhRecent = labelItems(
+      labelItems(zhTray.menu).find((m) => m.label === "最近运行")?.submenu ?? [],
+    );
+    expect(zhRecent.map((m) => m.label)).toEqual([
+      "wf_patrol — 已完成 · 15ms · 刚刚",
+      "wf_patrol — 已完成 · 14.7s · 1 小时前",
+      "wf_err — 已完成 · 5.2s · 1 天前",
+      "wf_patrol — 已完成 · 500ms · 2 天前",
+      "查看全部运行记录…",
+    ]);
+    expect(zhTray.nextExpiryAtMs).toBe(nowMs + 40 * 1000);
+
+    setLangPref("en");
+    const enTray = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: healthyDaemon,
+        bootError: null,
+        runningCount: 0,
+        serviceStatuses: [],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions,
+        workflows: [],
+        nowMs,
+      },
+      cb,
+    );
+    const enRecent = labelItems(
+      labelItems(enTray.menu).find((m) => m.label === "Recent Runs")?.submenu ?? [],
+    );
+    expect(enRecent.map((m) => m.label)).toEqual([
+      "wf_patrol — Completed · 15ms · just now",
+      "wf_patrol — Completed · 14.7s · 1h ago",
+      "wf_err — Completed · 5.2s · 1d ago",
+      "wf_patrol — Completed · 500ms · 2d ago",
+      "View All Runs…",
+    ]);
+
+    // When all sessions exceed 3 days, Recent Runs shows the empty disabled item
+    const allExpiredTray = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: healthyDaemon,
+        bootError: null,
+        runningCount: 0,
+        serviceStatuses: [],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [
+          mkSession("exact_3d", "wf_err", TRAY_RECENT_RUN_MAX_AGE_MS),
+          mkSession("old", "wf_err", TRAY_RECENT_RUN_MAX_AGE_MS + 60_000),
+        ],
+        workflows: [],
+        nowMs,
+      },
+      cb,
+    );
+    expect(
+      labelItems(allExpiredTray.menu).some(
+        (m) => m.label === "Recent Runs (None yet)" && m.disabled === true,
+      ),
+    ).toBe(true);
+    expect(allExpiredTray.nextExpiryAtMs).toBeNull();
+  } finally {
+    setLangPref(prevLang);
+  }
+});
+
+test("buildTrayDescriptor names running workflow(s) and opens run detail directly from status row", () => {
+  const prevLang = getLangPref();
+  const nowMs = Date.parse("2026-12-07T05:50:00Z");
+  const calls: string[] = [];
+  const noop = () => {};
+  const cb: TrayMenuCallbacks = {
+    onShowWindow: noop,
+    onOpenOverview: noop,
+    onOpenRunsList: () => calls.push("runs_list"),
+    onOpenRunDetail: (traceId) => calls.push(`run:${traceId}`),
+    onOpenEngineSettings: noop,
+    onOpenBackgroundServices: noop,
+    onNewRun: noop,
+    onLaunchPreset: noop,
+    onQuit: noop,
+  };
+  const healthyDaemon = {
+    status: "ok",
+    version: "0.1.0",
+    pid: 101,
+    uptime_secs: 1800,
+    workspaces_count: 1,
+    active_runs: 1,
+    pending_approvals: 0,
+    mcp_connected: 0,
+    mcp_total: 0,
+  };
+  const workflows = [
+    {
+      name: "net_support",
+      title: "客服-智能答疑",
+      file_name: "net_support.md",
+      step_count: 3,
+      error_count: 0,
+      warning_count: 0,
+      inputs: [],
+    },
+    {
+      name: "ops_monitor",
+      title: "监控-接口异常巡检",
+      file_name: "ops_monitor.md",
+      step_count: 4,
+      error_count: 0,
+      warning_count: 0,
+      inputs: [],
+    },
+  ];
+  type ActionMenuItem = Extract<MenuItem, { label?: string }>;
+  const labelItems = (
+    items: readonly (false | MenuItem | null | undefined)[],
+  ): ActionMenuItem[] =>
+    items.filter(
+      (m): m is ActionMenuItem =>
+        m !== null &&
+        m !== undefined &&
+        typeof m === "object" &&
+        !("type" in m && m.type === "separator"),
+    );
+
+  try {
+    // 1. Single running workflow resolved from liveRunRecords even when sessions is empty
+    const singleLive = {
+      trc_live_1: {
+        trace_id: "trc_live_1",
+        workflow_name: "net_support",
+        started_at: new Date(nowMs - 15_000).toISOString(),
+        status: "running" as const,
+      },
+    };
+    setLangPref("zh");
+    const singleZh = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: healthyDaemon,
+        bootError: null,
+        runningCount: 1,
+        maturedRunningTraceIds: ["trc_live_1"],
+        liveRunRecords: singleLive,
+        serviceStatuses: [],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [],
+        workflows,
+        nowMs,
+      },
+      cb,
+    );
+    const singleZhStatus = labelItems(singleZh.menu)[1];
+    expect(singleZhStatus.label).toBe("正在运行：客服-智能答疑 — 查看…");
+    singleZhStatus.onSelect?.();
+
+    setLangPref("en");
+    const singleEn = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: healthyDaemon,
+        bootError: null,
+        runningCount: 1,
+        maturedRunningTraceIds: ["trc_live_1"],
+        liveRunRecords: singleLive,
+        serviceStatuses: [],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [],
+        workflows,
+        nowMs,
+      },
+      cb,
+    );
+    expect(labelItems(singleEn.menu)[1].label).toBe("Running: 客服-智能答疑 — View…");
+    expect(calls).toEqual(["run:trc_live_1"]);
+
+    // 2. Multiple running workflows expose submenu with direct detail jump + View All Runs
+    const multiLive = {
+      ...singleLive,
+      trc_live_2: {
+        trace_id: "trc_live_2",
+        workflow_name: "ops_monitor",
+        started_at: new Date(nowMs - 2 * 60 * 1000).toISOString(),
+        status: "running" as const,
+      },
+    };
+    setLangPref("zh");
+    const multiZh = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: { ...healthyDaemon, active_runs: 2 },
+        bootError: null,
+        runningCount: 2,
+        maturedRunningTraceIds: ["trc_live_1", "trc_live_2"],
+        liveRunRecords: multiLive,
+        serviceStatuses: [],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [],
+        workflows,
+        nowMs,
+      },
+      cb,
+    );
+    const multiZhStatus = labelItems(multiZh.menu)[1];
+    expect(multiZhStatus.label).toBe("正在运行 (2)：客服-智能答疑 等");
+    const multiZhSub = labelItems(multiZhStatus.submenu ?? []);
+    expect(multiZhSub.map((m) => m.label)).toEqual([
+      "客服-智能答疑 · 刚刚",
+      "监控-接口异常巡检 · 2 分钟前",
+      "查看全部运行记录…",
+    ]);
+    multiZhSub[1].onSelect?.();
+    multiZhSub[2].onSelect?.();
+
+    setLangPref("en");
+    const multiEn = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: { ...healthyDaemon, active_runs: 2 },
+        bootError: null,
+        runningCount: 2,
+        maturedRunningTraceIds: ["trc_live_1", "trc_live_2"],
+        liveRunRecords: multiLive,
+        serviceStatuses: [],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [],
+        workflows,
+        nowMs,
+      },
+      cb,
+    );
+    const multiEnStatus = labelItems(multiEn.menu)[1];
+    expect(multiEnStatus.label).toBe("Running (2): 客服-智能答疑 +1");
+    expect(labelItems(multiEnStatus.submenu ?? []).map((m) => m.label)).toEqual([
+      "客服-智能答疑 · just now",
+      "监控-接口异常巡检 · 2m ago",
+      "View All Runs…",
+    ]);
+
+    // 3. Fallback without run metadata keeps generic label -> runs list
+    const fallbackTray = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: healthyDaemon,
+        bootError: null,
+        runningCount: 1,
+        maturedRunningTraceIds: ["trc_unknown"],
+        serviceStatuses: [],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [],
+        workflows,
+        nowMs,
+      },
+      cb,
+    );
+    const fallbackStatus = labelItems(fallbackTray.menu)[1];
+    expect(fallbackStatus.label).toBe("Engine Healthy · 1 running — View Runs…");
+    fallbackStatus.onSelect?.();
+
+    expect(calls).toEqual(["run:trc_live_1", "run:trc_live_2", "runs_list", "runs_list"]);
   } finally {
     setLangPref(prevLang);
   }
@@ -6425,6 +7188,59 @@ test("delays tray running state by 1s and suppresses sub-1s runs across visible/
   }
 });
 
+test("prevents stale tray running state from out-of-order finish events and zero active_runs health reconciliation", () => {
+  try {
+    resetTrayRunTracking();
+
+    // 1. Finish arrives before stale start/refreshSessions: late trackTrayRunStarted must NOT resurrect trace
+    trackTrayRunFinished("trc_oo_1");
+    trackTrayRunStarted(
+      {
+        trace_id: "trc_oo_1",
+        parent_trace_id: null,
+        source: "schedule",
+        origin: { kind: "schedule" },
+      },
+      0,
+    );
+    expect(getTrayRunningCount()).toBe(0);
+    expect(getTrayMaturedTraceIds()).toEqual([]);
+
+    // 2. Missed run_finished is self-healed when health reports active_runs=0 after run started
+    trackTrayRunStarted(
+      {
+        trace_id: "trc_zombie",
+        parent_trace_id: null,
+        source: "schedule",
+        origin: { kind: "schedule" },
+      },
+      0,
+    );
+    expect(getTrayRunningCount()).toBe(1);
+    reconcileTrayRunsWithHealth(0, Date.now() + 1);
+    expect(getTrayRunningCount()).toBe(0);
+    expect(getTrayMaturedTraceIds()).toEqual([]);
+
+    // 3. Health snapshot fetched BEFORE a brand new run started must not prematurely clear it
+    const beforeStartMs = Date.now() - 10;
+    trackTrayRunStarted(
+      {
+        trace_id: "trc_brand_new",
+        parent_trace_id: null,
+        source: "schedule",
+        origin: { kind: "schedule" },
+      },
+      0,
+    );
+    expect(getTrayRunningCount()).toBe(1);
+    reconcileTrayRunsWithHealth(0, beforeStartMs);
+    expect(getTrayRunningCount()).toBe(1);
+    expect(getTrayMaturedTraceIds()).toEqual(["trc_brand_new"]);
+  } finally {
+    resetTrayRunTracking();
+  }
+});
+
 test("serializes and hydrates schedule.network while keeping unrestricted schedules compact", () => {
   const plainModel = scheduleApiToModel({ every: "5m", enabled: true });
   expect(plainModel.network).toBeUndefined();
@@ -6537,6 +7353,843 @@ test(
     await app.waitFor("id:delete-network-office", { timeout: 10_000 });
   },
   60_000,
+);
+
+test(
+  "jumps to per-workflow run history from Directory & Editor and clears filters cleanly",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+
+    const createEndWorkflow = async (name: string, title: string, markerText: string) => {
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+      await app.press("id:new-workflow-btn");
+      await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+      await app.type("id:wf-chooser-title-input", name);
+      await app.press("id:wf-chooser-create-btn");
+      await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
+      await app.waitFor("id:wf-view-source", { timeout: 10_000 });
+      await app.press("id:wf-view-source");
+      await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+      await app.clear("id:wf-markdown-editor");
+      await app.type(
+        "id:wf-markdown-editor",
+        [
+          "---",
+          `name: ${name}`,
+          `title: ${title}`,
+          'steps: [{"id":"done","type":"end"}]',
+          "---",
+          "",
+          "## done",
+          markerText,
+        ].join("\n"),
+      );
+      await app.press("id:save-workflow-btn");
+      await app.waitUntil(
+        () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+        { timeout: 10_000 },
+      );
+    };
+
+    await createEndWorkflow("hist_alpha", "历史测试甲", "MARKERALPHARUN");
+    await createEndWorkflow("hist_beta", "历史测试乙", "MARKERBETARUN");
+
+    for (const wfName of ["hist_alpha", "hist_beta"]) {
+      await app.press("id:nav-workflows");
+      await app.waitFor(`id:wf-quick-run-${wfName}`, { timeout: 10_000 });
+      await app.press(`id:wf-quick-run-${wfName}`);
+      await app.waitFor("id:run-final-output-section", { timeout: 15_000 });
+      await app.waitUntil(
+        () => app.texts().some((t) => t === "Completed" || t === "已完成"),
+        { timeout: 15_000 },
+      );
+    }
+
+    // 1. Directory row quick action jumps to Runs filtered to hist_alpha only
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:wf-runs-hist_alpha", { timeout: 10_000 });
+    await app.press("id:wf-runs-hist_alpha");
+    await app.waitFor("id:sessions-workflow-select", { timeout: 10_000 });
+    await app.waitUntil(
+      () =>
+        app.texts().some((t) => t.includes("MARKERALPHARUN")) &&
+        !app.texts().some((t) => t.includes("MARKERBETARUN")),
+      { timeout: 10_000 },
+    );
+
+    // 2. Editor PageBar button jumps to Runs filtered to hist_beta only
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:workflow-item-hist_beta", { timeout: 10_000 });
+    await app.press("id:workflow-item-hist_beta");
+    await app.waitFor("id:wf-editor-runs-btn", { timeout: 10_000 });
+    await app.press("id:wf-editor-runs-btn");
+    await app.waitFor("id:sessions-workflow-select", { timeout: 10_000 });
+    await app.waitUntil(
+      () =>
+        app.texts().some((t) => t.includes("MARKERBETARUN")) &&
+        !app.texts().some((t) => t.includes("MARKERALPHARUN")),
+      { timeout: 10_000 },
+    );
+
+    // 3. Filtering to Failed shows empty clear-filters CTA; clearing restores both runs
+    await app.press("id:sessions-filter-failed");
+    await app.waitFor("id:sessions-clear-filters-btn", { timeout: 10_000 });
+    await app.press("id:sessions-clear-filters-btn");
+    await app.waitUntil(
+      () =>
+        app.texts().some((t) => t.includes("MARKERALPHARUN")) &&
+        app.texts().some((t) => t.includes("MARKERBETARUN")),
+      { timeout: 10_000 },
+    );
+  },
+  90_000,
+);
+
+test(
+  "renames starter workspace from Settings -> Workspaces and updates sidebar label",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    await app.waitFor("id:nav-settings", { timeout: 15_000 });
+    await app.press("id:nav-settings");
+    await app.waitFor("id:settings-tab-workspaces", { timeout: 10_000 });
+    await app.press("id:settings-tab-workspaces");
+
+    await app.waitFor("id:ws-rename-btn-starter", { timeout: 10_000 });
+    await app.press("id:ws-rename-btn-starter");
+
+    await app.waitFor("id:ws-rename-input", { timeout: 10_000 });
+    await app.clear("id:ws-rename-input");
+    await app.type("id:ws-rename-input", "Ops Control");
+    await app.press("id:ws-rename-confirm-btn");
+
+    await app.waitUntil(
+      () =>
+        !app.shows("id:ws-rename-input") &&
+        app.texts().filter((t) => t === "Ops Control").length >= 2,
+      { timeout: 10_000 },
+    );
+  },
+  60_000,
+);
+
+test(
+  "shows Runs loading state without flashing empty message when switching origin filters",
+  async () => {
+    const manualRun: RunRecord = {
+      trace_id: "trc_loading_manual_1",
+      session_id: "sess_loading_manual_1",
+      workspace_id: "starter",
+      workspace_name: "Starter",
+      workflow_name: "ops_manual_wf",
+      source: "studio",
+      origin: { kind: "manual" },
+      status: "completed",
+      input_json: { question: "RUNMANUALMARKER" },
+      final_output: "RUNMANUALMARKER done",
+      total_tokens: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      latency_ms: 40,
+      started_at: "2026-12-08T08:00:00Z",
+      finished_at: "2026-12-08T08:00:01Z",
+    };
+    const scheduleRun: RunRecord = {
+      trace_id: "trc_loading_sched_1",
+      session_id: "sess_loading_sched_1",
+      workspace_id: "starter",
+      workspace_name: "Starter",
+      workflow_name: "ops_sched_wf",
+      source: "schedule",
+      origin: { kind: "schedule", trigger_id: "every:10m" },
+      status: "completed",
+      input_json: {},
+      final_output: "RUNSCHEDMARKER done",
+      total_tokens: { prompt_tokens: 12, completion_tokens: 6, total_tokens: 18 },
+      latency_ms: 50,
+      started_at: "2026-12-08T07:59:00Z",
+      finished_at: "2026-12-08T07:59:01Z",
+    };
+    const toSession = (r: RunRecord) => ({
+      session_id: r.session_id,
+      latest_trace_id: r.trace_id,
+      workspace_id: r.workspace_id,
+      workspace_name: r.workspace_name,
+      workflow_name: r.workflow_name,
+      source: r.source,
+      origin: r.origin,
+      status: r.status,
+      run_count: 1,
+      pending_approvals: 0,
+      input_preview: typeof r.input_json === "object" ? JSON.stringify(r.input_json) : "",
+      output_preview: r.final_output ?? "",
+      total_tokens: r.total_tokens,
+      latency_ms: r.latency_ms,
+      started_at: r.started_at,
+      updated_at: r.finished_at ?? r.started_at,
+    });
+
+    interface PendingSessionsCall {
+      path: string;
+      resolve: (payload: string) => void;
+    }
+    let gateSessionsCalls = false;
+    const seenSessionPaths: string[] = [];
+    const pendingByOrigin = new Map<string, PendingSessionsCall>();
+    const onCallNotify = new Map<string, () => void>();
+    const waitForSessionsCall = (originToken: string) => {
+      if (pendingByOrigin.has(originToken)) return Promise.resolve();
+      return new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          onCallNotify.delete(originToken);
+          reject(
+            new Error(
+              `Timed out waiting for /api/v1/sessions origin=${originToken}; seen=${JSON.stringify(seenSessionPaths)}`,
+            ),
+          );
+        }, 5_000);
+        onCallNotify.set(originToken, () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    };
+    const resolveSessionsCall = (originToken: string, runs: RunRecord[]) => {
+      const pending = pendingByOrigin.get(originToken);
+      if (!pending) {
+        throw new Error(`Expected pending /api/v1/sessions call for origin=${originToken}`);
+      }
+      pendingByOrigin.delete(originToken);
+      pending.resolve(
+        JSON.stringify({
+          sessions: runs.map(toSession),
+          runs,
+          has_more: false,
+        }),
+      );
+    };
+
+    try {
+      const app = await open("./App.tsx", {
+        platform: "macos",
+        width: 1320,
+        height: 840,
+        modules: {
+          "marklet-native": {
+            "MarkletNative.request": async (
+              method: string,
+              path: string,
+              body?: string | null,
+            ) => {
+              if (method === "GET" && path.startsWith("/api/v1/sessions")) {
+                seenSessionPaths.push(path);
+                if (!gateSessionsCalls) {
+                  return JSON.stringify({
+                    sessions: [manualRun, scheduleRun].map(toSession),
+                    runs: [manualRun, scheduleRun],
+                    has_more: false,
+                  });
+                }
+                const match = /[?&]origin=([^&]+)/.exec(path);
+                const originToken = match ? decodeURIComponent(match[1]) : "all";
+                return await new Promise<string>((resolve) => {
+                  pendingByOrigin.set(originToken, { path, resolve });
+                  const notify = onCallNotify.get(originToken);
+                  if (notify) {
+                    onCallNotify.delete(originToken);
+                    notify();
+                  }
+                });
+              }
+              return await MarkletNative.request(method, path, body ?? null);
+            },
+          },
+        },
+      });
+
+      await app.waitFor("id:nav-sessions", { timeout: 15_000 });
+      await app.press("id:nav-sessions");
+      await app.waitFor("id:sessions-origin-all", { timeout: 10_000 });
+      await app.waitUntil(
+        () =>
+          app.texts().some((t) => t.includes("RUNMANUALMARKER")) &&
+          app.texts().some((t) => t.includes("RUNSCHEDMARKER")),
+        { timeout: 10_000 },
+      );
+
+      const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      const pollUntil = async (fn: () => boolean, label: string, timeoutMs = 5_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!fn()) {
+          if (Date.now() > deadline) {
+            throw new Error(
+              `pollUntil(${label}) timed out; screen=${JSON.stringify(app.texts())}`,
+            );
+          }
+          await wait(15);
+        }
+      };
+
+      // 1. Switch to `debug` (not present in cached `runs`): must show loading state, never empty flash.
+      gateSessionsCalls = true;
+      const debugStarted = waitForSessionsCall("debug");
+      const debugPress = app.press("id:sessions-origin-debug");
+      await debugStarted;
+
+      await pollUntil(
+        () => app.shows("id:sessions-loading-empty"),
+        "sessions-loading-empty for debug",
+      );
+      expect(app.shows("id:sessions-clear-filters-btn")).toBe(false);
+      expect(
+        app.texts().some((t) => t === "No matching runs" || t === "未找到匹配的运行记录"),
+      ).toBe(false);
+      expect(
+        app.texts().some((t) => t === "Loading runs…" || t === "正在加载运行记录…"),
+      ).toBe(true);
+
+      resolveSessionsCall("debug", []);
+      await debugPress;
+      await app.waitFor("id:sessions-clear-filters-btn", { timeout: 5_000 });
+      expect(app.shows("id:sessions-loading-empty")).toBe(false);
+
+      // 2. Restore `all` cached rows, then switch to `manual` (already has cached row):
+      //    must keep row visible and show inline loading indicator without empty overlay.
+      const allStarted = waitForSessionsCall("all");
+      const allPress = app.press("id:sessions-origin-all");
+      await allStarted;
+      resolveSessionsCall("all", [manualRun, scheduleRun]);
+      await allPress;
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("RUNMANUALMARKER")),
+        { timeout: 5_000 },
+      );
+
+      const manualStarted = waitForSessionsCall("manual");
+      const manualPress = app.press("id:sessions-origin-manual");
+      await manualStarted;
+      await pollUntil(
+        () => app.shows("id:sessions-loading-indicator"),
+        "sessions-loading-indicator for manual",
+      );
+      expect(app.shows("id:sessions-loading-empty")).toBe(false);
+      expect(app.texts().some((t) => t.includes("RUNMANUALMARKER"))).toBe(true);
+
+      resolveSessionsCall("manual", [manualRun]);
+      await manualPress;
+      await app.waitFor("id:sessions-loading-indicator", { state: "gone", timeout: 5_000 });
+      expect(app.texts().some((t) => t.includes("RUNMANUALMARKER"))).toBe(true);
+
+      // 3. Out-of-order response guard (`sessionsFetchSeq`): stale `schedule` resolving after
+      //    `webhook` must not overwrite `webhook` empty result.
+      const schedStarted = waitForSessionsCall("schedule");
+      const schedPress = app.press("id:sessions-origin-schedule");
+      await schedStarted;
+      const webhookStarted = waitForSessionsCall("webhook");
+      const webhookPress = app.press("id:sessions-origin-webhook");
+      await webhookStarted;
+
+      await pollUntil(
+        () => app.shows("id:sessions-loading-empty"),
+        "sessions-loading-empty for webhook",
+      );
+      resolveSessionsCall("webhook", []);
+      await webhookPress;
+      await app.waitFor("id:sessions-clear-filters-btn", { timeout: 5_000 });
+      expect(app.shows("id:sessions-loading-empty")).toBe(false);
+
+      // Resolve stale `schedule` response late -> UI stays on empty `webhook` result.
+      resolveSessionsCall("schedule", [scheduleRun]);
+      await schedPress;
+      await app.wait(100);
+      expect(app.shows("id:sessions-clear-filters-btn")).toBe(true);
+      expect(app.texts().some((t) => t.includes("RUNSCHEDMARKER"))).toBe(false);
+    } finally {
+      for (const pending of pendingByOrigin.values()) {
+        pending.resolve(JSON.stringify({ sessions: [], runs: [], has_more: false }));
+      }
+      pendingByOrigin.clear();
+    }
+  },
+  60_000,
+);
+
+test("plans OS notifications for failed runs, approvals, and human inputs while honoring silent/muted modes and exclusions", () => {
+  const prevLang = getLangPref();
+  setLangPref("en");
+
+  try {
+    const workflows = [{ name: "ops_patrol", title: "Ops Patrol" }];
+    const failedRun: RunRecord = {
+      trace_id: "trc_fail_1",
+      session_id: "sess_fail_1",
+      workspace_id: "ws1",
+      workspace_name: "WS 1",
+      workflow_name: "ops_patrol",
+      source: "schedule",
+      origin: { kind: "schedule" },
+      status: "failed",
+      input_json: {},
+      error: "Database **timeout** after 10s",
+      total_tokens: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      latency_ms: 120,
+      started_at: "2026-12-08T08:00:00Z",
+      finished_at: "2026-12-08T08:00:01Z",
+    };
+
+    // 1. Exclusions: non-failed, sub-workflow children, debug, and eval runs do not notify
+    expect(shouldNotifyFailedRun(failedRun)).toBe(true);
+    expect(shouldNotifyFailedRun({ ...failedRun, status: "completed" })).toBe(false);
+    expect(shouldNotifyFailedRun({ ...failedRun, parent_trace_id: "trc_parent" })).toBe(false);
+    expect(shouldNotifyFailedRun({ ...failedRun, origin: { kind: "debug" } })).toBe(false);
+    expect(shouldNotifyFailedRun({ ...failedRun, source: "eval", origin: { kind: "eval" } })).toBe(false);
+
+    // 2. Normal mode (`enabled`): resolves workflow title, cleans error markdown, requests attention
+    const normalFail = planFailureNotification(
+      failedRun,
+      { mode: "enabled", onFailure: true, onApproval: true },
+      workflows,
+    );
+    expect(normalFail).toEqual({
+      id: "trace:trc_fail_1",
+      title: "Marklet Run Failed",
+      body: "Ops Patrol · Database timeout after 10s",
+      silent: false,
+      requestAttention: true,
+    });
+
+    // 3. Silent mode: keeps banner, silences sound and Dock bounce
+    const silentFail = planFailureNotification(
+      failedRun,
+      { mode: "silent", onFailure: true, onApproval: true },
+      workflows,
+    );
+    expect(silentFail?.silent).toBe(true);
+    expect(silentFail?.requestAttention).toBe(false);
+
+    // 4. Muted mode or category disabled: returns null
+    expect(
+      planFailureNotification(
+        failedRun,
+        { mode: "muted", onFailure: true, onApproval: true },
+        workflows,
+      ),
+    ).toBeNull();
+    expect(
+      planFailureNotification(
+        failedRun,
+        { mode: "enabled", onFailure: false, onApproval: true },
+        workflows,
+      ),
+    ).toBeNull();
+
+    // 5. Tool approval & human input honor mode and `onApproval`
+    const apr = {
+      trace_id: "trc_apr_1",
+      workflow_name: "ops_patrol",
+      tool_name: "shell.exec",
+    };
+    expect(
+      planApprovalNotification(
+        apr,
+        { mode: "enabled", onFailure: true, onApproval: true },
+        workflows,
+      ),
+    ).toEqual({
+      id: "trace:trc_apr_1",
+      title: "Marklet Approval Required",
+      body: "Ops Patrol wants to run shell.exec",
+      silent: false,
+      requestAttention: true,
+    });
+    expect(
+      planApprovalNotification(
+        apr,
+        { mode: "silent", onFailure: true, onApproval: true },
+        workflows,
+      )?.silent,
+    ).toBe(true);
+    expect(
+      planApprovalNotification(
+        apr,
+        { mode: "enabled", onFailure: true, onApproval: false },
+        workflows,
+      ),
+    ).toBeNull();
+    expect(
+      planApprovalNotification(
+        apr,
+        { mode: "muted", onFailure: true, onApproval: true },
+        workflows,
+      ),
+    ).toBeNull();
+
+    const inp = {
+      trace_id: "trc_inp_1",
+      workflow_name: "ops_patrol",
+      step_id: "confirm_step",
+      prompt: "Please confirm target cluster",
+    };
+    expect(
+      planHumanInputNotification(
+        inp,
+        { mode: "silent", onFailure: true, onApproval: true },
+        workflows,
+      ),
+    ).toEqual({
+      id: "trace:trc_inp_1",
+      title: "Marklet Input Required",
+      body: "Ops Patrol · Please confirm target cluster",
+      silent: true,
+      requestAttention: false,
+    });
+    expect(
+      planHumanInputNotification(
+        inp,
+        { mode: "muted", onFailure: true, onApproval: true },
+        workflows,
+      ),
+    ).toBeNull();
+    expect(
+      planHumanInputNotification(
+        inp,
+        { mode: "enabled", onFailure: true, onApproval: false },
+        workflows,
+      ),
+    ).toBeNull();
+  } finally {
+    setLangPref(prevLang);
+  }
+});
+
+test("buildTrayDescriptor toggles one-click notification mute when callback is provided", () => {
+  const prevLang = getLangPref();
+  setLangPref("en");
+  const modeCalls: string[] = [];
+
+  try {
+    const baseState = {
+      workspaceName: "Starter",
+      daemonHealth: {
+        status: "ok",
+        version: "0.1.0",
+        pid: 1,
+        uptime_secs: 10,
+        workspaces_count: 1,
+        active_runs: 0,
+        pending_approvals: 0,
+        mcp_connected: 0,
+        mcp_total: 0,
+      },
+      bootError: null,
+      runningCount: 0,
+      serviceStatuses: [],
+      pendingApprovals: [],
+      pendingHumanInputs: [],
+      pinnedPresets: [],
+      sessions: [],
+      workflows: [],
+    };
+    const noop = () => {};
+    const callbacks: TrayMenuCallbacks = {
+      onShowWindow: noop,
+      onOpenOverview: noop,
+      onOpenRunsList: noop,
+      onOpenRunDetail: noop,
+      onOpenEngineSettings: noop,
+      onOpenBackgroundServices: noop,
+      onNewRun: noop,
+      onLaunchPreset: noop,
+      onSetNotificationMode: (m) => modeCalls.push(m),
+      onQuit: noop,
+    };
+
+    const enabledTray = buildTrayDescriptor(
+      { ...baseState, notificationMode: "enabled" },
+      callbacks,
+    );
+    const muteItemEn = enabledTray.menu.find(
+      (m): m is Extract<MenuItem, { label?: string }> =>
+        typeof m === "object" &&
+        m !== null &&
+        "label" in m &&
+        m.label === "Mute System Notifications",
+    );
+    expect(muteItemEn).toBeDefined();
+    expect(muteItemEn?.checked).toBe(false);
+    muteItemEn?.onSelect?.();
+    expect(modeCalls).toEqual(["muted"]);
+
+    const mutedTray = buildTrayDescriptor(
+      { ...baseState, notificationMode: "muted" },
+      callbacks,
+    );
+    const muteItemMuted = mutedTray.menu.find(
+      (m): m is Extract<MenuItem, { label?: string }> =>
+        typeof m === "object" &&
+        m !== null &&
+        "label" in m &&
+        m.label === "Mute System Notifications",
+    );
+    expect(muteItemMuted?.checked).toBe(true);
+    muteItemMuted?.onSelect?.();
+    expect(modeCalls).toEqual(["muted", "enabled"]);
+  } finally {
+    setLangPref(prevLang);
+  }
+});
+
+test(
+  "configures system notification mode and category toggles in Settings -> General and persists across reopen",
+  async () => {
+    let app1: Awaited<ReturnType<typeof open>> | null = null;
+    let app2: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      app1 = await open("./App.tsx", {
+        platform: "macos",
+        width: 1320,
+        height: 840,
+      });
+
+      await app1.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app1.press("id:nav-settings");
+      await app1.waitFor("id:settings-tab-general", { timeout: 10_000 });
+      await app1.press("id:settings-tab-general");
+
+      await app1.waitFor("id:pref-notif-mode-silent", { timeout: 10_000 });
+      expect(app1.accessibility("id:pref-notif-mode-enabled")?.selected).toBe(true);
+      expect(app1.accessibility("id:pref-notif-failure-switch")?.checked).toBe("true");
+      expect(app1.accessibility("id:pref-notif-approval-switch")?.checked).toBe("true");
+
+      // Switch to silent mode & toggle failure notifications off
+      await app1.press("id:pref-notif-mode-silent");
+      await app1.waitUntil(
+        () => app1!.accessibility("id:pref-notif-mode-silent")?.selected === true,
+        { timeout: 5_000 },
+      );
+      await app1.press("id:pref-notif-failure-switch");
+      await app1.waitUntil(
+        () => app1!.accessibility("id:pref-notif-failure-switch")?.checked === "false",
+        { timeout: 5_000 },
+      );
+
+      await app1.wait(300);
+      app1.dispose();
+      app1 = null;
+
+      // Reopen app and confirm notification prefs persisted across restart
+      app2 = await open("./App.tsx", {
+        platform: "macos",
+        width: 1320,
+        height: 840,
+      });
+      await app2.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app2.press("id:nav-settings");
+      await app2.waitFor("id:settings-tab-general", { timeout: 10_000 });
+      await app2.press("id:settings-tab-general");
+
+      await app2.waitFor("id:pref-notif-mode-silent", { timeout: 10_000 });
+      await app2.waitUntil(
+        () =>
+          app2!.accessibility("id:pref-notif-mode-silent")?.selected === true &&
+          app2!.accessibility("id:pref-notif-failure-switch")?.checked === "false" &&
+          app2!.accessibility("id:pref-notif-approval-switch")?.checked === "true",
+        { timeout: 10_000 },
+      );
+
+      // Muting disables category switches without losing their saved toggle states
+      await app2.press("id:pref-notif-mode-muted");
+      await app2.waitUntil(
+        () =>
+          app2!.accessibility("id:pref-notif-mode-muted")?.selected === true &&
+          !app2!.enabled("id:pref-notif-failure-switch") &&
+          !app2!.enabled("id:pref-notif-approval-switch"),
+        { timeout: 5_000 },
+      );
+
+      // Reset preferences cleanly so later tests see defaults
+      await app2.press("id:settings-tab-customize");
+      await app2.waitFor("id:pref-reset-btn", { timeout: 10_000 });
+      await app2.press("id:pref-reset-btn");
+      await app2.wait(250);
+    } finally {
+      app1?.dispose();
+      app2?.dispose();
+    }
+  },
+  90_000,
+);
+
+test("buildTrayDescriptor lists detached panels with focus and dock-all callbacks", () => {
+  const prevLang = getLangPref();
+  setLangPref("en");
+  try {
+    const calls: string[] = [];
+    const desc = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: null,
+        runningCount: 0,
+        serviceStatuses: [],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        pinnedPresets: [],
+        sessions: [],
+        workflows: [],
+        detachedPanels: [
+          {
+            workspaceId: "starter",
+            panelName: "companion",
+            title: "Companion",
+            workspaceName: "Starter",
+          },
+        ],
+      },
+      {
+        onShowWindow: () => {},
+        onOpenOverview: () => {},
+        onOpenRunsList: () => {},
+        onOpenRunDetail: () => {},
+        onOpenEngineSettings: () => {},
+        onOpenBackgroundServices: () => {},
+        onNewRun: () => {},
+        onLaunchPreset: () => {},
+        onFocusDetachedPanel: (ws, name) => calls.push(`focus:${ws}:${name}`),
+        onDockAllDetachedPanels: () => calls.push("dock-all"),
+        onQuit: () => {},
+      },
+    );
+
+    type ActionMenuItem = Extract<MenuItem, { label?: string }>;
+    const topItems = desc.menu.filter(
+      (m): m is ActionMenuItem =>
+        m !== null &&
+        m !== undefined &&
+        typeof m === "object" &&
+        !("type" in m && m.type === "separator"),
+    );
+    const detachedParent = topItems.find((m) => m.label?.includes("Detached Panels"));
+    expect(detachedParent).toBeTruthy();
+    const subItems = (detachedParent?.submenu ?? []).filter(
+      (m): m is ActionMenuItem =>
+        m !== null &&
+        m !== undefined &&
+        typeof m === "object" &&
+        !("type" in m && m.type === "separator"),
+    );
+    const focusItem = subItems.find((m) => m.label === "Companion (Starter)");
+    const dockAllItem = subItems.find((m) => m.label?.includes("Dock All"));
+    expect(focusItem).toBeTruthy();
+    expect(dockAllItem).toBeTruthy();
+    focusItem?.onSelect?.();
+    dockAllItem?.onSelect?.();
+    expect(calls).toEqual(["focus:starter:companion", "dock-all"]);
+  } finally {
+    setLangPref(prevLang);
+  }
+});
+
+test(
+  "detaches Workspace Panel into standalone window, persists across reopen, and docks back",
+  async () => {
+    let app1: Awaited<ReturnType<typeof open>> | null = null;
+    let app2: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      app1 = await open("./App.tsx", {
+        platform: "macos",
+        width: 1320,
+        height: 840,
+      });
+
+      await app1.waitFor("id:toggle-workspace-panels-btn", { timeout: 15_000 });
+      if (!app1.shows("id:panel-detach-btn")) {
+        await app1.press("id:toggle-workspace-panels-btn");
+        await app1.waitUntil(
+          () =>
+            app1!.shows("id:panel-detach-btn") ||
+            app1!.shows("id:panel-create-starter-btn"),
+          { timeout: 10_000 },
+        );
+        if (app1.shows("id:panel-create-starter-btn")) {
+          await app1.press("id:panel-create-starter-btn");
+          await app1.waitFor("id:panel-detach-btn", { timeout: 12_000 });
+        }
+      }
+      if (app1.shows("id:panel-tab-companion")) {
+        await app1.press("id:panel-tab-companion");
+      }
+
+      // Detach starter `companion` panel into a standalone window
+      await app1.press("id:panel-detach-btn");
+      await app1.waitUntil(
+        () => app1!.windowIds().includes("panel:starter:companion"),
+        { timeout: 10_000 },
+      );
+      expect(app1.shows("id:panel-tab-companion")).toBe(false);
+
+      // Pin detached window (`alwaysOnTop`), wait for debounced prefs persist, and restart
+      await app1.waitFor("id:detached-panel-pin-companion", { timeout: 10_000 });
+      await app1.press("id:detached-panel-pin-companion");
+      await app1.wait(350);
+      app1.dispose();
+      app1 = null;
+
+      // Reopen app and confirm detached panel window auto-restores
+      app2 = await open("./App.tsx", {
+        platform: "macos",
+        width: 1320,
+        height: 840,
+      });
+      await app2.waitFor("id:toggle-workspace-panels-btn", { timeout: 15_000 });
+      await app2.waitUntil(
+        () => app2!.windowIds().includes("panel:starter:companion"),
+        { timeout: 15_000 },
+      );
+
+      // Dock back via toolbar dock button
+      await app2.waitFor("id:detached-panel-dock-companion", { timeout: 10_000 });
+      await app2.press("id:detached-panel-dock-companion");
+      await app2.waitUntil(
+        () => !app2!.windowIds().includes("panel:starter:companion"),
+        { timeout: 10_000 },
+      );
+      await app2.waitFor("id:panel-tab-companion", { timeout: 10_000 });
+
+      // Re-detach and test closing detached window silently docks it back
+      await app2.press("id:panel-detach-btn");
+      await app2.waitUntil(
+        () => app2!.windowIds().includes("panel:starter:companion"),
+        { timeout: 10_000 },
+      );
+      await app2.window("panel:starter:companion").pressClose();
+      await app2.waitUntil(
+        () => !app2!.windowIds().includes("panel:starter:companion"),
+        { timeout: 10_000 },
+      );
+      await app2.waitFor("id:panel-tab-companion", { timeout: 10_000 });
+
+      // Reset preferences cleanly
+      await app2.press("id:nav-settings");
+      await app2.waitFor("id:settings-tab-customize", { timeout: 10_000 });
+      await app2.press("id:settings-tab-customize");
+      await app2.waitFor("id:pref-reset-btn", { timeout: 10_000 });
+      await app2.press("id:pref-reset-btn");
+      await app2.wait(250);
+    } finally {
+      app1?.dispose();
+      app2?.dispose();
+    }
+  },
+  90_000,
 );
 
 

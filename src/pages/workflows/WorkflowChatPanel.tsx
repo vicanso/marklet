@@ -1,4 +1,4 @@
-import { effect, List, signal, Text, View } from "nsh";
+import { computed, effect, List, signal, Text, untracked, View } from "nsh";
 import { L } from "../../lib/i18n";
 import {
   deleteWorkflowConversation,
@@ -74,8 +74,9 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
     keyByWorkflow.update((prev) => ({ ...prev, [wf]: nextKey }));
   };
 
-  const actorPresets = () =>
-    collectChatActorPresets(getActorGroups(), props.detail?.parsed?.allowed_actors);
+  const actorPresets = computed(() =>
+    collectChatActorPresets(getActorGroups(), props.detail?.parsed?.allowed_actors),
+  );
 
   // Load persisted Conversation turns whenever workflow/key/revision updates.
   effect(() => {
@@ -113,12 +114,16 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
 
   // Lazily hydrate RunDetail per turn so `[S<n>]` citation Popover chips resolve source chunks.
   effect(() => {
-    if (props.prefetchedRunDetails) {
-      runDetailsById.update((prev) => ({ ...props.prefetchedRunDetails!, ...prev }));
+    const prefetched = props.prefetchedRunDetails;
+    if (prefetched) {
+      runDetailsById.update((prev) => {
+        if (Object.keys(prefetched).every((k) => k in prev)) return prev;
+        return { ...prefetched, ...prev };
+      });
     }
     if (props.prefetchedTurns !== undefined) return;
     const turns = fetchedTurns();
-    const cached = runDetailsById();
+    const cached = untracked(runDetailsById);
     const live = getWorkflowLiveDetail();
     if (live?.run?.trace_id && !cached[live.run.trace_id]) {
       runDetailsById.update((prev) => ({ ...prev, [live.run.trace_id]: live }));
@@ -139,7 +144,7 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
     }
   });
 
-  const turnRows = (): ChatTurnRow[] =>
+  const turnRows = computed<ChatTurnRow[]>(() =>
     mergeChatTurnRows({
       workflowName: canonicalWorkflow(),
       conversationKey: conversationKey().trim(),
@@ -149,7 +154,8 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
       liveDetail: getWorkflowLiveDetail(),
       detailsById: runDetailsById(),
       getStream: getStreamingText,
-    });
+    }),
+  );
 
   const handleSend = async () => {
     const wf = canonicalWorkflow();

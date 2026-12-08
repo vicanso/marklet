@@ -573,7 +573,7 @@ pub(super) fn evaluate_case_expectations(
                 } else {
                     match (
                         serde_json::from_str::<Value>(candidate),
-                        jsonschema::validator_for(schema),
+                        crate::config::schema_cache::cached_validator(schema),
                     ) {
                         (Err(e), _) => Some(format!("final output is not valid JSON: {e}")),
                         (_, Err(e)) => Some(format!("invalid output_schema: {e}")),

@@ -604,6 +604,7 @@ async fn ctx_conn_security_sources_and_kv_persistence_and_test_isolation() {
     let redactor = Arc::new(SecretRedactor::new());
     let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
     registry.attach_store(ws_rec.id.clone(), store.clone()).await;
+    registry.attach_marklet_home(ws.to_path_buf()).await;
     registry.reload(ws, &tools_file, &resolver, &redactor).await;
 
     // 1. Undeclared ctx.conn rejects

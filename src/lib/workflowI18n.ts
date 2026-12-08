@@ -29,6 +29,8 @@ export function stepTypeLabel(
 
 export function schedulePresetLabel(expr: string): string {
   switch (expr) {
+    case "every 5s":
+      return L("5s", "每 5 秒");
     case "every 10s":
       return L("10s", "每 10 秒");
     case "every 1m":

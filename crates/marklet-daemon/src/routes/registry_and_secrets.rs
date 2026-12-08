@@ -414,9 +414,14 @@ pub(super) async fn set_secret(
         .into_iter()
         .map(|w| w.id)
         .collect();
-    for wid in ws_ids {
-        let _ = state.reload_workspace(&wid).await;
-    }
+    futures::future::join_all(ws_ids.into_iter().map(|wid| {
+        let state = state.clone();
+        let key = key.clone();
+        async move {
+            let _ = state.reload_workspace_for_secret(&wid, &key).await;
+        }
+    }))
+    .await;
     Ok(Json(json!({ "key": key, "saved": true })))
 }
 

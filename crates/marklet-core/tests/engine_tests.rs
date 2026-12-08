@@ -3859,6 +3859,37 @@ fn ordered_multi_rule_schedule_validation_priority_preview_and_yaml_roundtrip() 
     let norm = parse_schedule(&reparsed.jobs[0].schedule).unwrap();
     assert_eq!(norm.rules.len(), 2);
     assert_eq!(norm.rules[0].window.as_deref(), Some("08:00-18:00"));
+
+    // 5. Minimum interval boundary: 5s allowed, 4s rejected
+    let ok_5s = parse_schedule(&WorkflowScheduleInput::Detailed(WorkflowScheduleSpec {
+        every: Some("every 5s".to_string()),
+        ..Default::default()
+    }))
+    .unwrap();
+    assert_eq!(ok_5s.rules[0].every.as_deref(), Some("every 5s"));
+
+    let ok_5s_rule = parse_schedule(&WorkflowScheduleInput::Detailed(WorkflowScheduleSpec {
+        rules: Some(vec![ScheduleRuleSpec {
+            days: vec![],
+            window: None,
+            every: Some("5s".to_string()),
+            cron: None,
+            input: None,
+        }]),
+        ..Default::default()
+    }))
+    .unwrap();
+    assert_eq!(ok_5s_rule.rules[0].every.as_deref(), Some("5s"));
+
+    let err_4s = parse_schedule(&WorkflowScheduleInput::Detailed(WorkflowScheduleSpec {
+        every: Some("4s".to_string()),
+        ..Default::default()
+    }))
+    .unwrap_err();
+    assert!(
+        err_4s.contains("minimum is 5s"),
+        "expected minimum is 5s error, got: {err_4s}"
+    );
 }
 
 #[tokio::test]

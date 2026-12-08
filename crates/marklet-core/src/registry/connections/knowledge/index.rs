@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::SystemTime;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,173 @@ use super::chunker::{chunk_text, parse_knowledge_file, tokenize_for_bm25};
 use super::discover::discover_knowledge_files;
 
 static INDEX_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+const KNOWLEDGE_INDEX_CACHE_CAP: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexFileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+impl IndexFileStamp {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            dev_ino: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            },
+        })
+    }
+}
+
+/// In-memory knowledge index paired with precomputed BM25 postings and embedding L2 norms.
+pub struct CachedKnowledgeIndex {
+    pub index: PersistedIndex,
+    pub doc_lens: Vec<f64>,
+    pub avg_dl: f64,
+    pub postings: HashMap<String, Vec<(usize, u32)>>,
+    pub embedding_norms: Vec<f64>,
+}
+
+impl CachedKnowledgeIndex {
+    pub fn from_persisted(mut index: PersistedIndex) -> Self {
+        let n = index.chunks.len();
+        let mut doc_lens = Vec::with_capacity(n);
+        let mut total_tokens = 0usize;
+        let mut postings: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
+        let mut embedding_norms = Vec::with_capacity(n);
+
+        for (chunk_idx, ch) in index.chunks.iter_mut().enumerate() {
+            let tokens = std::mem::take(&mut ch.tokens);
+            let dl = tokens.len();
+            doc_lens.push(dl as f64);
+            total_tokens += dl;
+
+            let mut term_counts: HashMap<String, u32> = HashMap::new();
+            for tok in tokens {
+                *term_counts.entry(tok).or_insert(0) += 1;
+            }
+            for (term, tf) in term_counts {
+                postings
+                    .entry(term)
+                    .or_default()
+                    .push((chunk_idx, tf));
+            }
+
+            let norm = ch
+                .embedding
+                .as_deref()
+                .map(|vec| {
+                    vec.iter()
+                        .map(|x| {
+                            let f = f64::from(*x);
+                            f * f
+                        })
+                        .sum::<f64>()
+                        .sqrt()
+                })
+                .unwrap_or(0.0);
+            embedding_norms.push(norm);
+        }
+        // Per-file manifest is not queried from the in-memory search cache, and tokens
+        // have already been folded into `doc_lens` and `postings`.
+        index.files.clear();
+        for list in postings.values_mut() {
+            list.shrink_to_fit();
+        }
+        postings.shrink_to_fit();
+
+        let avg_dl = if n == 0 {
+            1.0
+        } else {
+            (total_tokens as f64 / n as f64).max(1.0)
+        };
+
+        Self {
+            index,
+            doc_lens,
+            avg_dl,
+            postings,
+            embedding_norms,
+        }
+    }
+}
+
+struct KnowledgeCacheEntry {
+    stamp: IndexFileStamp,
+    cached: Arc<CachedKnowledgeIndex>,
+    last_access_seq: u64,
+}
+
+#[derive(Default)]
+struct KnowledgeCacheState {
+    seq: u64,
+    entries: HashMap<PathBuf, KnowledgeCacheEntry>,
+}
+
+impl KnowledgeCacheState {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn get_if_fresh(&mut self, index_dir: &Path, stamp: &IndexFileStamp) -> Option<Arc<CachedKnowledgeIndex>> {
+        let matches = self
+            .entries
+            .get(index_dir)
+            .is_some_and(|e| &e.stamp == stamp);
+        if !matches {
+            return None;
+        }
+        let seq = self.next_seq();
+        let entry = self.entries.get_mut(index_dir)?;
+        entry.last_access_seq = seq;
+        Some(Arc::clone(&entry.cached))
+    }
+
+    fn insert(&mut self, index_dir: &Path, stamp: IndexFileStamp, cached: Arc<CachedKnowledgeIndex>) {
+        if !self.entries.contains_key(index_dir) {
+            while self.entries.len() >= KNOWLEDGE_INDEX_CACHE_CAP {
+                if let Some(victim) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_access_seq)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&victim);
+                } else {
+                    break;
+                }
+            }
+        }
+        let seq = self.next_seq();
+        self.entries.insert(
+            index_dir.to_path_buf(),
+            KnowledgeCacheEntry {
+                stamp,
+                cached,
+                last_access_seq: seq,
+            },
+        );
+    }
+}
+
+fn knowledge_index_cache() -> &'static StdMutex<KnowledgeCacheState> {
+    static CACHE: OnceLock<StdMutex<KnowledgeCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(KnowledgeCacheState::default()))
+}
+
+fn cache_store_index(index_dir: &Path, stamp: IndexFileStamp, cached: Arc<CachedKnowledgeIndex>) {
+    if let Ok(mut guard) = knowledge_index_cache().lock() {
+        guard.insert(index_dir, stamp, cached);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IndexFailure {
@@ -139,6 +307,31 @@ pub fn load_persisted_index(index_dir: &Path) -> Result<Option<PersistedIndex>, 
     let parsed = serde_json::from_str::<PersistedIndex>(&raw)
         .map_err(|e| format!("invalid index JSON {}: {e}", path.display()))?;
     Ok(Some(parsed))
+}
+
+/// Loads the knowledge index using a file-stamp cache to skip JSON re-reads and precompute BM25 postings.
+pub fn load_cached_index(index_dir: &Path) -> Result<Option<Arc<CachedKnowledgeIndex>>, String> {
+    let path = index_file_path(index_dir);
+    let Some(stamp) = IndexFileStamp::from_path(&path) else {
+        if let Ok(mut guard) = knowledge_index_cache().lock() {
+            guard.entries.remove(index_dir);
+        }
+        return Ok(None);
+    };
+
+    if let Ok(mut guard) = knowledge_index_cache().lock()
+        && let Some(cached) = guard.get_if_fresh(index_dir, &stamp)
+    {
+        return Ok(Some(cached));
+    }
+
+    let Some(parsed) = load_persisted_index(index_dir)? else {
+        return Ok(None);
+    };
+    let latest_stamp = IndexFileStamp::from_path(&path).unwrap_or(stamp);
+    let arc = Arc::new(CachedKnowledgeIndex::from_persisted(parsed));
+    cache_store_index(index_dir, latest_stamp, Arc::clone(&arc));
+    Ok(Some(arc))
 }
 
 pub async fn reindex_connection(
@@ -363,12 +556,19 @@ pub async fn reindex_connection_locked(
         files: next_files,
         chunks: next_chunks,
     };
-    write_json_atomic(&index_file_path(idx_dir), &persisted)?;
+    let doc_count = persisted.files.len();
+    let chunk_count = persisted.chunks.len();
+    let idx_file = index_file_path(idx_dir);
+    write_json_atomic(&idx_file, &persisted)?;
+    if let Some(stamp) = IndexFileStamp::from_path(&idx_file) {
+        let cached = Arc::new(CachedKnowledgeIndex::from_persisted(persisted));
+        cache_store_index(idx_dir, stamp, cached);
+    }
 
     let status = IndexStatus {
         state: "idle".to_string(),
-        doc_count: persisted.files.len(),
-        chunk_count: persisted.chunks.len(),
+        doc_count,
+        chunk_count,
         last_indexed_at: Some(Utc::now().to_rfc3339()),
         failures,
     };
@@ -398,4 +598,77 @@ fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
         .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path)
         .map_err(|e| format!("failed to rename {} -> {}: {e}", tmp.display(), path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_persisted_drops_redundant_tokens_and_files() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "a.md".into(),
+            IndexedFileRecord {
+                doc_id: "d1".into(),
+                rel_path: "a.md".into(),
+                abs_path: "/tmp/a.md".into(),
+                sha256: "abc".into(),
+                title: "Doc A".into(),
+                source_url: None,
+                updated_at: "2026-01-01".into(),
+            },
+        );
+        let index = PersistedIndex {
+            version: 1,
+            embedding_model: None,
+            max_chars: 1000,
+            overlap_chars: 100,
+            files,
+            chunks: vec![IndexedChunk {
+                chunk_id: "c1".into(),
+                doc_id: "d1".into(),
+                path: "a.md".into(),
+                title: "Doc A".into(),
+                updated_at: "2026-01-01".into(),
+                text: "hello world".into(),
+                tokens: vec!["hello".into(), "world".into()],
+                embedding: Some(vec![3.0, 4.0]),
+            }],
+        };
+
+        let cached = CachedKnowledgeIndex::from_persisted(index);
+        assert!(cached.index.files.is_empty());
+        assert!(cached.index.chunks[0].tokens.is_empty());
+        assert_eq!(cached.doc_lens, vec![2.0]);
+        assert_eq!(cached.postings.get("hello").map(Vec::as_slice), Some(&[(0, 1)][..]));
+        assert!((cached.embedding_norms[0] - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cache_state_evicts_single_lru_entry() {
+        let mut state = KnowledgeCacheState::default();
+        let stamp = IndexFileStamp {
+            modified: None,
+            len: 10,
+            #[cfg(unix)]
+            dev_ino: (1, 1),
+        };
+        let empty = Arc::new(CachedKnowledgeIndex::from_persisted(PersistedIndex::default()));
+
+        for i in 0..KNOWLEDGE_INDEX_CACHE_CAP {
+            let p = PathBuf::from(format!("/tmp/idx_{i}"));
+            state.insert(&p, stamp.clone(), Arc::clone(&empty));
+        }
+        // Touch idx_0 so idx_1 becomes the least-recently-used entry.
+        assert!(state.get_if_fresh(&PathBuf::from("/tmp/idx_0"), &stamp).is_some());
+
+        let extra = PathBuf::from("/tmp/idx_extra");
+        state.insert(&extra, stamp.clone(), Arc::clone(&empty));
+
+        assert_eq!(state.entries.len(), KNOWLEDGE_INDEX_CACHE_CAP);
+        assert!(state.entries.contains_key(&PathBuf::from("/tmp/idx_0")));
+        assert!(!state.entries.contains_key(&PathBuf::from("/tmp/idx_1")));
+        assert!(state.entries.contains_key(&extra));
+    }
 }

@@ -10,8 +10,6 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::ensure_tls_provider;
-
 pub const GLOBAL_NETWORKS_REL_PATH: &str = "config/networks.yaml";
 pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 1_500;
 
@@ -709,27 +707,9 @@ async fn run_single_probe(
                 }
             }
 
-            ensure_tls_provider();
-            let client = match reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(timeout)
-                .timeout(timeout)
-                .build()
-            {
-                Ok(c) => c,
-                Err(err) => {
-                    return ProbeCheckDetail {
-                        target: target.to_string(),
-                        ok: false,
-                        status_code: None,
-                        latency_ms: elapsed_ms(started),
-                        detail: format!("failed to build HTTP client: {err}"),
-                    };
-                }
-            };
+            let client = crate::registry::ts_http::shared_no_proxy_http_client();
 
-            match client.get(target).send().await {
+            match client.get(target).timeout(timeout).send().await {
                 Ok(resp) => {
                     let code = resp.status().as_u16();
                     let ok = code < 500;

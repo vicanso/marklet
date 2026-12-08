@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -10,7 +10,8 @@ use marklet_core::engine::events::{RunEvent, RunOrigin};
 use marklet_core::panels::{
     discover_workspace_panels, load_single_panel_bundle, starter_panel_template,
     validate_panel_name, PanelDiagnostic, PanelHostCallbacks, PanelRuntimeDeps,
-    PanelSessionHandle, PanelStateSnapshot, PanelWorkbenchState, PanelWorkflowSummary,
+    PanelSessionHandle, PanelStateSnapshot, PanelViewportState, PanelWorkbenchState,
+    PanelWorkflowSummary,
 };
 use marklet_core::registry::ts_types::write_marklet_env_dts;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,28 @@ pub struct PanelSourceResponse {
     pub content: String,
     #[serde(default)]
     pub diagnostics: Vec<PanelDiagnostic>,
+}
+
+/// Workspace + panel identifier used to keep detached/standalone panel sessions alive across
+/// main-window workspace switches, tray hides, and partial disposes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PanelSessionKey {
+    pub workspace_id: String,
+    pub panel_name: String,
+}
+
+pub(crate) fn keep_panels_set(keys: &[PanelSessionKey]) -> HashSet<(String, String)> {
+    keys.iter()
+        .filter_map(|k| {
+            let ws = k.workspace_id.trim();
+            let panel = k.panel_name.trim();
+            if ws.is_empty() || panel.is_empty() {
+                None
+            } else {
+                Some((ws.to_string(), panel.to_string()))
+            }
+        })
+        .collect()
 }
 
 struct DaemonPanelHost(Weak<DaemonState>);
@@ -196,7 +219,7 @@ impl DaemonState {
                                     let guard = state.panel_sessions.read().await;
                                     guard
                                         .iter()
-                                        .filter(|((w, _), sess)| w == ws_id && !sess.latest_snapshot().paused)
+                                        .filter(|((w, _), sess)| w == ws_id && !sess.is_paused())
                                         .map(|(_, sess)| sess.clone())
                                         .collect()
                                 };
@@ -267,13 +290,18 @@ impl DaemonState {
             .collect())
     }
 
-    /// Disposes all live sessions belonging to workspaces other than `keep_workspace_id`.
-    async fn dispose_other_workspace_panels(&self, keep_workspace_id: &str) {
+    /// Disposes all live sessions belonging to workspaces other than `keep_workspace_id`,
+    /// preserving any explicitly protected detached/active sessions in `keep_panels`.
+    async fn dispose_other_workspace_panels(
+        &self,
+        keep_workspace_id: &str,
+        keep_panels: &HashSet<(String, String)>,
+    ) {
         let stale: Vec<PanelSessionHandle> = {
             let mut guard = self.panel_sessions.write().await;
             let keys: Vec<(String, String)> = guard
                 .keys()
-                .filter(|(w, _)| w != keep_workspace_id)
+                .filter(|k| k.0 != keep_workspace_id && !keep_panels.contains(*k))
                 .cloned()
                 .collect();
             keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
@@ -289,13 +317,18 @@ impl DaemonState {
         workspace_id: &str,
         name: &str,
         workbench: Option<PanelWorkbenchState>,
+        viewport: Option<PanelViewportState>,
         paused: bool,
+        keep_panels: &[PanelSessionKey],
     ) -> Result<PanelStateSnapshot, String> {
         validate_panel_name(name)?;
         let rt = self.ensure_runtime(workspace_id).await?;
         let key = (workspace_id.to_string(), name.to_string());
+        let mut keep_set = keep_panels_set(keep_panels);
+        keep_set.insert(key.clone());
 
-        self.dispose_other_workspace_panels(workspace_id).await;
+        self.dispose_other_workspace_panels(workspace_id, &keep_set)
+            .await;
         {
             let mut active_ws = self.active_panel_workspace.write().await;
             *active_ws = Some(workspace_id.to_string());
@@ -307,10 +340,21 @@ impl DaemonState {
 
         if let Some(existing) = self.panel_sessions.read().await.get(&key).cloned() {
             existing.set_paused(paused);
-            if let Some(wb) = workbench {
-                return existing.update_workbench(wb).await;
+            match (workbench, viewport) {
+                (Some(wb), Some(vp)) => {
+                    let _ = existing.update_workbench(wb).await;
+                    return existing.update_viewport(vp).await;
+                }
+                (Some(wb), None) => {
+                    return existing.update_workbench(wb).await;
+                }
+                (None, Some(vp)) => {
+                    return existing.update_viewport(vp).await;
+                }
+                (None, None) => {
+                    return existing.get_snapshot().await;
+                }
             }
-            return existing.get_snapshot().await;
         }
 
         let ws_dir = PathBuf::from(&rt.workspace.path);
@@ -364,7 +408,8 @@ impl DaemonState {
             callbacks: Arc::new(DaemonPanelHost(Arc::downgrade(self))),
         };
 
-        let handle = PanelSessionHandle::spawn(bundle, deps, initial_wb);
+        let initial_vp = viewport.unwrap_or_default();
+        let handle = PanelSessionHandle::spawn_with_viewport(bundle, deps, initial_wb, initial_vp);
         handle.set_paused(paused);
         let snap = handle.latest_snapshot();
         {
@@ -382,14 +427,35 @@ impl DaemonState {
         workspace_id: &str,
         name: &str,
         workbench: Option<PanelWorkbenchState>,
+        viewport: Option<PanelViewportState>,
         paused: bool,
+        keep_panels: &[PanelSessionKey],
     ) -> Result<PanelStateSnapshot, String> {
         let key = (workspace_id.to_string(), name.to_string());
         if let Some(prev) = self.panel_sessions.write().await.remove(&key) {
             prev.dispose();
         }
-        self.mount_workspace_panel(workspace_id, name, workbench, paused)
+        self.mount_workspace_panel(workspace_id, name, workbench, viewport, paused, keep_panels)
             .await
+    }
+
+    /// Updates live viewport width/height and detached window status for an already-mounted panel session.
+    pub async fn update_panel_viewport(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        viewport: PanelViewportState,
+    ) -> Result<PanelStateSnapshot, String> {
+        validate_panel_name(name)?;
+        let key = (workspace_id.to_string(), name.to_string());
+        let sess = self
+            .panel_sessions
+            .read()
+            .await
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| format!("panel `{name}` is not mounted"))?;
+        sess.update_viewport(viewport).await
     }
 
     /// Fetches the latest UI snapshot from an already-mounted Workspace Panel session.
@@ -440,9 +506,12 @@ impl DaemonState {
         workspace_id: &str,
         workbench: PanelWorkbenchState,
         paused: Option<bool>,
+        keep_panels: &[PanelSessionKey],
     ) -> Result<(), String> {
         let _ = self.ensure_runtime(workspace_id).await?;
-        self.dispose_other_workspace_panels(workspace_id).await;
+        let keep_set = keep_panels_set(keep_panels);
+        self.dispose_other_workspace_panels(workspace_id, &keep_set)
+            .await;
         {
             let mut active_ws = self.active_panel_workspace.write().await;
             *active_ws = Some(workspace_id.to_string());
@@ -451,16 +520,18 @@ impl DaemonState {
             let mut wb_map = self.active_panel_workbench.write().await;
             wb_map.insert(workspace_id.to_string(), workbench.clone());
         }
-        let sessions: Vec<PanelSessionHandle> = {
+        let sessions: Vec<(String, String, PanelSessionHandle)> = {
             let guard = self.panel_sessions.read().await;
             guard
                 .iter()
                 .filter(|((w, _), _)| w == workspace_id)
-                .map(|(_, s)| s.clone())
+                .map(|((w, n), s)| (w.clone(), n.clone(), s.clone()))
                 .collect()
         };
-        for sess in sessions {
-            if let Some(p) = paused {
+        for (ws_key, panel_key, sess) in sessions {
+            if keep_set.contains(&(ws_key, panel_key)) {
+                sess.set_paused(false);
+            } else if let Some(p) = paused {
                 sess.set_paused(p);
             }
             let _ = sess.update_workbench(workbench.clone()).await;
@@ -468,17 +539,41 @@ impl DaemonState {
         Ok(())
     }
 
-    /// Disposes mounted panel QuickJS VMs for one workspace or all workspaces.
-    pub async fn dispose_panels(&self, workspace_id: Option<&str>) -> usize {
+    /// Disposes mounted panel QuickJS VMs for one workspace, a single panel, or all workspaces,
+    /// skipping any keys protected in `keep_panels`.
+    pub async fn dispose_panels_scoped(
+        &self,
+        workspace_id: Option<&str>,
+        panel_name: Option<&str>,
+        keep_panels: &HashSet<(String, String)>,
+    ) -> usize {
         let removed: Vec<PanelSessionHandle> = {
             let mut guard = self.panel_sessions.write().await;
-            match workspace_id {
-                Some(ws) => {
-                    let keys: Vec<(String, String)> =
-                        guard.keys().filter(|(w, _)| w == ws).cloned().collect();
+            match (workspace_id, panel_name) {
+                (Some(ws), Some(name)) => {
+                    let key = (ws.to_string(), name.to_string());
+                    if keep_panels.contains(&key) {
+                        Vec::new()
+                    } else {
+                        guard.remove(&key).into_iter().collect()
+                    }
+                }
+                (Some(ws), None) => {
+                    let keys: Vec<(String, String)> = guard
+                        .keys()
+                        .filter(|k| k.0 == ws && !keep_panels.contains(*k))
+                        .cloned()
+                        .collect();
                     keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
                 }
-                None => guard.drain().map(|(_, s)| s).collect(),
+                (None, _) => {
+                    let keys: Vec<(String, String)> = guard
+                        .keys()
+                        .filter(|k| !keep_panels.contains(*k))
+                        .cloned()
+                        .collect();
+                    keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+                }
             }
         };
         let count = removed.len();
@@ -486,6 +581,12 @@ impl DaemonState {
             sess.dispose();
         }
         count
+    }
+
+    /// Disposes mounted panel QuickJS VMs for one workspace or all workspaces.
+    pub async fn dispose_panels(&self, workspace_id: Option<&str>) -> usize {
+        self.dispose_panels_scoped(workspace_id, None, &HashSet::new())
+            .await
     }
 
     /// Disposes all panels inside `workspace_id` or a specific named panel in that workspace.
@@ -544,7 +645,6 @@ impl DaemonState {
         let rt = self.ensure_runtime(workspace_id).await?;
         let ws_dir = PathBuf::from(&rt.workspace.path);
         let panels_dir = ws_dir.join("panels");
-        std::fs::create_dir_all(&panels_dir).map_err(|e| e.to_string())?;
         let file_name = format!("panels/{name}.tsx");
         let full_path = ws_dir.join(&file_name);
 
@@ -562,6 +662,8 @@ impl DaemonState {
             }
         };
 
+        self.mark_self_panel_write(workspace_id, name).await;
+        std::fs::create_dir_all(&panels_dir).map_err(|e| e.to_string())?;
         std::fs::write(&full_path, &effective_content).map_err(|e| e.to_string())?;
         let _ = write_marklet_env_dts(&ws_dir);
 
@@ -584,6 +686,7 @@ impl DaemonState {
         if !full_path.exists() {
             return Err(format!("Panel `panels/{name}.tsx` not found"));
         }
+        self.mark_self_panel_write(workspace_id, name).await;
         std::fs::remove_file(&full_path).map_err(|e| e.to_string())?;
 
         let key = (workspace_id.to_string(), name.to_string());

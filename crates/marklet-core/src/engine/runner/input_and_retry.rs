@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::config::template::{expand_prompt_partials, render_string, RunContext};
+use crate::config::template::{expand_prompt_partials, render_string_with_scope, TemplateScope};
 use crate::config::workflow::{parse_step_timeout, StepDefinition, StepType};
 use crate::llm::TokenUsage;
 use crate::testing::TestMockOutcome;
@@ -25,7 +25,7 @@ fn validate_sandbox_input_value(
     summary: &str,
     redactor: &crate::config::secrets::SecretRedactor,
 ) -> AttemptOutcome {
-    match jsonschema::validator_for(form_schema) {
+    match crate::config::schema_cache::cached_validator(form_schema) {
         Err(e) => AttemptOutcome::FatalFailure {
             error: format!("invalid form_schema: {e}"),
             input_summary: Some(summary.to_string()),
@@ -71,7 +71,7 @@ async fn execute_input_step(
     params: &ExecuteRunParams,
     run_seed: &RunRecord,
     step_def: &StepDefinition,
-    ctx: &RunContext,
+    scope: &TemplateScope<'_>,
 ) -> AttemptOutcome {
     let Some(form_schema) = step_def.form_schema.clone() else {
         return AttemptOutcome::FatalFailure {
@@ -118,7 +118,7 @@ async fn execute_input_step(
         None => None,
         Some(tpl) => match expand_prompt_partials(tpl, Path::new(&params.workspace.path))
             .map_err(|e| e.to_string())
-            .and_then(|expanded| render_string(&expanded, ctx).map_err(|e| e.to_string()))
+            .and_then(|expanded| render_string_with_scope(&expanded, scope).map_err(|e| e.to_string()))
         {
             Ok(rendered) => {
                 let redacted = params.redactor.redact_str(&rendered);
@@ -265,7 +265,7 @@ pub(super) async fn execute_action_with_retry(
     params: &ExecuteRunParams,
     run_seed: &RunRecord,
     step_def: &StepDefinition,
-    ctx: &RunContext,
+    scope: &TemplateScope<'_>,
     model_name: Option<&str>,
     call_id_prefix: &str,
 ) -> (
@@ -277,7 +277,7 @@ pub(super) async fn execute_action_with_retry(
     TokenUsage,
 ) {
     if step_def.step_type == StepType::Input {
-        let outcome = execute_input_step(params, run_seed, step_def, ctx).await;
+        let outcome = execute_input_step(params, run_seed, step_def, scope).await;
         return (
             outcome,
             1,
@@ -376,7 +376,7 @@ pub(super) async fn execute_action_with_retry(
                             params,
                             run_seed,
                             step_def,
-                            ctx,
+                            scope,
                             attempt_call_id,
                             &attempt_cancel_opt,
                         ))
@@ -388,7 +388,7 @@ pub(super) async fn execute_action_with_retry(
                             run_seed,
                             &mut attempt_run_delta,
                             step_def,
-                            ctx,
+                            scope,
                             model_name,
                             &attempt_cancel_opt,
                         ))
@@ -399,7 +399,7 @@ pub(super) async fn execute_action_with_retry(
                             params,
                             run_seed,
                             step_def,
-                            ctx,
+                            scope,
                             &attempt_cancel_opt,
                         ))
                         .await

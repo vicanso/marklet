@@ -2,7 +2,7 @@ import { L } from "../lib/i18n";
 import { savePersistedStatsRange, savePersistedStatsScope } from "../lib/preferences";
 import { formatBytes } from "../lib/statusFormat";
 import { pushToast } from "../ui";
-import { refreshSessions } from "./runsAndEventsSlice";
+import { reconcileTrayRunsWithHealth, refreshSessions } from "./runsAndEventsSlice";
 import {
   apiJson,
   getActiveWorkspaceId,
@@ -33,8 +33,10 @@ import { refreshWorkflows } from "./workflowsAndTestsSlice";
 
 export async function refreshHealth() {
   try {
+    const fetchStartedAtMs = Date.now();
     const h = await apiJson<DaemonHealth>("GET", "/api/v1/health");
     storeSignals.daemonHealth.set(h);
+    reconcileTrayRunsWithHealth(h.active_runs ?? 0, fetchStartedAtMs);
   } catch {
     // ignore transient poll failure
   }
@@ -57,7 +59,7 @@ export async function cleanupStorage(vacuum = true): Promise<StorageCleanupResul
     { vacuum },
   );
   storeSignals.storageStats.set(res.result.storage);
-  await Promise.allSettled([refreshSessions(), refreshStats(), refreshSchedules()]);
+  await Promise.allSettled([refreshSessions({ silent: true }), refreshStats(), refreshSchedules()]);
   pushToast({
     title: L("Storage cleanup complete", "存储清理完成"),
     description: L(

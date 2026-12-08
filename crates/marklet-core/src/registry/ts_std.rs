@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use jiff::civil::{date, Date, DateTime};
 use jiff::{Span, Timestamp, ToSpan, Unit, ZonedDateTime};
@@ -370,15 +371,35 @@ pub fn register_std_natives<'js>(
     Ok(())
 }
 
-/// Compile a requested `marklet:std/*` module in QuickJS.
+/// Compile a requested `marklet:std/*` module in QuickJS (loaded from pre-compiled bytecode).
 pub fn load_std_module<'js>(ctx: &Ctx<'js>, name: &str) -> QjsResult<Module<'js, Declared>> {
-    let src = match name {
-        "marklet:std/time" => STD_TIME_JS,
-        "marklet:std/table" => STD_TABLE_JS,
-        "marklet:std/csv" => STD_CSV_JS,
-        "marklet:std/text" => STD_TEXT_JS,
-        "marklet:std/crypto" => STD_CRYPTO_JS,
-        "marklet:std/schema" => STD_SCHEMA_JS,
+    use crate::registry::ts_sandbox::compile_module_bytecode;
+
+    let bytes: &[u8] = match name {
+        "marklet:std/time" => {
+            static BC: OnceLock<Vec<u8>> = OnceLock::new();
+            BC.get_or_init(|| compile_module_bytecode("marklet:std/time", STD_TIME_JS))
+        }
+        "marklet:std/table" => {
+            static BC: OnceLock<Vec<u8>> = OnceLock::new();
+            BC.get_or_init(|| compile_module_bytecode("marklet:std/table", STD_TABLE_JS))
+        }
+        "marklet:std/csv" => {
+            static BC: OnceLock<Vec<u8>> = OnceLock::new();
+            BC.get_or_init(|| compile_module_bytecode("marklet:std/csv", STD_CSV_JS))
+        }
+        "marklet:std/text" => {
+            static BC: OnceLock<Vec<u8>> = OnceLock::new();
+            BC.get_or_init(|| compile_module_bytecode("marklet:std/text", STD_TEXT_JS))
+        }
+        "marklet:std/crypto" => {
+            static BC: OnceLock<Vec<u8>> = OnceLock::new();
+            BC.get_or_init(|| compile_module_bytecode("marklet:std/crypto", STD_CRYPTO_JS))
+        }
+        "marklet:std/schema" => {
+            static BC: OnceLock<Vec<u8>> = OnceLock::new();
+            BC.get_or_init(|| compile_module_bytecode("marklet:std/schema", STD_SCHEMA_JS))
+        }
         _ => {
             return Err(QjsError::new_loading_message(
                 name,
@@ -386,5 +407,6 @@ pub fn load_std_module<'js>(ctx: &Ctx<'js>, name: &str) -> QjsResult<Module<'js,
             ));
         }
     };
-    Module::declare(ctx.clone(), name, src)
+    // SAFETY: `bytes` are compiled in-process by `compile_module_bytecode`.
+    unsafe { Module::load(ctx.clone(), bytes) }
 }

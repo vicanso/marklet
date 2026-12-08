@@ -166,14 +166,20 @@ export function LlmAllowedToolsPicker(props: {
         "按内置、连接、自定义与 MCP 分组选择工具白名单；支持一键开启分组通配符。",
       )}
     >
-      <If
-        when={props.tools.length > 0}
-        else={
-          <Text style={{ fontSize: 12.5, color: colors.faint }}>
-            {L("No tools registered in this workspace.", "当前工作区尚未配置工具。")}
-          </Text>
-        }
-      >
+      <View style={{ gap: 8 }}>
+        <InlineFieldDiagnosticCallout
+          summary={props.fieldDiagnostic}
+          onApplyQuickFix={props.onApplyQuickFix}
+          testIDPrefix="wf-diag-step-tools"
+        />
+        <If
+          when={props.tools.length > 0}
+          else={
+            <Text style={{ fontSize: 12.5, color: colors.faint }}>
+              {L("No tools registered in this workspace.", "当前工作区尚未配置工具。")}
+            </Text>
+          }
+        >
         <View style={{ gap: 10 }}>
           <If when={(props.whitelist ?? []).includes("*")}>
             <ToggleChipGroup>
@@ -275,12 +281,8 @@ export function LlmAllowedToolsPicker(props: {
             </View>
           </If>
         </View>
-      </If>
-      <InlineFieldDiagnosticCallout
-        summary={props.fieldDiagnostic}
-        onApplyQuickFix={props.onApplyQuickFix}
-        testIDPrefix="wf-diag-step-tools"
-      />
+        </If>
+      </View>
     </Field>
   );
 }

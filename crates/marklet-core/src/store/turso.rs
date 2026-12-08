@@ -10,6 +10,7 @@ pub mod tool_kv;
 mod tests;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -59,16 +60,23 @@ CREATE TABLE IF NOT EXISTS runs (
     latency_ms INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
     finished_at TEXT,
+    origin_kind TEXT NOT NULL DEFAULT 'manual',
     origin_json TEXT,
     actor_json TEXT,
     conversation_key TEXT,
     conversation_owner TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
+CREATE INDEX IF NOT EXISTS idx_runs_session_started ON runs(session_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_started_asc ON runs(started_at ASC);
 CREATE INDEX IF NOT EXISTS idx_runs_ws ON runs(workspace_id);
 CREATE INDEX IF NOT EXISTS idx_runs_ws_started ON runs(workspace_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_ws_started_asc ON runs(workspace_id, started_at ASC);
 CREATE INDEX IF NOT EXISTS idx_runs_ws_wf_started ON runs(workspace_id, workflow_name, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_ws_wf_started_asc ON runs(workspace_id, workflow_name, started_at ASC);
+CREATE INDEX IF NOT EXISTS idx_runs_wf_started_asc ON runs(workflow_name, started_at ASC);
+CREATE INDEX IF NOT EXISTS idx_runs_status_started_asc ON runs(status, started_at ASC);
 CREATE INDEX IF NOT EXISTS idx_runs_active_status ON runs(status) WHERE status IN ('queued', 'running', 'waiting_approval', 'waiting_input');
 
 CREATE TABLE IF NOT EXISTS run_steps (
@@ -97,7 +105,8 @@ CREATE TABLE IF NOT EXISTS run_steps (
     started_at TEXT NOT NULL,
     finished_at TEXT,
     parallel_group TEXT,
-    citations_json TEXT
+    citations_json TEXT,
+    has_retrieval_empty INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_steps_trace ON run_steps(trace_id, step_index);
 CREATE INDEX IF NOT EXISTS idx_run_steps_active_status ON run_steps(status) WHERE status IN ('running', 'waiting_approval', 'waiting_input');
@@ -120,6 +129,7 @@ CREATE TABLE IF NOT EXISTS approvals (
     edited_args_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_approvals_trace ON approvals(trace_id, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS workflow_checkpoints (
     workspace_id TEXT NOT NULL,
@@ -291,10 +301,16 @@ pub struct RawStatsAggregate {
     pub by_workflow: Vec<WorkflowUsageStats>,
 }
 
+const WRITE_CONN_CACHE_SIZE_KIB: i64 = -16_000;
+const READ_POOL_SIZE: usize = 2;
+const READ_CONN_CACHE_SIZE_KIB: i64 = -8_000;
+
 /// Embedded pure-Rust Turso persistence store for workspaces, workflow runs, steps, and approvals.
 pub struct TursoStore {
     pub(super) _db: Database,
     pub(super) conn: Mutex<Connection>,
+    pub(super) read_conns: Vec<Mutex<Connection>>,
+    pub(super) read_cursor: AtomicUsize,
     pub(super) conversation_coordinator: Arc<ConversationCoordinator>,
     pub(super) l1_kv: std::sync::Mutex<tool_kv::L1KvCache>,
 }
@@ -303,6 +319,15 @@ impl TursoStore {
     pub fn conversation_coordinator(&self) -> &Arc<ConversationCoordinator> {
         &self.conversation_coordinator
     }
+
+    pub(super) async fn read_conn(&self) -> tokio::sync::MutexGuard<'_, Connection> {
+        if self.read_conns.is_empty() {
+            return self.conn.lock().await;
+        }
+        let idx = self.read_cursor.fetch_add(1, Ordering::Relaxed) % self.read_conns.len();
+        self.read_conns[idx].lock().await
+    }
+
     /// Opens or creates the local Turso database at `db_path`, initializes tables, and applies migrations.
     pub async fn open(db_path: &Path) -> Result<Self, String> {
         if let Some(parent) = db_path.parent() {
@@ -314,7 +339,7 @@ impl TursoStore {
             .build()
             .await
             .map_err(|e| e.to_string())?;
-        Self::init_from_db(db).await
+        Self::init_from_db(db, true).await
     }
 
     pub async fn open_in_memory() -> Result<Self, String> {
@@ -323,7 +348,7 @@ impl TursoStore {
             .build()
             .await
             .map_err(|e| e.to_string())?;
-        Self::init_from_db(db).await
+        Self::init_from_db(db, false).await
     }
 
     pub async fn execute_raw_sql_for_test(&self, sql: &str) -> Result<(), String> {
@@ -331,13 +356,15 @@ impl TursoStore {
         conn.execute_batch(sql).await.map_err(|e| e.to_string())
     }
 
-    async fn init_from_db(db: Database) -> Result<Self, String> {
+    async fn init_from_db(db: Database, enable_read_pool: bool) -> Result<Self, String> {
         let conn = db.connect().map_err(|e| e.to_string())?;
         let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
 
         // Configure pragmas gracefully; schema creation below succeeds even if a pragma is a no-op.
         let _ = conn.pragma_update("journal_mode", "WAL").await;
         let _ = conn.pragma_update("synchronous", "NORMAL").await;
+        let _ = conn.pragma_update("cache_size", WRITE_CONN_CACHE_SIZE_KIB).await;
+        let _ = conn.pragma_update("temp_store", "MEMORY").await;
 
         conn.execute_batch(SCHEMA_SQL)
             .await
@@ -348,6 +375,8 @@ impl TursoStore {
         ensure_column(&conn, "runs", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "runs", "usage_estimated", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "runs", "parent_trace_id", "TEXT").await?;
+        let added_origin_kind =
+            ensure_column(&conn, "runs", "origin_kind", "TEXT NOT NULL DEFAULT 'manual'").await?;
         ensure_column(&conn, "runs", "origin_json", "TEXT").await?;
         ensure_column(&conn, "runs", "actor_json", "TEXT").await?;
         ensure_column(&conn, "runs", "conversation_key", "TEXT").await?;
@@ -359,16 +388,86 @@ impl TursoStore {
         ensure_column(&conn, "run_steps", "attempts", "INTEGER NOT NULL DEFAULT 1").await?;
         ensure_column(&conn, "run_steps", "parallel_group", "TEXT").await?;
         ensure_column(&conn, "run_steps", "citations_json", "TEXT").await?;
+        let added_retrieval_empty = ensure_column(
+            &conn,
+            "run_steps",
+            "has_retrieval_empty",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .await?;
         ensure_column(&conn, "approvals", "edited_args_json", "TEXT").await?;
+
+        if added_origin_kind {
+            conn.execute(
+                &format!("UPDATE runs SET origin_kind = {}", rows::EFFECTIVE_ORIGIN_KIND_SQL),
+                (),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        if added_retrieval_empty {
+            let rows_to_backfill = rows::query_all(
+                &conn,
+                "SELECT id, step_type, tool_calls_json FROM run_steps WHERE step_type IN ('tool', 'llm') AND INSTR(tool_calls_json, '\"retrieval_empty\"') > 0",
+                (),
+                |r| Ok((rows::row_i64(r, 0)?, rows::row_str(r, 1)?, rows::row_str(r, 2)?)),
+            )
+            .await?;
+            let matching_ids: Vec<i64> = rows_to_backfill
+                .into_iter()
+                .filter(|(_, st, tc)| knowledge_gaps::raw_step_has_meta_empty(st, tc))
+                .map(|(id, _, _)| id)
+                .collect();
+            if !matching_ids.is_empty() {
+                conn.execute("BEGIN", ()).await.map_err(|e| e.to_string())?;
+                let res: Result<(), String> = async {
+                    for id in matching_ids {
+                        conn.execute(
+                            "UPDATE run_steps SET has_retrieval_empty = 1 WHERE id = ?1",
+                            turso::params![id],
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = res {
+                    let _ = conn.execute("ROLLBACK", ()).await;
+                    return Err(err);
+                }
+                conn.execute("COMMIT", ()).await.map_err(|e| e.to_string())?;
+            }
+        }
+
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs(parent_trace_id) WHERE parent_trace_id IS NOT NULL;",
+            "CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs(parent_trace_id) WHERE parent_trace_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_runs_ws_origin_started_asc ON runs(workspace_id, origin_kind, started_at ASC);
+             CREATE INDEX IF NOT EXISTS idx_runs_origin_started_asc ON runs(origin_kind, started_at ASC);
+             CREATE INDEX IF NOT EXISTS idx_run_steps_model_tokens ON run_steps(trace_id, model, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated) WHERE model IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_run_steps_retrieval_empty ON run_steps(trace_id) WHERE has_retrieval_empty = 1;
+             DROP INDEX IF EXISTS idx_run_steps_has_error;
+             CREATE INDEX IF NOT EXISTS idx_run_steps_error_cov ON run_steps(trace_id, step_index, id, error) WHERE error IS NOT NULL;",
         )
         .await
         .map_err(|e| e.to_string())?;
 
+        let mut read_conns = Vec::new();
+        if enable_read_pool {
+            for _ in 0..READ_POOL_SIZE {
+                let rconn = db.connect().map_err(|e| e.to_string())?;
+                let _ = rconn.busy_timeout(std::time::Duration::from_secs(5));
+                let _ = rconn.pragma_update("cache_size", READ_CONN_CACHE_SIZE_KIB).await;
+                let _ = rconn.pragma_update("temp_store", "MEMORY").await;
+                read_conns.push(Mutex::new(rconn));
+            }
+        }
+
         Ok(Self {
             _db: db,
             conn: Mutex::new(conn),
+            read_conns,
+            read_cursor: AtomicUsize::new(0),
             conversation_coordinator: Arc::new(ConversationCoordinator::new()),
             l1_kv: std::sync::Mutex::new(tool_kv::L1KvCache::default()),
         })

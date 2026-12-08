@@ -1,7 +1,56 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrefsFileStamp {
+    exists: bool,
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedPrefsEntry {
+    stamp: PrefsFileStamp,
+    prefs: UserPreferencesFile,
+    exists: bool,
+}
+
+fn prefs_cache() -> &'static Mutex<HashMap<PathBuf, CachedPrefsEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedPrefsEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn stat_prefs_file(path: &Path) -> Option<PrefsFileStamp> {
+    match fs::metadata(path) {
+        Ok(m) => Some(PrefsFileStamp {
+            exists: true,
+            modified: m.modified().ok(),
+            len: m.len(),
+            #[cfg(unix)]
+            dev: std::os::unix::fs::MetadataExt::dev(&m),
+            #[cfg(unix)]
+            ino: std::os::unix::fs::MetadataExt::ino(&m),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(PrefsFileStamp {
+            exists: false,
+            modified: None,
+            len: 0,
+            #[cfg(unix)]
+            dev: 0,
+            #[cfg(unix)]
+            ino: 0,
+        }),
+        Err(_) => None,
+    }
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +118,37 @@ impl RetentionPolicyConfig {
     }
 }
 
+/// System notification delivery preferences stored in `config/preferences.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationPrefsConfig {
+    /// Delivery mode: `"enabled"` (banner + sound + Dock bounce), `"silent"` (banner only,
+    /// no sound or Dock bounce), or `"muted"` (suppress all OS notifications and Dock bounce).
+    pub mode: String,
+    /// Notify on failed top-level non-debug/non-eval workflow runs.
+    #[serde(default = "default_true")]
+    pub on_failure: bool,
+    /// Notify when a run pauses for tool approval or human input.
+    #[serde(default = "default_true")]
+    pub on_approval: bool,
+}
+
+impl Default for NotificationPrefsConfig {
+    fn default() -> Self {
+        Self {
+            mode: "enabled".to_string(),
+            on_failure: true,
+            on_approval: true,
+        }
+    }
+}
+
+impl NotificationPrefsConfig {
+    pub fn sanitize(&mut self) {
+        normalize_enum(&mut self.mode, &["enabled", "silent", "muted"], "enabled");
+    }
+}
+
 fn normalize_enum(slot: &mut String, allowed: &[&str], fallback: &str) {
     let trimmed = slot.trim();
     if let Some(matched) = allowed.iter().find(|&&v| v == trimmed) {
@@ -129,6 +209,15 @@ pub struct CustomTemplateConfig {
     pub created_at: String,
 }
 
+/// Persisted standalone (detached) Workspace Panel window entry in `config/preferences.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachedPanelPrefConfig {
+    pub workspace_id: String,
+    pub panel_name: String,
+    #[serde(default)]
+    pub always_on_top: bool,
+}
+
 /// User UI, filter, workspace, and studio preferences stored in `<marklet_home>/config/preferences.yaml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -161,10 +250,14 @@ pub struct UserPreferencesFile {
     pub retention: RetentionPolicyConfig,
     #[serde(default)]
     pub kv_cache: GlobalKvCacheConfig,
+    #[serde(default)]
+    pub notifications: NotificationPrefsConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quick_run_presets: Vec<QuickRunPresetConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_templates: Vec<CustomTemplateConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_panels: Vec<DetachedPanelPrefConfig>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -198,8 +291,10 @@ impl Default for UserPreferencesFile {
             tools_source_filter: "used".to_string(),
             retention: RetentionPolicyConfig::default(),
             kv_cache: GlobalKvCacheConfig::default(),
+            notifications: NotificationPrefsConfig::default(),
             quick_run_presets: Vec::new(),
             custom_templates: Vec::new(),
+            detached_panels: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -273,12 +368,34 @@ impl UserPreferencesFile {
         );
         self.retention.sanitize();
         self.kv_cache.sanitize();
+        self.notifications.sanitize();
 
         for preset in &mut self.quick_run_presets {
             if !preset.input.is_object() {
                 preset.input = default_empty_object();
             }
         }
+
+        let mut seen_detached = std::collections::HashSet::new();
+        let mut clean_detached = Vec::with_capacity(self.detached_panels.len());
+        for entry in self.detached_panels.drain(..) {
+            let ws = entry.workspace_id.trim().to_string();
+            let panel = entry.panel_name.trim().to_string();
+            if ws.is_empty() || panel.is_empty() {
+                continue;
+            }
+            if seen_detached.insert((ws.clone(), panel.clone())) {
+                clean_detached.push(DetachedPanelPrefConfig {
+                    workspace_id: ws,
+                    panel_name: panel,
+                    always_on_top: entry.always_on_top,
+                });
+                if clean_detached.len() >= 20 {
+                    break;
+                }
+            }
+        }
+        self.detached_panels = clean_detached;
     }
 }
 
@@ -290,22 +407,49 @@ pub fn preferences_file_path(marklet_home: &Path) -> PathBuf {
 /// Loads user preferences from `<marklet_home>/config/preferences.yaml`, returning `(prefs, exists)`.
 pub fn load_preferences_with_status(marklet_home: &Path) -> (UserPreferencesFile, bool) {
     let path = preferences_file_path(marklet_home);
-    if !path.exists() {
-        return (UserPreferencesFile::default(), false);
+    let stamp = stat_prefs_file(&path);
+    if let Some(ref st) = stamp
+        && let Ok(cache) = prefs_cache().lock()
+        && let Some(entry) = cache.get(&path)
+        && entry.stamp == *st
+    {
+        return (entry.prefs.clone(), entry.exists);
     }
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return (UserPreferencesFile::default(), false);
-    };
-    if raw.trim().is_empty() {
-        return (UserPreferencesFile::default(), false);
-    }
-    match serde_yaml::from_str::<UserPreferencesFile>(&raw) {
-        Ok(mut prefs) => {
-            prefs.sanitize();
-            (prefs, true)
+
+    let (prefs, exists) = if !path.exists() {
+        (UserPreferencesFile::default(), false)
+    } else if let Ok(raw) = fs::read_to_string(&path) {
+        if raw.trim().is_empty() {
+            (UserPreferencesFile::default(), false)
+        } else {
+            match serde_yaml::from_str::<UserPreferencesFile>(&raw) {
+                Ok(mut parsed) => {
+                    parsed.sanitize();
+                    (parsed, true)
+                }
+                Err(_) => (UserPreferencesFile::default(), false),
+            }
         }
-        Err(_) => (UserPreferencesFile::default(), false),
+    } else {
+        (UserPreferencesFile::default(), false)
+    };
+
+    if let Some(latest_stamp) = stat_prefs_file(&path)
+        && let Ok(mut cache) = prefs_cache().lock()
+    {
+        if cache.len() >= 64 && !cache.contains_key(&path) {
+            cache.clear();
+        }
+        cache.insert(
+            path,
+            CachedPrefsEntry {
+                stamp: latest_stamp,
+                prefs: prefs.clone(),
+                exists,
+            },
+        );
     }
+    (prefs, exists)
 }
 
 /// Atomically persists sanitized user preferences to `<marklet_home>/config/preferences.yaml`.
@@ -345,6 +489,21 @@ pub fn save_preferences(
             "failed to replace preferences file {}: {e}",
             path.display()
         ));
+    }
+    if let Some(latest_stamp) = stat_prefs_file(&path)
+        && let Ok(mut cache) = prefs_cache().lock()
+    {
+        if cache.len() >= 64 && !cache.contains_key(&path) {
+            cache.clear();
+        }
+        cache.insert(
+            path.clone(),
+            CachedPrefsEntry {
+                stamp: latest_stamp,
+                prefs: clean.clone(),
+                exists: true,
+            },
+        );
     }
     Ok((clean, path))
 }
@@ -504,5 +663,76 @@ mod tests {
         assert_eq!(loaded.kv_cache.key_prefix, "prod:app");
         assert_eq!(loaded.kv_cache.timeout_ms, 30_000);
         assert_eq!(loaded.kv_cache.fallback, "local");
+    }
+
+    #[test]
+    fn notification_preferences_roundtrip_and_sanitization() {
+        let defaults = UserPreferencesFile::default().notifications;
+        assert_eq!(defaults.mode, "enabled");
+        assert!(defaults.on_failure);
+        assert!(defaults.on_approval);
+
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("preferences.yaml"),
+            "notifications:\n  mode: loud\n  on_failure: false\n  on_approval: true\n",
+        )
+        .unwrap();
+
+        let (prefs, exists) = load_preferences_with_status(dir.path());
+        assert!(exists);
+        assert_eq!(prefs.notifications.mode, "enabled");
+        assert!(!prefs.notifications.on_failure);
+        assert!(prefs.notifications.on_approval);
+
+        let mut custom = prefs.clone();
+        custom.notifications.mode = "silent".to_string();
+        custom.notifications.on_approval = false;
+        save_preferences(dir.path(), &custom).unwrap();
+        let (reloaded, _) = load_preferences_with_status(dir.path());
+        assert_eq!(reloaded.notifications.mode, "silent");
+        assert!(!reloaded.notifications.on_failure);
+        assert!(!reloaded.notifications.on_approval);
+
+        custom.notifications.mode = "muted".to_string();
+        save_preferences(dir.path(), &custom).unwrap();
+        let (muted_reloaded, _) = load_preferences_with_status(dir.path());
+        assert_eq!(muted_reloaded.notifications.mode, "muted");
+    }
+
+    #[test]
+    fn detached_panels_preferences_roundtrip_and_sanitization() {
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("preferences.yaml"),
+            "detached_panels:\n  - workspace_id: '  starter  '\n    panel_name: ' companion '\n    always_on_top: true\n  - workspace_id: 'starter'\n    panel_name: 'companion'\n    always_on_top: false\n  - workspace_id: ''\n    panel_name: 'ignored'\n  - workspace_id: 'ws_2'\n    panel_name: 'metrics'\n",
+        )
+        .unwrap();
+
+        let (prefs, exists) = load_preferences_with_status(dir.path());
+        assert!(exists);
+        assert_eq!(
+            prefs.detached_panels,
+            vec![
+                DetachedPanelPrefConfig {
+                    workspace_id: "starter".to_string(),
+                    panel_name: "companion".to_string(),
+                    always_on_top: true,
+                },
+                DetachedPanelPrefConfig {
+                    workspace_id: "ws_2".to_string(),
+                    panel_name: "metrics".to_string(),
+                    always_on_top: false,
+                },
+            ]
+        );
+
+        save_preferences(dir.path(), &prefs).unwrap();
+        let (reloaded, _) = load_preferences_with_status(dir.path());
+        assert_eq!(reloaded.detached_panels, prefs.detached_panels);
     }
 }

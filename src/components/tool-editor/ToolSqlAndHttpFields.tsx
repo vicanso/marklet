@@ -172,7 +172,7 @@ export function ToolHttpBasicFields(props: {
           value={props.headersText}
           monospace
           minHeight={64}
-          placeholder="Authorization: Bearer {{secret.API_TOKEN}}"
+          placeholder="Authorization: Bearer ${API_TOKEN}"
           onChange={(val) => props.onHeadersTextChange(val)}
         />
       </Field>

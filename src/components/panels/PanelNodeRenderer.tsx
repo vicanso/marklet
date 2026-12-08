@@ -100,7 +100,7 @@ function zeroArgCallbackFn(val: unknown, onInvoke: InvokeFn): (() => void) | und
 
 function PanelNodeChildren(props: { children: () => PanelUiNode[]; onInvoke: InvokeFn }): JSX.Element {
   return (
-    <Each of={props.children()} key={(c) => c.key}>
+    <Each of={props.children()} key={(c) => `${c.kind}:${c.key}`}>
       {(child) => <PanelNodeView node={child} onInvoke={props.onInvoke} />}
     </Each>
   );
@@ -572,14 +572,23 @@ function PanelNodeView(props: { node: () => PanelUiNode; onInvoke: InvokeFn }): 
       const cols = () => {
         const raw = p().columns;
         if (!Array.isArray(raw)) return [];
-        return (raw as Array<{ key?: unknown; title?: unknown; numeric?: boolean; width?: number }>).map(
-          (c) => ({
-            key: String(c.key ?? ""),
-            title: String(c.title ?? c.key ?? ""),
-            numeric: Boolean(c.numeric),
-            width: typeof c.width === "number" ? c.width : undefined,
-          }),
-        );
+        return (
+          raw as Array<{
+            key?: unknown;
+            title?: unknown;
+            numeric?: boolean;
+            width?: number;
+            grow?: number;
+            minWidth?: number;
+          }>
+        ).map((c) => ({
+          key: String(c.key ?? ""),
+          title: String(c.title ?? c.key ?? ""),
+          numeric: Boolean(c.numeric),
+          width: typeof c.width === "number" ? c.width : undefined,
+          grow: typeof c.grow === "number" ? c.grow : undefined,
+          minWidth: typeof c.minWidth === "number" ? c.minWidth : undefined,
+        }));
       };
       const rows = () => {
         const raw = p().data;

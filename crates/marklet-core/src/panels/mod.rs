@@ -12,5 +12,5 @@ pub use manifest::{
 pub use runtime::{PanelHostCallbacks, PanelRuntimeDeps, PanelSessionHandle};
 pub use types::{
     PanelDiagnostic, PanelMeta, PanelNavCommand, PanelStateSnapshot, PanelUiNode,
-    PanelWorkbenchState, PanelWorkflowSummary,
+    PanelViewportState, PanelWorkbenchState, PanelWorkflowSummary,
 };

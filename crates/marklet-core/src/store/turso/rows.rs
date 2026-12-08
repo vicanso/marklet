@@ -28,7 +28,7 @@ pub(super) async fn ensure_column(
     table: &str,
     column: &str,
     col_def: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let pragma = format!("PRAGMA table_info({table})");
     let mut rows = conn.query(&pragma, ()).await.map_err(|e| e.to_string())?;
     let mut exists = false;
@@ -43,8 +43,9 @@ pub(super) async fn ensure_column(
     if !exists {
         let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}");
         conn.execute(&alter, ()).await.map_err(|e| e.to_string())?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(super) async fn summarize_trace_steps(
@@ -297,6 +298,14 @@ pub fn preview_input(input: &JsonValue) -> String {
     input.to_string().chars().take(120).collect()
 }
 
+pub(super) fn normalized_origin_kind(origin: &RunOrigin, source: &str) -> String {
+    let k = origin.kind.trim().to_ascii_lowercase();
+    if !k.is_empty() {
+        return k;
+    }
+    RunOrigin::from_source(source).kind
+}
+
 pub(super) const EFFECTIVE_ORIGIN_KIND_SQL: &str = "LOWER(TRIM(COALESCE(
     CASE WHEN origin_json IS NOT NULL AND json_valid(origin_json) THEN json_extract(origin_json, '$.kind') END,
     CASE
@@ -366,19 +375,4 @@ where
         }
     }
     excluded
-}
-
-pub(super) fn collect_descendant_trace_ids<F>(
-    runs: &[RunRecord],
-    is_seed: F,
-) -> std::collections::HashSet<String>
-where
-    F: Fn(&RunRecord) -> bool,
-{
-    collect_descendant_trace_ids_with(
-        runs,
-        |r| r.trace_id.as_str(),
-        |r| r.parent_trace_id.as_deref(),
-        is_seed,
-    )
 }

@@ -199,7 +199,7 @@ pub(super) fn validate_tool_output_against_schema(
     schema: &Value,
     raw_text: &str,
 ) -> Result<Value, String> {
-    let validator = jsonschema::validator_for(schema).map_err(|e| {
+    let validator = crate::config::schema_cache::cached_validator(schema).map_err(|e| {
         format!("tool_output_schema_violation: invalid output_schema on tool `{tool_name}`: {e}")
     })?;
     let parsed: Value = serde_json::from_str(raw_text).map_err(|e| {
@@ -293,7 +293,7 @@ pub fn validate_run_input(workflow: &ParsedWorkflow, input: &Value) -> Result<()
         return Ok(());
     };
     let validator =
-        jsonschema::validator_for(schema).map_err(|e| format!("invalid input_schema: {e}"))?;
+        crate::config::schema_cache::cached_validator(schema).map_err(|e| format!("invalid input_schema: {e}"))?;
     let errors: Vec<String> = validator
         .iter_errors(input)
         .map(|err| format!("{} ({})", err, err.instance_path()))

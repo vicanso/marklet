@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
@@ -7,7 +6,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::template::{RunContext, StepOutputValue};
+use crate::config::template::{RunContext, TemplateScope};
 use crate::config::workflow::{StepDefinition, StepType};
 use crate::llm::TokenUsage;
 
@@ -85,11 +84,9 @@ async fn execute_foreach_item(
         return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Cancelled by user");
     }
 
-    let mut item_ctx = ctx_snapshot.clone();
-    item_ctx.item = Some((item_var.to_string(), item_val.clone()));
-    item_ctx.item_index = Some(item_idx);
+    let item_scope = TemplateScope::new(ctx_snapshot).with_item(item_var, item_val, item_idx);
 
-    let ck = match eval_optional_checkpoint(step_def.checkpoint_key.as_deref(), &item_ctx) {
+    let ck = match eval_optional_checkpoint(step_def.checkpoint_key.as_deref(), &item_scope) {
         Ok(v) => v,
         Err(e) => {
             return ForeachItemOutcome {
@@ -141,7 +138,7 @@ async fn execute_foreach_item(
         params,
         run_seed,
         step_def,
-        &item_ctx,
+        &item_scope,
         model_name,
         &call_id,
     )
@@ -354,54 +351,51 @@ pub(super) async fn execute_action_step_core(
                             cancel_token: Some(fanout_cancel.clone()),
                             ..params.clone()
                         };
-                        let sem = Arc::new(Semaphore::new(concurrency));
+                        let sem = Semaphore::new(concurrency);
+                        let fanout_params_ref = &fanout_params;
+                        let item_var_ref = item_var.as_str();
+                        let sem_ref = &sem;
+                        let fc_ref = &fanout_cancel;
+                        let outer_cancel_ref = &params.cancel_token;
                         let futs = items.iter().enumerate().map(|(idx, item_val)| {
-                            let fp = fanout_params.clone();
-                            let rs = run_seed.clone();
-                            let ctx_c = ctx_snapshot.clone();
-                            let iv = item_var.clone();
-                            let item_owned = item_val.clone();
-                            let sem_c = sem.clone();
-                            let fc = fanout_cancel.clone();
-                            let outer_cancel = params.cancel_token.clone();
                             async move {
-                                let buf = Arc::new(
+                                let buf = std::sync::Arc::new(
                                     crate::registry::connections::BufferedSourceRecorder::new(),
                                 );
                                 let res = crate::registry::connections::with_buffered_source_scope(
                                     buf.clone(),
                                     async move {
                                         let _permit = tokio::select! {
-                                            _ = fc.cancelled() => {
+                                            _ = fc_ref.cancelled() => {
                                                 return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Cancelled by sibling abort");
                                             }
-                                            p = sem_c.acquire_owned() => match p {
+                                            p = sem_ref.acquire() => match p {
                                                 Ok(p) => p,
                                                 Err(_) => {
                                                     return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Semaphore closed");
                                                 }
                                             }
                                         };
-                                        if is_cancelled(&outer_cancel) || fc.is_cancelled() {
+                                        if is_cancelled(outer_cancel_ref) || fc_ref.is_cancelled() {
                                             return ForeachItemOutcome::aborted(
                                                 RunStatus::Cancelled,
                                                 "Cancelled",
                                             );
                                         }
                                         let res = execute_foreach_item(
-                                            &fp,
-                                            &rs,
+                                            fanout_params_ref,
+                                            run_seed,
                                             step_def,
-                                            &ctx_c,
+                                            ctx_snapshot,
                                             model_name,
                                             step_idx,
                                             idx,
-                                            &iv,
-                                            &item_owned,
+                                            item_var_ref,
+                                            item_val,
                                         )
                                         .await;
                                         if res.aborted.is_some() {
-                                            fc.cancel();
+                                            fc_ref.cancel();
                                         }
                                         res
                                     },
@@ -479,31 +473,33 @@ pub(super) async fn execute_action_step_core(
                             serde_json::to_string_pretty(&agg)
                                 .unwrap_or_else(|_| agg.to_string())
                         };
-                        let mut local_ctx = ctx_snapshot.clone();
-                        local_ctx.record_step_output(
-                            step_def.id.clone(),
-                            StepOutputValue {
-                                raw: agg_str.clone(),
-                                parsed: Some(agg.clone()),
-                            },
-                        );
                         should_record_output = true;
                         ctx_parsed = Some(agg.clone());
                         if step_def.append_context && !items.is_empty() {
                             append_evidence = Some(agg_str.clone());
                         }
-                        match eval_set_state_entries(&step_def.set_state, &local_ctx) {
-                            Err(e) => {
-                                output_text = agg_str;
-                                output_json = Some(agg);
-                                step_level_failure = Some(e);
-                            }
-                            Ok(entries) => {
-                                resolved_state = entries;
-                                status = RunStatus::Completed;
-                                output_text = agg_str.clone();
-                                output_json = Some(agg);
-                                last_output = Some(agg_str);
+                        if step_def.set_state.is_empty() {
+                            status = RunStatus::Completed;
+                            output_text = agg_str.clone();
+                            output_json = Some(agg);
+                            last_output = Some(agg_str);
+                        } else {
+                            let base_scope = TemplateScope::new(ctx_snapshot);
+                            let state_scope =
+                                base_scope.with_step_output(&step_def.id, &agg_str, ctx_parsed.as_ref());
+                            match eval_set_state_entries(&step_def.set_state, &state_scope) {
+                                Err(e) => {
+                                    output_text = agg_str;
+                                    output_json = Some(agg);
+                                    step_level_failure = Some(e);
+                                }
+                                Ok(entries) => {
+                                    resolved_state = entries;
+                                    status = RunStatus::Completed;
+                                    output_text = agg_str.clone();
+                                    output_json = Some(agg);
+                                    last_output = Some(agg_str);
+                                }
                             }
                         }
                     }
@@ -517,7 +513,8 @@ pub(super) async fn execute_action_step_core(
             params.workflow.max_depth, step_def.id
         ));
     } else {
-        match eval_optional_checkpoint(step_def.checkpoint_key.as_deref(), ctx_snapshot) {
+        let base_scope = TemplateScope::new(ctx_snapshot);
+        match eval_optional_checkpoint(step_def.checkpoint_key.as_deref(), &base_scope) {
             Err(e) => {
                 step_level_failure = Some(e);
             }
@@ -536,28 +533,29 @@ pub(super) async fn execute_action_step_core(
                 });
                 let skip_str = skip_val.to_string();
                 input_summary = format!("{} (skipped checkpoint={ck})", step_def.id);
-                let mut local_ctx = ctx_snapshot.clone();
-                local_ctx.record_step_output(
-                    step_def.id.clone(),
-                    StepOutputValue {
-                        raw: skip_str.clone(),
-                        parsed: Some(skip_val.clone()),
-                    },
-                );
                 should_record_output = true;
                 ctx_parsed = Some(skip_val.clone());
-                match eval_set_state_entries(&step_def.set_state, &local_ctx) {
-                    Err(e) => {
-                        output_text = skip_str;
-                        output_json = Some(skip_val);
-                        step_level_failure = Some(e);
-                    }
-                    Ok(entries) => {
-                        resolved_state = entries;
-                        status = RunStatus::Completed;
-                        output_text = skip_str.clone();
-                        output_json = Some(skip_val);
-                        last_output = Some(skip_str);
+                if step_def.set_state.is_empty() {
+                    status = RunStatus::Completed;
+                    output_text = skip_str.clone();
+                    output_json = Some(skip_val);
+                    last_output = Some(skip_str);
+                } else {
+                    let state_scope =
+                        base_scope.with_step_output(&step_def.id, &skip_str, ctx_parsed.as_ref());
+                    match eval_set_state_entries(&step_def.set_state, &state_scope) {
+                        Err(e) => {
+                            output_text = skip_str;
+                            output_json = Some(skip_val);
+                            step_level_failure = Some(e);
+                        }
+                        Ok(entries) => {
+                            resolved_state = entries;
+                            status = RunStatus::Completed;
+                            output_text = skip_str.clone();
+                            output_json = Some(skip_val);
+                            last_output = Some(skip_str);
+                        }
                     }
                 }
             }
@@ -567,7 +565,7 @@ pub(super) async fn execute_action_step_core(
                     params,
                     run_seed,
                     step_def,
-                    ctx_snapshot,
+                    &base_scope,
                     model_name,
                     &call_id,
                 )
@@ -661,32 +659,35 @@ pub(super) async fn execute_action_step_core(
                                 .await;
                         }
 
-                        let parsed_val = cp.clone().or_else(|| oj.clone());
-                        let mut local_ctx = ctx_snapshot.clone();
-                        local_ctx.record_step_output(
-                            step_def.id.clone(),
-                            StepOutputValue {
-                                raw: ot.clone(),
-                                parsed: parsed_val.clone(),
-                            },
-                        );
                         should_record_output = true;
-                        ctx_parsed = parsed_val;
+                        ctx_parsed = cp.or_else(|| oj.clone());
                         if step_def.append_context && !ot.trim().is_empty() {
                             append_evidence = Some(ot.clone());
                         }
-                        match eval_set_state_entries(&step_def.set_state, &local_ctx) {
-                            Err(e) => {
-                                output_text = ot;
-                                output_json = oj;
-                                step_level_failure = Some(e);
-                            }
-                            Ok(entries) => {
-                                resolved_state = entries;
-                                status = RunStatus::Completed;
-                                output_text = ot.clone();
-                                output_json = oj;
-                                last_output = Some(ot);
+                        if step_def.set_state.is_empty() {
+                            status = RunStatus::Completed;
+                            output_text = ot.clone();
+                            output_json = oj;
+                            last_output = Some(ot);
+                        } else {
+                            let state_scope = base_scope.with_step_output(
+                                &step_def.id,
+                                &ot,
+                                ctx_parsed.as_ref(),
+                            );
+                            match eval_set_state_entries(&step_def.set_state, &state_scope) {
+                                Err(e) => {
+                                    output_text = ot;
+                                    output_json = oj;
+                                    step_level_failure = Some(e);
+                                }
+                                Ok(entries) => {
+                                    resolved_state = entries;
+                                    status = RunStatus::Completed;
+                                    output_text = ot.clone();
+                                    output_json = oj;
+                                    last_output = Some(ot);
+                                }
                             }
                         }
                     }

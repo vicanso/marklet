@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::config::preferences::RetentionPolicyConfig;
 use crate::engine::events::RunStatus;
 
-use super::rows::{query_all, row_i64, row_opt_str, row_str, EFFECTIVE_ORIGIN_KIND_SQL};
+use super::rows::{query_all, row_i64, row_opt_str, row_str};
 use turso::Value;
 use super::TursoStore;
 
@@ -49,25 +49,28 @@ fn is_active_status(status: &str) -> bool {
 impl TursoStore {
     /// Returns total run, empty-patrol, and step row counts stored in SQLite.
     pub async fn storage_counts(&self) -> Result<DbStorageCounts, String> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn().await;
         let runs_rows = query_all(&conn, "SELECT COUNT(*) FROM runs", (), |r| row_i64(r, 0)).await?;
         let steps_rows =
             query_all(&conn, "SELECT COUNT(*) FROM run_steps", (), |r| row_i64(r, 0)).await?;
-        let empty_sql = format!(
+        let empty_rows = query_all(
+            &conn,
             "SELECT COUNT(*)
              FROM runs
              WHERE parent_trace_id IS NULL
-               AND {EFFECTIVE_ORIGIN_KIND_SQL} = 'schedule'
+               AND origin_kind = 'schedule'
                AND status = 'completed'
                AND total_tokens = 0
-               AND NOT EXISTS (SELECT 1 FROM runs c WHERE c.parent_trace_id = runs.trace_id)
+               AND NOT EXISTS (SELECT 1 FROM runs c WHERE c.parent_trace_id IS NOT NULL AND c.parent_trace_id = runs.trace_id)
                AND NOT EXISTS (
                    SELECT 1 FROM run_steps s
                    WHERE s.trace_id = runs.trace_id AND (s.total_tokens > 0 OR s.status != 'completed')
                )
-               AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.run_id = runs.trace_id)"
-        );
-        let empty_rows = query_all(&conn, &empty_sql, (), |r| row_i64(r, 0)).await?;
+               AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.run_id = runs.trace_id)",
+            (),
+            |r| row_i64(r, 0),
+        )
+        .await?;
         Ok(DbStorageCounts {
             runs_count: runs_rows.first().copied().unwrap_or(0).max(0) as usize,
             empty_patrol_runs_count: empty_rows.first().copied().unwrap_or(0).max(0) as usize,
@@ -89,23 +92,23 @@ impl TursoStore {
         if policy.empty_patrol_retention_hours > 0 {
             let patrol_cutoff =
                 Utc::now() - Duration::hours(i64::from(policy.empty_patrol_retention_hours));
-            let patrol_sql = format!(
+            let patrol_rows = query_all(
+                &conn,
                 "SELECT trace_id, started_at
                  FROM runs
                  WHERE parent_trace_id IS NULL
-                   AND {EFFECTIVE_ORIGIN_KIND_SQL} = 'schedule'
+                   AND origin_kind = 'schedule'
                    AND status = 'completed'
                    AND total_tokens = 0
-                   AND NOT EXISTS (SELECT 1 FROM runs c WHERE c.parent_trace_id = runs.trace_id)
+                   AND NOT EXISTS (SELECT 1 FROM runs c WHERE c.parent_trace_id IS NOT NULL AND c.parent_trace_id = runs.trace_id)
                    AND NOT EXISTS (
                        SELECT 1 FROM run_steps s
                        WHERE s.trace_id = runs.trace_id AND (s.total_tokens > 0 OR s.status != 'completed')
                    )
-                   AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.run_id = runs.trace_id)"
-            );
-            let patrol_rows = query_all(&conn, &patrol_sql, (), |row| {
-                Ok((row_str(row, 0)?, row_str(row, 1)?))
-            })
+                   AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.run_id = runs.trace_id)",
+                (),
+                |row| Ok((row_str(row, 0)?, row_str(row, 1)?)),
+            )
             .await?;
 
             for (trace_id, started_at) in patrol_rows {
@@ -256,14 +259,16 @@ impl TursoStore {
             deleted_runs += runs_affected as usize;
         }
 
-        let orphan_steps = conn
-            .execute(
-                "DELETE FROM run_steps WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.trace_id = run_steps.trace_id)",
-                (),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        deleted_steps += orphan_steps as usize;
+        if deleted_runs > 0 {
+            let orphan_steps = conn
+                .execute(
+                    "DELETE FROM run_steps WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.trace_id = run_steps.trace_id)",
+                    (),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            deleted_steps += orphan_steps as usize;
+        }
 
         if let Some(cutoff) = cutoff_opt {
             let test_rows = query_all(
@@ -313,6 +318,10 @@ impl TursoStore {
     /// Checkpoints the WAL and compacts free database pages via `VACUUM`.
     pub async fn compact_database(&self) -> Result<(), String> {
         let conn = self.conn.lock().await;
+        let mut reader_guards = Vec::with_capacity(self.read_conns.len());
+        for rc in &self.read_conns {
+            reader_guards.push(rc.lock().await);
+        }
         if let Ok(mut rows) = conn.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await {
             while matches!(rows.next().await, Ok(Some(_))) {}
         }
@@ -320,6 +329,7 @@ impl TursoStore {
         if let Ok(mut rows) = conn.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await {
             while matches!(rows.next().await, Ok(Some(_))) {}
         }
+        drop(reader_guards);
         Ok(())
     }
 }

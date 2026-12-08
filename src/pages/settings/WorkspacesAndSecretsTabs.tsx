@@ -10,10 +10,11 @@ import {
   registerWorkspacePath,
   removeSecret,
   removeWorkspace,
+  renameWorkspace,
   saveWorkspaceConfig,
   selectWorkspace,
 } from "../../store/appStore";
-import type { WeekStart, WorkflowTokenBudget } from "../../store/types";
+import type { WeekStart, WorkflowTokenBudget, WorkspaceRecord } from "../../store/types";
 import {
   Badge,
   Button,
@@ -23,6 +24,7 @@ import {
   Field,
   Indicator,
   Input,
+  ModalDialog,
   mono,
   NumberField,
   pushToast,
@@ -62,6 +64,10 @@ export function WorkspacesSettingsTab() {
   const timeConfigError = signal<string | null>(null);
   const savingBudgetConfig = signal(false);
   const budgetConfigError = signal<string | null>(null);
+  const renamingWs = signal<WorkspaceRecord | null>(null);
+  const renameDraft = signal("");
+  const renaming = signal(false);
+  const renameError = signal<string | null>(null);
 
   effect(() => {
     const cfg = getWorkspaceConfig();
@@ -187,6 +193,43 @@ export function WorkspacesSettingsTab() {
     }
   };
 
+  const openRenameDialog = (ws: WorkspaceRecord) => {
+    renamingWs.set(ws);
+    renameDraft.set(ws.name);
+    renameError.set(null);
+  };
+
+  const closeRenameDialog = () => {
+    if (renaming()) return;
+    renamingWs.set(null);
+    renameError.set(null);
+  };
+
+  const handleConfirmRename = async () => {
+    const target = renamingWs();
+    if (!target || renaming()) return;
+    const trimmed = renameDraft().trim();
+    if (!trimmed) {
+      renameError.set(L("Workspace name cannot be empty.", "工作区名称不能为空。"));
+      return;
+    }
+    if (trimmed === target.name) {
+      renamingWs.set(null);
+      renameError.set(null);
+      return;
+    }
+    renaming.set(true);
+    renameError.set(null);
+    try {
+      await renameWorkspace(target.id, trimmed);
+      renamingWs.set(null);
+    } catch (err) {
+      renameError.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      renaming.set(false);
+    }
+  };
+
   return (
     <View style={{ gap: 28 }}>
       <SettingsGroup
@@ -222,6 +265,13 @@ export function WorkspacesSettingsTab() {
                       onPress={() => void selectWorkspace(ws().id)}
                     />
                   </If>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    label={L("Rename", "重命名")}
+                    testID={`ws-rename-btn-${ws().id}`}
+                    onPress={() => openRenameDialog(ws())}
+                  />
                   <If when={ws().id !== "starter"}>
                     <Button
                       size="sm"
@@ -476,6 +526,54 @@ export function WorkspacesSettingsTab() {
           </View>
         </SettingsItem>
       </SettingsGroup>
+
+      <ModalDialog
+        open={Boolean(renamingWs())}
+        title={L("Rename Workspace", "重命名工作区")}
+        description={L(
+          "Updates the display name only; workspace ID and folder path stay unchanged.",
+          "仅修改工作区显示名称，不会改变工作区 ID、磁盘路径或现有工作流。",
+        )}
+        onOpenChange={(open) => {
+          if (!open) closeRenameDialog();
+        }}
+      >
+        <View style={{ gap: 14 }}>
+          <Field
+            label={L("Workspace Name", "工作区名称")}
+            required
+            error={renameError() ?? undefined}
+          >
+            <Input
+              testID="ws-rename-input"
+              value={renameDraft()}
+              placeholder={L("Enter workspace name", "输入工作区名称")}
+              onChange={(val) => {
+                renameDraft.set(val);
+                if (renameError()) renameError.set(null);
+              }}
+              onSubmit={() => void handleConfirmRename()}
+            />
+          </Field>
+          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+            <Button
+              variant="ghost"
+              label={L("Cancel", "取消")}
+              disabled={renaming()}
+              testID="ws-rename-cancel-btn"
+              onPress={closeRenameDialog}
+            />
+            <Button
+              variant="primary"
+              label={L("Save", "保存")}
+              loading={renaming()}
+              disabled={!renameDraft().trim()}
+              testID="ws-rename-confirm-btn"
+              onPress={() => void handleConfirmRename()}
+            />
+          </View>
+        </View>
+      </ModalDialog>
     </View>
   );
 }

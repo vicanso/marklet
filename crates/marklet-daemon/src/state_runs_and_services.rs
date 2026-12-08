@@ -445,6 +445,7 @@ impl DaemonState {
         let cfg_dir = Path::new(&rt.workspace.path).join("config");
         std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
         std::fs::write(cfg_dir.join("schedules.yaml"), raw_yaml).map_err(|e| e.to_string())?;
+        self.mark_self_config_write(workspace_id).await;
         let next_rt = self.reload_workspace(workspace_id).await?;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),
@@ -727,14 +728,23 @@ impl DaemonState {
 
         let counts = self.store.storage_counts().await?;
         let workspaces = self.store.list_workspaces().await?;
-        let mut trace_log_files = 0usize;
-        let mut trace_logs_bytes = 0u64;
-        for ws in &workspaces {
-            let (files, bytes) =
-                marklet_core::store::trace_jsonl::workspace_trace_logs_usage(Path::new(&ws.path));
-            trace_log_files += files;
-            trace_logs_bytes = trace_logs_bytes.saturating_add(bytes);
-        }
+        let ws_paths: Vec<std::path::PathBuf> = workspaces
+            .iter()
+            .map(|ws| std::path::PathBuf::from(&ws.path))
+            .collect();
+        let (trace_log_files, trace_logs_bytes) = tokio::task::spawn_blocking(move || {
+            let mut total_files = 0usize;
+            let mut total_bytes = 0u64;
+            for ws_path in ws_paths {
+                let (files, bytes) =
+                    marklet_core::store::trace_jsonl::workspace_trace_logs_usage(&ws_path);
+                total_files += files;
+                total_bytes = total_bytes.saturating_add(bytes);
+            }
+            (total_files, total_bytes)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
 
         let total_bytes = db_bytes
             .saturating_add(wal_bytes)
@@ -763,15 +773,24 @@ impl DaemonState {
 
         let prune_res = self.store.prune_history(&prefs.retention).await?;
         let workspaces = self.store.list_workspaces().await?;
-        let mut deleted_log_files = 0usize;
-        for ws in &workspaces {
-            let (files_removed, _) =
-                marklet_core::store::trace_jsonl::prune_workspace_trace_logs(
-                    Path::new(&ws.path),
-                    prefs.retention.trace_log_retention_days,
-                );
-            deleted_log_files += files_removed;
-        }
+        let ws_paths: Vec<std::path::PathBuf> = workspaces
+            .iter()
+            .map(|ws| std::path::PathBuf::from(&ws.path))
+            .collect();
+        let keep_days = prefs.retention.trace_log_retention_days;
+        let deleted_log_files = tokio::task::spawn_blocking(move || {
+            let mut removed = 0usize;
+            for ws_path in ws_paths {
+                let (files_removed, _) =
+                    marklet_core::store::trace_jsonl::prune_workspace_trace_logs(
+                        &ws_path, keep_days,
+                    );
+                removed += files_removed;
+            }
+            removed
+        })
+        .await
+        .map_err(|e| e.to_string())?;
 
         let should_vacuum = (request_vacuum || prune_res.deleted_runs >= 200)
             && self.active_runs.load(Ordering::Relaxed) == 0;
@@ -821,7 +840,15 @@ impl DaemonState {
         body: Option<String>,
     ) -> Result<(u16, String), String> {
         let method = Method::from_bytes(method_str.as_bytes()).map_err(|e| e.to_string())?;
-        let app = routes::router(self.clone());
+        let app = {
+            let mut guard = self
+                .in_process_router
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .get_or_insert_with(|| routes::router(self.clone()))
+                .clone()
+        };
         let mut req_builder = Request::builder().method(method).uri(path);
         for (k, v) in headers {
             req_builder = req_builder.header(*k, *v);

@@ -1,4 +1,4 @@
-import { Clipboard, List, reduceMotion, Scroll, signal, Text, View } from "nsh";
+import { batch, cleanup, Clipboard, computed, List, reduceMotion, Scroll, signal, Text, View } from "nsh";
 import { OnboardingBanner } from "../components/OnboardingBanner";
 import { computeEffectiveRunMetrics, RunExecutionView } from "../components/RunExecutionView";
 import { RunActorBadge } from "../components/SqlExecutionCard";
@@ -24,11 +24,15 @@ import {
   getSelectedDetail,
   getSessionHideEmpty,
   getSessionSearchQuery,
+  getSessionsHasMore,
   getSessionStatusFilter,
+  getSessionWorkflowFilter,
   getStreamingText,
   getWorkflows,
   isRunDetailOpen,
+  isSessionsLoading,
   isSidebarOpen,
+  loadMoreSessions,
   openRunDetail,
   openWorkflowEditor,
   refreshSessions,
@@ -40,6 +44,7 @@ import {
   setWorkflowPaneTab,
   startWorkflowRun,
 } from "../store/appStore";
+import { storeSignals } from "../store/state";
 import type { RunRecord, SaveEvalCaseResult, SaveTestCaseResult } from "../store/types";
 import {
   alpha,
@@ -64,7 +69,10 @@ import {
   SearchField,
   SectionLabel,
   Segmented,
+  SelectField,
+  type SelectOption,
   size,
+  Spinner,
   Switch,
   tints,
 } from "../ui";
@@ -122,12 +130,6 @@ function wfTitleOrName(workflowName: string): string {
   return title ? title : workflowName;
 }
 
-function workflowTitleFor(workflowName: string): string | null {
-  const wf = getWorkflows().find((w) => w.name === workflowName);
-  const title = wf?.title?.trim();
-  return title ? title : null;
-}
-
 function inputEntries(input: unknown): [string, string][] {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     if (typeof input === "string" && input.trim()) {
@@ -153,9 +155,13 @@ function matchesRunFilters(
   run: RunRecord,
   originFilter: string,
   includeDebug: boolean,
+  workflowFilter: string,
 ): boolean {
   // Runs List displays top-level Runs only; sub-runs live inside their parent's Execution tree.
   if (run.parent_trace_id) return false;
+  if (workflowFilter && workflowFilter !== "all" && run.workflow_name !== workflowFilter) {
+    return false;
+  }
   const kind = effectiveRunOriginKind(run);
   // Eval executions are viewed inside Workflow Evals, never mixed into top-level Runs.
   if (kind === "eval") return false;
@@ -187,6 +193,7 @@ type RunListEntry =
 export function SessionsPage() {
   const rerunning = signal(false);
   const cancelling = signal(false);
+  const loadingMore = signal(false);
   const savingTest = signal(false);
   const savingEval = signal(false);
   const savedTestNotice = signal<{ traceId: string; saved: SaveTestCaseResult } | null>(null);
@@ -196,6 +203,13 @@ export function SessionsPage() {
     saved: SaveEvalCaseResult;
   } | null>(null);
   const expandedInputByTrace = signal<Record<string, boolean>>({});
+  let sessionSearchTimer: ReturnType<typeof setTimeout> | null = null;
+  cleanup(() => {
+    if (sessionSearchTimer) {
+      clearTimeout(sessionSearchTimer);
+      sessionSearchTimer = null;
+    }
+  });
   const compact = () => getUiDensity() === "compact";
 
   const originFilterValue = (): RunOriginFilterValue => {
@@ -213,7 +227,16 @@ export function SessionsPage() {
     return "all";
   };
 
-  const pendingAttentionByTrace = () => {
+  const workflowTitleMap = computed(() => {
+    const map = new Map<string, string>();
+    for (const wf of getWorkflows()) {
+      const title = wf.title?.trim();
+      if (title) map.set(wf.name, title);
+    }
+    return map;
+  });
+
+  const pendingAttentionByTrace = computed(() => {
     const counts = new Map<string, number>();
     for (const apr of getPendingApprovals()) {
       counts.set(apr.trace_id, (counts.get(apr.trace_id) ?? 0) + 1);
@@ -222,18 +245,20 @@ export function SessionsPage() {
       counts.set(inp.trace_id, (counts.get(inp.trace_id) ?? 0) + 1);
     }
     return counts;
-  };
+  });
 
-  const runEntries = (): RunListEntry[] => {
+  const runEntries = computed<RunListEntry[]>(() => {
     const originFilter = getRunsOriginFilter();
     const includeDebug = getRunsIncludeDebug();
+    const workflowFilter = getSessionWorkflowFilter().trim();
     const attention = pendingAttentionByTrace();
+    const titleByName = workflowTitleMap();
     const out: RunListEntry[] = [];
     let currentDay = "";
     let groupCount = 0;
 
     for (const r of getRuns()) {
-      if (!matchesRunFilters(r, originFilter, includeDebug)) continue;
+      if (!matchesRunFilters(r, originFilter, includeDebug, workflowFilter)) continue;
       const day = dayLabel(r.started_at);
       const isNewDay = day !== currentDay;
       if (isNewDay) {
@@ -250,16 +275,16 @@ export function SessionsPage() {
         kind: "run",
         key: `run:${r.trace_id}`,
         run: r,
-        workflowTitle: workflowTitleFor(r.workflow_name),
+        workflowTitle: titleByName.get(r.workflow_name) ?? null,
         pendingAttentionCount: attention.get(r.trace_id) ?? 0,
         firstInDay: isNewDay,
       });
     }
     return out;
-  };
+  });
 
   const detail = () => getSelectedDetail();
-  const detailMetrics = () => (detail() ? computeEffectiveRunMetrics(detail()!) : null);
+  const detailMetrics = computed(() => (detail() ? computeEffectiveRunMetrics(detail()!) : null));
 
   const isInputExpanded = (traceId: string) => Boolean(expandedInputByTrace()[traceId]);
   const toggleInputExpanded = (traceId: string) => {
@@ -283,10 +308,53 @@ export function SessionsPage() {
     }
   };
 
+  const workflowFilterOptions = (): SelectOption[] => {
+    const opts: SelectOption[] = [{ value: "all", title: L("All workflows", "全部工作流") }];
+    const seen = new Set<string>(["all"]);
+    for (const wf of getWorkflows()) {
+      if (!wf.name || seen.has(wf.name)) continue;
+      seen.add(wf.name);
+      const title = wf.title?.trim();
+      opts.push({
+        value: wf.name,
+        title: title ? `${title} (${wf.name})` : wf.name,
+      });
+    }
+    for (const r of getRuns()) {
+      if (!r.workflow_name || seen.has(r.workflow_name)) continue;
+      seen.add(r.workflow_name);
+      opts.push({ value: r.workflow_name, title: r.workflow_name });
+    }
+    const active = getSessionWorkflowFilter().trim();
+    if (active && active !== "all" && !seen.has(active)) {
+      opts.push({ value: active, title: active });
+    }
+    return opts;
+  };
+
+  const shownRunCount = computed(() => runEntries().filter((e) => e.kind === "run").length);
+  const hasActiveRunFilters = () =>
+    getSessionWorkflowFilter() !== "all" ||
+    getSessionStatusFilter() !== "all" ||
+    getRunsOriginFilter() !== "all" ||
+    Boolean(getSessionSearchQuery().trim());
+
+  const handleLoadMore = async () => {
+    if (loadingMore()) return;
+    loadingMore.set(true);
+    try {
+      await loadMoreSessions(200);
+    } finally {
+      loadingMore.set(false);
+    }
+  };
+
   const showOnboarding = () =>
+    !isSessionsLoading() &&
     !getOnboardingDismissed() &&
     runEntries().length === 0 &&
     getRuns().length === 0 &&
+    getSessionWorkflowFilter() === "all" &&
     getSessionStatusFilter() === "all" &&
     getRunsOriginFilter() === "all" &&
     !getRunsIncludeDebug() &&
@@ -392,9 +460,31 @@ export function SessionsPage() {
                 <SearchField
                   value={getSessionSearchQuery()}
                   placeholder={L("Filter runs…", "筛选运行记录…")}
-                  onChange={(q) => void setSessionFilters({ q })}
-                  onSubmit={() => void refreshSessions()}
-                  onClear={() => void setSessionFilters({ q: "" })}
+                  onChange={(q) => {
+                    batch(() => {
+                      storeSignals.sessionSearchQuery.set(q);
+                      storeSignals.sessionsPageLimit.set(100);
+                    });
+                    if (sessionSearchTimer) clearTimeout(sessionSearchTimer);
+                    sessionSearchTimer = setTimeout(() => {
+                      sessionSearchTimer = null;
+                      void refreshSessions();
+                    }, 200);
+                  }}
+                  onSubmit={() => {
+                    if (sessionSearchTimer) {
+                      clearTimeout(sessionSearchTimer);
+                      sessionSearchTimer = null;
+                    }
+                    void refreshSessions();
+                  }}
+                  onClear={() => {
+                    if (sessionSearchTimer) {
+                      clearTimeout(sessionSearchTimer);
+                      sessionSearchTimer = null;
+                    }
+                    void setSessionFilters({ q: "" });
+                  }}
                   style={{ width: 220 }}
                 />
                 <Button
@@ -433,27 +523,58 @@ export function SessionsPage() {
                       gap: 12,
                     }}
                   >
-                    <Segmented
-                      size="small"
-                      value={originFilterValue()}
-                      options={[
-                        { value: "all", label: L("All", "全部来源"), testID: "sessions-origin-all" },
-                        { value: "manual", label: L("Manual", "手动"), testID: "sessions-origin-manual" },
-                        { value: "schedule", label: L("Schedule", "定时"), testID: "sessions-origin-schedule" },
-                        { value: "webhook", label: L("Webhook", "Webhook"), testID: "sessions-origin-webhook" },
-                        { value: "file_watch", label: L("File watch", "文件监听"), testID: "sessions-origin-file_watch" },
-                        { value: "api,cli", label: L("API/CLI", "API/CLI"), testID: "sessions-origin-api" },
-                        { value: "debug", label: L("Debug", "调试"), testID: "sessions-origin-debug" },
-                      ]}
-                      onChange={(orig) =>
-                        void setSessionFilters({
-                          origin: orig,
-                          includeDebug: orig === "debug",
-                          source: orig === "manual" || orig === "schedule" ? orig : "all",
-                        })
-                      }
-                    />
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 10,
+                      }}
+                    >
+                      <SelectField
+                        testID="sessions-workflow-select"
+                        size="sm"
+                        searchable
+                        searchPlaceholder={L("Search workflows…", "搜索工作流…")}
+                        value={getSessionWorkflowFilter()}
+                        items={workflowFilterOptions()}
+                        accessibilityLabel={L("Filter by workflow", "按工作流筛选")}
+                        onChange={(val) => void setSessionFilters({ workflow: val ?? "all" })}
+                        style={{ minWidth: 180, maxWidth: 260 }}
+                      />
+                      <Segmented
+                        size="small"
+                        value={originFilterValue()}
+                        options={[
+                          { value: "all", label: L("All", "全部来源"), testID: "sessions-origin-all" },
+                          { value: "manual", label: L("Manual", "手动"), testID: "sessions-origin-manual" },
+                          { value: "schedule", label: L("Schedule", "定时"), testID: "sessions-origin-schedule" },
+                          { value: "webhook", label: L("Webhook", "Webhook"), testID: "sessions-origin-webhook" },
+                          { value: "file_watch", label: L("File watch", "文件监听"), testID: "sessions-origin-file_watch" },
+                          { value: "api,cli", label: L("API/CLI", "API/CLI"), testID: "sessions-origin-api" },
+                          { value: "debug", label: L("Debug", "调试"), testID: "sessions-origin-debug" },
+                        ]}
+                        onChange={(orig) =>
+                          void setSessionFilters({
+                            origin: orig,
+                            includeDebug: orig === "debug",
+                            source: orig === "manual" || orig === "schedule" ? orig : "all",
+                          })
+                        }
+                      />
+                    </View>
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                      <If when={isSessionsLoading() && runEntries().length > 0}>
+                        <View
+                          testID="sessions-loading-indicator"
+                          style={{ flexDirection: "row", alignItems: "center", gap: 6, marginRight: 4 }}
+                        >
+                          <Spinner size={13} tint={colors.muted} />
+                          <Text style={{ fontSize: 12, color: colors.muted }}>
+                            {L("Loading…", "加载中…")}
+                          </Text>
+                        </View>
+                      </If>
                       <Text style={{ fontSize: 12.5, color: colors.muted }}>
                         {L("Hide empty ticks", "过滤空巡检")}
                       </Text>
@@ -467,7 +588,47 @@ export function SessionsPage() {
                   </View>
                 </View>
               }
-              footer={<View style={{ height: 48 }} />}
+              footer={
+                <View
+                  style={{
+                    width: "100%",
+                    maxWidth: size.column,
+                    alignSelf: "center",
+                    paddingHorizontal: 32,
+                    paddingTop: 16,
+                    paddingBottom: 48,
+                    alignItems: "center",
+                  }}
+                >
+                  <If when={!isSessionsLoading() && getSessionsHasMore()}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      label={L(
+                        `Load older runs (${shownRunCount()} shown)`,
+                        `加载更早记录（已显示 ${shownRunCount()} 条）`,
+                      )}
+                      loading={loadingMore()}
+                      testID="sessions-load-more-btn"
+                      onPress={() => void handleLoadMore()}
+                    />
+                  </If>
+                  <If when={!isSessionsLoading() && !getSessionsHasMore() && shownRunCount() >= 100}>
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        color: colors.faint,
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {L(
+                        `All ${shownRunCount()} matching runs loaded`,
+                        `已加载全部 ${shownRunCount()} 条匹配记录`,
+                      )}
+                    </Text>
+                  </If>
+                </View>
+              }
               empty={
                 <View
                   style={{
@@ -479,27 +640,78 @@ export function SessionsPage() {
                   }}
                 >
                   <If
-                    when={showOnboarding()}
+                    when={isSessionsLoading()}
                     else={
-                      <Empty
-                        icon="activity"
-                        title={L("No runs yet", "暂无运行记录")}
-                        description={L(
-                          "Runs started from Marklet, schedules, triggers, CLI or HTTP API show up here.",
-                          "从 Marklet 界面、定时计划、触发器、CLI 或 HTTP API 发起的运行都会显示在这里。",
-                        )}
-                        action={
-                          <Button
-                            variant="secondary"
-                            icon="plus"
-                            label={L("Run a workflow", "运行工作流")}
-                            onPress={() => setNewRunModalOpen(true)}
-                          />
+                      <If
+                        when={showOnboarding()}
+                        else={
+                          <If
+                            when={hasActiveRunFilters()}
+                            else={
+                              <Empty
+                                icon="activity"
+                                title={L("No runs yet", "暂无运行记录")}
+                                description={L(
+                                  "Runs started from Marklet, schedules, triggers, CLI or HTTP API show up here.",
+                                  "从 Marklet 界面、定时计划、触发器、CLI 或 HTTP API 发起的运行都会显示在这里。",
+                                )}
+                                action={
+                                  <Button
+                                    variant="secondary"
+                                    icon="plus"
+                                    label={L("Run a workflow", "运行工作流")}
+                                    onPress={() => setNewRunModalOpen(true)}
+                                  />
+                                }
+                              />
+                            }
+                          >
+                            <Empty
+                              icon="search"
+                              title={L("No matching runs", "未找到匹配的运行记录")}
+                              description={L(
+                                "Try clearing filters or turning off 'Hide empty ticks' to view all runs.",
+                                "可尝试清除筛选条件，或关闭「过滤空巡检」查看全部记录。",
+                              )}
+                              action={
+                                <Button
+                                  variant="secondary"
+                                  label={L("Clear filters", "清除筛选")}
+                                  testID="sessions-clear-filters-btn"
+                                  onPress={() =>
+                                    void setSessionFilters({
+                                      workflow: "all",
+                                      status: "all",
+                                      origin: "all",
+                                      source: "all",
+                                      includeDebug: false,
+                                      q: "",
+                                    })
+                                  }
+                                />
+                              }
+                            />
+                          </If>
                         }
-                      />
+                      >
+                        <OnboardingBanner />
+                      </If>
                     }
                   >
-                    <OnboardingBanner />
+                    <View
+                      testID="sessions-loading-empty"
+                      style={{
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 10,
+                        paddingVertical: 56,
+                      }}
+                    >
+                      <Spinner size={18} tint={colors.muted} />
+                      <Text style={{ fontSize: 13, color: colors.muted }}>
+                        {L("Loading runs…", "正在加载运行记录…")}
+                      </Text>
+                    </View>
                   </If>
                 </View>
               }
@@ -710,8 +922,8 @@ export function SessionsPage() {
                       </Text>
                       <If
                         when={Boolean(
-                          workflowTitleFor(detail()!.run.workflow_name) &&
-                            workflowTitleFor(detail()!.run.workflow_name) !==
+                          workflowTitleMap().get(detail()!.run.workflow_name) &&
+                            workflowTitleMap().get(detail()!.run.workflow_name) !==
                               detail()!.run.workflow_name,
                         )}
                       >
