@@ -130,9 +130,15 @@ export function AppToastStack() {
     }
   };
 
+  const frontActiveToastId = () => {
+    const active = visibleToasts().filter((e) => e.status !== "ending");
+    return active[active.length - 1]?.id;
+  };
+
   return (
     <If when={visibleToasts().length > 0}>
       <Overlay
+        testID="app-toast-stack"
         style={{
           position: "absolute",
           right: 16,
@@ -182,7 +188,13 @@ export function AppToastStack() {
                         </Text>
                       </If>
                     </View>
-                    <IconButton icon="close" label={L("Dismiss", "关闭")} size="sm" onPress={() => dismissToast(entry().id)} />
+                    <IconButton
+                      testID={entry().id === frontActiveToastId() ? "app-toast-dismiss" : undefined}
+                      icon="close"
+                      label={L("Dismiss", "关闭")}
+                      size="sm"
+                      onPress={() => dismissToast(entry().id)}
+                    />
                   </View>
                 </Toast>
               );

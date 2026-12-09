@@ -9,7 +9,9 @@ pub use manifest::{
     discover_workspace_panels, load_single_panel_bundle, starter_panel_template,
     validate_panel_name, validate_workspace_panels, PanelBundleSpec,
 };
-pub use runtime::{PanelHostCallbacks, PanelRuntimeDeps, PanelSessionHandle};
+pub use runtime::{
+    PanelHostCallbacks, PanelRunEventRule, PanelRuntimeDeps, PanelSessionHandle,
+};
 pub use types::{
     PanelDiagnostic, PanelMeta, PanelNavCommand, PanelStateSnapshot, PanelUiNode,
     PanelViewportState, PanelWorkbenchState, PanelWorkflowSummary,

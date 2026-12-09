@@ -459,6 +459,7 @@ pub(super) async fn start_run(
                 RunEvent::McpStatusChanged { .. }
                 | RunEvent::WorkspaceChanged { .. }
                 | RunEvent::PanelUpdated { .. }
+                | RunEvent::PanelDisposed { .. }
                 | RunEvent::ServiceStatusChanged { .. } => false,
             };
             if !matches {

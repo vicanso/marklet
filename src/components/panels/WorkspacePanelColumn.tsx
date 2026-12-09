@@ -89,7 +89,7 @@ export function WorkspacePanelColumn() {
           backgroundColor: colors.background,
         }}
       >
-        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>
+        <View style={{ flex: 1, minWidth: 0, overflow: "hidden", flexDirection: "row", alignItems: "center", gap: 4 }}>
           <If
             when={dockedPanels().length > 0}
             else={
@@ -111,6 +111,9 @@ export function WorkspacePanelColumn() {
                     onPress={() => selectPanelTab(p().name)}
                     hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
                     style={{
+                      flexShrink: 1,
+                      minWidth: 0,
+                      overflow: "hidden",
                       height: 28,
                       paddingHorizontal: 8,
                       borderRadius: corner.control,
@@ -130,6 +133,8 @@ export function WorkspacePanelColumn() {
                     />
                     <Text
                       style={{
+                        flexShrink: 1,
+                        minWidth: 0,
                         fontSize: 12.5,
                         fontWeight: selected() ? "600" : "500",
                         color: selected() ? colors.text : colors.muted,
@@ -142,6 +147,7 @@ export function WorkspacePanelColumn() {
                     <If when={p().has_errors}>
                       <View
                         style={{
+                          flexShrink: 0,
                           width: 6,
                           height: 6,
                           borderRadius: 3,

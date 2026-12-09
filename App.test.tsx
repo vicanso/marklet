@@ -129,6 +129,16 @@ import type {
   UnifiedToolInfo,
 } from "./src/store/types";
 
+async function dismissVisibleToasts(app: Awaited<ReturnType<typeof open>>): Promise<void> {
+  for (let i = 0; i < 6 && app.shows("id:app-toast-dismiss"); i += 1) {
+    await app.press("id:app-toast-dismiss");
+    await app.wait(550);
+  }
+  if (app.shows("id:app-toast-stack")) {
+    await app.waitUntil(() => !app.shows("id:app-toast-stack"), { timeout: 5_000 });
+  }
+}
+
 test(
   "boots starter workspace and navigates across studio sections",
   async () => {
@@ -1477,10 +1487,9 @@ test(
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
 
     await app.clear("id:wf-markdown-editor");
-    await app.type(
-      "id:wf-markdown-editor",
-      "---\nname: after_sale_qa\ndescription: Single prompt check\n---\n\nAnswer {{input.topic}} concisely.\n",
-    );
+    await app.paste("id:wf-markdown-editor", {
+      text: "---\nname: after_sale_qa\ndescription: Single prompt check\n---\n\nAnswer {{input.topic}} concisely.\n",
+    });
 
     await app.press("id:wf-view-visual");
     await app.waitFor("id:wf-single-prompt-card", { timeout: 10_000 });
@@ -1590,7 +1599,7 @@ test(
     ].join("\n");
 
     await app.clear("id:wf-markdown-editor");
-    await app.type("id:wf-markdown-editor", yamlWithBranchAndRetry);
+    await app.paste("id:wf-markdown-editor", { text: yamlWithBranchAndRetry });
 
     await app.press("id:wf-view-visual");
     await app.waitFor("id:wf-problems-badge", { timeout: 10_000 });
@@ -1672,7 +1681,7 @@ test(
       "",
     ].join("\n");
     await app.clear("id:wf-markdown-editor");
-    await app.type("id:wf-markdown-editor", yamlWithEndTerminal);
+    await app.paste("id:wf-markdown-editor", { text: yamlWithEndTerminal });
     await app.press("id:wf-view-visual");
     await app.waitFor("id:wf-problems-badge", { timeout: 10_000 });
     await app.press("id:wf-problems-badge");
@@ -2082,7 +2091,7 @@ test(
       "",
     ].join("\n");
     await app.clear("id:wf-markdown-editor");
-    await app.type("id:wf-markdown-editor", invalidWorkflow);
+    await app.paste("id:wf-markdown-editor", { text: invalidWorkflow });
 
     await app.press("id:wf-view-visual");
     await app.waitFor("id:wf-problems-badge", { timeout: 10_000 });
@@ -3137,9 +3146,8 @@ test(
     await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.clear("id:wf-markdown-editor");
-    await app.type(
-      "id:wf-markdown-editor",
-      [
+    await app.paste("id:wf-markdown-editor", {
+      text: [
         "---",
         "name: sql_preview_qa",
         "model: mock-smart",
@@ -3149,7 +3157,7 @@ test(
         "",
         "SQL preview check.",
       ].join("\n"),
-    );
+    });
     await app.press("id:save-workflow-btn");
     await app.waitUntil(
       () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
@@ -3169,9 +3177,8 @@ test(
 
     // 6. Trigger real sql_rejected violation (unlisted column secret_note) -> highlights rule & offending identifier
     await app.clear("id:wf-markdown-editor");
-    await app.type(
-      "id:wf-markdown-editor",
-      [
+    await app.paste("id:wf-markdown-editor", {
+      text: [
         "---",
         "name: sql_preview_qa",
         "model: mock-smart",
@@ -3181,7 +3188,7 @@ test(
         "",
         "SQL rejection check.",
       ].join("\n"),
-    );
+    });
     await app.press("id:save-workflow-btn");
     await app.waitUntil(
       () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
@@ -3837,6 +3844,7 @@ test(
 
     // Send Turn 1
     await app.type("id:wf-chat-input", "First multi-turn question");
+    await dismissVisibleToasts(app);
     await app.press("id:wf-chat-send-btn");
     await app.waitFor("id:wf-chat-turn-0", { timeout: 15_000 });
     await app.waitUntil(
@@ -3846,6 +3854,7 @@ test(
 
     // Send Turn 2
     await app.type("id:wf-chat-input", "Second follow-up question");
+    await dismissVisibleToasts(app);
     await app.press("id:wf-chat-send-btn");
     await app.waitFor("id:wf-chat-turn-1", { timeout: 15_000 });
     await app.waitUntil(
@@ -4073,9 +4082,8 @@ test(
     await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.clear("id:wf-markdown-editor");
-    await app.type(
-      "id:wf-markdown-editor",
-      [
+    await app.paste("id:wf-markdown-editor", {
+      text: [
         "---",
         `name: ${wfName}`,
         "description: Phase 9 interactive eval and feedback workflow",
@@ -4086,7 +4094,7 @@ test(
         "",
         "Answer refund SLA question cleanly: {{input.question}}",
       ].join("\n"),
-    );
+    });
     await app.press("id:save-workflow-btn");
     await app.waitUntil(
       () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
@@ -4098,6 +4106,7 @@ test(
     await app.press("id:wf-debug-mode-chat");
     await app.waitFor("id:wf-chat-input", { timeout: 10_000 });
     await app.type("id:wf-chat-input", "When does VIP refund arrive?");
+    await dismissVisibleToasts(app);
     await app.press("id:wf-chat-send-btn");
     await app.waitFor("id:wf-chat-turn-0", { timeout: 15_000 });
     await app.waitFor("id:wf-chat-add-eval-0", { timeout: 15_000 });
@@ -4128,9 +4137,8 @@ test(
     await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.clear("id:wf-markdown-editor");
-    await app.type(
-      "id:wf-markdown-editor",
-      [
+    await app.paste("id:wf-markdown-editor", {
+      text: [
         "---",
         `name: ${wfName}`,
         "description: Trigger citation_missing regression on second eval run",
@@ -4143,7 +4151,7 @@ test(
         "## answer",
         "Cite policy for {{input.question}}",
       ].join("\n"),
-    );
+    });
     await app.press("id:save-workflow-btn");
     await app.waitUntil(
       () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
@@ -4540,9 +4548,8 @@ test(
     await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.clear("id:wf-markdown-editor");
-    await app.type(
-      "id:wf-markdown-editor",
-      [
+    await app.paste("id:wf-markdown-editor", {
+      text: [
         "---",
         "name: autorun_title_demo",
         "title: 售后工单自动分流",
@@ -4554,7 +4561,7 @@ test(
         "",
         "Handle {{input.question}}",
       ].join("\n"),
-    );
+    });
     await app.press("id:save-workflow-btn");
     await app.waitUntil(
       () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
@@ -4752,9 +4759,8 @@ test(
     await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.clear("id:wf-markdown-editor");
-    await app.type(
-      "id:wf-markdown-editor",
-      [
+    await app.paste("id:wf-markdown-editor", {
+      text: [
         "---",
         "name: p3_diag_demo",
         'schedule: { enabled: true, expression: "not-a-cron" }',
@@ -4764,7 +4770,7 @@ test(
         "## check_step",
         "Run check",
       ].join("\n"),
-    );
+    });
 
     await app.press("id:wf-view-visual");
     await app.waitFor("id:wf-problems-badge", { timeout: 10_000 });
@@ -4798,10 +4804,9 @@ test(
     await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.clear("id:wf-markdown-editor");
-    await app.type(
-      "id:wf-markdown-editor",
-      "---\nname: p3_diag_demo\nsteps: [{ id: broken\n---\n\nBody\n",
-    );
+    await app.paste("id:wf-markdown-editor", {
+      text: "---\nname: p3_diag_demo\nsteps: [{ id: broken\n---\n\nBody\n",
+    });
     await app.waitFor("id:wf-source-diagnostics-strip", { timeout: 10_000 });
     expect(app.texts().some((t) => /^L\d+\s+\[[A-Z_]+\]/.test(t))).toBe(true);
 
@@ -4836,9 +4841,8 @@ test(
     await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.clear("id:wf-markdown-editor");
-    await app.type(
-      "id:wf-markdown-editor",
-      [
+    await app.paste("id:wf-markdown-editor", {
+      text: [
         "---",
         "name: p3_rename_demo",
         "model: mock-smart",
@@ -4851,7 +4855,7 @@ test(
         "## summarize",
         "Summary: {{steps.check_order.output}} / {{context.check_order.last}}",
       ].join("\n"),
-    );
+    });
 
     await app.press("id:save-workflow-btn");
     await app.waitUntil(
@@ -4999,9 +5003,8 @@ test(
     await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.clear("id:wf-markdown-editor");
-    await app.type(
-      "id:wf-markdown-editor",
-      [
+    await app.paste("id:wf-markdown-editor", {
+      text: [
         "---",
         "name: child_echo",
         "title: 子流程回显",
@@ -5012,7 +5015,7 @@ test(
         "## child_reply",
         "Child handled: {{input.question}}",
       ].join("\n"),
-    );
+    });
     await app.press("id:save-workflow-btn");
     await app.waitUntil(
       () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
@@ -5031,9 +5034,8 @@ test(
     await app.press("id:wf-view-source");
     await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
     await app.clear("id:wf-markdown-editor");
-    await app.type(
-      "id:wf-markdown-editor",
-      [
+    await app.paste("id:wf-markdown-editor", {
+      text: [
         "---",
         "name: parent_dispatch",
         "title: 父级调度流程",
@@ -5044,7 +5046,7 @@ test(
         "## summarize_parent",
         "Parent summary from child: {{steps.call_child.output}}",
       ].join("\n"),
-    );
+    });
     await app.press("id:save-workflow-btn");
     await app.waitUntil(
       () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
@@ -5161,7 +5163,7 @@ test(
       await app.press("id:wf-view-source");
       await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
       await app.clear("id:wf-markdown-editor");
-      await app.type("id:wf-markdown-editor", lines.join("\n"));
+      await app.paste("id:wf-markdown-editor", { text: lines.join("\n") });
       await app.press("id:save-workflow-btn");
       await app.waitUntil(
         () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
@@ -5558,9 +5560,8 @@ test(
       { id: "finish_end", title: "流程结束", type: "end" },
     ]);
 
-    await app.type(
-      "id:wf-markdown-editor",
-      [
+    await app.paste("id:wf-markdown-editor", {
+      text: [
         "---",
         "name: tree_demo_wf",
         "title: 缩进流程树演示",
@@ -5580,7 +5581,7 @@ test(
         "## handle_err",
         "Recover from error",
       ].join("\n"),
-    );
+    });
 
     await app.press("id:wf-view-visual");
     await app.waitFor("id:wf-step-node-route_main", { timeout: 10_000 });
@@ -6816,6 +6817,7 @@ test(
 
       await app.press("id:settings-tab-customize");
       await app.waitFor("id:pref-reset-btn", { timeout: 10_000 });
+      await dismissVisibleToasts(app);
       await app.press("id:pref-reset-btn");
       await app.wait(200);
     } finally {
@@ -6882,7 +6884,7 @@ test(
         await app.press("id:wf-view-source");
         await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
         await app.clear("id:wf-markdown-editor");
-        await app.type("id:wf-markdown-editor", md);
+        await app.paste("id:wf-markdown-editor", { text: md });
         await app.press("id:save-workflow-btn");
         await app.waitUntil(
           () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
@@ -7378,9 +7380,8 @@ test(
       await app.press("id:wf-view-source");
       await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
       await app.clear("id:wf-markdown-editor");
-      await app.type(
-        "id:wf-markdown-editor",
-        [
+      await app.paste("id:wf-markdown-editor", {
+        text: [
           "---",
           `name: ${name}`,
           `title: ${title}`,
@@ -7390,7 +7391,7 @@ test(
           "## done",
           markerText,
         ].join("\n"),
-      );
+      });
       await app.press("id:save-workflow-btn");
       await app.waitUntil(
         () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
@@ -8190,6 +8191,104 @@ test(
     }
   },
   90_000,
+);
+
+test(
+  "renders multi-series LineChart with axes and legend inside a Workspace Panel",
+  async () => {
+    let appRef: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      const app = await open("./App.tsx", {
+        platform: "macos",
+        width: 1320,
+        height: 840,
+      });
+      appRef = app;
+
+      await app.waitFor("id:toggle-workspace-panels-btn", { timeout: 15_000 });
+      if (!app.shows("id:panel-detach-btn")) {
+        await app.press("id:toggle-workspace-panels-btn");
+      }
+
+      const ts0 = 1796778000000;
+      const ts1 = 1796778300000;
+      const ts2 = 1796778600000;
+      const fmtLocal = (ms: number) => {
+        const d = new Date(ms);
+        return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+      };
+      const expectedStart = fmtLocal(ts0);
+      const expectedEnd = fmtLocal(ts2);
+
+      const panelCode = [
+        `import { View, Text } from "nsh";`,
+        `import { LineChart } from "marklet:ui";`,
+        `export const panel = { title: "Line Chart Probe", icon: "activity", order: 99 };`,
+        `export default function ChartProbe() {`,
+        `  const rows = [`,
+        `    { time: "00:00", time_full: "00:00", ts_ms: ${ts0}, svc_0: 2, svc_1: 1, total: 3 },`,
+        `    { time: "00:05", time_full: "00:05", ts_ms: ${ts1}, svc_0: 5, svc_1: 0, total: 5 },`,
+        `    { time: "00:10", time_full: "00:10", ts_ms: ${ts2}, svc_0: 1, svc_1: 4, total: 5 },`,
+        `  ];`,
+        `  const series = [`,
+        `    { key: "svc_0", label: "nbop", total: 8 },`,
+        `    { key: "svc_1", label: "hs", total: 5 },`,
+        `  ];`,
+        `  return (`,
+        `    <View style={{ gap: 8 }}>`,
+        `      <Text>Multi-Series Fail Count</Text>`,
+        `      <LineChart data={rows} xKey="time" xTimeKey="ts_ms" yKey="total" tooltipTitleKey="time_full" series={series} height={180} curve="linear" dot={false} xTicks={3} showYAxis showLegend />`,
+        `    </View>`,
+        `  );`,
+        `}`,
+      ].join("\n");
+
+      const saveRes = await MarkletNative.request(
+        "PUT",
+        "/api/v1/workspaces/starter/panels/line_probe/source",
+        JSON.stringify({ content: panelCode }),
+      );
+      expect(JSON.parse(saveRes).error).toBeUndefined();
+
+      await app.press("id:toggle-workspace-panels-btn");
+      await app.wait(100);
+      if (!app.shows("id:panel-tab-line_probe")) {
+        await app.press("id:toggle-workspace-panels-btn");
+      }
+      await app.waitFor("id:panel-tab-line_probe", { timeout: 10_000 });
+      await app.press("id:panel-tab-line_probe");
+
+      await app.waitUntil(
+        () => {
+          const texts = app.texts();
+          return (
+            texts.some((t) => t.includes("Multi-Series Fail Count")) &&
+            texts.some((t) => t === "nbop") &&
+            texts.some((t) => t === "hs") &&
+            texts.some((t) => t === "8") &&
+            texts.some((t) => t === "5") &&
+            texts.some((t) => t === expectedStart) &&
+            texts.some((t) => t === expectedEnd)
+          );
+        },
+        { timeout: 12_000 },
+      );
+
+      expect(app.texts().some((t) => t.includes("Unsupported panel tag"))).toBe(false);
+    } finally {
+      try {
+        await MarkletNative.request(
+          "DELETE",
+          "/api/v1/workspaces/starter/panels/line_probe",
+          undefined,
+        );
+      } catch {
+        // ignore cleanup errors
+      }
+      appRef?.dispose();
+    }
+  },
+  60_000,
 );
 
 

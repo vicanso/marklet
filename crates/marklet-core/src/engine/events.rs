@@ -366,6 +366,10 @@ pub enum RunEvent {
         panel_name: String,
         revision: u64,
     },
+    PanelDisposed {
+        workspace_id: String,
+        panel_name: String,
+    },
     ServiceStatusChanged {
         workspace_id: String,
         service_id: String,

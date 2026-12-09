@@ -1065,6 +1065,10 @@ export type RunEvent =
       data: { workspace_id: string; panel_name: string; revision: number };
     }
   | {
+      event: "panel_disposed";
+      data: { workspace_id: string; panel_name: string };
+    }
+  | {
       event: "service_status_changed";
       data: { workspace_id: string; service_id: string };
     };

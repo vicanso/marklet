@@ -6,10 +6,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use marklet_core::config::actors::Actor;
 use marklet_core::config::connections::{load_connections_yaml, ConnectionConfig, ConnectionsYamlFile};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::workflow::DiagnosticSeverity;
 use marklet_core::config::workspace::WorkspaceConfig;
+use marklet_core::engine::events::{
+    ApprovalRequestRecord, ApprovalStatus, RunEvent, RunOrigin, RunRecord, RunStatus,
+};
+use marklet_core::llm::TokenUsage;
 use marklet_core::panels::{
     discover_workspace_panels, load_single_panel_bundle, starter_panel_template,
     transform_tsx_to_ts, validate_workspace_panels, PanelHostCallbacks, PanelNavCommand,
@@ -889,4 +894,232 @@ export default function AdaptivePanel(ctx: PanelCtx) {
     );
 
     sess.dispose();
+}
+
+fn sample_test_run(
+    workflow_name: &str,
+    origin_kind: &str,
+    status: RunStatus,
+    total_tokens: u64,
+) -> RunRecord {
+    RunRecord {
+        trace_id: format!("trc_{workflow_name}"),
+        session_id: "ses_test".to_string(),
+        workspace_id: "ws_panels".to_string(),
+        workspace_name: "Test".to_string(),
+        workflow_name: workflow_name.to_string(),
+        source: "test.md".to_string(),
+        origin: RunOrigin {
+            kind: origin_kind.to_string(),
+            trigger_id: None,
+        },
+        actor: Actor::default(),
+        parent_trace_id: None,
+        conversation_key: None,
+        conversation_owner: None,
+        status,
+        input_json: json!({}),
+        final_output: None,
+        error: None,
+        total_tokens: TokenUsage {
+            total_tokens,
+            ..Default::default()
+        },
+        latency_ms: 10,
+        started_at: "2026-01-01T00:00:00Z".to_string(),
+        finished_at: Some("2026-01-01T00:00:01Z".to_string()),
+    }
+}
+
+fn sample_test_approval(workflow_name: &str) -> ApprovalRequestRecord {
+    ApprovalRequestRecord {
+        approval_id: "apr_test".to_string(),
+        trace_id: format!("trc_{workflow_name}"),
+        session_id: "ses_test".to_string(),
+        workspace_id: "ws_panels".to_string(),
+        workflow_name: workflow_name.to_string(),
+        step_id: "s1".to_string(),
+        tool_name: "mock_tool".to_string(),
+        arguments: json!({}),
+        edited_args: None,
+        status: ApprovalStatus::Pending,
+        reason: None,
+        decided_by: None,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        decided_at: None,
+        expires_at: "2026-01-01T01:00:00Z".to_string(),
+    }
+}
+
+#[tokio::test]
+async fn panel_run_event_filters_and_paused_duration_tracking() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    fs::create_dir_all(ws.join("panels")).unwrap();
+
+    fs::write(
+        ws.join("panels/plain.tsx"),
+        r#"import { Text, View } from "nsh";
+export default function PlainPanel() {
+  return <View><Text>plain</Text></View>;
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("panels/filtered.tsx"),
+        r#"import { cleanup, signal, Text, View } from "nsh";
+import { Button } from "marklet:ui";
+export default function FilteredPanel(ctx: PanelCtx) {
+  const hits = signal(0);
+  const unsub = ctx.onRunEvent(
+    () => hits.update((n) => n + 1),
+    { events: ["run_finished"], workflows: ["sync-job"] },
+  );
+  cleanup(() => unsub());
+  return (
+    <View>
+      <Text testID="hits">{String(hits())}</Text>
+      <Button testID="unsub-btn" label="Unsub" onPress={() => unsub()} />
+    </View>
+  );
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("panels/no_patrol.tsx"),
+        r#"import { cleanup, signal, Text, View } from "nsh";
+export default function NoPatrolPanel(ctx: PanelCtx) {
+  const hits = signal(0);
+  const unsub = ctx.onRunEvent(
+    () => hits.update((n) => n + 1),
+    { ignoreEmptyPatrol: true },
+  );
+  cleanup(() => unsub());
+  return <View><Text testID="hits">{String(hits())}</Text></View>;
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("panels/wildcard.tsx"),
+        r#"import { cleanup, signal, Text, View } from "nsh";
+export default function WildcardPanel(ctx: PanelCtx) {
+  const hits = signal(0);
+  const unsub = ctx.onRunEvent(() => hits.update((n) => n + 1));
+  cleanup(() => unsub());
+  return <View><Text testID="hits">{String(hits())}</Text></View>;
+}
+"#,
+    )
+    .unwrap();
+
+    let conns = ConnectionsYamlFile::default();
+    let (store, _ws_rec) = setup_ws(&tmp).await;
+    let deps = PanelRuntimeDeps {
+        workspace_id: "ws_panels".to_string(),
+        workspace_dir: ws.to_path_buf(),
+        marklet_home: ws.to_path_buf(),
+        workspace_config: WorkspaceConfig::default(),
+        connections: BTreeMap::new(),
+        resolver: SecretResolver::new(ws.to_path_buf(), Some(ws)),
+        redactor: SecretRedactor::new(),
+        store,
+        rt_handle: tokio::runtime::Handle::current(),
+        callbacks: Arc::new(MockPanelCallbacks::new()),
+    };
+
+    let evt_sync_started = RunEvent::RunStarted {
+        run: sample_test_run("sync-job", "manual", RunStatus::Running, 0),
+    };
+    let evt_sync_finished = RunEvent::RunFinished {
+        run: sample_test_run("sync-job", "manual", RunStatus::Completed, 120),
+    };
+    let evt_patrol_empty = RunEvent::RunFinished {
+        run: sample_test_run("patrol", "schedule", RunStatus::Completed, 0),
+    };
+    let evt_patrol_active = RunEvent::RunFinished {
+        run: sample_test_run("patrol", "schedule", RunStatus::Completed, 42),
+    };
+    let evt_approval = RunEvent::ApprovalRequested {
+        approval: sample_test_approval("patrol"),
+    };
+
+    // 1. Plain panel with zero listeners rejects all RunEvents & tracks paused_duration cleanly
+    let (plain_bundle, diags) = load_single_panel_bundle(ws, "plain", &conns).unwrap();
+    assert!(diags.is_empty(), "{diags:?}");
+    let plain = PanelSessionHandle::spawn(plain_bundle, deps.clone(), PanelWorkbenchState::default());
+    assert!(!plain.has_run_event_listeners());
+    assert!(!plain.accepts_run_event(&evt_sync_finished));
+    assert!(plain.paused_duration().is_none());
+
+    plain.set_paused(true);
+    let d1 = plain.paused_duration().expect("paused_duration after set_paused(true)");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    plain.set_paused(true); // repeated pause must NOT reset paused_since
+    let d2 = plain.paused_duration().expect("paused_duration preserved");
+    assert!(d2 >= d1 + Duration::from_millis(20), "d1={d1:?}, d2={d2:?}");
+
+    plain.set_paused(false);
+    assert!(plain.paused_duration().is_none());
+    plain.dispose();
+
+    // 2. Filtered listener matches only configured event + workflow and clears on unsub()
+    let (flt_bundle, diags) = load_single_panel_bundle(ws, "filtered", &conns).unwrap();
+    assert!(diags.is_empty(), "{diags:?}");
+    let flt = PanelSessionHandle::spawn(flt_bundle, deps.clone(), PanelWorkbenchState::default());
+    assert!(flt.has_run_event_listeners());
+    assert!(flt.accepts_run_event(&evt_sync_finished));
+    assert!(!flt.accepts_run_event(&evt_sync_started));
+    assert!(!flt.accepts_run_event(&evt_patrol_empty));
+    assert!(!flt.accepts_run_event(&evt_approval));
+
+    // Also test in-JS delivery + unsub
+    flt.notify_run_event(serde_json::to_string(&evt_patrol_empty).unwrap());
+    flt.notify_run_event(serde_json::to_string(&evt_sync_finished).unwrap());
+    let snap_hit = flt.get_snapshot().await.unwrap();
+    assert_eq!(
+        collect_text(find_node(snap_hit.root.as_ref().unwrap(), "hits").unwrap()),
+        "1"
+    );
+
+    let unsub_cb = find_node(snap_hit.root.as_ref().unwrap(), "unsub-btn")
+        .unwrap()
+        .props
+        .get("onPress")
+        .unwrap()
+        .get("__cb")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    flt.invoke_event(unsub_cb, None).await.unwrap();
+    assert!(!flt.has_run_event_listeners());
+    assert!(!flt.accepts_run_event(&evt_sync_finished));
+    flt.dispose();
+
+    // 3. ignoreEmptyPatrol drops 0-token scheduled completion while accepting token>0 & manual
+    let (np_bundle, diags) = load_single_panel_bundle(ws, "no_patrol", &conns).unwrap();
+    assert!(diags.is_empty(), "{diags:?}");
+    let np = PanelSessionHandle::spawn(np_bundle, deps.clone(), PanelWorkbenchState::default());
+    assert!(np.has_run_event_listeners());
+    assert!(!np.accepts_run_event(&evt_patrol_empty));
+    assert!(np.accepts_run_event(&evt_patrol_active));
+    assert!(np.accepts_run_event(&evt_sync_started));
+    assert!(np.accepts_run_event(&evt_approval));
+    np.dispose();
+
+    // 4. Unfiltered listener remains backward-compatible across all 4 forwardable events
+    let (wc_bundle, diags) = load_single_panel_bundle(ws, "wildcard", &conns).unwrap();
+    assert!(diags.is_empty(), "{diags:?}");
+    let wc = PanelSessionHandle::spawn(wc_bundle, deps, PanelWorkbenchState::default());
+    assert!(wc.accepts_run_event(&evt_sync_started));
+    assert!(wc.accepts_run_event(&evt_sync_finished));
+    assert!(wc.accepts_run_event(&evt_patrol_empty));
+    assert!(wc.accepts_run_event(&evt_approval));
+    wc.dispose();
 }

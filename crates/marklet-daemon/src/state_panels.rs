@@ -3,6 +3,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use marklet_core::config::connections::{load_connections_yaml, ConnectionConfig};
 use marklet_core::config::workflow::DiagnosticSeverity;
@@ -175,8 +176,12 @@ fn error_snapshot(panel_name: &str, paused: bool, message: String) -> PanelState
     }
 }
 
+const PANEL_IDLE_DISPOSE_AFTER: Duration = Duration::from_secs(180);
+const PANEL_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
 impl DaemonState {
-    /// Subscribes to daemon `RunEvent`s and forwards relevant workspace run/approval updates to unpaused panels.
+    /// Subscribes to daemon `RunEvent`s, forwards matching updates to unpaused panels, and
+    /// periodically sweeps paused idle panels.
     pub(crate) async fn start_panel_event_forwarder(self: &Arc<Self>) {
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         {
@@ -190,9 +195,18 @@ impl DaemonState {
         let mut rx = self.events_tx.subscribe();
         let state_weak = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut idle_sweep = tokio::time::interval(PANEL_IDLE_SWEEP_INTERVAL);
+            idle_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            idle_sweep.tick().await;
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
+                    _ = idle_sweep.tick() => {
+                        let Some(state) = state_weak.upgrade() else {
+                            break;
+                        };
+                        let _ = state.dispose_idle_paused_panels(PANEL_IDLE_DISPOSE_AFTER).await;
+                    }
                     res = rx.recv() => {
                         match res {
                             Ok(evt) => {
@@ -212,16 +226,23 @@ impl DaemonState {
                                 let Some(state) = state_weak.upgrade() else {
                                     break;
                                 };
-                                let Ok(evt_json) = serde_json::to_string(&evt) else {
-                                    continue;
-                                };
                                 let targets: Vec<PanelSessionHandle> = {
                                     let guard = state.panel_sessions.read().await;
                                     guard
                                         .iter()
-                                        .filter(|((w, _), sess)| w == ws_id && !sess.is_paused())
+                                        .filter(|((w, _), sess)| {
+                                            w == ws_id
+                                                && !sess.is_paused()
+                                                && sess.accepts_run_event(&evt)
+                                        })
                                         .map(|(_, sess)| sess.clone())
                                         .collect()
+                                };
+                                if targets.is_empty() {
+                                    continue;
+                                }
+                                let Ok(evt_json) = serde_json::to_string(&evt) else {
+                                    continue;
                                 };
                                 for sess in targets {
                                     sess.notify_run_event(evt_json.clone());
@@ -529,14 +550,52 @@ impl DaemonState {
                 .collect()
         };
         for (ws_key, panel_key, sess) in sessions {
-            if keep_set.contains(&(ws_key, panel_key)) {
-                sess.set_paused(false);
+            let should_pause = if keep_set.contains(&(ws_key, panel_key)) {
+                false
+            } else if !keep_set.is_empty() {
+                true
             } else if let Some(p) = paused {
-                sess.set_paused(p);
+                p
+            } else {
+                sess.is_paused()
+            };
+            sess.set_paused(should_pause);
+            if !should_pause {
+                let _ = sess.update_workbench(workbench.clone()).await;
             }
-            let _ = sess.update_workbench(workbench.clone()).await;
         }
         Ok(())
+    }
+
+    /// Disposes panel QuickJS VMs that have been continuously paused for at least `idle_threshold`,
+    /// freeing their OS threads and heaps and notifying the frontend to drop cached snapshots.
+    pub async fn dispose_idle_paused_panels(&self, idle_threshold: Duration) -> usize {
+        let removed: Vec<(String, String, PanelSessionHandle)> = {
+            let mut guard = self.panel_sessions.write().await;
+            let stale_keys: Vec<(String, String)> = guard
+                .iter()
+                .filter(|(_, sess)| {
+                    sess.is_paused()
+                        && sess
+                            .paused_duration()
+                            .is_some_and(|d| d >= idle_threshold)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            stale_keys
+                .into_iter()
+                .filter_map(|k| guard.remove(&k).map(|sess| (k.0, k.1, sess)))
+                .collect()
+        };
+        let count = removed.len();
+        for (workspace_id, panel_name, sess) in removed {
+            sess.dispose();
+            let _ = self.events_tx.send(RunEvent::PanelDisposed {
+                workspace_id,
+                panel_name,
+            });
+        }
+        count
     }
 
     /// Disposes mounted panel QuickJS VMs for one workspace, a single panel, or all workspaces,

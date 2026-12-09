@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use crate::config::connections::ConnectionConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::workspace::WorkspaceConfig;
+use crate::engine::events::{RunEvent, RunStatus};
 use crate::registry::ts_conn::{register_conn_kv_natives, SandboxBridgeDeps};
 use crate::registry::ts_globals::{register_web_globals_natives, SandboxTimerState};
 use crate::registry::ts_http::execute_sandbox_http_bridge_json;
@@ -32,6 +33,53 @@ use super::types::{
 
 const PANEL_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const PANEL_CALL_BUDGET_MS: u64 = 2_000;
+const PANEL_GC_EVENT_INTERVAL: u32 = 32;
+const PANEL_GC_MIN_INTERVAL: Duration = Duration::from_secs(30);
+const PANEL_IDLE_GC_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Host-evaluated filter rule mirroring a single `ctx.onRunEvent(listener, filter?)` registration.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct PanelRunEventRule {
+    #[serde(default)]
+    pub events: HashSet<String>,
+    #[serde(default)]
+    pub workflows: HashSet<String>,
+    #[serde(default, alias = "ignoreEmptyPatrol")]
+    pub ignore_empty_patrol: bool,
+}
+
+impl PanelRunEventRule {
+    /// Returns whether `evt` matches this listener's filter criteria.
+    pub fn matches(&self, evt: &RunEvent) -> bool {
+        let (event_name, workflow_name, is_empty_patrol) = match evt {
+            RunEvent::RunStarted { run } => ("run_started", run.workflow_name.as_str(), false),
+            RunEvent::RunFinished { run } => {
+                let empty_patrol = run.origin.kind == "schedule"
+                    && run.parent_trace_id.is_none()
+                    && run.status == RunStatus::Completed
+                    && run.total_tokens.total_tokens == 0;
+                ("run_finished", run.workflow_name.as_str(), empty_patrol)
+            }
+            RunEvent::ApprovalRequested { approval } => {
+                ("approval_requested", approval.workflow_name.as_str(), false)
+            }
+            RunEvent::ApprovalResolved { approval } => {
+                ("approval_resolved", approval.workflow_name.as_str(), false)
+            }
+            _ => return false,
+        };
+        if !self.events.is_empty() && !self.events.contains(event_name) {
+            return false;
+        }
+        if !self.workflows.is_empty() && !self.workflows.contains(workflow_name) {
+            return false;
+        }
+        if self.ignore_empty_patrol && is_empty_patrol {
+            return false;
+        }
+        true
+    }
+}
 
 /// Host callbacks injected into a running Workspace Panel sandbox (typically implemented by `DaemonState`).
 pub trait PanelHostCallbacks: Send + Sync {
@@ -99,6 +147,8 @@ pub struct PanelSessionHandle {
     tx: Sender<PanelCmd>,
     latest: Arc<Mutex<PanelStateSnapshot>>,
     paused: Arc<AtomicBool>,
+    paused_since: Arc<Mutex<Option<Instant>>>,
+    run_event_filters: Arc<RwLock<Vec<PanelRunEventRule>>>,
 }
 
 impl PanelSessionHandle {
@@ -131,11 +181,14 @@ impl PanelSessionHandle {
         };
         let latest = Arc::new(Mutex::new(initial_snap));
         let paused = Arc::new(AtomicBool::new(false));
+        let paused_since = Arc::new(Mutex::new(None));
+        let run_event_filters = Arc::new(RwLock::new(Vec::new()));
         let (tx, rx) = mpsc::channel::<PanelCmd>();
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
 
         let latest_bg = latest.clone();
         let paused_bg = paused.clone();
+        let filters_bg = run_event_filters.clone();
         let name_bg = panel_name.clone();
         std::thread::Builder::new()
             .name(format!("marklet-panel-{name_bg}"))
@@ -148,6 +201,7 @@ impl PanelSessionHandle {
                     rx,
                     latest_bg,
                     paused_bg,
+                    filters_bg,
                     ready_tx,
                 );
             })
@@ -159,11 +213,40 @@ impl PanelSessionHandle {
             tx,
             latest,
             paused,
+            paused_since,
+            run_event_filters,
         }
     }
 
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Returns how long this panel has been continuously paused, or `None` when active.
+    pub fn paused_duration(&self) -> Option<Duration> {
+        if !self.is_paused() {
+            return None;
+        }
+        self.paused_since
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|started| started.elapsed()))
+    }
+
+    /// Returns whether the panel currently has at least one `ctx.onRunEvent` subscriber.
+    pub fn has_run_event_listeners(&self) -> bool {
+        self.run_event_filters
+            .read()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Evaluates whether `evt` should be serialized and dispatched to this panel's QuickJS runtime.
+    pub fn accepts_run_event(&self, evt: &RunEvent) -> bool {
+        self.run_event_filters
+            .read()
+            .map(|rules| rules.iter().any(|rule| rule.matches(evt)))
+            .unwrap_or(false)
     }
 
     pub fn latest_snapshot(&self) -> PanelStateSnapshot {
@@ -246,6 +329,15 @@ impl PanelSessionHandle {
 
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
+        if let Ok(mut g) = self.paused_since.lock() {
+            if paused {
+                if g.is_none() {
+                    *g = Some(Instant::now());
+                }
+            } else {
+                *g = None;
+            }
+        }
         let _ = self.tx.send(PanelCmd::SetPaused { paused });
     }
 
@@ -355,6 +447,7 @@ fn run_panel_thread(
     rx: Receiver<PanelCmd>,
     latest: Arc<Mutex<PanelStateSnapshot>>,
     paused_flag: Arc<AtomicBool>,
+    run_event_filters: Arc<RwLock<Vec<PanelRunEventRule>>>,
     ready_tx: Sender<()>,
 ) {
     crate::ensure_tls_provider();
@@ -494,6 +587,23 @@ fn run_panel_thread(
                             g.remove(0);
                         }
                         g.push(line);
+                    }
+                })
+                .catch(&qctx)
+                .map_err(|e| format_qjs_error(&qctx, e))?,
+            )
+            .catch(&qctx)
+            .map_err(|e| format_qjs_error(&qctx, e))?;
+
+        let filters_ref = run_event_filters.clone();
+        globals
+            .set(
+                "__marklet_panel_set_run_event_filters",
+                Function::new(qctx.clone(), move |rules_json: String| {
+                    let parsed = serde_json::from_str::<Vec<PanelRunEventRule>>(&rules_json)
+                        .unwrap_or_default();
+                    if let Ok(mut g) = filters_ref.write() {
+                        *g = parsed;
                     }
                 })
                 .catch(&qctx)
@@ -827,9 +937,9 @@ fn run_panel_thread(
     drain_and_publish(true, paused, false);
     let _ = ready_tx.send(());
 
-    let flush_due_timers = |paused_val: bool| {
+    let flush_due_timers = |paused_val: bool| -> bool {
         if paused_val {
-            return;
+            return false;
         }
         let due_ids = timer_state.take_due(Instant::now());
         if !due_ids.is_empty() {
@@ -855,21 +965,49 @@ fn run_panel_thread(
             } else {
                 drain_and_publish(false, paused_val, true);
             }
+            return true;
         } else if rt.is_job_pending() {
             drain_and_publish(false, paused_val, true);
+            return true;
         }
+        false
     };
 
+    let mut events_since_gc: u32 = 0;
+    let mut last_gc_at = Instant::now();
+    let mut last_activity_at = Instant::now();
+
     loop {
+        let mut waiting_for_idle_gc = false;
         let next_msg = if paused {
             rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         } else if rt.is_job_pending() {
             rx.recv_timeout(Duration::from_millis(2))
-        } else if let Some(tw) = timer_state.next_wakeup() {
-            let wait_timeout = tw.saturating_duration_since(Instant::now());
-            rx.recv_timeout(wait_timeout)
         } else {
-            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            let timer_wait = timer_state
+                .next_wakeup()
+                .map(|tw| tw.saturating_duration_since(Instant::now()));
+            let idle_gc_wait = if events_since_gc > 0 {
+                Some(PANEL_IDLE_GC_TIMEOUT.saturating_sub(last_activity_at.elapsed()))
+            } else {
+                None
+            };
+            match (timer_wait, idle_gc_wait) {
+                (Some(tw), Some(gw)) => {
+                    if gw <= tw {
+                        waiting_for_idle_gc = true;
+                        rx.recv_timeout(gw)
+                    } else {
+                        rx.recv_timeout(tw)
+                    }
+                }
+                (Some(tw), None) => rx.recv_timeout(tw),
+                (None, Some(gw)) => {
+                    waiting_for_idle_gc = true;
+                    rx.recv_timeout(gw)
+                }
+                (None, None) => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            }
         };
 
         match next_msg {
@@ -882,18 +1020,24 @@ fn run_panel_thread(
                     }
                 });
                 *call_deadline.lock().unwrap() = None;
+                if let Ok(mut g) = run_event_filters.write() {
+                    g.clear();
+                }
                 aborted_flag.store(true, Ordering::SeqCst);
                 break;
             }
             Ok(PanelCmd::SetPaused { paused: next_paused }) => {
+                let was_paused = paused;
                 paused = next_paused;
                 paused_flag.store(paused, Ordering::Relaxed);
                 {
                     let mut g = latest.lock().expect("latest");
                     g.paused = paused;
                 }
-                if paused {
+                if paused && !was_paused {
                     rt.run_gc();
+                    events_since_gc = 0;
+                    last_gc_at = Instant::now();
                 }
             }
             Ok(PanelCmd::InvokeEvent {
@@ -925,6 +1069,8 @@ fn run_panel_thread(
                         snap
                     }
                 };
+                events_since_gc = events_since_gc.saturating_add(1);
+                last_activity_at = Instant::now();
                 let _ = reply.send(snap);
             }
             Ok(PanelCmd::UpdateWorkbench { workbench, reply }) => {
@@ -947,6 +1093,8 @@ fn run_panel_thread(
                     Err(e) => publish_error(e, paused),
                     Ok(()) => drain_and_publish(false, paused, false),
                 };
+                events_since_gc = events_since_gc.saturating_add(1);
+                last_activity_at = Instant::now();
                 let _ = reply.send(snap);
             }
             Ok(PanelCmd::UpdateViewport { viewport, reply }) => {
@@ -969,25 +1117,36 @@ fn run_panel_thread(
                     Err(e) => publish_error(e, paused),
                     Ok(()) => drain_and_publish(false, paused, false),
                 };
+                events_since_gc = events_since_gc.saturating_add(1);
+                last_activity_at = Instant::now();
                 let _ = reply.send(snap);
             }
             Ok(PanelCmd::NotifyRunEvent { event_json }) => {
                 if !paused {
                     *call_deadline.lock().unwrap() =
                         Some(Instant::now() + Duration::from_millis(PANEL_CALL_BUDGET_MS));
-                    let _ = ctx.with(|qctx| {
+                    let needs_drain = ctx.with(|qctx| {
                         if let Ok(fn_evt) =
                             qctx.globals().get::<_, Function>("__marklet_panel_notify_run_event")
                         {
-                            let _ = fn_evt.call::<_, ()>((event_json,));
+                            fn_evt.call::<_, bool>((event_json,)).unwrap_or(true)
+                        } else {
+                            false
                         }
                     });
                     *call_deadline.lock().unwrap() = None;
-                    drain_and_publish(false, paused, true);
+                    if needs_drain || rt.is_job_pending() {
+                        drain_and_publish(false, paused, true);
+                    }
+                    events_since_gc = events_since_gc.saturating_add(1);
+                    last_activity_at = Instant::now();
                 }
             }
             Ok(PanelCmd::GetSnapshot { reply }) => {
-                flush_due_timers(paused);
+                if flush_due_timers(paused) {
+                    events_since_gc = events_since_gc.saturating_add(1);
+                    last_activity_at = Instant::now();
+                }
                 let mut g = latest.lock().expect("latest");
                 let snap = g.clone();
                 g.nav_commands.clear();
@@ -1002,12 +1161,34 @@ fn run_panel_thread(
                     }
                 });
                 *call_deadline.lock().unwrap() = None;
+                if let Ok(mut g) = run_event_filters.write() {
+                    g.clear();
+                }
                 aborted_flag.store(true, Ordering::SeqCst);
                 break;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if waiting_for_idle_gc && !paused && !rt.is_job_pending() && events_since_gc > 0 {
+                    rt.run_gc();
+                    events_since_gc = 0;
+                    last_gc_at = Instant::now();
+                }
+            }
         }
 
-        flush_due_timers(paused);
+        if flush_due_timers(paused) {
+            events_since_gc = events_since_gc.saturating_add(1);
+            last_activity_at = Instant::now();
+        }
+
+        if !paused
+            && !rt.is_job_pending()
+            && events_since_gc >= PANEL_GC_EVENT_INTERVAL
+            && last_gc_at.elapsed() >= PANEL_GC_MIN_INTERVAL
+        {
+            rt.run_gc();
+            events_since_gc = 0;
+            last_gc_at = Instant::now();
+        }
     }
 }

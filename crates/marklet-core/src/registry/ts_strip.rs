@@ -225,7 +225,7 @@ fn process_tokens(
             }
             if cursor < len && toks[cursor].kind == TokKind::LParen {
                 if let Some(rp_idx) = find_matching_paren(toks, cursor) {
-                    strip_param_list_inner(toks, cursor, rp_idx, erasures);
+                    strip_param_list_inner(toks, src, cursor, rp_idx, erasures);
                     if let Some(after_ret) = try_strip_return_type(toks, src, rp_idx, true, erasures) {
                         i = after_ret;
                         continue;
@@ -264,7 +264,7 @@ fn process_tokens(
                             erasures.push(tok.start..toks[gt_idx].end);
                             if let Some(rp) = find_matching_paren(toks, lp) {
                                 if is_arrow_fn {
-                                    strip_param_list_inner(toks, lp, rp, erasures);
+                                    strip_param_list_inner(toks, src, lp, rp, erasures);
                                     let _ = try_strip_return_type(toks, src, rp, false, erasures);
                                 }
                             }
@@ -280,7 +280,7 @@ fn process_tokens(
         if tok.kind == TokKind::LParen {
             if let Some(rp_idx) = find_matching_paren(toks, i) {
                 if is_arrow_or_method_params(toks, src, i, rp_idx) {
-                    strip_param_list_inner(toks, i, rp_idx, erasures);
+                    strip_param_list_inner(toks, src, i, rp_idx, erasures);
                     let _ = try_strip_return_type(toks, src, rp_idx, false, erasures);
                 }
             }

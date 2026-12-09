@@ -59,3 +59,38 @@ export default async function () { return fs.existsSync("."); }
     let err = strip_typescript_for_sandbox(ts).unwrap_err();
     assert!(err.contains("runtime"));
 }
+
+#[test]
+fn strips_nested_generic_closing_angles() {
+    let ts = r#"
+type NestedMap = Map<string, Array<Record<string, unknown>>>;
+
+function wrap(x: Array<Record<string, unknown>>): Promise<Array<Record<string, unknown>>> {
+  return Promise.resolve(x);
+}
+
+const arrowWrap = (x: Array<Map<string, Set<number>>>): Array<Map<string, Set<number>>> => x;
+
+export default async function (input: Record<string, unknown>) {
+  const rows: Array<Record<string, unknown>> = [];
+  const deep: Array<Map<string, Set<number>>> = [];
+  const castRows = (input.rows ?? []) as Array<Record<string, unknown>>;
+  const m: NestedMap = new Map<string, Array<Record<string, unknown>>>();
+  void deep;
+  void m;
+  void arrowWrap(deep);
+  rows.push(...castRows);
+  return await wrap(rows);
+}
+"#;
+    let js = strip_typescript_for_sandbox(ts).expect("strip nested generics succeeds");
+    assert!(js.contains("const rows   = [];") || js.contains("const rows  = [];") || js.contains("const rows"));
+    use rquickjs::CatchResultExt;
+    let rt = rquickjs::Runtime::new().unwrap();
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+    ctx.with(|qctx| {
+        qctx.compile(js.as_str(), "nested_generics.js", true)
+            .catch(&qctx)
+            .unwrap_or_else(|e| panic!("QuickJS compile failed: {e}\n---JS---\n{js}"));
+    });
+}

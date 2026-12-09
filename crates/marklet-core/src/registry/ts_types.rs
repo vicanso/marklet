@@ -438,7 +438,16 @@ interface PanelCtx {
   };
   readonly workbench: PanelWorkbench;
   readonly viewport: PanelViewport;
-  onRunEvent(listener: (event: { event: string; [key: string]: unknown }) => void): () => void;
+  onRunEvent(
+    listener: (event: { event: string; [key: string]: unknown }) => void,
+    filter?: {
+      readonly events?: ReadonlyArray<
+        "run_started" | "run_finished" | "approval_requested" | "approval_resolved"
+      >;
+      readonly workflows?: readonly string[];
+      readonly ignoreEmptyPatrol?: boolean;
+    },
+  ): () => void;
   hash(algo: "sha1" | "sha256", text: string): string;
   log(...args: unknown[]): void;
 }
@@ -488,10 +497,10 @@ declare module "marklet:ui" {
   export const Badge: (props: { label: string; variant?: "neutral" | "accent" | "info" | "warn" | "danger"; size?: "sm"; testID?: string }) => unknown;
   export const Indicator: (props: { status: "online" | "running" | "queued" | "waiting" | "done" | "idle" | "error"; label?: string }) => unknown;
   export const Field: (props: { label: string; description?: string; error?: string; required?: boolean; children?: unknown }) => unknown;
-  export const Input: (props: { value: string; placeholder?: string; multiline?: boolean; disabled?: boolean; testID?: string; onChange?: (v: string) => void; onSubmit?: () => void }) => unknown;
+  export const Input: (props: { value: string; placeholder?: string; multiline?: boolean; disabled?: boolean; style?: Record<string, unknown>; testID?: string; onChange?: (v: string) => void; onSubmit?: () => void }) => unknown;
   export const NumberField: (props: { value: number; min?: number; max?: number; step?: number; width?: number; disabled?: boolean; testID?: string; onChange?: (v: number) => void }) => unknown;
   export const SelectField: (props: { value: string | null; items: Array<{ label: string; value: string }>; placeholder?: string; searchable?: boolean; testID?: string; onChange?: (v: string | null) => void }) => unknown;
-  export const Segmented: (props: { value: string; options: Array<{ value: string; label: string; testID?: string }>; size?: "small" | "default"; testID?: string; onChange?: (v: string) => void }) => unknown;
+  export const Segmented: (props: { value: string; options: Array<{ value: string; label: string; testID?: string }>; size?: "small" | "default"; fill?: boolean; testID?: string; onChange?: (v: string) => void }) => unknown;
   export const Switch: (props: { checked: boolean; label?: string; disabled?: boolean; testID?: string; onChange?: (checked: boolean) => void }) => unknown;
   export const Checkbox: (props: { checked: boolean; label?: string; description?: string; disabled?: boolean; testID?: string; onChange?: (checked: boolean) => void }) => unknown;
   export const Table: (props: { columns: Array<{ key: string; title: string; numeric?: boolean; width?: number; grow?: number; minWidth?: number }>; data: Array<Record<string, unknown>>; height?: number; stripe?: boolean; testID?: string; onRowPress?: (row: Record<string, unknown>, index: number) => void }) => unknown;
@@ -500,9 +509,9 @@ declare module "marklet:ui" {
   export const TextView: (props: { markdown: string }) => unknown;
   export const MarkdownView: (props: { markdown: string }) => unknown;
   export const CodeBlock: (props: { text: string; style?: Record<string, unknown> }) => unknown;
-  export const Plot: (props: { type?: "bar" | "line"; data: Array<Record<string, unknown>>; xKey: string; yKey: string; height?: number; color?: string }) => unknown;
+  export const Plot: (props: { type?: "bar" | "line"; data: Array<Record<string, unknown>>; xKey: string; xTimeKey?: string; yKey?: string; series?: Array<{ key: string; label?: string; color?: string; total?: number }>; curve?: "natural" | "linear" | "stepAfter"; dot?: boolean; strokeWidth?: number; xTicks?: number; showYAxis?: boolean; showLegend?: boolean; tooltipTitleKey?: string; height?: number; color?: string }) => unknown;
   export const BarChart: (props: { data: Array<Record<string, unknown>>; xKey: string; yKey: string; height?: number; color?: string }) => unknown;
-  export const LineChart: (props: { data: Array<Record<string, unknown>>; xKey: string; yKey: string; height?: number; color?: string }) => unknown;
+  export const LineChart: (props: { data: Array<Record<string, unknown>>; xKey: string; xTimeKey?: string; yKey?: string; series?: Array<{ key: string; label?: string; color?: string; total?: number }>; curve?: "natural" | "linear" | "stepAfter"; dot?: boolean; strokeWidth?: number; xTicks?: number; showYAxis?: boolean; showLegend?: boolean; tooltipTitleKey?: string; height?: number; color?: string }) => unknown;
   export const Empty: (props: { icon?: string; title: string; description?: string; action?: unknown }) => unknown;
   export const Spinner: (props: { size?: number; tint?: string }) => unknown;
   export const Separator: (props: { style?: Record<string, unknown> }) => unknown;

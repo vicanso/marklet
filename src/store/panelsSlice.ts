@@ -497,6 +497,18 @@ export async function fetchPanelSnapshot(
   }
 }
 
+export function clearDisposedPanelSnapshot(workspaceId: string, panelName: string): void {
+  const key = panelKey(workspaceId, panelName);
+  clearViewportTimer(key);
+  if (!(key in untracked(storeSignals.panelSnapshots))) return;
+  storeSignals.panelSnapshots.update((prev) => {
+    if (!(key in prev)) return prev;
+    const next = { ...prev };
+    delete next[key];
+    return next;
+  });
+}
+
 export function dispatchPanelUiEvent(
   name: string,
   handlerId: string,
@@ -521,9 +533,15 @@ export function dispatchPanelUiEvent(
           applyPanelSnapshot(workspaceId, res.snapshot);
         }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("is not mounted") && isPanelActiveLocally(name, workspaceId)) {
+          clearDisposedPanelSnapshot(workspaceId, name);
+          await mountPanel(name, workspaceId);
+          return;
+        }
         pushToast({
           title: L(`Panel action failed (${name})`, `面板交互失败 (${name})`),
-          description: err instanceof Error ? err.message : String(err),
+          description: msg,
           tone: "danger",
         });
       }

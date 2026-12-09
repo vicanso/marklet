@@ -190,23 +190,90 @@ function KeyValueListWidget(props: { node: () => PanelUiNode }): JSX.Element {
   );
 }
 
+const SERIES_PALETTE = () => [
+  "#f2495c",
+  "#5794f2",
+  "#73bf69",
+  "#f2cc0c",
+  "#ff9830",
+  "#b877d9",
+  "#14b8a6",
+  "#ec4899",
+  "#38bdf8",
+  "#a3e635",
+  "#fb7185",
+  "#818cf8",
+  "#22c55e",
+  "#f59e0b",
+  "#06b6d4",
+  "#c084fc",
+];
+
+function formatLocalPlotTime(ms: number, includeDate: boolean): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return includeDate ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}` : hm;
+}
+
+function shouldIncludePlotDate(rows: Array<Record<string, unknown>>, timeKey: string): boolean {
+  if (!timeKey || rows.length < 2) return false;
+  const first = Number(rows[0]?.[timeKey]);
+  const last = Number(rows[rows.length - 1]?.[timeKey]);
+  if (!Number.isFinite(first) || !Number.isFinite(last)) return false;
+  return Math.abs(last - first) > 24 * 3600 * 1000;
+}
+
+interface PlotSeriesConfig {
+  key: string;
+  label: string;
+  color: string;
+  total?: number;
+}
+
 function PanelPlotWidget(props: { node: () => PanelUiNode; kind: "bar" | "line" }): JSX.Element {
   const p = () => props.node().props;
+  const hoveredIndex = signal<number | null>(null);
   const data = () => {
     const raw = p().data;
     return Array.isArray(raw) ? (raw as Array<Record<string, unknown>>) : [];
   };
   const xKey = () => String(p().xKey ?? "x");
   const yKey = () => String(p().yKey ?? "y");
+  const xTimeKey = () => {
+    const raw = p().xTimeKey;
+    return typeof raw === "string" ? raw.trim() : "";
+  };
+  const tooltipTitleKey = () => String(p().tooltipTitleKey ?? xKey());
   const height = () => (typeof p().height === "number" ? (p().height as number) : 140);
   const accent = () => resolveTokenString(p().color) ?? colors.accent;
-  const maxY = () => {
-    let m = 1;
-    for (const row of data()) {
-      const v = Number(row[yKey()] ?? 0);
-      if (Number.isFinite(v) && v > m) m = v;
+  const rawSeries = () => {
+    const raw = p().series;
+    return Array.isArray(raw)
+      ? (raw as Array<{ key?: unknown; label?: unknown; color?: unknown; total?: unknown }>)
+      : [];
+  };
+  const hasExplicitSeries = () => rawSeries().length > 0;
+  const effectiveSeries = (): PlotSeriesConfig[] => {
+    const raw = rawSeries();
+    if (raw.length > 0) {
+      const palette = SERIES_PALETTE();
+      const mapped = raw
+        .map((s, idx) => {
+          const key = String(s.key ?? "").trim();
+          const total =
+            typeof s.total === "number" && Number.isFinite(s.total) ? s.total : undefined;
+          return {
+            key,
+            label: String(s.label ?? key),
+            color: resolveTokenString(s.color) ?? palette[idx % palette.length],
+            total,
+          };
+        })
+        .filter((s) => s.key.length > 0);
+      if (mapped.length > 0) return mapped;
     }
-    return m;
+    return [{ key: yKey(), label: yKey(), color: accent() }];
   };
   const effectiveType = () =>
     props.node().kind === "Plot" && p().type === "line"
@@ -214,6 +281,75 @@ function PanelPlotWidget(props: { node: () => PanelUiNode; kind: "bar" | "line" 
       : props.node().kind === "Plot" && p().type === "bar"
         ? "bar"
         : props.kind;
+  const curve = (): "natural" | "linear" | "stepAfter" => {
+    const raw = p().curve;
+    if (raw === "natural" || raw === "linear" || raw === "stepAfter") return raw;
+    return hasExplicitSeries() ? "linear" : "natural";
+  };
+  const showDots = () =>
+    typeof p().dot === "boolean"
+      ? Boolean(p().dot)
+      : !hasExplicitSeries() || data().length <= 16;
+  const strokeWidth = () =>
+    typeof p().strokeWidth === "number" && Number.isFinite(p().strokeWidth)
+      ? Math.max(1, p().strokeWidth as number)
+      : 2;
+  const xTicks = () =>
+    typeof p().xTicks === "number" && Number.isFinite(p().xTicks)
+      ? Math.max(2, Math.round(p().xTicks as number))
+      : 5;
+  const showYAxis = () =>
+    typeof p().showYAxis === "boolean" ? Boolean(p().showYAxis) : hasExplicitSeries();
+  const showLegend = () =>
+    typeof p().showLegend === "boolean" ? Boolean(p().showLegend) : hasExplicitSeries();
+  const maxY = () => {
+    let m = 1;
+    const seriesList = effectiveSeries();
+    for (const row of data()) {
+      for (const s of seriesList) {
+        const v = Number(row[s.key] ?? 0);
+        if (Number.isFinite(v) && v > m) m = v;
+      }
+    }
+    return m;
+  };
+  const xTickValues = (): number[] => {
+    const len = data().length;
+    if (len <= 0) return [];
+    if (len === 1) return [0];
+    const desired = Math.max(2, Math.min(len, xTicks()));
+    const out: number[] = [];
+    for (let i = 0; i < desired; i += 1) {
+      const idx = Math.round((i * (len - 1)) / (desired - 1));
+      if (out.length === 0 || out[out.length - 1] !== idx) {
+        out.push(idx);
+      }
+    }
+    return out;
+  };
+  const hoveredRow = () => {
+    const i = hoveredIndex();
+    return i !== null ? (data()[i] ?? null) : null;
+  };
+  const tooltipSeries = (): PlotSeriesConfig[] => {
+    const list = effectiveSeries();
+    const row = hoveredRow();
+    if (!row || list.length <= 6) return list;
+    const active = list
+      .filter((s) => Number(row[s.key] ?? 0) > 0)
+      .sort((a, b) => Number(row[b.key] ?? 0) - Number(row[a.key] ?? 0));
+    return active.slice(0, 8);
+  };
+  const tooltipTitle = () => {
+    const row = hoveredRow();
+    if (!row) return "";
+    const timeKey = xTimeKey();
+    if (timeKey) {
+      const ms = Number(row[timeKey]);
+      if (Number.isFinite(ms)) return formatLocalPlotTime(ms, true);
+    }
+    return String(row[tooltipTitleKey()] ?? row[xKey()] ?? "");
+  };
 
   return (
     <If
@@ -224,46 +360,220 @@ function PanelPlotWidget(props: { node: () => PanelUiNode; kind: "bar" | "line" 
         </Text>
       }
     >
-      <View style={{ paddingTop: 6, paddingBottom: 16 }}>
-        <Plot
-          data={data()}
-          xScale={
-            effectiveType() === "line"
-              ? { type: "linear", domain: [0, Math.max(1, data().length - 1)] }
-              : { type: "band", paddingInner: 0.3, paddingOuter: 0.15, maxBandWidth: 32 }
-          }
-          yScale={{ type: "linear", domain: [0, maxY()] }}
-          colorScale={{
-            type: "ordinal",
-            domain: ["series"],
-            range: [accent()],
+      <View style={{ gap: 8 }}>
+        <View
+          style={{
+            paddingTop: 6,
+            paddingBottom: 16,
+            paddingLeft: showYAxis() ? 32 : 0,
+            paddingRight: 4,
           }}
-          style={{ height: height() }}
         >
-          <Grid ticks={3} style={{ stroke: alpha(colors.text, 0.07), strokeWidth: 1 }} />
-          <If
-            when={effectiveType() === "line"}
-            else={
-              <Bar
-                value={(pt) => Number(pt[yKey()] ?? 0)}
-                color={() => "series"}
-                cornerRadii={3}
-              />
+          <Plot
+            data={data()}
+            xScale={
+              effectiveType() === "line"
+                ? { type: "linear", domain: [0, Math.max(1, data().length - 1)] }
+                : { type: "band", paddingInner: 0.3, paddingOuter: 0.15, maxBandWidth: 32 }
             }
+            yScale={{ type: "linear", domain: [0, maxY()] }}
+            colorScale={{
+              type: "ordinal",
+              domain: effectiveSeries().map((s) => s.key),
+              range: effectiveSeries().map((s) => s.color),
+            }}
+            interactive={effectiveType() === "line"}
+            crossLineStyle={
+              effectiveType() === "line"
+                ? { width: 1, backgroundColor: alpha(colors.text, 0.22) }
+                : undefined
+            }
+            onHoverChange={
+              effectiveType() === "line"
+                ? ({ index }) => hoveredIndex.set(index)
+                : undefined
+            }
+            tooltipPlacement="top"
+            tooltipOffset={4}
+            tooltipContent={
+              effectiveType() === "line" ? (
+                <If when={Boolean(hoveredRow())}>
+                  <View
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 6,
+                      gap: 3,
+                      borderRadius: corner.badge,
+                      borderCurve: "continuous",
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.popover,
+                      minWidth: 120,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "600",
+                        color: colors.popoverText,
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {tooltipTitle()}
+                    </Text>
+                    <If
+                      when={tooltipSeries().length > 0}
+                      else={
+                        <Text style={{ fontSize: 11, color: colors.muted }}>
+                          {L("All 0", "当前时间点均为 0")}
+                        </Text>
+                      }
+                    >
+                      <Each of={tooltipSeries()} key={(s) => s.key}>
+                        {(s) => (
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                            }}
+                          >
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                              <View
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: 3,
+                                  backgroundColor: s().color,
+                                }}
+                              />
+                              <Text style={{ fontSize: 11, color: colors.popoverText }}>
+                                {s().label}
+                              </Text>
+                            </View>
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                fontWeight: "600",
+                                color: colors.popoverText,
+                                fontVariant: ["tabular-nums"],
+                              }}
+                            >
+                              {String(Number(hoveredRow()?.[s().key] ?? 0))}
+                            </Text>
+                          </View>
+                        )}
+                      </Each>
+                    </If>
+                  </View>
+                </If>
+              ) : undefined
+            }
+            style={{ height: height() }}
           >
-            <Line
-              x={(_, idx) => idx}
-              y={(pt) => Number(pt[yKey()] ?? 0)}
-              color={() => "series"}
-              dot
+            <Grid ticks={4} style={{ stroke: alpha(colors.text, 0.07), strokeWidth: 1 }} />
+            <If when={showYAxis()}>
+              <PlotAxis
+                placement="left"
+                ticks={4}
+                format={(val) => (Number.isInteger(val) ? String(val) : val.toFixed(1))}
+                labelStyle={{ fontSize: 10.5, color: colors.muted, paddingRight: 6 }}
+              />
+            </If>
+            <If
+              when={effectiveType() === "line"}
+              else={
+                <Bar
+                  value={(pt) => Number(pt[yKey()] ?? 0)}
+                  color={() => effectiveSeries()[0]?.key ?? yKey()}
+                  cornerRadii={3}
+                />
+              }
+            >
+              <Each of={effectiveSeries()} key={(s) => s.key}>
+                {(s) => (
+                  <Line
+                    x={(_, idx) => idx}
+                    y={(pt) => Number(pt[s().key] ?? 0)}
+                    color={() => s().key}
+                    curve={curve()}
+                    dot={showDots()}
+                    dotStyle={{
+                      width: 5,
+                      height: 5,
+                      borderRadius: 3,
+                      backgroundColor: s().color,
+                    }}
+                    hoverDotStyle={{
+                      width: 7,
+                      height: 7,
+                      borderRadius: 4,
+                      backgroundColor: s().color,
+                      borderWidth: 1.5,
+                      borderColor: colors.surface,
+                    }}
+                    style={{ stroke: s().color, strokeWidth: strokeWidth() }}
+                  />
+                )}
+              </Each>
+            </If>
+            <PlotAxis
+              placement="bottom"
+              tickValues={effectiveType() === "line" ? xTickValues() : undefined}
+              format={(() => {
+                const rows = data();
+                const key = xKey();
+                const timeKey = xTimeKey();
+                const showDate = shouldIncludePlotDate(rows, timeKey);
+                return (val: number) => {
+                  const row = rows[Math.round(val)];
+                  if (!row) return "";
+                  if (timeKey) {
+                    const ms = Number(row[timeKey]);
+                    if (Number.isFinite(ms)) {
+                      return formatLocalPlotTime(ms, showDate);
+                    }
+                  }
+                  return String(row[key] ?? "");
+                };
+              })()}
+              labelStyle={{ fontSize: 10.5, color: colors.muted, paddingTop: 4 }}
             />
-          </If>
-          <PlotAxis
-            placement="bottom"
-            format={(_, idx) => String(data()[Math.round(idx)]?.[xKey()] ?? "")}
-            labelStyle={{ fontSize: 10.5, color: colors.muted, paddingTop: 4 }}
-          />
-        </Plot>
+          </Plot>
+        </View>
+        <If when={showLegend() && effectiveSeries().length > 0}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12, paddingTop: 2 }}>
+            <Each of={effectiveSeries()} key={(s) => s.key}>
+              {(s) => (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                  <View
+                    style={{
+                      width: 12,
+                      height: 3,
+                      borderRadius: 1.5,
+                      backgroundColor: s().color,
+                    }}
+                  />
+                  <Text style={{ fontSize: 11.5, color: colors.text }}>
+                    {s().label}
+                  </Text>
+                  <If when={s().total !== undefined}>
+                    <Text
+                      style={{
+                        fontSize: 11.5,
+                        color: colors.muted,
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {String(s().total)}
+                    </Text>
+                  </If>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
       </View>
     </If>
   );
@@ -529,7 +839,7 @@ function PanelNodeView(props: { node: () => PanelUiNode; onInvoke: InvokeFn }): 
             value={String(p().value ?? options()[0]?.value ?? "")}
             options={options()}
             size={p().size === "small" ? "small" : "regular"}
-            fill
+            fill={p().fill !== undefined ? Boolean(p().fill) : true}
             onChange={callbackFn<string>(p().onChange, props.onInvoke) ?? (() => {})}
           />
           <If when={(n().children ?? []).length > 0}>

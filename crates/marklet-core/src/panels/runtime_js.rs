@@ -524,6 +524,60 @@ pub(super) const PANEL_BOOTSTRAP_JS: &str = r###"(function(global) {
   const __navQueue = [];
   const __runListeners = new Set();
 
+  function __normalizeRunEventFilter(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const events = Array.isArray(raw.events)
+      ? raw.events.map((s) => String(s || "").trim()).filter(Boolean)
+      : [];
+    const workflows = Array.isArray(raw.workflows)
+      ? raw.workflows.map((s) => String(s || "").trim()).filter(Boolean)
+      : [];
+    const ignoreEmpty = Boolean(raw.ignoreEmptyPatrol ?? raw.ignore_empty_patrol);
+    if (events.length === 0 && workflows.length === 0 && !ignoreEmpty) {
+      return null;
+    }
+    return { events, workflows, ignore_empty_patrol: ignoreEmpty };
+  }
+
+  function __syncRunEventFilters() {
+    if (typeof global.__marklet_panel_set_run_event_filters !== "function") return;
+    const rules = Array.from(__runListeners).map(
+      (entry) => entry.filter || { events: [], workflows: [], ignore_empty_patrol: false },
+    );
+    try {
+      global.__marklet_panel_set_run_event_filters(JSON.stringify(rules));
+    } catch (_) {}
+  }
+
+  function __matchesRunEventFilter(filter, evt) {
+    if (!filter) return true;
+    const kind = evt && typeof evt.event === "string" ? evt.event : "";
+    if (!kind) return false;
+    if (filter.events.length > 0 && !filter.events.includes(kind)) {
+      return false;
+    }
+    const data = evt && evt.data && typeof evt.data === "object" ? evt.data : null;
+    const run = data && data.run && typeof data.run === "object" ? data.run : null;
+    const approval = data && data.approval && typeof data.approval === "object" ? data.approval : null;
+    const workflowName = (run && run.workflow_name) || (approval && approval.workflow_name) || "";
+    if (filter.workflows.length > 0 && !filter.workflows.includes(workflowName)) {
+      return false;
+    }
+    if (filter.ignore_empty_patrol && kind === "run_finished" && run) {
+      const originKind = run.origin && run.origin.kind;
+      const totalTokens = run.total_tokens && Number(run.total_tokens.total_tokens);
+      if (
+        originKind === "schedule" &&
+        !run.parent_trace_id &&
+        run.status === "completed" &&
+        totalTokens === 0
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function unwrapBridge(rawJson) {
     const res = JSON.parse(rawJson);
     if (!res || !res.ok) {
@@ -668,12 +722,16 @@ pub(super) const PANEL_BOOTSTRAP_JS: &str = r###"(function(global) {
       width: () => __vpWidth(),
       height: () => __vpHeight(),
     }),
-    onRunEvent(fn) {
+    onRunEvent(fn, filter) {
       if (typeof fn !== "function") return () => {};
-      __runListeners.add(fn);
+      const entry = { fn, filter: __normalizeRunEventFilter(filter) };
+      __runListeners.add(entry);
+      __syncRunEventFilters();
       const owner = __currentCleanups;
       const unsub = () => {
-        __runListeners.delete(fn);
+        if (__runListeners.delete(entry)) {
+          __syncRunEventFilters();
+        }
         if (owner) {
           const idx = owner.indexOf(unsub);
           if (idx >= 0) owner.splice(idx, 1);
@@ -1115,12 +1173,15 @@ pub(super) const PANEL_BOOTSTRAP_JS: &str = r###"(function(global) {
   };
 
   global.__marklet_panel_notify_run_event = function(evtJson) {
+    let startedAsync = false;
     try {
       const evt = JSON.parse(evtJson || "{}");
-      for (const listener of Array.from(__runListeners)) {
+      for (const entry of Array.from(__runListeners)) {
+        if (!__matchesRunEventFilter(entry.filter, evt)) continue;
         try {
-          const r = listener(evt);
+          const r = entry.fn(evt);
           if (r && typeof r.then === "function") {
+            startedAsync = true;
             r.catch((e) => __panelCtx.log("Panel onRunEvent async error:", e && e.message ? e.message : String(e)));
           }
         } catch (e) {
@@ -1128,6 +1189,7 @@ pub(super) const PANEL_BOOTSTRAP_JS: &str = r###"(function(global) {
         }
       }
     } catch (_) {}
+    return Boolean(startedAsync || __renderNotifyRequested || __navQueue.length > 0);
   };
 
   global.__marklet_panel_dispose = function() {
@@ -1137,6 +1199,7 @@ pub(super) const PANEL_BOOTSTRAP_JS: &str = r###"(function(global) {
     __intervals.clear();
     try { __panelAbortCtrl.abort(); } catch (_) {}
     __runListeners.clear();
+    __syncRunEventFilters();
     __disposeCleanups(__rootCleanups);
     for (const inst of __componentInstances.values()) __disposeCleanups(inst.cleanups);
     __componentInstances.clear();

@@ -17,6 +17,7 @@ import {
   refreshWorkspaceEvals,
 } from "./evalsAndFeedbackSlice";
 import {
+  clearDisposedPanelSnapshot,
   fetchPanelSnapshot,
   getPanelSnapshot,
   isPanelDetached,
@@ -1123,6 +1124,10 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       }
       break;
     }
+    case "panel_disposed": {
+      clearDisposedPanelSnapshot(evt.data.workspace_id, evt.data.panel_name);
+      break;
+    }
     case "service_status_changed": {
       if (daemonReady && evt.data.workspace_id === untracked(getActiveWorkspaceId)) {
         void refreshServices(evt.data.workspace_id);
@@ -1301,6 +1306,10 @@ export function handleIncomingEvent(evt: RunEvent) {
       ) {
         void fetchPanelSnapshot(evt.data.panel_name, evt.data.workspace_id);
       }
+      break;
+    }
+    case "panel_disposed": {
+      clearDisposedPanelSnapshot(evt.data.workspace_id, evt.data.panel_name);
       break;
     }
     case "service_status_changed": {

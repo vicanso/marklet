@@ -195,8 +195,12 @@ pub(super) fn scan_type_alias_end(toks: &[Tok], src: &str, start: usize) -> usiz
             TokKind::LBracket => bracket += 1,
             TokKind::RBracket => bracket = bracket.saturating_sub(1),
             TokKind::LAngle => angle += 1,
-            TokKind::RAngle => angle = angle.saturating_sub(1),
-            _ => {}
+            _ => {
+                let close_n = closing_angle_count(t, src);
+                if close_n > 0 {
+                    angle = angle.saturating_sub(close_n);
+                }
+            }
         }
         i += 1;
     }
@@ -309,8 +313,12 @@ pub(super) fn strip_var_decl_types(
                     TokKind::LBracket => k += 1,
                     TokKind::RBracket => k = k.saturating_sub(1),
                     TokKind::LAngle => a += 1,
-                    TokKind::RAngle => a = a.saturating_sub(1),
-                    _ => {}
+                    _ => {
+                        let close_n = closing_angle_count(t, src);
+                        if close_n > 0 {
+                            a = a.saturating_sub(close_n);
+                        }
+                    }
                 }
                 cursor += 1;
             }
@@ -340,7 +348,7 @@ pub(super) fn is_arrow_or_method_params(toks: &[Tok], src: &str, lp_idx: usize, 
         return true;
     }
     if toks[next].kind == TokKind::Colon {
-        if find_return_type_end(toks, next + 1, false).is_some() {
+        if find_return_type_end(toks, src, next + 1, false).is_some() {
             return true;
         }
     }
@@ -359,6 +367,7 @@ pub(super) fn is_arrow_or_method_params(toks: &[Tok], src: &str, lp_idx: usize, 
 
 pub(super) fn strip_param_list_inner(
     toks: &[Tok],
+    src: &str,
     lp_idx: usize,
     rp_idx: usize,
     erasures: &mut Vec<Range<usize>>,
@@ -426,8 +435,12 @@ pub(super) fn strip_param_list_inner(
                             TokKind::LBracket => k += 1,
                             TokKind::RBracket => k = k.saturating_sub(1),
                             TokKind::LAngle => a += 1,
-                            TokKind::RAngle => a = a.saturating_sub(1),
-                            _ => {}
+                            _ => {
+                                let close_n = closing_angle_count(ct, src);
+                                if close_n > 0 {
+                                    a = a.saturating_sub(close_n);
+                                }
+                            }
                         }
                         c += 1;
                     }
@@ -443,7 +456,12 @@ pub(super) fn strip_param_list_inner(
 
 /// Find the end of a return-type annotation starting right after `:`.
 /// Returns `(last_type_tok_idx, body_tok_idx)` if confirmed as function/arrow return type.
-fn find_return_type_end(toks: &[Tok], type_start: usize, allow_brace_only: bool) -> Option<(usize, usize)> {
+fn find_return_type_end(
+    toks: &[Tok],
+    src: &str,
+    type_start: usize,
+    allow_brace_only: bool,
+) -> Option<(usize, usize)> {
     let mut p = 0usize;
     let mut b = 0usize;
     let mut k = 0usize;
@@ -493,8 +511,12 @@ fn find_return_type_end(toks: &[Tok], type_start: usize, allow_brace_only: bool)
             TokKind::LBracket => k += 1,
             TokKind::RBracket => k = k.saturating_sub(1),
             TokKind::LAngle => a += 1,
-            TokKind::RAngle => a = a.saturating_sub(1),
-            _ => {}
+            _ => {
+                let close_n = closing_angle_count(t, src);
+                if close_n > 0 {
+                    a = a.saturating_sub(close_n);
+                }
+            }
         }
         i += 1;
     }
@@ -503,7 +525,7 @@ fn find_return_type_end(toks: &[Tok], type_start: usize, allow_brace_only: bool)
 
 pub(super) fn try_strip_return_type(
     toks: &[Tok],
-    _src: &str,
+    src: &str,
     rp_idx: usize,
     is_function_kw: bool,
     erasures: &mut Vec<Range<usize>>,
@@ -512,7 +534,7 @@ pub(super) fn try_strip_return_type(
     if colon_idx >= toks.len() || toks[colon_idx].kind != TokKind::Colon {
         return None;
     }
-    let (end_type_idx, body_idx) = find_return_type_end(toks, colon_idx + 1, is_function_kw)?;
+    let (end_type_idx, body_idx) = find_return_type_end(toks, src, colon_idx + 1, is_function_kw)?;
     if !is_function_kw
         && toks[body_idx].kind != TokKind::FatArrow
         && toks[body_idx].kind != TokKind::LBrace
@@ -607,8 +629,12 @@ pub(super) fn scan_inline_type_expr(toks: &[Tok], src: &str, start: usize) -> Op
             TokKind::LBracket => k += 1,
             TokKind::RBracket => k = k.saturating_sub(1),
             TokKind::LAngle => a += 1,
-            TokKind::RAngle => a = a.saturating_sub(1),
-            _ => {}
+            _ => {
+                let close_n = closing_angle_count(t, src);
+                if close_n > 0 {
+                    a = a.saturating_sub(close_n);
+                }
+            }
         }
         last_valid = Some(i);
         i += 1;

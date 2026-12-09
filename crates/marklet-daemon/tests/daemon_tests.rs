@@ -6726,3 +6726,132 @@ async fn daemon_detached_panels_survive_workspace_switch_pause_and_partial_dispo
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn daemon_pauses_hidden_workspace_tabs_and_disposes_idle_paused_panels() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon init");
+
+    let mut events_rx = state.events_tx.subscribe();
+
+    for (name, title) in [("p1", "Panel One"), ("p2", "Panel Two")] {
+        let (st, raw) = state
+            .in_process_request(
+                "POST",
+                "/api/v1/workspaces/starter/panels",
+                Some(json!({ "name": name, "title": title }).to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st, 201, "{raw}");
+    }
+
+    // Mount both tabs in the starter workspace
+    for name in ["p1", "p2"] {
+        let (st, raw) = state
+            .in_process_request(
+                "POST",
+                &format!("/api/v1/workspaces/starter/panels/{name}/mount"),
+                Some(
+                    json!({
+                        "workbench": { "active_section": "overview" },
+                        "paused": false
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{raw}");
+    }
+
+    // Update workbench keeping only starter::p1 active -> p2 (inactive tab) must be paused
+    let (st_wb, raw_wb) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/panels/workbench",
+            Some(
+                json!({
+                    "active_section": "overview",
+                    "paused": false,
+                    "keep_panels": [
+                        { "workspace_id": "starter", "panel_name": "p1" }
+                    ]
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_wb, 200, "{raw_wb}");
+
+    let (st_p1, raw_p1) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/panels/p1/snapshot", None)
+        .await
+        .unwrap();
+    assert_eq!(st_p1, 200, "{raw_p1}");
+    let v_p1: Value = serde_json::from_str(&raw_p1).unwrap();
+    assert_eq!(v_p1["snapshot"]["paused"], false, "{v_p1}");
+
+    let (st_p2, raw_p2) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/panels/p2/snapshot", None)
+        .await
+        .unwrap();
+    assert_eq!(st_p2, 200, "{raw_p2}");
+    let v_p2: Value = serde_json::from_str(&raw_p2).unwrap();
+    assert_eq!(v_p2["snapshot"]["paused"], true, "{v_p2}");
+
+    // Idle sweep with threshold > 0 does not dispose freshly paused panel yet
+    assert_eq!(
+        state
+            .dispose_idle_paused_panels(std::time::Duration::from_secs(60))
+            .await,
+        0
+    );
+
+    // Idle sweep with Duration::ZERO disposes ONLY paused p2 and emits PanelDisposed
+    let disposed = state
+        .dispose_idle_paused_panels(std::time::Duration::ZERO)
+        .await;
+    assert_eq!(disposed, 1);
+
+    let (st_p2_gone, raw_p2_gone) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/panels/p2/snapshot", None)
+        .await
+        .unwrap();
+    assert_ne!(st_p2_gone, 200, "{raw_p2_gone}");
+
+    let (st_p1_alive, raw_p1_alive) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/panels/p1/snapshot", None)
+        .await
+        .unwrap();
+    assert_eq!(st_p1_alive, 200, "{raw_p1_alive}");
+
+    let mut saw_panel_disposed = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(100), events_rx.recv()).await {
+            Ok(Ok(marklet_core::engine::events::RunEvent::PanelDisposed {
+                workspace_id,
+                panel_name,
+            })) => {
+                if workspace_id == "starter" && panel_name == "p2" {
+                    saw_panel_disposed = true;
+                    break;
+                }
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(saw_panel_disposed, "expected RunEvent::PanelDisposed for starter::p2");
+
+    state.shutdown().await;
+}
+

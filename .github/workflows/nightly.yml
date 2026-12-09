@@ -28,7 +28,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: 1.100.0
-  NSH_VERSION: v0.8.1
+  NSH_VERSION: v0.9.0
   APP_BUNDLE_NAME: Marklet
   ASSET_PREFIX: marklet
   NIGHTLY_TAG: nightly
