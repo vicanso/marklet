@@ -1272,4 +1272,79 @@ export interface StorageCleanupResult {
   storage: StorageStatsOverview;
 }
 
+export type ProblemWorkflowKind =
+  | "autorun_suspended"
+  | "token_budget_exceeded"
+  | "unconfigured_network"
+  | "failing_streak";
+
+export interface ProblemWorkflowItem {
+  workspace_id: string;
+  workspace_name: string;
+  workflow_name: string;
+  workflow_title?: string | null;
+  kind: ProblemWorkflowKind;
+  consecutive_failures: number;
+  suspended: boolean;
+  suspended_at?: string | null;
+  latest_error?: string | null;
+  latest_trace_id?: string | null;
+  latest_run_at?: string | null;
+  latest_run_input?: unknown;
+  token_budget_status?: TokenBudgetStatus | null;
+  unconfigured_networks?: string[];
+  has_schedule: boolean;
+  trigger_kinds: string[];
+}
+
+export interface HealthyAutorunItem {
+  workspace_id: string;
+  workspace_name: string;
+  workflow_name: string;
+  workflow_title?: string | null;
+  has_schedule: boolean;
+  schedule_expression?: string | null;
+  schedule_enabled: boolean;
+  trigger_kinds: string[];
+  next_run_at?: string | null;
+  last_run_at?: string | null;
+  last_run_status?: RunStatus | null;
+  in_silent_window: boolean;
+  network_status?: ScheduleNetworkStatus | null;
+  network?: string[];
+}
+
+export interface OverviewProblemsResponse {
+  problems: ProblemWorkflowItem[];
+  healthy_autoruns: HealthyAutorunItem[];
+}
+
+export type NotableRunEventKind =
+  | "approval_expired"
+  | "recovered"
+  | "replay_diverged"
+  | "interrupted_side_effect_unknown";
+
+export interface NotableRunEvent {
+  kind: NotableRunEventKind;
+  trace_id: string;
+  workspace_id: string;
+  workspace_name: string;
+  workflow_name: string;
+  workflow_title?: string | null;
+  occurred_at: string;
+  tool_name?: string | null;
+  step_id?: string | null;
+  detail?: string | null;
+}
+
+export interface OverviewSinceResponse {
+  since: string;
+  total_runs: number;
+  completed_runs: number;
+  failed_runs: number;
+  catch_up_runs: number;
+  notable_events: NotableRunEvent[];
+}
+
 export * from "./evalTypes";

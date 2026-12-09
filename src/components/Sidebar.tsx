@@ -20,8 +20,8 @@ import {
   getPendingRunWaitsCount,
   getSelectedTraceId,
   getSessions,
+  getSidebarProblemWorkflowCount,
   getStatsOverview,
-  getUnresolvedFeedbackCount,
   getWorkflows,
   getWorkspaces,
   isRunDetailOpen,
@@ -366,10 +366,11 @@ export function Sidebar() {
                 <Text style={{ ...rowText(), fontWeight: activeSection() === "overview" ? "600" : "400" }}>
                   {L("Overview", "概览")}
                 </Text>
-                <If when={getUnresolvedFeedbackCount() > 0}>
+                <If when={getSidebarProblemWorkflowCount() > 0}>
                   <Count
-                    value={getUnresolvedFeedbackCount()}
-                    testID="nav-overview-feedback-badge"
+                    variant="danger"
+                    value={getSidebarProblemWorkflowCount()}
+                    testID="nav-overview-problems-badge"
                   />
                 </If>
               </>

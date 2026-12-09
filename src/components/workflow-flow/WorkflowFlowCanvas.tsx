@@ -16,11 +16,12 @@ import {
   runStatusIndicator,
   runStatusLabel,
 } from "../../lib/statusFormat";
-import { formatDuration } from "../../lib/time";
+import { formatDuration, formatLocalClock } from "../../lib/time";
 import { stepTypeLabel } from "../../lib/workflowI18n";
 import type {
   ParsedWorkflow,
   RunRecord,
+  RunRecoveryEvent,
   StepDefinition,
   StepExecutionRecord,
   WorkflowDiagnostic,
@@ -359,6 +360,65 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
   });
 
   const indentPx = () => (props.compact ? 14 : 18);
+
+  const recoveryEventsByStepId = computed(() => {
+    const map = new Map<string, RunRecoveryEvent[]>();
+    const events = props.liveRunDetail?.run.recovery_events ?? [];
+    for (const ev of events) {
+      const key = ev.step_id?.trim() || "main";
+      const list = map.get(key) ?? [];
+      list.push(ev);
+      map.set(key, list);
+    }
+    return map;
+  });
+
+  const unmatchedRecoveryEvents = computed<RunRecoveryEvent[]>(() => {
+    const events = props.liveRunDetail?.run.recovery_events ?? [];
+    if (events.length === 0) return [];
+    if (props.doc.is_single_prompt) return [];
+    const knownIds = new Set(props.doc.steps.map((s) => s.id));
+    return events.filter((ev) => !knownIds.has(ev.step_id));
+  });
+
+  const renderRecoveryMarkers = (events: RunRecoveryEvent[]) => (
+    <If when={events.length > 0}>
+      <View style={{ gap: 4, paddingVertical: 4 }}>
+        <Each of={events} key={(ev, i) => `rec:${ev.step_id}:${ev.recovered_at}:${i}`}>
+          {(ev) => (
+            <View
+              testID={`run-recovery-marker-${ev().step_id}`}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                paddingHorizontal: 10,
+                paddingVertical: 4,
+                borderRadius: corner.badge,
+                borderCurve: "continuous",
+                backgroundColor: tints.info,
+              }}
+            >
+              <Icon name="recover" size={12} tint={colors.info} />
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "500",
+                  color: colors.info,
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {L(
+                  `Engine restarted · resumed here at ${formatLocalClock(ev().recovered_at)}`,
+                  `引擎重启 · ${formatLocalClock(ev().recovered_at)} 已从此处继续`,
+                )}
+              </Text>
+            </View>
+          )}
+        </Each>
+      </View>
+    </If>
+  );
 
   const isRunActive = () => {
     const st = props.liveRunDetail?.run.status;
@@ -1275,9 +1335,11 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
 
     const hasSubBlocks = () =>
       node().branchArms.length > 0 || Boolean(node().errorArm);
+    const stepRecoveryEvents = () => recoveryEventsByStepId().get(st().id) ?? [];
 
     return (
       <View style={{ gap: hasSubBlocks() ? 4 : 0 }}>
+        {renderRecoveryMarkers(stepRecoveryEvents())}
         {cardWithFanOut}
 
         {/* Indented Branch Arms Sub-Tree */}
@@ -2157,6 +2219,7 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
             }
           >
             <>
+              {renderRecoveryMarkers(unmatchedRecoveryEvents())}
               <FlowInsertionSlot
                 insertIndex={0}
                 variant="between"
@@ -2186,7 +2249,8 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
           </If>
         }
       >
-        <View style={{ paddingVertical: 8 }}>
+        <View style={{ paddingVertical: 8, gap: 6 }}>
+          {renderRecoveryMarkers(props.liveRunDetail?.run.recovery_events ?? [])}
           <If
             when={!props.readOnly}
             else={

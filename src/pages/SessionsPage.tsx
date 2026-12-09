@@ -1,9 +1,17 @@
 import { batch, cleanup, Clipboard, computed, List, reduceMotion, Scroll, signal, Text, View } from "nsh";
 import { OnboardingBanner } from "../components/OnboardingBanner";
-import { computeEffectiveRunMetrics, RunExecutionView } from "../components/RunExecutionView";
+import {
+  computeEffectiveRunMetrics,
+  parseRunRecoveryFailure,
+  RunExecutionView,
+} from "../components/RunExecutionView";
 import { RunActorBadge } from "../components/SqlExecutionCard";
 import { L } from "../lib/i18n";
-import { getOnboardingDismissed, getUiDensity } from "../lib/preferences";
+import {
+  getLastOverviewVisitAt,
+  getOnboardingDismissed,
+  getUiDensity,
+} from "../lib/preferences";
 import {
   formatTokenUsageParts,
   isTerminalRunStatus,
@@ -22,9 +30,11 @@ import {
   getRunsIncludeDebug,
   getRunsOriginFilter,
   getSelectedDetail,
+  getSessionCatchUpFilter,
   getSessionHideEmpty,
   getSessionSearchQuery,
   getSessionsHasMore,
+  getSessionSinceFilter,
   getSessionStatusFilter,
   getSessionWorkflowFilter,
   getStreamingText,
@@ -54,6 +64,7 @@ import {
   Collapsible,
   colors,
   Column,
+  confirmDestructiveAction,
   corner,
   DisclosureButton,
   duration,
@@ -156,11 +167,23 @@ function matchesRunFilters(
   originFilter: string,
   includeDebug: boolean,
   workflowFilter: string,
+  sinceFilter: string | null,
+  catchUpFilter: boolean,
 ): boolean {
   // Runs List displays top-level Runs only; sub-runs live inside their parent's Execution tree.
   if (run.parent_trace_id) return false;
   if (workflowFilter && workflowFilter !== "all" && run.workflow_name !== workflowFilter) {
     return false;
+  }
+  if (catchUpFilter && !run.origin?.catch_up) {
+    return false;
+  }
+  if (sinceFilter) {
+    const sinceMs = Date.parse(sinceFilter);
+    const startedMs = Date.parse(run.started_at);
+    if (Number.isFinite(sinceMs) && Number.isFinite(startedMs) && startedMs < sinceMs) {
+      return false;
+    }
   }
   const kind = effectiveRunOriginKind(run);
   // Eval executions are viewed inside Workflow Evals, never mixed into top-level Runs.
@@ -251,6 +274,8 @@ export function SessionsPage() {
     const originFilter = getRunsOriginFilter();
     const includeDebug = getRunsIncludeDebug();
     const workflowFilter = getSessionWorkflowFilter().trim();
+    const sinceFilter = getSessionSinceFilter();
+    const catchUpFilter = getSessionCatchUpFilter();
     const attention = pendingAttentionByTrace();
     const titleByName = workflowTitleMap();
     const out: RunListEntry[] = [];
@@ -258,7 +283,18 @@ export function SessionsPage() {
     let groupCount = 0;
 
     for (const r of getRuns()) {
-      if (!matchesRunFilters(r, originFilter, includeDebug, workflowFilter)) continue;
+      if (
+        !matchesRunFilters(
+          r,
+          originFilter,
+          includeDebug,
+          workflowFilter,
+          sinceFilter,
+          catchUpFilter,
+        )
+      ) {
+        continue;
+      }
       const day = dayLabel(r.started_at);
       const isNewDay = day !== currentDay;
       if (isNewDay) {
@@ -337,6 +373,8 @@ export function SessionsPage() {
     getSessionWorkflowFilter() !== "all" ||
     getSessionStatusFilter() !== "all" ||
     getRunsOriginFilter() !== "all" ||
+    Boolean(getSessionSinceFilter()) ||
+    getSessionCatchUpFilter() ||
     Boolean(getSessionSearchQuery().trim());
 
   const handleLoadMore = async () => {
@@ -359,11 +397,30 @@ export function SessionsPage() {
     getRunsOriginFilter() === "all" &&
     !getRunsIncludeDebug() &&
     !getSessionHideEmpty() &&
+    !getSessionSinceFilter() &&
+    !getSessionCatchUpFilter() &&
     !getSessionSearchQuery().trim();
 
-  const handleRerun = async () => {
+  const handleRerun = async (skipSideEffectConfirm = false) => {
     const d = detail();
     if (!d || rerunning()) return;
+    if (!skipSideEffectConfirm) {
+      const recoveryFail = parseRunRecoveryFailure(d.run.error);
+      if (recoveryFail?.kind === "interrupted_side_effect_unknown") {
+        const confirmed = await confirmDestructiveAction({
+          title: L(
+            `Run ${recoveryFail.toolName} again?`,
+            `可能重复执行 ${recoveryFail.toolName}？`,
+          ),
+          description: L(
+            `${recoveryFail.toolName} was running when the engine stopped; it may already have taken effect. Check the target system before running it again.`,
+            `引擎中断时 ${recoveryFail.toolName} 正在执行，可能已经生效。请先到目标系统核实后再重新运行。`,
+          ),
+          confirmLabel: L("Re-run", "重新运行"),
+        });
+        if (!confirmed) return;
+      }
+    }
     rerunning.set(true);
     try {
       await startWorkflowRun({
@@ -448,11 +505,19 @@ export function SessionsPage() {
               <>
                 <Segmented
                   size="small"
-                  value={getSessionStatusFilter() as "all" | "waiting_approval" | "running" | "failed"}
+                  value={
+                    getSessionStatusFilter() as
+                      | "all"
+                      | "waiting_approval"
+                      | "running"
+                      | "completed"
+                      | "failed"
+                  }
                   options={[
                     { value: "all", label: L("All", "全部"), testID: "sessions-filter-all" },
                     { value: "waiting_approval", label: L("Waiting", "待审批"), testID: "sessions-filter-waiting" },
                     { value: "running", label: L("Running", "运行中"), testID: "sessions-filter-running" },
+                    { value: "completed", label: L("Completed", "已完成"), testID: "sessions-filter-completed" },
                     { value: "failed", label: L("Failed", "失败"), testID: "sessions-filter-failed" },
                   ]}
                   onChange={(st) => void setSessionFilters({ status: st })}
@@ -562,6 +627,44 @@ export function SessionsPage() {
                           })
                         }
                       />
+                      <If
+                        when={Boolean(getSessionSinceFilter())}
+                        else={
+                          <If when={Boolean(getLastOverviewVisitAt())}>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              icon="clock"
+                              label={L("Since last visit", "自上次查看以来")}
+                              testID="sessions-filter-since-enable"
+                              onPress={() =>
+                                void setSessionFilters({ since: getLastOverviewVisitAt() })
+                              }
+                            />
+                          </If>
+                        }
+                      >
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          icon="close"
+                          label={L("Since last visit", "自上次查看以来")}
+                          testID="sessions-filter-since"
+                          accessibilityLabel={L("Clear Since last visit filter", "清除「自上次查看以来」筛选")}
+                          onPress={() => void setSessionFilters({ since: null })}
+                        />
+                      </If>
+                      <If when={getSessionCatchUpFilter()}>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          icon="close"
+                          label={L("Catch-ups", "补跑")}
+                          testID="sessions-filter-catch-up"
+                          accessibilityLabel={L("Clear Catch-ups filter", "清除「补跑」筛选")}
+                          onPress={() => void setSessionFilters({ catchUp: false })}
+                        />
+                      </If>
                     </View>
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                       <If when={isSessionsLoading() && runEntries().length > 0}>
@@ -685,6 +788,8 @@ export function SessionsPage() {
                                       origin: "all",
                                       source: "all",
                                       includeDebug: false,
+                                      since: null,
+                                      catchUp: false,
                                       q: "",
                                     })
                                   }
@@ -1181,6 +1286,7 @@ export function SessionsPage() {
                   compact={compact()}
                   showHeader={false}
                   outputSectionTestID="run-final-output-section"
+                  onRerun={() => handleRerun(true)}
                 />
               </View>
             </If>

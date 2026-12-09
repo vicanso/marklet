@@ -40,15 +40,21 @@ Every color in TSX comes strictly from `colors` / `tints` / `token()` (`theme.ts
 ## 4. Reading Column & Screen Hierarchy
 
 > [!NOTE]
-> The screen hierarchy and editor layout below reflect the **Phase 10 target** ([docs/specs/phase-10-ux-overhaul.md](./docs/specs/phase-10-ux-overhaul.md)), delivered incrementally across P1–P4.
+> The screen hierarchy and editor layout below reflect the **Phase 10–11 shipped UI** ([docs/specs/phase-10-ux-overhaul.md](./docs/specs/phase-10-ux-overhaul.md), [docs/specs/phase-11-unattended-operations.md](./docs/specs/phase-11-unattended-operations.md)), covering the unattended operations triage workflow ([ADR-0015](./docs/adr/0015-run-recovery-via-journal-replay.md), [ADR-0016](./docs/adr/0016-auto-run-suspension.md), [ADR-0017](./docs/adr/0017-wall-clock-schedule-catch-up.md)).
 
-- **Sidebar (`src/components/Sidebar.tsx`)**: Workspace switcher dropdown, `New run (⌘N)`, `⌘K` search entry; 4 primary navigation items (`Overview` with unresolved negative **Feedback** count badge, `Runs` with live running count badge, `Workflows`, `Tools & Connections`); **Needs attention** (pending approvals and pending human inputs) placed directly under primary navigation; **Quick Runs** collapsed by default and shown only when presets exist; single-row footer with engine status indicator dot (turns red when abnormal; click for details) + `Settings`. Language and Light/Dark switches live in Settings, the native menu bar, and `⌘K` rather than the sidebar footer; the top engine-status line, **Running** list, and **Recent** list are removed. Planned changes: see §8.
-- **Overview (`src/pages/OverviewPage.tsx`, `src/pages/overview/OverviewKnowledgeGapsSection.tsx`)**: Author-centric workspace home ordered as: conditional abnormal **Managed Service** alert banner (top alert shown only when a service is unhealthy) → conditional onboarding banner (new workspaces only) → **Needs me** (pending approvals and human inputs) → **Quality** (30-day **Feedback & knowledge gaps** cards with `"Add to Eval Suite"`, `"Write correction to knowledge base"` `ModalDialog`, and `"Dismiss"`) → **Auto-run health** (`schedule`, `webhook`, and `file_watch` runs, recent failures, and skipped trigger events) → single collapsible **Usage & cost** section at the bottom (metric cards, daily trend chart, model breakdown, top workflows). All Overview metrics exclude `debug` and `eval` runs. Planned changes: see §8.
-- **Runs (`src/pages/SessionsPage.tsx`, `src/components/RunExecutionView.tsx`, `src/components/RunFeedbackSection.tsx`)**: Grouped-by-day top-level **Runs** list with **Run Origin** filter (`debug` and `eval` excluded by default; `debug` inspectable via explicit filter). Transitions to a result-first centered `880pt` reading column Run detail: `PageHeader` with status, **Run Origin**, **Actor**, and **Conversation** badges, `"Open in editor"`, `"Re-run with same input"`, `"Save as test"`, and `"Add to Eval Suite"` actions, plus a one-line collapsible **Input** summary beneath the title → pending/resolved `ApprovalCard`s & `HumanInputCard`s → streaming `MarkdownView` **Output** with interactive `[S<n>]` `Popover` citation chips → **Feedback** (👍/👎 & correction composer) → read-only **Execution** flow component rendering the Structured Indentation Flow Tree (showing step `title`s and canonical step type labels, highlighting taken paths with status guide lines while collapsing untaken branch arms and untriggered `on_error` fallback sub-blocks into clickable 1-line summaries, expanding steps inline for I/O, tool calls, `DataTable` SQL cards, and citations, and expanding **Workflow Steps** into their **Sub-workflow Call** child-run call tree). Planned changes: see §8.
-- **Workflows (`src/pages/WorkflowsPage.tsx`, `src/pages/workflows/WorkflowEvalsPanel.tsx`)**: Workflow index with an **Auto-run** filter and column (**Schedule** and **Trigger** chips), opening either a goal-based **New Workflow** chooser (asking only for a `title`, deriving an ASCII `name`, defaulting to the workspace model, and landing in `Debug` mode) or the workflow editor with top-level **Flow | Tests | Evals** (`编排 | 测试 | 评测`) tabs. Within **Flow**, a compact **Visual | Source** toggle frames a two-column workbench: left flow column framed by **Start** (`input_schema`, Auto-run, `allowed_actors`) and **Output** (`output_schema`) nodes, step rows showing `#N` + `title` + secondary mono `id`, rendered as a **Structured Indentation Flow Tree** (`18pt` indented vertical guide lines beneath `Branch` cards—displaying only the `on` expression on the parent card, merging same-target cases, nesting exclusive arm chains, and rendering 1-line jump/loop-back/end rows with inline `"+"` triggers for empty cases—plus `"On error"` fallback sub-blocks, **Loop** containers annotated with **Loop Budget**, **Parallel Group** containers, **Fan-out** stacked cards, context-wired `"+"` insertion points opening a searchable picker, and context-aware drag/reorder/delete); paired with a right **Configure | Debug** panel (`Configure` holds the per-section Basic/Advanced inspector; `Debug` offers `Single | Chat` modes tagging runs `origin: debug`, overlaying live status, latency, tokens, and taken paths while auto-collapsing untaken arms). PageBar `"N problems"` popover and inline field-level diagnostics replace the banner; `"View in source"` appears only for non-visualizable YAML/unknown-field errors. Planned changes: see §8.
+- **Sidebar (`src/components/Sidebar.tsx`)**: Workspace switcher dropdown, `New run (⌘N)`, `⌘K` search entry; 4 primary navigation items (`Overview` with problem **Workflows** count badge in danger tone, `Runs` with live running count badge, `Workflows`, `Tools & Connections`); **Needs attention** (pending approvals and pending human inputs) placed directly under primary navigation; **Quick Runs** collapsed by default and shown only when presets exist; single-row footer with engine status indicator dot (turns red when abnormal; click for details) + `Settings`. Unresolved negative **Feedback** count lives in the Overview **Quality** section header rather than the sidebar. Language and Light/Dark switches live in Settings, the native menu bar, and `⌘K` rather than the sidebar footer; the top engine-status line, **Running** list, and **Recent** list are removed.
+- **Overview (`src/pages/OverviewPage.tsx`, `src/pages/overview/`)**: Unattended-operations triage queue ordered top to bottom as: conditional abnormal **Managed Service** alert banner → conditional onboarding banner (new workspaces only) →
+  1. **Needs me** (`待我处理`): pending **Approval Gates** and **Human Input Steps** sorted soonest-deadline first as NSH `Accordion` items collapsed by default (header shows Workflow `title`, tool or step name, and remaining time; expanded panel embeds `ApprovalCard` / `HumanInputCard` + secondary `Open run` button; decision buttons are visible only when expanded; `Tab` traverses headers, `Enter`/`Space` expands, `Tab` enters the embedded card, focus advances to the next header or the section heading on resolution; no global approve/reject shortcut).
+  2. **Problem workflows** (`异常工作流`): state-derived (`GET /api/v1/overview/problems`, covering both scheduled and trigger-only `webhook`/`file_watch` Workflows), strictly one row per affected Workflow with no dismiss action and auto-removal when state clears. Covers **Auto-run Suspension** (`Resume auto-run` / `恢复自动运行`), **Token Budget** tripped (`View budget` / `查看预算`), unconfigured network (`Configure network…` / `配置网络…`), and failing streak below threshold (`View latest run` / `查看最近一次运行`), each with Workflow `title`, state phrase, 1-line latest error, time, primary `Button`, and `⋯` `DropdownMenu` (`Open editor`, `Re-run with same input`, `View all runs`). Waiting-for-network, silent-window, and rule-window skips stay under **Healthy auto-runs**.
+  3. **Since last visit** (`自上次查看以来`): summary line with `Button` counts (`N runs`, `N completed`, `N failed`, `N catch-ups` when `> 0`) jumping to filtered **Runs** (`since` + matching status/catch-up), plus notable event rows below (approval expired, recovered after restart, `replay_diverged`, `interrupted_side_effect_unknown`; omitted when empty). Baseline (`last_overview_visit_at` in local preferences) captures on enter and updates only when leaving Overview, hiding the window to tray, or quitting.
+  4. **Quality**: 30-day **Feedback & knowledge gaps** cards with unresolved negative **Feedback** count badge in its header, `"Add to Eval Suite"`, `"Write correction to knowledge base"` `ModalDialog`, and `"Dismiss"`.
+  5. **Healthy auto-runs** (`运行正常的自动运行`): collapsed by default showing only its count, expanding to list healthy scheduled and trigger-only Workflows (including waiting-for-network and silent-window items).
+  6. **Usage & cost**: single collapsible section at the bottom (metric cards, daily trend chart, model breakdown, top workflows). All Overview metrics exclude `debug` and `eval` runs.
+- **Runs (`src/pages/SessionsPage.tsx`, `src/components/RunExecutionView.tsx`, `src/components/RunFeedbackSection.tsx`)**: Grouped-by-day top-level **Runs** list with Workflow, status (`All | Waiting | Running | Completed | Failed`), **Run Origin** (`debug` and `eval` excluded by default; `debug` inspectable via explicit filter), and clearable `Since last visit` / `Catch-ups` filters. Transitions to a result-first centered `880pt` reading column Run detail: `PageHeader` with status, **Run Origin**, **Actor**, and **Conversation** badges, `"Open in editor"`, `"Re-run with same input"`, `"Save as test"`, and `"Add to Eval Suite"` actions, plus a one-line collapsible **Input** summary beneath the title → pending/resolved `ApprovalCard`s & `HumanInputCard`s (minute-granularity remaining + absolute deadline turning danger in the final hour, inline `definition_changed` notice when the workflow changed after pausing, localized `Expired` / `已过期` badge + explanation, no restart-aborts warning) → structured failure explanations for `replay_diverged` (with `Re-run with same input`) and `interrupted_side_effect_unknown` (with `Re-run with same input…` opening a platform `AlertDialog` titled `Run <tool> again?` / `可能重复执行 <tool>？`) → streaming `MarkdownView` **Output** with interactive `[S<n>]` `Popover` citation chips → **Feedback** (👍/👎 & correction composer) → read-only **Execution** flow tree rendering the Structured Indentation Flow Tree (including 1-line **Run Recovery** markers `Engine restarted · resumed here at HH:MM` from `run.recovery_events`, step `title`s, canonical step type labels, highlighted taken paths, collapsed untaken branch arms and untriggered `on_error` fallback sub-blocks, inline step I/O, tool calls, `DataTable` SQL cards, citations, and **Sub-workflow Call** child-run call trees).
+- **Workflows (`src/pages/WorkflowsPage.tsx`, `src/pages/workflows/WorkflowEvalsPanel.tsx`)**: Workflow index with an **Auto-run** filter and column (**Schedule** `Switch` reflecting only `schedule.enabled` — shown as `Paused` / `已暂停` when off — plus independent danger `Suspended` / `已挂起` badge and `Resume` / `恢复` button under **Auto-run Suspension**, alongside **Trigger** chips), opening either a goal-based **New Workflow** chooser (asking only for a `title`, deriving an ASCII `name`, defaulting to the workspace model, and landing in `Debug` mode) or the workflow editor with top-level **Flow | Tests | Evals** (`编排 | 测试 | 评测`) tabs. Within **Flow**, a compact **Visual | Source** toggle frames a two-column workbench: left flow column framed by **Start** (`input_schema`, Auto-run, `allowed_actors`) and **Output** (`output_schema`) nodes, step rows showing `#N` + `title` + secondary mono `id`, rendered as a **Structured Indentation Flow Tree** (`18pt` indented vertical guide lines beneath `Branch` cards—displaying only the `on` expression on the parent card, merging same-target cases, nesting exclusive arm chains, and rendering 1-line jump/loop-back/end rows with inline `"+"` triggers for empty cases—plus `"On error"` fallback sub-blocks, **Loop** containers annotated with **Loop Budget**, **Parallel Group** containers, **Fan-out** stacked cards, context-wired `"+"` insertion points opening a searchable picker, and context-aware drag/reorder/delete); paired with a right **Configure | Debug** panel (`Configure` holds the per-section Basic/Advanced inspector; `Debug` offers `Single | Chat` modes tagging runs `origin: debug`, overlaying live status, latency, tokens, and taken paths while auto-collapsing untaken arms). PageBar `"N problems"` popover and inline field-level diagnostics replace the banner; `"View in source"` appears only for non-visualizable YAML/unknown-field errors.
 - **Tools & Connections (`src/pages/ToolsMcpPage.tsx`)**: Three-tab workbench (**Connections | Tools | Background Services** / `连接 | 工具 | 后台服务`): `Connections` (HTTP/SQL/Files/**Knowledge Base**, health checks, SQL `"Allow ad-hoc SQL"` + Schema Browser, Knowledge index inspector with `doc_count`, `chunk_count`, `failures`, `"Reindex"`, upsert/delete, and live Try-Search), `Tools` (unified registry filtered by source: Built-in, Custom, From Connection, From MCP, with `"Add MCP server"` inside `"Add tool source"` and `"Generate editor types"`), and `Background Services` (**Managed Services** start/stop, auto-start, logs, restart policy). Raw YAML toggles (`connections.yaml` / `tools.yaml` / `schedules.yaml`) sit in each tab's `"…"` overflow menu.
 - **Settings & UI Gallery (`src/pages/SettingsPage.tsx`, `src/pages/UiGalleryPage.tsx`)**: `720pt` grouped settings (`General` with reactive Appearance `system/light/dark` and Language `system/en/zh` choices, `Workspaces` including workspace `timezone`, `week_start`, and `Actor Groups` for `config/actors.yaml`, `Models` with `chat` vs `embedding` kinds, `Networks` managing machine-local `<marklet_home>/config/networks.yaml` profiles shared across all workspaces, `Secrets`, `Engine` including **Sandbox** outbound network rules moved from Tools, `UI Gallery`).
-- **System Tray (`App.tsx`, `src/lib/trayMenu.ts`)**: Primary and secondary clicks both open the native menu bar tray menu (no separate `onClick` override); menu bar status title highlights abnormal engine/crashed service (`Abnormal`), pending approval + human-input count (`N pending`), or active running workflows (`N running`). Menu rows provide window reveal (`Show Marklet Window`), clickable engine/service/running status jump, **Needs Attention** direct jumps to pending approvals and human inputs, **New Workflow Run…** (`⌘N`), **Quick Runs** submenu (1-click pinned preset launch), **Recent Runs** submenu (latest 5 non-isolated runs with title, status, and duration), and **Quit Marklet**. Planned changes: see §8.
+- **System Tray & Notifications (`App.tsx`, `src/lib/trayMenu.ts`, `src/lib/systemNotifications.ts`)**: Primary and secondary clicks both open the native menu bar tray menu (no separate `onClick` override); menu bar status title priority is `Abnormal` → `N pending` → `N problems` → `N running`. Menu rows provide window reveal (`Show Marklet Window`), clickable engine/service/running status jump, `N workflows have problems — View…` jumping to Overview Problem workflows, **Needs Attention** direct jumps to pending approvals and human inputs (no inline approve/reject in tray), **New Workflow Run…** (`⌘N`), **Quick Runs** submenu (1-click pinned preset launch), **Recent Runs** submenu (latest 5 non-isolated runs with title, status, and duration), and **Quit Marklet**. System notifications follow streak-aware planning ([ADR-0016](./docs/adr/0016-auto-run-suspension.md), notifying `Auto-run suspended: <Workflow title>` / `已挂起 <Workflow 标题> 的自动运行` on the 3rd consecutive failure) plus a dedicated **Approval Gate** expiry notification ([ADR-0015](./docs/adr/0015-run-recovery-via-journal-replay.md)).
 
 ## 5. Motion Inventory
 
@@ -70,8 +76,13 @@ Every color in TSX comes strictly from `colors` / `tints` / `token()` (`theme.ts
 | Evals Case `Accordion` & Assertion Breakdowns | `AccordionPanel` (`revealSpring: motion.control`, `reveal={!reduceMotion()}`) + `180ms` chevron rotation (`duration.settle`) + status `Badge` | Instant expand/collapse, no rotation |
 | Run Feedback 👍/👎 & Knowledge Gap Write `ModalDialog` | `duration.quick` (`120ms`) border/fill tint on rating toggle + `ModalDialog` `popIn()` (`150ms`) enter/exit for KB correction review | Instant fill toggle & instant modal mount |
 | `NetworkEditorDialog` & `ScheduleEditor` network `ToggleChip` | `ModalDialog` `popIn()` (`150ms`) enter/exit for profile form + `duration.quick` (`120ms`) border/fill transition and `press.control` (`0.96`) on `Any network` / profile chips | Instant modal mount & chip selection toggle |
-
-Planned motion for the unattended-operations surfaces is listed in §8.7.
+| Overview Needs me `Accordion` expand / collapse | `AccordionPanel` (`revealSpring: motion.control`) + `180ms` chevron rotation (`duration.settle`) | Instant expand / collapse |
+| Overview Needs me item leaves after a decision | Height + opacity collapse (`duration.settle`, `180ms`) + toast naming the result (e.g. `Approved crm.issue_refund`) | Removed instantly; toast still shown |
+| Overview Problem workflows row leaves when state clears | Height + opacity collapse (`duration.settle`, `180ms`); no toast | Removed instantly |
+| Overview triage rows on first load or refresh | No entrance motion | — |
+| Pending approval / input deadline countdown | Text updates once per minute, no motion | — |
+| Tray and sidebar problem/attention counts | No motion | — |
+| Side-effect unknown re-run confirmation | Platform `AlertDialog` (`confirmDestructiveAction`); system owns motion | System-handled |
 
 ## 6. Progressive Disclosure
 
@@ -114,93 +125,7 @@ Canonical bilingual UI labels aligned with [CONTEXT.md](./CONTEXT.md). Rejected 
 | Supervised daemon process | Background Service (Managed Service) | 后台服务 | 随启服务, 常驻脚本 |
 | Automated run status | Auto-run | 自动运行 | — |
 | Schedule turned off by its author (`schedule.enabled: false`) | Paused | 已暂停 | Suspended, 挂起 |
-| **Auto-run Suspension** (planned, see §8) | Suspended | 已挂起 | Paused, 暂停, 熔断, Circuit breaker |
+| **Auto-run Suspension** | Suspended | 已挂起 | Paused, 暂停, 熔断, Circuit breaker |
 | Flow endpoints | Start / Output | 开始 / 输出 | — |
 | Right panel modes | Configure / Debug | 配置 / 调试 | — |
 | Editor top tabs | Flow / Tests / Evals | 编排 / 测试 / 评测 | — |
-
-## 8. Planned: Unattended Operations UX
-
-> [!IMPORTANT]
-> Decided on 2026-12-09, **not yet implemented**. Sections 4, 5 and 7 describe the current UI; this section is the agreed target for triaging unattended runs. It depends on [ADR-0015](./docs/adr/0015-run-recovery-via-journal-replay.md), [ADR-0016](./docs/adr/0016-auto-run-suspension.md) and [ADR-0017](./docs/adr/0017-wall-clock-schedule-catch-up.md). Design and implementation follow the NSH Design Guides ([nsh.dev/llms.txt](https://nsh.dev/llms.txt)). Once implemented, merge this section into Sections 4, 5 and 7 and delete it. Section labels below marked *working label* are not final copy; review them in the rendered surface.
-
-### 8.1 Primary task
-The operator opens Marklet in the morning, or after a tray alert or system notification, to learn what happened while away, what is waiting on them, and what is broken, and to act on it. The objects of work are the **Workflow** (for problems) and the pending **Approval Gate** / **Human Input Step** (for decisions).
-
-### 8.2 Overview as a triage queue
-Top to bottom (the conditional **Managed Service** alert banner and the onboarding banner were not revisited and keep their current place above the queue):
-
-1. **Needs me** (`待我处理`)
-2. **Problem workflows** (`出问题的工作流`, *working label*)
-3. **Since last visit** (`自上次查看以来`, *working label*)
-4. **Quality**: the existing 30-day **Feedback & knowledge gaps** cards
-5. **Healthy auto-runs** (`运行正常的自动运行`, *working label*), collapsed by default and showing only a count
-6. **Usage & cost**, collapsed (unchanged)
-
-The current **Auto-run health** card is replaced by items 2 and 5.
-
-#### Needs me
-- Pending approvals and human inputs, sorted by deadline (soonest first).
-- Each item is an NSH [`Accordion`](https://nsh.dev/elements/accordion.md) item, collapsed by default. Its header shows the Workflow title (not its identifier), the tool name (approval) or step name (input), and the remaining time.
-- The expanded panel embeds the same `ApprovalCard` / `HumanInputCard` used in Run detail (argument view and editing, note, `Reject` / `Approve`, input form), plus a secondary `Open run` button for full context. Decision buttons are visible only when an item is expanded.
-- The tray **Needs Attention** rows keep jumping to the Run only; the tray offers no approve or reject.
-
-#### Problem workflows
-State-derived: one row per Workflow, removed automatically when its state clears, with no dismiss action.
-
-| State | Clears when | Primary action |
-| --- | --- | --- |
-| **Auto-run Suspension** | A person resumes it, or a manual Run succeeds | `Resume auto-run` / `恢复自动运行` |
-| Failing streak: latest automatic Run `Failed`, below the suspension threshold | The next automatic Run succeeds | `View latest run` / `查看最近一次运行` |
-| **Token Budget** tripped | The budget window recovers | `View budget` / `查看预算` |
-| Unconfigured network ([ADR-0014](./docs/adr/0014-network-gated-schedules.md)) | The network profile is configured | `Configure network…` / `配置网络…` |
-
-- Row content: Workflow title, a state phrase (for example `Auto-run suspended · 3 consecutive failures` / `已挂起自动运行 · 连续失败 3 次`), the latest error on one line, and the time.
-- One visible primary action per the table; secondary actions in a `⋯` `Menu`: `Open editor`, `Re-run with same input`, `View all runs` (Runs list filtered to that Workflow).
-- Not problems (they stay under Healthy auto-runs): waiting for network, silent window, skipped by rule windows.
-
-#### Since last visit
-- One summary line, for example `Since yesterday 18:40 · 32 runs · 30 completed · 2 failed · 3 catch-ups`. Each count is a `Button` (not link-styled) that opens the Runs list filtered to "since last visit" plus the matching status. Showing catch-ups requires catch-up Runs ([ADR-0017](./docs/adr/0017-wall-clock-schedule-catch-up.md)) to be distinguishable.
-- Below the summary, one row per notable event, each opening its Run: approval expired, Runs recovered after a restart, replay diverged (`replay_diverged`), side effect unknown (`interrupted_side_effect_unknown`). With no events, only the summary line shows.
-- Baseline: the time of the previous Overview visit, stored in local preferences. It updates when the operator leaves Overview or the window hides to the tray, not when Overview opens, so the summary stays stable for the whole visit.
-
-### 8.3 Attention hierarchy
-- **Tray title** priority: `Abnormal` → `N pending` → `N problems` → `N running`. The tray menu adds a row `N workflows have problems — View…` that opens the Overview Problem workflows section.
-- **Sidebar Overview badge**: the number of problem Workflows, in the danger tone. The unresolved negative **Feedback** count leaves the sidebar and is shown in the Quality section header.
-- **System notifications** follow [ADR-0016](./docs/adr/0016-auto-run-suspension.md); the suspension notification reads `Auto-run suspended: <Workflow title>` / `已挂起 <Workflow 标题> 的自动运行`.
-
-### 8.4 Run detail
-1. **Deadline**: pending `ApprovalCard` and `HumanInputCard` show remaining and absolute time, for example `5 hours left · expires Dec 10, 09:00` / `还剩 5 小时 · 12月10日 09:00 过期`; during the final hour this line uses the danger color.
-2. **Expired**: a localized `Expired` / `已过期` badge with a line stating that no one responded before the deadline and the run ended. This also fixes the current bug where `expired` falls through to the raw status string in `ApprovalCard`.
-3. **Restart notice removed**: the notice "Restarting the engine aborts runs waiting for input/approval" is removed from `ApprovalCard` and `HumanInputCard`, shipping together with ADR-0015.
-4. **Definition changed**: a pending card shows the inline notice `This workflow changed after it paused; later steps will run the current version.` / `暂停后工作流已被修改，后续步骤将按当前版本执行` (inline, not a banner).
-5. **Recovery marker**: the Execution flow tree shows a one-line marker where execution resumed, for example `Engine restarted · resumed here at 12:03` / `引擎重启 · 12:03 已从此处继续`, based on the recovery events recorded on the Run (ADR-0015 Decision 9).
-6. **New failure explanations**:
-   - `replay_diverged`: `The workflow changed while paused and can't continue from where it stopped (at <step_id>).` / `暂停期间工作流被修改，无法从中断处继续（位置：<step_id>）`. Primary action: `Re-run with same input`.
-   - `interrupted_side_effect_unknown`: `<tool> was running when the engine stopped; it may or may not have taken effect. Check the target system first.` / `引擎中断时 <tool> 正在执行，无法确定是否已经生效。请先到目标系统核实。` Primary action: `Re-run with same input…`, which opens an [`AlertDialog`](https://nsh.dev/elements/alert-dialog.md) titled `Run <tool> again?` / `可能重复执行 <tool>？` with `Cancel` / `取消` and `Re-run` / `重新运行`.
-
-### 8.5 Workflows list
-- The Auto-run column `Switch` keeps reflecting only the author's `schedule.enabled` (shown as `Paused` / `已暂停` when off, as today).
-- Under **Auto-run Suspension**, the row also shows a danger `Suspended` / `已挂起` badge and a `Resume` / `恢复` button. The two are independent: the switch does not lift a suspension, and resuming does not edit the Workflow file.
-
-### 8.6 Runs list
-- A new `Since last visit` / `自上次查看以来` filter alongside the existing Workflow, status and origin filters, clearable like the others.
-
-### 8.7 Motion inventory
-Motion only explains a real state change.
-
-| Element / Transition | Mechanism & Tokens | Reduced Motion Behavior |
-| --- | --- | --- |
-| Needs me `Accordion` expand / collapse | Existing `AccordionPanel` (`revealSpring: motion.control`) + `180ms` chevron rotation (`duration.settle`) | Instant expand / collapse |
-| Needs me item leaves after a decision | Height + opacity collapse (`duration.settle`, `180ms`) + toast naming the result (e.g. `Approved crm.issue_refund`), since the object leaves view | Removed instantly; toast still shown |
-| Problem workflows row leaves when its state clears | Same collapse; no toast | Removed instantly |
-| Rows on first load or refresh | No entrance motion | — |
-| Deadline countdown | Text updates once per minute, no motion | — |
-| Tray and sidebar counts | No motion | — |
-| Side-effect re-run confirmation | Platform `AlertDialog`; the system owns its motion | System-handled |
-
-### 8.8 Keyboard paths
-- Tab moves through the Needs me `Accordion` headers; Enter / Space expands; Tab then enters the embedded card (arguments, note, Reject, Approve, Open run).
-- After an item is resolved, focus moves to the next item's header, or to the section heading when the list is empty.
-- `⋯` menus use NSH `Menu` and its built-in keyboard behavior.
-- No global shortcut approves or rejects: approvals guard side effects and must not hang on an easily mistyped key.

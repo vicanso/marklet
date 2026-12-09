@@ -25,6 +25,7 @@ use crate::engine::conversation::ConversationCoordinator;
 use crate::engine::events::RunStatus;
 use crate::llm::TokenUsage;
 
+pub use approvals_and_stats::{NotableRunEvent, NotableRunEventKind, OverviewSinceResponse};
 pub use autorun::{AutorunTerminalOutcome, TriggerSkipEvent};
 pub use conversations::ConversationTurnRecord;
 pub use evals_and_feedback::{

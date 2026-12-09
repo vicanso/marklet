@@ -23,6 +23,8 @@ pub struct RunListFilter<'a> {
     pub include_debug: bool,
     pub top_level: bool,
     pub hide_empty: bool,
+    pub since: Option<&'a str>,
+    pub catch_up: bool,
     pub query: Option<&'a str>,
     pub query_matched_workflows: &'a [(String, String)],
     pub offset: usize,
@@ -40,6 +42,8 @@ impl Default for RunListFilter<'_> {
             include_debug: false,
             top_level: true,
             hide_empty: false,
+            since: None,
+            catch_up: false,
             query: None,
             query_matched_workflows: &[],
             offset: 0,
@@ -605,6 +609,16 @@ impl TursoStore {
         }
         if filter.top_level {
             clauses.push("parent_trace_id IS NULL".to_string());
+        }
+        if let Some(since_raw) = filter.since.map(str::trim).filter(|s| !s.is_empty()) {
+            let normalized = DateTime::parse_from_rfc3339(since_raw)
+                .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+                .unwrap_or_else(|_| since_raw.to_string());
+            bind_params.push(Value::from(normalized));
+            clauses.push(format!("started_at >= ?{}", bind_params.len()));
+        }
+        if filter.catch_up {
+            clauses.push("is_catch_up != 0".to_string());
         }
 
         if let Some(ref kinds) = origin_kinds {

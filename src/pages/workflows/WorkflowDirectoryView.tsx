@@ -21,6 +21,7 @@ import {
   openWorkflow,
   openWorkflowEditor,
   openWorkflowRunHistory,
+  resumeWorkflowAutorun,
   setSidebarOpen,
   setWorkflowDirectoryFilter,
   startWorkflowRun,
@@ -74,6 +75,7 @@ function workflowTitleOf(wf: WorkflowSummary): string {
 export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
   const searchQuery = signal("");
   const togglingScheduleName = signal<string | null>(null);
+  const resumingAutorunName = signal<string | null>(null);
   const fetchedTriggersByKey = signal<Record<string, TriggerConfig[]>>({});
   const requestedTriggerKeys = new Set<string>();
 
@@ -157,6 +159,22 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
       });
     } finally {
       togglingScheduleName.set(null);
+    }
+  };
+
+  const handleResumeAutorun = async (wfName: string) => {
+    if (resumingAutorunName()) return;
+    resumingAutorunName.set(wfName);
+    try {
+      await resumeWorkflowAutorun(wfName, getActiveWorkspaceId());
+    } catch (err) {
+      pushToast({
+        title: L("Failed to resume auto-run", "恢复自动运行失败"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      resumingAutorunName.set(null);
     }
   };
 
@@ -579,7 +597,37 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                               label={L("File watch", "文件监听")}
                             />
                           </If>
-                          <If when={!wf().schedule && trigs().length === 0}>
+                          <If when={Boolean(wf().autorun_state?.suspended)}>
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 6,
+                              }}
+                            >
+                              <Badge
+                                testID={`wf-autorun-suspended-badge-${wf().name}`}
+                                size="sm"
+                                variant="danger"
+                                label={L("Suspended", "已挂起")}
+                              />
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                label={L("Resume", "恢复")}
+                                loading={resumingAutorunName() === wf().name}
+                                testID={`wf-autorun-resume-${wf().name}`}
+                                onPress={() => void handleResumeAutorun(wf().name)}
+                              />
+                            </View>
+                          </If>
+                          <If
+                            when={
+                              !wf().schedule &&
+                              trigs().length === 0 &&
+                              !wf().autorun_state?.suspended
+                            }
+                          >
                             <Text style={{ fontSize: 12, color: colors.faint }}>—</Text>
                           </If>
                         </View>

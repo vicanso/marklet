@@ -225,6 +225,13 @@ export function SessionListRow(props: SessionListRowProps) {
             variant="neutral"
             label={originLabel()}
           />
+          <If when={Boolean(origin()?.catch_up)}>
+            <Badge
+              size="sm"
+              variant="info"
+              label={L("Catch-up", "补跑")}
+            />
+          </If>
           <RunActorBadge
             actor={actor()}
             testID={props.run ? `run-row-actor-${props.run.trace_id}` : undefined}

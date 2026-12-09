@@ -384,3 +384,81 @@ pub struct StorageCleanupResult {
     pub vacuumed: bool,
     pub storage: StorageStatsOverview,
 }
+
+/// Priority-ordered state discriminant for Overview "Problem workflows" rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProblemWorkflowKind {
+    AutorunSuspended,
+    TokenBudgetExceeded,
+    UnconfiguredNetwork,
+    FailingStreak,
+}
+
+/// One state-derived row in Overview "Problem workflows" (strictly 1 row per Workflow).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProblemWorkflowItem {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub workflow_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_title: Option<String>,
+    pub kind: ProblemWorkflowKind,
+    pub consecutive_failures: u32,
+    pub suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_run_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget_status: Option<TokenBudgetStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconfigured_networks: Vec<String>,
+    #[serde(default)]
+    pub has_schedule: bool,
+    #[serde(default)]
+    pub trigger_kinds: Vec<String>,
+}
+
+/// One healthy scheduled or trigger-only Workflow rendered under Overview "Healthy auto-runs".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthyAutorunItem {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub workflow_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_title: Option<String>,
+    #[serde(default)]
+    pub has_schedule: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_expression: Option<String>,
+    #[serde(default)]
+    pub schedule_enabled: bool,
+    #[serde(default)]
+    pub trigger_kinds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_status: Option<RunStatus>,
+    #[serde(default)]
+    pub in_silent_window: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_status: Option<ScheduleNetworkStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network: Vec<String>,
+}
+
+/// Combined state-derived problem workflows and healthy auto-runs for Overview, Sidebar, and Tray.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverviewProblemsResponse {
+    pub problems: Vec<ProblemWorkflowItem>,
+    pub healthy_autoruns: Vec<HealthyAutorunItem>,
+}

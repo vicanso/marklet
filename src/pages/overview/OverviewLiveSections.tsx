@@ -1,35 +1,32 @@
-import { Text, View } from "nsh";
-import { TokenBudgetAlertBanner, TokenBudgetBadge } from "../../components/TokenBudgetView";
+import { cleanup, computed, effect, reduceMotion, signal, Text, View, type ViewRef } from "nsh";
+import { ApprovalCard } from "../../components/ApprovalCard";
+import { HumanInputCard } from "../../components/HumanInputCard";
 import { L } from "../../lib/i18n";
-import {
-  cleanSingleLinePreview,
-  localizeOriginKind,
-  runStatusBadgeVariant,
-  runStatusIndicator,
-  runStatusLabel,
-  serviceBadgeVariant,
-  serviceStateLabel,
-} from "../../lib/statusFormat";
-import { formatUpcoming, since } from "../../lib/time";
-import { openRunDetail, openWorkflowEditor } from "../../store/appStore";
+import { serviceBadgeVariant, serviceStateLabel } from "../../lib/statusFormat";
+import { formatDeadlineCountdown } from "../../lib/time";
+import { getWorkflows, openRunDetail } from "../../store/appStore";
 import type {
   ApprovalRequestRecord,
   HumanInputRequestRecord,
   ManagedServiceStatus,
-  RunRecord,
-  ScheduleStatusItem,
+  WorkflowSummary,
 } from "../../store/types";
 import {
+  Accordion,
+  AccordionItem,
+  AccordionPanel,
+  AccordionTrigger,
   alpha,
   Badge,
   type BadgeVariant,
   Button,
   cardEdge,
+  Collapsible,
   colors,
   corner,
+  duration,
   Icon,
   Indicator,
-  SettingsGroup,
   SettingsItem,
   tints,
 } from "../../ui";
@@ -182,19 +179,190 @@ export function OverviewServiceAlertBanner(props: {
   );
 }
 
-/** Compact triage list of pending Approval Gates and Human Input Steps requiring author attention. */
+type NeedsMeEntry =
+  | {
+      key: string;
+      kind: "approval";
+      expiresAtMs: number;
+      expiresAt: string;
+      workflowName: string;
+      traceId: string;
+      approval: ApprovalRequestRecord;
+    }
+  | {
+      key: string;
+      kind: "input";
+      expiresAtMs: number;
+      expiresAt: string;
+      workflowName: string;
+      traceId: string;
+      request: HumanInputRequestRecord;
+    };
+
+function parseDeadlineMs(iso?: string | null): number {
+  if (!iso) return Number.MAX_SAFE_INTEGER;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
+}
+
+/**
+ * Triage list of pending Approval Gates and Human Input Steps sorted soonest-deadline first.
+ * Each item is an Accordion collapsed by default; expanding embeds ApprovalCard / HumanInputCard + Open run.
+ */
 export function OverviewNeedsMeSection(props: {
   pendingApprovals: ApprovalRequestRecord[];
   pendingHumanInputs: HumanInputRequestRecord[];
+  workflows?: WorkflowSummary[];
 }) {
-  const totalCount = () => props.pendingApprovals.length + props.pendingHumanInputs.length;
+  const openKeys = signal<string[]>([]);
+  const nowMs = signal(Date.now());
+  const exitingEntries = signal<Record<string, NeedsMeEntry>>({});
+  const triggerRefs = new Map<string, ViewRef>();
+  const exitTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  let headingRef: ViewRef | null = null;
+  let lastEntriesByKey = new Map<string, NeedsMeEntry>();
+
+  const tick = setInterval(() => {
+    nowMs.set(Date.now());
+  }, 60_000);
+  cleanup(() => {
+    clearInterval(tick);
+    for (const timer of exitTimers.values()) clearTimeout(timer);
+    exitTimers.clear();
+  });
+
+  const workflowTitleByName = computed(() => {
+    const map = new Map<string, string>();
+    for (const wf of props.workflows ?? getWorkflows()) {
+      const title = wf.title?.trim();
+      if (title) map.set(wf.name, title);
+    }
+    return map;
+  });
+
+  const resolveWorkflowTitle = (workflowName: string): string =>
+    workflowTitleByName().get(workflowName) ?? workflowName;
+
+  const sortedLiveEntries = computed<NeedsMeEntry[]>(() => {
+    const items: NeedsMeEntry[] = [];
+    for (const apr of props.pendingApprovals) {
+      items.push({
+        key: `apr:${apr.approval_id}`,
+        kind: "approval",
+        expiresAtMs: parseDeadlineMs(apr.expires_at),
+        expiresAt: apr.expires_at,
+        workflowName: apr.workflow_name,
+        traceId: apr.trace_id,
+        approval: apr,
+      });
+    }
+    for (const req of props.pendingHumanInputs) {
+      items.push({
+        key: `inp:${req.request_id}`,
+        kind: "input",
+        expiresAtMs: parseDeadlineMs(req.expires_at),
+        expiresAt: req.expires_at,
+        workflowName: req.workflow_name,
+        traceId: req.trace_id,
+        request: req,
+      });
+    }
+    items.sort((a, b) => a.expiresAtMs - b.expiresAtMs || a.key.localeCompare(b.key));
+    return items;
+  });
+
+  effect(() => {
+    const live = sortedLiveEntries();
+    const liveKeys = new Set(live.map((e) => e.key));
+
+    // Prune closed/removed keys from open Accordion values.
+    const currentOpen = openKeys();
+    const filteredOpen = currentOpen.filter((k) => liveKeys.has(k));
+    if (filteredOpen.length !== currentOpen.length) {
+      openKeys.set(filteredOpen);
+    }
+
+    // Animate departing items out smoothly unless reduced motion is enabled.
+    for (const [prevKey, prevEntry] of lastEntriesByKey.entries()) {
+      if (liveKeys.has(prevKey) || exitTimers.has(prevKey)) continue;
+      if (reduceMotion()) continue;
+      exitingEntries.update((map) => ({ ...map, [prevKey]: prevEntry }));
+      const timer = setTimeout(() => {
+        exitTimers.delete(prevKey);
+        exitingEntries.update((map) => {
+          if (!(prevKey in map)) return map;
+          const next = { ...map };
+          delete next[prevKey];
+          return next;
+        });
+      }, duration.settle);
+      exitTimers.set(prevKey, timer);
+    }
+
+    lastEntriesByKey = new Map(live.map((e) => [e.key, e]));
+  });
+
+  const renderedEntries = computed<Array<{ entry: NeedsMeEntry; exiting: boolean }>>(() => {
+    const live = sortedLiveEntries();
+    const liveKeySet = new Set(live.map((e) => e.key));
+    const combined: Array<{ entry: NeedsMeEntry; exiting: boolean }> = live.map((entry) => ({
+      entry,
+      exiting: false,
+    }));
+    for (const [key, entry] of Object.entries(exitingEntries())) {
+      if (!liveKeySet.has(key)) {
+        combined.push({ entry, exiting: true });
+      }
+    }
+    combined.sort(
+      (a, b) =>
+        a.entry.expiresAtMs - b.entry.expiresAtMs || a.entry.key.localeCompare(b.entry.key),
+    );
+    return combined;
+  });
+
+  const moveFocusAfterResolve = (resolvedKey: string) => {
+    const current = sortedLiveEntries();
+    const idx = current.findIndex((e) => e.key === resolvedKey);
+    const remaining = current.filter((e) => e.key !== resolvedKey);
+    const nextEntry =
+      remaining.length === 0
+        ? null
+        : remaining[Math.min(Math.max(idx, 0), remaining.length - 1)];
+    queueMicrotask(() => {
+      if (nextEntry) {
+        triggerRefs.get(nextEntry.key)?.focus();
+      } else {
+        headingRef?.focus();
+      }
+    });
+  };
+
+  const totalCount = () => sortedLiveEntries().length;
 
   return (
-    <SettingsGroup
-      testID="overview-needs-me-section"
-      compactTitle
-      title={L("Needs me", "待我处理")}
-      right={
+    <View testID="overview-needs-me-section" style={{ gap: 8 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        <View
+          ref={(r) => {
+            headingRef = r;
+          }}
+          focusable
+          role="header"
+          testID="overview-needs-me-heading"
+          style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+        >
+          <Text style={{ fontSize: 13, fontWeight: "600", color: colors.muted }}>
+            {L("Needs me", "待我处理")}
+          </Text>
+        </View>
         <If
           when={totalCount() > 0}
           else={<Badge size="sm" variant="neutral" label={L("All clear", "暂无待办")} />}
@@ -205,415 +373,170 @@ export function OverviewNeedsMeSection(props: {
             label={L(`${totalCount()} waiting`, `${totalCount()} 项待处理`)}
           />
         </If>
-      }
-      cardStyle={{ backgroundColor: alpha(colors.text, 0.02) }}
-    >
+      </View>
+
       <If
-        when={totalCount() > 0}
+        when={renderedEntries().length > 0}
         else={
-          <SettingsItem
-            compact
-            first
-            style={{ paddingVertical: 14, flexDirection: "row", alignItems: "center" }}
+          <View
+            style={{
+              borderRadius: corner.field,
+              borderCurve: "continuous",
+              borderWidth: 1,
+              borderColor: cardEdge(),
+              backgroundColor: alpha(colors.text, 0.02),
+              overflow: "hidden",
+            }}
           >
-            <>
-              <Indicator status="done" />
-              <Text style={{ fontSize: 13.5, color: colors.muted }}>
-                {L(
-                  "No pending approvals or human inputs right now.",
-                  "当前没有需要审批或填写人工输入的工作流运行。",
-                )}
-              </Text>
-            </>
-          </SettingsItem>
+            <SettingsItem
+              compact
+              first
+              style={{ paddingVertical: 14, flexDirection: "row", alignItems: "center" }}
+            >
+              <>
+                <Indicator status="done" />
+                <Text style={{ fontSize: 13.5, color: colors.muted }}>
+                  {L(
+                    "No pending approvals or human inputs right now.",
+                    "当前没有需要审批或填写人工输入的工作流运行。",
+                  )}
+                </Text>
+              </>
+            </SettingsItem>
+          </View>
         }
       >
-        <View>
-          <Each of={props.pendingApprovals} key={(a) => a.approval_id}>
-            {(apr, idx) => (
-              <SettingsItem
-                compact
-                first={idx() === 0}
-                testID={`overview-pending-apr-${apr().approval_id}`}
-                style={{ flexDirection: "row", alignItems: "center" }}
-              >
-                <>
-                  <Icon name="shield" size={15} tint={colors.warn} />
-                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
-                        {L(`Approval: ${apr().tool_name}`, `待审批：${apr().tool_name}`)}
-                      </Text>
-                      <Badge size="sm" variant="warn" label={L("Approval Gate", "人工审批")} />
-                    </View>
-                    <Text style={{ fontSize: 12, color: colors.faint }}>
-                      {`${apr().workflow_name} · ${apr().step_id} · ${since(apr().created_at)}`}
-                    </Text>
-                  </View>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    label={L("Review", "前往处理")}
-                    testID={`overview-apr-review-${apr().approval_id}`}
-                    onPress={() => void openRunDetail(apr().trace_id)}
-                  />
-                </>
-              </SettingsItem>
-            )}
-          </Each>
-
-          <Each of={props.pendingHumanInputs} key={(h) => h.request_id}>
-            {(req, idx) => (
-              <SettingsItem
-                compact
-                first={props.pendingApprovals.length === 0 && idx() === 0}
-                testID={`overview-pending-input-${req().request_id}`}
-                style={{ flexDirection: "row", alignItems: "center" }}
-              >
-                <>
-                  <Icon name="edit" size={15} tint={colors.warn} />
-                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
-                        {L(`Input required: ${req().step_id}`, `待人工输入：${req().step_id}`)}
-                      </Text>
-                      <Badge size="sm" variant="warn" label={L("Human Input", "人工输入")} />
-                    </View>
-                    <Text style={{ fontSize: 12, color: colors.faint, numberOfLines: 1 }}>
-                      {[
-                        req().workflow_name,
-                        cleanSingleLinePreview(req().prompt),
-                        since(req().created_at),
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </Text>
-                  </View>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    label={L("Respond", "前往填写")}
-                    testID={`overview-input-respond-${req().request_id}`}
-                    onPress={() => void openRunDetail(req().trace_id)}
-                  />
-                </>
-              </SettingsItem>
-            )}
-          </Each>
-        </View>
-      </If>
-    </SettingsGroup>
-  );
-}
-
-/** Auto-run health summary covering schedule, webhook, and file_watch runs plus recent failures/skips. */
-export function OverviewAutorunHealthSection(props: {
-  autoRuns: RunRecord[];
-  scheduleStatuses: ScheduleStatusItem[];
-  onManageAutorun: () => void;
-}) {
-  const failedRuns = () =>
-    props.autoRuns
-      .filter((r) => r.status === "failed" || r.status === "rejected")
-      .slice(0, 5);
-
-  const recentTriggerRuns = () =>
-    props.autoRuns
-      .filter((r) => {
-        const kind = (r.origin?.kind || "").trim().toLowerCase();
-        return (
-          (kind === "webhook" || kind === "file_watch") &&
-          r.status !== "failed" &&
-          r.status !== "rejected"
-        );
-      })
-      .slice(0, 5);
-
-  const skippedCount = () =>
-    props.scheduleStatuses.filter(
-      (s) =>
-        Boolean(s.last_skip_reason) ||
-        Boolean(s.token_budget_status?.enabled && s.token_budget_status?.exceeded),
-    ).length;
-
-  const enabledSchedulesCount = () =>
-    props.scheduleStatuses.filter((s) => s.enabled).length;
-
-  const hasContent = () =>
-    failedRuns().length > 0 ||
-    props.scheduleStatuses.length > 0 ||
-    recentTriggerRuns().length > 0;
-
-  return (
-    <SettingsGroup
-      testID="overview-autorun-health-section"
-      compactTitle
-      title={L("Auto-run health", "自动运行健康度")}
-      right={
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <If
-            when={failedRuns().length > 0 || skippedCount() > 0}
-            else={
-              <Badge
-                size="sm"
-                variant={
-                  props.scheduleStatuses.length > 0 || props.autoRuns.length > 0
-                    ? "info"
-                    : "neutral"
-                }
-                label={
-                  props.scheduleStatuses.length > 0 || props.autoRuns.length > 0
-                    ? L(
-                        `${enabledSchedulesCount()} scheduled · ${props.autoRuns.length} runs`,
-                        `${enabledSchedulesCount()} 个定时 · ${props.autoRuns.length} 次运行`,
-                      )
-                    : L("None active", "未配置")
-                }
-              />
-            }
-          >
-            <Badge
-              size="sm"
-              variant={failedRuns().length > 0 ? "danger" : "warn"}
-              label={L(
-                `${failedRuns().length} failed · ${skippedCount()} skipped`,
-                `${failedRuns().length} 失败 · ${skippedCount()} 跳过`,
-              )}
-            />
-          </If>
-          <Button
-            size="sm"
-            variant="ghost"
-            label={L("Manage", "管理工作流")}
-            testID="overview-manage-autorun-btn"
-            onPress={props.onManageAutorun}
-          />
-        </View>
-      }
-      cardStyle={{ backgroundColor: alpha(colors.text, 0.02) }}
-    >
-      <If
-        when={hasContent()}
-        else={
-          <SettingsItem compact first style={{ paddingVertical: 14 }}>
-            <Text style={{ fontSize: 13, color: colors.faint }}>
-              {L(
-                "No scheduled, webhook, or file-watch runs recorded yet. Configure Auto-run in Workflows.",
-                "暂无定时、Webhook 或文件监听自动运行记录；可在「工作流」中开启自动运行。",
-              )}
-            </Text>
-          </SettingsItem>
-        }
-      >
-        <View>
-          <Each of={failedRuns()} key={(r) => `fail:${r.trace_id}`}>
-            {(run, idx) => (
-              <SettingsItem
-                compact
-                first={idx() === 0}
-                testID={`overview-autorun-fail-${run().trace_id}`}
-                onPress={() => void openRunDetail(run().trace_id)}
-                style={{ flexDirection: "row", alignItems: "center" }}
-              >
-                <>
-                  <Indicator status="error" />
-                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                      <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
-                        {run().workflow_name}
-                      </Text>
-                      <Badge
-                        size="sm"
-                        variant="neutral"
-                        label={localizeOriginKind(run().source, run().origin)}
-                      />
-                      <Badge
-                        size="sm"
-                        variant="danger"
-                        label={runStatusLabel(run().status)}
-                      />
-                    </View>
-                    <Text style={{ fontSize: 12, color: colors.danger, numberOfLines: 1 }}>
-                      {run().error || L("Automated run failed", "自动运行失败")}
-                    </Text>
-                  </View>
-                  <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                    {since(run().started_at)}
-                  </Text>
-                </>
-              </SettingsItem>
-            )}
-          </Each>
-
-          <Each
-            of={props.scheduleStatuses}
-            key={(s) => `sched:${s.workspace_id}:${s.kind ?? "workflow"}:${s.item_id ?? s.workflow_name}`}
-          >
-            {(sched, idx) => {
-              const budget = () => sched().token_budget_status ?? null;
-              const tripped = () => Boolean(budget()?.enabled && budget()?.exceeded);
-              const skipped = () => Boolean(sched().last_skip_reason) || tripped();
-              const netStatus = () => sched().network_status ?? null;
-              const netDisplayList = () => {
-                const unconfigured = sched().unconfigured_networks ?? [];
-                const required = sched().network ?? [];
-                return (unconfigured.length > 0 ? unconfigured : required).join(", ");
+        <Accordion
+          multiple
+          value={openKeys()}
+          onValueChange={(next) => openKeys.set(next)}
+          testID="overview-needs-me-accordion"
+          accessibilityLabel={L("Needs me", "待我处理")}
+        >
+          <Each of={renderedEntries()} key={(item) => item.entry.key}>
+            {(item, idx) => {
+              const entry = () => item().entry;
+              const exiting = () => item().exiting;
+              const wfTitle = () => resolveWorkflowTitle(entry().workflowName);
+              const detailLabel = () =>
+                entry().kind === "approval"
+                  ? (entry() as Extract<NeedsMeEntry, { kind: "approval" }>).approval.tool_name
+                  : (entry() as Extract<NeedsMeEntry, { kind: "input" }>).request.step_id;
+              const deadline = () => formatDeadlineCountdown(entry().expiresAt, nowMs());
+              const itemTestID = () => {
+                if (exiting()) return undefined;
+                return entry().kind === "approval"
+                  ? `overview-pending-apr-${(entry() as Extract<NeedsMeEntry, { kind: "approval" }>).approval.approval_id}`
+                  : `overview-pending-input-${(entry() as Extract<NeedsMeEntry, { kind: "input" }>).request.request_id}`;
               };
+              const triggerTestID = () => {
+                if (exiting()) return undefined;
+                return entry().kind === "approval"
+                  ? `overview-needs-me-trigger-apr-${(entry() as Extract<NeedsMeEntry, { kind: "approval" }>).approval.approval_id}`
+                  : `overview-needs-me-trigger-inp-${(entry() as Extract<NeedsMeEntry, { kind: "input" }>).request.request_id}`;
+              };
+
               return (
-                <SettingsItem
-                  compact
-                  first={failedRuns().length === 0 && idx() === 0}
-                  testID={`overview-autorun-sched-${sched().workflow_name}`}
-                  onPress={() => {
-                    const tid = sched().last_trace_id;
-                    if (tid) {
-                      void openRunDetail(tid);
-                    } else {
-                      void openWorkflowEditor(sched().workflow_name);
-                    }
-                  }}
-                  style={{ flexDirection: "row", alignItems: "center" }}
-                >
-                  <>
-                    <Indicator
-                      status={
-                        tripped()
-                          ? "error"
-                          : sched().enabled
-                            ? netStatus() === "unconfigured"
-                              ? "waiting"
-                              : netStatus() === "waiting"
-                                ? "idle"
-                                : sched().last_run_status
-                                  ? runStatusIndicator(sched().last_run_status)
-                                  : "online"
-                            : "idle"
-                      }
-                    />
-                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                        <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
-                          {sched().display_name ?? sched().workflow_name}
-                        </Text>
-                        <Badge size="sm" variant="neutral" label={L("Schedule", "定时")} />
-                        <Badge size="sm" variant="neutral" label={sched().expression} />
-                        <If when={skipped()}>
-                          <Badge size="sm" variant="warn" label={L("Skipped", "已跳过")} />
-                        </If>
-                        <If when={sched().enabled && Boolean(sched().in_silent_window)}>
-                          <Badge size="sm" variant="neutral" label={L("Silent window", "静默时段")} />
-                        </If>
-                        <If when={sched().enabled && !sched().in_silent_window && Boolean(sched().active_rule_label)}>
-                          <Badge
-                            size="sm"
-                            variant="neutral"
-                            label={L(`Active: ${sched().active_rule_label!}`, `命中：${sched().active_rule_label!}`)}
-                          />
-                        </If>
-                        <If when={sched().enabled && netStatus() === "waiting"}>
-                          <Badge
-                            size="sm"
-                            variant="neutral"
-                            testID={`overview-sched-net-waiting-${sched().workflow_name}`}
-                            label={L(
-                              `Waiting for network: ${netDisplayList()}`,
-                              `等待网络：${netDisplayList()}`,
-                            )}
-                          />
-                        </If>
-                        <If when={sched().enabled && netStatus() === "unconfigured"}>
-                          <Badge
-                            size="sm"
-                            variant="warn"
-                            testID={`overview-sched-net-unconfigured-${sched().workflow_name}`}
-                            label={L(
-                              `Unconfigured network: ${netDisplayList()}`,
-                              `网络未配置：${netDisplayList()}`,
-                            )}
-                          />
-                        </If>
-                        <If when={sched().enabled && netStatus() === "matched" && Boolean(sched().matched_network)}>
-                          <Badge
-                            size="sm"
-                            variant="neutral"
-                            testID={`overview-sched-net-matched-${sched().workflow_name}`}
-                            label={L(
-                              `Network: ${sched().matched_network!}`,
-                              `网络：${sched().matched_network!}`,
-                            )}
-                          />
-                        </If>
-                        <TokenBudgetBadge status={budget()} size="sm" />
-                      </View>
-                      <TokenBudgetAlertBanner
-                        status={budget()}
-                        skipReason={sched().last_skip_reason}
-                        compact
-                      />
-                      <Text style={{ fontSize: 12, color: colors.faint }}>
-                        {sched().last_run_at
-                          ? L(
-                              `Last: ${runStatusLabel(sched().last_run_status)} (${since(sched().last_run_at)})`,
-                              `上次：${runStatusLabel(sched().last_run_status)}（${since(sched().last_run_at)}）`,
-                            )
-                          : L("No scheduled runs yet", "尚未触发过定时运行")}
-                      </Text>
+                <Collapsible
+                  open={!exiting()}
+                  reveal={!reduceMotion()}
+                  content={
+                    <View
+                      style={{
+                        opacity: exiting() ? 0 : 1,
+                        transitionProperty: reduceMotion() ? "none" : "opacity",
+                        transitionDuration: reduceMotion() ? 0 : duration.settle,
+                      }}
+                    >
+                      <AccordionItem
+                        value={entry().key}
+                        first={idx() === 0}
+                        testID={itemTestID()}
+                      >
+                        <AccordionTrigger
+                          triggerRef={(r) => {
+                            if (!exiting()) {
+                              triggerRefs.set(entry().key, r);
+                            }
+                          }}
+                          testID={triggerTestID()}
+                          icon={entry().kind === "approval" ? "shield" : "edit"}
+                          title={wfTitle()}
+                          subtitle={detailLabel()}
+                          accessibilityLabel={`${wfTitle()} · ${detailLabel()}`}
+                          trailing={
+                            <If when={Boolean(deadline())}>
+                              <Text
+                                testID={
+                                  exiting() ? undefined : `overview-needs-me-deadline-${entry().key}`
+                                }
+                                style={{
+                                  fontSize: 12,
+                                  color: deadline()?.isFinalHour ? colors.danger : colors.muted,
+                                  fontWeight: deadline()?.isFinalHour ? "500" : "400",
+                                  fontVariant: ["tabular-nums"],
+                                }}
+                              >
+                                {deadline()!.shortRemaining}
+                              </Text>
+                            </If>
+                          }
+                        />
+                        <AccordionPanel reveal={!reduceMotion()}>
+                          <If when={entry().kind === "approval"}>
+                            <ApprovalCard
+                              approval={
+                                (entry() as Extract<NeedsMeEntry, { kind: "approval" }>).approval
+                              }
+                              embedded
+                              onResolved={() => moveFocusAfterResolve(entry().key)}
+                              secondaryAction={
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  label={L("Open run", "打开运行")}
+                                  testID={
+                                    exiting()
+                                      ? undefined
+                                      : `overview-apr-open-run-${(entry() as Extract<NeedsMeEntry, { kind: "approval" }>).approval.approval_id}`
+                                  }
+                                  onPress={() => void openRunDetail(entry().traceId)}
+                                />
+                              }
+                            />
+                          </If>
+                          <If when={entry().kind === "input"}>
+                            <HumanInputCard
+                              request={
+                                (entry() as Extract<NeedsMeEntry, { kind: "input" }>).request
+                              }
+                              embedded
+                              onResolved={() => moveFocusAfterResolve(entry().key)}
+                              secondaryAction={
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  label={L("Open run", "打开运行")}
+                                  testID={
+                                    exiting()
+                                      ? undefined
+                                      : `overview-input-open-run-${(entry() as Extract<NeedsMeEntry, { kind: "input" }>).request.request_id}`
+                                  }
+                                  onPress={() => void openRunDetail(entry().traceId)}
+                                />
+                              }
+                            />
+                          </If>
+                        </AccordionPanel>
+                      </AccordionItem>
                     </View>
-                    <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>
-                      {formatUpcoming(sched().next_run_at, sched().enabled)}
-                    </Text>
-                  </>
-                </SettingsItem>
+                  }
+                />
               );
             }}
           </Each>
-
-          <Each of={recentTriggerRuns()} key={(r) => `trig:${r.trace_id}`}>
-            {(run, idx) => (
-              <SettingsItem
-                compact
-                first={
-                  failedRuns().length === 0 &&
-                  props.scheduleStatuses.length === 0 &&
-                  idx() === 0
-                }
-                testID={`overview-autorun-run-${run().trace_id}`}
-                onPress={() => void openRunDetail(run().trace_id)}
-                style={{ flexDirection: "row", alignItems: "center" }}
-              >
-                <>
-                  <Indicator status={runStatusIndicator(run().status)} />
-                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                      <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
-                        {run().workflow_name}
-                      </Text>
-                      <Badge
-                        size="sm"
-                        variant="neutral"
-                        label={localizeOriginKind(run().source, run().origin)}
-                      />
-                      <Badge
-                        size="sm"
-                        variant={runStatusBadgeVariant(run().status, { completedAsInfo: true })}
-                        label={runStatusLabel(run().status)}
-                      />
-                    </View>
-                    <If when={Boolean(run().origin?.trigger_id)}>
-                      <Text style={{ fontSize: 12, color: colors.faint }}>
-                        {L(`Trigger: ${run().origin!.trigger_id!}`, `触发器：${run().origin!.trigger_id!}`)}
-                      </Text>
-                    </If>
-                  </View>
-                  <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                    {since(run().started_at)}
-                  </Text>
-                </>
-              </SettingsItem>
-            )}
-          </Each>
-        </View>
+        </Accordion>
       </If>
-    </SettingsGroup>
+    </View>
   );
 }

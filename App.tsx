@@ -46,6 +46,7 @@ import {
   getSelectedWorkflowName,
   getServiceStatuses,
   getSessions,
+  getSidebarProblemWorkflowCount,
   getTrayMaturedTraceIds,
   getWorkflowLiveTraceId,
   getWorkflows,
@@ -57,7 +58,9 @@ import {
   isRightPanelVisible,
   isSidebarOpen,
   isWindowVisible,
+  markOverviewVisitedIfActive,
   mountPanel,
+  openOverviewProblems,
   openRunDetail,
   openWorkflowEditor,
   panelKey,
@@ -482,6 +485,7 @@ function App() {
       if (quitting) return;
       quitting = true;
       clearTrayExpiryTimer();
+      markOverviewVisitedIfActive();
       try {
         await flushPreferencesSave();
       } catch {
@@ -675,6 +679,7 @@ function App() {
       const serviceStatuses = getServiceStatuses();
       const pendingApprovals = getPendingApprovals();
       const pendingHumanInputs = getPendingHumanInputs();
+      const problemWorkflowCount = getSidebarProblemWorkflowCount();
       const pinnedPresets = getQuickRunPresets().filter((p) => p.pinned);
       const sessions = getSessions();
       const workflows = getWorkflows();
@@ -701,6 +706,7 @@ function App() {
           serviceStatuses,
           pendingApprovals,
           pendingHumanInputs,
+          problemWorkflowCount,
           pinnedPresets,
           sessions,
           workflows,
@@ -713,6 +719,10 @@ function App() {
           onOpenOverview: () => {
             revealMainWindow();
             selectSection("overview");
+          },
+          onOpenOverviewProblems: () => {
+            revealMainWindow();
+            openOverviewProblems();
           },
           onOpenRunsList: () => {
             revealMainWindow();

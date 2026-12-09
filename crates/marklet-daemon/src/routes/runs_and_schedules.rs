@@ -76,6 +76,9 @@ pub(super) struct SessionsQuery {
     top_level: bool,
     #[serde(default, deserialize_with = "deserialize_query_bool")]
     hide_empty: bool,
+    since: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_query_bool")]
+    catch_up: bool,
     q: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
@@ -141,6 +144,8 @@ pub(super) async fn list_sessions(
         include_debug: q.include_debug,
         top_level: q.top_level,
         hide_empty: q.hide_empty,
+        since: q.since.as_deref(),
+        catch_up: q.catch_up,
         query: q.q.as_deref(),
         query_matched_workflows: &matched_wfs,
         offset: q.offset.unwrap_or(0),
@@ -221,6 +226,51 @@ pub(super) async fn get_stats_route(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({ "stats": stats })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct OverviewProblemsQuery {
+    workspace_id: Option<String>,
+}
+
+pub(super) async fn get_overview_problems_route(
+    State(state): State<Arc<DaemonState>>,
+    Query(q): Query<OverviewProblemsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let res = state
+        .get_overview_problems(q.workspace_id.as_deref())
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(json!({
+        "problems": res.problems,
+        "healthy_autoruns": res.healthy_autoruns,
+    })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct OverviewSinceQuery {
+    since: Option<String>,
+    workspace_id: Option<String>,
+}
+
+pub(super) async fn get_overview_since_route(
+    State(state): State<Arc<DaemonState>>,
+    Query(q): Query<OverviewSinceQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let since_iso = q
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339());
+    let res = state
+        .get_overview_since(&since_iso, q.workspace_id.as_deref())
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(
+        serde_json::to_value(res).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+    ))
 }
 
 #[derive(Deserialize)]

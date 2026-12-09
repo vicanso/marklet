@@ -1,5 +1,4 @@
-import { effect, reduceMotion, Scroll, signal, Text, View } from "nsh";
-import { MarkletNative } from "marklet-native";
+import { effect, reduceMotion, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { OnboardingBanner } from "../components/OnboardingBanner";
 import { L } from "../lib/i18n";
 import { getOnboardingDismissed, getUiDensity } from "../lib/preferences";
@@ -8,10 +7,14 @@ import { formatDuration } from "../lib/time";
 import {
   closeWorkflowEditor,
   getActiveWorkspaceId,
+  getOverviewFocusTarget,
+  getOverviewHealthyAutoruns,
+  getOverviewProblems,
+  getOverviewSince,
+  getOverviewVisitBaseline,
   getPendingApprovals,
   getPendingHumanInputs,
   getRuns,
-  getScheduleStatuses,
   getServiceStatuses,
   getStatsOverview,
   getStatsRange,
@@ -22,12 +25,15 @@ import {
   refreshApprovals,
   refreshHumanInputs,
   refreshKnowledgeGaps,
+  refreshOverviewProblems,
+  refreshOverviewSince,
   refreshSchedules,
   refreshServices,
   refreshStats,
   restartManagedService,
   selectSection,
   setNewRunModalOpen,
+  setOverviewFocusTarget,
   setSidebarOpen,
   setStatsRange,
   setStatsScope,
@@ -37,8 +43,6 @@ import {
 import type {
   ApprovalRequestRecord,
   ManagedServiceStatus,
-  RunOrigin,
-  RunRecord,
   StatsRange,
   StatsScope,
   TokenBudgetStatus,
@@ -66,52 +70,35 @@ import {
   OverviewModelBreakdownSection,
   OverviewTopWorkflowsSection,
 } from "./overview/OverviewChartsAndTables";
+import { OverviewHealthyAutorunsSection } from "./overview/OverviewHealthyAutorunsSection";
 import { OverviewKnowledgeGapsSection } from "./overview/OverviewKnowledgeGapsSection";
 import {
   MetricCard,
-  OverviewAutorunHealthSection,
   OverviewNeedsMeSection,
   OverviewServiceAlertBanner,
 } from "./overview/OverviewLiveSections";
-
-const AUTORUN_ORIGINS = new Set(["schedule", "webhook", "file_watch"]);
-
-function isExcludedOverviewOrigin(source?: string | null, origin?: RunOrigin | null): boolean {
-  const kind = (origin?.kind || source || "").trim().toLowerCase();
-  return kind === "debug" || kind === "eval";
-}
-
-function isAutorunOrigin(source?: string | null, origin?: RunOrigin | null): boolean {
-  if (isExcludedOverviewOrigin(source, origin)) return false;
-  const kind = (origin?.kind || (source === "schedule" ? "schedule" : "")).trim().toLowerCase();
-  return AUTORUN_ORIGINS.has(kind);
-}
+import { OverviewProblemWorkflowsSection } from "./overview/OverviewProblemWorkflowsSection";
+import { OverviewSinceLastVisitSection } from "./overview/OverviewSinceLastVisitSection";
 
 export function OverviewPage() {
   const serviceActionId = signal<string | null>(null);
   const usageCostOpen = signal(false);
-  const fetchedAutoRuns = signal<RunRecord[]>([]);
-
-  let runsReqSeq = 0;
-  const loadRecentRuns = async () => {
-    const seq = ++runsReqSeq;
-    try {
-      const ws = getStatsScope() === "workspace" ? getActiveWorkspaceId() : "all";
-      const params = ["limit=50"];
-      if (ws && ws !== "all") params.push(`workspace_id=${encodeURIComponent(ws)}`);
-      const raw = await MarkletNative.request("GET", `/api/v1/sessions?${params.join("&")}`, null);
-      if (seq !== runsReqSeq) return;
-      const res = JSON.parse(raw) as { runs?: RunRecord[] };
-      fetchedAutoRuns.set(res.runs ?? []);
-    } catch {
-      // Fall back cleanly to store runs if endpoint is unavailable
-    }
-  };
+  let problemsSectionRef: ViewRef | null = null;
 
   effect(() => {
     void getActiveWorkspaceId();
     void getStatsScope();
-    void loadRecentRuns();
+    void refreshOverviewProblems();
+    void refreshOverviewSince();
+  });
+
+  effect(() => {
+    if (getOverviewFocusTarget() === "problems") {
+      setOverviewFocusTarget(null);
+      queueMicrotask(() => {
+        problemsSectionRef?.reveal({ vertical: "start", animated: !reduceMotion() });
+      });
+    }
   });
 
   const stats = () => getStatsOverview();
@@ -135,31 +122,12 @@ export function OverviewPage() {
   const pendingHumanInputs = () =>
     getPendingHumanInputs().filter((req) => scopeMatches(req.workspace_id));
 
-  const autoRuns = (): RunRecord[] => {
-    const map = new Map<string, RunRecord>();
-    for (const r of fetchedAutoRuns()) {
-      if (scopeMatches(r.workspace_id) && isAutorunOrigin(r.source, r.origin)) {
-        map.set(r.trace_id, r);
-      }
-    }
-    for (const r of getRuns()) {
-      if (scopeMatches(r.workspace_id) && isAutorunOrigin(r.source, r.origin) && !map.has(r.trace_id)) {
-        map.set(r.trace_id, r);
-      }
-    }
-    return Array.from(map.values()).sort((a, b) => b.started_at.localeCompare(a.started_at));
-  };
-
-  const scopedScheduleStatuses = () =>
-    getScheduleStatuses().filter((s) => scopeMatches(s.workspace_id));
-
   const dailyPoints = () => (stats()?.daily ?? []).slice(-14);
   const modelRows = () => stats()?.by_model ?? [];
   const workflowRows = () => stats()?.by_workflow ?? [];
 
   const services = () => getServiceStatuses();
   const crashedServices = () => services().filter((s) => s.state === "crashed");
-  const crashedServiceCount = () => crashedServices().length;
 
   const budgetByWorkflowName = () => {
     const map: Record<string, TokenBudgetStatus> = {};
@@ -196,7 +164,10 @@ export function OverviewPage() {
     const s = stats();
     if (!s) return "";
     const parts = [
-      L(`In ${formatCompactTokens(s.tokens.prompt_tokens)}`, `输入 ${formatCompactTokens(s.tokens.prompt_tokens)}`),
+      L(
+        `In ${formatCompactTokens(s.tokens.prompt_tokens)}`,
+        `输入 ${formatCompactTokens(s.tokens.prompt_tokens)}`,
+      ),
       L(
         `Out ${formatCompactTokens(s.tokens.completion_tokens)}`,
         `输出 ${formatCompactTokens(s.tokens.completion_tokens)}`,
@@ -226,7 +197,9 @@ export function OverviewPage() {
     if (!s) return { main: "$0.00", sub: "" };
     const hasUsd = s.estimated_cost_usd > 0;
     const hasCny = s.estimated_cost_cny > 0;
-    const hasAnyPriced = s.by_model.some((m) => m.estimated_cost !== undefined && m.estimated_cost !== null);
+    const hasAnyPriced = s.by_model.some(
+      (m) => m.estimated_cost !== undefined && m.estimated_cost !== null,
+    );
     if (!hasUsd && !hasCny) {
       return {
         main: "—",
@@ -299,7 +272,8 @@ export function OverviewPage() {
       refreshKnowledgeGaps(),
       refreshApprovals(),
       refreshHumanInputs(),
-      loadRecentRuns(),
+      refreshOverviewProblems(),
+      refreshOverviewSince(),
     ]);
   };
 
@@ -364,14 +338,14 @@ export function OverviewPage() {
               </View>
               <Text style={{ fontSize: 13.5, color: colors.muted }}>
                 {L(
-                  "Pending reviews, workflow quality, automated run health, and workspace usage.",
-                  "集中处理待办审批、反馈与知识缺口、自动运行健康度及用量统计。",
+                  "Pending decisions, problem workflows, activity since last visit, and workspace quality.",
+                  "集中处理待办审批、异常工作流、离开期间动态及工作区质量。",
                 )}
               </Text>
             </>
           </PageHeader>
 
-          {/* 1. Conditional Abnormal Background Service Alert (only when crashedServiceCount() > 0) */}
+          {/* Conditional Abnormal Background Service Alert */}
           <OverviewServiceAlertBanner
             crashedServices={crashedServices()}
             serviceActionId={serviceActionId()}
@@ -379,28 +353,41 @@ export function OverviewPage() {
             onManageServices={handleManageServices}
           />
 
-          {/* 2. Conditional Onboarding Banner */}
+          {/* Conditional Onboarding Banner */}
           <If when={showOnboarding()}>
             <OnboardingBanner />
           </If>
 
-          {/* 3. Needs me */}
+          {/* 1. Needs me (Accordion items collapsed by default, sorted soonest deadline first) */}
           <OverviewNeedsMeSection
             pendingApprovals={pendingApprovals()}
             pendingHumanInputs={pendingHumanInputs()}
           />
 
+          {/* 2. Problem workflows (state-derived, 1 row per Workflow, no dismiss) */}
+          <OverviewProblemWorkflowsSection
+            problems={getOverviewProblems()}
+            sectionRef={(r) => {
+              problemsSectionRef = r;
+            }}
+          />
+
+          {/* 3. Since last visit (Button counts + notable event rows) */}
+          <OverviewSinceLastVisitSection
+            summary={getOverviewSince()}
+            visitBaseline={getOverviewVisitBaseline()}
+          />
+
           {/* 4. Quality (30-day Feedback & Knowledge Gaps) */}
           <OverviewKnowledgeGapsSection />
 
-          {/* 5. Auto-run health */}
-          <OverviewAutorunHealthSection
-            autoRuns={autoRuns()}
-            scheduleStatuses={scopedScheduleStatuses()}
+          {/* 5. Healthy auto-runs (collapsed by default with count) */}
+          <OverviewHealthyAutorunsSection
+            items={getOverviewHealthyAutoruns()}
             onManageAutorun={handleManageAutorun}
           />
 
-          {/* 6. Usage & cost (collapsed by default) */}
+          {/* 6. Usage & cost (collapsed by default, unchanged) */}
           <View
             testID="overview-usage-cost-section"
             style={{

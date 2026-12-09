@@ -94,6 +94,7 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
           />
           <If when={unresolvedDown() > 0}>
             <Badge
+              testID="overview-quality-unresolved-badge"
               size="sm"
               variant="danger"
               label={L(`${unresolvedDown()} unresolved`, `${unresolvedDown()} 条待处理`)}

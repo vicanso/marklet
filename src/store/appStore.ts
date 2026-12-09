@@ -3,6 +3,7 @@ import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { MarkletNative } from "marklet-native";
 import { initPreferences, L, setI18nStorageNamespace } from "../lib/i18n";
 import {
+  getLastOverviewVisitAt,
   getPersistedPanelColumnOpen,
   getPersistedPanelColumnWidth,
   hydratePreferencesFromFile,
@@ -10,6 +11,8 @@ import {
   type PreferencesFilePayload,
   savePersistedDetachedPanels,
   savePersistedWorkspaceId,
+  type SessionStatusFilter,
+  setLastOverviewVisitAt,
   setPreferencesResetListener,
   setPrefsStorageNamespace,
 } from "../lib/preferences";
@@ -84,6 +87,8 @@ import {
   cleanupStorage,
   refreshHealth,
   refreshNetworks,
+  refreshOverviewProblems,
+  refreshOverviewSince,
   refreshSchedules,
   refreshSecrets,
   refreshServices,
@@ -166,6 +171,11 @@ export {
   getModelsYamlDraft,
   getNetworksOverview,
   getNetworksYamlDraft,
+  getOverviewFocusTarget,
+  getOverviewHealthyAutoruns,
+  getOverviewProblems,
+  getOverviewSince,
+  getOverviewVisitBaseline,
   getPendingApprovalCount,
   getPendingApprovals,
   getPendingAttentionCount,
@@ -183,16 +193,20 @@ export {
   getSelectedTraceId,
   getSelectedWorkflowName,
   getServiceStatuses,
+  getSessionCatchUpFilter,
   getSessionHideEmpty,
   getSessions,
   getSessionSearchQuery,
   getSessionsHasMore,
+  getSessionSinceFilter,
   getSessionsPageLimit,
   getSessionSourceFilter,
   getSessionStatusFilter,
   getSessionWorkflowFilter,
   getSessionWorkspaceFilter,
   getSettingsTab,
+  getSidebarProblemWorkflowCount,
+  getSidebarProblemWorkflows,
   getStatsOverview,
   getStatsRange,
   getStatsScope,
@@ -243,6 +257,7 @@ export {
   setModelsYamlDraft,
   setNetworksYamlDraft,
   setNewRunModalOpen,
+  setOverviewFocusTarget,
   setSchedulesYamlDraft,
   setSidebarOpen,
   setToolsTab,
@@ -347,6 +362,8 @@ export {
   previewSchedule,
   refreshHealth,
   refreshNetworks,
+  refreshOverviewProblems,
+  refreshOverviewSince,
   refreshSchedules,
   refreshSecrets,
   refreshServices,
@@ -434,7 +451,21 @@ let bootstrapInFlight: Promise<void> | null = null;
 let bootstrapSeq = 0;
 let sectionSelectedBeforeBoot = false;
 
+/** Persist `last_overview_visit_at` only when leaving Overview, hiding to tray, or quitting. */
+export function markOverviewVisitedIfActive(): void {
+  if (untracked(storeSignals.section) === "overview") {
+    setLastOverviewVisitAt(new Date().toISOString());
+  }
+}
+
+function captureOverviewVisitBaseline(): string | null {
+  const baseline = getLastOverviewVisitAt();
+  storeSignals.overviewVisitBaseline.set(baseline);
+  return baseline;
+}
+
 export function hideMainWindowToTray() {
+  markOverviewVisitedIfActive();
   setToastSuppressed(true);
   const hasDetached = storeSignals.detachedPanels().length > 0;
   try {
@@ -466,18 +497,24 @@ export async function syncAfterWindowReopen(): Promise<void> {
       refreshSessions({ silent: true }),
       refreshHealth(),
       refreshStats(),
+      refreshOverviewProblems(),
     );
   } else {
     if (dirty.sessions) tasks.push(refreshSessions({ silent: true }));
     if (dirty.health) tasks.push(refreshHealth());
     if (dirty.stats) tasks.push(refreshStats());
     if (dirty.schedules) tasks.push(refreshSchedules(wsId));
+    if (dirty.overviewProblems) tasks.push(refreshOverviewProblems());
     if (dirty.workflows) tasks.push(refreshWorkflows(wsId));
     if (dirty.tools) tasks.push(refreshTools(wsId));
     if (dirty.knowledgeGaps) tasks.push(refreshKnowledgeGaps(wsId));
     if (dirty.services) tasks.push(refreshServices(wsId));
     if (dirty.approvals) tasks.push(refreshApprovals());
     if (dirty.humanInputs) tasks.push(refreshHumanInputs());
+  }
+  if (untracked(storeSignals.section) === "overview") {
+    const baseline = captureOverviewVisitBaseline();
+    tasks.push(refreshOverviewSince(baseline));
   }
   const tid = storeSignals.selectedTraceId();
   if (tid && (dirty.watchedTrace || (storeSignals.runDetailOpen() && dirty.sessions))) {
@@ -540,6 +577,7 @@ export async function openRunDetail(traceId: string) {
   if (!storeSignals.booted()) {
     sectionSelectedBeforeBoot = true;
   }
+  markOverviewVisitedIfActive();
   storeSignals.section.set("sessions");
   storeSignals.runDetailOpen.set(true);
   await selectTrace(traceId);
@@ -561,6 +599,8 @@ export async function openWorkflowRunHistory(workflowName: string) {
     storeSignals.sessionSourceFilter.set("all");
     storeSignals.runsOriginFilter.set("all");
     storeSignals.runsIncludeDebug.set(false);
+    storeSignals.sessionSinceFilter.set(null);
+    storeSignals.sessionCatchUpFilter.set(false);
     storeSignals.sessionSearchQuery.set("");
     storeSignals.sessionsPageLimit.set(100);
     storeSignals.sessionsLoading.set(true);
@@ -569,10 +609,49 @@ export async function openWorkflowRunHistory(workflowName: string) {
   await refreshSessions();
 }
 
+/** Jumps from Overview "Since last visit" count buttons into filtered Runs list. */
+export async function openRunsSinceLastVisit(opts: {
+  since: string;
+  status?: SessionStatusFilter;
+  catchUp?: boolean;
+  workspaceId?: string;
+}) {
+  if (!storeSignals.booted()) {
+    sectionSelectedBeforeBoot = true;
+  }
+  batch(() => {
+    storeSignals.runDetailOpen.set(false);
+    storeSignals.selectedTraceId.set(null);
+    storeSignals.selectedDetail.set(null);
+    if (opts.workspaceId !== undefined) {
+      storeSignals.sessionWorkspaceFilter.set(opts.workspaceId);
+    }
+    storeSignals.sessionWorkflowFilter.set("all");
+    storeSignals.sessionStatusFilter.set(opts.status ?? "all");
+    storeSignals.sessionSourceFilter.set("all");
+    storeSignals.runsOriginFilter.set("all");
+    storeSignals.runsIncludeDebug.set(false);
+    storeSignals.sessionSinceFilter.set(opts.since);
+    storeSignals.sessionCatchUpFilter.set(Boolean(opts.catchUp));
+    storeSignals.sessionSearchQuery.set("");
+    storeSignals.sessionsPageLimit.set(100);
+    storeSignals.sessionsLoading.set(true);
+    selectSection("sessions");
+  });
+  await refreshSessions();
+}
+
+/** Opens Overview and requests scroll/focus onto Problem workflows (e.g. from Tray menu). */
+export function openOverviewProblems() {
+  storeSignals.overviewFocusTarget.set("problems");
+  selectSection("overview");
+}
+
 export async function openWorkflowEditor(name: string) {
   if (!storeSignals.booted()) {
     sectionSelectedBeforeBoot = true;
   }
+  markOverviewVisitedIfActive();
   storeSignals.section.set("workflows");
   storeSignals.workflowChooserOpen.set(false);
   storeSignals.workflowEditorOpen.set(true);
@@ -580,8 +659,15 @@ export async function openWorkflowEditor(name: string) {
 }
 
 export function selectSection(next: AppSection) {
+  const prev = untracked(storeSignals.section);
   if (!storeSignals.booted()) {
     sectionSelectedBeforeBoot = true;
+  }
+  if (prev === "overview" && next !== "overview") {
+    setLastOverviewVisitAt(new Date().toISOString());
+  }
+  if (next === "overview" && prev !== "overview") {
+    captureOverviewVisitBaseline();
   }
   storeSignals.section.set(next);
   if (!storeSignals.booted() && storeSignals.daemonHealth() === null) {
@@ -594,6 +680,8 @@ export function selectSection(next: AppSection) {
     void refreshSchedules();
     void refreshServices();
     void refreshKnowledgeGaps();
+    void refreshOverviewProblems();
+    void refreshOverviewSince();
   } else if (next === "workflows") {
     void refreshWorkflows();
     void refreshSchedules();
@@ -661,7 +749,11 @@ export async function selectWorkspace(workspaceId: string) {
       storeSignals.panelColumnOpen.set(getPersistedPanelColumnOpen());
     }
   });
-  await refreshStats();
+  await Promise.all([
+    refreshStats(),
+    refreshOverviewProblems(),
+    ...(untracked(storeSignals.section) === "overview" ? [refreshOverviewSince()] : []),
+  ]);
   void syncPanelWorkbenchContext(workspaceId);
 }
 
@@ -686,6 +778,8 @@ setPreferencesResetListener(() => {
     storeSignals.runsOriginFilter.set("all");
     storeSignals.runsIncludeDebug.set(false);
     storeSignals.sessionHideEmpty.set(false);
+    storeSignals.sessionSinceFilter.set(null);
+    storeSignals.sessionCatchUpFilter.set(false);
     storeSignals.sessionsPageLimit.set(100);
     storeSignals.sessionsHasMore.set(false);
     storeSignals.workflowDirectoryFilter.set("all");
@@ -811,15 +905,23 @@ export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
       const overviewFirst = initialSection === "overview";
       const workflowsFirst = initialSection === "workflows";
       const toolsFirst = initialSection === "tools";
+      if (overviewFirst) {
+        captureOverviewVisitBaseline();
+      }
       const criticalFetches: Promise<unknown>[] = [
         refreshSessions(),
         refreshWorkflows(resolvedWs),
         refreshTools(resolvedWs),
         refreshModels(resolvedWs),
         refreshPanels(resolvedWs),
+        refreshOverviewProblems(),
       ];
       if (overviewFirst) {
-        criticalFetches.push(refreshStats(), refreshSchedules(resolvedWs));
+        criticalFetches.push(
+          refreshStats(),
+          refreshSchedules(resolvedWs),
+          refreshOverviewSince(),
+        );
       } else if (workflowsFirst) {
         criticalFetches.push(refreshSchedules(resolvedWs), refreshNetworks());
       } else if (toolsFirst) {

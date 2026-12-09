@@ -1,11 +1,16 @@
 import { L } from "../lib/i18n";
-import { savePersistedStatsRange, savePersistedStatsScope } from "../lib/preferences";
+import {
+  getLastOverviewVisitAt,
+  savePersistedStatsRange,
+  savePersistedStatsScope,
+} from "../lib/preferences";
 import { formatBytes } from "../lib/statusFormat";
 import { pushToast } from "../ui";
 import { reconcileTrayRunsWithHealth, refreshSessions } from "./runsAndEventsSlice";
 import {
   apiJson,
   getActiveWorkspaceId,
+  getOverviewVisitBaseline,
   getSelectedWorkflowName,
   getStatsRange,
   getStatsScope,
@@ -19,6 +24,8 @@ import type {
   NetworkProfileEntry,
   NetworksOverview,
   NetworkProfileTestResult,
+  OverviewProblemsResponse,
+  OverviewSinceResponse,
   SchedulePreviewResult,
   ScheduleStatusItem,
   SecretInfo,
@@ -103,6 +110,49 @@ export async function refreshSchedules(workspaceId?: string) {
   }
 }
 
+export async function refreshOverviewProblems(workspaceId?: string) {
+  try {
+    const activeWs = getActiveWorkspaceId();
+    const s = getStatsScope();
+    const overviewTargetWs = workspaceId ?? (s === "workspace" ? activeWs : "all");
+    const res = await apiJson<OverviewProblemsResponse>(
+      "GET",
+      `/api/v1/overview/problems?workspace_id=${encodeURIComponent(overviewTargetWs)}`,
+    );
+    storeSignals.overviewProblems.set(res.problems ?? []);
+    storeSignals.overviewHealthyAutoruns.set(res.healthy_autoruns ?? []);
+    if (overviewTargetWs === activeWs) {
+      storeSignals.sidebarProblemWorkflows.set(res.problems ?? []);
+    } else if (overviewTargetWs === "all") {
+      storeSignals.sidebarProblemWorkflows.set(
+        (res.problems ?? []).filter((p) => p.workspace_id === activeWs),
+      );
+    }
+  } catch {
+    // ignore transient poll failure
+  }
+}
+
+export async function refreshOverviewSince(sinceOverride?: string | null) {
+  try {
+    const baseline =
+      sinceOverride !== undefined
+        ? sinceOverride
+        : (getOverviewVisitBaseline() ?? getLastOverviewVisitAt());
+    const sinceIso =
+      baseline ?? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const s = getStatsScope();
+    const ws = s === "workspace" ? getActiveWorkspaceId() : "all";
+    const res = await apiJson<OverviewSinceResponse>(
+      "GET",
+      `/api/v1/overview/since?since=${encodeURIComponent(sinceIso)}&workspace_id=${encodeURIComponent(ws)}`,
+    );
+    storeSignals.overviewSince.set(res);
+  } catch {
+    // ignore transient poll failure
+  }
+}
+
 export async function previewSchedule(
   schedule: unknown,
   count = 5,
@@ -144,7 +194,12 @@ export async function setStatsRange(next: StatsRange) {
 export async function setStatsScope(next: StatsScope) {
   storeSignals.statsScope.set(next);
   savePersistedStatsScope(next);
-  await Promise.all([refreshStats(), refreshSchedules()]);
+  await Promise.all([
+    refreshStats(),
+    refreshSchedules(),
+    refreshOverviewProblems(),
+    refreshOverviewSince(),
+  ]);
 }
 
 function applyServicesOverview(res: ManagedServicesOverview) {
@@ -334,7 +389,7 @@ export async function toggleWorkflowSchedule(
     storeSignals.workflowDetail.set(res.workflow);
     storeSignals.workflowDraft.set(res.workflow.raw_markdown);
   }
-  await refreshWorkflows(workspaceId);
+  await Promise.all([refreshWorkflows(workspaceId), refreshOverviewProblems()]);
   pushToast({
     title: enabled
       ? L(`Enabled schedule for ${workflowName}`, `已启用定时工作流 ${workflowName}`)
@@ -363,7 +418,7 @@ export async function saveNetworksYaml(rawYaml: string): Promise<NetworksOvervie
     raw_yaml: rawYaml,
   });
   applyNetworksOverview(overview);
-  void Promise.allSettled([refreshSchedules(), refreshWorkflows()]);
+  void Promise.allSettled([refreshSchedules(), refreshWorkflows(), refreshOverviewProblems()]);
   pushToast({
     title: L("Saved config/networks.yaml", "已保存全局网络配置 networks.yaml"),
     tone: "success",
@@ -388,7 +443,7 @@ export async function upsertNetworkProfile(opts: {
     exclude_vpn: opts.exclude_vpn,
   });
   applyNetworksOverview(overview);
-  void Promise.allSettled([refreshSchedules(), refreshWorkflows()]);
+  void Promise.allSettled([refreshSchedules(), refreshWorkflows(), refreshOverviewProblems()]);
   pushToast({
     title: opts.previousName
       ? L(`Updated network "${opts.name}"`, `已更新网络档案“${opts.name}”`)
@@ -404,7 +459,7 @@ export async function deleteNetworkProfile(name: string): Promise<NetworksOvervi
     `/api/v1/networks/item/${encodeURIComponent(name)}`,
   );
   applyNetworksOverview(overview);
-  void Promise.allSettled([refreshSchedules(), refreshWorkflows()]);
+  void Promise.allSettled([refreshSchedules(), refreshWorkflows(), refreshOverviewProblems()]);
   pushToast({
     title: L(`Deleted network "${name}"`, `已删除网络档案“${name}”`),
     tone: "info",

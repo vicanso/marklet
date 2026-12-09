@@ -6,7 +6,10 @@ import {
   resolveRunOutputCitations,
   resolveStepCitations,
 } from "./src/components/CitationChips";
-import { computeEffectiveRunMetrics } from "./src/components/RunExecutionView";
+import {
+  computeEffectiveRunMetrics,
+  parseRunRecoveryFailure,
+} from "./src/components/RunExecutionView";
 import {
   initSchemaFormValues,
   reconcileSchemaFormValues,
@@ -76,7 +79,12 @@ import {
   runStatusIndicator,
   runStatusLabel,
 } from "./src/lib/statusFormat";
-import { formatLocalClock } from "./src/lib/time";
+import { formatDeadlineCountdown, formatLocalClock } from "./src/lib/time";
+import {
+  getLastOverviewVisitAt,
+  isValidSessionStatus,
+  setLastOverviewVisitAt,
+} from "./src/lib/preferences";
 import { buildWorkflowTemplate, createDefaultStep } from "./src/lib/workflowTemplates";
 import {
   planApprovalExpiredNotification,
@@ -106,15 +114,19 @@ import {
 import {
   consumeBackgroundDirtyFlags,
   getHiddenRunningCount,
+  getOverviewVisitBaseline,
   getSessions,
   getTrayMaturedTraceIds,
   getTrayRunningCount,
   handleIncomingEvent,
   hideMainWindowToTray,
   isWindowVisible,
+  markOverviewVisitedIfActive,
+  openOverviewProblems,
   reconcileTrayRunsWithHealth,
   resetTrayRunTracking,
   revealMainWindow,
+  selectSection,
   trackTrayRunFinished,
   trackTrayRunStarted,
 } from "./src/store/appStore";
@@ -683,8 +695,9 @@ test(
 
     await app.waitFor("id:overview-page", { timeout: 15_000 });
     await app.waitFor("id:overview-needs-me-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-since-last-visit-section", { timeout: 10_000 });
     await app.waitFor("id:overview-knowledge-gaps-section", { timeout: 10_000 });
-    await app.waitFor("id:overview-autorun-health-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-healthy-autoruns-section", { timeout: 10_000 });
     await app.waitFor("id:overview-usage-cost-section", { timeout: 10_000 });
     expect(app.shows("id:overview-kpi-strip")).toBe(false);
 
@@ -694,7 +707,7 @@ test(
     await app.press("id:modal-start-run-btn");
     await app.waitFor("id:approve-btn", { timeout: 20_000 });
 
-    // Switch back to Overview while approval is pending and verify Needs me + Sidebar live badge & Needs attention
+    // Switch back to Overview while approval is pending and verify Needs me accordion + Sidebar live badge & Needs attention
     await app.press("id:nav-overview");
     await app.waitFor("id:overview-needs-me-section", { timeout: 10_000 });
     await app.waitFor("id:nav-runs-live-badge", { timeout: 10_000 });
@@ -704,8 +717,11 @@ test(
       { timeout: 10_000 },
     );
 
-    // Click Review inside Needs me -> jumps directly to waiting approval run
-    await app.press("text:Review");
+    // Needs me items start collapsed; expand accordion item -> click Open run to jump to waiting approval run
+    expect(app.shows("id:approve-btn")).toBe(false);
+    await app.press("id:overview-needs-me-accordion >> text:crm.issue_refund");
+    await app.waitFor("id:approve-btn", { timeout: 10_000 });
+    await app.press("text:Open run");
     await app.waitFor("id:cancel-run-btn", { timeout: 10_000 });
     await app.press("id:cancel-run-btn");
 
@@ -1739,11 +1755,13 @@ test(
     await app.press("id:wf-panel-mode-debug");
     await app.waitFor("id:studio-run-workflow-btn", { timeout: 10_000 });
     await app.press("id:studio-run-workflow-btn");
-    await app.waitFor("id:approval-restart-notice", { timeout: 20_000 });
+    await app.waitFor("id:approve-btn", { timeout: 20_000 });
     await app.waitFor("id:side-approvals", { timeout: 10_000 });
     expect(
       app.texts().some((t) => t.includes("Needs attention") || t.includes("待处理")),
     ).toBe(true);
+    // Per ADR-0015 / DESIGN.md §4: pending runs now survive daemon restart, so the old restart-aborts notice is gone.
+    expect(app.shows("id:approval-restart-notice")).toBe(false);
     expect(
       app
         .texts()
@@ -1752,7 +1770,7 @@ test(
             t.includes("Restarting the engine aborts runs waiting for input/approval") ||
             t.includes("重启引擎会中止正在等待输入或审批的运行"),
         ),
-    ).toBe(true);
+    ).toBe(false);
 
     // Toggle editable approval arguments and approve cleanly
     await app.waitFor("id:approval-edit-args-toggle", { timeout: 10_000 });
@@ -4172,6 +4190,7 @@ test(
     await app.press("id:nav-overview");
     await app.waitFor("id:overview-knowledge-gaps-section", { timeout: 10_000 });
     expect(app.shows("id:overview-gap-card-0")).toBe(false);
+    expect(app.shows("id:overview-quality-unresolved-badge")).toBe(false);
     expect(app.shows("id:nav-overview-feedback-badge")).toBe(false);
 
     // Run wfName as a normal manual run via NewRunDialog (confirming Session Group ID is retired)
@@ -4193,12 +4212,13 @@ test(
       { timeout: 10_000 },
     );
 
-    // Sidebar Overview badge shows unresolved negative feedback count -> clicking Overview opens Knowledge Gaps
-    await app.waitFor("id:nav-overview-feedback-badge", { timeout: 10_000 });
+    // Unresolved negative feedback badge lives in Overview's Quality header (no longer on Sidebar Overview row)
+    expect(app.shows("id:nav-overview-feedback-badge")).toBe(false);
     await app.press("id:nav-overview");
 
     // 5. Overview "Feedback & knowledge gaps" + Add to Eval Suite + KB Write Modal + verification of resolved feedback
     await app.waitFor("id:overview-knowledge-gaps-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-quality-unresolved-badge", { timeout: 10_000 });
     await app.waitFor("id:overview-gap-card-0", { timeout: 10_000 });
     expect(app.texts().some((t) => t.includes("When will my refund arrive?"))).toBe(true);
     await app.press("id:overview-gap-add-eval-0");
@@ -4213,7 +4233,7 @@ test(
     await app.press("id:gap-write-confirm-btn");
     await app.waitUntil(() => !app.shows("id:overview-gap-write-modal"), { timeout: 15_000 });
     await app.waitUntil(
-      () => !app.shows("id:nav-overview-feedback-badge"),
+      () => !app.shows("id:overview-quality-unresolved-badge"),
       { timeout: 15_000 },
     );
 
@@ -4226,12 +4246,13 @@ test(
     await app.waitFor("id:run-feedback-correction-input", { timeout: 10_000 });
     await app.type("id:run-feedback-correction-input", "Duplicate SLA feedback to dismiss");
     await app.press("id:run-feedback-submit-btn");
-    await app.waitFor("id:nav-overview-feedback-badge", { timeout: 15_000 });
+    await app.waitFor("id:run-feedback-list", { timeout: 15_000 });
     await app.press("id:nav-overview");
+    await app.waitFor("id:overview-quality-unresolved-badge", { timeout: 15_000 });
     await app.waitFor("id:overview-gap-dismiss-0", { timeout: 10_000 });
     await app.press("id:overview-gap-dismiss-0");
     await app.waitUntil(
-      () => !app.shows("id:overview-gap-dismiss-0") && !app.shows("id:nav-overview-feedback-badge"),
+      () => !app.shows("id:overview-gap-dismiss-0") && !app.shows("id:overview-quality-unresolved-badge"),
       { timeout: 15_000 },
     );
   },
@@ -4615,26 +4636,30 @@ test(
     await app.press("id:nav-overview");
     await app.waitFor("id:overview-service-alert", { timeout: 15_000 });
     await app.waitFor("id:overview-needs-me-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-since-last-visit-section", { timeout: 10_000 });
     await app.waitFor("id:overview-knowledge-gaps-section", { timeout: 10_000 });
-    await app.waitFor("id:overview-autorun-health-section", { timeout: 10_000 });
+    await app.waitFor("id:overview-healthy-autoruns-section", { timeout: 10_000 });
     await app.waitFor("id:overview-usage-cost-section", { timeout: 10_000 });
 
     // Collapsed Usage & cost hides overview-kpi-strip until toggled
     expect(app.shows("id:overview-kpi-strip")).toBe(false);
     const alertBox = app.layout("id:overview-service-alert");
     const needsMeBox = app.layout("id:overview-needs-me-section");
+    const sinceBox = app.layout("id:overview-since-last-visit-section");
     const qualityBox = app.layout("id:overview-knowledge-gaps-section");
-    const autorunBox = app.layout("id:overview-autorun-health-section");
+    const healthyBox = app.layout("id:overview-healthy-autoruns-section");
     const usageBox = app.layout("id:overview-usage-cost-section");
     expect(alertBox).not.toBeNull();
     expect(needsMeBox).not.toBeNull();
+    expect(sinceBox).not.toBeNull();
     expect(qualityBox).not.toBeNull();
-    expect(autorunBox).not.toBeNull();
+    expect(healthyBox).not.toBeNull();
     expect(usageBox).not.toBeNull();
     expect(alertBox!.y).toBeLessThan(needsMeBox!.y);
-    expect(needsMeBox!.y).toBeLessThan(qualityBox!.y);
-    expect(qualityBox!.y).toBeLessThan(autorunBox!.y);
-    expect(autorunBox!.y).toBeLessThan(usageBox!.y);
+    expect(needsMeBox!.y).toBeLessThan(sinceBox!.y);
+    expect(sinceBox!.y).toBeLessThan(qualityBox!.y);
+    expect(qualityBox!.y).toBeLessThan(healthyBox!.y);
+    expect(healthyBox!.y).toBeLessThan(usageBox!.y);
 
     // Clicking Manage on crashed service alert jumps directly to Tools -> Background Services
     await app.press("id:overview-manage-services-btn");
@@ -8853,6 +8878,442 @@ test("M3: planApprovalExpiredNotification, rearmed SSE suppression, and ToolEdit
     else hideMainWindowToTray();
   }
 });
+
+test("phase11 m4: tray attention priority, deadline countdown, recovery failure parser, preferences parity, and visit baseline", () => {
+  const prevLang = getLangPref();
+  const prevVisible = isWindowVisible();
+  const prevSection = storeSignals.section();
+  const prevVisit = getLastOverviewVisitAt();
+  const prevBaseline = storeSignals.overviewVisitBaseline();
+  try {
+    setLangPref("en");
+
+    // 1. Preferences parity: "completed" status filter is valid
+    expect(isValidSessionStatus("completed")).toBe(true);
+    expect(isValidSessionStatus("bogus")).toBe(false);
+
+    // 2. Deadline countdown: final hour turns urgent (isFinalHour=true), beyond 1h is calm, expired flagged
+    const now = Date.parse("2026-12-09T12:00:00Z");
+    const urgent = formatDeadlineCountdown("2026-12-09T12:25:00Z", now);
+    expect(urgent).not.toBeNull();
+    expect(urgent!.isFinalHour).toBe(true);
+    expect(urgent!.isExpired).toBe(false);
+    expect(urgent!.shortRemaining).toContain("25m");
+
+    const calm = formatDeadlineCountdown("2026-12-09T17:00:00Z", now);
+    expect(calm).not.toBeNull();
+    expect(calm!.isFinalHour).toBe(false);
+    expect(calm!.isExpired).toBe(false);
+
+    const past = formatDeadlineCountdown("2026-12-09T11:50:00Z", now);
+    expect(past).not.toBeNull();
+    expect(past!.isExpired).toBe(true);
+    expect(past!.isFinalHour).toBe(true);
+
+    // 3. Recovery failure parser: replay_diverged vs interrupted_side_effect_unknown vs ordinary
+    const div = parseRunRecoveryFailure("replay_diverged: step list changed at step=summarize");
+    expect(div?.kind).toBe("replay_diverged");
+    const se = parseRunRecoveryFailure(
+      "interrupted_side_effect_unknown: tool=crm.issue_refund step=refund",
+    );
+    expect(se?.kind).toBe("interrupted_side_effect_unknown");
+    if (se?.kind === "interrupted_side_effect_unknown") {
+      expect(se.toolName).toBe("crm.issue_refund");
+    }
+    expect(parseRunRecoveryFailure("ordinary network timeout")).toBeNull();
+
+    // 4. Tray attention priority: Abnormal -> N pending -> N problems -> N running
+    const healthyDaemon = {
+      status: "ok",
+      version: "0.1.0",
+      pid: 12345,
+      uptime_secs: 42,
+      workspaces_count: 1,
+      active_runs: 0,
+      pending_approvals: 0,
+      mcp_connected: 1,
+      mcp_total: 1,
+    };
+    let problemsOpened = 0;
+    const cb: TrayMenuCallbacks = {
+      onShowWindow: () => {},
+      onOpenOverview: () => {},
+      onOpenOverviewProblems: () => {
+        problemsOpened += 1;
+      },
+      onOpenRunsList: () => {},
+      onOpenRunDetail: () => {},
+      onOpenEngineSettings: () => {},
+      onOpenBackgroundServices: () => {},
+      onNewRun: () => {},
+      onLaunchPreset: () => {},
+      onQuit: () => {},
+    };
+    const labels = (items: MenuItem[]) =>
+      items.filter(
+        (m): m is Exclude<MenuItem, { type: "separator" }> =>
+          !("type" in m && m.type === "separator"),
+      );
+
+    // 4a. Problems outrank Running
+    const probOverRun = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: { ...healthyDaemon, active_runs: 2 },
+        bootError: null,
+        runningCount: 2,
+        serviceStatuses: [],
+        pendingApprovals: [],
+        pendingHumanInputs: [],
+        problemWorkflowCount: 2,
+        pinnedPresets: [],
+        sessions: [],
+        workflows: [],
+      },
+      cb,
+    );
+    expect(probOverRun.title).toEqual([{ text: " 2 problems" }]);
+    const probRow = labels(probOverRun.menu).find((m) =>
+      (m.label ?? "").includes("2 workflows have problems"),
+    );
+    expect(probRow).toBeDefined();
+    probRow?.onSelect?.();
+    expect(problemsOpened).toBe(1);
+
+    // 4b. Pending outranks Problems (title shows pending, menu still surfaces problems row)
+    const pendingOverProb = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: { ...healthyDaemon, pending_approvals: 1 },
+        bootError: null,
+        runningCount: 0,
+        serviceStatuses: [],
+        pendingApprovals: [
+          {
+            approval_id: "apr_p1",
+            trace_id: "trc_p1",
+            session_id: "sess_p1",
+            workspace_id: "starter",
+            workflow_name: "after_sale_qa",
+            step_id: "refund",
+            tool_name: "crm.issue_refund",
+            arguments: {},
+            status: "pending",
+            created_at: "2026-12-09T11:55:00Z",
+            expires_at: "2026-12-09T12:55:00Z",
+          },
+        ],
+        pendingHumanInputs: [],
+        problemWorkflowCount: 2,
+        pinnedPresets: [],
+        sessions: [],
+        workflows: [],
+        nowMs: Date.parse("2026-12-09T12:00:00Z"),
+      },
+      cb,
+    );
+    expect(pendingOverProb.title).toEqual([{ text: " 1 pending" }]);
+    expect(
+      labels(pendingOverProb.menu).some((m) =>
+        (m.label ?? "").includes("2 workflows have problems"),
+      ),
+    ).toBe(true);
+
+    // 4c. Abnormal outranks Pending & Problems
+    const abnormalTop = buildTrayDescriptor(
+      {
+        workspaceName: "Starter",
+        daemonHealth: null,
+        bootError: "Engine unreachable",
+        runningCount: 1,
+        serviceStatuses: [],
+        pendingApprovals: [
+          {
+            approval_id: "apr_p2",
+            trace_id: "trc_p2",
+            session_id: "sess_p2",
+            workspace_id: "starter",
+            workflow_name: "after_sale_qa",
+            step_id: "refund",
+            tool_name: "crm.issue_refund",
+            arguments: {},
+            status: "pending",
+            created_at: "2026-12-09T11:55:00Z",
+            expires_at: "2026-12-09T12:55:00Z",
+          },
+        ],
+        pendingHumanInputs: [],
+        problemWorkflowCount: 2,
+        pinnedPresets: [],
+        sessions: [],
+        workflows: [],
+        nowMs: Date.parse("2026-12-09T12:00:00Z"),
+      },
+      cb,
+    );
+    expect(abnormalTop.title).toEqual([{ text: " Abnormal" }]);
+
+    // 5. Visit baseline updates ONLY when leaving Overview or hiding window to tray
+    revealMainWindow();
+    const fixedBaseline = "2026-12-09T08:00:00.000Z";
+    setLastOverviewVisitAt(fixedBaseline);
+    storeSignals.overviewVisitBaseline.set(fixedBaseline);
+    storeSignals.section.set("overview");
+    // Staying on Overview must NOT bump last_overview_visit_at
+    expect(getLastOverviewVisitAt()).toBe(fixedBaseline);
+    expect(getOverviewVisitBaseline()).toBe(fixedBaseline);
+    // Leaving Overview -> Sessions DOES bump last_overview_visit_at
+    selectSection("sessions");
+    const afterLeave = getLastOverviewVisitAt();
+    expect(afterLeave).not.toBeNull();
+    expect(afterLeave).not.toBe(fixedBaseline);
+    // Hiding window to tray while on Overview ALSO bumps last_overview_visit_at
+    const secondBaseline = "2026-12-09T09:00:00.000Z";
+    setLastOverviewVisitAt(secondBaseline);
+    storeSignals.section.set("overview");
+    hideMainWindowToTray();
+    expect(getLastOverviewVisitAt()).not.toBe(secondBaseline);
+
+    // openOverviewProblems targets Overview problems section
+    openOverviewProblems();
+    expect(storeSignals.section()).toBe("overview");
+    expect(storeSignals.overviewFocusTarget()).toBe("problems");
+    storeSignals.overviewFocusTarget.set(null);
+    markOverviewVisitedIfActive();
+  } finally {
+    setLangPref(prevLang);
+    setLastOverviewVisitAt(prevVisit);
+    storeSignals.overviewVisitBaseline.set(prevBaseline);
+    storeSignals.section.set(prevSection);
+    if (prevVisible) revealMainWindow();
+    else hideMainWindowToTray();
+  }
+});
+
+test(
+  "phase11 m4: Overview Needs me inline approval, Problem workflows & Healthy auto-runs split, Since last visit filter jump, and Workflows Suspended independence",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    const createdWorkflows: string[] = [];
+    const createWf = async (name: string, content: string) => {
+      const res = await MarkletNative.request(
+        "POST",
+        "/api/v1/workspaces/starter/workflows",
+        JSON.stringify({ name, content }),
+      );
+      const parsed = JSON.parse(res);
+      expect(parsed.error).toBeUndefined();
+      createdWorkflows.push(name);
+    };
+
+    try {
+      await app.waitFor("id:overview-page", { timeout: 15_000 });
+      await app.waitFor("id:overview-needs-me-section", { timeout: 10_000 });
+      await app.waitFor("id:overview-since-last-visit-section", { timeout: 10_000 });
+      await app.waitFor("id:overview-healthy-autoruns-section", { timeout: 10_000 });
+
+      // 1. Trigger a real pending approval -> verify collapsed Needs me Accordion -> expand -> approve inline -> toast appears
+      await app.press("id:sidebar-new-run-btn");
+      await app.waitFor("id:modal-start-run-btn", { timeout: 10_000 });
+      await app.press("id:modal-start-run-btn");
+      await app.waitFor("id:approve-btn", { timeout: 20_000 });
+
+      // Navigate back to Overview while approval is pending
+      await app.press("id:nav-overview");
+      await app.waitFor("id:overview-needs-me-accordion", { timeout: 10_000 });
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("crm.issue_refund")),
+        { timeout: 10_000 },
+      );
+      // Collapsed by default
+      expect(app.shows("id:approve-btn")).toBe(false);
+      // Expand soonest inline accordion item (nth=0 in case an earlier test left an approval pending)
+      await app.press("id:overview-needs-me-accordion >> text:crm.issue_refund >> nth=0");
+      await app.waitFor("id:approve-btn", { timeout: 10_000 });
+      expect(app.shows("id:approval-restart-notice")).toBe(false);
+      // Approve directly inside Overview -> toast confirms approval & item clears
+      await app.press("id:approve-btn");
+      await app.waitUntil(() => !app.shows("id:approve-btn"), { timeout: 15_000 });
+      await app.waitUntil(
+        () =>
+          app
+            .texts()
+            .some(
+              (t) =>
+                t.includes("Approved crm.issue_refund") || t.includes("已批准 crm.issue_refund"),
+            ),
+        { timeout: 10_000 },
+      );
+      await dismissVisibleToasts(app);
+
+      // 2. Seed real Problem workflows (unconfigured_network + autorun_suspended) and Healthy auto-runs via daemon API
+      const createToolRes = await MarkletNative.request(
+        "POST",
+        "/api/v1/workspaces/starter/tools/item",
+        JSON.stringify({
+          tool: {
+            name: "m4.always_fail",
+            type: "bash",
+            description: "Always fails for M4 auto-run suspension test",
+            command: "sh",
+            args: ["-c", "echo 'upstream 503' >&2; exit 1"],
+            timeout_ms: 5000,
+            max_output_chars: 2000,
+          },
+        }),
+      );
+      expect(JSON.parse(createToolRes).error).toBeUndefined();
+
+      await createWf(
+        "m4_unconfigured_net",
+        [
+          "---",
+          "name: m4_unconfigured_net",
+          "title: VPN Report",
+          "model: mock-smart",
+          "schedule:",
+          "  enabled: true",
+          '  cron: "0 10 * * *"',
+          "  network: missing_vpn",
+          "---",
+          "Say ok.",
+        ].join("\n"),
+      );
+      await createWf(
+        "m4_healthy_sched",
+        [
+          "---",
+          "name: m4_healthy_sched",
+          "title: Healthy Sync",
+          "model: mock-smart",
+          "schedule:",
+          "  enabled: true",
+          '  cron: "0 11 * * *"',
+          "---",
+          "Say ok.",
+        ].join("\n"),
+      );
+      await createWf(
+        "m4_suspend_wf",
+        [
+          "---",
+          "name: m4_suspend_wf",
+          "title: Failing Digest",
+          "model: mock-smart",
+          "schedule:",
+          "  enabled: true",
+          '  cron: "0 9 * * *"',
+          "steps:",
+          "  - id: fail_step",
+          "    type: tool",
+          "    tool: m4.always_fail",
+          "    terminal: true",
+          "---",
+          "",
+        ].join("\n"),
+      );
+
+      // Trigger 3 consecutive schedule-origin failures on m4_suspend_wf -> trips real Auto-run Suspension
+      for (let i = 0; i < 3; i += 1) {
+        const runRes = JSON.parse(
+          await MarkletNative.request(
+            "POST",
+            "/api/v1/runs",
+            JSON.stringify({
+              workspace_id: "starter",
+              workflow_name: "m4_suspend_wf",
+              input: {},
+              source: "schedule",
+              origin: { kind: "schedule", detail: "0 9 * * *" },
+            }),
+          ),
+        );
+        const traceId = runRes?.run?.trace_id;
+        expect(traceId).toBeTruthy();
+        // Wait for each failing run to finish before starting next so streak transitions sequentially
+        for (let tries = 0; tries < 40; tries += 1) {
+          const detail = JSON.parse(
+            await MarkletNative.request("GET", `/api/v1/runs/${traceId}`, undefined),
+          );
+          if (detail?.run?.status === "failed" || detail?.run?.status === "completed") break;
+          await app.wait(100);
+        }
+      }
+
+      // Navigate away and back to Overview so Overview refreshes problems & healthy auto-runs from daemon
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:wf-dir-schedule-toggle-m4_suspend_wf", { timeout: 10_000 });
+
+      // 3. Workflows list: Suspended badge + Resume button render independently of schedule.enabled Switch
+      await app.waitFor("id:wf-autorun-suspended-badge-m4_suspend_wf", { timeout: 10_000 });
+      await app.waitFor("id:wf-autorun-resume-m4_suspend_wf", { timeout: 10_000 });
+
+      // Back to Overview -> verify Sidebar danger badge, Problem workflows rows, layout order, and Healthy auto-runs
+      await app.press("id:nav-overview");
+      await app.waitFor("id:nav-overview-problems-badge", { timeout: 10_000 });
+      await app.waitFor("id:overview-problem-workflows-section", { timeout: 10_000 });
+      await app.waitFor("id:overview-problem-row-m4_suspend_wf", { timeout: 10_000 });
+      await app.waitFor("id:overview-problem-row-m4_unconfigured_net", { timeout: 10_000 });
+      expect(app.shows("id:overview-problem-action-m4_suspend_wf")).toBe(true);
+      expect(app.shows("id:overview-problem-menu-m4_suspend_wf")).toBe(true);
+
+      const needsBox = app.layout("id:overview-needs-me-section")!;
+      const probBox = app.layout("id:overview-problem-workflows-section")!;
+      const sinceBox = app.layout("id:overview-since-last-visit-section")!;
+      expect(needsBox.y).toBeLessThan(probBox.y);
+      expect(probBox.y).toBeLessThan(sinceBox.y);
+
+      // Healthy auto-runs is collapsed by default; expanding shows m4_healthy_sched
+      expect(app.shows("id:overview-healthy-autoruns-content")).toBe(false);
+      await app.press("id:overview-healthy-autoruns-toggle");
+      await app.waitFor("id:overview-healthy-row-m4_healthy_sched", { timeout: 10_000 });
+
+      // Resuming m4_suspend_wf from Problem workflows clears its row cleanly WITHOUT a toast
+      await dismissVisibleToasts(app);
+      await app.press("id:overview-problem-action-m4_suspend_wf");
+      await app.waitUntil(() => !app.shows("id:overview-problem-row-m4_suspend_wf"), {
+        timeout: 10_000,
+      });
+      expect(app.shows("id:app-toast-stack")).toBe(false);
+
+      // 4. Clicking "Since last visit" total runs button jumps to Runs with clearable Since last visit filter
+      await app.waitFor("id:overview-since-count-total", { timeout: 10_000 });
+      await app.press("id:overview-since-count-total");
+      await app.waitFor("id:sessions-filter-since", { timeout: 10_000 });
+      await app.press("id:sessions-filter-since");
+      await app.waitUntil(() => !app.shows("id:sessions-filter-since"), { timeout: 10_000 });
+    } finally {
+      for (const name of createdWorkflows) {
+        try {
+          await MarkletNative.request(
+            "DELETE",
+            `/api/v1/workspaces/starter/workflows/${name}`,
+            undefined,
+          );
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+      try {
+        await MarkletNative.request(
+          "DELETE",
+          "/api/v1/workspaces/starter/tools/item/m4.always_fail",
+          undefined,
+        );
+      } catch {
+        // ignore cleanup errors
+      }
+      app.dispose();
+    }
+  },
+  90_000,
+);
+
 
 
 

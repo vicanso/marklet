@@ -13,6 +13,7 @@ import type {
   EvalRunSummary,
   EvalSuiteSummary,
   FeedbackRecord,
+  HealthyAutorunItem,
   HumanInputRequestRecord,
   KnowledgeGapsResponse,
   KnowledgeIndexStatus,
@@ -22,9 +23,11 @@ import type {
   McpServerStatus,
   ModelConfig,
   NetworksOverview,
+  OverviewSinceResponse,
   PanelDiagnostic,
   PanelEntry,
   PanelStateSnapshot,
+  ProblemWorkflowItem,
   RunDetail,
   RunRecord,
   RunTestsSummary,
@@ -79,6 +82,8 @@ export const storeSignals = {
   runsOriginFilter: signal<string>("all"),
   runsIncludeDebug: signal<boolean>(false),
   sessionHideEmpty: signal<boolean>(false),
+  sessionSinceFilter: signal<string | null>(null),
+  sessionCatchUpFilter: signal<boolean>(false),
   sessionSearchQuery: signal<string>(""),
   sessionsPageLimit: signal<number>(100),
   sessionsHasMore: signal<boolean>(false),
@@ -148,6 +153,12 @@ export const storeSignals = {
   statsOverview: signal<StatsOverview | null>(null),
   statsRange: signal<StatsRange>("7d"),
   statsScope: signal<StatsScope>("workspace"),
+  overviewProblems: signal<ProblemWorkflowItem[]>([]),
+  overviewHealthyAutoruns: signal<HealthyAutorunItem[]>([]),
+  sidebarProblemWorkflows: signal<ProblemWorkflowItem[]>([]),
+  overviewSince: signal<OverviewSinceResponse | null>(null),
+  overviewVisitBaseline: signal<string | null>(null),
+  overviewFocusTarget: signal<"problems" | null>(null),
   scheduleStatuses: signal<ScheduleStatusItem[]>([]),
   managedServices: signal<ManagedServiceConfig[]>([]),
   serviceStatuses: signal<ManagedServiceStatus[]>([]),
@@ -220,6 +231,8 @@ export const getSessionSourceFilter = () => storeSignals.sessionSourceFilter();
 export const getRunsOriginFilter = () => storeSignals.runsOriginFilter();
 export const getRunsIncludeDebug = () => storeSignals.runsIncludeDebug();
 export const getSessionHideEmpty = () => storeSignals.sessionHideEmpty();
+export const getSessionSinceFilter = () => storeSignals.sessionSinceFilter();
+export const getSessionCatchUpFilter = () => storeSignals.sessionCatchUpFilter();
 export const getSessionSearchQuery = () => storeSignals.sessionSearchQuery();
 export const getSessionsPageLimit = () => storeSignals.sessionsPageLimit();
 export const getSessionsHasMore = () => storeSignals.sessionsHasMore();
@@ -354,6 +367,16 @@ export const getSecrets = () => storeSignals.secrets();
 export const getStatsOverview = () => storeSignals.statsOverview();
 export const getStatsRange = () => storeSignals.statsRange();
 export const getStatsScope = () => storeSignals.statsScope();
+export const getOverviewProblems = () => storeSignals.overviewProblems();
+export const getOverviewHealthyAutoruns = () => storeSignals.overviewHealthyAutoruns();
+export const getSidebarProblemWorkflows = () => storeSignals.sidebarProblemWorkflows();
+export const getSidebarProblemWorkflowCount = () => storeSignals.sidebarProblemWorkflows().length;
+export const getOverviewSince = () => storeSignals.overviewSince();
+export const getOverviewVisitBaseline = () => storeSignals.overviewVisitBaseline();
+export const getOverviewFocusTarget = () => storeSignals.overviewFocusTarget();
+export const setOverviewFocusTarget = (target: "problems" | null) => {
+  storeSignals.overviewFocusTarget.set(target);
+};
 export const getScheduleStatuses = () => storeSignals.scheduleStatuses();
 export const getManagedServices = () => storeSignals.managedServices();
 export const getServiceStatuses = () => storeSignals.serviceStatuses();

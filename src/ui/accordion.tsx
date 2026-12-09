@@ -1,4 +1,4 @@
-import type { JSX, ViewStyle } from "nsh";
+import type { JSX, ViewRef, ViewStyle } from "nsh";
 import { context, reduceMotion, signal, Text, View } from "nsh";
 import {
   Accordion as BaseAccordion,
@@ -80,6 +80,7 @@ export interface AccordionTriggerProps {
   trailing?: JSX.Element;
   level?: number;
   chevronPosition?: "leading" | "trailing";
+  triggerRef?: (ref: ViewRef) => void;
   testID?: string;
   accessibilityLabel?: string;
   style?: ViewStyle;
@@ -212,6 +213,7 @@ export function AccordionTrigger(props: AccordionTriggerProps): JSX.Element {
 
   const trigger = (
     <BaseAccordionTrigger
+      ref={props.triggerRef}
       testID={props.testID}
       accessibilityLabel={props.accessibilityLabel ?? props.title}
       hoverStyle={
@@ -287,7 +289,7 @@ export function AccordionPanel(props: AccordionPanelProps): JSX.Element {
   return (
     <BaseAccordionPanel
       testID={props.testID}
-      reveal={props.reveal ?? true}
+      reveal={props.reveal ?? !reduceMotion()}
       revealSpring={props.revealSpring ?? motion.control}
       keepMounted={props.keepMounted}
       accessibilityLabel={props.accessibilityLabel}

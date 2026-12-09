@@ -9403,5 +9403,608 @@ steps:
 
     state_b.shutdown().await;
 }
+
+#[tokio::test]
+async fn phase11_m4_overview_problems_and_since_endpoints_and_runs_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let ws_a_dir = dir.path().join("ws_a");
+    let ws_b_dir = dir.path().join("ws_b");
+    std::fs::create_dir_all(ws_a_dir.join("workflows")).unwrap();
+    std::fs::create_dir_all(ws_b_dir.join("workflows")).unwrap();
+    std::fs::create_dir_all(home.join("config")).unwrap();
+
+    // Global networks.yaml: configures "corp" (unreachable TEST-NET-2 CIDR) but NOT "vpn".
+    std::fs::write(
+        home.join("config/networks.yaml"),
+        r#"networks:
+  corp:
+    label: Corp LAN
+    cidrs:
+      - "198.51.100.0/24"
+"#,
+    )
+    .unwrap();
+
+    // Write workflows in Workspace A
+    // 1. Scheduled workflow that will be auto-run suspended
+    std::fs::write(
+        ws_a_dir.join("workflows/wf_suspended.md"),
+        r#"---
+name: wf_suspended
+title: Morning Triage
+schedule:
+  enabled: true
+  cron: "0 9 * * *"
+---
+Say ok.
+"#,
+    )
+    .unwrap();
+
+    // 2. Trigger-only (webhook, NO schedule:) workflow with 2 consecutive failures
+    std::fs::write(
+        ws_a_dir.join("workflows/wf_webhook_streak.md"),
+        r#"---
+name: wf_webhook_streak
+title: Webhook Triage
+triggers:
+  - type: webhook
+    path: /hooks/triage
+---
+Say ok.
+"#,
+    )
+    .unwrap();
+
+    // 3. Scheduled workflow whose token budget is tripped
+    std::fs::write(
+        ws_a_dir.join("workflows/wf_budget.md"),
+        r#"---
+name: wf_budget
+title: Budgeted Digest
+schedule:
+  enabled: true
+  cron: "0 8 * * *"
+token_budget:
+  window: 1h
+  max_tokens: 100
+---
+Say ok.
+"#,
+    )
+    .unwrap();
+
+    // 4. Scheduled workflow referencing an unconfigured network "vpn"
+    std::fs::write(
+        ws_a_dir.join("workflows/wf_unconfigured_net.md"),
+        r#"---
+name: wf_unconfigured_net
+title: VPN Report
+schedule:
+  enabled: true
+  cron: "0 10 * * *"
+  network: vpn
+---
+Say ok.
+"#,
+    )
+    .unwrap();
+
+    // 5. Healthy scheduled workflow waiting for configured (unreachable) network "corp"
+    std::fs::write(
+        ws_a_dir.join("workflows/wf_wait_net.md"),
+        r#"---
+name: wf_wait_net
+title: Corp Sync
+schedule:
+  enabled: true
+  cron: "0 11 * * *"
+  network: corp
+---
+Say ok.
+"#,
+    )
+    .unwrap();
+
+    // 6. Healthy scheduled workflow
+    std::fs::write(
+        ws_a_dir.join("workflows/wf_healthy.md"),
+        r#"---
+name: wf_healthy
+title: Healthy Check
+schedule:
+  enabled: true
+  cron: "0 12 * * *"
+---
+Say ok.
+"#,
+    )
+    .unwrap();
+
+    // Workspace B: suspended scheduled workflow (verifies workspace_id=<ws_a> vs all)
+    std::fs::write(
+        ws_b_dir.join("workflows/wf_beta_suspended.md"),
+        r#"---
+name: wf_beta_suspended
+title: Beta Suspended
+schedule:
+  enabled: true
+  cron: "0 9 * * *"
+---
+Say ok.
+"#,
+    )
+    .unwrap();
+
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.clone(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .unwrap();
+
+    // Register both workspaces via POST /api/v1/workspaces
+    let (st_wa, raw_wa) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces",
+            Some(
+                json!({
+                    "path": ws_a_dir.to_string_lossy().to_string(),
+                    "name": "Workspace Alpha",
+                    "seed_if_empty": false
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_wa, 200, "{raw_wa}");
+    let ws_a = serde_json::from_str::<Value>(&raw_wa).unwrap()["workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st_wb, raw_wb) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces",
+            Some(
+                json!({
+                    "path": ws_b_dir.to_string_lossy().to_string(),
+                    "name": "Workspace Beta",
+                    "seed_if_empty": false
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_wb, 200, "{raw_wb}");
+    let ws_b = serde_json::from_str::<Value>(&raw_wb).unwrap()["workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let now = chrono::Utc::now();
+    let baseline = (now - chrono::Duration::minutes(30)).to_rfc3339();
+    let before_baseline = (now - chrono::Duration::minutes(40)).to_rfc3339();
+    let after_1 = (now - chrono::Duration::minutes(20)).to_rfc3339();
+    let after_2 = (now - chrono::Duration::minutes(15)).to_rfc3339();
+    let after_3 = (now - chrono::Duration::minutes(10)).to_rfc3339();
+    let after_4 = (now - chrono::Duration::minutes(5)).to_rfc3339();
+    let after_5 = (now - chrono::Duration::minutes(2)).to_rfc3339();
+
+    let make_run = |tid: &str,
+                    ws: &str,
+                    wf: &str,
+                    source: &str,
+                    origin: RunOrigin,
+                    status: RunStatus,
+                    started: &str,
+                    err: Option<&str>,
+                    tokens: u64,
+                    parent: Option<&str>| RunRecord {
+        trace_id: tid.into(),
+        session_id: format!("sess_{tid}"),
+        workspace_id: ws.into(),
+        workspace_name: if ws == ws_a.as_str() {
+            "Workspace Alpha".into()
+        } else {
+            "Workspace Beta".into()
+        },
+        workflow_name: wf.into(),
+        source: source.into(),
+        origin,
+        actor: marklet_core::config::actors::Actor::local(),
+        parent_trace_id: parent.map(str::to_string),
+        conversation_key: None,
+        conversation_owner: None,
+        status,
+        input_json: json!({}),
+        final_output: None,
+        error: err.map(str::to_string),
+        total_tokens: TokenUsage {
+            prompt_tokens: tokens,
+            total_tokens: tokens,
+            ..Default::default()
+        },
+        latency_ms: 100,
+        started_at: started.into(),
+        finished_at: Some(started.into()),
+        recovery_events: Vec::new(),
+    };
+
+    // Seed 3 consecutive schedule failures for wf_suspended -> trips auto-run suspension
+    for i in 1..=3 {
+        let r = make_run(
+            &format!("trc_susp_{i}"),
+            &ws_a,
+            "wf_suspended",
+            "schedule",
+            RunOrigin::new("schedule", Some("0 9 * * *".into())),
+            RunStatus::Failed,
+            &before_baseline,
+            Some("upstream timeout"),
+            0,
+            None,
+        );
+        state.store.insert_run(&r).await.unwrap();
+        state
+            .store
+            .apply_run_terminal_autorun_transition(&r)
+            .await
+            .unwrap();
+    }
+
+    // Seed 2 consecutive webhook failures for trigger-only wf_webhook_streak -> failing_streak
+    for i in 1..=2 {
+        let r = make_run(
+            &format!("trc_wh_{i}"),
+            &ws_a,
+            "wf_webhook_streak",
+            "webhook",
+            RunOrigin::new("webhook", Some("/hooks/triage".into())),
+            RunStatus::Failed,
+            &before_baseline,
+            Some("503 service unavailable"),
+            0,
+            None,
+        );
+        state.store.insert_run(&r).await.unwrap();
+        state
+            .store
+            .apply_run_terminal_autorun_transition(&r)
+            .await
+            .unwrap();
+    }
+
+    // Seed 3 consecutive schedule failures for ws_b/wf_beta_suspended -> suspended in ws_b
+    for i in 1..=3 {
+        let r = make_run(
+            &format!("trc_beta_susp_{i}"),
+            &ws_b,
+            "wf_beta_suspended",
+            "schedule",
+            RunOrigin::new("schedule", Some("0 9 * * *".into())),
+            RunStatus::Failed,
+            &before_baseline,
+            Some("beta error"),
+            0,
+            None,
+        );
+        state.store.insert_run(&r).await.unwrap();
+        state
+            .store
+            .apply_run_terminal_autorun_transition(&r)
+            .await
+            .unwrap();
+    }
+
+    // Seed a completed run within the 1h window (40m ago, before baseline) on wf_budget consuming 150 tokens (> limit 100)
+    let budget_run = make_run(
+        "trc_budget_old",
+        &ws_a,
+        "wf_budget",
+        "schedule",
+        RunOrigin::new("schedule", Some("0 8 * * *".into())),
+        RunStatus::Completed,
+        &before_baseline,
+        None,
+        150,
+        None,
+    );
+    state.store.insert_run(&budget_run).await.unwrap();
+
+    // Seed runs AFTER baseline for /api/v1/overview/since and /api/v1/runs?since=...
+    // (1) Normal completed run
+    let r_ok = make_run(
+        "trc_since_ok",
+        &ws_a,
+        "wf_healthy",
+        "schedule",
+        RunOrigin::new("schedule", Some("0 12 * * *".into())),
+        RunStatus::Completed,
+        &after_1,
+        None,
+        10,
+        None,
+    );
+    state.store.insert_run(&r_ok).await.unwrap();
+
+    // (2) Catch-up completed run with recovery event
+    let mut catchup_origin = RunOrigin::new("schedule", Some("0 12 * * *".into()));
+    catchup_origin.catch_up = true;
+    let r_catchup = make_run(
+        "trc_since_catchup",
+        &ws_a,
+        "wf_healthy",
+        "schedule",
+        catchup_origin,
+        RunStatus::Completed,
+        &after_2,
+        None,
+        10,
+        None,
+    );
+    state.store.insert_run(&r_catchup).await.unwrap();
+    state
+        .store
+        .append_run_recovery_event(
+            "trc_since_catchup",
+            &marklet_core::engine::events::RunRecoveryEvent {
+                recovered_at: after_2.clone(),
+                step_id: "summarize".into(),
+                step_index: 1,
+                previous_status: "running".into(),
+                reason: "daemon_restart".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // (3) Failed run with replay_diverged
+    let r_div = make_run(
+        "trc_since_diverged",
+        &ws_a,
+        "wf_healthy",
+        "manual",
+        RunOrigin::new("manual", None),
+        RunStatus::Failed,
+        &after_3,
+        Some("replay_diverged: step list changed while paused"),
+        0,
+        None,
+    );
+    state.store.insert_run(&r_div).await.unwrap();
+
+    // (4) Failed run with interrupted_side_effect_unknown
+    let r_se = make_run(
+        "trc_since_side_effect",
+        &ws_a,
+        "wf_healthy",
+        "manual",
+        RunOrigin::new("manual", None),
+        RunStatus::Failed,
+        &after_4,
+        Some("interrupted_side_effect_unknown: tool=crm.issue_refund step=refund"),
+        0,
+        None,
+    );
+    state.store.insert_run(&r_se).await.unwrap();
+
+    // (5) Failed run with an expired approval
+    let r_exp = make_run(
+        "trc_since_expired",
+        &ws_a,
+        "wf_healthy",
+        "manual",
+        RunOrigin::new("manual", None),
+        RunStatus::Failed,
+        &after_5,
+        Some("approval expired"),
+        0,
+        None,
+    );
+    state.store.insert_run(&r_exp).await.unwrap();
+    state
+        .store
+        .insert_approval(&marklet_core::engine::events::ApprovalRequestRecord {
+            approval_id: "apr_exp_1".into(),
+            trace_id: "trc_since_expired".into(),
+            session_id: "sess_trc_since_expired".into(),
+            workspace_id: ws_a.clone(),
+            workflow_name: "wf_healthy".into(),
+            step_id: "approve_step".into(),
+            tool_name: "crm.issue_refund".into(),
+            arguments: json!({"order_id": "ORD-1"}),
+            edited_args: None,
+            status: ApprovalStatus::Expired,
+            reason: Some("timed out".into()),
+            decided_by: Some("system:timeout".into()),
+            created_at: after_5.clone(),
+            decided_at: Some(after_5.clone()),
+            expires_at: after_5.clone(),
+            definition_changed: false,
+        })
+        .await
+        .unwrap();
+
+    // (6) Excluded runs after baseline: debug, eval, and child subworkflow run
+    for excluded in [
+        make_run(
+            "trc_excl_debug",
+            &ws_a,
+            "wf_healthy",
+            "debug",
+            RunOrigin::new("debug", None),
+            RunStatus::Completed,
+            &after_5,
+            None,
+            0,
+            None,
+        ),
+        make_run(
+            "trc_excl_eval",
+            &ws_a,
+            "wf_healthy",
+            "eval",
+            RunOrigin::new("eval", None),
+            RunStatus::Failed,
+            &after_5,
+            Some("replay_diverged: eval"),
+            0,
+            None,
+        ),
+        make_run(
+            "trc_excl_child",
+            &ws_a,
+            "wf_healthy",
+            "subworkflow",
+            RunOrigin::new("subworkflow", None),
+            RunStatus::Completed,
+            &after_5,
+            None,
+            0,
+            Some("trc_since_ok"),
+        ),
+    ] {
+        state.store.insert_run(&excluded).await.unwrap();
+    }
+
+    // 1. Check GET /api/v1/overview/problems?workspace_id=<ws_a>
+    let (st_pa, raw_pa) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/overview/problems?workspace_id={ws_a}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_pa, 200, "{raw_pa}");
+    let pa: Value = serde_json::from_str(&raw_pa).unwrap();
+    let problems_a = pa["problems"].as_array().unwrap();
+    assert_eq!(problems_a.len(), 4, "expected 4 problems in ws_a: {raw_pa}");
+
+    let find_prob = |wf: &str| {
+        problems_a
+            .iter()
+            .find(|p| p["workflow_name"] == wf)
+            .unwrap_or_else(|| panic!("missing problem for {wf}: {raw_pa}"))
+    };
+    assert_eq!(find_prob("wf_suspended")["kind"], "autorun_suspended");
+    assert_eq!(find_prob("wf_suspended")["workflow_title"], "Morning Triage");
+    assert_eq!(find_prob("wf_webhook_streak")["kind"], "failing_streak");
+    assert_eq!(find_prob("wf_webhook_streak")["consecutive_failures"], 2);
+    assert_eq!(find_prob("wf_budget")["kind"], "token_budget_exceeded");
+    assert_eq!(find_prob("wf_unconfigured_net")["kind"], "unconfigured_network");
+    assert_eq!(
+        find_prob("wf_unconfigured_net")["unconfigured_networks"],
+        json!(["vpn"])
+    );
+
+    // Waiting-for-network and healthy scheduled workflows MUST stay in healthy_autoruns, not problems
+    let healthy_a = pa["healthy_autoruns"].as_array().unwrap();
+    assert!(
+        healthy_a.iter().any(|h| h["workflow_name"] == "wf_healthy"),
+        "wf_healthy must be in healthy_autoruns: {raw_pa}"
+    );
+    let wait_net = healthy_a
+        .iter()
+        .find(|h| h["workflow_name"] == "wf_wait_net")
+        .expect("wf_wait_net must be in healthy_autoruns, not problems");
+    assert_eq!(wait_net["network_status"], "waiting");
+
+    // 2. Check GET /api/v1/overview/problems?workspace_id=all includes ws_b suspended workflow
+    let (st_all, raw_all) = state
+        .in_process_request("GET", "/api/v1/overview/problems?workspace_id=all", None)
+        .await
+        .unwrap();
+    assert_eq!(st_all, 200, "{raw_all}");
+    let pall: Value = serde_json::from_str(&raw_all).unwrap();
+    let problems_all = pall["problems"].as_array().unwrap();
+    assert_eq!(
+        problems_all.len(),
+        5,
+        "expected 5 problems across all workspaces: {raw_all}"
+    );
+    assert!(problems_all
+        .iter()
+        .any(|p| p["workspace_id"] == ws_b && p["workflow_name"] == "wf_beta_suspended"));
+
+    // 3. Check GET /api/v1/overview/since
+    let encoded_since = baseline.replace('+', "%2B").replace(':', "%3A");
+    let (st_since, raw_since) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/overview/since?workspace_id={ws_a}&since={encoded_since}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_since, 200, "{raw_since}");
+    let since_val: Value = serde_json::from_str(&raw_since).unwrap();
+    assert_eq!(since_val["total_runs"], 5, "{raw_since}");
+    assert_eq!(since_val["completed_runs"], 2, "{raw_since}");
+    assert_eq!(since_val["failed_runs"], 3, "{raw_since}");
+    assert_eq!(since_val["catch_up_runs"], 1, "{raw_since}");
+    let notable = since_val["notable_events"].as_array().unwrap();
+    let kinds: Vec<&str> = notable
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"recovered"), "missing recovered: {raw_since}");
+    assert!(kinds.contains(&"replay_diverged"), "missing replay_diverged: {raw_since}");
+    assert!(
+        kinds.contains(&"interrupted_side_effect_unknown"),
+        "missing interrupted_side_effect_unknown: {raw_since}"
+    );
+    assert!(
+        kinds.contains(&"approval_expired"),
+        "missing approval_expired: {raw_since}"
+    );
+    assert!(
+        !notable.iter().any(|e| e["trace_id"] == "trc_excl_eval"),
+        "eval runs must be excluded from notable events: {raw_since}"
+    );
+
+    // 4. Check GET /api/v1/runs?since=...&catch_up=true
+    let (st_runs, raw_runs) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/runs?workspace_id={ws_a}&since={encoded_since}&catch_up=true"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_runs, 200, "{raw_runs}");
+    let runs_val: Value = serde_json::from_str(&raw_runs).unwrap();
+    let items = runs_val["runs"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        1,
+        "expected only 1 catch_up run since baseline: {raw_runs}"
+    );
+    assert_eq!(items[0]["trace_id"], "trc_since_catchup");
+
+    // 5. Check preferences roundtrip for "completed" status filter + last_overview_visit_at
+    let pref_payload = json!({
+        "sessions_status_filter": "completed",
+        "last_overview_visit_at": baseline,
+    });
+    let (st_put, raw_put) = state
+        .in_process_request("PUT", "/api/v1/preferences", Some(pref_payload.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(st_put, 200, "{raw_put}");
+    let put_val: Value = serde_json::from_str(&raw_put).unwrap();
+    assert_eq!(put_val["preferences"]["sessions_status_filter"], "completed");
+    assert_eq!(put_val["preferences"]["last_overview_visit_at"], baseline);
+
+    state.shutdown().await;
+}
 }
 

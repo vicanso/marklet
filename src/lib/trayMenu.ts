@@ -32,6 +32,7 @@ export interface TrayMenuState {
   serviceStatuses: readonly ManagedServiceStatus[];
   pendingApprovals: readonly ApprovalRequestRecord[];
   pendingHumanInputs: readonly HumanInputRequestRecord[];
+  problemWorkflowCount?: number;
   pinnedPresets: readonly QuickRunPreset[];
   sessions: readonly SessionSummary[];
   workflows: readonly WorkflowSummary[];
@@ -45,6 +46,7 @@ export interface TrayMenuState {
 export interface TrayMenuCallbacks {
   onShowWindow: () => void;
   onOpenOverview: () => void;
+  onOpenOverviewProblems?: () => void;
   onOpenRunsList: () => void;
   onOpenRunDetail: (traceId: string) => void;
   onOpenEngineSettings: () => void;
@@ -170,6 +172,7 @@ export function buildTrayDescriptor(
     isActivePendingHumanInput(req, nowMs),
   );
   const pendingCount = activePendingApprovals.length + activePendingHumanInputs.length;
+  const problemCount = Math.max(0, state.problemWorkflowCount ?? 0);
   const runningCount = Math.max(0, state.runningCount);
 
   let nextExpiryAtMs: number | null = null;
@@ -194,6 +197,15 @@ export function buildTrayDescriptor(
     title = [{ text: L(" Abnormal", " 异常") }];
   } else if (pendingCount > 0) {
     title = [{ text: L(` ${pendingCount} pending`, ` ${pendingCount} 待处理`) }];
+  } else if (problemCount > 0) {
+    title = [
+      {
+        text:
+          problemCount === 1
+            ? L(" 1 problem", " 1 个问题")
+            : L(` ${problemCount} problems`, ` ${problemCount} 个问题`),
+      },
+    ];
   } else if (runningCount > 0) {
     title = [{ text: L(` ${runningCount} running`, ` ${runningCount} 运行中`) }];
   }
@@ -323,6 +335,19 @@ export function buildTrayDescriptor(
     },
     statusItem,
   ];
+
+  if (problemCount > 0) {
+    menu.push({
+      label:
+        problemCount === 1
+          ? L("1 workflow has problems — View…", "1 个工作流存在问题 — 查看…")
+          : L(
+              `${problemCount} workflows have problems — View…`,
+              `${problemCount} 个工作流存在问题 — 查看…`,
+            ),
+      onSelect: actions.onOpenOverviewProblems ?? actions.onOpenOverview,
+    });
+  }
 
   if (pendingCount > 0) {
     menu.push({ type: "separator" });

@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Local, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::engine::events::{
-    ApprovalRequestRecord, ApprovalStatus, RunOrigin, RunRecord, RunStatus, SessionSummary,
+    ApprovalRequestRecord, ApprovalStatus, RunOrigin, RunRecord, RunRecoveryEvent, RunStatus,
+    SessionSummary,
 };
 use crate::llm::TokenUsage;
 
@@ -801,6 +803,237 @@ impl TursoStore {
         }
     }
 
+    /// Returns the parsed `input_json` for a single run, if it exists.
+    pub async fn get_run_input_json(&self, trace_id: &str) -> Result<Option<JsonValue>, String> {
+        let conn = self.read_conn().await;
+        let raw = query_optional(
+            &conn,
+            "SELECT input_json FROM runs WHERE trace_id = ?1",
+            params![trace_id],
+            |row| row_str(row, 0),
+        )
+        .await?;
+        Ok(raw.and_then(|s| serde_json::from_str::<JsonValue>(&s).ok()))
+    }
+
+    /// Aggregates runs and notable unattended-operation events since `since_iso`
+    /// (top-level non-`debug`/non-`eval` runs only).
+    pub async fn overview_since(
+        &self,
+        since_iso: &str,
+        workspace_id: Option<&str>,
+    ) -> Result<OverviewSinceResponse, String> {
+        let normalized_since = DateTime::parse_from_rfc3339(since_iso.trim())
+            .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+            .unwrap_or_else(|_| since_iso.trim().to_string());
+        let ws_filter = workspace_id
+            .map(str::trim)
+            .filter(|w| !w.is_empty() && *w != "all");
+        let conn = self.read_conn().await;
+
+        let mut runs_sql = "SELECT status, is_catch_up
+             FROM runs
+             WHERE parent_trace_id IS NULL
+               AND origin_kind NOT IN ('debug', 'eval')
+               AND started_at >= ?1"
+            .to_string();
+        let mut runs_bind = vec![Value::from(normalized_since.as_str())];
+        if let Some(ws) = ws_filter {
+            runs_bind.push(Value::from(ws));
+            runs_sql.push_str(&format!(" AND workspace_id = ?{}", runs_bind.len()));
+        }
+
+        let run_rows = query_all(&conn, &runs_sql, runs_bind, |row| {
+            Ok((row_str(row, 0)?, row_i64(row, 1)? != 0))
+        })
+        .await?;
+
+        let mut total_runs = 0usize;
+        let mut completed_runs = 0usize;
+        let mut failed_runs = 0usize;
+        let mut catch_up_runs = 0usize;
+        for (status_str, is_catch_up) in run_rows {
+            total_runs += 1;
+            match RunStatus::from_str(&status_str) {
+                RunStatus::Completed => completed_runs += 1,
+                RunStatus::Failed => failed_runs += 1,
+                _ => {}
+            }
+            if is_catch_up {
+                catch_up_runs += 1;
+            }
+        }
+
+        let mut notable_events: Vec<NotableRunEvent> = Vec::new();
+
+        // 1. Approval expired (timeout) events since baseline.
+        let mut apr_sql = "SELECT a.trace_id, r.workspace_id, r.workspace_name, r.workflow_name,
+                    COALESCE(a.decided_at, a.expires_at), a.tool_name, a.step_id, a.reason
+             FROM approvals a
+             INNER JOIN runs r ON r.trace_id = a.trace_id
+             WHERE a.status = 'expired'
+               AND a.decided_by = 'system:timeout'
+               AND r.parent_trace_id IS NULL
+               AND r.origin_kind NOT IN ('debug', 'eval')
+               AND COALESCE(a.decided_at, a.expires_at) >= ?1"
+            .to_string();
+        let mut apr_bind = vec![Value::from(normalized_since.as_str())];
+        if let Some(ws) = ws_filter {
+            apr_bind.push(Value::from(ws));
+            apr_sql.push_str(&format!(" AND r.workspace_id = ?{}", apr_bind.len()));
+        }
+        apr_sql.push_str(" ORDER BY COALESCE(a.decided_at, a.expires_at) DESC LIMIT 50");
+        let expired_aprs = query_all(&conn, &apr_sql, apr_bind, |row| {
+            Ok(NotableRunEvent {
+                kind: NotableRunEventKind::ApprovalExpired,
+                trace_id: row_str(row, 0)?,
+                workspace_id: row_str(row, 1)?,
+                workspace_name: row_str(row, 2)?,
+                workflow_name: row_str(row, 3)?,
+                workflow_title: None,
+                occurred_at: row_str(row, 4)?,
+                tool_name: row_opt_str(row, 5)?,
+                step_id: row_opt_str(row, 6)?,
+                detail: row_opt_str(row, 7)?,
+            })
+        })
+        .await?;
+        notable_events.extend(expired_aprs);
+
+        // 2. Runs recovered after restart since baseline.
+        let mut rec_sql = "SELECT trace_id, workspace_id, workspace_name, workflow_name, recovery_events_json
+             FROM runs
+             WHERE parent_trace_id IS NULL
+               AND origin_kind NOT IN ('debug', 'eval')
+               AND recovery_events_json IS NOT NULL
+               AND recovery_events_json != ''
+               AND recovery_events_json != '[]'"
+            .to_string();
+        let mut rec_bind: Vec<Value> = Vec::new();
+        if let Some(ws) = ws_filter {
+            rec_bind.push(Value::from(ws));
+            rec_sql.push_str(&format!(" AND workspace_id = ?{}", rec_bind.len()));
+        }
+        rec_sql.push_str(" ORDER BY started_at DESC LIMIT 200");
+        let recovered_runs = query_all(&conn, &rec_sql, rec_bind, |row| {
+            Ok((
+                row_str(row, 0)?,
+                row_str(row, 1)?,
+                row_str(row, 2)?,
+                row_str(row, 3)?,
+                row_str(row, 4)?,
+            ))
+        })
+        .await?;
+        for (trace_id, ws_id, ws_name, wf_name, json_str) in recovered_runs {
+            let Ok(events) = serde_json::from_str::<Vec<RunRecoveryEvent>>(&json_str) else {
+                continue;
+            };
+            let latest_matching = events
+                .into_iter()
+                .filter(|ev| {
+                    let norm = DateTime::parse_from_rfc3339(&ev.recovered_at)
+                        .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+                        .unwrap_or_else(|_| ev.recovered_at.clone());
+                    norm >= normalized_since
+                })
+                .max_by(|a, b| a.recovered_at.cmp(&b.recovered_at));
+            if let Some(ev) = latest_matching {
+                notable_events.push(NotableRunEvent {
+                    kind: NotableRunEventKind::Recovered,
+                    trace_id,
+                    workspace_id: ws_id,
+                    workspace_name: ws_name,
+                    workflow_name: wf_name,
+                    workflow_title: None,
+                    occurred_at: ev.recovered_at,
+                    tool_name: None,
+                    step_id: if ev.step_id.trim().is_empty() {
+                        None
+                    } else {
+                        Some(ev.step_id)
+                    },
+                    detail: if ev.reason.trim().is_empty() {
+                        None
+                    } else {
+                        Some(ev.reason)
+                    },
+                });
+            }
+        }
+
+        // 3. Replay diverged & interrupted side-effect unknown failures since baseline.
+        let mut fail_sql = "SELECT trace_id, workspace_id, workspace_name, workflow_name,
+                    COALESCE(finished_at, started_at), error
+             FROM runs
+             WHERE parent_trace_id IS NULL
+               AND origin_kind NOT IN ('debug', 'eval')
+               AND status = 'failed'
+               AND (error LIKE 'replay_diverged:%' OR error LIKE 'interrupted_side_effect_unknown:%')
+               AND COALESCE(finished_at, started_at) >= ?1"
+            .to_string();
+        let mut fail_bind = vec![Value::from(normalized_since.as_str())];
+        if let Some(ws) = ws_filter {
+            fail_bind.push(Value::from(ws));
+            fail_sql.push_str(&format!(" AND workspace_id = ?{}", fail_bind.len()));
+        }
+        fail_sql.push_str(" ORDER BY COALESCE(finished_at, started_at) DESC LIMIT 50");
+        let recovery_failures = query_all(&conn, &fail_sql, fail_bind, |row| {
+            Ok((
+                row_str(row, 0)?,
+                row_str(row, 1)?,
+                row_str(row, 2)?,
+                row_str(row, 3)?,
+                row_str(row, 4)?,
+                row_opt_str(row, 5)?.unwrap_or_default(),
+            ))
+        })
+        .await?;
+        for (trace_id, ws_id, ws_name, wf_name, occurred_at, error) in recovery_failures {
+            if let Some(rest) = error.strip_prefix("replay_diverged:") {
+                let step_id = extract_diverged_step_id(rest);
+                notable_events.push(NotableRunEvent {
+                    kind: NotableRunEventKind::ReplayDiverged,
+                    trace_id,
+                    workspace_id: ws_id,
+                    workspace_name: ws_name,
+                    workflow_name: wf_name,
+                    workflow_title: None,
+                    occurred_at,
+                    tool_name: None,
+                    step_id,
+                    detail: Some(error),
+                });
+            } else if let Some(rest) = error.strip_prefix("interrupted_side_effect_unknown:") {
+                let tool_name = extract_side_effect_tool_name(rest);
+                notable_events.push(NotableRunEvent {
+                    kind: NotableRunEventKind::InterruptedSideEffectUnknown,
+                    trace_id,
+                    workspace_id: ws_id,
+                    workspace_name: ws_name,
+                    workflow_name: wf_name,
+                    workflow_title: None,
+                    occurred_at,
+                    tool_name,
+                    step_id: None,
+                    detail: Some(error),
+                });
+            }
+        }
+
+        notable_events.sort_by(|a, b| b.occurred_at.cmp(&a.occurred_at));
+        notable_events.truncate(50);
+
+        Ok(OverviewSinceResponse {
+            since: normalized_since,
+            total_runs,
+            completed_runs,
+            failed_runs,
+            catch_up_runs,
+            notable_events,
+        })
+    }
+
     /// Returns `true` if a workflow checkpoint key has already been committed for this workspace + workflow.
     pub async fn has_checkpoint(
         &self,
@@ -1115,4 +1348,74 @@ fn build_session_summaries_from_runs(
         }
     }
     summaries
+}
+
+/// Discriminant for notable unattended-operations events surfaced in Overview "Since last visit".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotableRunEventKind {
+    ApprovalExpired,
+    Recovered,
+    ReplayDiverged,
+    InterruptedSideEffectUnknown,
+}
+
+/// One notable run event shown beneath the Overview "Since last visit" summary line.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotableRunEvent {
+    pub kind: NotableRunEventKind,
+    pub trace_id: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub workflow_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_title: Option<String>,
+    pub occurred_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Aggregated run counts and notable events since the operator's last Overview visit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverviewSinceResponse {
+    pub since: String,
+    pub total_runs: usize,
+    pub completed_runs: usize,
+    pub failed_runs: usize,
+    pub catch_up_runs: usize,
+    pub notable_events: Vec<NotableRunEvent>,
+}
+
+fn extract_diverged_step_id(rest: &str) -> Option<String> {
+    let trimmed = rest.trim();
+    if let Some(after) = trimmed.strip_prefix("Workflow diverged at ") {
+        let token = after
+            .split(|c: char| c.is_whitespace() || c == '(' || c == ':')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return token.map(str::to_string);
+    }
+    None
+}
+
+fn extract_side_effect_tool_name(rest: &str) -> Option<String> {
+    let trimmed = rest.trim();
+    if let Some((before, _)) = trimmed.split_once(" was running") {
+        let name = before.trim().trim_matches('`').trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    if let Some(after) = trimmed.strip_prefix("tool=") {
+        let name = after.split_whitespace().next().unwrap_or("").trim_matches('`');
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    None
 }

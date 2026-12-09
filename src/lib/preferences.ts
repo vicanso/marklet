@@ -15,7 +15,7 @@ export type EditorFontSize = 12 | 13 | 14 | 15;
 export type DefaultHomeTab = "overview" | "sessions";
 
 export type SessionSourceFilter = "all" | "manual" | "schedule";
-export type SessionStatusFilter = "all" | "waiting_approval" | "running" | "failed";
+export type SessionStatusFilter = "all" | "waiting_approval" | "running" | "completed" | "failed";
 export type StatsRangePref = "today" | "7d" | "30d" | "all";
 export type StatsScopePref = "workspace" | "all";
 export type SchedulesFilter = "all" | "services" | "workflows";
@@ -107,6 +107,7 @@ export interface PreferencesFilePayload {
   stats_scope: StatsScopePref;
   schedules_filter: SchedulesFilter;
   tools_source_filter: ToolsSourceFilter;
+  last_overview_visit_at?: string | null;
   retention?: {
     run_retention_days: number;
     empty_patrol_retention_hours: number;
@@ -196,6 +197,7 @@ interface PersistedPrefs {
   statsScope: StatsScopePref;
   schedulesFilter: SchedulesFilter;
   toolsSourceFilter: ToolsSourceFilter;
+  lastOverviewVisitAt: string | null;
   retention: RetentionPolicyPrefs;
   kvCache: GlobalKvCachePrefs;
   notifications: NotificationPrefs;
@@ -253,6 +255,7 @@ const DEFAULT_PREFS: PersistedPrefs = {
   statsScope: "workspace",
   schedulesFilter: "all",
   toolsSourceFilter: "used",
+  lastOverviewVisitAt: null,
   retention: { ...DEFAULT_RETENTION_POLICY },
   kvCache: { ...DEFAULT_KV_CACHE_PREFS },
   notifications: { ...DEFAULT_NOTIFICATION_PREFS },
@@ -286,6 +289,7 @@ const statsRangePref = signal<StatsRangePref>(DEFAULT_PREFS.statsRange);
 const statsScopePref = signal<StatsScopePref>(DEFAULT_PREFS.statsScope);
 const schedulesFilter = signal<SchedulesFilter>(DEFAULT_PREFS.schedulesFilter);
 const toolsSourceFilter = signal<ToolsSourceFilter>(DEFAULT_PREFS.toolsSourceFilter);
+const lastOverviewVisitAtPref = signal<string | null>(DEFAULT_PREFS.lastOverviewVisitAt);
 const retentionPolicy = signal<RetentionPolicyPrefs>({ ...DEFAULT_RETENTION_POLICY });
 const kvCachePrefs = signal<GlobalKvCachePrefs>({ ...DEFAULT_KV_CACHE_PREFS });
 const notificationPrefs = signal<NotificationPrefs>({ ...DEFAULT_NOTIFICATION_PREFS });
@@ -337,6 +341,7 @@ function snapshotPrefs(): PersistedPrefs {
     statsScope: statsScopePref(),
     schedulesFilter: schedulesFilter(),
     toolsSourceFilter: toolsSourceFilter(),
+    lastOverviewVisitAt: lastOverviewVisitAtPref(),
     retention: { ...retentionPolicy() },
     kvCache: { ...kvCachePrefs() },
     notifications: { ...notificationPrefs() },
@@ -379,6 +384,7 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
     stats_scope: statsScopePref(),
     schedules_filter: schedulesFilter(),
     tools_source_filter: toolsSourceFilter(),
+    ...(lastOverviewVisitAtPref() ? { last_overview_visit_at: lastOverviewVisitAtPref()! } : {}),
     retention: {
       run_retention_days: ret.runRetentionDays,
       empty_patrol_retention_hours: ret.emptyPatrolRetentionHours,
@@ -474,8 +480,22 @@ function isValidSessionSource(v: unknown): v is SessionSourceFilter {
   return v === "all" || v === "manual" || v === "schedule";
 }
 
-function isValidSessionStatus(v: unknown): v is SessionStatusFilter {
-  return v === "all" || v === "waiting_approval" || v === "running" || v === "failed";
+export function isValidSessionStatus(v: unknown): v is SessionStatusFilter {
+  return (
+    v === "all" ||
+    v === "waiting_approval" ||
+    v === "running" ||
+    v === "completed" ||
+    v === "failed"
+  );
+}
+
+function sanitizeIsoTimestamp(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const trimmed = v.trim();
+  if (!trimmed) return null;
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? trimmed : null;
 }
 
 function isValidStatsRange(v: unknown): v is StatsRangePref {
@@ -672,6 +692,9 @@ export async function initUserPreferences(): Promise<void> {
         if (isValidToolsSourceFilter(parsed.toolsSourceFilter)) {
           toolsSourceFilter.set(parsed.toolsSourceFilter);
         }
+        if (parsed.lastOverviewVisitAt !== undefined) {
+          lastOverviewVisitAtPref.set(sanitizeIsoTimestamp(parsed.lastOverviewVisitAt));
+        }
         if (parsed.retention && typeof parsed.retention === "object") {
           retentionPolicy.set(sanitizeRetentionPolicy(parsed.retention));
         }
@@ -824,6 +847,9 @@ export function hydratePreferencesFromFile(
       }
       if (isValidToolsSourceFilter(filePrefs.tools_source_filter)) {
         toolsSourceFilter.set(filePrefs.tools_source_filter);
+      }
+      if (filePrefs.last_overview_visit_at !== undefined) {
+        lastOverviewVisitAtPref.set(sanitizeIsoTimestamp(filePrefs.last_overview_visit_at));
       }
       if (filePrefs.retention && typeof filePrefs.retention === "object") {
         retentionPolicy.set(
@@ -1032,6 +1058,15 @@ export function setToolsSourceFilter(next: ToolsSourceFilter): void {
   persistPrefs();
 }
 
+export function getLastOverviewVisitAt(): string | null {
+  return lastOverviewVisitAtPref();
+}
+
+export function setLastOverviewVisitAt(iso: string | null): void {
+  lastOverviewVisitAtPref.set(sanitizeIsoTimestamp(iso));
+  persistPrefs();
+}
+
 export function getRetentionPolicy(): RetentionPolicyPrefs {
   return retentionPolicy();
 }
@@ -1222,6 +1257,7 @@ export function resetPreferences(): void {
     statsScopePref.set(DEFAULT_PREFS.statsScope);
     schedulesFilter.set(DEFAULT_PREFS.schedulesFilter);
     toolsSourceFilter.set(DEFAULT_PREFS.toolsSourceFilter);
+    lastOverviewVisitAtPref.set(DEFAULT_PREFS.lastOverviewVisitAt);
     retentionPolicy.set({ ...DEFAULT_RETENTION_POLICY });
     kvCachePrefs.set({ ...DEFAULT_KV_CACHE_PREFS });
     notificationPrefs.set({ ...DEFAULT_NOTIFICATION_PREFS });

@@ -1,7 +1,7 @@
 # ADR-0015: Run Recovery via Run Journal Replay
 
 ## Status
-Accepted (2026-12-09) — not yet implemented.
+Implemented (Phase 11, 2026-12-09).
 
 ## Context
 Marklet's primary usage is unattended automation on the operator's own machine (**Schedules**, `webhook` / `file_watch` **Triggers**, system tray). Runs that pause for a person cannot survive that usage today:
@@ -50,7 +50,7 @@ The most common pause — an **Approval Gate** inside an **LLM Step**'s tool loo
 - **Retaining journals with run history** (for "rerun from step" or exact replay debugging): Deferred; the journal layout would not change, only its cleanup timing.
 
 ## Consequences
-- Supersedes the Phase 3 position that pending runs stay in memory with an explicit restart warning (Master Decision #17 and the "Resumable runs across daemon restart" deferral in `docs/specs/README.md`). Until implemented, current behavior remains.
+- Supersedes the Phase 3 position that pending runs stay in memory with an explicit restart warning (Master Decision #17 and the "Resumable runs across daemon restart" deferral in `docs/specs/README.md`).
 - `recover_orphaned_runs` is replaced by lease-based adoption, which also stops the daemon from failing a live `cli-direct` run.
 - Every call exit gains a journal-lookup interception, analogous to the sealed-test **Mock** interception.
 - New runtime error codes: `replay_diverged`, `interrupted_side_effect_unknown`.

@@ -1,7 +1,7 @@
 # ADR-0016: Auto-run Suspension After Repeated Failures
 
 ## Status
-Accepted (2026-12-09) — not yet implemented.
+Implemented (Phase 11, 2026-12-09).
 
 ## Context
 - Desktop notifications are planned by the UI process (`src/lib/systemNotifications.ts`). `shouldNotifyFailedRun` notifies for every top-level, non-`debug` / non-`eval` Run whose status is `failed` — one notification per Run, with no per-Workflow collapsing.

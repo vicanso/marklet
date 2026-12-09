@@ -1,7 +1,7 @@
 import { L } from "../lib/i18n";
 import { pushToast } from "../ui";
 import { refreshTools } from "./registrySlice";
-import { refreshSchedules } from "./schedulesAndSystemSlice";
+import { refreshOverviewProblems, refreshSchedules } from "./schedulesAndSystemSlice";
 import {
   apiJson,
   getActiveWorkspaceId,
@@ -345,7 +345,11 @@ export async function resumeWorkflowAutorun(
         : s,
     ),
   );
-  await Promise.all([refreshWorkflows(workspaceId), refreshSchedules()]);
+  await Promise.all([
+    refreshWorkflows(workspaceId),
+    refreshSchedules(),
+    refreshOverviewProblems(),
+  ]);
   return nextState;
 }
 

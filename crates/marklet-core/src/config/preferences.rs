@@ -246,6 +246,8 @@ pub struct UserPreferencesFile {
     pub stats_scope: String,
     pub schedules_filter: String,
     pub tools_source_filter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_overview_visit_at: Option<String>,
     #[serde(default)]
     pub retention: RetentionPolicyConfig,
     #[serde(default)]
@@ -289,6 +291,7 @@ impl Default for UserPreferencesFile {
             stats_scope: "workspace".to_string(),
             schedules_filter: "all".to_string(),
             tools_source_filter: "used".to_string(),
+            last_overview_visit_at: None,
             retention: RetentionPolicyConfig::default(),
             kv_cache: GlobalKvCacheConfig::default(),
             notifications: NotificationPrefsConfig::default(),
@@ -340,7 +343,7 @@ impl UserPreferencesFile {
         );
         normalize_enum(
             &mut self.sessions_status_filter,
-            &["all", "waiting_approval", "running", "failed"],
+            &["all", "waiting_approval", "running", "completed", "failed"],
             "all",
         );
         let ws_filter = self.sessions_workspace_filter.trim();
@@ -366,6 +369,12 @@ impl UserPreferencesFile {
             &["used", "all", "local", "mcp"],
             "used",
         );
+        self.last_overview_visit_at = self
+            .last_overview_visit_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && chrono::DateTime::parse_from_rfc3339(s).is_ok())
+            .map(str::to_string);
         self.retention.sanitize();
         self.kv_cache.sanitize();
         self.notifications.sanitize();
@@ -734,5 +743,32 @@ mod tests {
         save_preferences(dir.path(), &prefs).unwrap();
         let (reloaded, _) = load_preferences_with_status(dir.path());
         assert_eq!(reloaded.detached_panels, prefs.detached_panels);
+    }
+
+    #[test]
+    fn overview_visit_and_completed_status_roundtrip_and_sanitize() {
+        let dir = tempdir().unwrap();
+        let mut custom = UserPreferencesFile::default();
+        custom.sessions_status_filter = "completed".to_string();
+        custom.last_overview_visit_at = Some("2026-12-09T18:40:00Z".to_string());
+        let (saved, _) = save_preferences(dir.path(), &custom).unwrap();
+        assert_eq!(saved.sessions_status_filter, "completed");
+        assert_eq!(
+            saved.last_overview_visit_at.as_deref(),
+            Some("2026-12-09T18:40:00Z")
+        );
+
+        let (reloaded, exists) = load_preferences_with_status(dir.path());
+        assert!(exists);
+        assert_eq!(reloaded.sessions_status_filter, "completed");
+        assert_eq!(
+            reloaded.last_overview_visit_at.as_deref(),
+            Some("2026-12-09T18:40:00Z")
+        );
+
+        let mut bad = reloaded;
+        bad.last_overview_visit_at = Some("not-a-timestamp".to_string());
+        bad.sanitize();
+        assert_eq!(bad.last_overview_visit_at, None);
     }
 }

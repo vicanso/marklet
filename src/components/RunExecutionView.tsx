@@ -17,6 +17,7 @@ import {
   getWorkflowDetail,
   getWorkflows,
   openRunDetail,
+  startWorkflowRun,
 } from "../store/appStore";
 import { apiJson } from "../store/state";
 import type {
@@ -38,6 +39,7 @@ import {
   CodeBlock,
   Collapsible,
   colors,
+  confirmDestructiveAction,
   corner,
   DisclosureButton,
   duration,
@@ -46,7 +48,9 @@ import {
   Indicator,
   JsonDiffBlock,
   MarkdownView,
+  pushToast,
   SectionLabel,
+  tints,
 } from "../ui";
 import { ApprovalCard } from "./ApprovalCard";
 import { RunCitationChips } from "./CitationChips";
@@ -264,6 +268,32 @@ function mergeRunStepsIntoWorkflowDoc(
   };
 }
 
+export type RunRecoveryFailureInfo =
+  | { kind: "replay_diverged"; stepId: string }
+  | { kind: "interrupted_side_effect_unknown"; toolName: string };
+
+/** Parse Phase 11 ADR-0015 recovery failure error prefixes into structured UI explanations. */
+export function parseRunRecoveryFailure(error?: string | null): RunRecoveryFailureInfo | null {
+  const trimmed = error?.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("replay_diverged:")) {
+    const rest = trimmed.slice("replay_diverged:".length).trim();
+    const match = /^Workflow diverged at\s+([^\s(:]+)/.exec(rest);
+    return { kind: "replay_diverged", stepId: match?.[1] || "unknown" };
+  }
+  if (trimmed.startsWith("interrupted_side_effect_unknown:")) {
+    const rest = trimmed.slice("interrupted_side_effect_unknown:".length).trim();
+    const idx = rest.indexOf(" was running");
+    let rawTool = idx > 0 ? rest.slice(0, idx).trim() : rest.split(/\s+/)[0] || "tool";
+    if (rawTool.startsWith("tool=")) {
+      rawTool = rawTool.slice("tool=".length);
+    }
+    const toolName = rawTool.replace(/^`+|`+$/g, "").trim() || "tool";
+    return { kind: "interrupted_side_effect_unknown", toolName };
+  }
+  return null;
+}
+
 function ResolvedApprovalSummary(props: { approval: ApprovalRequestRecord }) {
   const expanded = signal(false);
 
@@ -337,10 +367,15 @@ function ResolvedApprovalSummary(props: { approval: ApprovalRequestRecord }) {
             <Badge size="sm" label={props.approval.tool_name} variant="neutral" />
             <Badge size="sm" label={badgeLabel()} variant={badgeVariant()} />
             <Text style={{ flex: 1, fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>
-              {L(
-                `Decided by ${localizeActor(props.approval.decided_by)}${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
-                `由 ${localizeActor(props.approval.decided_by)} 处理${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
-              )}
+              {props.approval.status === "expired"
+                ? L(
+                    "No one responded before the deadline and the run ended.",
+                    "超时未响应，本次运行已结束。",
+                  )
+                : L(
+                    `Decided by ${localizeActor(props.approval.decided_by)}${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
+                    `由 ${localizeActor(props.approval.decided_by)} 处理${props.approval.reason ? ` — ${props.approval.reason}` : ""}`,
+                  )}
             </Text>
             <Icon name={expanded() ? "chevron-down" : "chevron"} size={14} tint={colors.faint} />
           </>
@@ -389,6 +424,8 @@ export interface RunExecutionViewProps {
   onOpenChildRun?: (traceId: string) => void;
   /** Optional fetcher override for lazy-loading child RunDetail when expanding call tree nodes. */
   fetchChildDetail?: (traceId: string) => Promise<RunDetail>;
+  /** Optional handler for "Re-run with same input" actions on recovery failure callouts. */
+  onRerun?: () => Promise<void> | void;
 }
 
 export function RunExecutionView(props: RunExecutionViewProps) {
@@ -534,10 +571,77 @@ export function RunExecutionView(props: RunExecutionViewProps) {
   };
 
   const pendingApprovals = () =>
-    props.detail.approvals.filter((a) => a.status === "pending");
+    props.detail.approvals
+      .filter((a) => a.status === "pending")
+      .map((a) =>
+        a.definition_changed !== undefined
+          ? a
+          : { ...a, definition_changed: Boolean(props.detail.definition_changed) },
+      );
 
-  const pendingHumanInputs = () =>
-    getPendingHumanInputs().filter((h) => h.trace_id === props.detail.run.trace_id);
+  const pendingHumanInputs = () => {
+    const byId = new Map<string, import("../store/types").HumanInputRequestRecord>();
+    for (const h of props.detail.pending_human_inputs ?? []) {
+      byId.set(
+        h.request_id,
+        h.definition_changed !== undefined
+          ? h
+          : { ...h, definition_changed: Boolean(props.detail.definition_changed) },
+      );
+    }
+    for (const h of getPendingHumanInputs()) {
+      if (h.trace_id === props.detail.run.trace_id && !byId.has(h.request_id)) {
+        byId.set(
+          h.request_id,
+          h.definition_changed !== undefined
+            ? h
+            : { ...h, definition_changed: Boolean(props.detail.definition_changed) },
+        );
+      }
+    }
+    return Array.from(byId.values());
+  };
+
+  const recoveryFailure = () => parseRunRecoveryFailure(props.detail.run.error);
+  const rerunningRecovery = signal(false);
+
+  const triggerRerun = async (confirmSideEffectTool?: string) => {
+    if (rerunningRecovery()) return;
+    if (confirmSideEffectTool) {
+      const confirmed = await confirmDestructiveAction({
+        title: L(`Run ${confirmSideEffectTool} again?`, `可能重复执行 ${confirmSideEffectTool}？`),
+        description: L(
+          `${confirmSideEffectTool} was running when the engine stopped; it may already have taken effect. Check the target system before running it again.`,
+          `引擎中断时 ${confirmSideEffectTool} 正在执行，可能已经生效。请先到目标系统核实后再重新运行。`,
+        ),
+        confirmLabel: L("Re-run", "重新运行"),
+      });
+      if (!confirmed) return;
+    }
+    rerunningRecovery.set(true);
+    try {
+      if (props.onRerun) {
+        await props.onRerun();
+      } else {
+        const r = props.detail.run;
+        await startWorkflowRun({
+          workspaceId: r.workspace_id,
+          workflowName: r.workflow_name,
+          input: (r.input_json as Record<string, unknown>) ?? {},
+          origin: { kind: "manual" },
+          switchToSessions: true,
+        });
+      }
+    } catch (err) {
+      pushToast({
+        title: L("Failed to re-run workflow", "重新运行工作流失败"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      rerunningRecovery.set(false);
+    }
+  };
 
   const resolvedApprovals = () =>
     props.detail.approvals.filter((a) => a.status !== "pending");
@@ -701,6 +805,92 @@ export function RunExecutionView(props: RunExecutionViewProps) {
           <Each of={resolvedApprovals()} key={(a) => a.approval_id}>
             {(apr) => <ResolvedApprovalSummary approval={apr()} />}
           </Each>
+        </View>
+      </If>
+
+      {/* Structured recovery failure explanations (replay_diverged & interrupted_side_effect_unknown) */}
+      <If when={recoveryFailure()?.kind === "replay_diverged"}>
+        <View
+          testID="run-replay-diverged-callout"
+          style={{
+            borderRadius: corner.field,
+            borderCurve: "continuous",
+            borderWidth: 1,
+            borderColor: alpha(colors.danger, 0.35),
+            backgroundColor: tints.danger,
+            padding: 14,
+            gap: 10,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+            <View style={{ paddingTop: 2 }}>
+              <Icon name="alert" size={16} tint={colors.danger} />
+            </View>
+            <Text style={{ flex: 1, fontSize: 13.5, lineHeight: 20, color: colors.text }}>
+              {L(
+                `The workflow changed while paused and can't continue from where it stopped (at ${(recoveryFailure() as Extract<RunRecoveryFailureInfo, { kind: "replay_diverged" }>).stepId}).`,
+                `暂停期间工作流被修改，无法从中断处继续（位置：${(recoveryFailure() as Extract<RunRecoveryFailureInfo, { kind: "replay_diverged" }>).stepId}）。`,
+              )}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+            <Button
+              variant="primary"
+              size="sm"
+              icon="refresh"
+              label={L("Re-run with same input", "用相同输入重新运行")}
+              loading={rerunningRecovery()}
+              testID="run-replay-diverged-rerun-btn"
+              onPress={() => void triggerRerun()}
+            />
+          </View>
+        </View>
+      </If>
+
+      <If when={recoveryFailure()?.kind === "interrupted_side_effect_unknown"}>
+        <View
+          testID="run-side-effect-unknown-callout"
+          style={{
+            borderRadius: corner.field,
+            borderCurve: "continuous",
+            borderWidth: 1,
+            borderColor: alpha(colors.danger, 0.35),
+            backgroundColor: tints.danger,
+            padding: 14,
+            gap: 10,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+            <View style={{ paddingTop: 2 }}>
+              <Icon name="shield" size={16} tint={colors.danger} />
+            </View>
+            <Text style={{ flex: 1, fontSize: 13.5, lineHeight: 20, color: colors.text }}>
+              {L(
+                `${(recoveryFailure() as Extract<RunRecoveryFailureInfo, { kind: "interrupted_side_effect_unknown" }>).toolName} was running when the engine stopped; it may or may not have taken effect. Check the target system first.`,
+                `引擎中断时 ${(recoveryFailure() as Extract<RunRecoveryFailureInfo, { kind: "interrupted_side_effect_unknown" }>).toolName} 正在执行，无法确定是否已经生效。请先到目标系统核实。`,
+              )}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+            <Button
+              variant="primary"
+              size="sm"
+              icon="refresh"
+              label={L("Re-run with same input…", "用相同输入重新运行…")}
+              loading={rerunningRecovery()}
+              testID="run-side-effect-rerun-btn"
+              onPress={() =>
+                void triggerRerun(
+                  (
+                    recoveryFailure() as Extract<
+                      RunRecoveryFailureInfo,
+                      { kind: "interrupted_side_effect_unknown" }
+                    >
+                  ).toolName,
+                )
+              }
+            />
+          </View>
         </View>
       </If>
 

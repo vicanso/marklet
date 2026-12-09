@@ -1,7 +1,7 @@
 # ADR-0017: Wall-Clock Schedule Catch-Up
 
 ## Status
-Accepted (2026-12-09) — not yet implemented. Amends Decision 4 of [ADR-0014](./0014-network-gated-schedules.md).
+Implemented (Phase 11, 2026-12-09). Amends Decision 4 of [ADR-0014](./0014-network-gated-schedules.md).
 
 ## Context
 - The scheduler keeps last-fire state only in memory (`last_interval_fire: HashMap<_, Instant>` and `last_cron_minute` in `crates/marklet-daemon/src/triggers_and_scheduler.rs`).

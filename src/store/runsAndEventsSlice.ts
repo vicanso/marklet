@@ -28,6 +28,8 @@ import {
 import { refreshTools } from "./registrySlice";
 import {
   refreshHealth,
+  refreshOverviewProblems,
+  refreshOverviewSince,
   refreshSchedules,
   refreshServices,
   refreshStats,
@@ -37,14 +39,18 @@ import {
   appendStreamingText,
   clearStreamingText,
   getActiveWorkspaceId,
+  getPendingApprovals,
   getPendingAttentionCount,
+  getPendingHumanInputs,
   getRunsIncludeDebug,
   getRunsOriginFilter,
   getScheduleStatuses,
   getSelectedTraceId,
+  getSessionCatchUpFilter,
   getSessionHideEmpty,
   getSessionSearchQuery,
   getSessionsHasMore,
+  getSessionSinceFilter,
   getSessionsPageLimit,
   getSessionSourceFilter,
   getSessionStatusFilter,
@@ -81,6 +87,8 @@ export interface BackgroundDirtyFlags {
   health: boolean;
   stats: boolean;
   schedules: boolean;
+  overviewProblems: boolean;
+  overviewSince: boolean;
   workflows: boolean;
   tools: boolean;
   knowledgeGaps: boolean;
@@ -110,6 +118,8 @@ const visibleDirty = {
   health: false,
   stats: false,
   schedules: false,
+  overviewProblems: false,
+  overviewSince: false,
   workflowsWs: new Set<string>(),
   knowledgeGapsWs: new Set<string>(),
 };
@@ -118,6 +128,8 @@ const backgroundDirty: BackgroundDirtyFlags = {
   health: false,
   stats: false,
   schedules: false,
+  overviewProblems: false,
+  overviewSince: false,
   workflows: false,
   tools: false,
   knowledgeGaps: false,
@@ -134,6 +146,8 @@ export function consumeBackgroundDirtyFlags(): BackgroundDirtyFlags {
   backgroundDirty.health = false;
   backgroundDirty.stats = false;
   backgroundDirty.schedules = false;
+  backgroundDirty.overviewProblems = false;
+  backgroundDirty.overviewSince = false;
   backgroundDirty.workflows = false;
   backgroundDirty.tools = false;
   backgroundDirty.knowledgeGaps = false;
@@ -277,6 +291,8 @@ export function resetHiddenRunTracking() {
   visibleDirty.health = false;
   visibleDirty.stats = false;
   visibleDirty.schedules = false;
+  visibleDirty.overviewProblems = false;
+  visibleDirty.overviewSince = false;
   visibleDirty.workflowsWs.clear();
   visibleDirty.knowledgeGapsWs.clear();
 }
@@ -286,6 +302,8 @@ function scheduleVisibleEventRefresh(opts: {
   health?: boolean;
   stats?: boolean;
   schedules?: boolean;
+  overviewProblems?: boolean;
+  overviewSince?: boolean;
   workflowsWs?: string;
   knowledgeGapsWs?: string;
 }) {
@@ -293,6 +311,8 @@ function scheduleVisibleEventRefresh(opts: {
   if (opts.health) visibleDirty.health = true;
   if (opts.stats) visibleDirty.stats = true;
   if (opts.schedules) visibleDirty.schedules = true;
+  if (opts.overviewProblems) visibleDirty.overviewProblems = true;
+  if (opts.overviewSince) visibleDirty.overviewSince = true;
   if (opts.workflowsWs) visibleDirty.workflowsWs.add(opts.workflowsWs);
   if (opts.knowledgeGapsWs) visibleDirty.knowledgeGapsWs.add(opts.knowledgeGapsWs);
 
@@ -305,6 +325,8 @@ function scheduleVisibleEventRefresh(opts: {
       if (visibleDirty.health) backgroundDirty.health = true;
       if (visibleDirty.stats) backgroundDirty.stats = true;
       if (visibleDirty.schedules) backgroundDirty.schedules = true;
+      if (visibleDirty.overviewProblems) backgroundDirty.overviewProblems = true;
+      if (visibleDirty.overviewSince) backgroundDirty.overviewSince = true;
       if (visibleDirty.workflowsWs.has(getActiveWorkspaceId())) backgroundDirty.workflows = true;
       if (visibleDirty.knowledgeGapsWs.has(getActiveWorkspaceId())) {
         backgroundDirty.knowledgeGaps = true;
@@ -313,6 +335,8 @@ function scheduleVisibleEventRefresh(opts: {
       visibleDirty.health = false;
       visibleDirty.stats = false;
       visibleDirty.schedules = false;
+      visibleDirty.overviewProblems = false;
+      visibleDirty.overviewSince = false;
       visibleDirty.workflowsWs.clear();
       visibleDirty.knowledgeGapsWs.clear();
       return;
@@ -322,12 +346,16 @@ function scheduleVisibleEventRefresh(opts: {
     const doHealth = visibleDirty.health;
     const doStats = visibleDirty.stats;
     const doSchedules = visibleDirty.schedules;
+    const doProblems = visibleDirty.overviewProblems;
+    const doSince = visibleDirty.overviewSince;
     const wfWsList = [...visibleDirty.workflowsWs];
     const kgWsList = [...visibleDirty.knowledgeGapsWs];
     visibleDirty.sessions = false;
     visibleDirty.health = false;
     visibleDirty.stats = false;
     visibleDirty.schedules = false;
+    visibleDirty.overviewProblems = false;
+    visibleDirty.overviewSince = false;
     visibleDirty.workflowsWs.clear();
     visibleDirty.knowledgeGapsWs.clear();
 
@@ -336,6 +364,10 @@ function scheduleVisibleEventRefresh(opts: {
     if (doHealth) void refreshHealth();
     if (doStats) void refreshStats();
     if (doSchedules) void refreshSchedules();
+    if (doProblems) void refreshOverviewProblems();
+    if (doSince && untracked(storeSignals.section) === "overview") {
+      void refreshOverviewSince();
+    }
     for (const wsId of wfWsList) {
       if (wsId === activeWs) void refreshWorkflows(wsId);
     }
@@ -356,6 +388,7 @@ function scheduleWorkspaceChangedRefresh(workspaceId: string) {
       backgroundDirty.tools = true;
       backgroundDirty.schedules = true;
       backgroundDirty.stats = true;
+      backgroundDirty.overviewProblems = true;
       backgroundDirty.knowledgeGaps = true;
       return;
     }
@@ -401,6 +434,7 @@ function scheduleWorkspaceChangedRefresh(workspaceId: string) {
       });
     }
     void refreshStats();
+    void refreshOverviewProblems();
   }, 300);
   workspaceChangedTimers.set(workspaceId, timer);
 }
@@ -526,6 +560,8 @@ export async function setSessionFilters(opts: {
   origin?: string;
   includeDebug?: boolean;
   hideEmpty?: boolean;
+  since?: string | null;
+  catchUp?: boolean;
   q?: string;
 }) {
   batch(() => {
@@ -538,6 +574,11 @@ export async function setSessionFilters(opts: {
     if (opts.origin !== undefined) storeSignals.runsOriginFilter.set(opts.origin.trim() || "all");
     if (opts.includeDebug !== undefined) storeSignals.runsIncludeDebug.set(opts.includeDebug);
     if (opts.hideEmpty !== undefined) storeSignals.sessionHideEmpty.set(opts.hideEmpty);
+    if (opts.since !== undefined) {
+      const cleaned = opts.since?.trim() || null;
+      storeSignals.sessionSinceFilter.set(cleaned);
+    }
+    if (opts.catchUp !== undefined) storeSignals.sessionCatchUpFilter.set(opts.catchUp);
     if (opts.q !== undefined) storeSignals.sessionSearchQuery.set(opts.q);
     storeSignals.sessionsPageLimit.set(100);
     storeSignals.sessionsLoading.set(true);
@@ -583,6 +624,8 @@ export async function refreshSessions(opts?: { silent?: boolean }) {
       .map((item) => item.trim().toLowerCase())
       .includes("debug");
   const hideEmpty = getSessionHideEmpty();
+  const sinceIso = getSessionSinceFilter()?.trim() || "";
+  const catchUp = getSessionCatchUpFilter();
   const q = getSessionSearchQuery().trim();
   const limit = getSessionsPageLimit();
   if (ws && ws !== "all") params.push(`workspace_id=${encodeURIComponent(ws)}`);
@@ -596,6 +639,8 @@ export async function refreshSessions(opts?: { silent?: boolean }) {
   params.push(`include_debug=${includeDebug ? "true" : "false"}`);
   params.push("top_level=true");
   if (hideEmpty) params.push("hide_empty=true");
+  if (sinceIso) params.push(`since=${encodeURIComponent(sinceIso)}`);
+  if (catchUp) params.push("catch_up=true");
   if (q) params.push(`q=${encodeURIComponent(q)}`);
   params.push(`limit=${limit}`);
   const qs = params.length > 0 ? `?${params.join("&")}` : "";
@@ -625,6 +670,8 @@ export async function refreshSessions(opts?: { silent?: boolean }) {
       st === "all" &&
       src === "all" &&
       (!origin || origin === "all") &&
+      !sinceIso &&
+      !catchUp &&
       !q;
     if (unfilteredSessions) {
       const activeIds = new Set<string>();
@@ -782,7 +829,12 @@ export async function decideApproval(
   approved: boolean,
   reason?: string,
   editedArgs?: Record<string, unknown>,
+  toolNameHint?: string,
 ): Promise<void> {
+  const matchedTool =
+    toolNameHint?.trim() ||
+    untracked(getPendingApprovals).find((a) => a.approval_id === approvalId)?.tool_name ||
+    "";
   await apiJson("POST", `/api/v1/approvals/${encodeURIComponent(approvalId)}/decide`, {
     approved,
     reason: reason || undefined,
@@ -799,8 +851,12 @@ export async function decideApproval(
   dismissToast(`apr_${approvalId}`);
   pushToast({
     title: approved
-      ? L("Tool execution approved", "已批准执行工具")
-      : L("Tool execution rejected", "已拒绝执行工具"),
+      ? matchedTool
+        ? L(`Approved ${matchedTool}`, `已批准 ${matchedTool}`)
+        : L("Tool execution approved", "已批准执行工具")
+      : matchedTool
+        ? L(`Rejected ${matchedTool}`, `已拒绝 ${matchedTool}`)
+        : L("Tool execution rejected", "已拒绝执行工具"),
     tone: approved ? "success" : "warning",
     timeoutMs: 2500,
   });
@@ -822,7 +878,12 @@ export async function refreshHumanInputs() {
 export async function submitHumanInput(
   requestId: string,
   values: Record<string, unknown>,
+  stepLabelHint?: string,
 ): Promise<void> {
+  const matchedStep =
+    stepLabelHint?.trim() ||
+    untracked(getPendingHumanInputs).find((h) => h.request_id === requestId)?.step_id ||
+    "";
   await apiJson("POST", `/api/v1/human-inputs/${encodeURIComponent(requestId)}/submit`, {
     values,
   });
@@ -838,7 +899,9 @@ export async function submitHumanInput(
     await refreshWorkflowLiveDetail(liveTid);
   }
   pushToast({
-    title: L("Human input submitted", "已提交人工输入"),
+    title: matchedStep
+      ? L(`Submitted ${matchedStep}`, `已提交 ${matchedStep}`)
+      : L("Human input submitted", "已提交人工输入"),
     tone: "success",
     timeoutMs: 2500,
   });
@@ -1076,6 +1139,7 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       closeTraceNotification(apr.trace_id);
       backgroundDirty.sessions = true;
       backgroundDirty.stats = true;
+      backgroundDirty.overviewSince = true;
       backgroundDirty.watchedTrace = true;
       if (daemonReady) {
         void refreshApprovals();
@@ -1119,6 +1183,7 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       backgroundDirty.sessions = true;
       backgroundDirty.health = true;
       backgroundDirty.stats = true;
+      backgroundDirty.overviewSince = true;
       if (isWatchingTrace(evt.data.trace_id)) {
         backgroundDirty.watchedTrace = true;
       }
@@ -1132,6 +1197,11 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       backgroundDirty.sessions = true;
       backgroundDirty.health = true;
       backgroundDirty.stats = true;
+      backgroundDirty.overviewProblems = true;
+      backgroundDirty.overviewSince = true;
+      if (daemonReady) {
+        void refreshOverviewProblems();
+      }
       if (
         r.source === "schedule" ||
         untracked(getScheduleStatuses).some((s) => s.workflow_name === r.workflow_name) ||
@@ -1163,6 +1233,10 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       const { workspace_id, workflow_name, state } = evt.data;
       applyAutorunStatePatch(workspace_id, workflow_name, state);
       backgroundDirty.schedules = true;
+      backgroundDirty.overviewProblems = true;
+      if (daemonReady) {
+        void refreshOverviewProblems();
+      }
       if (workspace_id === untracked(getActiveWorkspaceId)) {
         backgroundDirty.workflows = true;
       }
@@ -1296,7 +1370,7 @@ export function handleIncomingEvent(evt: RunEvent) {
       closeTraceNotification(apr.trace_id);
       if (daemonReady) {
         void refreshApprovals();
-        scheduleVisibleEventRefresh({ stats: true });
+        scheduleVisibleEventRefresh({ stats: true, overviewSince: true });
       }
       refreshIfWatchingTrace(apr.trace_id, { immediate: true, skipFeedback: true });
       void notifyApprovalExpired(apr);
@@ -1336,7 +1410,12 @@ export function handleIncomingEvent(evt: RunEvent) {
     }
     case "run_recovered": {
       if (daemonReady) {
-        scheduleVisibleEventRefresh({ sessions: true, health: true, stats: true });
+        scheduleVisibleEventRefresh({
+          sessions: true,
+          health: true,
+          stats: true,
+          overviewSince: true,
+        });
       }
       refreshIfWatchingTrace(evt.data.trace_id, { immediate: true, skipFeedback: true });
       break;
@@ -1365,6 +1444,8 @@ export function handleIncomingEvent(evt: RunEvent) {
           health: true,
           stats: true,
           schedules: needSchedules,
+          overviewProblems: true,
+          overviewSince: true,
           workflowsWs: needWorkflows ? r.workspace_id : undefined,
           knowledgeGapsWs: needKnowledgeGaps ? r.workspace_id : undefined,
         });
@@ -1386,6 +1467,7 @@ export function handleIncomingEvent(evt: RunEvent) {
       if (daemonReady) {
         scheduleVisibleEventRefresh({
           schedules: true,
+          overviewProblems: true,
           workflowsWs: workspace_id === getActiveWorkspaceId() ? workspace_id : undefined,
         });
       }
