@@ -5,9 +5,12 @@ import { isIntervalExpression, type ScheduleRuleModel } from "../../lib/workflow
 import {
   alpha,
   Badge,
+  Button,
   cardEdge,
+  Collapsible,
   colors,
   corner,
+  DisclosureButton,
   Field,
   fill,
   Icon,
@@ -16,9 +19,15 @@ import {
   mono,
   Segmented,
   Textarea,
+  TimeField,
   ToggleChip,
   ToggleChipGroup,
 } from "../../ui";
+
+function parseTimeWindow(raw: string): { start: string; end: string } | null {
+  const m = raw.trim().match(/^(\d{2}:\d{2})\s*-\s*(\d{2}:\d{2})$/);
+  return m ? { start: m[1], end: m[2] } : null;
+}
 
 const RULE_INTERVAL_PRESETS = ["every 5s", "every 10s", "every 1m", "every 5m", "every 30m"] as const;
 
@@ -87,6 +96,10 @@ export function ScheduleMultiRuleList(props: {
           const hasRuleInput = () =>
             Boolean(rule().input && Object.keys(rule().input!).length > 0);
           const overrideOpen = () => Boolean(props.ruleInputOpen[idx()]);
+          const windowMode = (): "range" | "empty" | "legacy" =>
+            parseTimeWindow(rule().window) ? "range" : rule().window.trim() === "" ? "empty" : "legacy";
+          const windowStart = () => parseTimeWindow(rule().window)?.start ?? "08:00";
+          const windowEnd = () => parseTimeWindow(rule().window)?.end ?? "18:00";
 
           return (
             <View
@@ -202,14 +215,67 @@ export function ScheduleMultiRuleList(props: {
                           )}
                         </Each>
                       </ToggleChipGroup>
-                      <Input
-                        testID={`sched-rule-window-${idx()}`}
-                        value={rule().window}
-                        placeholder={L("08:00-18:00 (blank = fallback)", "08:00-18:00（留空=兜底）")}
-                        onChange={(val) =>
-                          props.onUpdateRuleAt(idx(), (r) => ({ ...r, window: val }))
-                        }
-                      />
+                      <If when={windowMode() === "range"}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <TimeField
+                            size="sm"
+                            testID={`sched-rule-window-start-${idx()}`}
+                            accessibilityLabel={L("Window start time", "开始时间")}
+                            value={windowStart()}
+                            onChange={(start) =>
+                              props.onUpdateRuleAt(idx(), (r) => ({
+                                ...r,
+                                window: `${start}-${parseTimeWindow(r.window)?.end ?? windowEnd()}`,
+                              }))
+                            }
+                          />
+                          <Text style={{ fontSize: 12, color: colors.faint }}>–</Text>
+                          <TimeField
+                            size="sm"
+                            testID={`sched-rule-window-end-${idx()}`}
+                            accessibilityLabel={L("Window end time", "结束时间")}
+                            value={windowEnd()}
+                            onChange={(end) =>
+                              props.onUpdateRuleAt(idx(), (r) => ({
+                                ...r,
+                                window: `${parseTimeWindow(r.window)?.start ?? windowStart()}-${end}`,
+                              }))
+                            }
+                          />
+                          <IconButton
+                            size="sm"
+                            icon="close"
+                            testID={`sched-rule-window-clear-${idx()}`}
+                            label={L("Clear time window", "清除时间段")}
+                            onPress={() =>
+                              props.onUpdateRuleAt(idx(), (r) => ({ ...r, window: "" }))
+                            }
+                          />
+                        </View>
+                      </If>
+                      <If when={windowMode() === "empty"}>
+                        <View style={{ flexDirection: "row" }}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            testID={`sched-rule-window-enable-${idx()}`}
+                            label={L("Custom time range…", "自定义起止时间…")}
+                            onPress={() =>
+                              props.onUpdateRuleAt(idx(), (r) => ({ ...r, window: "08:00-18:00" }))
+                            }
+                          />
+                        </View>
+                      </If>
+                      <If when={windowMode() === "legacy"}>
+                        <Input
+                          testID={`sched-rule-window-${idx()}`}
+                          value={rule().window}
+                          placeholder={L("08:00-18:00 (blank = fallback)", "08:00-18:00（留空=兜底）")}
+                          onChange={(val) =>
+                            props.onUpdateRuleAt(idx(), (r) => ({ ...r, window: val }))
+                          }
+                        />
+                      </If>
                     </View>
                   </Field>
                 </View>
@@ -280,9 +346,10 @@ export function ScheduleMultiRuleList(props: {
               {/* Optional Per-Rule Input Override JSON (Workflows only) */}
               <If when={Boolean(props.showInputOverride)}>
                 <View style={{ gap: 6 }}>
-                  <View
-                    role="button"
+                  <DisclosureButton
+                    expanded={overrideOpen()}
                     testID={`sched-rule-input-toggle-${idx()}`}
+                    accessibilityLabel={L("Rule input override JSON", "规则入参覆盖 JSON")}
                     onPress={() => props.onRuleInputToggle(idx())}
                     hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
                     style={{
@@ -294,61 +361,66 @@ export function ScheduleMultiRuleList(props: {
                       borderRadius: corner.icon,
                     }}
                   >
-                    <Icon
-                      name={overrideOpen() ? "chevron-down" : "chevron"}
-                      size={12}
-                      tint={colors.faint}
-                    />
-                    <Text style={{ fontSize: 12, color: colors.muted }}>
-                      {L("Rule input override JSON (optional)", "规则入参覆盖（可选）")}
-                    </Text>
-                    <If when={hasRuleInput()}>
-                      <Badge size="sm" variant="info" label="JSON" />
-                    </If>
-                  </View>
-                  <If when={overrideOpen()}>
-                    <Field
-                      label={L("Override fields merged on top of base input", "浅合并覆盖默认定时入参")}
-                      error={props.ruleInputErrors[idx()] ?? undefined}
-                    >
-                      <Textarea
-                        testID={`sched-rule-input-${idx()}`}
-                        monospace
-                        minHeight={54}
-                        value={props.ruleInputDrafts[idx()] ?? ""}
-                        placeholder='{"max_age_minutes": 10}'
-                        onChange={(val) => {
-                          props.onRuleInputDraftChange(idx(), val);
-                          const trimmed = val.trim();
-                          if (!trimmed) {
-                            props.onRuleInputErrorChange(idx(), null);
-                            props.onUpdateRuleAt(idx(), (r) => ({ ...r, input: undefined }));
-                            return;
-                          }
-                          try {
-                            const parsed = JSON.parse(trimmed);
-                            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-                              props.onRuleInputErrorChange(
-                                idx(),
-                                L("Must be a JSON object", "必须是 JSON 对象"),
-                              );
+                    <>
+                      <Icon
+                        name={overrideOpen() ? "chevron-down" : "chevron"}
+                        size={12}
+                        tint={colors.faint}
+                      />
+                      <Text style={{ fontSize: 12, color: colors.muted }}>
+                        {L("Rule input override JSON (optional)", "规则入参覆盖（可选）")}
+                      </Text>
+                      <If when={hasRuleInput()}>
+                        <Badge size="sm" variant="info" label="JSON" />
+                      </If>
+                    </>
+                  </DisclosureButton>
+                  <Collapsible
+                    open={overrideOpen()}
+                    content={
+                      <Field
+                        label={L("Override fields merged on top of base input", "浅合并覆盖默认定时入参")}
+                        error={props.ruleInputErrors[idx()] ?? undefined}
+                      >
+                        <Textarea
+                          testID={`sched-rule-input-${idx()}`}
+                          monospace
+                          minHeight={54}
+                          value={props.ruleInputDrafts[idx()] ?? ""}
+                          placeholder='{"max_age_minutes": 10}'
+                          onChange={(val) => {
+                            props.onRuleInputDraftChange(idx(), val);
+                            const trimmed = val.trim();
+                            if (!trimmed) {
+                              props.onRuleInputErrorChange(idx(), null);
+                              props.onUpdateRuleAt(idx(), (r) => ({ ...r, input: undefined }));
                               return;
                             }
-                            props.onRuleInputErrorChange(idx(), null);
-                            props.onUpdateRuleAt(idx(), (r) => ({
-                              ...r,
-                              input: parsed as Record<string, unknown>,
-                            }));
-                          } catch (err) {
-                            props.onRuleInputErrorChange(
-                              idx(),
-                              err instanceof Error ? err.message : L("Invalid JSON", "JSON 格式无效"),
-                            );
-                          }
-                        }}
-                      />
-                    </Field>
-                  </If>
+                            try {
+                              const parsed = JSON.parse(trimmed);
+                              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                                props.onRuleInputErrorChange(
+                                  idx(),
+                                  L("Must be a JSON object", "必须是 JSON 对象"),
+                                );
+                                return;
+                              }
+                              props.onRuleInputErrorChange(idx(), null);
+                              props.onUpdateRuleAt(idx(), (r) => ({
+                                ...r,
+                                input: parsed as Record<string, unknown>,
+                              }));
+                            } catch (err) {
+                              props.onRuleInputErrorChange(
+                                idx(),
+                                err instanceof Error ? err.message : L("Invalid JSON", "JSON 格式无效"),
+                              );
+                            }
+                          }}
+                        />
+                      </Field>
+                    }
+                  />
                 </View>
               </If>
             </View>

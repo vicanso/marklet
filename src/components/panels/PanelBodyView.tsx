@@ -7,11 +7,14 @@ import {
   Badge,
   Button,
   CodeEditor,
+  Collapsible,
   colors,
   corner,
+  DisclosureButton,
   Icon,
   mono,
   Separator,
+  Sheet,
   Spinner,
   tints,
 } from "../../ui";
@@ -54,30 +57,27 @@ export function PanelBodyView(props: PanelBodyViewProps) {
         }
       }}
     >
-      {/* Collapsible built-in source editor drawer */}
-      <If when={props.sourceOpen}>
-        <View
-          testID={tid("source-drawer")}
-          style={{
-            borderBottomWidth: 1,
-            borderBottomColor: colors.line,
-            backgroundColor: colors.background,
-            padding: 10,
-            gap: 8,
-          }}
-        >
+      {/* Edge-docked native sheet source editor */}
+      <Sheet
+        open={props.sourceOpen}
+        onOpenChange={(open) => {
+          if (!open) props.onCloseSource();
+        }}
+        side="right"
+        width={540}
+        testID={tid("source-drawer")}
+        title={`panels/${props.panelName}.tsx`}
+        accessibilityLabel={L("Panel source editor", "面板源码编辑器")}
+        footer={
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <Text style={{ fontSize: 12, fontFamily: mono, color: colors.muted }}>
-              {`panels/${props.panelName}.tsx`}
-            </Text>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <Button
-                testID={tid("delete-btn")}
-                size="sm"
-                variant="danger"
-                label={L("Delete", "删除")}
-                onPress={props.onDelete}
-              />
+            <Button
+              testID={tid("delete-btn")}
+              size="sm"
+              variant="danger"
+              label={L("Delete", "删除")}
+              onPress={props.onDelete}
+            />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <Button
                 testID={tid("close-source-btn")}
                 size="sm"
@@ -95,44 +95,47 @@ export function PanelBodyView(props: PanelBodyViewProps) {
               />
             </View>
           </View>
-          <View
-            style={{
-              borderWidth: 1,
-              borderColor: colors.border,
-              borderRadius: corner.field,
-              overflow: "hidden",
-            }}
-          >
-            <CodeEditor
-              testID={tid("source-editor")}
-              value={props.sourceDraft}
-              language="typescript"
-              minHeight={180}
-              maxRows={14}
-              typeDefinitions={getMarkletEnvDts()}
-              onChange={props.onDraftChange}
-            />
-          </View>
-          <If when={props.sourceDiagnostics.length > 0}>
-            <View style={{ gap: 4 }}>
-              <Each of={props.sourceDiagnostics} key={(d, i) => `${d.code}:${i}`}>
-                {(d) => (
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    <Badge
-                      size="sm"
-                      variant={d().severity === "error" ? "danger" : "warn"}
-                      label={d().code}
-                    />
-                    <Text style={{ flex: 1, fontSize: 11.5, color: colors.muted }}>
-                      {d().message}
-                    </Text>
-                  </View>
-                )}
-              </Each>
-            </View>
-          </If>
+        }
+      >
+        <View
+          style={{
+            flex: 1,
+            minHeight: 0,
+            borderWidth: 1,
+            borderColor: colors.border,
+            borderRadius: corner.field,
+            overflow: "hidden",
+          }}
+        >
+          <CodeEditor
+            flex
+            testID={tid("source-editor")}
+            value={props.sourceDraft}
+            language="typescript"
+            minHeight={260}
+            typeDefinitions={getMarkletEnvDts()}
+            onChange={props.onDraftChange}
+          />
         </View>
-      </If>
+        <If when={props.sourceDiagnostics.length > 0}>
+          <View style={{ gap: 4 }}>
+            <Each of={props.sourceDiagnostics} key={(d, i) => `${d.code}:${i}`}>
+              {(d) => (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Badge
+                    size="sm"
+                    variant={d().severity === "error" ? "danger" : "warn"}
+                    label={d().code}
+                  />
+                  <Text style={{ flex: 1, fontSize: 11.5, color: colors.muted }}>
+                    {d().message}
+                  </Text>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
+      </Sheet>
 
       {/* Runtime or validation error card */}
       <If
@@ -219,37 +222,51 @@ export function PanelBodyView(props: PanelBodyViewProps) {
             gap: 6,
           }}
         >
-          <View
-            role="button"
+          <DisclosureButton
+            expanded={logsOpen()}
+            testID={tid("console-toggle")}
+            accessibilityLabel={L("Toggle panel console", "展开或收起面板日志")}
             onPress={() => logsOpen.update((v) => !v)}
-            style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              borderRadius: corner.icon,
+            }}
           >
-            <Text style={{ fontSize: 11.5, fontWeight: "500", color: colors.muted }}>
-              {L(
-                `Panel Console (${props.snapshot?.logs.length ?? 0})`,
-                `面板日志 (${props.snapshot?.logs.length ?? 0})`,
-              )}
-            </Text>
-            <Icon
-              name={logsOpen() ? "chevron-down" : "chevron"}
-              size={12}
-              tint={colors.faint}
-            />
-          </View>
-          <If when={logsOpen()}>
-            <Separator />
-            <Scroll style={{ maxHeight: 110 }} contentStyle={{ gap: 2 }}>
-              <Each of={props.snapshot?.logs ?? []} key={(l, i) => `${i}:${l}`}>
-                {(line) => (
-                  <View selectable>
-                    <Text style={{ fontSize: 11, fontFamily: mono, color: colors.muted }}>
-                      {line()}
-                    </Text>
-                  </View>
+            <>
+              <Text style={{ fontSize: 11.5, fontWeight: "500", color: colors.muted }}>
+                {L(
+                  `Panel Console (${props.snapshot?.logs.length ?? 0})`,
+                  `面板日志 (${props.snapshot?.logs.length ?? 0})`,
                 )}
-              </Each>
-            </Scroll>
-          </If>
+              </Text>
+              <Icon
+                name={logsOpen() ? "chevron-down" : "chevron"}
+                size={12}
+                tint={colors.faint}
+              />
+            </>
+          </DisclosureButton>
+          <Collapsible
+            open={logsOpen()}
+            content={
+              <View style={{ gap: 6 }}>
+                <Separator />
+                <Scroll style={{ maxHeight: 110 }} contentStyle={{ gap: 2 }}>
+                  <Each of={props.snapshot?.logs ?? []} key={(l, i) => `${i}:${l}`}>
+                    {(line) => (
+                      <View selectable>
+                        <Text style={{ fontSize: 11, fontFamily: mono, color: colors.muted }}>
+                          {line()}
+                        </Text>
+                      </View>
+                    )}
+                  </Each>
+                </Scroll>
+              </View>
+            }
+          />
         </View>
       </If>
     </View>

@@ -1,4 +1,4 @@
-import { Text, token, View, type ViewStyle } from "nsh";
+import { type JSX, Text, token, View, type ViewStyle } from "nsh";
 import {
   DiffView,
   Editor as BaseEditor,
@@ -93,14 +93,41 @@ export function CodeEditor(props: {
 }
 
 /** Readable prose view for workflow Markdown & streaming replies. */
-export function MarkdownView(props: { markdown: string; streaming?: boolean }) {
+export function MarkdownView(props: {
+  markdown: string;
+  streaming?: boolean;
+  preserveLineBreaks?: boolean;
+  streamingCaret?: JSX.Element;
+}) {
+  const options = () => {
+    if (!props.streaming && !props.preserveLineBreaks) return undefined;
+    return {
+      ...(props.streaming ? { streaming: true } : {}),
+      ...(props.preserveLineBreaks ? { preserveLineBreaks: true } : {}),
+    };
+  };
+  const caret = () =>
+    props.streamingCaret ??
+    (props.streaming ? (
+      <View
+        style={{
+          width: 2,
+          height: 14,
+          borderRadius: 1,
+          backgroundColor: colors.accent,
+          marginLeft: 2,
+        }}
+      />
+    ) : undefined);
+
   return (
     <BaseTextView
       markdown={props.markdown}
       selectable
       links="open"
       codeBlockActions={[{ id: "copy" }]}
-      options={props.streaming ? { streaming: true } : undefined}
+      options={options()}
+      streamingCaret={caret()}
       styles={{
         root: { color: colors.text, fontSize: 14.5, lineHeight: 24 },
         paragraph: { color: colors.text, fontSize: 14.5, lineHeight: 24 },

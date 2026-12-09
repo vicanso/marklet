@@ -6,8 +6,10 @@ import {
   Button,
   cardEdge,
   CodeBlock,
+  Collapsible,
   colors,
   corner,
+  DisclosureButton,
   Field,
   Icon,
   Input,
@@ -59,27 +61,37 @@ export function ToolTestFormSection(props: {
           onChange={(nextMode) => props.onSwitchTestInputMode(nextMode, props.parameters)}
         />
 
-        <View
-          role="button"
+        <DisclosureButton
+          expanded={props.showRawSchema}
           testID="toggle-tool-schema-btn"
+          accessibilityLabel={props.showRawSchema ? L("Hide Schema", "收起 Schema") : L("JSON Schema", "查看 Schema")}
           onPress={props.onToggleRawSchema}
           hoverStyle={{ opacity: 0.8 }}
-          style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 2 }}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+            paddingVertical: 2,
+            borderRadius: corner.icon,
+          }}
         >
-          <Icon
-            name={props.showRawSchema ? "chevron-down" : "chevron"}
-            size={12}
-            tint={colors.faint}
-          />
-          <Text style={{ fontSize: 12, color: colors.muted }}>
-            {props.showRawSchema ? L("Hide Schema", "收起 Schema") : L("JSON Schema", "查看 Schema")}
-          </Text>
-        </View>
+          <>
+            <Icon
+              name={props.showRawSchema ? "chevron-down" : "chevron"}
+              size={12}
+              tint={colors.faint}
+            />
+            <Text style={{ fontSize: 12, color: colors.muted }}>
+              {props.showRawSchema ? L("Hide Schema", "收起 Schema") : L("JSON Schema", "查看 Schema")}
+            </Text>
+          </>
+        </DisclosureButton>
       </View>
 
-      <If when={props.showRawSchema}>
-        <CodeBlock text={JSON.stringify(props.parameters ?? {}, null, 2)} />
-      </If>
+      <Collapsible
+        open={props.showRawSchema}
+        content={<CodeBlock text={JSON.stringify(props.parameters ?? {}, null, 2)} />}
+      />
 
       <If
         when={props.testInputMode === "form"}

@@ -8291,5 +8291,64 @@ test(
   60_000,
 );
 
+test(
+  "opens Sheet-backed panel source drawer and edits TimeField multi-rule schedule window",
+  async () => {
+    let appRef: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      const app = await open("./App.tsx", {
+        platform: "macos",
+        width: 1320,
+        height: 840,
+      });
+      appRef = app;
+
+      // 1. Open panel column & scaffold starter panel if needed, then verify Sheet source drawer
+      await app.waitFor("id:toggle-workspace-panels-btn", { timeout: 15_000 });
+      if (!app.shows("id:panel-edit-source-btn") && !app.shows("id:panel-create-starter-btn")) {
+        await app.press("id:toggle-workspace-panels-btn");
+      }
+      await app.waitUntil(
+        () => app.shows("id:panel-edit-source-btn") || app.shows("id:panel-create-starter-btn"),
+        { timeout: 10_000 },
+      );
+      if (app.shows("id:panel-create-starter-btn")) {
+        await app.press("id:panel-create-starter-btn");
+        await app.waitFor("id:panel-edit-source-btn", { timeout: 12_000 });
+      }
+
+      await app.press("id:panel-edit-source-btn");
+      await app.waitFor("id:panel-source-drawer", { timeout: 10_000 });
+      await app.waitFor("id:panel-source-editor", { timeout: 10_000 });
+      await app.press("id:panel-close-source-btn");
+      await app.waitFor("id:panel-source-editor", { state: "gone", timeout: 10_000 });
+      await app.press("id:panel-collapse-btn");
+
+      // 2. Open workflow schedule and verify TimeField multi-rule window controls
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+      await app.press("id:workflow-item-after_sale_qa");
+      await app.waitFor("id:wf-node-start", { timeout: 10_000 });
+      await app.press("id:wf-node-start");
+      await app.waitFor("id:wf-schedule-toggle", { timeout: 10_000 });
+      await app.press("id:wf-schedule-toggle");
+      await app.waitFor("id:schedule-mode-multi", { timeout: 10_000 });
+      await app.press("id:schedule-mode-multi");
+
+      await app.waitFor("id:sched-rule-window-start-0", { timeout: 10_000 });
+      await app.waitFor("id:sched-rule-window-end-0", { timeout: 10_000 });
+      await app.press("id:sched-rule-window-clear-0");
+      await app.waitFor("id:sched-rule-window-enable-0", { timeout: 10_000 });
+      await app.press("id:sched-rule-window-enable-0");
+      await app.waitFor("id:sched-rule-window-start-0", { timeout: 10_000 });
+
+      await app.press("id:wf-schedule-clear-btn");
+    } finally {
+      appRef?.dispose();
+    }
+  },
+  60_000,
+);
+
 
 

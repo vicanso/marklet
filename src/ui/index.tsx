@@ -3,11 +3,11 @@ import { effect, Text, View } from "nsh";
 import { reduceMotion } from "nsh";
 import { type AnimatedValue, createAnimatedValue } from "nsh";
 import { platform } from "nsh";
-import { Progress } from "nsh/base";
-import { alpha, colors, finish, motion, toneColor, type Tone } from "./theme";
+import { Button as BaseButton, Progress } from "nsh/base";
+import { alpha, colors, finish, focusRing, motion, toneColor, type Tone } from "./theme";
 
 export * from "./theme";
-export { Segmented } from "./segmented";
+export { Segmented, TabStrip, TabStripItem } from "./segmented";
 export * from "./popup";
 export * from "./menu";
 export * from "./sidebar";
@@ -26,7 +26,6 @@ export const hint = (touch: string, pointer: string) =>
  */
 export function Press(props: {
   onPress?: () => void;
-  onLongPress?: () => void;
   disabled?: boolean;
   /** How far it shrinks (default 0.97). */
   scale?: number;
@@ -42,11 +41,12 @@ export function Press(props: {
 }) {
   const s = createAnimatedValue(1);
   return (
-    <View
+    <BaseButton
       onPress={props.onPress}
-      onLongPress={props.onLongPress}
-      disabled={props.disabled}
+      disabled={props.disabled ?? props.accessibilityState?.disabled}
+      selected={props.accessibilityState?.selected}
       hoverStyle={props.disabled ? undefined : (props.hoverStyle ?? { opacity: 0.86 })}
+      focusVisibleStyle={focusRing()}
       onPressDown={() => s.spring(props.scale ?? 0.97, motion.press)}
       onPressUp={() => s.spring(1, motion.press)}
       role={props.role ?? "button"}
@@ -56,7 +56,7 @@ export function Press(props: {
       style={[props.style ?? null, { transform: [{ scale: s }], opacity: props.disabled ? 0.4 : 1 }]}
     >
       {props.children}
-    </View>
+    </BaseButton>
   );
 }
 

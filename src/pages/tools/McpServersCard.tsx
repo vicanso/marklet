@@ -2,12 +2,14 @@ import { Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import type { McpServerStatus, UnifiedToolInfo } from "../../store/types";
 import {
+  ActionSurface,
   alpha,
   Badge,
   Button,
   cardEdge,
   colors,
   corner,
+  DisclosureButton,
   duration,
   fill,
   focusRing,
@@ -135,8 +137,8 @@ export function McpServersCard(props: {
               <SettingsItem first={idx() === 0}>
                 <View style={{ gap: 6 }}>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    <View
-                      role="button"
+                    <DisclosureButton
+                      expanded={expanded()}
                       testID={`mcp-row-${srv().name}`}
                       accessibilityLabel={L(
                         `${srv().name}, ${srv().tools.length} tools`,
@@ -144,7 +146,6 @@ export function McpServersCard(props: {
                       )}
                       onPress={() => props.onToggleMcp(srv().name)}
                       hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
-                      focusVisibleStyle={focusRing()}
                       style={{
                         flex: 1,
                         minWidth: 0,
@@ -159,32 +160,34 @@ export function McpServersCard(props: {
                         transitionDuration: duration.quick,
                       }}
                     >
-                      <Icon
-                        name={expanded() ? "chevron-down" : "chevron"}
-                        size={14}
-                        tint={colors.faint}
-                      />
-                      <Indicator status={mcpIndicator(srv().state)} />
-                      <Text style={{ fontSize: 14.5, fontWeight: "500", color: colors.text }}>
-                        {srv().name}
-                      </Text>
-                      <Badge size="sm" label={srv().transport} variant="neutral" />
-                      <If when={(props.mcpUsedBy[srv().name]?.length ?? 0) > 0}>
-                        <Badge
-                          size="sm"
-                          variant="info"
-                          label={L(
-                            `Used in ${props.mcpUsedBy[srv().name]?.length ?? 0}`,
-                            `${props.mcpUsedBy[srv().name]?.length ?? 0} 个工作流使用`,
-                          )}
+                      <>
+                        <Icon
+                          name={expanded() ? "chevron-down" : "chevron"}
+                          size={14}
+                          tint={colors.faint}
                         />
-                      </If>
-                      <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                        {srv().state === "connecting"
-                          ? L("Connecting…", "连接中…")
-                          : L(`${srv().tools.length} tools`, `${srv().tools.length} 个工具`)}
-                      </Text>
-                    </View>
+                        <Indicator status={mcpIndicator(srv().state)} />
+                        <Text style={{ fontSize: 14.5, fontWeight: "500", color: colors.text }}>
+                          {srv().name}
+                        </Text>
+                        <Badge size="sm" label={srv().transport} variant="neutral" />
+                        <If when={(props.mcpUsedBy[srv().name]?.length ?? 0) > 0}>
+                          <Badge
+                            size="sm"
+                            variant="info"
+                            label={L(
+                              `Used in ${props.mcpUsedBy[srv().name]?.length ?? 0}`,
+                              `${props.mcpUsedBy[srv().name]?.length ?? 0} 个工作流使用`,
+                            )}
+                          />
+                        </If>
+                        <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                          {srv().state === "connecting"
+                            ? L("Connecting…", "连接中…")
+                            : L(`${srv().tools.length} tools`, `${srv().tools.length} 个工具`)}
+                        </Text>
+                      </>
+                    </DisclosureButton>
                     <IconButton
                       icon="edit"
                       label={L("Edit MCP server", "编辑 MCP 服务")}
@@ -263,8 +266,7 @@ export function McpServersCard(props: {
                                   : {}),
                               }}
                             >
-                              <View
-                                role="button"
+                              <ActionSurface
                                 testID={`mcp-tool-item-${tool().name}`}
                                 accessibilityLabel={tool().name}
                                 onPress={() => props.onInspectMcpTool(tool().name)}
@@ -282,38 +284,40 @@ export function McpServersCard(props: {
                                   transitionDuration: duration.quick,
                                 }}
                               >
-                                <View
-                                  style={{
-                                    flexDirection: "row",
-                                    alignItems: "center",
-                                    gap: 8,
-                                    flexWrap: "wrap",
-                                  }}
-                                >
-                                  <Text style={{ fontFamily: mono, fontSize: 13.5, fontWeight: "500", color: colors.text }}>
-                                    {shortName()}
-                                  </Text>
-                                  <Text style={{ fontFamily: mono, fontSize: 11.5, color: colors.faint }}>
-                                    {tool().name}
-                                  </Text>
-                                  <If when={paramCount() > 0}>
-                                    <Text style={{ fontSize: 11.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                                      {L(`${paramCount()} params`, `${paramCount()} 个参数`)}
+                                <>
+                                  <View
+                                    style={{
+                                      flexDirection: "row",
+                                      alignItems: "center",
+                                      gap: 8,
+                                      flexWrap: "wrap",
+                                    }}
+                                  >
+                                    <Text style={{ fontFamily: mono, fontSize: 13.5, fontWeight: "500", color: colors.text }}>
+                                      {shortName()}
+                                    </Text>
+                                    <Text style={{ fontFamily: mono, fontSize: 11.5, color: colors.faint }}>
+                                      {tool().name}
+                                    </Text>
+                                    <If when={paramCount() > 0}>
+                                      <Text style={{ fontSize: 11.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                                        {L(`${paramCount()} params`, `${paramCount()} 个参数`)}
+                                      </Text>
+                                    </If>
+                                    <If when={tool().require_approval}>
+                                      <Badge size="sm" variant="warn" label={L("Approval", "需审批")} />
+                                    </If>
+                                    <If when={(props.toolUsedBy[tool().name]?.length ?? 0) > 0}>
+                                      <Badge size="sm" variant="info" label={L("In use", "已使用")} />
+                                    </If>
+                                  </View>
+                                  <If when={Boolean(tool().description)}>
+                                    <Text style={{ fontSize: 12.5, color: colors.muted, numberOfLines: 2 }}>
+                                      {tool().description}
                                     </Text>
                                   </If>
-                                  <If when={tool().require_approval}>
-                                    <Badge size="sm" variant="warn" label={L("Approval", "需审批")} />
-                                  </If>
-                                  <If when={(props.toolUsedBy[tool().name]?.length ?? 0) > 0}>
-                                    <Badge size="sm" variant="info" label={L("In use", "已使用")} />
-                                  </If>
-                                </View>
-                                <If when={Boolean(tool().description)}>
-                                  <Text style={{ fontSize: 12.5, color: colors.muted, numberOfLines: 2 }}>
-                                    {tool().description}
-                                  </Text>
-                                </If>
-                              </View>
+                                </>
+                              </ActionSurface>
                               <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
                                 <Switch
                                   testID={`mcp-panel-approval-${tool().name}`}

@@ -1,11 +1,18 @@
 import { keymap, signal, Text, View, type JSX, type ViewStyle } from "nsh";
-import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
-import { isAvailable as hasWindow, titleBar } from "nsh/desktop";
+import {
+  Button as BaseButton,
+  ResizablePanel,
+  ResizablePanelGroup,
+  TitleBar as BaseTitleBar,
+  Toolbar as BaseToolbar,
+  ToolbarGroup as BaseToolbarGroup,
+  ToolbarSeparator as BaseToolbarSeparator,
+} from "nsh/base";
 import { L } from "../lib/i18n";
 import { IconButton } from "./controls";
 import { Icon, type IconName } from "./icons";
-import { colors, hovered } from "./theme";
-import { corner, size, touch } from "./tokens";
+import { colors, focusRing, hovered } from "./theme";
+import { corner, press, size, touch } from "./tokens";
 
 const pageBarTrailingSlot = signal<{ render: () => JSX.Element | null } | null>(null);
 
@@ -16,6 +23,90 @@ export function setPageBarTrailing(render: (() => JSX.Element | null) | null): v
 
 const handleThumb =
   "h-11 w-[3px] rounded-full bg-muted-foreground opacity-0 scale-y-0 transition duration-150 ease-out group-hover:opacity-40 group-hover:scale-y-[0.45] group-active:opacity-90 group-active:scale-y-100";
+
+/** Native window title bar wrapper (`nsh/base`'s `TitleBar`) handling drag, double-click zoom, and traffic-light insets. */
+export function WindowTitleBar(props: {
+  testID?: string;
+  style?: ViewStyle;
+  children?: JSX.Element;
+}) {
+  return (
+    <BaseTitleBar
+      testID={props.testID}
+      style={{
+        minHeight: size.bar,
+        alignItems: "center",
+        gap: 8,
+        ...props.style,
+      }}
+    >
+      {props.children}
+    </BaseTitleBar>
+  );
+}
+
+/** Semantic accessible toolbar wrapper (`nsh/base`'s `Toolbar`) with arrow-key navigation. */
+export function Toolbar(props: {
+  axis?: "horizontal" | "vertical";
+  disabled?: boolean;
+  accessibilityLabel?: string;
+  testID?: string;
+  style?: ViewStyle;
+  children?: JSX.Element;
+}) {
+  const vertical = () => props.axis === "vertical";
+  return (
+    <BaseToolbar
+      axis={props.axis}
+      disabled={props.disabled}
+      accessibilityLabel={props.accessibilityLabel}
+      testID={props.testID}
+      style={{
+        flexDirection: vertical() ? "column" : "row",
+        alignItems: "center",
+        gap: 4,
+        ...props.style,
+      }}
+    >
+      {props.children}
+    </BaseToolbar>
+  );
+}
+
+/** Related action group inside a `Toolbar` (`nsh/base`'s `ToolbarGroup`). */
+export function ToolbarGroup(props: {
+  disabled?: boolean;
+  accessibilityLabel?: string;
+  style?: ViewStyle;
+  children?: JSX.Element;
+}) {
+  return (
+    <BaseToolbarGroup
+      disabled={props.disabled}
+      accessibilityLabel={props.accessibilityLabel}
+      style={{ flexDirection: "row", alignItems: "center", gap: 4, ...props.style }}
+    >
+      {props.children}
+    </BaseToolbarGroup>
+  );
+}
+
+/** Hairline divider between item runs inside a `Toolbar` (`nsh/base`'s `ToolbarSeparator`). */
+export function ToolbarSeparator(props: { axis?: "horizontal" | "vertical"; style?: ViewStyle }) {
+  const vertical = () => props.axis === "vertical";
+  return (
+    <BaseToolbarSeparator
+      style={{
+        width: vertical() ? 16 : 1,
+        height: vertical() ? 1 : 16,
+        marginHorizontal: vertical() ? 0 : 4,
+        marginVertical: vertical() ? 4 : 0,
+        backgroundColor: colors.line,
+        ...props.style,
+      }}
+    />
+  );
+}
 
 /** Draggable window title / page bar aligned with macOS traffic lights when sidebar is hidden. */
 export function PageBar(props: {
@@ -29,15 +120,12 @@ export function PageBar(props: {
 }) {
   const open = () => props.sidebarOpen !== false;
   return (
-    <View
+    <WindowTitleBar
       testID={props.testID}
       style={{
         height: size.bar,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 8,
-        paddingLeft: (!open() && hasWindow ? titleBar().left : 0) + 24,
-        paddingRight: (hasWindow ? titleBar().right : 0) + 16,
+        paddingLeft: 24,
+        paddingRight: 16,
         borderBottomWidth: 0.5,
         borderBottomColor: colors.line,
         backgroundColor: colors.background,
@@ -52,11 +140,12 @@ export function PageBar(props: {
         />
       </If>
       <If when={props.back}>
-        <View
-          role="button"
+        <BaseButton
           accessibilityLabel={L(`Back to ${props.back!.label}`, `返回${props.back!.label}`)}
           onPress={() => props.back!.onPress()}
           hoverStyle={hovered()}
+          activeStyle={{ transform: [{ scale: press.control }] }}
+          focusVisibleStyle={focusRing()}
           style={{
             height: touch ? 44 : 32,
             flexDirection: "row",
@@ -72,10 +161,9 @@ export function PageBar(props: {
           <Text style={{ fontSize: 14.5, fontWeight: "500", color: colors.accent }}>
             {props.back!.label}
           </Text>
-        </View>
+        </BaseButton>
       </If>
       <View
-        desktop={{ windowDrag: true }}
         style={{ flex: 1, minWidth: 0, alignSelf: "stretch", flexDirection: "row", alignItems: "center", gap: 8 }}
       >
         <Text style={{ flexShrink: 1, minWidth: 0, fontSize: 16, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>
@@ -103,7 +191,7 @@ export function PageBar(props: {
           </View>
         );
       }}
-    </View>
+    </WindowTitleBar>
   );
 }
 

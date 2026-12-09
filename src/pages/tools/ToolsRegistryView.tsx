@@ -5,12 +5,13 @@ import {
   alpha,
   Badge,
   Button,
+  Collapsible,
   colors,
   Column,
   corner,
+  DisclosureButton,
   duration,
   fill,
-  focusRing,
   IconButton,
   mono,
   SearchField,
@@ -72,18 +73,18 @@ function ToolRowEntry(props: {
   const editable = () => !props.readOnlyGroup && isEditableToolSource(props.tool.source);
   const mcpServer = () => mcpServerNameOf(props.tool.source);
   const schemaFields = () => extractSchemaFields(props.tool.parameters);
+  const expanded = () => props.selectedToolName === props.tool.name;
 
   return (
     <SettingsItem first={props.first}>
       <View style={{ gap: 8 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <View
-            role="button"
+          <DisclosureButton
+            expanded={expanded()}
             testID={`tool-row-${props.tool.name}`}
             accessibilityLabel={props.tool.name}
             onPress={() => props.onToggleTool(props.tool.name)}
             hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
-            focusVisibleStyle={focusRing()}
             style={{
               flex: 1,
               minWidth: 0,
@@ -96,46 +97,48 @@ function ToolRowEntry(props: {
               transitionDuration: duration.quick,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <If
-                when={Boolean(props.tool.display_name)}
-                else={
-                  <Text style={{ fontFamily: mono, fontSize: 14, fontWeight: "500", color: colors.text }}>
-                    {props.tool.name}
-                  </Text>
-                }
-              >
-                <>
-                  <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>
-                    {props.tool.display_name!}
-                  </Text>
-                  <Text style={{ fontFamily: mono, fontSize: 12.5, color: colors.faint }}>
-                    {props.tool.name}
-                  </Text>
-                </>
-              </If>
-              <Badge size="sm" variant="neutral" label={sourceLabel(props.tool.source)} />
-              <If when={(props.usedByWorkflows?.length ?? 0) > 0}>
-                <Badge
-                  size="sm"
-                  variant="info"
-                  label={L(
-                    `Used in ${props.usedByWorkflows?.length ?? 0}`,
-                    `${props.usedByWorkflows?.length ?? 0} 个工作流使用`,
-                  )}
-                />
-              </If>
-              <If when={isBuiltinToolSource(props.tool.source)}>
-                <Badge size="sm" variant="neutral" label={L("Read-only", "只读")} />
-              </If>
-              <If when={props.tool.require_approval}>
-                <Badge size="sm" variant="warn" label={L("Approval", "需审批")} />
-              </If>
-            </View>
-            <Text style={{ fontSize: 13, color: colors.muted, numberOfLines: 1 }}>
-              {props.tool.description}
-            </Text>
-          </View>
+            <>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <If
+                  when={Boolean(props.tool.display_name)}
+                  else={
+                    <Text style={{ fontFamily: mono, fontSize: 14, fontWeight: "500", color: colors.text }}>
+                      {props.tool.name}
+                    </Text>
+                  }
+                >
+                  <>
+                    <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>
+                      {props.tool.display_name!}
+                    </Text>
+                    <Text style={{ fontFamily: mono, fontSize: 12.5, color: colors.faint }}>
+                      {props.tool.name}
+                    </Text>
+                  </>
+                </If>
+                <Badge size="sm" variant="neutral" label={sourceLabel(props.tool.source)} />
+                <If when={(props.usedByWorkflows?.length ?? 0) > 0}>
+                  <Badge
+                    size="sm"
+                    variant="info"
+                    label={L(
+                      `Used in ${props.usedByWorkflows?.length ?? 0}`,
+                      `${props.usedByWorkflows?.length ?? 0} 个工作流使用`,
+                    )}
+                  />
+                </If>
+                <If when={isBuiltinToolSource(props.tool.source)}>
+                  <Badge size="sm" variant="neutral" label={L("Read-only", "只读")} />
+                </If>
+                <If when={props.tool.require_approval}>
+                  <Badge size="sm" variant="warn" label={L("Approval", "需审批")} />
+                </If>
+              </View>
+              <Text style={{ fontSize: 13, color: colors.muted, numberOfLines: 1 }}>
+                {props.tool.description}
+              </Text>
+            </>
+          </DisclosureButton>
 
           <If when={Boolean(mcpServer())}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0, paddingLeft: 4 }}>
@@ -172,24 +175,27 @@ function ToolRowEntry(props: {
           </If>
         </View>
 
-        <If when={props.selectedToolName === props.tool.name}>
-          <ToolTestFormSection
-            toolName={props.tool.name}
-            parameters={props.tool.parameters}
-            schemaFields={schemaFields()}
-            testInputMode={props.testInputMode}
-            showRawSchema={props.showRawSchema}
-            testFormValues={props.testFormValues}
-            testArgsJson={props.testArgsJson}
-            testResult={props.testResult}
-            testing={props.testing}
-            onSwitchTestInputMode={props.onSwitchTestInputMode}
-            onToggleRawSchema={props.onToggleRawSchema}
-            onTestFormValueChange={props.onTestFormValueChange}
-            onTestArgsJsonChange={props.onTestArgsJsonChange}
-            onRunTest={props.onRunTest}
-          />
-        </If>
+        <Collapsible
+          open={expanded()}
+          content={
+            <ToolTestFormSection
+              toolName={props.tool.name}
+              parameters={props.tool.parameters}
+              schemaFields={schemaFields()}
+              testInputMode={props.testInputMode}
+              showRawSchema={props.showRawSchema}
+              testFormValues={props.testFormValues}
+              testArgsJson={props.testArgsJson}
+              testResult={props.testResult}
+              testing={props.testing}
+              onSwitchTestInputMode={props.onSwitchTestInputMode}
+              onToggleRawSchema={props.onToggleRawSchema}
+              onTestFormValueChange={props.onTestFormValueChange}
+              onTestArgsJsonChange={props.onTestArgsJsonChange}
+              onRunTest={props.onRunTest}
+            />
+          }
+        />
       </View>
     </SettingsItem>
   );

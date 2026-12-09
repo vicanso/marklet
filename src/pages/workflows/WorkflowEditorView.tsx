@@ -44,6 +44,7 @@ import {
 } from "../../store/appStore";
 import type { RunDetail, StepDefinition } from "../../store/types";
 import {
+  ActionSurface,
   alpha,
   Badge,
   Button,
@@ -51,18 +52,14 @@ import {
   colors,
   corner,
   DropdownMenu,
-  duration,
   type EditorDiagnostic,
   Empty,
-  hovered,
-  Icon,
   IconButton,
   MenuRow,
   MenuSep,
   mono,
   PageBar,
   Popover,
-  press,
   pushToast,
   Segmented,
   SplitPane,
@@ -406,8 +403,7 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                       {(item) => {
                         const isErr = () => item().diag.severity === "error";
                         return (
-                          <View
-                            role="button"
+                          <ActionSurface
                             testID={`wf-problem-item-${problemTargetId(item().target)}`}
                             accessibilityLabel={item().diag.message}
                             hoverStyle={{ backgroundColor: alpha(colors.text, 0.05) }}
@@ -426,35 +422,37 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
                               gap: 4,
                             }}
                           >
-                            <View
-                              style={{
-                                flexDirection: "row",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 6,
-                              }}
-                            >
-                              <Badge
-                                size="sm"
-                                variant={isErr() ? "danger" : "warn"}
-                                label={item().targetLabel}
-                              />
-                              <Text style={{ fontSize: 11, color: colors.muted }}>
-                                {item().nonVisualizable
-                                  ? L("Source", "源码")
-                                  : L("Go to field", "定位配置")}
+                            <>
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 6,
+                                }}
+                              >
+                                <Badge
+                                  size="sm"
+                                  variant={isErr() ? "danger" : "warn"}
+                                  label={item().targetLabel}
+                                />
+                                <Text style={{ fontSize: 11, color: colors.muted }}>
+                                  {item().nonVisualizable
+                                    ? L("Source", "源码")
+                                    : L("Go to field", "定位配置")}
+                                </Text>
+                              </View>
+                              <Text
+                                style={{
+                                  fontSize: 12,
+                                  lineHeight: 17,
+                                  color: isErr() ? colors.danger : colors.text,
+                                }}
+                              >
+                                {item().diag.message}
                               </Text>
-                            </View>
-                            <Text
-                              style={{
-                                fontSize: 12,
-                                lineHeight: 17,
-                                color: isErr() ? colors.danger : colors.text,
-                              }}
-                            >
-                              {item().diag.message}
-                            </Text>
-                          </View>
+                            </>
+                          </ActionSurface>
                         );
                       }}
                     </Each>
@@ -508,32 +506,15 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
               placement="bottom"
               align="end"
               trigger={
-                <View
-                  role="button"
+                <Button
+                  size="sm"
+                  variant="outline"
+                  icon="plus"
+                  hasPopup
                   testID="wf-insert-snippet-btn"
+                  label={L("Insert", "插入片段")}
                   accessibilityLabel={L("Insert snippet", "插入片段")}
-                  hoverStyle={hovered()}
-                  activeStyle={{ transform: [{ scale: press.control }] }}
-                  style={{
-                    height: 30,
-                    paddingHorizontal: 10,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 5,
-                    borderRadius: corner.control,
-                    borderCurve: "continuous",
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    transitionProperty: "background-color, transform",
-                    transitionDuration: duration.settle,
-                    transitionTimingFunction: "ease-out",
-                  }}
-                >
-                  <Icon name="plus" size={14} tint={colors.text} />
-                  <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
-                    {L("Insert", "插入片段")}
-                  </Text>
-                </View>
+                />
               }
             >
               <>

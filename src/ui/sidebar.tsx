@@ -1,9 +1,9 @@
 /** The sidebar's row: one look for every entry, with its own context menu. */
-import type { JSX } from "nsh";
+import type { JSX, ViewStyle } from "nsh";
 import { signal, View } from "nsh";
-import { ContextMenu } from "nsh/base";
+import { Button as BaseButton, ContextMenu } from "nsh/base";
 import { MenuPanel, menuBox, menuEnter } from "./menu";
-import { alpha, colors } from "./theme";
+import { alpha, colors, focusRing } from "./theme";
 import { corner, duration, fill, press, size } from "./tokens";
 import { Tooltip } from "./tooltip";
 
@@ -13,32 +13,42 @@ import { Tooltip } from "./tooltip";
  */
 export function SidebarRow(props: { onPress?: () => void; selected?: boolean; title?: string; testID?: string; menu?: JSX.Element; children: JSX.Element }) {
   const menuOpen = signal(false);
-  const row = (
+  const rowStyle = (): ViewStyle => ({
+    minHeight: size.row,
+    minWidth: 0,
+    overflow: "hidden",
+    marginHorizontal: 10,
+    marginVertical: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 10,
+    borderRadius: corner.item,
+    borderCurve: "continuous",
+    backgroundColor: props.selected ? alpha(colors.text, fill.selected) : menuOpen() ? alpha(colors.text, fill.menuOpen) : "transparent",
+    transitionProperty: "background-color, transform",
+    transitionDuration: duration.settle,
+    transitionTimingFunction: "ease-out",
+  });
+  const row = props.onPress ? (
+    <BaseButton
+      testID={props.testID}
+      selected={props.selected}
+      onPress={props.onPress}
+      accessibilityLabel={props.title}
+      hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
+      activeStyle={{ transform: [{ scale: press.row }] }}
+      focusVisibleStyle={focusRing()}
+      style={rowStyle()}
+    >
+      {props.children}
+    </BaseButton>
+  ) : (
     <View
       testID={props.testID}
-      onPress={props.onPress}
-      role={props.onPress ? "button" : undefined}
       accessibilityLabel={props.title}
-      tooltip={props.title && !props.onPress ? <Tooltip label={props.title} placement="right" /> : undefined}
-      hoverStyle={props.onPress ? { backgroundColor: alpha(colors.text, fill.hover) } : undefined}
-      activeStyle={props.onPress ? { transform: [{ scale: press.row }] } : undefined}
-      style={{
-        minHeight: size.row,
-        minWidth: 0,
-        overflow: "hidden",
-        marginHorizontal: 10,
-        marginVertical: 1,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 10,
-        paddingHorizontal: 10,
-        borderRadius: corner.item,
-        borderCurve: "continuous",
-        backgroundColor: props.selected ? alpha(colors.text, fill.selected) : menuOpen() ? alpha(colors.text, fill.menuOpen) : "transparent",
-        transitionProperty: "background-color, transform",
-        transitionDuration: duration.settle,
-        transitionTimingFunction: "ease-out",
-      }}
+      tooltip={props.title ? <Tooltip label={props.title} placement="right" /> : undefined}
+      style={rowStyle()}
     >
       {props.children}
     </View>

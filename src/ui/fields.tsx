@@ -2,9 +2,12 @@ import { effect, signal, Text, untracked, View, type JSX, type ViewRef, type Vie
 import {
   Button as BaseButton,
   Collapsible as BaseCollapsible,
+  type HourCycle,
   Input as BaseInput,
   Select as BaseSelect,
   type SelectItem,
+  TimeField as BaseTimeField,
+  type TimePrecision,
   Toggle as BaseToggle,
   ToggleGroup as BaseToggleGroup,
 } from "nsh/base";
@@ -13,7 +16,7 @@ import { Icon, type IconName } from "./icons";
 import { popupSurface } from "./popup";
 import { cardEdge } from "./settings";
 import { alpha, colors, focusRing, mono, motion, tints } from "./theme";
-import { corner, duration, fill, font, press, size, space, touch } from "./tokens";
+import { corner, duration, edge, fill, font, press, size, space, touch } from "./tokens";
 
 export type SelectOption = SelectItem;
 
@@ -501,5 +504,71 @@ export function ToggleChip(props: {
         <Icon name={props.trailingIcon!} size={xs() ? 10 : 11} tint={props.trailingTint ?? colors.muted} />
       </If>
     </BaseToggle>
+  );
+}
+
+/** Segmented time-of-day field wrapping `nsh/base`'s `TimeField` with Marklet field tokens. */
+export function TimeField(props: {
+  value?: string | null;
+  defaultValue?: string;
+  min?: string | null;
+  max?: string | null;
+  precision?: TimePrecision;
+  hourCycle?: HourCycle;
+  disabled?: boolean;
+  size?: "sm" | "md";
+  testID?: string;
+  accessibilityLabel?: string;
+  accessibilityDescribedBy?: ViewRef | null;
+  onChange?: (value: string) => void;
+  style?: ViewStyle;
+}) {
+  const sm = () => props.size === "sm";
+  const textFontSize = () => (sm() ? font.xs : font.sm);
+
+  return (
+    <BaseTimeField
+      testID={props.testID}
+      value={props.value}
+      defaultValue={props.defaultValue}
+      min={props.min}
+      max={props.max}
+      precision={props.precision}
+      hourCycle={props.hourCycle}
+      disabled={props.disabled}
+      accessibilityLabel={props.accessibilityLabel}
+      accessibilityDescribedBy={props.accessibilityDescribedBy}
+      onChange={props.onChange ? ({ value }) => props.onChange?.(value) : undefined}
+      hoverStyle={props.disabled ? undefined : { borderColor: alpha(colors.text, edge.hover) }}
+      focusWithinStyle={focusRing()}
+      segmentClass="rounded px-1 focus:bg-info/15 focus:text-info"
+      segmentStyle={{
+        fontFamily: mono,
+        fontSize: textFontSize(),
+        color: colors.text,
+        fontVariant: ["tabular-nums"],
+      }}
+      separatorStyle={{
+        fontFamily: mono,
+        fontSize: textFontSize(),
+        color: colors.faint,
+      }}
+      style={{
+        minHeight: sm() ? size.controlSm : size.field,
+        flexDirection: "row",
+        alignItems: "center",
+        paddingHorizontal: sm() ? space.sm : space.md,
+        gap: 2,
+        borderRadius: corner.field,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: colors.fieldBorder,
+        backgroundColor: colors.field,
+        opacity: props.disabled ? 0.45 : 1,
+        transitionProperty: "border-color, opacity",
+        transitionDuration: duration.quick,
+        ...props.style,
+      }}
+    />
   );
 }

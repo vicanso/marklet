@@ -18,7 +18,7 @@ import {
 } from "../../store/appStore";
 import { apiJson } from "../../store/state";
 import type { PanelDiagnostic, PanelSourceResponse } from "../../store/types";
-import { Badge, colors, Icon, IconButton, pushToast, size } from "../../ui";
+import { Badge, colors, Icon, IconButton, pushToast, size, Toolbar, WindowTitleBar } from "../../ui";
 import { PanelBodyView } from "./PanelBodyView";
 import { safePanelIcon } from "./panelHelpers";
 
@@ -110,22 +110,19 @@ function DetachedPanelContent(props: {
       testID={`detached-panel-window-${props.panelName}`}
       style={{ flex: 1, minHeight: 0, minWidth: 0, backgroundColor: colors.inset }}
     >
-      {/* Hidden-titlebar header bar: draggable + traffic-light inset + controls */}
-      <View
+      {/* Native title bar: handles drag, double-click zoom, and macOS traffic-light insets */}
+      <WindowTitleBar
         style={{
           height: size.bar,
-          flexDirection: "row",
-          alignItems: "center",
+          paddingLeft: 12,
+          paddingRight: 10,
           gap: 6,
-          paddingLeft: (win ? win.titleBar().left : 0) + 12,
-          paddingRight: (win ? win.titleBar().right : 0) + 10,
           borderBottomWidth: 0.5,
           borderBottomColor: colors.line,
           backgroundColor: colors.background,
         }}
       >
         <View
-          desktop={{ windowDrag: true }}
           style={{
             flex: 1,
             minWidth: 0,
@@ -157,7 +154,10 @@ function DetachedPanelContent(props: {
           </If>
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+        <Toolbar
+          accessibilityLabel={L("Panel actions", "面板操作")}
+          style={{ gap: 2, flexShrink: 0 }}
+        >
           <IconButton
             testID={`detached-panel-pin-${props.panelName}`}
             icon="pin"
@@ -198,8 +198,8 @@ function DetachedPanelContent(props: {
             label={L("Return to main window", "收回主窗口")}
             onPress={() => void dockPanel(props.panelName, props.workspaceId, { focusMain: true })}
           />
-        </View>
-      </View>
+        </Toolbar>
+      </WindowTitleBar>
 
       <PanelBodyView
         panelName={props.panelName}

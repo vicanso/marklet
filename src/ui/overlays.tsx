@@ -8,6 +8,7 @@ import {
   token,
   View,
   type JSX,
+  type ViewStyle,
 } from "nsh";
 import {
   AlertDialog,
@@ -15,6 +16,8 @@ import {
   type CommandItem,
   Dialog as BaseDialog,
   Menu as BaseMenu,
+  type Placement,
+  Sheet as BaseSheet,
   Toast,
   ToastManager,
   ToastStack,
@@ -24,6 +27,7 @@ import { IconButton, Indicator, Kbd } from "./controls";
 import { Icon } from "./icons";
 import { MenuPanel, menuBox, menuEnter } from "./menu";
 import { popIn } from "./popup";
+import { cardEdge } from "./settings";
 import { alpha, colors, finish } from "./theme";
 import { corner, fill, menuGlass } from "./tokens";
 
@@ -212,6 +216,7 @@ export function ModalDialog(props: {
   title: string;
   description?: string;
   onOpenChange: (open: boolean) => void;
+  autoFocus?: boolean;
   testID?: string;
   width?: number;
   children: JSX.Element;
@@ -224,6 +229,7 @@ export function ModalDialog(props: {
   return (
     <BaseDialog
       open={props.open}
+      autoFocus={props.autoFocus}
       testID={props.testID}
       animation="fade"
       accessibilityLabel={props.title}
@@ -259,6 +265,93 @@ export function ModalDialog(props: {
         {props.children}
       </View>
     </BaseDialog>
+  );
+}
+
+/** Edge-docked slide-over sheet wrapping `nsh/base`'s `Sheet` with Marklet surface/hairline styling and focus restoration. */
+export function Sheet(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  side?: Placement;
+  title?: string;
+  description?: string;
+  width?: number;
+  footer?: JSX.Element;
+  autoFocus?: boolean;
+  closeOnEscape?: boolean;
+  closeOnBackdropPress?: boolean;
+  testID?: string;
+  accessibilityLabel?: string;
+  children: JSX.Element;
+}) {
+  const side = () => props.side ?? "right";
+  const horizontalEdge = () => side() === "left" || side() === "right";
+  const edgeBorders = (): ViewStyle => ({
+    borderLeftWidth: side() === "right" ? 1 : 0,
+    borderRightWidth: side() === "left" ? 1 : 0,
+    borderTopWidth: side() === "bottom" ? 1 : 0,
+    borderBottomWidth: side() === "top" ? 1 : 0,
+    borderColor: cardEdge(),
+  });
+
+  return (
+    <BaseSheet
+      open={props.open}
+      side={side()}
+      autoFocus={props.autoFocus}
+      closeOnEscape={props.closeOnEscape ?? true}
+      closeOnBackdropPress={props.closeOnBackdropPress ?? true}
+      accessibilityLabel={props.accessibilityLabel ?? props.title}
+      onOpenChange={({ open }) => props.onOpenChange(open)}
+      backdropStyle={{ backgroundColor: token("scrim") }}
+      popupStyle={{
+        width: horizontalEdge() ? (props.width ?? 520) : "100%",
+        maxWidth: horizontalEdge() ? "92%" : "100%",
+        backgroundColor: colors.popover,
+        ...edgeBorders(),
+        ...finish.menu,
+      }}
+      footer={props.footer}
+      footerStyle={
+        props.footer
+          ? {
+              paddingHorizontal: 16,
+              paddingVertical: 12,
+              borderTopWidth: 1,
+              borderTopColor: cardEdge(),
+              backgroundColor: colors.popover,
+            }
+          : undefined
+      }
+    >
+      <View testID={props.testID} style={{ flex: 1, minHeight: 0 }}>
+        <If when={Boolean(props.title || props.description)}>
+          <View
+            style={{
+              paddingHorizontal: 16,
+              paddingVertical: 14,
+              gap: 3,
+              borderBottomWidth: 1,
+              borderBottomColor: cardEdge(),
+            }}
+          >
+            <If when={props.title}>
+              <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "600", color: colors.text }}>
+                {props.title!}
+              </Text>
+            </If>
+            <If when={props.description}>
+              <Text style={{ fontSize: 12.5, lineHeight: 18, color: colors.muted }}>
+                {props.description!}
+              </Text>
+            </If>
+          </View>
+        </If>
+        <View style={{ flex: 1, minHeight: 0, padding: 16, gap: 12 }}>
+          {props.children}
+        </View>
+      </View>
+    </BaseSheet>
   );
 }
 

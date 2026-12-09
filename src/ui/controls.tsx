@@ -136,7 +136,7 @@ export function Button(props: {
       selected={props.checked}
       expanded={props.expanded}
       hasPopup={props.hasPopup}
-      onPress={() => !idle() && props.onPress?.()}
+      onPress={props.onPress ? () => !idle() && props.onPress?.() : undefined}
       onMouseEnter={() => over.set(true)}
       onMouseLeave={() => over.set(false)}
       hoverStyle={hover()}
@@ -732,5 +732,43 @@ export function NumberField(
       decrementButton={<View testID={props.testID && `${props.testID}-dec`}><Icon name="minus" size={14} tint={colors.muted} /></View>}
       incrementButton={<View testID={props.testID && `${props.testID}-inc`}><Icon name="plus" size={14} tint={colors.muted} /></View>}
     />
+  );
+}
+
+/** Semantic interactive surface wrapping `nsh/base`'s `Button` for custom-layout clickable rows and triggers. */
+export function ActionSurface(props: {
+  onPress?: () => void;
+  selected?: boolean;
+  expanded?: boolean;
+  hasPopup?: boolean;
+  disabled?: boolean;
+  testID?: string;
+  accessibilityLabel?: string;
+  accessibilityDescribedBy?: ViewRef | null;
+  hoverStyle?: ViewStyle;
+  activeStyle?: ViewStyle;
+  focusStyle?: ViewStyle;
+  focusVisibleStyle?: ViewStyle;
+  style?: ViewStyle;
+  children: JSX.Element;
+}) {
+  return (
+    <BaseButton
+      testID={props.testID}
+      accessibilityLabel={props.accessibilityLabel}
+      accessibilityDescribedBy={props.accessibilityDescribedBy}
+      selected={props.selected}
+      expanded={props.expanded}
+      hasPopup={props.hasPopup}
+      disabled={props.disabled}
+      onPress={props.onPress ? () => !props.disabled && props.onPress?.() : undefined}
+      hoverStyle={props.disabled ? undefined : props.hoverStyle}
+      activeStyle={props.disabled ? undefined : props.activeStyle}
+      focusStyle={props.focusStyle}
+      focusVisibleStyle={props.focusVisibleStyle ?? focusRing()}
+      style={props.style}
+    >
+      {props.children}
+    </BaseButton>
   );
 }

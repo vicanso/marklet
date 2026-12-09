@@ -366,7 +366,7 @@ function WorkbenchShell() {
   return (
     <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.sidebar, overflow: "hidden" }}>
       <If when={isSidebarOpen()}>
-        <View style={{ width: size.sidebar, paddingTop: 8 }}>
+        <View style={{ width: size.sidebar }}>
           <Sidebar />
         </View>
       </If>

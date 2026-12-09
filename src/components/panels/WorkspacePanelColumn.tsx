@@ -27,15 +27,16 @@ import {
   togglePanelColumn,
 } from "../../store/appStore";
 import {
-  alpha,
   Button,
   colors,
   Empty,
   Icon,
   IconButton,
   size,
+  TabStrip,
+  TabStripItem,
+  Toolbar,
 } from "../../ui";
-import { corner, fill } from "../../ui/tokens";
 import { PanelBodyView } from "./PanelBodyView";
 import { safePanelIcon } from "./panelHelpers";
 
@@ -89,7 +90,7 @@ export function WorkspacePanelColumn() {
           backgroundColor: colors.background,
         }}
       >
-        <View style={{ flex: 1, minWidth: 0, overflow: "hidden", flexDirection: "row", alignItems: "center", gap: 4 }}>
+        <View style={{ flex: 1, minWidth: 0, overflow: "hidden", flexDirection: "row", alignItems: "center" }}>
           <If
             when={dockedPanels().length > 0}
             else={
@@ -101,68 +102,58 @@ export function WorkspacePanelColumn() {
               </View>
             }
           >
-            <Each of={dockedPanels()} key={(p) => p.name}>
-              {(p) => {
-                const selected = () => activeName() === p().name;
-                return (
-                  <View
-                    testID={`panel-tab-${p().name}`}
-                    role="tab"
-                    onPress={() => selectPanelTab(p().name)}
-                    hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-                    style={{
-                      flexShrink: 1,
-                      minWidth: 0,
-                      overflow: "hidden",
-                      height: 28,
-                      paddingHorizontal: 8,
-                      borderRadius: corner.control,
-                      borderCurve: "continuous",
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 5,
-                      backgroundColor: selected()
-                        ? alpha(colors.text, fill.selected)
-                        : "transparent",
-                    }}
-                  >
-                    <Icon
-                      name={safePanelIcon(p().icon)}
-                      size={13}
-                      tint={selected() ? colors.text : colors.muted}
-                    />
-                    <Text
-                      style={{
-                        flexShrink: 1,
-                        minWidth: 0,
-                        fontSize: 12.5,
-                        fontWeight: selected() ? "600" : "500",
-                        color: selected() ? colors.text : colors.muted,
-                        numberOfLines: 1,
-                        maxWidth: 120,
-                      }}
+            <TabStrip accessibilityLabel={L("Workspace panel tabs", "工作区面板标签")}>
+              <Each of={dockedPanels()} key={(p) => p.name}>
+                {(p) => {
+                  const selected = () => activeName() === p().name;
+                  return (
+                    <TabStripItem
+                      testID={`panel-tab-${p().name}`}
+                      selected={selected()}
+                      accessibilityLabel={p().title}
+                      onPress={() => selectPanelTab(p().name)}
                     >
-                      {p().title}
-                    </Text>
-                    <If when={p().has_errors}>
-                      <View
-                        style={{
-                          flexShrink: 0,
-                          width: 6,
-                          height: 6,
-                          borderRadius: 3,
-                          backgroundColor: colors.danger,
-                        }}
+                      <Icon
+                        name={safePanelIcon(p().icon)}
+                        size={13}
+                        tint={selected() ? colors.text : colors.muted}
                       />
-                    </If>
-                  </View>
-                );
-              }}
-            </Each>
+                      <Text
+                        style={{
+                          flexShrink: 1,
+                          minWidth: 0,
+                          fontSize: 12.5,
+                          fontWeight: selected() ? "600" : "500",
+                          color: selected() ? colors.text : colors.muted,
+                          numberOfLines: 1,
+                          maxWidth: 120,
+                        }}
+                      >
+                        {p().title}
+                      </Text>
+                      <If when={p().has_errors}>
+                        <View
+                          style={{
+                            flexShrink: 0,
+                            width: 6,
+                            height: 6,
+                            borderRadius: 3,
+                            backgroundColor: colors.danger,
+                          }}
+                        />
+                      </If>
+                    </TabStripItem>
+                  );
+                }}
+              </Each>
+            </TabStrip>
           </If>
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+        <Toolbar
+          accessibilityLabel={L("Panel column actions", "面板栏操作")}
+          style={{ gap: 2, flexShrink: 0 }}
+        >
           <IconButton
             testID="panel-new-btn"
             icon="plus"
@@ -218,7 +209,7 @@ export function WorkspacePanelColumn() {
             shortcut="⌘\\"
             onPress={togglePanelColumn}
           />
-        </View>
+        </Toolbar>
       </View>
 
       {/* Main panel body */}

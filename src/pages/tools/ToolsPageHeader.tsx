@@ -18,17 +18,15 @@ import type {
   ToolConfig,
 } from "../../store/types";
 import {
+  ActionSurface,
   Button,
   colors,
   corner,
   DropdownMenu,
   duration,
   focusRing,
-  font,
   hovered,
-  Icon,
   IconButton,
-  leading,
   MenuRow,
   PageBar,
   press,
@@ -41,8 +39,8 @@ export type ToolsPageTab = "connections" | "tools" | "services";
 
 function OverflowMenuTrigger(props: { label: string }) {
   return (
-    <View
-      role="button"
+    <ActionSurface
+      hasPopup
       testID="tools-overflow-menu-btn"
       accessibilityLabel={props.label}
       hoverStyle={hovered()}
@@ -65,7 +63,7 @@ function OverflowMenuTrigger(props: { label: string }) {
       <Text style={{ fontSize: 13, fontWeight: "600", color: colors.muted, lineHeight: 16 }}>
         {"…"}
       </Text>
-    </View>
+    </ActionSurface>
   );
 }
 
@@ -226,40 +224,15 @@ export function ToolsPageHeader(props: {
                     placement="bottom"
                     align="end"
                     trigger={
-                      <View
-                        role="button"
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon="plus"
+                        hasPopup
                         testID="add-tool-source-btn"
+                        label={L("Add tool source", "添加工具来源")}
                         accessibilityLabel={L("Add tool source", "添加工具来源")}
-                        hoverStyle={{ opacity: 0.88 }}
-                        activeStyle={{ opacity: 0.78, transform: [{ scale: press.control }] }}
-                        focusVisibleStyle={focusRing()}
-                        style={{
-                          minHeight: size.controlSm,
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 5,
-                          paddingHorizontal: 10,
-                          borderRadius: corner.control,
-                          borderCurve: "continuous",
-                          backgroundColor: colors.accentFill,
-                          transitionProperty: "opacity, transform",
-                          transitionDuration: duration.settle,
-                          transitionTimingFunction: "ease-out",
-                        }}
-                      >
-                        <Icon name="plus" size={14} tint={colors.onAccent} />
-                        <Text
-                          style={{
-                            fontSize: font.xs,
-                            lineHeight: leading.xs,
-                            fontWeight: "500",
-                            color: colors.onAccent,
-                          }}
-                        >
-                          {L("Add tool source", "添加工具来源")}
-                        </Text>
-                        <Icon name="chevron-down" size={12} tint={colors.onAccent} />
-                      </View>
+                      />
                     }
                   >
                     <>

@@ -1,5 +1,4 @@
 import { keymap, Scroll, signal, Text, View, type JSX, type Signal } from "nsh";
-import { isAvailable as hasWindow, titleBar } from "nsh/desktop";
 import { L } from "../lib/i18n";
 import {
   getQuickRunPresets,
@@ -38,12 +37,14 @@ import {
   startWorkflowRun,
 } from "../store/appStore";
 import {
+  ActionSurface,
   alpha,
   Badge,
   Button,
   colors,
   corner,
   Count,
+  DisclosureButton,
   DropdownMenu,
   duration,
   fill,
@@ -60,10 +61,9 @@ import {
   Separator,
   SidebarRow,
   size,
+  WindowTitleBar,
 } from "../ui";
 import { QuickRunPresetDialog } from "./QuickRunPresetDialog";
-
-const SIDEBAR_INSET = 8;
 
 function SideHeading(props: {
   title: string;
@@ -79,6 +79,16 @@ function SideHeading(props: {
   const collapsible = Boolean(o || props.onToggle);
   const expanded = () => (o ? o() : Boolean(props.isOpen));
   const handleToggle = o ? () => o.set(!o()) : props.onToggle;
+  const headingContent = (
+    <>
+      <Text style={{ flexShrink: 1, fontSize: 12, fontWeight: "600", color: colors.muted, letterSpacing: 0.4 }}>
+        {props.title}
+      </Text>
+      <If when={collapsible}>
+        <Icon name={expanded() ? "chevron-up" : "chevron-down"} size={12} tint={colors.faint} />
+      </If>
+    </>
+  );
   return (
     <View
       style={{
@@ -91,26 +101,41 @@ function SideHeading(props: {
         paddingBottom: 6,
       }}
     >
-      <View
-        testID={props.testID}
-        onPress={handleToggle}
-        role={collapsible ? "button" : undefined}
-        hoverStyle={collapsible ? { opacity: 0.8 } : undefined}
-        style={{
-          flex: 1,
-          minWidth: 0,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-        }}
+      <If
+        when={collapsible}
+        else={
+          <View
+            testID={props.testID}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+            }}
+          >
+            {headingContent}
+          </View>
+        }
       >
-        <Text style={{ flexShrink: 1, fontSize: 12, fontWeight: "600", color: colors.muted, letterSpacing: 0.4 }}>
-          {props.title}
-        </Text>
-        <If when={collapsible}>
-          <Icon name={expanded() ? "chevron-up" : "chevron-down"} size={12} tint={colors.faint} />
-        </If>
-      </View>
+        <DisclosureButton
+          expanded={expanded()}
+          testID={props.testID}
+          accessibilityLabel={props.title}
+          onPress={() => handleToggle?.()}
+          hoverStyle={{ opacity: 0.8 }}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+            borderRadius: corner.icon,
+          }}
+        >
+          {headingContent}
+        </DisclosureButton>
+      </If>
       <If when={props.count !== undefined && props.count !== 0}>
         <If
           when={props.accent}
@@ -215,16 +240,12 @@ export function Sidebar() {
   return (
     <View style={{ flex: 1, minWidth: 0 }}>
       {/* Title header row aligned level with macOS traffic lights */}
-      <View
-        desktop={{ windowDrag: true }}
+      <WindowTitleBar
         style={{
-          height: size.bar - SIDEBAR_INSET,
-          paddingBottom: SIDEBAR_INSET,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 10,
-          paddingLeft: (hasWindow ? Math.max(0, titleBar().left - SIDEBAR_INSET) : 0) + 18,
+          height: size.bar,
+          paddingLeft: 18,
           paddingRight: 10,
+          gap: 10,
         }}
       >
         <Text style={{ flex: 1, fontSize: 16, fontWeight: "600", color: colors.text }}>Marklet</Text>
@@ -234,7 +255,7 @@ export function Sidebar() {
           shortcut={keymap.label("mod+b")}
           onPress={() => setSidebarOpen(false)}
         />
-      </View>
+      </WindowTitleBar>
 
       <Scroll testID="sidebar-scroll" style={{ flex: 1, minWidth: 0 }}>
         <View style={{ width: "100%", minWidth: 0, overflow: "hidden", paddingBottom: 16 }}>
@@ -244,8 +265,8 @@ export function Sidebar() {
               placement="bottom"
               align="start"
               trigger={
-                <View
-                  role="button"
+                <ActionSurface
+                  hasPopup
                   testID="workspace-switcher"
                   accessibilityLabel={activeWs()?.name ?? L("Workspace switcher", "切换工作区")}
                   hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
@@ -267,10 +288,12 @@ export function Sidebar() {
                     transitionTimingFunction: "ease-out",
                   }}
                 >
-                  <Icon name="folder" size={17} tint={colors.muted} />
-                  <Text style={rowText()}>{activeWs()?.name ?? L("Starter Workspace", "示例工作区")}</Text>
-                  <Icon name="chevron-down" size={14} tint={colors.faint} />
-                </View>
+                  <>
+                    <Icon name="folder" size={17} tint={colors.muted} />
+                    <Text style={rowText()}>{activeWs()?.name ?? L("Starter Workspace", "示例工作区")}</Text>
+                    <Icon name="chevron-down" size={14} tint={colors.faint} />
+                  </>
+                </ActionSurface>
               }
             >
               <>
@@ -566,8 +589,7 @@ export function Sidebar() {
           paddingHorizontal: 10,
         }}
       >
-        <View
-          role="button"
+        <ActionSurface
           testID="sidebar-engine-status"
           accessibilityLabel={
             engineHealthy()
@@ -597,18 +619,20 @@ export function Sidebar() {
             transitionTimingFunction: "ease-out",
           }}
         >
-          <Indicator status={engineHealthy() ? "online" : "error"} />
-          <Text
-            style={{
-              fontSize: 12.5,
-              color: engineHealthy() ? colors.muted : colors.danger,
-              numberOfLines: 1,
-              flexShrink: 1,
-            }}
-          >
-            {engineHealthy() ? L("Engine", "引擎正常") : L("Engine error", "引擎异常")}
-          </Text>
-        </View>
+          <>
+            <Indicator status={engineHealthy() ? "online" : "error"} />
+            <Text
+              style={{
+                fontSize: 12.5,
+                color: engineHealthy() ? colors.muted : colors.danger,
+                numberOfLines: 1,
+                flexShrink: 1,
+              }}
+            >
+              {engineHealthy() ? L("Engine", "引擎正常") : L("Engine error", "引擎异常")}
+            </Text>
+          </>
+        </ActionSurface>
         <Button
           size="sm"
           variant={activeSection() === "settings" || activeSection() === "gallery" ? "secondary" : "ghost"}

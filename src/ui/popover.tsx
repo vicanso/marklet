@@ -1,4 +1,4 @@
-import type { JSX, ViewStyle } from "nsh";
+import type { JSX, ViewRef, ViewStyle } from "nsh";
 import { reduceMotion, signal } from "nsh";
 import {
   type Align,
@@ -24,6 +24,7 @@ export interface PopoverProps {
   minWidth?: number;
   maxWidth?: number;
   padding?: number;
+  anchor?: ViewRef | null;
   trigger: JSX.Element;
   contentStyle?: ViewStyle;
   testID?: string;
@@ -48,6 +49,7 @@ export interface HoverCardProps {
   minWidth?: number;
   maxWidth?: number;
   padding?: number;
+  anchor?: ViewRef | null;
   trigger: JSX.Element;
   contentStyle?: ViewStyle;
   testID?: string;
@@ -96,6 +98,7 @@ export function Popover(props: PopoverProps): JSX.Element {
       onClose={props.onClose}
       onCancel={props.onCancel}
       onPosition={({ placement }) => resolvedSide.set(placement)}
+      anchor={props.anchor}
       trigger={props.trigger}
     >
       <PopIn

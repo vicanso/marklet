@@ -1,7 +1,8 @@
+import type { JSX, ViewStyle } from "nsh";
 import { platform, Text } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import { alpha, colors, finish, focusRing } from "./theme";
-import { duration, fill } from "./tokens";
+import { corner, duration, fill } from "./tokens";
 
 /**
  * Segmented control backed by `nsh/base`'s `Tabs` + `Tab` for native spring
@@ -96,5 +97,79 @@ export function Segmented<T extends string>(props: {
         }}
       </Each>
     </Tabs>
+  );
+}
+
+/** Compact horizontal tab bar wrapping `nsh/base`'s `Tabs` with native sliding pill indicator and arrow-key navigation. */
+export function TabStrip(props: {
+  accessibilityLabel?: string;
+  style?: ViewStyle;
+  children: JSX.Element;
+}) {
+  return (
+    <Tabs
+      orientation="horizontal"
+      accessibilityLabel={props.accessibilityLabel}
+      indicatorStyle={{
+        top: 0,
+        bottom: 0,
+        borderRadius: corner.control,
+        borderCurve: "continuous",
+        backgroundColor: alpha(colors.text, fill.selected),
+      }}
+      style={{
+        flex: 1,
+        minWidth: 0,
+        height: 28,
+        overflow: "hidden",
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        ...props.style,
+      }}
+    >
+      {props.children}
+    </Tabs>
+  );
+}
+
+/** Individual tab item inside `TabStrip`, backed by `nsh/base`'s `Tab`. */
+export function TabStripItem(props: {
+  selected?: boolean;
+  disabled?: boolean;
+  onPress?: () => void;
+  testID?: string;
+  accessibilityLabel?: string;
+  style?: ViewStyle;
+  children: JSX.Element;
+}) {
+  return (
+    <Tab
+      testID={props.testID}
+      selected={props.selected}
+      disabled={props.disabled}
+      accessibilityLabel={props.accessibilityLabel}
+      onPress={props.onPress}
+      hoverStyle={!props.selected && !props.disabled ? { backgroundColor: alpha(colors.text, fill.ghostHover) } : undefined}
+      focusVisibleStyle={focusRing()}
+      style={{
+        flexShrink: 1,
+        minWidth: 0,
+        overflow: "hidden",
+        height: 28,
+        paddingHorizontal: 8,
+        borderRadius: corner.control,
+        borderCurve: "continuous",
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 5,
+        backgroundColor: "transparent",
+        transitionProperty: "background-color",
+        transitionDuration: duration.quick,
+        ...props.style,
+      }}
+    >
+      {props.children}
+    </Tab>
   );
 }
