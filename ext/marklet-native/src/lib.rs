@@ -22,7 +22,21 @@ static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static ENGINE_HANDLE: OnceLock<tokio::sync::Mutex<Option<NativeEngineHandle>>> = OnceLock::new();
 static UI_VISIBLE: AtomicBool = AtomicBool::new(true);
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
+fn ensure_allocator_reclaim_hook() {
+    marklet_core::memory::register_allocator_reclaim_hook(|| unsafe {
+        mi_collect(true);
+    });
+}
+
 fn tokio_rt() -> &'static tokio::runtime::Runtime {
+    ensure_allocator_reclaim_hook();
     marklet_core::ensure_tls_provider();
     TOKIO_RT.get_or_init(|| {
         let workers = std::thread::available_parallelism()
@@ -57,6 +71,7 @@ enum NativeEngineHandle {
 /// What the nshm exports to TSX, imported from `marklet-native`.
 #[native_module("marklet-native")]
 fn native(registry: &mut Registry) {
+    ensure_allocator_reclaim_hook();
     registry.module::<MarkletNative>();
 }
 
@@ -103,6 +118,8 @@ impl MarkletNative {
                         )
                         .await;
                     }
+                    let _ = marklet_core::registry::evict_idle_sandbox_runtimes();
+                    marklet_core::memory::reclaim_process_memory();
                 });
             }
         }

@@ -4,6 +4,13 @@ mod run_cmd;
 
 use std::path::PathBuf;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
 use clap::{Parser, Subcommand};
 use marklet_core::registry::mcp::run_demo_mcp_stdio_server;
 use marklet_daemon::default_daemon_port;
@@ -148,6 +155,9 @@ enum Commands {
 
 #[tokio::main]
 async fn main() {
+    marklet_core::memory::register_allocator_reclaim_hook(|| unsafe {
+        mi_collect(true);
+    });
     marklet_core::ensure_tls_provider();
     let cli = Cli::parse();
     let res = match cli.command {

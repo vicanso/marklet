@@ -67,7 +67,7 @@ fn default_run_retention_days() -> u32 {
 }
 
 fn default_empty_patrol_retention_hours() -> u32 {
-    24
+    2
 }
 
 fn default_trace_log_retention_days() -> u32 {
@@ -630,7 +630,7 @@ mod tests {
             UserPreferencesFile::default()
                 .retention
                 .empty_patrol_retention_hours,
-            24
+            2
         );
 
         let mut custom = UserPreferencesFile::default();

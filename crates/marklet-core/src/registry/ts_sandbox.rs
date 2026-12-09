@@ -1,10 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rquickjs::{CatchResultExt, Context, Function, Module, Runtime, WriteOptions};
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
+use rquickjs::module::Declared;
+use rquickjs::{CatchResultExt, Context, Ctx, Error as QjsError, Function, Module, Result as QjsResult, Runtime, WriteOptions};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -21,12 +23,361 @@ use super::ts_globals_js::SANDBOX_WEB_GLOBALS_JS_PRELUDE;
 use super::ts_http::{execute_sandbox_http_bridge_json, SANDBOX_FETCH_JS_PRELUDE};
 use super::ts_modules::{
     resolve_sandbox_bundle, SandboxBundle, SandboxModuleLoader, SandboxModuleResolver, TsEntry,
+    TsImportIssue,
 };
 use super::ts_sandbox_js::SANDBOX_BOOTSTRAP_JS;
 use super::ts_std::register_std_natives;
 
 const SANDBOX_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const SIGNAL_GRACE_MS: u64 = 200;
+const MAX_INLINE_BUNDLE_CACHE: usize = 64;
+const MAX_POOLED_RUNTIMES: usize = 2;
+const SANDBOX_RUNTIME_IDLE_TTL: Duration = Duration::from_secs(45);
+const SANDBOX_RUNTIME_MAX_USES: u32 = 120;
+
+struct CachedInlineBundle {
+    bundle: Arc<SandboxBundle>,
+    entry_bytecode: Option<Vec<u8>>,
+}
+
+struct ResolvedSandboxBundle {
+    bundle: Arc<SandboxBundle>,
+    entry_bytecode: Option<Vec<u8>>,
+}
+
+struct SandboxJob {
+    tool_name: String,
+    resolved: ResolvedSandboxBundle,
+    input_json: String,
+    env_json: String,
+    run_json: String,
+    timeout_ms: u64,
+    workspace_allowed_hosts: Vec<String>,
+    tool_allowed_hosts: Vec<String>,
+    ws_config: WorkspaceConfig,
+    bridge_deps: Arc<SandboxBridgeDeps>,
+    cancel_token: Option<CancellationToken>,
+    rt_handle: tokio::runtime::Handle,
+    reply_tx: tokio::sync::oneshot::Sender<(Result<String, String>, Vec<String>)>,
+}
+
+enum WorkerMsg {
+    Run(SandboxJob),
+    Shutdown(Option<std::sync::mpsc::SyncSender<()>>),
+}
+
+struct IdleSandboxWorker {
+    id: u64,
+    tx: std::sync::mpsc::SyncSender<WorkerMsg>,
+    last_used: Instant,
+}
+
+static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
+
+struct EmptyResolver;
+
+impl Resolver for EmptyResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> QjsResult<String> {
+        Err(QjsError::new_resolving_message(base, name, "sandbox unloaded"))
+    }
+}
+
+struct EmptyLoader;
+
+impl Loader for EmptyLoader {
+    fn load<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> QjsResult<Module<'js, Declared>> {
+        Err(QjsError::new_loading_message(name, "sandbox unloaded"))
+    }
+}
+
+fn inline_bundle_cache() -> &'static Mutex<HashMap<[u8; 32], Arc<CachedInlineBundle>>> {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Arc<CachedInlineBundle>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn inline_bundle_cache_key(tool_name: &str, code: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(tool_name.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(code.as_bytes());
+    hasher.finalize().into()
+}
+
+fn sandbox_worker_pool() -> &'static Mutex<Vec<IdleSandboxWorker>> {
+    static POOL: OnceLock<Mutex<Vec<IdleSandboxWorker>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn take_expired_locked(pool: &mut Vec<IdleSandboxWorker>, now: Instant) -> Vec<IdleSandboxWorker> {
+    let mut expired = Vec::new();
+    let mut idx = 0;
+    while idx < pool.len() {
+        if now.duration_since(pool[idx].last_used) >= SANDBOX_RUNTIME_IDLE_TTL {
+            expired.push(pool.swap_remove(idx));
+        } else {
+            idx += 1;
+        }
+    }
+    expired
+}
+
+fn shutdown_workers(workers: Vec<IdleSandboxWorker>, wait_ack: bool) {
+    if wait_ack {
+        let mut acks = Vec::with_capacity(workers.len());
+        for w in workers {
+            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            if w.tx.try_send(WorkerMsg::Shutdown(Some(ack_tx))).is_ok() {
+                acks.push(ack_rx);
+            }
+        }
+        for ack_rx in acks {
+            let _ = ack_rx.recv_timeout(Duration::from_millis(50));
+        }
+    } else {
+        for w in workers {
+            let _ = w.tx.try_send(WorkerMsg::Shutdown(None));
+        }
+    }
+}
+
+/// Evicts pooled TS sandbox QuickJS worker runtimes that have remained idle past `SANDBOX_RUNTIME_IDLE_TTL`.
+pub fn evict_idle_sandbox_runtimes() -> usize {
+    let now = Instant::now();
+    let expired = if let Ok(mut pool) = sandbox_worker_pool().lock() {
+        take_expired_locked(&mut pool, now)
+    } else {
+        Vec::new()
+    };
+    let count = expired.len();
+    if count > 0 {
+        shutdown_workers(expired, true);
+    }
+    count
+}
+
+/// Immediately drops all pooled TS sandbox QuickJS worker runtimes (for example during shutdown or memory pressure relief).
+pub fn evict_all_sandbox_runtimes() -> usize {
+    let drained = if let Ok(mut pool) = sandbox_worker_pool().lock() {
+        std::mem::take(&mut *pool)
+    } else {
+        Vec::new()
+    };
+    let count = drained.len();
+    if count > 0 {
+        shutdown_workers(drained, true);
+    }
+    count
+}
+
+fn pop_idle_sandbox_worker() -> Option<IdleSandboxWorker> {
+    let now = Instant::now();
+    let (expired, popped) = if let Ok(mut pool) = sandbox_worker_pool().lock() {
+        let expired = take_expired_locked(&mut pool, now);
+        (expired, pool.pop())
+    } else {
+        (Vec::new(), None)
+    };
+    if !expired.is_empty() {
+        shutdown_workers(expired, false);
+    }
+    popped
+}
+
+fn checkin_idle_sandbox_worker(id: u64, tx: std::sync::mpsc::SyncSender<WorkerMsg>) -> bool {
+    let now = Instant::now();
+    let (expired, kept) = if let Ok(mut pool) = sandbox_worker_pool().lock() {
+        let expired = take_expired_locked(&mut pool, now);
+        let kept = if pool.len() < MAX_POOLED_RUNTIMES {
+            pool.push(IdleSandboxWorker {
+                id,
+                tx,
+                last_used: now,
+            });
+            true
+        } else {
+            false
+        };
+        (expired, kept)
+    } else {
+        (Vec::new(), false)
+    };
+    if !expired.is_empty() {
+        shutdown_workers(expired, false);
+    }
+    kept
+}
+
+fn remove_idle_worker_by_id(id: u64) -> bool {
+    if let Ok(mut pool) = sandbox_worker_pool().lock()
+        && let Some(pos) = pool.iter().position(|w| w.id == id)
+    {
+        pool.swap_remove(pos);
+        return true;
+    }
+    false
+}
+
+fn dispatch_sandbox_job(mut job: SandboxJob) -> Result<(), String> {
+    while let Some(worker) = pop_idle_sandbox_worker() {
+        match worker.tx.send(WorkerMsg::Run(job)) {
+            Ok(()) => return Ok(()),
+            Err(std::sync::mpsc::SendError(WorkerMsg::Run(returned_job))) => {
+                job = returned_job;
+            }
+            Err(_) => unreachable!("only WorkerMsg::Run is sent from dispatch_sandbox_job"),
+        }
+    }
+
+    let worker_id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<WorkerMsg>(1);
+    let self_tx = tx.clone();
+    std::thread::Builder::new()
+        .name("marklet-ts-sandbox".to_string())
+        .spawn(move || run_sandbox_worker_loop(worker_id, job, self_tx, rx))
+        .map(|_| ())
+        .map_err(|e| format!("failed to spawn ts sandbox worker: {e}"))
+}
+
+fn run_sandbox_worker_loop(
+    worker_id: u64,
+    first_job: SandboxJob,
+    self_tx: std::sync::mpsc::SyncSender<WorkerMsg>,
+    rx: std::sync::mpsc::Receiver<WorkerMsg>,
+) {
+    let rt = match Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = first_job
+                .reply_tx
+                .send((Err(format!("failed to init QuickJS runtime: {e}")), Vec::new()));
+            return;
+        }
+    };
+    rt.set_memory_limit(SANDBOX_MEMORY_LIMIT_BYTES);
+
+    let mut uses: u32 = 0;
+    let mut current_job = first_job;
+    let mut shutdown_ack: Option<std::sync::mpsc::SyncSender<()>> = None;
+
+    loop {
+        uses = uses.saturating_add(1);
+        let (res, logs, tainted) = execute_on_sandbox_runtime(
+            &rt,
+            &current_job.tool_name,
+            &current_job.resolved,
+            &current_job.input_json,
+            &current_job.env_json,
+            &current_job.run_json,
+            current_job.timeout_ms,
+            current_job.workspace_allowed_hosts,
+            current_job.tool_allowed_hosts,
+            current_job.ws_config,
+            current_job.bridge_deps,
+            current_job.cancel_token,
+            current_job.rt_handle,
+        );
+
+        rt.set_interrupt_handler(None);
+        rt.set_loader(EmptyResolver, EmptyLoader);
+        rt.run_gc();
+        let still_pending = rt.is_job_pending();
+        let reusable = !tainted && !still_pending && uses < SANDBOX_RUNTIME_MAX_USES;
+
+        if reusable && checkin_idle_sandbox_worker(worker_id, self_tx.clone()) {
+            let _ = current_job.reply_tx.send((res, logs));
+        } else {
+            let _ = current_job.reply_tx.send((res, logs));
+            break;
+        }
+
+        match rx.recv_timeout(SANDBOX_RUNTIME_IDLE_TTL) {
+            Ok(WorkerMsg::Run(next)) => current_job = next,
+            Ok(WorkerMsg::Shutdown(ack)) => {
+                shutdown_ack = ack;
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if remove_idle_worker_by_id(worker_id) {
+                    break;
+                }
+                match rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(WorkerMsg::Run(next)) => current_job = next,
+                    Ok(WorkerMsg::Shutdown(ack)) => {
+                        shutdown_ack = ack;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    drop(rt);
+    if let Some(ack) = shutdown_ack {
+        let _ = ack.send(());
+    }
+}
+
+fn compile_module_bytecode_checked(name: &str, source: &str) -> Option<Vec<u8>> {
+    let rt = Runtime::new().ok()?;
+    let ctx = Context::full(&rt).ok()?;
+    ctx.with(|qctx| {
+        let module = Module::declare(qctx.clone(), name, source).ok()?;
+        module.write(WriteOptions::default()).ok()
+    })
+}
+
+fn resolve_cached_inline_bundle(
+    tool_name: &str,
+    workspace_dir: &Path,
+    code: &str,
+) -> Result<ResolvedSandboxBundle, TsImportIssue> {
+    let key = inline_bundle_cache_key(tool_name, code);
+    if let Ok(guard) = inline_bundle_cache().lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Ok(ResolvedSandboxBundle {
+            bundle: hit.bundle.clone(),
+            entry_bytecode: hit.entry_bytecode.clone(),
+        });
+    }
+
+    let bundle = resolve_sandbox_bundle(tool_name, workspace_dir, TsEntry::Inline { code })?;
+    let entry_bytecode = if bundle.modules.len() == 1 {
+        bundle
+            .modules
+            .get(&bundle.entry_id)
+            .and_then(|js| compile_module_bytecode_checked(&bundle.entry_id, js))
+    } else {
+        None
+    };
+    let cached = Arc::new(CachedInlineBundle {
+        bundle: Arc::new(bundle),
+        entry_bytecode,
+    });
+    if let Ok(mut guard) = inline_bundle_cache().lock() {
+        if guard.len() >= MAX_INLINE_BUNDLE_CACHE {
+            guard.clear();
+        }
+        guard.insert(key, cached.clone());
+    }
+    Ok(ResolvedSandboxBundle {
+        bundle: cached.bundle.clone(),
+        entry_bytecode: cached.entry_bytecode.clone(),
+    })
+}
 
 pub(crate) fn compile_module_bytecode(name: &str, source: &str) -> Vec<u8> {
     let rt = Runtime::new().expect("QuickJS compile runtime");
@@ -97,8 +448,8 @@ pub(super) async fn execute_ts_sandbox(
         duration_ms: t0.elapsed().as_millis() as u64,
     };
 
-    let entry = if let Some(code) = config.code.as_deref().filter(|s| !s.trim().is_empty()) {
-        match resolve_sandbox_bundle(&config.name, workspace_dir, TsEntry::Inline { code }) {
+    let resolved = if let Some(code) = config.code.as_deref().filter(|s| !s.trim().is_empty()) {
+        match resolve_cached_inline_bundle(&config.name, workspace_dir, code) {
             Ok(b) => b,
             Err(issue) => return fail(format!("{}: {}", issue.code, issue.message)),
         }
@@ -117,7 +468,10 @@ pub(super) async fn execute_ts_sandbox(
         }
         match resolve_sandbox_bundle(&config.name, workspace_dir, TsEntry::Script { rel_path: rel })
         {
-            Ok(b) => b,
+            Ok(b) => ResolvedSandboxBundle {
+                bundle: Arc::new(b),
+                entry_bytecode: None,
+            },
             Err(issue) => return fail(format!("{}: {}", issue.code, issue.message)),
         }
     };
@@ -169,28 +523,38 @@ pub(super) async fn execute_ts_sandbox(
         .or_else(|| exec_ctx.step_meta.and_then(|m| m.cancel_token));
     let rt_handle = tokio::runtime::Handle::current();
 
-    let join = tokio::task::spawn_blocking(move || {
-        run_sandbox_blocking(
-            &tool_name,
-            entry,
-            &input_json,
-            &env_json,
-            &run_json,
-            timeout_ms,
-            ws_hosts,
-            tool_hosts,
-            ws_config,
-            bridge_deps,
-            cancel_token,
-            rt_handle,
-        )
-    })
-    .await;
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let dispatch_res = dispatch_sandbox_job(SandboxJob {
+        tool_name,
+        resolved,
+        input_json,
+        env_json,
+        run_json,
+        timeout_ms,
+        workspace_allowed_hosts: ws_hosts,
+        tool_allowed_hosts: tool_hosts,
+        ws_config,
+        bridge_deps,
+        cancel_token,
+        rt_handle,
+        reply_tx,
+    });
 
+    if let Err(e) = dispatch_res {
+        let calls = conn_calls_handle.lock().map(|g| g.clone()).unwrap_or_default();
+        return TsExecResult {
+            outcome: ToolExecOutcome::Error(redactor.redact_str(&e)),
+            logs: Vec::new(),
+            connection_calls: calls,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        };
+    }
+
+    let worker_res = reply_rx.await;
     let calls = conn_calls_handle.lock().map(|g| g.clone()).unwrap_or_default();
     let duration_ms = t0.elapsed().as_millis() as u64;
 
-    match join {
+    match worker_res {
         Err(e) => TsExecResult {
             outcome: ToolExecOutcome::Error(format!("ts sandbox worker panicked: {e}")),
             logs: Vec::new(),
@@ -237,9 +601,10 @@ pub(crate) fn compute_hash(algo: &str, text: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_sandbox_blocking(
+fn execute_on_sandbox_runtime(
+    rt: &Runtime,
     tool_name: &str,
-    bundle: SandboxBundle,
+    resolved: &ResolvedSandboxBundle,
     input_json: &str,
     env_json: &str,
     run_json: &str,
@@ -250,18 +615,14 @@ fn run_sandbox_blocking(
     bridge_deps: Arc<SandboxBridgeDeps>,
     cancel_token: Option<CancellationToken>,
     rt_handle: tokio::runtime::Handle,
-) -> (Result<String, String>, Vec<String>) {
+) -> (Result<String, String>, Vec<String>, bool) {
     let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let drain_logs = |logs: &Arc<Mutex<Vec<String>>>| logs.lock().map(|g| g.clone()).unwrap_or_default();
 
-    let rt = match Runtime::new() {
-        Ok(r) => r,
-        Err(e) => return (Err(format!("failed to init QuickJS runtime: {e}")), Vec::new()),
-    };
     rt.set_memory_limit(SANDBOX_MEMORY_LIMIT_BYTES);
     rt.set_loader(
-        SandboxModuleResolver::from_bundle(&bundle),
-        SandboxModuleLoader::from_bundle(&bundle),
+        SandboxModuleResolver::from_bundle(&resolved.bundle),
+        SandboxModuleLoader::from_bundle(&resolved.bundle),
     );
 
     let soft_deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -292,17 +653,21 @@ fn run_sandbox_blocking(
     }
 
     let timer_state = Arc::new(SandboxTimerState::new(aborted_flag.clone()));
-    let ctx = match Context::full(&rt) {
+    let ctx = match Context::full(rt) {
         Ok(c) => c,
-        Err(e) => return (Err(format!("failed to init QuickJS context: {e}")), Vec::new()),
+        Err(e) => return (Err(format!("failed to init QuickJS context: {e}")), Vec::new(), true),
     };
 
     let logs_ref = logs.clone();
     let tz_str = ws_config.timezone.clone();
     let week_start = ws_config.week_start;
-    let entry_id = bundle.entry_id.clone();
-    let Some(entry_js) = bundle.modules.get(&entry_id).cloned() else {
-        return (Err("internal error: sandbox bundle missing entrypoint".to_string()), Vec::new());
+    let entry_id = resolved.bundle.entry_id.clone();
+    let Some(entry_js) = resolved.bundle.modules.get(&entry_id).cloned() else {
+        return (
+            Err("internal error: sandbox bundle missing entrypoint".to_string()),
+            Vec::new(),
+            true,
+        );
     };
 
     let init_res = ctx.with(|qctx| -> Result<(), String> {
@@ -379,9 +744,18 @@ fn run_sandbox_blocking(
             .catch(&qctx)
             .map_err(|e| format!("ts sandbox init error: {e}"))?;
 
-        let declared = Module::declare(qctx.clone(), entry_id.as_str(), entry_js.as_str())
-            .catch(&qctx)
-            .map_err(|e| format!("ts sandbox module error: {e}"))?;
+        let declared = if let Some(bytes) = resolved.entry_bytecode.as_deref() {
+            match unsafe { Module::load(qctx.clone(), bytes) } {
+                Ok(m) => m,
+                Err(_) => Module::declare(qctx.clone(), entry_id.as_str(), entry_js.as_str())
+                    .catch(&qctx)
+                    .map_err(|e| format!("ts sandbox module error: {e}"))?,
+            }
+        } else {
+            Module::declare(qctx.clone(), entry_id.as_str(), entry_js.as_str())
+                .catch(&qctx)
+                .map_err(|e| format!("ts sandbox module error: {e}"))?
+        };
         let (evaluated, mod_promise) = declared
             .eval()
             .catch(&qctx)
@@ -402,7 +776,7 @@ fn run_sandbox_blocking(
     });
 
     if let Err(e) = init_res {
-        return (Err(e), drain_logs(&logs));
+        return (Err(e), drain_logs(&logs), true);
     }
 
     let mut js_abort_notified = false;
@@ -412,6 +786,7 @@ fn run_sandbox_blocking(
                 return (
                     Err(format!("ts sandbox tool `{tool_name}` timed out or interrupted")),
                     drain_logs(&logs),
+                    true,
                 );
             }
         }
@@ -451,7 +826,7 @@ fn run_sandbox_blocking(
                 Ok(())
             });
             if let Err(e) = fire_res {
-                return (Err(e), drain_logs(&logs));
+                return (Err(e), drain_logs(&logs), true);
             }
             continue;
         }
@@ -472,7 +847,7 @@ fn run_sandbox_blocking(
             } else {
                 format!("ts sandbox tool `{tool_name}` timed out after {timeout_ms}ms")
             };
-            return (Err(reason), drain_logs(&logs));
+            return (Err(reason), drain_logs(&logs), true);
         }
 
         let mut next_wake = soft_deadline.min(now + Duration::from_millis(5));
@@ -506,5 +881,181 @@ fn run_sandbox_blocking(
             Err(_) => Ok(out_json),
         }
     });
-    (final_res, drain_logs(&logs))
+    let tainted = aborted_flag.load(Ordering::Relaxed);
+    (final_res, drain_logs(&logs), tainted)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::OnceLock;
+
+    use serde_json::json;
+
+    use super::{evict_all_sandbox_runtimes, execute_ts_sandbox};
+    use crate::config::secrets::{SecretRedactor, SecretResolver};
+    use crate::config::tools::{ToolConfig, ToolType, TsRuntime};
+    use crate::registry::bash::ToolExecOutcome;
+    use crate::registry::ts::TsExecContext;
+
+    fn pool_test_guard() -> &'static tokio::sync::Mutex<()> {
+        static GUARD: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        GUARD.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    fn inline_tool(name: &str, code: &str, timeout_ms: u64) -> ToolConfig {
+        ToolConfig {
+            name: name.to_string(),
+            display_name: None,
+            tool_type: ToolType::Ts,
+            description: "test inline ts tool".to_string(),
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            runtime: Some(TsRuntime::Sandbox),
+            script: None,
+            code: Some(code.to_string()),
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            url: None,
+            method: None,
+            headers: BTreeMap::new(),
+            body: None,
+            connection: None,
+            connections: Vec::new(),
+            query: None,
+            timeout_ms,
+            max_output_chars: 16_000,
+            require_approval: false,
+            parameters: None,
+            output_schema: None,
+            source_file: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_cache_and_pooled_runtime_isolate_globals() {
+        let _lock = pool_test_guard().lock().await;
+        let _ = evict_all_sandbox_runtimes();
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = SecretResolver::new(dir.path().to_path_buf(), None);
+        let redactor = SecretRedactor::new();
+        let tool = inline_tool(
+            "pool_isolation_test",
+            "export default async function (input: { val: number }) { const n = (globalThis.__leakCount ?? 0) + 1; globalThis.__leakCount = n; return { leakCount: n, val: input.val }; }",
+            5_000,
+        );
+
+        for v in [10, 20] {
+            let res = execute_ts_sandbox(
+                &tool,
+                &json!({ "val": v }),
+                dir.path(),
+                &resolver,
+                &redactor,
+                &[],
+                TsExecContext::default(),
+                json!({}),
+            )
+            .await;
+            let ToolExecOutcome::Success(out) = res.outcome else {
+                panic!("expected success, got {:?}", res.outcome);
+            };
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["leakCount"], 1, "globalThis state leaked: {parsed}");
+            assert_eq!(parsed["val"], v);
+        }
+
+        let evicted = evict_all_sandbox_runtimes();
+        assert!(evicted >= 1, "expected at least one pooled runtime");
+    }
+
+    #[tokio::test]
+    async fn inline_std_module_import_works_across_pooled_runs() {
+        let _lock = pool_test_guard().lock().await;
+        let _ = evict_all_sandbox_runtimes();
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = SecretResolver::new(dir.path().to_path_buf(), None);
+        let redactor = SecretRedactor::new();
+        let tool = inline_tool(
+            "pool_std_import_test",
+            "import { parse } from \"marklet:std/time\";\nexport default async function (input: { iso: string }) { return { formatted: parse(input.iso, \"UTC\").format(\"%Y-%m-%d\") }; }",
+            5_000,
+        );
+
+        for _ in 0..2 {
+            let res = execute_ts_sandbox(
+                &tool,
+                &json!({ "iso": "2026-12-09T10:00:00Z" }),
+                dir.path(),
+                &resolver,
+                &redactor,
+                &[],
+                TsExecContext::default(),
+                json!({}),
+            )
+            .await;
+            let ToolExecOutcome::Success(out) = res.outcome else {
+                panic!("expected success, got {:?}", res.outcome);
+            };
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["formatted"], "2026-12-09");
+        }
+
+        let _ = evict_all_sandbox_runtimes();
+    }
+
+    #[tokio::test]
+    async fn timeout_marks_runtime_tainted_without_poisoning_next_run() {
+        let _lock = pool_test_guard().lock().await;
+        let _ = evict_all_sandbox_runtimes();
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = SecretResolver::new(dir.path().to_path_buf(), None);
+        let redactor = SecretRedactor::new();
+        let bad_tool = inline_tool(
+            "pool_timeout_bad_test",
+            "export default async function () { while (true) {} }",
+            100,
+        );
+        let good_tool = inline_tool(
+            "pool_timeout_good_test",
+            "export default async function () { return { ok: true }; }",
+            5_000,
+        );
+
+        let bad_res = execute_ts_sandbox(
+            &bad_tool,
+            &json!({}),
+            dir.path(),
+            &resolver,
+            &redactor,
+            &[],
+            TsExecContext::default(),
+            json!({}),
+        )
+        .await;
+        assert!(
+            matches!(bad_res.outcome, ToolExecOutcome::Error(ref msg) if msg.contains("timed out") || msg.contains("interrupted")),
+            "expected timeout error, got {:?}",
+            bad_res.outcome
+        );
+
+        let good_res = execute_ts_sandbox(
+            &good_tool,
+            &json!({}),
+            dir.path(),
+            &resolver,
+            &redactor,
+            &[],
+            TsExecContext::default(),
+            json!({}),
+        )
+        .await;
+        let ToolExecOutcome::Success(out) = good_res.outcome else {
+            panic!("expected healthy follow-up run, got {:?}", good_res.outcome);
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        let _ = evict_all_sandbox_runtimes();
+    }
 }

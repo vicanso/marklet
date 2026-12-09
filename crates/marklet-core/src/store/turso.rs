@@ -301,9 +301,9 @@ pub struct RawStatsAggregate {
     pub by_workflow: Vec<WorkflowUsageStats>,
 }
 
-const WRITE_CONN_CACHE_SIZE_KIB: i64 = -16_000;
+const WRITE_CONN_CACHE_SIZE_KIB: i64 = -6_000;
 const READ_POOL_SIZE: usize = 2;
-const READ_CONN_CACHE_SIZE_KIB: i64 = -8_000;
+const READ_CONN_CACHE_SIZE_KIB: i64 = -2_000;
 
 /// Embedded pure-Rust Turso persistence store for workspaces, workflow runs, steps, and approvals.
 pub struct TursoStore {

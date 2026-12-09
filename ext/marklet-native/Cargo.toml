@@ -12,6 +12,7 @@ sql-remote = ["marklet-core/sql-remote", "marklet-daemon/sql-remote"]
 futures.workspace = true
 marklet-core.workspace = true
 marklet-daemon.workspace = true
+mimalloc.workspace = true
 nsh-core = "0.9.0"
 reqwest.workspace = true
 serde.workspace = true

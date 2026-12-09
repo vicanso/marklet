@@ -5771,7 +5771,7 @@ async fn storage_retention_pruning_skip_empty_jsonl_and_vacuum() {
     assert_eq!(st_pref, 200, "{raw_pref}");
     let mut prefs_val = serde_json::from_str::<Value>(&raw_pref).unwrap()["preferences"].clone();
     assert_eq!(
-        prefs_val["retention"]["empty_patrol_retention_hours"], 24,
+        prefs_val["retention"]["empty_patrol_retention_hours"], 2,
         "{prefs_val}"
     );
     prefs_val["retention"]["empty_patrol_retention_hours"] = json!(24);

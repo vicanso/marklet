@@ -58,6 +58,7 @@ use crate::store::starter::default_marklet_home;
 use crate::store::turso::TursoStore;
 
 pub use self::catalog::register_connection_secrets;
+pub use self::ts_sandbox::{evict_all_sandbox_runtimes, evict_idle_sandbox_runtimes};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -198,6 +198,7 @@ impl DaemonState {
             let mut idle_sweep = tokio::time::interval(PANEL_IDLE_SWEEP_INTERVAL);
             idle_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             idle_sweep.tick().await;
+            let mut sweep_ticks: u64 = 0;
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
@@ -205,7 +206,16 @@ impl DaemonState {
                         let Some(state) = state_weak.upgrade() else {
                             break;
                         };
-                        let _ = state.dispose_idle_paused_panels(PANEL_IDLE_DISPOSE_AFTER).await;
+                        sweep_ticks = sweep_ticks.wrapping_add(1);
+                        let disposed = state.dispose_idle_paused_panels(PANEL_IDLE_DISPOSE_AFTER).await;
+                        let evicted = marklet_core::registry::evict_idle_sandbox_runtimes();
+                        if disposed > 0
+                            || evicted > 0
+                            || (sweep_ticks % 3 == 0
+                                && state.active_runs.load(std::sync::atomic::Ordering::Relaxed) == 0)
+                        {
+                            marklet_core::memory::reclaim_process_memory();
+                        }
                     }
                     res = rx.recv() => {
                         match res {

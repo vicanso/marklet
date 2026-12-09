@@ -792,12 +792,15 @@ impl DaemonState {
         .await
         .map_err(|e| e.to_string())?;
 
-        let should_vacuum = (request_vacuum || prune_res.deleted_runs >= 200)
+        let should_vacuum = (request_vacuum
+            || prune_res.deleted_runs >= 100
+            || (prune_res.deleted_runs >= 50 && before.db_bytes >= 16 * 1024 * 1024))
             && self.active_runs.load(Ordering::Relaxed) == 0;
         let mut vacuumed = false;
         if should_vacuum && self.store.compact_database().await.is_ok() {
             vacuumed = true;
         }
+        marklet_core::memory::reclaim_process_memory();
 
         let storage = self.get_storage_stats().await?;
         let freed_bytes = before.total_bytes.saturating_sub(storage.total_bytes);

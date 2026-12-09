@@ -296,8 +296,8 @@ async fn tiered_retention_pruning_and_vacuum_preserve_valuable_runs() {
         (run, step)
     };
 
-    // 5 empty completed 0-token scheduled patrols on wf_patrol spanning >24h (36h, 30h, 25h) and <24h (12h, 1h)
-    for (idx, hours_ago) in [36, 30, 25, 12, 1].into_iter().enumerate() {
+    // 5 empty completed 0-token scheduled patrols on wf_patrol spanning >2h (36h, 30h, 3h) and <=2h (1h, 0h)
+    for (idx, hours_ago) in [36, 30, 3, 1, 0].into_iter().enumerate() {
         let tid = format!("trc_ep_{}", idx + 1);
         let (run, mut step) = insert_run_with_step(
             &tid,

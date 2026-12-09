@@ -530,11 +530,12 @@ export function EngineSettingsTab() {
                 <Segmented
                   size="small"
                   value={String(
-                    [6, 24, 72, 0].includes(getRetentionPolicy().emptyPatrolRetentionHours)
+                    [2, 6, 24, 72, 0].includes(getRetentionPolicy().emptyPatrolRetentionHours)
                       ? getRetentionPolicy().emptyPatrolRetentionHours
-                      : 24,
+                      : 2,
                   )}
                   options={[
+                    { value: "2", label: L("2h", "2 小时"), testID: "retention-empty-patrol-2" },
                     { value: "6", label: L("6h", "6 小时"), testID: "retention-empty-patrol-6" },
                     { value: "24", label: L("24h", "24 小时"), testID: "retention-empty-patrol-24" },
                     { value: "72", label: L("72h", "72 小时"), testID: "retention-empty-patrol-72" },

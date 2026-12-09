@@ -6766,7 +6766,7 @@ test(
         { timeout: 10_000 },
       );
 
-      expect(app.accessibility("id:retention-empty-patrol-24")?.selected).toBe(true);
+      expect(app.accessibility("id:retention-empty-patrol-2")?.selected).toBe(true);
       expect(app.accessibility("id:retention-skip-empty-jsonl")?.checked).toBe("true");
 
       await app.press("id:retention-empty-patrol-6");

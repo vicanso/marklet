@@ -204,7 +204,7 @@ interface PersistedPrefs {
 
 const DEFAULT_RETENTION_POLICY: RetentionPolicyPrefs = {
   runRetentionDays: 30,
-  emptyPatrolRetentionHours: 24,
+  emptyPatrolRetentionHours: 2,
   traceLogRetentionDays: 7,
   skipEmptyPatrolTraceLogs: true,
 };
