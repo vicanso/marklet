@@ -183,11 +183,17 @@ export function StepModifiersSection(props: StepModifiersSectionProps) {
       {/* Resilience: timeout, retry, on_error */}
       <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap" }}>
         <View style={{ flex: 1, minWidth: 130 }}>
-          <Field label={L("Attempt timeout", "单次超时 (timeout)")}>
+          <Field
+            label={
+              props.step.type === "input"
+                ? L("Wait timeout (default 24h, max 7d)", "等待超时（默认 24h，最长 7d）")
+                : L("Attempt timeout", "单次超时 (timeout)")
+            }
+          >
             <Input
               testID="wf-step-timeout-input"
               value={props.step.timeout ?? ""}
-              placeholder="e.g. 500ms, 15s"
+              placeholder={props.step.type === "input" ? "24h (e.g. 48h, 3d)" : "e.g. 500ms, 15s"}
               onChange={(val) =>
                 props.onUpdateStep((s) => ({
                   ...s,

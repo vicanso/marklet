@@ -56,7 +56,7 @@ impl Default for DaemonConfig {
             marklet_home: marklet_core::store::starter::default_marklet_home(),
             host: "127.0.0.1".to_string(),
             port: default_daemon_port(),
-            approval_timeout_ms: 300_000,
+            approval_timeout_ms: marklet_core::config::workflow::DEFAULT_APPROVAL_TIMEOUT_MS,
         }
     }
 }

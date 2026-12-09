@@ -107,7 +107,7 @@ pub enum ResponseFormatChoice {
     PromptOnly,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmCompletionResponse {
     pub content: String,
     pub tool_calls: Vec<ToolCallRequest>,

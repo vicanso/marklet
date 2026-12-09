@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::connections::{ConnectionAccess, ConnectionConfig, ConnectionKind, ConnectionsYamlFile, has_secret_reference};
 use super::sql_check::{SqlAstError, scan_sql_bind_params, validate_sql_ast};
 use super::template::has_partial_syntax;
-use super::workflow::DiagnosticSeverity;
+use super::workflow::{parse_approval_timeout, DiagnosticSeverity};
 use crate::registry::ts_http::{is_pattern_covered_by, parse_host_pattern};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +82,8 @@ pub struct ToolConfig {
     pub max_output_chars: usize,
     #[serde(default)]
     pub require_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_timeout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -431,6 +433,30 @@ pub fn validate_tools_diagnostics_with_connections(
                         });
                     }
                 }
+            }
+        }
+        if let Some(raw_timeout) = &tool.approval_timeout {
+            if let Err(err) = parse_approval_timeout(raw_timeout) {
+                diags.push(ToolConfigDiagnostic {
+                    tool_name: tool.name.clone(),
+                    severity: DiagnosticSeverity::Error,
+                    code: "INVALID_APPROVAL_TIMEOUT".to_string(),
+                    message: format!(
+                        "Tool `{}` has invalid `approval_timeout`: {err} (allowed range: 1s..=7d)",
+                        tool.name
+                    ),
+                });
+            }
+            if !tool.require_approval {
+                diags.push(ToolConfigDiagnostic {
+                    tool_name: tool.name.clone(),
+                    severity: DiagnosticSeverity::Warning,
+                    code: "APPROVAL_TIMEOUT_WITHOUT_APPROVAL".to_string(),
+                    message: format!(
+                        "Tool `{}` sets `approval_timeout` while `require_approval` is false",
+                        tool.name
+                    ),
+                });
             }
         }
         if let Some(out_schema) = &tool.output_schema {

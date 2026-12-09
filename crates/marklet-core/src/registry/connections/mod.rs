@@ -105,6 +105,13 @@ impl BufferedSourceRecorder {
         placeholder
     }
 
+    pub fn record_replayed(&self, record: SourceRecord) {
+        let placeholder = record.id.clone();
+        if let Ok(mut guard) = self.records.lock() {
+            guard.push((placeholder, record));
+        }
+    }
+
     pub fn take_entries(&self) -> Vec<(String, SourceRecord)> {
         self.records
             .lock()

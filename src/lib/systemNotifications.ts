@@ -124,6 +124,34 @@ export function planApprovalNotification(
   };
 }
 
+/** Builds an OS notification payload for an expired tool approval, or `null` if suppressed. */
+export function planApprovalExpiredNotification(
+  apr: Pick<
+    ApprovalRequestRecord,
+    "approval_id" | "workflow_name" | "tool_name" | "status" | "decided_by"
+  >,
+  prefs: NotificationPrefs,
+  workflows: readonly Pick<WorkflowSummary, "name" | "title">[] = [],
+): SystemNotificationPlan | null {
+  if (apr.status !== "expired" || apr.decided_by !== "system:timeout") {
+    return null;
+  }
+  if (prefs.mode === "muted" || !prefs.onApproval) {
+    return null;
+  }
+  const wfLabel = resolveWorkflowLabel(apr.workflow_name, workflows);
+  return {
+    id: `apr-expired:${apr.approval_id}`,
+    title: L("Marklet Approval Expired", "Marklet 审批已过期"),
+    body: L(
+      `${wfLabel} · ${apr.tool_name} expired before a decision was made`,
+      `${wfLabel} · ${apr.tool_name} 等待超时，运行已结束`,
+    ),
+    silent: prefs.mode === "silent",
+    requestAttention: prefs.mode === "enabled",
+  };
+}
+
 /** Builds an OS notification payload for a human input wait, or `null` if suppressed. */
 export function planHumanInputNotification(
   req: Pick<HumanInputRequestRecord, "trace_id" | "workflow_name" | "step_id" | "prompt">,

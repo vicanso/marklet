@@ -14,7 +14,7 @@ use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::template::value_to_display_string;
 use crate::config::tools::ToolConfig;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ToolExecOutcome {
     Success(String),
     Error(String),
@@ -599,6 +599,7 @@ mod tests {
             timeout_ms: 5_000,
             max_output_chars: 4_000,
             require_approval: false,
+            approval_timeout: None,
             parameters: None,
             output_schema: None,
             source_file: None,

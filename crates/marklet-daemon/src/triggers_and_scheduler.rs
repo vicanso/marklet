@@ -484,6 +484,7 @@ impl DaemonState {
             latency_ms: 0,
             started_at: now.clone(),
             finished_at: Some(now),
+            recovery_events: Vec::new(),
         };
         self.store.insert_run(&rec).await?;
         let autorun_outcome = self

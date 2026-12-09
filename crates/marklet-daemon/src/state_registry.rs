@@ -178,6 +178,7 @@ impl DaemonState {
         config.cwd = normalize_opt_string(config.cwd);
         config.url = normalize_opt_string(config.url);
         config.method = normalize_opt_string(config.method);
+        config.approval_timeout = normalize_opt_string(config.approval_timeout);
         config.allowed_hosts = normalize_host_patterns(&config.allowed_hosts)?;
 
         let rt = self.ensure_runtime(workspace_id).await?;

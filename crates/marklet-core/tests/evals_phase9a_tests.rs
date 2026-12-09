@@ -1145,6 +1145,7 @@ async fn knowledge_gap_30_day_grouping_signals_and_eval_exclusion() {
             latency_ms: 10,
             started_at: started.clone(),
             finished_at: Some(started.clone()),
+            recovery_events: Vec::new(),
         };
         let step = StepExecutionRecord {
             id: 0,

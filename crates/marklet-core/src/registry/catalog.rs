@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::config::connections::ConnectionConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::{ToolConfig, ToolType};
+use crate::config::workflow::parse_approval_timeout;
 
 use super::builtins::builtin_tool_defs;
 use super::connections::{derive_connection_tools, resolve_connection_secret_str, DerivedConnectionTool};
@@ -61,6 +62,11 @@ fn tool_config_to_registered(tool: &ToolConfig) -> RegisteredTool {
             parameters: tool.effective_parameters(),
             output_schema: tool.output_schema.clone(),
             require_approval: tool.require_approval,
+            approval_timeout_ms: tool
+                .approval_timeout
+                .as_deref()
+                .and_then(|s| parse_approval_timeout(s).ok())
+                .map(|(_, ms)| ms),
             timeout_ms: tool.timeout_ms,
             max_output_chars: tool.max_output_chars,
         },
@@ -89,6 +95,7 @@ pub(super) fn build_registered_map(
             parameters: derived.parameters.clone(),
             output_schema: None,
             require_approval: derived.require_approval,
+            approval_timeout_ms: None,
             timeout_ms: derived.timeout_ms,
             max_output_chars: derived.max_output_chars,
         };
@@ -111,6 +118,7 @@ pub(super) fn build_registered_map(
             parameters: mcp_tool.parameters.clone(),
             output_schema: mcp_tool.output_schema.clone(),
             require_approval: mcp_tool.require_approval,
+            approval_timeout_ms: None,
             timeout_ms: mcp_tool.timeout_ms,
             max_output_chars: mcp_tool.max_output_chars,
         };
@@ -130,6 +138,7 @@ pub(super) fn build_registered_map(
             parameters: def.parameters.clone(),
             output_schema: None,
             require_approval: false,
+            approval_timeout_ms: None,
             timeout_ms: def.timeout_ms,
             max_output_chars: def.max_output_chars,
         };

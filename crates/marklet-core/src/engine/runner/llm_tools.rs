@@ -14,14 +14,22 @@ use crate::registry::{UnifiedToolInfo, UnifiedToolSource};
 use crate::testing::{TestMockOutcome, TestSandbox};
 
 use super::super::events::{RunOrigin, RunRecord, RunStatus, ToolCallTrace};
+use super::super::journal::{
+    ApprovalLookupOutcome, JournalApprovalPayload, JournalLookupOutcome,
+    JournalSubworkflowPayload, JournalToolCallPayload, RunJournalSession, StepPositionContext,
+};
+use super::super::recovery::{
+    is_recovery_fatal_error, ActiveTimerPauseGuard, PausableActiveTimer,
+};
 use super::budget_and_input::{
-    classify_retrieval_empty, current_test_sandbox, is_test_isolation_error,
-    maybe_intercept_eval_tool, maybe_record_eval_sql_rows, validate_tool_output_against_schema,
-    ExecuteRunParams,
+    classify_retrieval_empty, current_ancestor_timers, current_lease_meta, current_test_sandbox,
+    is_test_isolation_error, maybe_intercept_eval_tool, maybe_record_eval_sql_rows,
+    validate_tool_output_against_schema, ExecuteRunParams, RecoveryLaunchContext,
+    RunExecutionOptions, ACTIVE_ANCESTOR_TIMERS,
 };
 use super::citations::verify_step_citations;
 use super::control_and_state::{AttemptOutcome, AttemptResult};
-use super::orchestrator::execute_workflow_run_with_origin;
+use super::orchestrator::execute_workflow_run_with_options;
 use super::tool_and_subworkflow::load_workspace_workflow;
 
 pub(super) type LlmToolCallResult = (
@@ -225,6 +233,7 @@ pub(super) async fn collect_llm_step_tools(
                     .unwrap_or_else(|| serde_json::json!({"type": "object"})),
                 output_schema: callee_wf.output_schema.clone(),
                 require_approval: false,
+                approval_timeout_ms: None,
                 timeout_ms: 60_000,
                 max_output_chars: 32_000,
             });
@@ -242,6 +251,12 @@ pub(super) async fn execute_llm_tool_call(
     step_def: &StepDefinition,
     wf_tool_map: &BTreeMap<String, ParsedWorkflow>,
     attempt_cancel: &Option<CancellationToken>,
+    journal: &Arc<RunJournalSession>,
+    pos_ctx: &StepPositionContext,
+    attempt_prefix: &str,
+    round: usize,
+    tc_idx: usize,
+    step_timer: Option<&Arc<PausableActiveTimer>>,
     tc: ToolCallRequest,
 ) -> LlmToolCallResult {
     let sandbox_opt = current_test_sandbox();
@@ -316,6 +331,12 @@ pub(super) async fn execute_llm_tool_call(
             wf_tool_map,
             &sandbox_opt,
             attempt_cancel,
+            journal,
+            pos_ctx,
+            attempt_prefix,
+            round,
+            tc_idx,
+            step_timer,
             tc,
             parsed_args,
             callee_name,
@@ -329,6 +350,12 @@ pub(super) async fn execute_llm_tool_call(
         run,
         &step_def.id,
         &sandbox_opt,
+        journal,
+        pos_ctx,
+        attempt_prefix,
+        round,
+        tc_idx,
+        step_timer,
         tc,
         parsed_args,
         t0,
@@ -344,6 +371,12 @@ async fn execute_llm_callable_workflow(
     wf_tool_map: &BTreeMap<String, ParsedWorkflow>,
     sandbox_opt: &Option<Arc<TestSandbox>>,
     attempt_cancel: &Option<CancellationToken>,
+    journal: &Arc<RunJournalSession>,
+    pos_ctx: &StepPositionContext,
+    attempt_prefix: &str,
+    round: usize,
+    tc_idx: usize,
+    step_timer: Option<&Arc<PausableActiveTimer>>,
     tc: ToolCallRequest,
     parsed_args: Value,
     callee_name: String,
@@ -423,40 +456,236 @@ async fn execute_llm_callable_workflow(
         }
     }
 
-    let child_trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
-    let child_params = ExecuteRunParams {
-        trace_id: child_trace_id,
-        session_id: run.session_id.clone(),
-        workspace: params.workspace.clone(),
-        workflow: callee_wf,
-        input: parsed_args.clone(),
-        source: format!("workflow_tool:{callee_name}"),
-        models: params.models.clone(),
-        default_model: params.default_model.clone(),
-        registry: params.registry.clone(),
-        resolver: params.resolver.clone(),
-        redactor: params.redactor.clone(),
-        store: params.store.clone(),
-        approval_broker: params.approval_broker.clone(),
-        events_tx: params.events_tx.clone(),
-        approval_timeout_ms: params.approval_timeout_ms,
-        cancel_token: attempt_cancel.clone(),
-        depth: params.depth + 1,
-        parent_trace_id: Some(run.trace_id.clone()),
-        actor: Some(run.actor.clone()),
-        conversation_key: None,
+    let sub_pos = format!("{attempt_prefix}/llm:r{round}/tc:{tc_idx}/subworkflow");
+    let fresh_child_trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+    let (effective_child_trace_id, child_recovery_opt, replayed_child_opt) = match journal
+        .lookup_call(pos_ctx, &sub_pos, "subworkflow", Some(&callee_name), false)
+    {
+        JournalLookupOutcome::Completed(entry) => {
+            match entry
+                .payload_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<JournalSubworkflowPayload>(s).ok())
+            {
+                Some(payload) => (
+                    payload.child_trace_id.clone(),
+                    None,
+                    Some(RunRecord {
+                        trace_id: payload.child_trace_id,
+                        session_id: run.session_id.clone(),
+                        workspace_id: params.workspace.id.clone(),
+                        workspace_name: params.workspace.name.clone(),
+                        workflow_name: payload.workflow_name,
+                        source: format!("workflow_tool:{callee_name}"),
+                        origin: RunOrigin {
+                            kind: "workflow_call".to_string(),
+                            trigger_id: None,
+                            catch_up: false,
+                        },
+                        actor: run.actor.clone(),
+                        parent_trace_id: Some(run.trace_id.clone()),
+                        conversation_key: None,
+                        conversation_owner: None,
+                        status: payload.status,
+                        input_json: parsed_args.clone(),
+                        final_output: payload.final_output,
+                        error: payload.error,
+                        total_tokens: payload.total_tokens,
+                        latency_ms: payload.latency_ms,
+                        started_at: payload.started_at,
+                        finished_at: payload.finished_at,
+                        recovery_events: Vec::new(),
+                    }),
+                ),
+                None => {
+                    let err = format!(
+                        "replay_diverged: Workflow diverged at {step_id} ({sub_pos}): corrupt subworkflow journal payload"
+                    );
+                    return (
+                        tc.id.clone(),
+                        err.clone(),
+                        ToolCallTrace {
+                            call_id: tc.id,
+                            tool_name: canonical_name,
+                            arguments: params.redactor.redact_json(&parsed_args),
+                            original_args: None,
+                            edited: false,
+                            output_summary: truncate_chars(&err, 500),
+                            status: "error".to_string(),
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            require_approval: false,
+                            child_trace_id: None,
+                            sources: Vec::new(),
+                            ..Default::default()
+                        },
+                        TokenUsage::default(),
+                        Some((RunStatus::Failed, Some(err))),
+                    );
+                }
+            }
+        }
+        JournalLookupOutcome::Fatal(err) => {
+            return (
+                tc.id.clone(),
+                err.clone(),
+                ToolCallTrace {
+                    call_id: tc.id,
+                    tool_name: canonical_name,
+                    arguments: params.redactor.redact_json(&parsed_args),
+                    original_args: None,
+                    edited: false,
+                    output_summary: truncate_chars(&err, 500),
+                    status: "error".to_string(),
+                    latency_ms: t0.elapsed().as_millis() as u64,
+                    require_approval: false,
+                    child_trace_id: None,
+                    sources: Vec::new(),
+                    ..Default::default()
+                },
+                TokenUsage::default(),
+                Some((RunStatus::Failed, Some(err))),
+            );
+        }
+        JournalLookupOutcome::InFlightStarted(entry) => {
+            if let Some(existing_cid) = entry.child_trace_id {
+                let existing_child = params.store.get_run_record(&existing_cid).await.ok().flatten();
+                let child_active_ms = params
+                    .store
+                    .get_run_active_exec_ms(&existing_cid)
+                    .await
+                    .unwrap_or(0);
+                journal
+                    .mark_recovery_point(step_id, pos_ctx.step_index, false)
+                    .await;
+                let rec_ctx = existing_child.map(|cr| RecoveryLaunchContext {
+                    previous_status: cr.status.as_str().to_string(),
+                    reason: journal.recovery_reason.clone(),
+                    initial_active_exec_ms: child_active_ms,
+                    started_at: cr.started_at,
+                });
+                (existing_cid, rec_ctx, None)
+            } else {
+                journal
+                    .mark_recovery_point(step_id, pos_ctx.step_index, true)
+                    .await;
+                if let Some(st) = step_timer {
+                    st.end_replay_pause();
+                }
+                journal
+                    .write_started(
+                        &sub_pos,
+                        "subworkflow",
+                        Some(&callee_name),
+                        false,
+                        Some(&fresh_child_trace_id),
+                    )
+                    .await;
+                (fresh_child_trace_id, None, None)
+            }
+        }
+        JournalLookupOutcome::ExecuteLive => {
+            journal
+                .mark_recovery_point(step_id, pos_ctx.step_index, true)
+                .await;
+            if let Some(st) = step_timer {
+                st.end_replay_pause();
+            }
+            journal
+                .write_started(
+                    &sub_pos,
+                    "subworkflow",
+                    Some(&callee_name),
+                    false,
+                    Some(&fresh_child_trace_id),
+                )
+                .await;
+            (fresh_child_trace_id, None, None)
+        }
     };
 
-    match Box::pin(execute_workflow_run_with_origin(
-        child_params,
-        Some(RunOrigin {
-            kind: "workflow_call".to_string(),
-            trigger_id: None,
-            catch_up: false,
-        }),
-    ))
-    .await
-    {
+    let child_run_res = if let Some(replayed) = replayed_child_opt {
+        Ok(replayed)
+    } else {
+        let child_params = ExecuteRunParams {
+            trace_id: effective_child_trace_id,
+            session_id: run.session_id.clone(),
+            workspace: params.workspace.clone(),
+            workflow: callee_wf,
+            input: parsed_args.clone(),
+            source: format!("workflow_tool:{callee_name}"),
+            models: params.models.clone(),
+            default_model: params.default_model.clone(),
+            registry: params.registry.clone(),
+            resolver: params.resolver.clone(),
+            redactor: params.redactor.clone(),
+            store: params.store.clone(),
+            approval_broker: params.approval_broker.clone(),
+            events_tx: params.events_tx.clone(),
+            approval_timeout_ms: params.approval_timeout_ms,
+            cancel_token: attempt_cancel.clone(),
+            depth: params.depth + 1,
+            parent_trace_id: Some(run.trace_id.clone()),
+            actor: Some(run.actor.clone()),
+            conversation_key: None,
+        };
+        let lease_meta = current_lease_meta();
+        let child_opts = RunExecutionOptions {
+            executor_id: lease_meta.executor_id,
+            lease_ttl_ms: lease_meta.lease_ttl_ms,
+            recovery: child_recovery_opt,
+            already_inserted: false,
+        };
+        let mut ancestors = current_ancestor_timers();
+        ancestors.push(journal.workflow_timer.clone());
+        if let Some(st) = step_timer {
+            ancestors.push(st.clone());
+        }
+        let call_t0 = Instant::now();
+        let res = ACTIVE_ANCESTOR_TIMERS
+            .scope(
+                ancestors,
+                Box::pin(execute_workflow_run_with_options(
+                    child_params,
+                    Some(RunOrigin {
+                        kind: "workflow_call".to_string(),
+                        trigger_id: None,
+                        catch_up: false,
+                    }),
+                    None,
+                    child_opts,
+                )),
+            )
+            .await;
+        journal.workflow_timer.end_replay_pause();
+        if let Some(st) = step_timer {
+            st.end_replay_pause();
+        }
+        if let Ok(ref child_run) = res {
+            let child_fatal = child_run
+                .error
+                .as_deref()
+                .is_some_and(is_recovery_fatal_error);
+            if child_run.status != RunStatus::Cancelled && !child_fatal {
+                let payload = JournalSubworkflowPayload {
+                    child_trace_id: child_run.trace_id.clone(),
+                    workflow_name: child_run.workflow_name.clone(),
+                    status: child_run.status,
+                    final_output: child_run.final_output.clone(),
+                    error: child_run.error.clone(),
+                    total_tokens: child_run.total_tokens.clone(),
+                    latency_ms: child_run.latency_ms,
+                    started_at: child_run.started_at.clone(),
+                    finished_at: child_run.finished_at.clone(),
+                };
+                journal
+                    .write_completed(&sub_pos, &payload, call_t0.elapsed().as_millis() as u64)
+                    .await;
+            }
+        }
+        res
+    };
+
+    match child_run_res {
         Err(err) => {
             let msg = format!("ERROR: {err}");
             (
@@ -539,8 +768,9 @@ async fn execute_llm_callable_workflow(
                 _ => {
                     let err_txt = child_run.error.as_deref().unwrap_or("Sub-workflow failed");
                     let msg = format!("ERROR: {err_txt}");
-                    let fatal_isolation = is_test_isolation_error(err_txt)
-                        .then(|| (RunStatus::Failed, Some(err_txt.to_string())));
+                    let fatal_abort = (is_test_isolation_error(err_txt)
+                        || is_recovery_fatal_error(err_txt))
+                    .then(|| (RunStatus::Failed, Some(err_txt.to_string())));
                     (
                         tc.id.clone(),
                         msg.clone(),
@@ -559,7 +789,7 @@ async fn execute_llm_callable_workflow(
                             ..Default::default()
                         },
                         wf_tokens,
-                        fatal_isolation,
+                        fatal_abort,
                     )
                 }
             }
@@ -567,11 +797,18 @@ async fn execute_llm_callable_workflow(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_llm_registered_tool(
     params: &ExecuteRunParams,
     run: &RunRecord,
     step_id: &str,
     sandbox_opt: &Option<Arc<TestSandbox>>,
+    journal: &Arc<RunJournalSession>,
+    pos_ctx: &StepPositionContext,
+    attempt_prefix: &str,
+    round: usize,
+    tc_idx: usize,
+    step_timer: Option<&Arc<PausableActiveTimer>>,
     tc: ToolCallRequest,
     parsed_args: Value,
     t0: Instant,
@@ -724,34 +961,163 @@ async fn execute_llm_registered_tool(
         );
     }
 
+    let mut preceded_by_live_wait = false;
     if req_approval {
-        let _ = params
-            .store
-            .update_run_status(&run.trace_id, RunStatus::WaitingApproval)
-            .await;
-        let decision = params
-            .approval_broker
-            .request_approval_with_schema(
-                &run.trace_id,
-                &run.session_id,
-                &run.workspace_id,
-                &run.workflow_name,
-                step_id,
-                &tc.function.name,
-                orig_redacted.clone(),
-                tool_info.as_ref().map(|t| t.parameters.clone()),
-                params.approval_timeout_ms,
-            )
-            .await;
-        let _ = params
-            .store
-            .update_run_status(&run.trace_id, RunStatus::Running)
-            .await;
+        let approval_pos = format!("{attempt_prefix}/llm:r{round}/tc:{tc_idx}/approval");
+        let decision = match journal.lookup_approval(
+            pos_ctx,
+            &approval_pos,
+            &tc.function.name,
+            &orig_redacted,
+        ) {
+            ApprovalLookupOutcome::Completed(payload) => payload.decision,
+            ApprovalLookupOutcome::Diverged {
+                error,
+                stale_approval,
+            } => {
+                if let Some(apr) = stale_approval {
+                    params
+                        .approval_broker
+                        .expire_diverged_approval(apr, &error)
+                        .await;
+                }
+                return (
+                    tc.id.clone(),
+                    error.clone(),
+                    ToolCallTrace {
+                        call_id: tc.id,
+                        tool_name: tc.function.name,
+                        arguments: orig_redacted,
+                        original_args: None,
+                        edited: false,
+                        output_summary: truncate_chars(&error, 500),
+                        status: "error".to_string(),
+                        latency_ms: t0.elapsed().as_millis() as u64,
+                        require_approval: true,
+                        child_trace_id: None,
+                        sources: Vec::new(),
+                        ..Default::default()
+                    },
+                    TokenUsage::default(),
+                    Some((RunStatus::Failed, Some(error))),
+                );
+            }
+            ApprovalLookupOutcome::RearmPending(existing) => {
+                preceded_by_live_wait = true;
+                let aid = existing.approval_id.clone();
+                journal
+                    .mark_recovery_point(step_id, pos_ctx.step_index, false)
+                    .await;
+                journal.persist_active_exec_ms().await;
+                let _pause_guard = ActiveTimerPauseGuard::new(
+                    Some(journal.workflow_timer.clone()),
+                    step_timer.cloned(),
+                    current_ancestor_timers(),
+                );
+                let _ = params
+                    .store
+                    .update_run_status(&run.trace_id, RunStatus::WaitingApproval)
+                    .await;
+                let dec = params
+                    .approval_broker
+                    .rearm_approval(existing, tool_info.as_ref().map(|t| t.parameters.clone()))
+                    .await;
+                drop(_pause_guard);
+                journal.workflow_timer.end_replay_pause();
+                if let Some(st) = step_timer {
+                    st.end_replay_pause();
+                }
+                let _ = params
+                    .store
+                    .update_run_status(&run.trace_id, RunStatus::Running)
+                    .await;
+                if dec.decided_by != "system:cancelled" {
+                    let payload = JournalApprovalPayload {
+                        approval_id: aid,
+                        decision: dec.clone(),
+                    };
+                    journal
+                        .upsert_completed(
+                            &approval_pos,
+                            "approval",
+                            Some(&tc.function.name),
+                            None,
+                            &payload,
+                            0,
+                        )
+                        .await;
+                }
+                dec
+            }
+            ApprovalLookupOutcome::RequestLive => {
+                preceded_by_live_wait = true;
+                journal
+                    .mark_recovery_point(step_id, pos_ctx.step_index, false)
+                    .await;
+                journal.persist_active_exec_ms().await;
+                let _pause_guard = ActiveTimerPauseGuard::new(
+                    Some(journal.workflow_timer.clone()),
+                    step_timer.cloned(),
+                    current_ancestor_timers(),
+                );
+                let _ = params
+                    .store
+                    .update_run_status(&run.trace_id, RunStatus::WaitingApproval)
+                    .await;
+                let effective_approval_timeout = tool_info
+                    .as_ref()
+                    .and_then(|t| t.approval_timeout_ms)
+                    .unwrap_or(params.approval_timeout_ms);
+                let (aid, dec) = params
+                    .approval_broker
+                    .request_approval_with_position(
+                        &run.trace_id,
+                        &run.session_id,
+                        &run.workspace_id,
+                        &run.workflow_name,
+                        step_id,
+                        &tc.function.name,
+                        orig_redacted.clone(),
+                        tool_info.as_ref().map(|t| t.parameters.clone()),
+                        Some(&approval_pos),
+                        effective_approval_timeout,
+                    )
+                    .await;
+                drop(_pause_guard);
+                journal.workflow_timer.end_replay_pause();
+                if let Some(st) = step_timer {
+                    st.end_replay_pause();
+                }
+                let _ = params
+                    .store
+                    .update_run_status(&run.trace_id, RunStatus::Running)
+                    .await;
+                if dec.decided_by != "system:cancelled" {
+                    let payload = JournalApprovalPayload {
+                        approval_id: aid,
+                        decision: dec.clone(),
+                    };
+                    journal
+                        .upsert_completed(
+                            &approval_pos,
+                            "approval",
+                            Some(&tc.function.name),
+                            None,
+                            &payload,
+                            0,
+                        )
+                        .await;
+                }
+                dec
+            }
+        };
         if !decision.approved {
             let reason = decision
                 .reason
                 .unwrap_or_else(|| "Denied by user".to_string());
             let msg = format!("APPROVAL_DENIED: {reason}");
+            let expired_abort = (decision.decided_by == "system:timeout")
+                .then(|| (RunStatus::Rejected, Some(format!("Approval expired: {reason}"))));
             return (
                 tc.id.clone(),
                 msg.clone(),
@@ -770,7 +1136,7 @@ async fn execute_llm_registered_tool(
                     ..Default::default()
                 },
                 TokenUsage::default(),
-                None,
+                expired_abort,
             );
         }
         if let Some(edited_args) = decision.edited_args {
@@ -778,16 +1144,122 @@ async fn execute_llm_registered_tool(
         }
     }
 
-    let detailed = params
-        .registry
-        .execute_tool_detailed(
-            &tc.function.name,
-            &effective_args,
-            &params.resolver,
-            &params.redactor,
-            None,
-        )
-        .await;
+    let tool_pos = format!("{attempt_prefix}/llm:r{round}/tc:{tc_idx}/tool");
+    let detailed = match journal.lookup_call(
+        pos_ctx,
+        &tool_pos,
+        "tool_call",
+        Some(&tc.function.name),
+        preceded_by_live_wait,
+    ) {
+        JournalLookupOutcome::Completed(entry) => {
+            match entry
+                .payload_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<JournalToolCallPayload>(s).ok())
+            {
+                Some(payload) => {
+                    RunJournalSession::replay_recorded_sources(&payload.sources);
+                    crate::registry::ToolDetailedResult {
+                        outcome: payload.outcome,
+                        sources: payload.sources,
+                        logs: Vec::new(),
+                        connection_calls: Vec::new(),
+                        duration_ms: payload.duration_ms,
+                        sql_trace: payload.sql_trace,
+                    }
+                }
+                None => {
+                    let err = format!(
+                        "replay_diverged: Workflow diverged at {step_id} ({tool_pos}): corrupt tool_call journal payload"
+                    );
+                    return (
+                        tc.id.clone(),
+                        err.clone(),
+                        ToolCallTrace {
+                            call_id: tc.id,
+                            tool_name: tc.function.name,
+                            arguments: orig_redacted,
+                            original_args: None,
+                            edited: false,
+                            output_summary: truncate_chars(&err, 500),
+                            status: "error".to_string(),
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            require_approval: req_approval,
+                            child_trace_id: None,
+                            sources: Vec::new(),
+                            ..Default::default()
+                        },
+                        TokenUsage::default(),
+                        Some((RunStatus::Failed, Some(err))),
+                    );
+                }
+            }
+        }
+        JournalLookupOutcome::Fatal(err) => {
+            return (
+                tc.id.clone(),
+                err.clone(),
+                ToolCallTrace {
+                    call_id: tc.id,
+                    tool_name: tc.function.name,
+                    arguments: orig_redacted,
+                    original_args: None,
+                    edited: false,
+                    output_summary: truncate_chars(&err, 500),
+                    status: "error".to_string(),
+                    latency_ms: t0.elapsed().as_millis() as u64,
+                    require_approval: req_approval,
+                    child_trace_id: None,
+                    sources: Vec::new(),
+                    ..Default::default()
+                },
+                TokenUsage::default(),
+                Some((RunStatus::Failed, Some(err))),
+            );
+        }
+        JournalLookupOutcome::InFlightStarted(_) | JournalLookupOutcome::ExecuteLive => {
+            journal
+                .mark_recovery_point(step_id, pos_ctx.step_index, true)
+                .await;
+            if let Some(st) = step_timer {
+                st.end_replay_pause();
+            }
+            let is_side_effect = params
+                .registry
+                .is_side_effect_tool_call(&tc.function.name, &effective_args)
+                .await;
+            journal
+                .write_started(
+                    &tool_pos,
+                    "tool_call",
+                    Some(&tc.function.name),
+                    is_side_effect,
+                    None,
+                )
+                .await;
+            let call_t0 = Instant::now();
+            let det = params
+                .registry
+                .execute_tool_detailed(
+                    &tc.function.name,
+                    &effective_args,
+                    &params.resolver,
+                    &params.redactor,
+                    None,
+                )
+                .await;
+            let active_ms = call_t0.elapsed().as_millis() as u64;
+            let payload = JournalToolCallPayload {
+                outcome: det.outcome.clone(),
+                sources: det.sources.clone(),
+                sql_trace: det.sql_trace.clone(),
+                duration_ms: det.duration_ms,
+            };
+            journal.write_completed(&tool_pos, &payload, active_ms).await;
+            det
+        }
+    };
     let outcome = detailed.outcome;
     let sources = detailed.sources;
     let sql_trace = detailed.sql_trace;

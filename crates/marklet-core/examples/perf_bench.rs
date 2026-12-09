@@ -506,6 +506,7 @@ async fn bench_turso_finish_step() {
         latency_ms: 0,
         started_at: started_at.clone(),
         finished_at: None,
+        recovery_events: Vec::new(),
     };
     store.insert_run(&run).await.expect("insert run");
 
@@ -625,6 +626,7 @@ async fn seed_synthetic_db(dir: &TempDir) -> (PathBuf, String, String) {
             latency_ms: 45,
             started_at: ts.clone(),
             finished_at: Some(ts.clone()),
+            recovery_events: Vec::new(),
         };
         store.insert_run(&run).await.expect("insert synth run");
         for s_idx in 0..5usize {

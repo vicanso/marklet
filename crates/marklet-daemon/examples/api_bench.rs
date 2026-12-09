@@ -79,6 +79,7 @@ async fn main() {
             latency_ms: 35,
             started_at: ts.clone(),
             finished_at: Some(ts.clone()),
+            recovery_events: Vec::new(),
         };
         state.store.insert_run(&run).await.expect("insert run");
         for s_idx in 0..3usize {

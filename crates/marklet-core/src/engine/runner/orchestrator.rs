@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use chrono::Utc;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -17,10 +17,18 @@ use super::super::conversation::{
     build_turn_output_json, ConversationContext, QueuedRunTicket,
 };
 use super::super::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
+use super::super::journal::{
+    ExistingStepMatch, RunJournalSession, RunMetaPayload, StepPositionContext,
+};
+use super::super::recovery::{
+    compute_workflow_definition_hash, effective_lease_ttl_ms, is_recovery_fatal_error,
+    PausableActiveTimer,
+};
 use super::action_dispatch::execute_action_step_core;
 use super::budget_and_input::{
     apply_input_defaults, check_workflow_token_budget, current_eval_sandbox, current_test_sandbox,
     is_cancelled, resolve_step_llm_model, validate_run_input, ExecuteRunParams,
+    RunExecutionOptions, RunLeaseMeta, ACTIVE_LEASE_META,
 };
 use super::control_and_state::{
     apply_action_outcome_to_record, build_initial_step_record, execute_control_step,
@@ -52,9 +60,20 @@ pub async fn execute_workflow_run_with_origin(
 
 /// Executes a workflow run with an optional pre-enqueued conversation ticket.
 pub async fn execute_workflow_run_with_ticket(
+    params: ExecuteRunParams,
+    origin: Option<RunOrigin>,
+    queued_ticket: Option<QueuedRunTicket>,
+) -> Result<RunRecord, String> {
+    execute_workflow_run_with_options(params, origin, queued_ticket, RunExecutionOptions::default())
+        .await
+}
+
+/// Executes a workflow run with optional lease metadata and Run Recovery context.
+pub async fn execute_workflow_run_with_options(
     mut params: ExecuteRunParams,
     origin: Option<RunOrigin>,
     queued_ticket: Option<QueuedRunTicket>,
+    options: RunExecutionOptions,
 ) -> Result<RunRecord, String> {
     let resolved_input = apply_input_defaults(&params.workflow, &params.input);
     validate_run_input(&params.workflow, &resolved_input)?;
@@ -153,13 +172,35 @@ pub async fn execute_workflow_run_with_ticket(
     let initially_queued = ticket_bundle
         .as_ref()
         .is_some_and(|tb| tb.ticket.is_queued());
-    let started_at = ticket_bundle
+    let is_recovering = options.recovery.is_some();
+    let journal_enabled = !in_sandbox && !effective_origin.is_eval();
+    let started_at = options
+        .recovery
         .as_ref()
-        .and_then(|tb| tb.started_at.clone())
+        .map(|r| r.started_at.clone())
+        .or_else(|| {
+            ticket_bundle
+                .as_ref()
+                .and_then(|tb| tb.started_at.clone())
+        })
         .unwrap_or_else(|| Utc::now().to_rfc3339());
-    let already_inserted = ticket_bundle
-        .as_ref()
-        .is_some_and(|tb| tb.already_inserted);
+    let already_inserted = is_recovering
+        || options.already_inserted
+        || ticket_bundle
+            .as_ref()
+            .is_some_and(|tb| tb.already_inserted);
+    let existing_recovery_events = if is_recovering {
+        params
+            .store
+            .get_run_record(&params.trace_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.recovery_events)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let mut run = RunRecord {
         trace_id: params.trace_id.clone(),
@@ -185,12 +226,27 @@ pub async fn execute_workflow_run_with_ticket(
         latency_ms: 0,
         started_at,
         finished_at: None,
+        recovery_events: existing_recovery_events,
     };
+
+    let lease_ttl_ms = options.lease_ttl_ms.unwrap_or_else(effective_lease_ttl_ms);
+    let lease_exp_opt = options.executor_id.as_ref().map(|_| {
+        (Utc::now() + ChronoDuration::milliseconds(lease_ttl_ms as i64)).to_rfc3339()
+    });
 
     let _conv_guard = if let Some(tb) = ticket_bundle {
         if tb.ticket.is_queued() {
             if !already_inserted {
                 params.store.insert_run(&run).await?;
+                let _ = params
+                    .store
+                    .set_run_lease_and_meta(
+                        &run.trace_id,
+                        options.executor_id.as_deref(),
+                        lease_exp_opt.as_deref(),
+                        None,
+                    )
+                    .await;
                 let _ = params.events_tx.send(RunEvent::RunStarted { run: run.clone() });
             }
             match tb.ticket.acquire(params.cancel_token.as_ref()).await {
@@ -208,6 +264,9 @@ pub async fn execute_workflow_run_with_ticket(
                     run.error = Some("Cancelled by user".to_string());
                     run.finished_at = Some(Utc::now().to_rfc3339());
                     params.store.finish_run(&run).await?;
+                    if params.parent_trace_id.is_none() {
+                        let _ = params.store.delete_run_tree_journal(&run.trace_id).await;
+                    }
                     let _ = params.events_tx.send(RunEvent::RunFinished {
                         run: run.clone(),
                         autorun_streak: None,
@@ -219,16 +278,90 @@ pub async fn execute_workflow_run_with_ticket(
             let guard = tb.ticket.acquire(None).await.expect("already acquired");
             if !already_inserted {
                 params.store.insert_run(&run).await?;
+                let _ = params
+                    .store
+                    .set_run_lease_and_meta(
+                        &run.trace_id,
+                        options.executor_id.as_deref(),
+                        lease_exp_opt.as_deref(),
+                        None,
+                    )
+                    .await;
+            } else if !is_recovering {
+                run.status = RunStatus::Running;
+                let _ = params
+                    .store
+                    .update_run_status(&run.trace_id, RunStatus::Running)
+                    .await;
+                let _ = params
+                    .store
+                    .set_run_lease_and_meta(
+                        &run.trace_id,
+                        options.executor_id.as_deref(),
+                        lease_exp_opt.as_deref(),
+                        None,
+                    )
+                    .await;
             }
-            let _ = params.events_tx.send(RunEvent::RunStarted { run: run.clone() });
+            if !is_recovering {
+                let _ = params.events_tx.send(RunEvent::RunStarted { run: run.clone() });
+            }
             Some(guard)
         }
     } else {
         if !already_inserted {
             params.store.insert_run(&run).await?;
+            let _ = params
+                .store
+                .set_run_lease_and_meta(
+                    &run.trace_id,
+                    options.executor_id.as_deref(),
+                    lease_exp_opt.as_deref(),
+                    None,
+                )
+                .await;
         }
-        let _ = params.events_tx.send(RunEvent::RunStarted { run: run.clone() });
+        if !is_recovering {
+            let _ = params.events_tx.send(RunEvent::RunStarted { run: run.clone() });
+        }
         None
+    };
+
+    if journal_enabled && !is_recovering {
+        let def_hash = compute_workflow_definition_hash(ws_path, &params.workflow.name);
+        let _ = params
+            .store
+            .set_run_lease_and_meta(&run.trace_id, None, None, Some(&def_hash))
+            .await;
+    }
+
+    let workflow_timer = match &options.recovery {
+        Some(rec) => PausableActiveTimer::new(rec.initial_active_exec_ms, true),
+        None => PausableActiveTimer::new(0, false),
+    };
+    let journal = match &options.recovery {
+        Some(rec) => {
+            RunJournalSession::load_for_recovery(
+                run.trace_id.clone(),
+                run.workspace_id.clone(),
+                run.workflow_name.clone(),
+                params.store.clone(),
+                params.events_tx.clone(),
+                rec.previous_status.clone(),
+                rec.reason.clone(),
+                workflow_timer.clone(),
+            )
+            .await?
+        }
+        None => RunJournalSession::new_fresh(
+            run.trace_id.clone(),
+            run.workspace_id.clone(),
+            run.workflow_name.clone(),
+            params.store.clone(),
+            params.events_tx.clone(),
+            journal_enabled,
+            workflow_timer.clone(),
+        ),
     };
 
     let run_start = Instant::now();
@@ -245,56 +378,55 @@ pub async fn execute_workflow_run_with_ticket(
             .map(CancellationToken::child_token)
             .unwrap_or_default();
         params.cancel_token = Some(run_cancel.clone());
-        let watchdog_cancel = run_cancel.clone();
-        let watchdog_flag = timed_out.clone();
-        Some(tokio::spawn(async move {
-            tokio::select! {
-                _ = watchdog_cancel.cancelled() => {}
-                _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
-                    watchdog_flag.store(true, Ordering::SeqCst);
-                    watchdog_cancel.cancel();
-                }
-            }
-        }))
+        Some(workflow_timer.spawn_watchdog(
+            timeout_secs.saturating_mul(1_000),
+            run_cancel,
+            timed_out.clone(),
+        ))
     } else {
         None
     };
 
-    let active_conversation: Option<ConversationContext> = match &conv_scope {
-        ConvScope::None => None,
-        ConvScope::Inherit(c) => Some(c.clone()),
-        ConvScope::Own { key, policy } => {
-            if let Some(sb) = &sb_opt {
-                Some(sb.load_conversation(
-                    &params.workflow.name,
-                    key,
-                    policy.max_turns,
-                    policy.max_chars,
-                ))
-            } else if let Some(eb) = &eb_opt {
-                Some(eb.load_conversation(
-                    &params.workflow.name,
-                    key,
-                    policy.max_turns,
-                    policy.max_chars,
-                ))
-            } else {
-                let rows = params
-                    .store
-                    .load_conversation_turns(
-                        &params.workspace.id,
+    let replayed_meta = journal.load_run_meta();
+    let active_conversation: Option<ConversationContext> = if let Some(ref meta) = replayed_meta {
+        meta.conversation.clone()
+    } else {
+        match &conv_scope {
+            ConvScope::None => None,
+            ConvScope::Inherit(c) => Some(c.clone()),
+            ConvScope::Own { key, policy } => {
+                if let Some(sb) = &sb_opt {
+                    Some(sb.load_conversation(
                         &params.workflow.name,
                         key,
-                        policy.ttl_ms,
                         policy.max_turns,
-                    )
-                    .await?;
-                Some(ConversationContext {
-                    key: key.clone(),
-                    owner_workflow: params.workflow.name.clone(),
-                    max_chars: policy.max_chars,
-                    turns: rows.into_iter().map(|r| r.into_view()).collect(),
-                })
+                        policy.max_chars,
+                    ))
+                } else if let Some(eb) = &eb_opt {
+                    Some(eb.load_conversation(
+                        &params.workflow.name,
+                        key,
+                        policy.max_turns,
+                        policy.max_chars,
+                    ))
+                } else {
+                    let rows = params
+                        .store
+                        .load_conversation_turns(
+                            &params.workspace.id,
+                            &params.workflow.name,
+                            key,
+                            policy.ttl_ms,
+                            policy.max_turns,
+                        )
+                        .await?;
+                    Some(ConversationContext {
+                        key: key.clone(),
+                        owner_workflow: params.workflow.name.clone(),
+                        max_chars: policy.max_chars,
+                        turns: rows.into_iter().map(|r| r.into_view()).collect(),
+                    })
+                }
             }
         }
     };
@@ -307,16 +439,30 @@ pub async fn execute_workflow_run_with_ticket(
         .map(|(i, s)| (s.id.clone(), i))
         .collect();
 
-    let (run_timezone, run_now) = match crate::registry::connections::current_run_time() {
-        Some(rt) => rt,
-        None => {
-            let disk_ws = crate::config::workspace::load_workspace_config(ws_path).ok();
-            let tz = match disk_ws {
-                Some(cfg) => cfg.timezone,
-                None => params.registry.workspace_config().await.timezone,
-            };
-            crate::config::workspace::capture_run_time_metadata(Some(&tz))
+    let (run_timezone, run_now) = if let Some(meta) = replayed_meta {
+        (meta.run_timezone, meta.run_now)
+    } else {
+        let pair = match crate::registry::connections::current_run_time() {
+            Some(rt) => rt,
+            None => {
+                let disk_ws = crate::config::workspace::load_workspace_config(ws_path).ok();
+                let tz = match disk_ws {
+                    Some(cfg) => cfg.timezone,
+                    None => params.registry.workspace_config().await.timezone,
+                };
+                crate::config::workspace::capture_run_time_metadata(Some(&tz))
+            }
+        };
+        if !is_recovering {
+            journal
+                .record_run_meta(&RunMetaPayload {
+                    run_timezone: pair.0.clone(),
+                    run_now: pair.1.clone(),
+                    conversation: active_conversation.clone(),
+                })
+                .await;
         }
+        pair
     };
 
     let ctx = RunContext {
@@ -347,6 +493,7 @@ pub async fn execute_workflow_run_with_ticket(
         timeout_label.as_deref(),
         &watchdog_handle,
         in_sandbox,
+        &journal,
     ));
 
     let mut state = crate::registry::connections::current_run_state().unwrap_or_else(|| {
@@ -375,10 +522,17 @@ pub async fn execute_workflow_run_with_ticket(
     state.deferred_trace_steps =
         defer_patrol_jsonl.then(|| Arc::new(std::sync::Mutex::new(Vec::new())));
     let run_store = params.store.clone();
-    crate::registry::connections::ACTIVE_RUN_STORE
+    let lease_meta = RunLeaseMeta {
+        executor_id: options.executor_id,
+        lease_ttl_ms: options.lease_ttl_ms,
+    };
+    ACTIVE_LEASE_META
         .scope(
-            run_store,
-            crate::registry::connections::ACTIVE_RUN_STATE.scope(state, run_future),
+            lease_meta,
+            crate::registry::connections::ACTIVE_RUN_STORE.scope(
+                run_store,
+                crate::registry::connections::ACTIVE_RUN_STATE.scope(state, run_future),
+            ),
         )
         .await
 }
@@ -395,6 +549,7 @@ async fn execute_workflow_steps_loop(
     timeout_label: Option<&str>,
     watchdog_handle: &Option<tokio::task::JoinHandle<()>>,
     in_sandbox: bool,
+    journal: &Arc<RunJournalSession>,
 ) -> Result<RunRecord, String> {
     let mut cursor: usize = 0;
     let mut executed_steps: usize = 0;
@@ -473,6 +628,7 @@ async fn execute_workflow_steps_loop(
                 &timed_out,
                 timeout_label.as_deref(),
                 group_name,
+                journal,
             )
             .await?
             {
@@ -535,14 +691,27 @@ async fn execute_workflow_steps_loop(
             model_name.clone(),
             None,
         );
-        let _ = params.events_tx.send(RunEvent::StepStarted {
-            trace_id: run.trace_id.clone(),
-            session_id: run.session_id.clone(),
-            step_id: step_def.id.clone(),
-            step_type: step_record.step_type.clone(),
-            step_index: step_idx,
-        });
-        step_record.id = params.store.insert_step(&step_record).await?;
+        let skip_store_and_events = match journal.match_existing_step(step_idx, &step_def.id) {
+            ExistingStepMatch::AlreadyTerminal { id } => {
+                step_record.id = id;
+                true
+            }
+            ExistingStepMatch::ReplaceInPlace { id } => {
+                step_record.id = id;
+                false
+            }
+            ExistingStepMatch::InsertNew => {
+                let _ = params.events_tx.send(RunEvent::StepStarted {
+                    trace_id: run.trace_id.clone(),
+                    session_id: run.session_id.clone(),
+                    step_id: step_def.id.clone(),
+                    step_type: step_record.step_type.clone(),
+                    step_index: step_idx,
+                });
+                step_record.id = params.store.insert_step(&step_record).await?;
+                false
+            }
+        };
 
         let mut next_cursor: Option<usize> = None;
         let mut should_terminate = false;
@@ -580,6 +749,15 @@ async fn execute_workflow_steps_loop(
         let mut child_meta: Option<(String, String)> = None;
 
         if matches!(step_def.step_type, StepType::Branch | StepType::End) {
+            if !skip_store_and_events && journal.is_replaying_before_live() {
+                journal
+                    .mark_recovery_point(&step_def.id, step_idx, true)
+                    .await;
+                let _ = params
+                    .store
+                    .update_run_status(&run.trace_id, RunStatus::Running)
+                    .await;
+            }
             execute_control_step(
                 &params,
                 step_def,
@@ -596,6 +774,13 @@ async fn execute_workflow_steps_loop(
                 run_error = step_record.error.clone();
             }
         } else {
+            let pos_ctx = StepPositionContext {
+                step_index: step_idx,
+                step_id: step_def.id.clone(),
+                parallel_group: None,
+                visit_num: visit_count,
+                item_idx: None,
+            };
             let out = Box::pin(execute_action_step_core(
                 &params,
                 &run,
@@ -603,6 +788,8 @@ async fn execute_workflow_steps_loop(
                 &ctx,
                 model_name.as_deref(),
                 step_idx,
+                journal,
+                &pos_ctx,
             ))
             .await;
             let (cm, aborted_opt, _, _) = apply_action_outcome_to_record(
@@ -642,12 +829,20 @@ async fn execute_workflow_steps_loop(
             &step_def.id,
             &step_record,
             child_meta.as_ref(),
+            skip_store_and_events,
         )
         .await?;
+        if !skip_store_and_events {
+            journal.persist_active_exec_ms().await;
+        }
 
-        // Aborted runs (Rejected / Cancelled / workflow timeout) never route `on_error`.
+        // Aborted runs (Rejected / Cancelled / workflow timeout / fatal recovery errors) never route `on_error`.
         if matches!(step_record.status, RunStatus::Rejected | RunStatus::Cancelled)
             || timed_out.load(Ordering::SeqCst)
+            || step_record
+                .error
+                .as_deref()
+                .is_some_and(is_recovery_fatal_error)
         {
             break;
         }
@@ -717,6 +912,45 @@ async fn execute_workflow_steps_loop(
         run_error = Some(format!("Workflow timed out after {label}"));
     }
 
+    if terminal_status == RunStatus::Completed && run_error.is_none() {
+        if let Some((div_err, stale_aprs)) = journal.check_unconsumed_pending_waits() {
+            for apr in stale_aprs {
+                params
+                    .approval_broker
+                    .expire_diverged_approval(apr, &div_err)
+                    .await;
+            }
+            let now = Utc::now().to_rfc3339();
+            let _ = params
+                .store
+                .expire_pending_human_inputs_for_trace(&run.trace_id, "expired", &now)
+                .await;
+            terminal_status = RunStatus::Failed;
+            run_error = Some(div_err);
+        }
+    }
+
+    if run_error.as_deref().is_some_and(is_recovery_fatal_error) {
+        let err_str = run_error.clone().unwrap_or_default();
+        if let Ok(pending_aprs) = params
+            .store
+            .list_pending_approvals_with_position_for_trace(&run.trace_id)
+            .await
+        {
+            for (apr, _) in pending_aprs {
+                params
+                    .approval_broker
+                    .expire_diverged_approval(apr, &err_str)
+                    .await;
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        let _ = params
+            .store
+            .expire_pending_human_inputs_for_trace(&run.trace_id, "expired", &now)
+            .await;
+    }
+
     let final_output = last_output.map(|o| params.redactor.redact_str(&o));
     if terminal_status == RunStatus::Completed {
         if let Some(schema) = &params.workflow.output_schema {
@@ -730,8 +964,18 @@ async fn execute_workflow_steps_loop(
     run.status = terminal_status;
     run.final_output = final_output;
     run.error = run_error.map(|e| params.redactor.redact_str(&e));
-    run.latency_ms = run_start.elapsed().as_millis() as u64;
+    run.latency_ms = if journal.is_recovering {
+        DateTime::parse_from_rfc3339(&run.started_at)
+            .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_milliseconds().max(0) as u64)
+            .unwrap_or_else(|_| run_start.elapsed().as_millis() as u64)
+    } else {
+        run_start.elapsed().as_millis() as u64
+    };
     run.finished_at = Some(Utc::now().to_rfc3339());
+    journal.persist_active_exec_ms().await;
+    if let Ok(Some(latest)) = params.store.get_run_record(&run.trace_id).await {
+        run.recovery_events = latest.recovery_events;
+    }
 
     if params.depth == 0 {
         capture_sandbox_root_context(&run, &ctx);
@@ -792,6 +1036,9 @@ async fn execute_workflow_steps_loop(
     }
 
     params.store.finish_run(&run).await?;
+    if params.parent_trace_id.is_none() {
+        let _ = params.store.delete_run_tree_journal(&run.trace_id).await;
+    }
     let autorun_outcome = if !in_sandbox {
         params
             .store

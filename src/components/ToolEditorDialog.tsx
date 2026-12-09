@@ -92,6 +92,7 @@ export function ToolEditorDialog(props: {
   const timeoutMs = signal<number | null>(10000);
   const maxOutputChars = signal<number | null>(8000);
   const requireApproval = signal(false);
+  const approvalTimeout = signal("");
   const errorMsg = signal<string | null>(null);
   const saving = signal(false);
 
@@ -134,6 +135,7 @@ export function ToolEditorDialog(props: {
     timeoutMs.set(next.timeoutMs);
     maxOutputChars.set(next.maxOutputChars);
     requireApproval.set(next.requireApproval);
+    approvalTimeout.set(next.approvalTimeout);
   });
 
   const handleParseQuickCommand = () => {
@@ -232,6 +234,7 @@ export function ToolEditorDialog(props: {
       timeoutMs: timeoutMs(),
       maxOutputChars: maxOutputChars(),
       requireApproval: requireApproval(),
+      approvalTimeout: approvalTimeout(),
     });
     if (!payload) {
       errorMsg.set(error ?? L("Invalid tool configuration.", "工具配置无效。"));
@@ -384,6 +387,8 @@ export function ToolEditorDialog(props: {
             <ToolApprovalSwitchRow
               checked={requireApproval()}
               onChange={(val) => requireApproval.set(val)}
+              approvalTimeout={approvalTimeout()}
+              onApprovalTimeoutChange={(val) => approvalTimeout.set(val)}
             />
 
             <AdvancedSection

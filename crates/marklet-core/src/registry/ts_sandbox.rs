@@ -927,6 +927,7 @@ mod tests {
             timeout_ms,
             max_output_chars: 16_000,
             require_approval: false,
+            approval_timeout: None,
             parameters: None,
             output_schema: None,
             source_file: None,

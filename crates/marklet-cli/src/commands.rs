@@ -67,7 +67,7 @@ pub(super) async fn cmd_serve(
         marklet_home: marklet_home.clone(),
         host: host.clone(),
         port,
-        approval_timeout_ms: 300_000,
+        approval_timeout_ms: marklet_core::config::workflow::DEFAULT_APPROVAL_TIMEOUT_MS,
     })
     .await?;
 

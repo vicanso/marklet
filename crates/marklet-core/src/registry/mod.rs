@@ -84,6 +84,8 @@ pub struct UnifiedToolInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
     pub require_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_timeout_ms: Option<u64>,
     pub timeout_ms: u64,
     pub max_output_chars: usize,
 }

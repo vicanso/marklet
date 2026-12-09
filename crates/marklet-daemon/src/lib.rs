@@ -9,6 +9,7 @@ mod state_connections;
 mod state_evals;
 mod state_networks;
 mod state_panels;
+mod state_recovery;
 mod state_registry;
 mod state_runs_and_services;
 mod state_workflows;
@@ -56,6 +57,8 @@ pub(crate) struct CachedWorkflowDir {
 /// Shared daemon state managing workspaces, active runs, approvals, schedules, triggers, and services.
 pub struct DaemonState {
     pub marklet_home: PathBuf,
+    pub executor_id: String,
+    pub lease_ttl_ms: u64,
     pub store: Arc<TursoStore>,
     pub events_tx: broadcast::Sender<RunEvent>,
     pub approval_broker: Arc<ApprovalBroker>,
@@ -92,6 +95,8 @@ pub struct DaemonState {
         std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>>>,
     pub(crate) knowledge_watcher_started: AtomicBool,
     pub(crate) _scheduler_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
+    pub(crate) _lease_renew_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
+    pub(crate) _lease_adopt_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub(crate) panel_sessions:
         RwLock<HashMap<(String, String), marklet_core::panels::PanelSessionHandle>>,
     pub(crate) active_panel_workspace: RwLock<Option<String>>,

@@ -4,6 +4,7 @@ import { L } from "../lib/i18n";
 import { getNotificationPrefs, savePersistedSessionFilters } from "../lib/preferences";
 import { isTerminalRunStatus } from "../lib/statusFormat";
 import {
+  planApprovalExpiredNotification,
   planApprovalNotification,
   planFailureNotification,
   planHumanInputNotification,
@@ -887,6 +888,25 @@ async function notifyPendingApproval(apr: ApprovalRequestRecord) {
   await deliverSystemNotification(plan);
 }
 
+async function notifyApprovalExpired(apr: ApprovalRequestRecord) {
+  const plan = planApprovalExpiredNotification(
+    apr,
+    getNotificationPrefs(),
+    untracked(getWorkflows),
+  );
+  if (!plan) return;
+  if (untracked(isWindowVisible)) {
+    pushToast({
+      id: `apr_expired_${apr.approval_id}`,
+      title: plan.title,
+      description: plan.body,
+      tone: "warning",
+      timeoutMs: 8000,
+    });
+  }
+  await deliverSystemNotification(plan);
+}
+
 async function notifyPendingHumanInput(
   req: Pick<HumanInputRequestRecord, "request_id" | "trace_id" | "workflow_name" | "step_id" | "prompt">,
 ) {
@@ -1045,7 +1065,9 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       if (daemonReady) {
         void refreshApprovals();
       }
-      void notifyPendingApproval(apr);
+      if (!evt.data.rearmed) {
+        void notifyPendingApproval(apr);
+      }
       break;
     }
     case "approval_resolved": {
@@ -1058,13 +1080,14 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       if (daemonReady) {
         void refreshApprovals();
       }
+      void notifyApprovalExpired(apr);
       break;
     }
     case "human_input_requested": {
-      const req = evt.data;
+      const { rearmed, ...req } = evt.data;
       storeSignals.pendingHumanInputs.update((list) => {
         const filtered = list.filter((item) => item.request_id !== req.request_id);
-        return [{ ...req, created_at: new Date().toISOString() }, ...filtered];
+        return [{ ...req, created_at: req.created_at || new Date().toISOString() }, ...filtered];
       });
       updateDockBadge(untracked(getPendingAttentionCount));
       backgroundDirty.sessions = true;
@@ -1072,7 +1095,9 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       if (daemonReady) {
         void refreshHumanInputs();
       }
-      void notifyPendingHumanInput(req);
+      if (!rearmed) {
+        void notifyPendingHumanInput(req);
+      }
       break;
     }
     case "human_input_resolved": {
@@ -1087,6 +1112,15 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       backgroundDirty.watchedTrace = true;
       if (daemonReady) {
         void refreshHumanInputs();
+      }
+      break;
+    }
+    case "run_recovered": {
+      backgroundDirty.sessions = true;
+      backgroundDirty.health = true;
+      backgroundDirty.stats = true;
+      if (isWatchingTrace(evt.data.trace_id)) {
+        backgroundDirty.watchedTrace = true;
       }
       break;
     }
@@ -1251,7 +1285,9 @@ export function handleIncomingEvent(evt: RunEvent) {
         scheduleVisibleEventRefresh({ sessions: true, stats: true });
       }
       refreshIfWatchingTrace(apr.trace_id, { immediate: true, skipFeedback: true });
-      void notifyPendingApproval(apr);
+      if (!evt.data.rearmed) {
+        void notifyPendingApproval(apr);
+      }
       break;
     }
     case "approval_resolved": {
@@ -1263,13 +1299,14 @@ export function handleIncomingEvent(evt: RunEvent) {
         scheduleVisibleEventRefresh({ stats: true });
       }
       refreshIfWatchingTrace(apr.trace_id, { immediate: true, skipFeedback: true });
+      void notifyApprovalExpired(apr);
       break;
     }
     case "human_input_requested": {
-      const req = evt.data;
+      const { rearmed, ...req } = evt.data;
       storeSignals.pendingHumanInputs.update((list) => {
         const filtered = list.filter((item) => item.request_id !== req.request_id);
-        return [{ ...req, created_at: new Date().toISOString() }, ...filtered];
+        return [{ ...req, created_at: req.created_at || new Date().toISOString() }, ...filtered];
       });
       updateDockBadge(getPendingAttentionCount());
       if (daemonReady) {
@@ -1277,7 +1314,9 @@ export function handleIncomingEvent(evt: RunEvent) {
         scheduleVisibleEventRefresh({ sessions: true });
       }
       refreshIfWatchingTrace(req.trace_id, { immediate: true, skipFeedback: true });
-      void notifyPendingHumanInput(req);
+      if (!rearmed) {
+        void notifyPendingHumanInput(req);
+      }
       break;
     }
     case "human_input_resolved": {
@@ -1293,6 +1332,13 @@ export function handleIncomingEvent(evt: RunEvent) {
         scheduleVisibleEventRefresh({ sessions: true });
       }
       refreshIfWatchingTrace(ev.trace_id, { immediate: true, skipFeedback: true });
+      break;
+    }
+    case "run_recovered": {
+      if (daemonReady) {
+        scheduleVisibleEventRefresh({ sessions: true, health: true, stats: true });
+      }
+      refreshIfWatchingTrace(evt.data.trace_id, { immediate: true, skipFeedback: true });
       break;
     }
     case "run_finished": {

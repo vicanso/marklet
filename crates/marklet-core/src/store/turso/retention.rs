@@ -241,6 +241,20 @@ impl TursoStore {
             .map_err(|e| e.to_string())?;
 
             conn.execute(
+                &format!("DELETE FROM human_inputs WHERE trace_id IN ({placeholders})"),
+                bind.clone(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+            conn.execute(
+                &format!("DELETE FROM run_journal WHERE trace_id IN ({placeholders})"),
+                bind.clone(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+            conn.execute(
                 &format!(
                     "DELETE FROM feedback WHERE run_id IN ({placeholders}) AND (rating != 'down' OR resolved_at IS NOT NULL)"
                 ),
@@ -268,6 +282,18 @@ impl TursoStore {
                 .await
                 .map_err(|e| e.to_string())?;
             deleted_steps += orphan_steps as usize;
+            conn.execute(
+                "DELETE FROM run_journal WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.trace_id = run_journal.trace_id)",
+                (),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM human_inputs WHERE NOT EXISTS (SELECT 1 FROM runs r WHERE r.trace_id = human_inputs.trace_id)",
+                (),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
         }
 
         if let Some(cutoff) = cutoff_opt {

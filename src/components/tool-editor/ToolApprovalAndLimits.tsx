@@ -62,13 +62,13 @@ export function ToolDialogFooter(props: {
 export function ToolApprovalSwitchRow(props: {
   checked: boolean;
   onChange: (checked: boolean) => void;
+  approvalTimeout?: string;
+  onApprovalTimeoutChange?: (val: string) => void;
 }) {
   return (
     <View
       style={{
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "space-between",
+        gap: 12,
         padding: 12,
         borderRadius: corner.field,
         borderCurve: "continuous",
@@ -77,22 +77,46 @@ export function ToolApprovalSwitchRow(props: {
         backgroundColor: alpha(colors.text, 0.025),
       }}
     >
-      <View style={{ flex: 1, paddingRight: 12, gap: 2 }}>
-        <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
-          {L("Require human approval", "执行前需要人工审批")}
-        </Text>
-        <Text style={{ fontSize: 12, color: colors.muted }}>
-          {L(
-            "Pause the run and ask for confirmation before running this tool.",
-            "开启后每次调用此工具都会先暂停并等待人工批准。",
-          )}
-        </Text>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+        }}
+      >
+        <View style={{ flex: 1, paddingRight: 12, gap: 2 }}>
+          <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
+            {L("Require human approval", "执行前需要人工审批")}
+          </Text>
+          <Text style={{ fontSize: 12, color: colors.muted }}>
+            {L(
+              "Pause the run and ask for confirmation before running this tool.",
+              "开启后每次调用此工具都会先暂停并等待人工批准。",
+            )}
+          </Text>
+        </View>
+        <Switch
+          testID="tool-require-approval-switch"
+          checked={props.checked}
+          onChange={props.onChange}
+        />
       </View>
-      <Switch
-        testID="tool-require-approval-switch"
-        checked={props.checked}
-        onChange={props.onChange}
-      />
+      <If when={props.checked}>
+        <Field
+          label={L("Approval wait timeout (optional)", "审批等待超时（可选）")}
+          description={L(
+            "Defaults to 24h (max 7d). Examples: 30m, 4h, 3d.",
+            "默认等待 24h，最长 7d。例如：30m、4h、3d。",
+          )}
+        >
+          <Input
+            testID="tool-approval-timeout-input"
+            value={props.approvalTimeout ?? ""}
+            placeholder="24h"
+            onChange={(val) => props.onApprovalTimeoutChange?.(val)}
+          />
+        </Field>
+      </If>
     </View>
   );
 }
@@ -184,6 +208,7 @@ export function resolveInitialToolDraft(
       timeoutMs: 10000,
       maxOutputChars: 8000,
       requireApproval: false,
+      approvalTimeout: "",
     };
   }
   const explicit =
@@ -229,5 +254,6 @@ export function resolveInitialToolDraft(
     timeoutMs: init.timeout_ms ?? 10000,
     maxOutputChars: init.max_output_chars ?? 8000,
     requireApproval: Boolean(init.require_approval),
+    approvalTimeout: init.approval_timeout ?? "",
   };
 }

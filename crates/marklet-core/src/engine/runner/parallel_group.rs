@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use futures::future::join_all;
@@ -10,6 +11,8 @@ use crate::config::template::RunContext;
 use crate::config::workflow::{StepDefinition, StepType};
 
 use super::super::events::{RunEvent, RunRecord, RunStatus, StepExecutionRecord};
+use super::super::journal::{ExistingStepMatch, RunJournalSession, StepPositionContext};
+use super::super::recovery::is_recovery_fatal_error;
 use super::action_dispatch::execute_action_step_core;
 use super::budget_and_input::{
     current_eval_sandbox, is_cancelled, resolve_step_llm_model, ExecuteRunParams,
@@ -39,6 +42,7 @@ pub(super) async fn execute_parallel_group_step(
     timed_out: &AtomicBool,
     timeout_label: Option<&str>,
     group_name: String,
+    journal: &Arc<RunJournalSession>,
 ) -> Result<ParallelGroupDisposition, String> {
     let step_def = &params.workflow.steps[cursor];
     let mut end_idx = cursor;
@@ -131,7 +135,7 @@ pub(super) async fn execute_parallel_group_step(
     *executed_steps += member_count;
     ctx.executed_steps = *executed_steps;
 
-    let mut records: Vec<(usize, &StepDefinition, usize, usize, StepExecutionRecord)> =
+    let mut records: Vec<(usize, &StepDefinition, usize, usize, StepExecutionRecord, bool)> =
         Vec::with_capacity(member_count);
     for offset in 0..member_count {
         let m_idx = cursor + offset;
@@ -155,15 +159,28 @@ pub(super) async fn execute_parallel_group_step(
             m_model,
             Some(group_name.clone()),
         );
-        let _ = params.events_tx.send(RunEvent::StepStarted {
-            trace_id: run.trace_id.clone(),
-            session_id: run.session_id.clone(),
-            step_id: m_def.id.clone(),
-            step_type: rec.step_type.clone(),
-            step_index: m_step_idx,
-        });
-        rec.id = params.store.insert_step(&rec).await?;
-        records.push((m_idx, m_def, m_visit, m_step_idx, rec));
+        let skip_store_and_events = match journal.match_existing_step(m_step_idx, &m_def.id) {
+            ExistingStepMatch::AlreadyTerminal { id } => {
+                rec.id = id;
+                true
+            }
+            ExistingStepMatch::ReplaceInPlace { id } => {
+                rec.id = id;
+                false
+            }
+            ExistingStepMatch::InsertNew => {
+                let _ = params.events_tx.send(RunEvent::StepStarted {
+                    trace_id: run.trace_id.clone(),
+                    session_id: run.session_id.clone(),
+                    step_id: m_def.id.clone(),
+                    step_type: rec.step_type.clone(),
+                    step_index: m_step_idx,
+                });
+                rec.id = params.store.insert_step(&rec).await?;
+                false
+            }
+        };
+        records.push((m_idx, m_def, m_visit, m_step_idx, rec, skip_store_and_events));
     }
 
     let ctx_ref: &RunContext = &*ctx;
@@ -179,10 +196,19 @@ pub(super) async fn execute_parallel_group_step(
     };
     let group_params_ref = &group_params;
     let group_cancel_ref = &group_cancel;
+    let group_name_ref = group_name.as_str();
 
-    let member_futs = records.iter().map(|(_, m_def, _, m_step_idx, rec)| {
+    let member_futs = records.iter().map(|(_, m_def, m_visit, m_step_idx, rec, _)| {
         let model_opt = rec.model.as_deref();
         let s_idx = *m_step_idx;
+        let visit_n = *m_visit;
+        let pos_ctx = StepPositionContext {
+            step_index: s_idx,
+            step_id: m_def.id.clone(),
+            parallel_group: Some(group_name_ref.to_string()),
+            visit_num: visit_n,
+            item_idx: None,
+        };
         async move {
             let buf = std::sync::Arc::new(
                 crate::registry::connections::BufferedSourceRecorder::new(),
@@ -197,6 +223,8 @@ pub(super) async fn execute_parallel_group_step(
                         ctx_ref,
                         model_opt,
                         s_idx,
+                        journal,
+                        &pos_ctx,
                     ))
                     .await;
                     if out.aborted.is_some() {
@@ -214,7 +242,7 @@ pub(super) async fn execute_parallel_group_step(
     let mut aborted_group: Option<(RunStatus, Option<String>)> = None;
     let mut first_failed: Option<(&StepDefinition, RunStatus, Option<String>)> = None;
 
-    for ((_, m_def, m_visit, _, mut rec), (mut out, buf)) in
+    for ((_, m_def, m_visit, _, mut rec, skip_store_and_events), (mut out, buf)) in
         records.into_iter().zip(outcomes.into_iter())
     {
         let replacements = crate::registry::connections::commit_buffered_sources(&buf);
@@ -248,10 +276,15 @@ pub(super) async fn execute_parallel_group_step(
             &m_def.id,
             &rec,
             child_meta.as_ref(),
+            skip_store_and_events,
         )
         .await?;
 
-        if matches!(rec.status, RunStatus::Rejected | RunStatus::Cancelled) {
+        let is_fatal_rec = rec
+            .error
+            .as_deref()
+            .is_some_and(is_recovery_fatal_error);
+        if matches!(rec.status, RunStatus::Rejected | RunStatus::Cancelled) || is_fatal_rec {
             let should_override = match (&aborted_group, rec.status) {
                 (None, _) => true,
                 (Some((RunStatus::Cancelled, _)), RunStatus::Rejected)
@@ -259,6 +292,7 @@ pub(super) async fn execute_parallel_group_step(
                 {
                     true
                 }
+                (Some((RunStatus::Cancelled, _)), RunStatus::Failed) if is_fatal_rec => true,
                 _ => false,
             };
             if should_override {
@@ -268,6 +302,7 @@ pub(super) async fn execute_parallel_group_step(
             first_failed = Some((m_def, rec.status, rec.error.clone()));
         }
     }
+    journal.persist_active_exec_ms().await;
 
     if timed_out.load(Ordering::SeqCst) {
         let label = timeout_label.unwrap_or("configured limit");

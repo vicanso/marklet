@@ -126,6 +126,7 @@ async fn bash_tool_prevents_shell_injection_and_validates_schema() {
         timeout_ms: 2000,
         max_output_chars: 100,
         require_approval: false,
+        approval_timeout: None,
         parameters: Some(json!({
             "type": "object",
             "properties": { "val": { "type": "string" } },
@@ -202,7 +203,7 @@ async fn end_to_end_workflow_with_mcp_approval_and_jsonl() {
     let broker_clone = broker.clone();
     let approver_task = tokio::spawn(async move {
         while let Ok(evt) = events_rx.recv().await {
-            if let RunEvent::ApprovalRequested { approval } = evt {
+            if let RunEvent::ApprovalRequested { approval, .. } = evt {
                 broker_clone
                     .decide(
                         &approval.approval_id,
@@ -250,7 +251,7 @@ async fn end_to_end_workflow_with_mcp_approval_and_jsonl() {
     .expect("run completes");
 
     approver_task.await.unwrap();
-    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.status, RunStatus::Completed, "run.error={:?}", run.error);
     assert!(
         run.final_output
             .as_deref()
@@ -310,7 +311,7 @@ async fn approval_rejected_in_llm_loop_returns_graceful_reply() {
     let broker_clone = broker.clone();
     let approver_task = tokio::spawn(async move {
         while let Ok(evt) = events_rx.recv().await {
-            if let RunEvent::ApprovalRequested { approval } = evt {
+            if let RunEvent::ApprovalRequested { approval, .. } = evt {
                 broker_clone
                     .decide(
                         &approval.approval_id,
@@ -358,7 +359,7 @@ async fn approval_rejected_in_llm_loop_returns_graceful_reply() {
     .expect("run finishes gracefully");
 
     approver_task.await.unwrap();
-    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.status, RunStatus::Completed, "run.error={:?}", run.error);
     assert!(
         run.final_output
             .as_deref()
@@ -420,7 +421,7 @@ steps:
     let broker_clone = broker.clone();
     let approver_task = tokio::spawn(async move {
         while let Ok(evt) = events_rx.recv().await {
-            if let RunEvent::ApprovalRequested { approval } = evt {
+            if let RunEvent::ApprovalRequested { approval, .. } = evt {
                 broker_clone
                     .decide(
                         &approval.approval_id,
@@ -692,7 +693,7 @@ visits={{loop.visits.classify}} steps={{loop.step_count}}
     .await
     .unwrap();
 
-    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.status, RunStatus::Completed, "run.error={:?}", run.error);
     let detail = store.get_run_detail("trace_loop_1").await.unwrap().unwrap();
     let final_step = detail.steps.iter().find(|s| s.step_id == "final_reply").unwrap();
     assert!(final_step.input_summary.contains("visits=2"), "summary: {}", final_step.input_summary);
@@ -1264,7 +1265,7 @@ steps:
     let approver_task = tokio::spawn(async move {
         let mut approved_count = 0usize;
         while let Ok(ev) = events_rx.recv().await {
-            if let RunEvent::ApprovalRequested { approval } = ev {
+            if let RunEvent::ApprovalRequested { approval, .. } = ev {
                 let _ = broker_bg
                     .decide(
                         &approval.approval_id,
@@ -1695,6 +1696,7 @@ export default async function (input: Payload, ctx: { hash: (a: "sha1" | "sha256
         timeout_ms: 3000,
         max_output_chars: 4000,
         require_approval: false,
+        approval_timeout: None,
         parameters: Some(json!({
             "type": "object",
             "properties": {
@@ -1804,6 +1806,7 @@ export default async function (
         timeout_ms: 8000,
         max_output_chars: 4000,
         require_approval: false,
+        approval_timeout: None,
         parameters: Some(json!({
             "type": "object",
             "properties": { "echo": { "type": "string" } },
@@ -2321,7 +2324,7 @@ hello
     let broker_clone = broker.clone();
     let approver_task = tokio::spawn(async move {
         while let Ok(evt) = events_rx.recv().await {
-            if let RunEvent::ApprovalRequested { approval } = evt {
+            if let RunEvent::ApprovalRequested { approval, .. } = evt {
                 broker_clone
                     .decide(
                         &approval.approval_id,
@@ -3171,6 +3174,7 @@ Reply briefly with ok.
             finished_at: Some((chrono::Utc::now() - Duration::hours(2)).to_rfc3339()),
             conversation_key: None,
             conversation_owner: None,
+            recovery_events: Vec::new(),
         })
         .await
         .unwrap();
@@ -3231,6 +3235,7 @@ Reply briefly with ok.
             finished_at: Some((chrono::Utc::now() - Duration::minutes(5)).to_rfc3339()),
             conversation_key: None,
             conversation_owner: None,
+            recovery_events: Vec::new(),
         })
         .await
         .unwrap();
@@ -3400,6 +3405,7 @@ async fn evaluate_workflow_token_budget_reports_usage_remaining_exceeded_and_res
         finished_at: Some((now - Duration::minutes(ago_mins)).to_rfc3339()),
         conversation_key: None,
         conversation_owner: None,
+        recovery_events: Vec::new(),
     };
 
     // Expired run outside 1h window (ignored)
@@ -4322,6 +4328,8 @@ steps:
     )
     .unwrap();
 
+    let _ = marklet_core::shell_env::effective_path();
+
     let run = execute_workflow_run(ExecuteRunParams {
         trace_id: "trc_step_to".to_string(),
         session_id: "sess_step_to".to_string(),
@@ -4348,7 +4356,7 @@ steps:
     .await
     .unwrap();
 
-    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.status, RunStatus::Completed, "run.error={:?}", run.error);
     let detail = store.get_run_detail("trc_step_to").await.unwrap().unwrap();
     assert_eq!(detail.steps[0].attempts, 2);
 }
@@ -4406,7 +4414,7 @@ async fn phase0_rejected_and_cancelled_never_retried_or_on_error() {
     let broker_bg = broker.clone();
     let rejecter = tokio::spawn(async move {
         while let Ok(ev) = events_rx.recv().await {
-            if let RunEvent::ApprovalRequested { approval } = ev {
+            if let RunEvent::ApprovalRequested { approval, .. } = ev {
                 let _ = broker_bg
                     .decide(
                         &approval.approval_id,
@@ -5130,7 +5138,7 @@ steps:
     .await
     .unwrap();
 
-    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.status, RunStatus::Completed, "run.error={:?}", run.error);
     assert_eq!(run.final_output.as_deref(), Some("from_a:a"));
 
     let detail = store.get_run_detail("trc_cm_1").await.unwrap().unwrap();
@@ -5421,7 +5429,7 @@ Hello {{input.name}}
     })
     .await
     .unwrap();
-    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.status, RunStatus::Completed, "run.error={:?}", run.error);
     let det = store.get_run_detail(&run.trace_id).await.unwrap().unwrap();
     assert_eq!(det.steps[0].model.as_deref(), Some("mock-smart"));
 
@@ -5589,7 +5597,7 @@ Explain {{input.topic}} in three bullet points.
     })
     .await
     .unwrap();
-    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.status, RunStatus::Completed, "run.error={:?}", run.error);
     let detail = store.get_run_detail(&run.trace_id).await.unwrap().unwrap();
     assert_eq!(detail.steps.len(), 1);
     assert_eq!(detail.steps[0].step_id, "main");
@@ -6174,7 +6182,7 @@ A=[{{context.a}}|{{context.a.last}}] B=[{{context.b.last}}]
     })
     .await
     .unwrap();
-    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(run.status, RunStatus::Completed, "run.error={:?}", run.error);
     assert_eq!(
         run.final_output.as_deref(),
         Some("A=[|] B=[BETA_KEEP_ME]")
@@ -6759,7 +6767,7 @@ Run gated_helper.
     let broker_c = broker.clone();
     tokio::spawn(async move {
         while let Ok(ev) = rx.recv().await {
-            if let RunEvent::ApprovalRequested { approval } = ev {
+            if let RunEvent::ApprovalRequested { approval, .. } = ev {
                 let _ = broker_c
                     .decide(
                         &approval.approval_id,
@@ -7124,7 +7132,7 @@ steps:
     let broker2_c = broker2.clone();
     tokio::spawn(async move {
         while let Ok(ev) = rx2.recv().await {
-            if let RunEvent::ApprovalRequested { approval } = ev {
+            if let RunEvent::ApprovalRequested { approval, .. } = ev {
                 if approval.arguments.get("id").and_then(|v| v.as_str()) == Some("b") {
                     let _ = broker2_c
                         .decide(
@@ -7444,7 +7452,7 @@ steps:
     let broker3_c = broker3.clone();
     tokio::spawn(async move {
         while let Ok(ev) = rx3.recv().await {
-            if let RunEvent::ApprovalRequested { approval } = ev {
+            if let RunEvent::ApprovalRequested { approval, .. } = ev {
                 if approval.arguments.get("msg").and_then(|v| v.as_str()) == Some("two") {
                     let _ = broker3_c
                         .decide(
@@ -7557,7 +7565,7 @@ steps:
     let broker_c = broker.clone();
     tokio::spawn(async move {
         while let Ok(ev) = rx.recv().await {
-            if let RunEvent::ApprovalRequested { approval } = ev {
+            if let RunEvent::ApprovalRequested { approval, .. } = ev {
                 // First attempt with invalid schema fails Validation and preserves Pending status
                 let err = broker_c
                     .decide_checked(
@@ -7729,12 +7737,14 @@ deploying {{steps.ask_env.output.env}}
                 let bad = broker_c
                     .human_inputs
                     .submit(&request_id, json!({ "env": "invalid_env" }))
+                    .await
                     .expect_err("expected invalid enum error");
                 assert!(matches!(bad, DecideError::Validation(_)), "{bad:?}");
 
                 broker_c
                     .human_inputs
                     .submit(&request_id, json!({ "env": "prod" }))
+                    .await
                     .unwrap();
                 break;
             }
@@ -9073,6 +9083,7 @@ async fn ts_sandbox_fetch_allowlist_redirects_and_secret_redaction() {
         timeout_ms: 5000,
         max_output_chars: 4000,
         require_approval: false,
+        approval_timeout: None,
         parameters: Some(json!({ "type": "object", "properties": { "path": { "type": "string" } } })),
         output_schema: None,
         source_file: None,
@@ -9382,6 +9393,7 @@ export default async function (input: Record<string, unknown>, ctx: any) {
         timeout_ms: 5000,
         max_output_chars: 4000,
         require_approval: false,
+        approval_timeout: None,
         parameters: None,
         output_schema: None,
         source_file: None,
@@ -10929,7 +10941,7 @@ steps:
             .expect("approval timeout")
             .unwrap()
         {
-            RunEvent::ApprovalRequested { approval } if approval.trace_id == "trc_fifo_a1" => {
+            RunEvent::ApprovalRequested { approval, .. } if approval.trace_id == "trc_fifo_a1" => {
                 break approval.approval_id;
             }
             _ => {}
@@ -11245,7 +11257,7 @@ not_valid_json
         Some("ttl-k".to_string()),
     )));
     let rej_aid = loop {
-        if let RunEvent::ApprovalRequested { approval } = events_rx.recv().await.unwrap() {
+        if let RunEvent::ApprovalRequested { approval, .. } = events_rx.recv().await.unwrap() {
             if approval.trace_id == "trc_err_rej" {
                 break approval.approval_id;
             }
@@ -11286,7 +11298,7 @@ not_valid_json
     p_cancel.cancel_token = Some(cancel_tok.clone());
     let h_can = tokio::spawn(execute_workflow_run(p_cancel));
     loop {
-        if let RunEvent::ApprovalRequested { approval } = events_rx.recv().await.unwrap() {
+        if let RunEvent::ApprovalRequested { approval, .. } = events_rx.recv().await.unwrap() {
             if approval.trace_id == "trc_err_cancel" {
                 cancel_tok.cancel();
                 break;
@@ -11551,7 +11563,7 @@ Look up info using the helper workflow.
         Some("K_held".to_string()),
     )));
     let hold_aid = loop {
-        if let RunEvent::ApprovalRequested { approval } = events_rx.recv().await.unwrap() {
+        if let RunEvent::ApprovalRequested { approval, .. } = events_rx.recv().await.unwrap() {
             if approval.trace_id == "trc_hold_kheld" {
                 break approval.approval_id;
             }
@@ -11682,7 +11694,7 @@ steps:
         Some("cap-k".to_string()),
     )));
     let aid1 = loop {
-        if let RunEvent::ApprovalRequested { approval } = events_rx.recv().await.unwrap() {
+        if let RunEvent::ApprovalRequested { approval, .. } = events_rx.recv().await.unwrap() {
             if approval.trace_id == "trc_cap_1" {
                 break approval.approval_id;
             }
@@ -12863,6 +12875,7 @@ eval_ok
         latency_ms: 50,
         started_at: chrono::Utc::now().to_rfc3339(),
         finished_at: Some(chrono::Utc::now().to_rfc3339()),
+        recovery_events: Vec::new(),
     };
     store.insert_run(&dbg_tok_run).await.unwrap();
     let stats_after_dbg = store.aggregate_stats(Some("ws_p10"), None).await.unwrap();
@@ -12959,4 +12972,453 @@ Bad net.
         "unexpected warning when office is configured: {clean_diags:?}"
     );
 }
+
+#[tokio::test]
+async fn m3_waiting_windows_and_approval_timeout_diagnostics() {
+    use marklet_core::config::connections::ConnectionsYamlFile;
+    use marklet_core::config::tools::{
+        parse_tools_yaml, validate_tools_diagnostics_with_connections,
+    };
+    use marklet_core::config::workflow::{
+        parse_approval_timeout, parse_input_step_timeout, validate_workflow_with_options,
+        WorkflowValidationOptions, DEFAULT_APPROVAL_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS,
+    };
+
+    assert_eq!(DEFAULT_APPROVAL_TIMEOUT_MS, 24 * 60 * 60 * 1000);
+    assert_eq!(MAX_WAIT_TIMEOUT_MS, 7 * 24 * 60 * 60 * 1000);
+    assert_eq!(parse_approval_timeout("48h").unwrap().1, 48 * 3_600_000);
+    assert_eq!(parse_approval_timeout("7d").unwrap().1, MAX_WAIT_TIMEOUT_MS);
+    assert!(parse_approval_timeout("8d").is_err());
+    assert!(parse_approval_timeout("500ms").is_err());
+    assert_eq!(parse_input_step_timeout("7d").unwrap().1, MAX_WAIT_TIMEOUT_MS);
+    assert!(parse_input_step_timeout("8d").is_err());
+
+    // parse_tools_yaml must NOT reject invalid approval_timeout or approval_timeout without require_approval
+    let yaml = r#"
+tools:
+  - name: good_tool
+    type: bash
+    description: Valid approval timeout
+    command: echo
+    args: ["ok"]
+    require_approval: true
+    approval_timeout: "7d"
+  - name: bad_timeout_tool
+    type: bash
+    description: Too long approval timeout
+    command: echo
+    args: ["ok"]
+    require_approval: true
+    approval_timeout: "8d"
+  - name: orphan_timeout_tool
+    type: bash
+    description: Timeout without approval
+    command: echo
+    args: ["ok"]
+    require_approval: false
+    approval_timeout: "2h"
+"#;
+    let parsed = parse_tools_yaml(yaml, "config/tools.yaml").expect("parse_tools_yaml must accept");
+    assert_eq!(parsed.tools.len(), 3);
+    assert_eq!(parsed.tools[0].approval_timeout.as_deref(), Some("7d"));
+
+    let diags = validate_tools_diagnostics_with_connections(
+        &parsed,
+        &ConnectionsYamlFile::default(),
+    );
+    assert!(
+        diags.iter().any(|d| d.code == "INVALID_APPROVAL_TIMEOUT"
+            && d.severity == DiagnosticSeverity::Error
+            && d.tool_name == "bad_timeout_tool"),
+        "expected INVALID_APPROVAL_TIMEOUT error: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.code == "APPROVAL_TIMEOUT_WITHOUT_APPROVAL"
+            && d.severity == DiagnosticSeverity::Warning
+            && d.tool_name == "orphan_timeout_tool"),
+        "expected APPROVAL_TIMEOUT_WITHOUT_APPROVAL warning: {diags:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d.tool_name == "good_tool"),
+        "good_tool should have no diagnostics: {diags:?}"
+    );
+
+    // Input step timeout allows up to 7d; non-input Action Step remains capped at 24h
+    let wf_input_ok = parse_workflow_markdown(
+        r#"---
+name: wf_input_7d
+steps:
+  - id: ask
+    type: input
+    timeout: "7d"
+    form_schema:
+      type: object
+      properties:
+        note: { type: string }
+---
+## ask
+Provide note.
+"#,
+    )
+    .unwrap();
+    let diags_input_ok =
+        validate_workflow_with_options(&wf_input_ok, &WorkflowValidationOptions::default());
+    assert!(
+        !diags_input_ok
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error),
+        "7d input timeout should pass: {diags_input_ok:?}"
+    );
+
+    let wf_input_too_long = parse_workflow_markdown(
+        r#"---
+name: wf_input_8d
+steps:
+  - id: ask
+    type: input
+    timeout: "8d"
+    form_schema:
+      type: object
+      properties:
+        note: { type: string }
+---
+## ask
+Provide note.
+"#,
+    )
+    .unwrap();
+    let diags_input_bad =
+        validate_workflow_with_options(&wf_input_too_long, &WorkflowValidationOptions::default());
+    assert!(
+        diags_input_bad
+            .iter()
+            .any(|d| d.code == "INVALID_STEP_TIMEOUT" && d.severity == DiagnosticSeverity::Error),
+        "8d input timeout must fail: {diags_input_bad:?}"
+    );
+
+    let wf_tool_too_long = parse_workflow_markdown(
+        r#"---
+name: wf_tool_25h
+steps:
+  - id: run_it
+    type: tool
+    tool: builtin.now
+    timeout: "25h"
+---
+"#,
+    )
+    .unwrap();
+    let diags_tool_bad =
+        validate_workflow_with_options(&wf_tool_too_long, &WorkflowValidationOptions::default());
+    assert!(
+        diags_tool_bad
+            .iter()
+            .any(|d| d.code == "INVALID_STEP_TIMEOUT" && d.severity == DiagnosticSeverity::Error),
+        "25h non-input step timeout must fail: {diags_tool_bad:?}"
+    );
+
+    // Per-tool approval_timeout: "1s" overrides 24h default and expires the approval with system:timeout -> Rejected
+    let dir = TempDir::new().unwrap();
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: quick_approve_tool
+    type: bash
+    description: Requires approval with 1s timeout
+    command: echo
+    args: ["ran"]
+    require_approval: true
+    approval_timeout: "1s"
+"#,
+    )
+    .unwrap();
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let resolver = Arc::new(SecretResolver::new(dir.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let store = Arc::new(TursoStore::open(&dir.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_apr_to".into(),
+        name: "ws".into(),
+        path: ws_dir.to_string_lossy().into(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
+    let (events_tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let wf = parse_workflow_markdown(
+        r#"---
+name: wf_tool_apr_expiry
+steps:
+  - id: call_it
+    type: tool
+    tool: quick_approve_tool
+---
+"#,
+    )
+    .unwrap();
+
+    let run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_tool_apr_exp".into(),
+        session_id: "sess_tool_apr_exp".into(),
+        workspace: ws,
+        workflow: wf,
+        input: json!({}),
+        source: "studio".into(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: DEFAULT_APPROVAL_TIMEOUT_MS,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(run.status, RunStatus::Rejected, "expired approval must reject run: {:?}", run.error);
+    let detail = store.get_run_detail("trc_tool_apr_exp").await.unwrap().unwrap();
+    assert_eq!(detail.approvals.len(), 1);
+    assert_eq!(detail.approvals[0].status, ApprovalStatus::Expired);
+    assert_eq!(detail.approvals[0].decided_by.as_deref(), Some("system:timeout"));
+}
+
+#[tokio::test]
+async fn m3_active_execution_time_excludes_human_waits() {
+    let dir = TempDir::new().unwrap();
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: gated_echo
+    type: bash
+    description: Gated fast tool
+    command: echo
+    args: ["approved-ok"]
+    require_approval: true
+  - name: slow_active_tool
+    type: bash
+    description: Sleeps actively
+    command: sh
+    args: ["-c", "sleep 0.6 && echo slow-done"]
+"#,
+    )
+    .unwrap();
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let resolver = Arc::new(SecretResolver::new(dir.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let store = Arc::new(TursoStore::open(&dir.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_active_time".into(),
+        name: "ws".into(),
+        path: ws_dir.to_string_lossy().into(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
+
+    // 1. Workflow timeout (1s) + step timeout (1s) do NOT count 1.3s approval wait -> Completed
+    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let broker_c = broker.clone();
+    let approver = tokio::spawn(async move {
+        while let Ok(evt) = events_rx.recv().await {
+            if let RunEvent::ApprovalRequested { approval, .. } = evt {
+                tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+                broker_c
+                    .decide(
+                        &approval.approval_id,
+                        ApprovalDecision {
+                            approved: true,
+                            reason: Some("after wait".into()),
+                            decided_by: "test".into(),
+                            edited_args: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+    });
+
+    let mut wf_wait = parse_workflow_markdown(
+        r#"---
+name: wf_wait_excluded
+steps:
+  - id: gated
+    type: tool
+    tool: gated_echo
+    timeout: "1s"
+---
+"#,
+    )
+    .unwrap();
+    wf_wait.timeout = Some("1s".to_string());
+    wf_wait.timeout_secs = Some(1);
+
+    let run_wait = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_active_excl_apr".into(),
+        session_id: "sess_active_1".into(),
+        workspace: ws.clone(),
+        workflow: wf_wait,
+        input: json!({}),
+        source: "studio".into(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 10_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    approver.await.unwrap();
+    assert_eq!(
+        run_wait.status,
+        RunStatus::Completed,
+        "human approval wait must NOT count against workflow/step active timeout: {:?}",
+        run_wait.error
+    );
+
+    // 2. Human input wait (1.25s) also excluded from workflow timeout (1s) -> Completed
+    let mut rx2 = events_tx.subscribe();
+    let broker_c2 = broker.clone();
+    let submitter = tokio::spawn(async move {
+        while let Ok(evt) = rx2.recv().await {
+            if let RunEvent::HumanInputRequested { request_id, .. } = evt {
+                tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+                broker_c2
+                    .human_inputs
+                    .submit(&request_id, json!({ "ok": "yes" }))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+    });
+    let mut wf_input = parse_workflow_markdown(
+        r#"---
+name: wf_input_wait_excluded
+steps:
+  - id: ask
+    type: input
+    timeout: "10s"
+    form_schema:
+      type: object
+      properties:
+        ok: { type: string }
+---
+## ask
+Confirm.
+"#,
+    )
+    .unwrap();
+    wf_input.timeout = Some("1s".to_string());
+    wf_input.timeout_secs = Some(1);
+    let run_inp = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_active_excl_inp".into(),
+        session_id: "sess_active_2".into(),
+        workspace: ws.clone(),
+        workflow: wf_input,
+        input: json!({}),
+        source: "studio".into(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 10_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    submitter.await.unwrap();
+    assert_eq!(
+        run_inp.status,
+        RunStatus::Completed,
+        "human input wait must NOT count against workflow active timeout: {:?}",
+        run_inp.error
+    );
+
+    // 3. Active execution exceeding workflow timeout (1s) still times out
+    let mut wf_slow = parse_workflow_markdown(
+        r#"---
+name: wf_active_timeout_fires
+steps:
+  - id: s1
+    type: tool
+    tool: slow_active_tool
+  - id: s2
+    type: tool
+    tool: slow_active_tool
+---
+"#,
+    )
+    .unwrap();
+    wf_slow.timeout = Some("1s".to_string());
+    wf_slow.timeout_secs = Some(1);
+    let run_slow = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_active_fires".into(),
+        session_id: "sess_active_3".into(),
+        workspace: ws,
+        workflow: wf_slow,
+        input: json!({}),
+        source: "studio".into(),
+        models: BTreeMap::new(),
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        store,
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 10_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run_slow.status, RunStatus::Failed);
+    assert!(
+        run_slow
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Workflow timed out")),
+        "expected Workflow timed out error: {:?}",
+        run_slow.error
+    );
+}
+
 

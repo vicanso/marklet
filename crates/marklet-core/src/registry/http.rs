@@ -320,6 +320,7 @@ mod tests {
             timeout_ms: 5000,
             max_output_chars: 4000,
             require_approval: false,
+            approval_timeout: None,
             parameters: None,
             output_schema: None,
             source_file: None,

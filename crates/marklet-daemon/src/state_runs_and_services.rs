@@ -19,9 +19,10 @@ use marklet_core::config::workflow::{parse_workflow_markdown, DiagnosticSeverity
 use marklet_core::config::workspace::{load_workspace_config, resolve_effective_token_budget};
 use marklet_core::engine::conversation::QueuedRunTicket;
 use marklet_core::engine::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
+use marklet_core::engine::recovery::compute_workflow_definition_hash;
 use marklet_core::engine::runner::{
-    apply_input_defaults, check_workflow_token_budget, execute_workflow_run_with_ticket,
-    validate_run_input, ExecuteRunParams,
+    apply_input_defaults, check_workflow_token_budget, execute_workflow_run_with_options,
+    validate_run_input, ExecuteRunParams, RunExecutionOptions,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -193,10 +194,31 @@ impl DaemonState {
             latency_ms: 0,
             started_at: Utc::now().to_rfc3339(),
             finished_at: None,
+            recovery_events: Vec::new(),
         };
 
+        self.store.insert_run(&initial_preview).await?;
+        let lease_exp = (Utc::now()
+            + ChronoDuration::milliseconds(self.lease_ttl_ms as i64))
+        .to_rfc3339();
+        let def_hash_opt = if is_queued {
+            Some(compute_workflow_definition_hash(
+                Path::new(&rt.workspace.path),
+                &workflow.name,
+            ))
+        } else {
+            None
+        };
+        let _ = self
+            .store
+            .set_run_lease_and_meta(
+                &initial_preview.trace_id,
+                Some(&self.executor_id),
+                Some(&lease_exp),
+                def_hash_opt.as_deref(),
+            )
+            .await;
         if is_queued {
-            self.store.insert_run(&initial_preview).await?;
             let _ = self.events_tx.send(RunEvent::RunStarted {
                 run: initial_preview.clone(),
             });
@@ -204,7 +226,7 @@ impl DaemonState {
 
         let queued_ticket = ticket_opt.map(|ticket| QueuedRunTicket {
             ticket,
-            already_inserted: is_queued,
+            already_inserted: true,
             started_at: Some(initial_preview.started_at.clone()),
         });
 
@@ -240,9 +262,20 @@ impl DaemonState {
         };
 
         state_c.active_runs.fetch_add(1, Ordering::Relaxed);
+        let exec_opts = RunExecutionOptions {
+            executor_id: Some(state_c.executor_id.clone()),
+            lease_ttl_ms: Some(state_c.lease_ttl_ms),
+            recovery: None,
+            already_inserted: true,
+        };
         tokio::spawn(async move {
-            if let Ok(finished) =
-                execute_workflow_run_with_ticket(params, Some(run_origin), queued_ticket).await
+            if let Ok(finished) = execute_workflow_run_with_options(
+                params,
+                Some(run_origin),
+                queued_ticket,
+                exec_opts,
+            )
+            .await
             {
                 if finished.origin.kind == "manual" && finished.status == RunStatus::Completed {
                     let key = (
@@ -351,6 +384,8 @@ impl DaemonState {
         if let Some(ws) = ws_filter {
             pending_approvals.retain(|a| a.workspace_id == ws);
         }
+        self.hydrate_approvals_definition_changed(&mut pending_approvals)
+            .await;
 
         // Collect model configs across relevant runtimes (by alias and by model_id) for pricing lookup.
         let mut model_lookup: HashMap<String, ModelConfig> = HashMap::new();

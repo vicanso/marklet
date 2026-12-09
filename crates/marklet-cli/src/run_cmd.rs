@@ -1,7 +1,9 @@
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
+use chrono::{Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use marklet_core::config::models::{load_default_model_for_workspace, load_models_for_workspace};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
@@ -9,13 +11,17 @@ use marklet_core::config::tools::load_tools_file;
 use marklet_core::config::workflow::parse_workflow_markdown;
 use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
 use marklet_core::engine::events::{RunEvent, RunStatus};
-use marklet_core::engine::runner::{execute_workflow_run, ExecuteRunParams};
+use marklet_core::engine::recovery::{effective_lease_renew_interval_ms, effective_lease_ttl_ms};
+use marklet_core::engine::runner::{
+    execute_workflow_run_with_options, ExecuteRunParams, RunExecutionOptions,
+};
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::starter::{default_marklet_home, ensure_starter_workspace};
 use marklet_core::store::turso::TursoStore;
 use marklet_daemon::discover_healthy_daemon;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 pub(super) async fn cmd_run(
     workflow: String,
@@ -161,7 +167,7 @@ async fn run_via_daemon(
                         );
                     }
                 }
-                RunEvent::ApprovalRequested { approval } => {
+                RunEvent::ApprovalRequested { approval, .. } => {
                     if !json_output {
                         eprintln!(
                             "\n[APPROVAL REQUIRED] id={} tool=`{}` args={}",
@@ -434,7 +440,7 @@ async fn run_offline_direct(
                         step.latency_ms
                     );
                 }
-                RunEvent::ApprovalRequested { approval } => {
+                RunEvent::ApprovalRequested { approval, .. } => {
                     if no_interactive {
                         let _ = broker_c
                             .decide(
@@ -498,36 +504,96 @@ async fn run_offline_direct(
         format!("sess_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
     });
 
-    let run = execute_workflow_run(ExecuteRunParams {
-        trace_id,
-        session_id,
-        workspace: ws,
-        workflow: wf,
-        input,
-        source: "cli-direct".to_string(),
-        models,
-        default_model,
-        registry,
-        resolver,
-        redactor,
-        store,
-        approval_broker: broker,
-        events_tx,
-        approval_timeout_ms: 300_000,
-        cancel_token: None,
-        depth: 0,
-        parent_trace_id: None,
-        actor: None,
-        conversation_key: normalized_conv_key,
-    })
+    let executor_id = format!(
+        "cli-direct:{}:{}",
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let lease_ttl_ms = effective_lease_ttl_ms();
+    let renew_ms = effective_lease_renew_interval_ms(lease_ttl_ms);
+    let cancel_token = CancellationToken::new();
+
+    // Ctrl-C / SIGINT cancels the cli-direct run cleanly so the DB row records `cancelled`.
+    let ctrl_c_token = cancel_token.clone();
+    let ctrl_c_broker = broker.clone();
+    let ctrl_c_trace = trace_id.clone();
+    let ctrl_c_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            ctrl_c_broker.cancel_for_trace(&ctrl_c_trace).await;
+            ctrl_c_token.cancel();
+        }
+    });
+
+    // Renew executor lease while this cli-direct process is alive so a concurrent daemon
+    // does not mistake it for a dead run.
+    let lease_store = store.clone();
+    let lease_trace = trace_id.clone();
+    let lease_exec = executor_id.clone();
+    let lease_cancel = cancel_token.clone();
+    let lease_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(renew_ms));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = lease_cancel.cancelled() => break,
+                _ = tick.tick() => {
+                    let new_exp = (Utc::now()
+                        + ChronoDuration::milliseconds(lease_ttl_ms as i64))
+                    .to_rfc3339();
+                    let _ = lease_store
+                        .renew_run_lease(&lease_trace, &lease_exec, &new_exp)
+                        .await;
+                }
+            }
+        }
+    });
+
+    let run = execute_workflow_run_with_options(
+        ExecuteRunParams {
+            trace_id,
+            session_id,
+            workspace: ws,
+            workflow: wf,
+            input,
+            source: "cli-direct".to_string(),
+            models,
+            default_model,
+            registry,
+            resolver,
+            redactor,
+            store,
+            approval_broker: broker,
+            events_tx,
+            approval_timeout_ms: marklet_core::config::workflow::DEFAULT_APPROVAL_TIMEOUT_MS,
+            cancel_token: Some(cancel_token),
+            depth: 0,
+            parent_trace_id: None,
+            actor: None,
+            conversation_key: normalized_conv_key,
+        },
+        None,
+        None,
+        RunExecutionOptions {
+            executor_id: Some(executor_id),
+            lease_ttl_ms: Some(lease_ttl_ms),
+            recovery: None,
+            already_inserted: false,
+        },
+    )
     .await?;
 
-    drop(evt_task);
+    ctrl_c_task.abort();
+    lease_task.abort();
+    evt_task.abort();
 
     if json_output {
         println!("{}", serde_json::to_string_pretty(&run).unwrap());
     }
-    if matches!(run.status, RunStatus::Failed | RunStatus::Rejected) {
+    if matches!(
+        run.status,
+        RunStatus::Failed | RunStatus::Rejected | RunStatus::Cancelled
+    ) {
         return Err(format!(
             "workflow finished with status `{}`: {}",
             run.status.as_str(),

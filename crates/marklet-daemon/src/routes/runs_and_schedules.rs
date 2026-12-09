@@ -168,12 +168,13 @@ pub(super) async fn get_session_detail(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("session `{session_id}` not found")))?;
-    let detail = state
+    let mut detail = state
         .store
         .get_run_detail(&latest_trace)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "run detail missing"))?;
+    state.hydrate_run_detail_definition_changed(&mut detail).await;
     Ok(Json(json!({ "detail": detail })))
 }
 
@@ -181,12 +182,13 @@ pub(super) async fn get_run_detail(
     State(state): State<Arc<DaemonState>>,
     Path(trace_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let detail = state
+    let mut detail = state
         .store
         .get_run_detail(&trace_id)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("run `{trace_id}` not found")))?;
+    state.hydrate_run_detail_definition_changed(&mut detail).await;
     Ok(Json(json!({ "detail": detail })))
 }
 
@@ -465,8 +467,9 @@ pub(super) async fn start_run(
                 | RunEvent::StepStreamDelta { trace_id: t, .. }
                 | RunEvent::StepFinished { trace_id: t, .. }
                 | RunEvent::HumanInputRequested { trace_id: t, .. }
-                | RunEvent::HumanInputResolved { trace_id: t, .. } => t == &trace_id,
-                RunEvent::ApprovalRequested { approval }
+                | RunEvent::HumanInputResolved { trace_id: t, .. }
+                | RunEvent::RunRecovered { trace_id: t, .. } => t == &trace_id,
+                RunEvent::ApprovalRequested { approval, .. }
                 | RunEvent::ApprovalResolved { approval } => approval.trace_id == trace_id,
                 RunEvent::AutorunStateChanged { .. }
                 | RunEvent::McpStatusChanged { .. }
@@ -491,11 +494,14 @@ pub(super) async fn start_run(
 pub(super) async fn list_approvals(
     State(state): State<Arc<DaemonState>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let approvals = state
+    let mut approvals = state
         .store
         .list_pending_approvals()
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state
+        .hydrate_approvals_definition_changed(&mut approvals)
+        .await;
     Ok(Json(json!({ "approvals": approvals })))
 }
 
@@ -546,7 +552,15 @@ pub(super) async fn decide_approval(
 pub(super) async fn list_human_inputs(
     State(state): State<Arc<DaemonState>>,
 ) -> Json<Value> {
-    let human_inputs = state.approval_broker.human_inputs.list_pending();
+    let mut human_inputs = state
+        .approval_broker
+        .human_inputs
+        .list_pending_from_store()
+        .await
+        .unwrap_or_else(|_| state.approval_broker.human_inputs.list_pending());
+    state
+        .hydrate_human_inputs_definition_changed(&mut human_inputs)
+        .await;
     Json(json!({ "human_inputs": human_inputs }))
 }
 
@@ -564,6 +578,7 @@ pub(super) async fn submit_human_input(
         .approval_broker
         .human_inputs
         .submit(&request_id, body.values)
+        .await
         .map_err(decide_err)?;
     Ok(Json(json!({ "human_input": record })))
 }

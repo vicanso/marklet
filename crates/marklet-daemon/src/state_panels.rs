@@ -226,9 +226,12 @@ impl DaemonState {
                                     | RunEvent::RunFinished { run, .. } => {
                                         Some(run.workspace_id.as_str())
                                     }
-                                    RunEvent::ApprovalRequested { approval }
+                                    RunEvent::ApprovalRequested { approval, .. }
                                     | RunEvent::ApprovalResolved { approval } => {
                                         Some(approval.workspace_id.as_str())
+                                    }
+                                    RunEvent::RunRecovered { workspace_id, .. } => {
+                                        Some(workspace_id.as_str())
                                     }
                                     _ => None,
                                 };

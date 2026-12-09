@@ -1,15 +1,15 @@
 use serde_json::Value as JsonValue;
 
 use crate::engine::events::{
-    ApprovalRequestRecord, ApprovalStatus, CitationRecord, RunOrigin, RunRecord, RunStatus,
-    StepExecutionRecord, ToolCallTrace,
+    ApprovalRequestRecord, ApprovalStatus, CitationRecord, RunOrigin, RunRecord, RunRecoveryEvent,
+    RunStatus, StepExecutionRecord, ToolCallTrace,
 };
 use crate::llm::TokenUsage;
 
 use turso::{params, Connection, IntoParams, Row, Value};
 use super::WorkspaceRecord;
 
-pub(super) const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, parent_trace_id, origin_json, actor_json, conversation_key, conversation_owner";
+pub(super) const RUN_SELECT_COLS: &str = "trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, latency_ms, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, parent_trace_id, origin_json, actor_json, conversation_key, conversation_owner, recovery_events_json";
 pub(super) const STEP_SELECT_COLS: &str = "id, trace_id, step_index, step_id, step_type, status, model, input_summary, output_text, output_json, tool_calls_json, branch_decision_json, prompt_tokens, completion_tokens, total_tokens, latency_ms, error, started_at, finished_at, cached_prompt_tokens, reasoning_tokens, usage_estimated, reasoning_text, attempts, parallel_group, citations_json";
 pub(super) const APPROVAL_SELECT_COLS: &str = "approval_id, trace_id, session_id, workspace_id, workflow_name, step_id, tool_name, arguments_json, status, reason, decided_by, created_at, decided_at, expires_at, edited_args_json";
 
@@ -178,6 +178,9 @@ pub(super) fn row_to_run(row: &Row) -> Result<RunRecord, String> {
     let input_str = row_str(row, 7)?;
     let origin = parse_run_origin(row_opt_str(row, 20)?.as_deref(), &source);
     let actor = parse_run_actor(row_opt_str(row, 21)?.as_deref(), &origin, &source);
+    let recovery_events = row_opt_str(row, 24)?
+        .and_then(|s| serde_json::from_str::<Vec<RunRecoveryEvent>>(&s).ok())
+        .unwrap_or_default();
     Ok(RunRecord {
         trace_id: row_str(row, 0)?,
         session_id: row_str(row, 1)?,
@@ -205,6 +208,7 @@ pub(super) fn row_to_run(row: &Row) -> Result<RunRecord, String> {
         latency_ms: row_i64(row, 13)? as u64,
         started_at: row_str(row, 14)?,
         finished_at: row_opt_str(row, 15)?,
+        recovery_events,
     })
 }
 
@@ -269,6 +273,7 @@ pub(super) fn row_to_approval(row: &Row) -> Result<ApprovalRequestRecord, String
         created_at: row_str(row, 11)?,
         decided_at: row_opt_str(row, 12)?,
         expires_at: row_str(row, 13)?,
+        definition_changed: false,
     })
 }
 

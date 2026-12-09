@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
@@ -11,6 +12,7 @@ use crate::config::workflow::{StepDefinition, StepType};
 use crate::llm::TokenUsage;
 
 use super::super::events::{BranchDecision, CitationRecord, RunRecord, RunStatus, ToolCallTrace};
+use super::super::journal::{RunJournalSession, StepPositionContext};
 use super::budget_and_input::{current_eval_sandbox, is_cancelled, ExecuteRunParams};
 use super::control_and_state::{
     eval_optional_checkpoint, eval_set_state_entries, resolve_foreach_items, step_type_label,
@@ -79,6 +81,8 @@ async fn execute_foreach_item(
     item_idx: usize,
     item_var: &str,
     item_val: &Value,
+    journal: &Arc<RunJournalSession>,
+    base_pos_ctx: &StepPositionContext,
 ) -> ForeachItemOutcome {
     if is_cancelled(&params.cancel_token) {
         return ForeachItemOutcome::aborted(RunStatus::Cancelled, "Cancelled by user");
@@ -134,6 +138,10 @@ async fn execute_foreach_item(
 
     let item_timer = Instant::now();
     let call_id = format!("step_{step_idx}_{item_idx}");
+    let item_pos_ctx = StepPositionContext {
+        item_idx: Some(item_idx),
+        ..base_pos_ctx.clone()
+    };
     let (outcome, item_attempts, calls, _citations, usage, run_delta) = execute_action_with_retry(
         params,
         run_seed,
@@ -141,6 +149,8 @@ async fn execute_foreach_item(
         &item_scope,
         model_name,
         &call_id,
+        journal,
+        &item_pos_ctx,
     )
     .await;
     let item_duration_ms = item_timer.elapsed().as_millis() as u64;
@@ -262,6 +272,7 @@ async fn execute_foreach_item(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_action_step_core(
     params: &ExecuteRunParams,
     run_seed: &RunRecord,
@@ -269,6 +280,8 @@ pub(super) async fn execute_action_step_core(
     ctx_snapshot: &RunContext,
     model_name: Option<&str>,
     step_idx: usize,
+    journal: &Arc<RunJournalSession>,
+    pos_ctx: &StepPositionContext,
 ) -> ActionStepOutcome {
     let step_timer = Instant::now();
     let mut status = RunStatus::Running;
@@ -332,6 +345,8 @@ pub(super) async fn execute_action_step_core(
                                 idx,
                                 &item_var,
                                 item_val,
+                                journal,
+                                pos_ctx,
                             )
                             .await;
                             let was_aborted = item_res.aborted.clone();
@@ -392,6 +407,8 @@ pub(super) async fn execute_action_step_core(
                                             idx,
                                             item_var_ref,
                                             item_val,
+                                            journal,
+                                            pos_ctx,
                                         )
                                         .await;
                                         if res.aborted.is_some() {
@@ -433,6 +450,13 @@ pub(super) async fn execute_action_step_core(
                                 (None, _) => true,
                                 (Some((RunStatus::Cancelled, _)), RunStatus::Rejected)
                                     if !is_cancelled(&params.cancel_token) =>
+                                {
+                                    true
+                                }
+                                (Some((RunStatus::Cancelled, _)), RunStatus::Failed)
+                                    if err
+                                        .as_deref()
+                                        .is_some_and(super::super::recovery::is_recovery_fatal_error) =>
                                 {
                                     true
                                 }
@@ -568,6 +592,8 @@ pub(super) async fn execute_action_step_core(
                     &base_scope,
                     model_name,
                     &call_id,
+                    journal,
+                    pos_ctx,
                 )
                 .await;
                 attempts = attempts_used;

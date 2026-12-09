@@ -1,4 +1,6 @@
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
 
 use futures::future::join_all;
 use serde_json::Value;
@@ -8,10 +10,15 @@ use tokio_util::sync::CancellationToken;
 use crate::config::template::{expand_prompt_partials, render_string_with_scope, TemplateScope};
 use crate::config::workflow::StepDefinition;
 use crate::config::workspace::resolve_effective_token_budget;
-use crate::llm::{build_provider, complete_with_structured_fallback, ChatMessage, TokenUsage};
+use crate::llm::{
+    build_provider, complete_with_structured_fallback, ChatMessage, LlmCompletionResponse,
+    TokenUsage,
+};
 use crate::registry::bash::truncate_chars;
 
 use super::super::events::{RunEvent, RunRecord, RunStatus, ToolCallTrace};
+use super::super::journal::{JournalLookupOutcome, RunJournalSession, StepPositionContext};
+use super::super::recovery::PausableActiveTimer;
 use super::budget_and_input::{
     check_workflow_token_budget, current_eval_sandbox, current_test_sandbox, is_cancelled,
     is_test_isolation_error, resolve_step_llm_model, wait_cancelled, ExecuteRunParams,
@@ -22,6 +29,7 @@ use super::llm_tools::{
     build_mocked_llm_attempt_result, collect_llm_step_tools, execute_llm_tool_call,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_llm_attempt(
     params: &ExecuteRunParams,
     run_seed: &RunRecord,
@@ -30,6 +38,10 @@ pub(super) async fn execute_llm_attempt(
     scope: &TemplateScope<'_>,
     model_name: Option<&str>,
     attempt_cancel: &Option<CancellationToken>,
+    journal: &Arc<RunJournalSession>,
+    pos_ctx: &StepPositionContext,
+    attempt_prefix: &str,
+    step_timer: Option<&Arc<PausableActiveTimer>>,
 ) -> AttemptResult {
     let mut local_run = run_seed.clone();
     let run = &mut local_run;
@@ -243,24 +255,6 @@ pub(super) async fn execute_llm_attempt(
                 }
             }
         }
-        let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
-        let events_clone = params.events_tx.clone();
-        let trace_id_c = run.trace_id.clone();
-        let session_id_c = run.session_id.clone();
-        let step_id_c = step_def.id.clone();
-        let redactor_c = params.redactor.clone();
-
-        let fwd_handle = tokio::spawn(async move {
-            while let Some(chunk) = delta_rx.recv().await {
-                let _ = events_clone.send(RunEvent::StepStreamDelta {
-                    trace_id: trace_id_c.clone(),
-                    session_id: session_id_c.clone(),
-                    step_id: step_id_c.clone(),
-                    delta: redactor_c.redact_str(&chunk),
-                });
-            }
-        });
-
         let is_final_wrapup = round == max_rounds;
         let active_tools = if step_def.output_schema.is_some() {
             Vec::new()
@@ -268,30 +262,102 @@ pub(super) async fn execute_llm_attempt(
             allowed_tools.clone()
         };
 
-        let comp_opt = tokio::select! {
-            _ = wait_cancelled(attempt_cancel) => None,
-            res = complete_with_structured_fallback(
-                provider.as_ref(),
-                &m_cfg,
-                messages.clone(),
-                active_tools,
-                is_final_wrapup,
-                step_def.output_schema.as_ref(),
-                temp,
-                Some(delta_tx),
-            ) => Some(res),
+        let llm_pos = format!("{attempt_prefix}/llm:r{round}");
+        let comp_res_opt: Option<Result<LlmCompletionResponse, String>> = match journal.lookup_call(
+            pos_ctx,
+            &llm_pos,
+            "llm_turn",
+            None,
+            false,
+        ) {
+            JournalLookupOutcome::Completed(entry) => {
+                match entry
+                    .payload_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<LlmCompletionResponse>(s).ok())
+                {
+                    Some(resp) => Some(Ok(resp)),
+                    None => {
+                        aborted_outcome = Some((
+                            RunStatus::Failed,
+                            Some(format!(
+                                "replay_diverged: Workflow diverged at {} ({llm_pos}): corrupt llm_turn journal payload",
+                                step_def.id
+                            )),
+                        ));
+                        break;
+                    }
+                }
+            }
+            JournalLookupOutcome::Fatal(err) => {
+                aborted_outcome = Some((RunStatus::Failed, Some(err)));
+                break;
+            }
+            JournalLookupOutcome::InFlightStarted(_) | JournalLookupOutcome::ExecuteLive => {
+                journal
+                    .mark_recovery_point(&step_def.id, pos_ctx.step_index, true)
+                    .await;
+                if let Some(st) = step_timer {
+                    st.end_replay_pause();
+                }
+                journal
+                    .write_started(&llm_pos, "llm_turn", None, false, None)
+                    .await;
+                let turn_t0 = Instant::now();
+                let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
+                let events_clone = params.events_tx.clone();
+                let trace_id_c = run.trace_id.clone();
+                let session_id_c = run.session_id.clone();
+                let step_id_c = step_def.id.clone();
+                let redactor_c = params.redactor.clone();
+
+                let fwd_handle = tokio::spawn(async move {
+                    while let Some(chunk) = delta_rx.recv().await {
+                        let _ = events_clone.send(RunEvent::StepStreamDelta {
+                            trace_id: trace_id_c.clone(),
+                            session_id: session_id_c.clone(),
+                            step_id: step_id_c.clone(),
+                            delta: redactor_c.redact_str(&chunk),
+                        });
+                    }
+                });
+
+                let comp_opt = tokio::select! {
+                    _ = wait_cancelled(attempt_cancel) => None,
+                    res = complete_with_structured_fallback(
+                        provider.as_ref(),
+                        &m_cfg,
+                        messages.clone(),
+                        active_tools,
+                        is_final_wrapup,
+                        step_def.output_schema.as_ref(),
+                        temp,
+                        Some(delta_tx),
+                    ) => Some(res),
+                };
+
+                let _ = fwd_handle.await;
+
+                match comp_opt {
+                    None => None,
+                    Some(Ok(resp)) => {
+                        let active_ms = turn_t0.elapsed().as_millis() as u64;
+                        journal.write_completed(&llm_pos, &resp, active_ms).await;
+                        Some(Ok(resp))
+                    }
+                    Some(Err(e)) => Some(Err(e.to_string())),
+                }
+            }
         };
 
-        let _ = fwd_handle.await;
-
-        let Some(comp_res) = comp_opt else {
+        let Some(comp_res) = comp_res_opt else {
             step_cancelled = true;
             break;
         };
 
         match comp_res {
             Err(e) => {
-                step_failed = Some(e.to_string());
+                step_failed = Some(e);
                 break;
             }
             Ok(resp) => {
@@ -350,13 +416,19 @@ pub(super) async fn execute_llm_attempt(
                     tool_call_id: None,
                 });
 
-                let futs = resp.tool_calls.iter().map(|tc| {
+                let futs = resp.tool_calls.iter().enumerate().map(|(tc_idx, tc)| {
                     execute_llm_tool_call(
                         params,
                         run,
                         step_def,
                         &wf_tool_map,
                         attempt_cancel,
+                        journal,
+                        pos_ctx,
+                        attempt_prefix,
+                        round,
+                        tc_idx,
+                        step_timer,
                         tc.clone(),
                     )
                 });

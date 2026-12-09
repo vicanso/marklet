@@ -929,6 +929,7 @@ fn sample_test_run(
         latency_ms: 10,
         started_at: "2026-01-01T00:00:00Z".to_string(),
         finished_at: Some("2026-01-01T00:00:01Z".to_string()),
+        recovery_events: Vec::new(),
     }
 }
 
@@ -949,6 +950,7 @@ fn sample_test_approval(workflow_name: &str) -> ApprovalRequestRecord {
         created_at: "2026-01-01T00:00:00Z".to_string(),
         decided_at: None,
         expires_at: "2026-01-01T01:00:00Z".to_string(),
+        definition_changed: false,
     }
 }
 
@@ -1051,6 +1053,7 @@ export default function WildcardPanel(ctx: PanelCtx) {
     };
     let evt_approval = RunEvent::ApprovalRequested {
         approval: sample_test_approval("patrol"),
+        rearmed: false,
     };
 
     // 1. Plain panel with zero listeners rejects all RunEvents & tracks paused_duration cleanly

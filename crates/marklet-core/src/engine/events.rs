@@ -129,6 +129,8 @@ pub struct ApprovalRequestRecord {
     pub created_at: String,
     pub decided_at: Option<String>,
     pub expires_at: String,
+    #[serde(default)]
+    pub definition_changed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +146,8 @@ pub struct HumanInputRequestRecord {
     pub prompt: Option<String>,
     pub expires_at: String,
     pub created_at: String,
+    #[serde(default)]
+    pub definition_changed: bool,
 }
 
 fn default_attempts() -> u32 {
@@ -291,6 +295,15 @@ impl RunOrigin {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRecoveryEvent {
+    pub recovered_at: String,
+    pub step_id: String,
+    pub step_index: usize,
+    pub previous_status: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRecord {
     pub trace_id: String,
@@ -317,6 +330,8 @@ pub struct RunRecord {
     pub latency_ms: u64,
     pub started_at: String,
     pub finished_at: Option<String>,
+    #[serde(default)]
+    pub recovery_events: Vec<RunRecoveryEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,6 +363,10 @@ pub struct RunDetail {
     pub sibling_runs: Vec<RunRecord>,
     #[serde(default)]
     pub child_runs: Vec<RunRecord>,
+    #[serde(default)]
+    pub definition_changed: bool,
+    #[serde(default)]
+    pub pending_human_inputs: Vec<HumanInputRequestRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,6 +395,8 @@ pub enum RunEvent {
     },
     ApprovalRequested {
         approval: ApprovalRequestRecord,
+        #[serde(default, skip_serializing_if = "is_false")]
+        rearmed: bool,
     },
     ApprovalResolved {
         approval: ApprovalRequestRecord,
@@ -391,11 +412,19 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
         expires_at: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        rearmed: bool,
     },
     HumanInputResolved {
         request_id: String,
         trace_id: String,
         status: String,
+    },
+    RunRecovered {
+        trace_id: String,
+        workspace_id: String,
+        workflow_name: String,
+        event: RunRecoveryEvent,
     },
     RunFinished {
         run: RunRecord,

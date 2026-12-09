@@ -586,9 +586,24 @@ pub fn parse_kv_ttl_ms(raw: &str) -> Result<u64, String> {
         .map_err(|e| format!("kv_invalid_ttl: {e}"))
 }
 
+/// Default waiting window for Approval Gates and Human Input Steps without explicit timeout (24h).
+pub const DEFAULT_APPROVAL_TIMEOUT_MS: u64 = 86_400_000;
+/// Maximum allowed waiting window for per-tool `approval_timeout` and `type: input` step `timeout` (7d).
+pub const MAX_WAIT_TIMEOUT_MS: u64 = 604_800_000;
+
 /// Parses and validates a step-level attempt timeout (`<N>ms`, `<N>s`, `<N>m`, `<N>h`, min 100ms, max 24h).
 pub fn parse_step_timeout(raw: &str) -> Result<(String, u64), String> {
     parse_duration_ms(raw, 100, 86_400_000)
+}
+
+/// Parses and validates a `type: input` step wait timeout (`<N>ms`, `<N>s`, `<N>m`, `<N>h`, `<N>d`, min 100ms, max 7d).
+pub fn parse_input_step_timeout(raw: &str) -> Result<(String, u64), String> {
+    parse_duration_ms_inner(raw, 100, MAX_WAIT_TIMEOUT_MS, true)
+}
+
+/// Parses and validates a per-tool `approval_timeout` (`<N>ms`, `<N>s`, `<N>m`, `<N>h`, `<N>d`, min 1s, max 7d).
+pub fn parse_approval_timeout(raw: &str) -> Result<(String, u64), String> {
+    parse_duration_ms_inner(raw, 1_000, MAX_WAIT_TIMEOUT_MS, true)
 }
 
 /// Parses and validates a workflow-level total run timeout (`<N>ms`, `<N>s`, `<N>m`, `<N>h`, min 10s, max 24h).

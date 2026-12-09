@@ -79,11 +79,14 @@ import {
 import { formatLocalClock } from "./src/lib/time";
 import { buildWorkflowTemplate, createDefaultStep } from "./src/lib/workflowTemplates";
 import {
+  planApprovalExpiredNotification,
   planApprovalNotification,
   planFailureNotification,
   planHumanInputNotification,
   shouldNotifyFailedRun,
 } from "./src/lib/systemNotifications";
+import { resolveInitialToolDraft } from "./src/components/tool-editor/ToolApprovalAndLimits";
+import { buildValidatedToolPayload } from "./src/components/tool-editor/toolPayloadHelpers";
 import {
   buildTrayDescriptor,
   TRAY_CRASHED_SERVICE_TTL_MS,
@@ -8671,6 +8674,181 @@ test("autorun_state_changed SSE event patches workflows, detail, schedules, and 
     storeSignals.workflows.set(prevWfs);
     storeSignals.workflowDetail.set(prevDetail);
     storeSignals.scheduleStatuses.set(prevScheds);
+    if (prevVisible) revealMainWindow();
+    else hideMainWindowToTray();
+  }
+});
+
+test("M3: planApprovalExpiredNotification, rearmed SSE suppression, and ToolEditor approval_timeout parity", () => {
+  const prevLang = getLangPref();
+  const prevVisible = isWindowVisible();
+  const prevInputs = storeSignals.pendingHumanInputs();
+  try {
+    setLangPref("en");
+    const prefs = { mode: "enabled" as const, onFailure: true, onApproval: true };
+    const workflows = [{ name: "deploy_prod", title: "Deploy Prod" }];
+
+    // 1. Approval expired by system:timeout produces dedicated notification
+    const expPlan = planApprovalExpiredNotification(
+      {
+        approval_id: "apr_exp_1",
+        workflow_name: "deploy_prod",
+        tool_name: "k8s.rollout",
+        status: "expired",
+        decided_by: "system:timeout",
+      },
+      prefs,
+      workflows,
+    );
+    expect(expPlan).toEqual({
+      id: "apr-expired:apr_exp_1",
+      title: "Marklet Approval Expired",
+      body: "Deploy Prod · k8s.rollout expired before a decision was made",
+      silent: false,
+      requestAttention: true,
+    });
+
+    // Cancelled / interrupted / approved approvals return null
+    expect(
+      planApprovalExpiredNotification(
+        {
+          approval_id: "apr_can_1",
+          workflow_name: "deploy_prod",
+          tool_name: "k8s.rollout",
+          status: "expired",
+          decided_by: "system:cancelled",
+        },
+        prefs,
+        workflows,
+      ),
+    ).toBeNull();
+    expect(
+      planApprovalExpiredNotification(
+        {
+          approval_id: "apr_int_1",
+          workflow_name: "deploy_prod",
+          tool_name: "k8s.rollout",
+          status: "expired",
+          decided_by: "system:interrupted",
+        },
+        prefs,
+        workflows,
+      ),
+    ).toBeNull();
+    expect(
+      planApprovalExpiredNotification(
+        {
+          approval_id: "apr_ok_1",
+          workflow_name: "deploy_prod",
+          tool_name: "k8s.rollout",
+          status: "approved",
+          decided_by: "studio-user",
+        },
+        prefs,
+        workflows,
+      ),
+    ).toBeNull();
+    expect(
+      planApprovalExpiredNotification(
+        {
+          approval_id: "apr_muted_1",
+          workflow_name: "deploy_prod",
+          tool_name: "k8s.rollout",
+          status: "expired",
+          decided_by: "system:timeout",
+        },
+        { mode: "muted", onFailure: true, onApproval: true },
+        workflows,
+      ),
+    ).toBeNull();
+
+    // 2. rearmed human_input_requested still updates pendingHumanInputs and marks dirty without error
+    revealMainWindow();
+    storeSignals.pendingHumanInputs.set([]);
+    handleIncomingEvent({
+      event: "human_input_requested",
+      data: {
+        request_id: "hi_rearmed_1",
+        trace_id: "trc_rearmed_1",
+        session_id: "sess_rearmed_1",
+        workspace_id: "ws_1",
+        workflow_name: "deploy_prod",
+        step_id: "confirm",
+        form_schema: { type: "object", properties: {} },
+        created_at: "2026-12-09T10:00:00Z",
+        expires_at: "2026-12-10T10:00:00Z",
+        rearmed: true,
+      },
+    });
+    expect(storeSignals.pendingHumanInputs().some((h) => h.request_id === "hi_rearmed_1")).toBe(
+      true,
+    );
+
+    // run_recovered marks background dirty flags when hidden
+    consumeBackgroundDirtyFlags();
+    hideMainWindowToTray();
+    handleIncomingEvent({
+      event: "run_recovered",
+      data: {
+        trace_id: "trc_rearmed_1",
+        workspace_id: "ws_1",
+        workflow_name: "deploy_prod",
+        event: {
+          recovered_at: "2026-12-09T10:05:00Z",
+          step_id: "confirm",
+          step_index: 1,
+          previous_status: "waiting_input",
+          reason: "daemon_restart",
+        },
+      },
+    });
+    const dirty = consumeBackgroundDirtyFlags();
+    expect(dirty.sessions).toBe(true);
+    expect(dirty.health).toBe(true);
+
+    // 3. ToolEditor draft & payload parity for approval_timeout
+    const loadedDraft = resolveInitialToolDraft(
+      {
+        name: "gated_deploy",
+        type: "bash",
+        description: "Deploy",
+        command: "echo",
+        args: ["ok"],
+        timeout_ms: 10_000,
+        max_output_chars: 8_000,
+        require_approval: true,
+        approval_timeout: "48h",
+      },
+      null,
+    );
+    expect(loadedDraft.approvalTimeout).toBe("48h");
+
+    const builtOn = buildValidatedToolPayload({
+      ...loadedDraft,
+      paramMode: "form",
+      baseSchema: null,
+      params: [],
+      schemaText: "{}",
+      approvalTimeout: "3d",
+    });
+    expect(builtOn.error).toBeUndefined();
+    expect(builtOn.payload?.approval_timeout).toBe("3d");
+
+    // When require_approval is false, approval_timeout is omitted from payload
+    const builtOff = buildValidatedToolPayload({
+      ...loadedDraft,
+      requireApproval: false,
+      paramMode: "form",
+      baseSchema: null,
+      params: [],
+      schemaText: "{}",
+      approvalTimeout: "3d",
+    });
+    expect(builtOff.error).toBeUndefined();
+    expect(builtOff.payload?.approval_timeout).toBeUndefined();
+  } finally {
+    setLangPref(prevLang);
+    storeSignals.pendingHumanInputs.set(prevInputs);
     if (prevVisible) revealMainWindow();
     else hideMainWindowToTray();
   }

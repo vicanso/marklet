@@ -60,7 +60,7 @@ impl PanelRunEventRule {
                     && run.total_tokens.total_tokens == 0;
                 ("run_finished", run.workflow_name.as_str(), empty_patrol)
             }
-            RunEvent::ApprovalRequested { approval } => {
+            RunEvent::ApprovalRequested { approval, .. } => {
                 ("approval_requested", approval.workflow_name.as_str(), false)
             }
             RunEvent::ApprovalResolved { approval } => {

@@ -256,7 +256,7 @@ async fn bootstrap_inner() -> Result<String, String> {
                     marklet_home: marklet_home.clone(),
                     host: "127.0.0.1".to_string(),
                     port,
-                    approval_timeout_ms: 300_000,
+                    approval_timeout_ms: marklet_core::config::workflow::DEFAULT_APPROVAL_TIMEOUT_MS,
                 })
                 .await?;
                 let daemon_url = if disable_bind {

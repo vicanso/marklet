@@ -8,8 +8,9 @@ use crate::config::template::has_partial_syntax;
 
 use super::inference::tool_pattern_matches;
 use super::types::{
-    parse_step_timeout, CitationMode, DiagnosticSeverity, ParsedWorkflow, StepDefinition,
-    StepType, WorkflowDiagnostic, BRANCH_EMPTY_CASE, BRANCH_NON_EMPTY_CASE, END_TARGET_ID,
+    parse_input_step_timeout, parse_step_timeout, CitationMode, DiagnosticSeverity, ParsedWorkflow,
+    StepDefinition, StepType, WorkflowDiagnostic, BRANCH_EMPTY_CASE, BRANCH_NON_EMPTY_CASE,
+    END_TARGET_ID,
 };
 use super::validate_citations::step_has_available_sources;
 use super::validate_core::{
@@ -361,7 +362,12 @@ fn validate_step_field_matrix(
     }
 
     if let Some(step_timeout) = step.timeout.as_deref() {
-        if let Err(err) = parse_step_timeout(step_timeout) {
+        let parsed = if step.step_type == StepType::Input {
+            parse_input_step_timeout(step_timeout)
+        } else {
+            parse_step_timeout(step_timeout)
+        };
+        if let Err(err) = parsed {
             diags.push(diag(
                 line,
                 DiagnosticSeverity::Error,

@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
@@ -12,13 +13,21 @@ use crate::registry::bash::{truncate_chars, ToolExecOutcome};
 use crate::testing::TestMockOutcome;
 
 use super::super::events::{BranchDecision, RunOrigin, RunRecord, RunStatus, ToolCallTrace};
+use super::super::journal::{
+    ApprovalLookupOutcome, JournalApprovalPayload, JournalLookupOutcome,
+    JournalSubworkflowPayload, JournalToolCallPayload, RunJournalSession, StepPositionContext,
+};
+use super::super::recovery::{
+    is_recovery_fatal_error, ActiveTimerPauseGuard, PausableActiveTimer,
+};
 use super::budget_and_input::{
-    classify_retrieval_empty, current_test_sandbox, is_test_isolation_error,
-    maybe_intercept_eval_tool, maybe_record_eval_sql_rows, validate_tool_output_against_schema,
-    wait_cancelled, ExecuteRunParams,
+    classify_retrieval_empty, current_ancestor_timers, current_lease_meta, current_test_sandbox,
+    is_test_isolation_error, maybe_intercept_eval_tool, maybe_record_eval_sql_rows,
+    validate_tool_output_against_schema, wait_cancelled, ExecuteRunParams, RecoveryLaunchContext,
+    RunExecutionOptions, ACTIVE_ANCESTOR_TIMERS,
 };
 use super::control_and_state::{AttemptOutcome, AttemptResult};
-use super::orchestrator::execute_workflow_run_with_origin;
+use super::orchestrator::execute_workflow_run_with_options;
 
 struct SingleToolExecResult {
     status: RunStatus,
@@ -28,8 +37,10 @@ struct SingleToolExecResult {
     trace_entry: Option<ToolCallTrace>,
     is_validation_error: bool,
     is_fatal_isolation: bool,
+    is_recovery_fatal: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_tool_attempt(
     params: &ExecuteRunParams,
     run: &RunRecord,
@@ -37,6 +48,10 @@ pub(super) async fn execute_tool_attempt(
     scope: &TemplateScope<'_>,
     call_id: String,
     attempt_cancel: &Option<CancellationToken>,
+    journal: &Arc<RunJournalSession>,
+    pos_ctx: &StepPositionContext,
+    attempt_prefix: &str,
+    step_timer: Option<&Arc<PausableActiveTimer>>,
 ) -> AttemptResult {
     let (tool_name, on_val, matched_case) = match resolve_tool_target(step_def, scope) {
         Ok(res) => res,
@@ -98,6 +113,10 @@ pub(super) async fn execute_tool_attempt(
         &tool_name,
         rendered_args,
         attempt_cancel,
+        journal,
+        pos_ctx,
+        attempt_prefix,
+        step_timer,
     )
     .await;
     let _elapsed = t0.elapsed().as_millis() as u64;
@@ -112,6 +131,16 @@ pub(super) async fn execute_tool_attempt(
             branch_decision,
             reasoning_text: None,
             child_meta: None,
+        },
+        _ if single.is_recovery_fatal => AttemptOutcome::Aborted {
+            status: RunStatus::Failed,
+            error: single.error,
+            input_summary: Some(summary),
+            branch_decision,
+            reasoning_text: None,
+            child_meta: None,
+            output_text: single.content,
+            output_json: None,
         },
         RunStatus::Rejected | RunStatus::Cancelled => AttemptOutcome::Aborted {
             status: single.status,
@@ -159,14 +188,46 @@ pub(super) async fn execute_tool_attempt(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_workflow_attempt(
     params: &ExecuteRunParams,
     run: &RunRecord,
     step_def: &StepDefinition,
     scope: &TemplateScope<'_>,
     attempt_cancel: &Option<CancellationToken>,
+    journal: &Arc<RunJournalSession>,
+    pos_ctx: &StepPositionContext,
+    attempt_prefix: &str,
+    step_timer: Option<&Arc<PausableActiveTimer>>,
 ) -> AttemptResult {
-    match execute_single_subworkflow(params, run, step_def, scope, attempt_cancel).await {
+    match execute_single_subworkflow(
+        params,
+        run,
+        step_def,
+        scope,
+        attempt_cancel,
+        journal,
+        pos_ctx,
+        attempt_prefix,
+        step_timer,
+    )
+    .await
+    {
+        Err(e) if is_recovery_fatal_error(&e) => AttemptResult {
+            outcome: AttemptOutcome::Aborted {
+                status: RunStatus::Failed,
+                error: Some(e),
+                input_summary: None,
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+                output_text: String::new(),
+                output_json: None,
+            },
+            tool_calls: Vec::new(),
+            citations: Vec::new(),
+            token_usage: TokenUsage::default(),
+        },
         Err(e) => AttemptResult {
             outcome: AttemptOutcome::FatalFailure {
                 error: e,
@@ -226,6 +287,22 @@ pub(super) async fn execute_workflow_attempt(
                     output_text: child_out,
                     output_json: parsed_inner,
                 },
+                _ if child_run
+                    .error
+                    .as_deref()
+                    .is_some_and(is_recovery_fatal_error) =>
+                {
+                    AttemptOutcome::Aborted {
+                        status: RunStatus::Failed,
+                        error: child_run.error,
+                        input_summary: Some(summary),
+                        branch_decision,
+                        reasoning_text: None,
+                        child_meta: cm,
+                        output_text: child_out,
+                        output_json: parsed_inner,
+                    }
+                }
                 _ if child_run.error.as_deref().is_some_and(|e| {
                     is_test_isolation_error(e) || e.starts_with("actor_not_allowed:")
                 }) =>
@@ -267,6 +344,7 @@ pub(super) async fn execute_workflow_attempt(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_single_tool(
     params: &ExecuteRunParams,
     run: &RunRecord,
@@ -275,6 +353,10 @@ async fn execute_single_tool(
     tool_name: &str,
     rendered_args: Value,
     attempt_cancel: &Option<CancellationToken>,
+    journal: &Arc<RunJournalSession>,
+    pos_ctx: &StepPositionContext,
+    attempt_prefix: &str,
+    step_timer: Option<&Arc<PausableActiveTimer>>,
 ) -> SingleToolExecResult {
     let t_start = Instant::now();
     let tool_info = params
@@ -353,6 +435,7 @@ async fn execute_single_tool(
                 parsed_json,
                 is_validation_error: false,
                 is_fatal_isolation: false,
+                is_recovery_fatal: false,
             };
         }
 
@@ -382,6 +465,7 @@ async fn execute_single_tool(
                 }),
                 is_validation_error: false,
                 is_fatal_isolation: true,
+                is_recovery_fatal: false,
             };
         }
 
@@ -411,6 +495,7 @@ async fn execute_single_tool(
                 }),
                 is_validation_error: false,
                 is_fatal_isolation: true,
+                is_recovery_fatal: false,
             };
         }
     }
@@ -445,32 +530,155 @@ async fn execute_single_tool(
             parsed_json,
             is_validation_error: false,
             is_fatal_isolation: false,
+            is_recovery_fatal: false,
         };
     }
 
+    let mut preceded_by_live_wait = false;
     if requires_approval {
-        let _ = params
-            .store
-            .update_run_status(&run.trace_id, RunStatus::WaitingApproval)
-            .await;
-        let decision_opt = tokio::select! {
-            _ = wait_cancelled(attempt_cancel) => None,
-            d = params.approval_broker.request_approval_with_schema(
-                &run.trace_id,
-                &run.session_id,
-                &run.workspace_id,
-                &run.workflow_name,
-                step_id,
-                tool_name,
-                orig_redacted.clone(),
-                tool_info.as_ref().map(|t| t.parameters.clone()),
-                params.approval_timeout_ms,
-            ) => Some(d),
+        let approval_pos = format!("{attempt_prefix}/approval");
+        let decision_opt = match journal.lookup_approval(
+            pos_ctx,
+            &approval_pos,
+            tool_name,
+            &orig_redacted,
+        ) {
+            ApprovalLookupOutcome::Completed(payload) => Some(payload.decision),
+            ApprovalLookupOutcome::Diverged {
+                error,
+                stale_approval,
+            } => {
+                if let Some(apr) = stale_approval {
+                    params
+                        .approval_broker
+                        .expire_diverged_approval(apr, &error)
+                        .await;
+                }
+                return SingleToolExecResult {
+                    status: RunStatus::Failed,
+                    content: String::new(),
+                    parsed_json: None,
+                    error: Some(error),
+                    trace_entry: None,
+                    is_validation_error: false,
+                    is_fatal_isolation: false,
+                    is_recovery_fatal: true,
+                };
+            }
+            ApprovalLookupOutcome::RearmPending(existing) => {
+                preceded_by_live_wait = true;
+                let aid = existing.approval_id.clone();
+                journal
+                    .mark_recovery_point(step_id, pos_ctx.step_index, false)
+                    .await;
+                journal.persist_active_exec_ms().await;
+                let _pause_guard = ActiveTimerPauseGuard::new(
+                    Some(journal.workflow_timer.clone()),
+                    step_timer.cloned(),
+                    current_ancestor_timers(),
+                );
+                let _ = params
+                    .store
+                    .update_run_status(&run.trace_id, RunStatus::WaitingApproval)
+                    .await;
+                let d_opt = tokio::select! {
+                    _ = wait_cancelled(attempt_cancel) => None,
+                    d = params.approval_broker.rearm_approval(
+                        existing,
+                        tool_info.as_ref().map(|t| t.parameters.clone()),
+                    ) => Some(d),
+                };
+                drop(_pause_guard);
+                journal.workflow_timer.end_replay_pause();
+                if let Some(st) = step_timer {
+                    st.end_replay_pause();
+                }
+                let _ = params
+                    .store
+                    .update_run_status(&run.trace_id, RunStatus::Running)
+                    .await;
+                if let Some(ref dec) = d_opt {
+                    let payload = JournalApprovalPayload {
+                        approval_id: aid,
+                        decision: dec.clone(),
+                    };
+                    journal
+                        .upsert_completed(
+                            &approval_pos,
+                            "approval",
+                            Some(tool_name),
+                            None,
+                            &payload,
+                            0,
+                        )
+                        .await;
+                }
+                d_opt
+            }
+            ApprovalLookupOutcome::RequestLive => {
+                preceded_by_live_wait = true;
+                journal
+                    .mark_recovery_point(step_id, pos_ctx.step_index, false)
+                    .await;
+                journal.persist_active_exec_ms().await;
+                let _pause_guard = ActiveTimerPauseGuard::new(
+                    Some(journal.workflow_timer.clone()),
+                    step_timer.cloned(),
+                    current_ancestor_timers(),
+                );
+                let _ = params
+                    .store
+                    .update_run_status(&run.trace_id, RunStatus::WaitingApproval)
+                    .await;
+                let effective_approval_timeout = tool_info
+                    .as_ref()
+                    .and_then(|t| t.approval_timeout_ms)
+                    .unwrap_or(params.approval_timeout_ms);
+                let res_opt = tokio::select! {
+                    _ = wait_cancelled(attempt_cancel) => None,
+                    d = params.approval_broker.request_approval_with_position(
+                        &run.trace_id,
+                        &run.session_id,
+                        &run.workspace_id,
+                        &run.workflow_name,
+                        step_id,
+                        tool_name,
+                        orig_redacted.clone(),
+                        tool_info.as_ref().map(|t| t.parameters.clone()),
+                        Some(&approval_pos),
+                        effective_approval_timeout,
+                    ) => Some(d),
+                };
+                drop(_pause_guard);
+                journal.workflow_timer.end_replay_pause();
+                if let Some(st) = step_timer {
+                    st.end_replay_pause();
+                }
+                let _ = params
+                    .store
+                    .update_run_status(&run.trace_id, RunStatus::Running)
+                    .await;
+                if let Some((aid, dec)) = res_opt {
+                    let payload = JournalApprovalPayload {
+                        approval_id: aid,
+                        decision: dec.clone(),
+                    };
+                    journal
+                        .upsert_completed(
+                            &approval_pos,
+                            "approval",
+                            Some(tool_name),
+                            None,
+                            &payload,
+                            0,
+                        )
+                        .await;
+                    Some(dec)
+                } else {
+                    None
+                }
+            }
         };
-        let _ = params
-            .store
-            .update_run_status(&run.trace_id, RunStatus::Running)
-            .await;
         match decision_opt {
             None => {
                 params.approval_broker.cancel_for_trace(&run.trace_id).await;
@@ -482,6 +690,7 @@ async fn execute_single_tool(
                     trace_entry: None,
                     is_validation_error: false,
                     is_fatal_isolation: false,
+                    is_recovery_fatal: false,
                 };
             }
             Some(decision) => {
@@ -511,6 +720,7 @@ async fn execute_single_tool(
                         }),
                         is_validation_error: false,
                         is_fatal_isolation: false,
+                        is_recovery_fatal: false,
                     };
                 }
                 if let Some(edited_args) = decision.edited_args {
@@ -520,30 +730,113 @@ async fn execute_single_tool(
         }
     }
 
+    let tool_pos = format!("{attempt_prefix}/tool");
     let t0 = Instant::now();
-    let is_ts_tool = tool_info
-        .as_ref()
-        .is_some_and(|t| matches!(t.source, crate::registry::UnifiedToolSource::Ts { .. }));
-    let exec_fut = params.registry.execute_tool_detailed(
-        tool_name,
-        &effective_args,
-        &params.resolver,
-        &params.redactor,
-        attempt_cancel.clone(),
-    );
-    tokio::pin!(exec_fut);
-    let outcome_opt = tokio::select! {
-        _ = wait_cancelled(attempt_cancel) => {
-            if is_ts_tool {
-                match tokio::time::timeout(std::time::Duration::from_millis(350), &mut exec_fut).await {
-                    Ok(out) => Some(out),
-                    Err(_) => None,
+    let outcome_opt = match journal.lookup_call(
+        pos_ctx,
+        &tool_pos,
+        "tool_call",
+        Some(tool_name),
+        preceded_by_live_wait,
+    ) {
+        JournalLookupOutcome::Completed(entry) => {
+            match entry
+                .payload_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<JournalToolCallPayload>(s).ok())
+            {
+                Some(payload) => {
+                    RunJournalSession::replay_recorded_sources(&payload.sources);
+                    Some((
+                        crate::registry::ToolDetailedResult {
+                            outcome: payload.outcome,
+                            sources: payload.sources,
+                            logs: Vec::new(),
+                            connection_calls: Vec::new(),
+                            duration_ms: payload.duration_ms,
+                            sql_trace: payload.sql_trace,
+                        },
+                        true,
+                    ))
                 }
-            } else {
-                None
+                None => {
+                    return SingleToolExecResult {
+                        status: RunStatus::Failed,
+                        content: String::new(),
+                        parsed_json: None,
+                        error: Some(format!(
+                            "replay_diverged: Workflow diverged at {step_id} ({tool_pos}): corrupt journal payload"
+                        )),
+                        trace_entry: None,
+                        is_validation_error: false,
+                        is_fatal_isolation: false,
+                        is_recovery_fatal: true,
+                    };
+                }
             }
         }
-        out = &mut exec_fut => Some(out),
+        JournalLookupOutcome::Fatal(err) => {
+            return SingleToolExecResult {
+                status: RunStatus::Failed,
+                content: String::new(),
+                parsed_json: None,
+                error: Some(err),
+                trace_entry: None,
+                is_validation_error: false,
+                is_fatal_isolation: false,
+                is_recovery_fatal: true,
+            };
+        }
+        JournalLookupOutcome::InFlightStarted(_) | JournalLookupOutcome::ExecuteLive => {
+            journal
+                .mark_recovery_point(step_id, pos_ctx.step_index, true)
+                .await;
+            if let Some(st) = step_timer {
+                st.end_replay_pause();
+            }
+            let is_side_effect = params
+                .registry
+                .is_side_effect_tool_call(tool_name, &effective_args)
+                .await;
+            journal
+                .write_started(&tool_pos, "tool_call", Some(tool_name), is_side_effect, None)
+                .await;
+            let is_ts_tool = tool_info
+                .as_ref()
+                .is_some_and(|t| matches!(t.source, crate::registry::UnifiedToolSource::Ts { .. }));
+            let exec_fut = params.registry.execute_tool_detailed(
+                tool_name,
+                &effective_args,
+                &params.resolver,
+                &params.redactor,
+                attempt_cancel.clone(),
+            );
+            tokio::pin!(exec_fut);
+            let live_opt = tokio::select! {
+                _ = wait_cancelled(attempt_cancel) => {
+                    if is_ts_tool {
+                        match tokio::time::timeout(std::time::Duration::from_millis(350), &mut exec_fut).await {
+                            Ok(out) => Some(out),
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                out = &mut exec_fut => Some(out),
+            };
+            if let Some(ref detailed) = live_opt {
+                let active_ms = t0.elapsed().as_millis() as u64;
+                let payload = JournalToolCallPayload {
+                    outcome: detailed.outcome.clone(),
+                    sources: detailed.sources.clone(),
+                    sql_trace: detailed.sql_trace.clone(),
+                    duration_ms: detailed.duration_ms,
+                };
+                journal.write_completed(&tool_pos, &payload, active_ms).await;
+            }
+            live_opt.map(|d| (d, false))
+        }
     };
     match outcome_opt {
         None => SingleToolExecResult {
@@ -554,9 +847,14 @@ async fn execute_single_tool(
             trace_entry: None,
             is_validation_error: false,
             is_fatal_isolation: false,
+            is_recovery_fatal: false,
         },
-        Some(detailed) => {
-            let t_ms = t0.elapsed().as_millis() as u64;
+        Some((detailed, replayed)) => {
+            let t_ms = if replayed {
+                detailed.duration_ms
+            } else {
+                t0.elapsed().as_millis() as u64
+            };
             let outcome = detailed.outcome;
             let sources = detailed.sources;
             let sql_trace = detailed.sql_trace;
@@ -639,17 +937,23 @@ async fn execute_single_tool(
                 parsed_json,
                 is_validation_error,
                 is_fatal_isolation: false,
+                is_recovery_fatal: false,
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_single_subworkflow(
     params: &ExecuteRunParams,
     parent_run: &RunRecord,
     step_def: &StepDefinition,
     scope: &TemplateScope<'_>,
     attempt_cancel: &Option<CancellationToken>,
+    journal: &Arc<RunJournalSession>,
+    pos_ctx: &StepPositionContext,
+    attempt_prefix: &str,
+    step_timer: Option<&Arc<PausableActiveTimer>>,
 ) -> Result<(RunRecord, Option<String>, Option<String>), String> {
     let (target_wf_name, on_val, matched_case) = resolve_sub_workflow_name(step_def, scope)?;
     let child_input = render_tool_args_with_scope(&step_def.args, scope).map_err(|e| e.to_string())?;
@@ -750,6 +1054,7 @@ async fn execute_single_subworkflow(
                     latency_ms: 0,
                     started_at: now.clone(),
                     finished_at: Some(now),
+                    recovery_events: Vec::new(),
                 },
                 on_val,
                 matched_case,
@@ -780,6 +1085,7 @@ async fn execute_single_subworkflow(
                             latency_ms: 0,
                             started_at: now.clone(),
                             finished_at: Some(now),
+                            recovery_events: Vec::new(),
                         },
                         on_val,
                         matched_case,
@@ -858,6 +1164,7 @@ async fn execute_single_subworkflow(
                             latency_ms: 0,
                             started_at: now.clone(),
                             finished_at: Some(now),
+                            recovery_events: Vec::new(),
                         },
                         on_val,
                         matched_case,
@@ -867,8 +1174,112 @@ async fn execute_single_subworkflow(
         }
     }
 
+    let sub_pos = format!("{attempt_prefix}/subworkflow");
+    let (effective_child_trace_id, child_recovery_opt) = match journal.lookup_call(
+        pos_ctx,
+        &sub_pos,
+        "subworkflow",
+        Some(&target_wf_name),
+        false,
+    ) {
+        JournalLookupOutcome::Completed(entry) => {
+            let payload: JournalSubworkflowPayload = entry
+                .payload_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "replay_diverged: Workflow diverged at {} ({sub_pos}): corrupt subworkflow journal payload",
+                        step_def.id
+                    )
+                })?;
+            return Ok((
+                RunRecord {
+                    trace_id: payload.child_trace_id,
+                    session_id: parent_run.session_id.clone(),
+                    workspace_id: params.workspace.id.clone(),
+                    workspace_name: params.workspace.name.clone(),
+                    workflow_name: payload.workflow_name,
+                    source: format!("subworkflow:{}", parent_run.workflow_name),
+                    origin: workflow_call_origin(),
+                    actor: child_actor,
+                    parent_trace_id: Some(parent_run.trace_id.clone()),
+                    conversation_key: child_conv_key_rec,
+                    conversation_owner: child_conv_owner_rec,
+                    status: payload.status,
+                    input_json: child_input,
+                    final_output: payload.final_output,
+                    error: payload.error,
+                    total_tokens: payload.total_tokens,
+                    latency_ms: payload.latency_ms,
+                    started_at: payload.started_at,
+                    finished_at: payload.finished_at,
+                    recovery_events: Vec::new(),
+                },
+                on_val,
+                matched_case,
+            ));
+        }
+        JournalLookupOutcome::Fatal(err) => return Err(err),
+        JournalLookupOutcome::InFlightStarted(entry) => {
+            if let Some(existing_cid) = entry.child_trace_id {
+                let existing_child = params.store.get_run_record(&existing_cid).await?;
+                let child_active_ms = params
+                    .store
+                    .get_run_active_exec_ms(&existing_cid)
+                    .await
+                    .unwrap_or(0);
+                journal
+                    .mark_recovery_point(&step_def.id, pos_ctx.step_index, false)
+                    .await;
+                let rec_ctx = existing_child.map(|cr| RecoveryLaunchContext {
+                    previous_status: cr.status.as_str().to_string(),
+                    reason: journal.recovery_reason.clone(),
+                    initial_active_exec_ms: child_active_ms,
+                    started_at: cr.started_at,
+                });
+                (existing_cid, rec_ctx)
+            } else {
+                journal
+                    .mark_recovery_point(&step_def.id, pos_ctx.step_index, true)
+                    .await;
+                if let Some(st) = step_timer {
+                    st.end_replay_pause();
+                }
+                journal
+                    .write_started(
+                        &sub_pos,
+                        "subworkflow",
+                        Some(&target_wf_name),
+                        false,
+                        Some(&child_trace_id),
+                    )
+                    .await;
+                (child_trace_id, None)
+            }
+        }
+        JournalLookupOutcome::ExecuteLive => {
+            journal
+                .mark_recovery_point(&step_def.id, pos_ctx.step_index, true)
+                .await;
+            if let Some(st) = step_timer {
+                st.end_replay_pause();
+            }
+            journal
+                .write_started(
+                    &sub_pos,
+                    "subworkflow",
+                    Some(&target_wf_name),
+                    false,
+                    Some(&child_trace_id),
+                )
+                .await;
+            (child_trace_id, None)
+        }
+    };
+
     let child_params = ExecuteRunParams {
-        trace_id: child_trace_id,
+        trace_id: effective_child_trace_id,
         session_id: parent_run.session_id.clone(),
         workspace: params.workspace.clone(),
         workflow: child_wf,
@@ -890,9 +1301,54 @@ async fn execute_single_subworkflow(
         conversation_key: child_conversation_key,
     };
 
-    let child_run =
-        Box::pin(execute_workflow_run_with_origin(child_params, Some(workflow_call_origin())))
-            .await?;
+    let lease_meta = current_lease_meta();
+    let child_opts = RunExecutionOptions {
+        executor_id: lease_meta.executor_id,
+        lease_ttl_ms: lease_meta.lease_ttl_ms,
+        recovery: child_recovery_opt,
+        already_inserted: false,
+    };
+    let mut ancestors = current_ancestor_timers();
+    ancestors.push(journal.workflow_timer.clone());
+    if let Some(st) = step_timer {
+        ancestors.push(st.clone());
+    }
+    let call_t0 = Instant::now();
+    let child_run = ACTIVE_ANCESTOR_TIMERS
+        .scope(
+            ancestors,
+            Box::pin(execute_workflow_run_with_options(
+                child_params,
+                Some(workflow_call_origin()),
+                None,
+                child_opts,
+            )),
+        )
+        .await?;
+    journal.workflow_timer.end_replay_pause();
+    if let Some(st) = step_timer {
+        st.end_replay_pause();
+    }
+    let child_fatal = child_run
+        .error
+        .as_deref()
+        .is_some_and(is_recovery_fatal_error);
+    if child_run.status != RunStatus::Cancelled && !child_fatal {
+        let payload = JournalSubworkflowPayload {
+            child_trace_id: child_run.trace_id.clone(),
+            workflow_name: child_run.workflow_name.clone(),
+            status: child_run.status,
+            final_output: child_run.final_output.clone(),
+            error: child_run.error.clone(),
+            total_tokens: child_run.total_tokens.clone(),
+            latency_ms: child_run.latency_ms,
+            started_at: child_run.started_at.clone(),
+            finished_at: child_run.finished_at.clone(),
+        };
+        journal
+            .write_completed(&sub_pos, &payload, call_t0.elapsed().as_millis() as u64)
+            .await;
+    }
     Ok((child_run, on_val, matched_case))
 }
 

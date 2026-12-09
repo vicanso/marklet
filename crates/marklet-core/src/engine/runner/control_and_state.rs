@@ -290,6 +290,7 @@ pub(super) fn build_initial_step_record(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn record_and_publish_step_finish(
     params: &ExecuteRunParams,
     run: &RunRecord,
@@ -298,6 +299,7 @@ pub(super) async fn record_and_publish_step_finish(
     step_id: &str,
     step_record: &StepExecutionRecord,
     child_meta: Option<&(String, String)>,
+    skip_store_and_events: bool,
 ) -> Result<(), String> {
     if step_record.status == RunStatus::Completed {
         ctx.record_step_error(step_id.to_string(), "");
@@ -316,6 +318,10 @@ pub(super) async fn record_and_publish_step_finish(
             &step_record.citations,
         ),
     );
+
+    if skip_store_and_events {
+        return Ok(());
+    }
 
     params.store.finish_step(step_record).await?;
     if current_test_sandbox().is_none() {
@@ -408,8 +414,17 @@ pub(super) async fn handle_loop_budget_exceeded(
     });
     step_record.latency_ms = step_timer.elapsed().as_millis() as u64;
     step_record.finished_at = Some(Utc::now().to_rfc3339());
-    record_and_publish_step_finish(params, run, ws_path, ctx, &step_def.id, step_record, None)
-        .await?;
+    record_and_publish_step_finish(
+        params,
+        run,
+        ws_path,
+        ctx,
+        &step_def.id,
+        step_record,
+        None,
+        false,
+    )
+    .await?;
     Ok(match target_idx_opt {
         Some(idx) => LoopBudgetDisposition::Jump(idx),
         None => LoopBudgetDisposition::TerminateSuccess,

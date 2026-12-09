@@ -42,7 +42,7 @@ async fn daemon_in_process_workflow_run_and_approval_flow() {
     let state_c = state.clone();
     let approver = tokio::spawn(async move {
         while let Ok(evt) = rx.recv().await {
-            if let RunEvent::ApprovalRequested { approval } = evt {
+            if let RunEvent::ApprovalRequested { approval, .. } = evt {
                 let body = json!({
                     "approved": true,
                     "reason": "Approved in daemon test",
@@ -1259,6 +1259,7 @@ Reply ok.
             finished_at: Some((chrono::Utc::now() - Duration::minutes(2)).to_rfc3339()),
             conversation_key: None,
             conversation_owner: None,
+            recovery_events: Vec::new(),
         })
         .await
         .unwrap();
@@ -1398,6 +1399,7 @@ Shorthand body untouched.
         finished_at: Some((now - Duration::seconds(ago_secs)).to_rfc3339()),
         conversation_key: None,
         conversation_owner: None,
+        recovery_events: Vec::new(),
     };
 
     state
@@ -3589,6 +3591,7 @@ async fn daemon_connections_and_workspace_config_routes_roundtrip() {
             finished_at: Some(chrono::Utc::now().to_rfc3339()),
             conversation_key: None,
             conversation_owner: None,
+            recovery_events: Vec::new(),
         })
         .await
         .unwrap();
@@ -4487,7 +4490,7 @@ plain
         .to_string();
 
     let hold_aid = loop {
-        if let RunEvent::ApprovalRequested { approval } = tokio::time::timeout(
+        if let RunEvent::ApprovalRequested { approval, .. } = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             rx.recv(),
         )
@@ -5272,6 +5275,7 @@ parent:{{steps.call_sub.output}}
         latency_ms: 15,
         started_at: (now - chrono::Duration::seconds(ago_secs)).to_rfc3339(),
         finished_at: Some((now - chrono::Duration::seconds(ago_secs)).to_rfc3339()),
+        recovery_events: Vec::new(),
     };
     state
         .store
@@ -5626,6 +5630,7 @@ async fn storage_retention_pruning_skip_empty_jsonl_and_vacuum() {
             latency_ms: 5,
             started_at: started.clone(),
             finished_at: Some(finished.clone()),
+            recovery_events: Vec::new(),
         };
         let mut step = marklet_core::engine::events::StepExecutionRecord {
             id: 0,
@@ -8062,5 +8067,1341 @@ cases:
         .is_none());
 
     state.shutdown().await;
+}
+
+mod m3_tests {
+    use super::*;
+    use marklet_core::engine::approval::ApprovalDecision;
+    use marklet_core::engine::events::{ApprovalStatus, RunOrigin, RunRecord};
+    use marklet_core::llm::TokenUsage;
+    use marklet_core::store::turso::TursoStore;
+    use marklet_daemon::StartRunRequest;
+
+async fn wait_for_run_status(
+    state: &std::sync::Arc<DaemonState>,
+    trace_id: &str,
+    want: &[RunStatus],
+    timeout_ms: u64,
+) -> marklet_core::engine::events::RunDetail {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        if let Ok(Some(detail)) = state.store.get_run_detail(trace_id).await {
+            if want.contains(&detail.run.status) {
+                return detail;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for trace `{trace_id}` to reach one of {want:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+fn count_lines_in_file(path: &std::path::Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn m3_recovery_llm_tool_loop_and_human_input_across_restart() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    let policy_log = dir.path().join("policy_calls.log");
+    let refund_log = dir.path().join("refund_calls.log");
+    let final_log = dir.path().join("final_calls.log");
+
+    let cfg = || DaemonConfig {
+        marklet_home: home.clone(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 60_000,
+    };
+
+    // Boot Daemon A and seed tools + workflow
+    let state_a = DaemonState::initialize(cfg()).await.unwrap();
+    let ws = state_a.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_dir = std::path::PathBuf::from(&ws.path);
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        format!(
+            r#"tools:
+  - name: crm.get_refund_policy
+    type: bash
+    description: Fetch refund policy
+    command: sh
+    args: ["-c", "echo policy >> '{}' && echo policy-ok"]
+    parameters:
+      type: object
+      properties:
+        order_id: {{ type: string }}
+  - name: crm.issue_refund
+    type: bash
+    description: Issue refund (approval gated)
+    command: sh
+    args: ["-c", "echo refund >> '{}' && echo refund-ok"]
+    require_approval: true
+    parameters:
+      type: object
+      properties:
+        order_id: {{ type: string }}
+        amount_cents: {{ type: integer }}
+        reason: {{ type: string }}
+  - name: record_final
+    type: bash
+    description: Final recording step
+    command: sh
+    args: ["-c", "echo final >> '{}' && echo final-ok"]
+"#,
+            policy_log.display(),
+            refund_log.display(),
+            final_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/m3_recover_loop.md"),
+        r#"---
+name: m3_recover_loop
+model: mock-smart
+steps:
+  - id: agent
+    type: llm
+    tools:
+      - crm.get_refund_policy
+      - crm.issue_refund
+  - id: confirm_note
+    type: input
+    timeout: "48h"
+    form_schema:
+      type: object
+      required: [note]
+      properties:
+        note: { type: string }
+  - id: finish
+    type: tool
+    tool: record_final
+---
+## agent
+Please process a refund for order ORD-2026001.
+
+## confirm_note
+Provide confirmation note.
+"#,
+    )
+    .unwrap();
+    state_a.reload_workspace("starter").await.unwrap();
+
+    // 1. Start run on Daemon A and wait until paused at approval gate (turn 2 of LLM loop)
+    let started = state_a
+        .start_run(StartRunRequest {
+            workspace_id: "starter".into(),
+            workflow_name: "m3_recover_loop".into(),
+            input: json!({}),
+            session_id: None,
+            source: "studio".into(),
+            origin: None,
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+    let trace_id = started.trace_id.clone();
+
+    let paused_a = wait_for_run_status(&state_a, &trace_id, &[RunStatus::WaitingApproval], 8_000).await;
+    assert_eq!(paused_a.approvals.len(), 1);
+    let orig_approval_id = paused_a.approvals[0].approval_id.clone();
+    assert_eq!(count_lines_in_file(&policy_log), 1, "turn 1 tool called once");
+    assert_eq!(count_lines_in_file(&refund_log), 0, "gated tool not yet executed");
+
+    // 2. Clean shutdown of Daemon A (releases lease immediately)
+    state_a.shutdown().await;
+    drop(state_a);
+
+    // 3. Boot Daemon B — adopts run, replays LLM turn 1 + policy tool from journal, re-arms SAME approval_id
+    let state_b = DaemonState::initialize(cfg()).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    loop {
+        if let Ok(Some(d)) = state_b.store.get_run_detail(&trace_id).await {
+            if !d.run.recovery_events.is_empty() && d.run.status == RunStatus::WaitingApproval {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "Daemon B did not recover waiting_approval");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        count_lines_in_file(&policy_log),
+        1,
+        "policy tool must NOT be re-executed during recovery replay"
+    );
+    assert_eq!(count_lines_in_file(&refund_log), 0);
+
+    // Approve SAME approval_id via HTTP route on Daemon B
+    let (st_dec, raw_dec) = state_b
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/approvals/{orig_approval_id}/decide"),
+            Some(json!({ "approved": true, "reason": "ok", "decided_by": "reviewer" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_dec, 200, "{raw_dec}");
+
+    // Wait until run reaches WaitingInput
+    let paused_b = wait_for_run_status(&state_b, &trace_id, &[RunStatus::WaitingInput], 8_000).await;
+    assert_eq!(count_lines_in_file(&refund_log), 1, "refund tool executed exactly once");
+    assert_eq!(paused_b.pending_human_inputs.len(), 1);
+    let orig_request_id = paused_b.pending_human_inputs[0].request_id.clone();
+
+    // 4. Clean shutdown of Daemon B and boot Daemon C
+    state_b.shutdown().await;
+    drop(state_b);
+
+    let state_c = DaemonState::initialize(cfg()).await.unwrap();
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    loop {
+        if let Ok(Some(d)) = state_c.store.get_run_detail(&trace_id).await {
+            if d.run.recovery_events.len() >= 2 && d.run.status == RunStatus::WaitingInput {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline2, "Daemon C did not recover waiting_input");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(count_lines_in_file(&policy_log), 1, "policy tool still called once");
+    assert_eq!(count_lines_in_file(&refund_log), 1, "refund tool still called once");
+
+    // Verify GET /api/v1/human-inputs returns the persisted request_id
+    let (st_hi, raw_hi) = state_c
+        .in_process_request("GET", "/api/v1/human-inputs", None)
+        .await
+        .unwrap();
+    assert_eq!(st_hi, 200, "{raw_hi}");
+    let hi_json: Value = serde_json::from_str(&raw_hi).unwrap();
+    assert!(
+        hi_json["human_inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["request_id"] == orig_request_id),
+        "persisted human input missing: {raw_hi}"
+    );
+
+    // Submit human input via HTTP route on Daemon C
+    let (st_sub, raw_sub) = state_c
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/human-inputs/{orig_request_id}/submit"),
+            Some(json!({ "values": { "note": "all good" } }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_sub, 200, "{raw_sub}");
+
+    let done = wait_for_run_status(&state_c, &trace_id, &[RunStatus::Completed], 8_000).await;
+    assert_eq!(count_lines_in_file(&policy_log), 1);
+    assert_eq!(count_lines_in_file(&refund_log), 1);
+    assert_eq!(count_lines_in_file(&final_log), 1);
+
+    // Verify recovery_events persisted on Run detail API (Decision 9) and run_journal deleted
+    let (st_det, raw_det) = state_c
+        .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+        .await
+        .unwrap();
+    assert_eq!(st_det, 200, "{raw_det}");
+    let det_json: Value = serde_json::from_str(&raw_det).unwrap();
+    let rec_evts = det_json["detail"]["run"]["recovery_events"]
+        .as_array()
+        .expect("recovery_events array");
+    assert_eq!(rec_evts.len(), 2, "{rec_evts:?}");
+    assert_eq!(rec_evts[0]["previous_status"], "waiting_approval");
+    assert_eq!(rec_evts[1]["previous_status"], "waiting_input");
+    assert_eq!(done.run.recovery_events.len(), 2);
+
+    assert_eq!(
+        state_c.store.count_journal_entries(&trace_id).await.unwrap(),
+        0,
+        "run_journal must be deleted once root run reaches terminal status"
+    );
+
+    state_c.shutdown().await;
+}
+
+#[tokio::test]
+async fn m3_recovery_expired_pauses_resolve_immediately() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    let cfg = || DaemonConfig {
+        marklet_home: home.clone(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 60_000,
+    };
+
+    let state_a = DaemonState::initialize(cfg()).await.unwrap();
+    let ws = state_a.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_dir = std::path::PathBuf::from(&ws.path);
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: gated_act
+    type: bash
+    description: Gated tool
+    command: echo
+    args: ["should-not-run"]
+    require_approval: true
+  - name: fallback_echo
+    type: bash
+    description: Fallback step
+    command: echo
+    args: ["fallback-ran"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/m3_exp_apr.md"),
+        r#"---
+name: m3_exp_apr
+steps:
+  - id: gate
+    type: tool
+    tool: gated_act
+---
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/m3_exp_inp.md"),
+        r#"---
+name: m3_exp_inp
+steps:
+  - id: ask
+    type: input
+    timeout: "1h"
+    on_error: fallback
+    form_schema:
+      type: object
+      properties:
+        answer: { type: string }
+  - id: fallback
+    type: tool
+    tool: fallback_echo
+---
+## ask
+Answer please.
+"#,
+    )
+    .unwrap();
+    state_a.reload_workspace("starter").await.unwrap();
+
+    let r_apr = state_a
+        .start_run(StartRunRequest {
+            workspace_id: "starter".into(),
+            workflow_name: "m3_exp_apr".into(),
+            input: json!({}),
+            session_id: None,
+            source: "studio".into(),
+            origin: None,
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+    let r_inp = state_a
+        .start_run(StartRunRequest {
+            workspace_id: "starter".into(),
+            workflow_name: "m3_exp_inp".into(),
+            input: json!({}),
+            session_id: None,
+            source: "studio".into(),
+            origin: None,
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+
+    wait_for_run_status(&state_a, &r_apr.trace_id, &[RunStatus::WaitingApproval], 6_000).await;
+    wait_for_run_status(&state_a, &r_inp.trace_id, &[RunStatus::WaitingInput], 6_000).await;
+
+    state_a.shutdown().await;
+    drop(state_a);
+
+    // Backdate both expires_at deadlines to the past while daemon is down
+    let past = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    {
+        let store = TursoStore::open(&home.join("state.db")).await.unwrap();
+        store
+            .set_pending_pause_expires_at(&r_apr.trace_id, &past)
+            .await
+            .unwrap();
+        store
+            .set_pending_pause_expires_at(&r_inp.trace_id, &past)
+            .await
+            .unwrap();
+    }
+
+    // Boot Daemon B — both expired pauses resolve immediately
+    let state_b = DaemonState::initialize(cfg()).await.unwrap();
+    let d_apr = wait_for_run_status(&state_b, &r_apr.trace_id, &[RunStatus::Rejected], 6_000).await;
+    assert_eq!(d_apr.approvals[0].status, ApprovalStatus::Expired);
+    assert_eq!(d_apr.approvals[0].decided_by.as_deref(), Some("system:timeout"));
+    assert_eq!(
+        state_b.store.count_journal_entries(&r_apr.trace_id).await.unwrap(),
+        0
+    );
+
+    let d_inp = wait_for_run_status(&state_b, &r_inp.trace_id, &[RunStatus::Completed], 6_000).await;
+    assert!(
+        d_inp
+            .steps
+            .iter()
+            .any(|s| s.step_id == "fallback" && s.output_text.contains("fallback-ran")),
+        "expired human input must route via on_error to fallback: {:?}",
+        d_inp.steps
+    );
+    assert_eq!(
+        state_b.store.count_journal_entries(&r_inp.trace_id).await.unwrap(),
+        0
+    );
+
+    state_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn m3_recovery_divergence_definition_changed_and_m2_streak() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    let live_log = dir.path().join("live_calls.log");
+    let cfg = || DaemonConfig {
+        marklet_home: home.clone(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 60_000,
+    };
+
+    let state_a = DaemonState::initialize(cfg()).await.unwrap();
+    let ws = state_a.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_dir = std::path::PathBuf::from(&ws.path);
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        format!(
+            r#"tools:
+  - name: step_a_tool
+    type: bash
+    description: Step A
+    command: sh
+    args: ["-c", "echo a >> '{}' && echo step-a"]
+  - name: gated_mid
+    type: bash
+    description: Gated middle tool
+    command: sh
+    args: ["-c", "echo mid:{{{{tag}}}} >> '{}' && echo mid-ok"]
+    require_approval: true
+  - name: after_tool
+    type: bash
+    description: Downstream tool
+    command: echo
+    args: ["{{{{msg}}}}"]
+"#,
+            live_log.display(),
+            live_log.display()
+        ),
+    )
+    .unwrap();
+    let wf_downstream_path = ws_dir.join("workflows/m3_edit_after.md");
+    std::fs::write(
+        &wf_downstream_path,
+        r#"---
+name: m3_edit_after
+steps:
+  - id: prep
+    type: tool
+    tool: step_a_tool
+  - id: gate
+    type: tool
+    tool: gated_mid
+    args:
+      tag: v1
+  - id: after
+    type: tool
+    tool: after_tool
+    args:
+      msg: old-downstream
+---
+"#,
+    )
+    .unwrap();
+    let wf_diverge_path = ws_dir.join("workflows/m3_diverge_auto.md");
+    std::fs::write(
+        &wf_diverge_path,
+        r#"---
+name: m3_diverge_auto
+schedule:
+  every: "1h"
+steps:
+  - id: prep
+    type: tool
+    tool: step_a_tool
+  - id: gate
+    type: tool
+    tool: gated_mid
+    args:
+      tag: v1
+---
+"#,
+    )
+    .unwrap();
+    state_a.reload_workspace("starter").await.unwrap();
+
+    let r_after = state_a
+        .start_run(StartRunRequest {
+            workspace_id: "starter".into(),
+            workflow_name: "m3_edit_after".into(),
+            input: json!({}),
+            session_id: None,
+            source: "studio".into(),
+            origin: None,
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+    let r_div = state_a
+        .start_run(StartRunRequest {
+            workspace_id: "starter".into(),
+            workflow_name: "m3_diverge_auto".into(),
+            input: json!({}),
+            session_id: None,
+            source: "schedule".into(),
+            origin: Some(RunOrigin::new("schedule", None)),
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+
+    let paused_after =
+        wait_for_run_status(&state_a, &r_after.trace_id, &[RunStatus::WaitingApproval], 6_000).await;
+    let after_apr_id = paused_after.approvals[0].approval_id.clone();
+    wait_for_run_status(&state_a, &r_div.trace_id, &[RunStatus::WaitingApproval], 6_000).await;
+    let calls_before_restart = count_lines_in_file(&live_log);
+    assert_eq!(calls_before_restart, 2, "prep called once per run");
+
+    state_a.shutdown().await;
+    drop(state_a);
+
+    // (a) Edit downstream step AFTER the pause in m3_edit_after -> recovers with definition_changed: true and runs NEW downstream step
+    std::fs::write(
+        &wf_downstream_path,
+        r#"---
+name: m3_edit_after
+steps:
+  - id: prep
+    type: tool
+    tool: step_a_tool
+  - id: gate
+    type: tool
+    tool: gated_mid
+    args:
+      tag: v1
+  - id: after
+    type: tool
+    tool: after_tool
+    args:
+      msg: NEW-DOWNSTREAM-V2
+---
+"#,
+    )
+    .unwrap();
+
+    // (b) Edit args AT the pause in m3_diverge_auto -> fails with replay_diverged, zero live calls, increments M2 autorun streak
+    std::fs::write(
+        &wf_diverge_path,
+        r#"---
+name: m3_diverge_auto
+schedule:
+  every: "1h"
+steps:
+  - id: prep
+    type: tool
+    tool: step_a_tool
+  - id: gate
+    type: tool
+    tool: gated_mid
+    args:
+      tag: CHANGED_V2
+---
+"#,
+    )
+    .unwrap();
+
+    let state_b = DaemonState::initialize(cfg()).await.unwrap();
+
+    // Verify (b) fails with replay_diverged naming `gate` and increments M2 streak
+    let div_done = wait_for_run_status(&state_b, &r_div.trace_id, &[RunStatus::Failed], 6_000).await;
+    assert!(
+        div_done
+            .run
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("replay_diverged") && e.contains("gate")),
+        "expected replay_diverged naming gate: {:?}",
+        div_done.run.error
+    );
+    assert_eq!(
+        count_lines_in_file(&live_log),
+        calls_before_restart,
+        "diverged replay must execute ZERO live tool calls"
+    );
+    let autorun_st = state_b
+        .store
+        .get_workflow_autorun_state("starter", "m3_diverge_auto")
+        .await
+        .unwrap()
+        .expect("M2 autorun state should be created on replay_diverged failure");
+    assert_eq!(autorun_st.consecutive_failures, 1);
+
+    // Verify (a) reports definition_changed == true on GET /api/v1/approvals & GET /api/v1/runs/{id}
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    loop {
+        if let Ok(Some(d)) = state_b.store.get_run_detail(&r_after.trace_id).await {
+            if !d.run.recovery_events.is_empty() && d.run.status == RunStatus::WaitingApproval {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let (st_aprs, raw_aprs) = state_b
+        .in_process_request("GET", "/api/v1/approvals", None)
+        .await
+        .unwrap();
+    assert_eq!(st_aprs, 200, "{raw_aprs}");
+    let aprs_json: Value = serde_json::from_str(&raw_aprs).unwrap();
+    let matching = aprs_json["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["approval_id"] == after_apr_id)
+        .expect("re-armed approval present");
+    assert_eq!(matching["definition_changed"], json!(true));
+
+    let (st_det, raw_det) = state_b
+        .in_process_request("GET", &format!("/api/v1/runs/{}", r_after.trace_id), None)
+        .await
+        .unwrap();
+    assert_eq!(st_det, 200, "{raw_det}");
+    let det_json: Value = serde_json::from_str(&raw_det).unwrap();
+    assert_eq!(det_json["detail"]["definition_changed"], json!(true));
+
+    // Approve (a) and confirm it runs NEW-DOWNSTREAM-V2!
+    let (st_ok, raw_ok) = state_b
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/approvals/{after_apr_id}/decide"),
+            Some(json!({ "approved": true, "decided_by": "tester" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_ok, 200, "{raw_ok}");
+    let after_done =
+        wait_for_run_status(&state_b, &r_after.trace_id, &[RunStatus::Completed], 6_000).await;
+    assert!(
+        after_done
+            .run
+            .final_output
+            .as_deref()
+            .is_some_and(|s| s.contains("NEW-DOWNSTREAM-V2")),
+        "expected updated downstream step output: {:?}",
+        after_done.run.final_output
+    );
+
+    state_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn m3_recovery_in_flight_side_effect_vs_retry_safe() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    let cfg = || DaemonConfig {
+        marklet_home: home.clone(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 60_000,
+    };
+
+    let state_init = DaemonState::initialize(cfg()).await.unwrap();
+    let ws = state_init.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_dir = std::path::PathBuf::from(&ws.path);
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: write_ticket
+    type: bash
+    description: Mutating tool
+    command: echo
+    args: ["mutated"]
+  - name: readonly_fetch
+    type: bash
+    description: Read-only tool
+    command: echo
+    args: ["readonly-reissued-ok"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/m3_side_effect_wf.md"),
+        r#"---
+name: m3_side_effect_wf
+schedule:
+  every: "1h"
+steps:
+  - id: mutate
+    type: tool
+    tool: write_ticket
+---
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/m3_retry_safe_wf.md"),
+        r#"---
+name: m3_retry_safe_wf
+steps:
+  - id: fetch
+    type: tool
+    tool: readonly_fetch
+---
+"#,
+    )
+    .unwrap();
+    state_init.shutdown().await;
+    drop(state_init);
+
+    let past = (chrono::Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+    {
+        let store = TursoStore::open(&home.join("state.db")).await.unwrap();
+        let run_se = RunRecord {
+            trace_id: "trc_m3_inflight_se".into(),
+            session_id: "sess_m3_se".into(),
+            workspace_id: "starter".into(),
+            workspace_name: "Starter Workspace".into(),
+            workflow_name: "m3_side_effect_wf".into(),
+            source: "schedule".into(),
+            origin: RunOrigin::new("schedule", None),
+            actor: marklet_core::config::actors::Actor::local(),
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Running,
+            input_json: json!({}),
+            final_output: None,
+            error: None,
+            total_tokens: TokenUsage::default(),
+            latency_ms: 0,
+            started_at: past.clone(),
+            finished_at: None,
+            recovery_events: Vec::new(),
+        };
+        store.insert_run(&run_se).await.unwrap();
+        store
+            .set_run_lease_and_meta("trc_m3_inflight_se", Some("daemon:crashed"), Some(&past), None)
+            .await
+            .unwrap();
+        store
+            .insert_journal_started(
+                "trc_m3_inflight_se",
+                "s:mutate#v1/a:1/tool",
+                "tool",
+                Some("write_ticket"),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let run_ro = RunRecord {
+            trace_id: "trc_m3_inflight_ro".into(),
+            session_id: "sess_m3_ro".into(),
+            workspace_id: "starter".into(),
+            workspace_name: "Starter Workspace".into(),
+            workflow_name: "m3_retry_safe_wf".into(),
+            source: "studio".into(),
+            origin: RunOrigin::from_source("studio"),
+            actor: marklet_core::config::actors::Actor::local(),
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Running,
+            input_json: json!({}),
+            final_output: None,
+            error: None,
+            total_tokens: TokenUsage::default(),
+            latency_ms: 0,
+            started_at: past.clone(),
+            finished_at: None,
+            recovery_events: Vec::new(),
+        };
+        store.insert_run(&run_ro).await.unwrap();
+        store
+            .set_run_lease_and_meta("trc_m3_inflight_ro", Some("daemon:crashed"), Some(&past), None)
+            .await
+            .unwrap();
+        store
+            .insert_journal_started(
+                "trc_m3_inflight_ro",
+                "s:fetch#v1/a:1/tool",
+                "tool",
+                Some("readonly_fetch"),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let state_b = DaemonState::initialize(cfg()).await.unwrap();
+    let d_se = wait_for_run_status(&state_b, "trc_m3_inflight_se", &[RunStatus::Failed], 6_000).await;
+    assert!(
+        d_se.run
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("interrupted_side_effect_unknown") && e.contains("write_ticket")),
+        "expected interrupted_side_effect_unknown naming write_ticket: {:?}",
+        d_se.run.error
+    );
+    assert_eq!(
+        state_b
+            .store
+            .count_journal_entries("trc_m3_inflight_se")
+            .await
+            .unwrap(),
+        0
+    );
+    let st_auto = state_b
+        .store
+        .get_workflow_autorun_state("starter", "m3_side_effect_wf")
+        .await
+        .unwrap()
+        .expect("M2 autorun streak incremented for interrupted_side_effect_unknown");
+    assert_eq!(st_auto.consecutive_failures, 1);
+
+    let d_ro = wait_for_run_status(&state_b, "trc_m3_inflight_ro", &[RunStatus::Completed], 6_000).await;
+    assert!(
+        d_ro.run
+            .final_output
+            .as_deref()
+            .is_some_and(|s| s.contains("readonly-reissued-ok")),
+        "expected re-issued read-only output: {:?}",
+        d_ro.run.final_output
+    );
+    assert_eq!(
+        state_b
+            .store
+            .count_journal_entries("trc_m3_inflight_ro")
+            .await
+            .unwrap(),
+        0
+    );
+
+    state_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn m3_recovery_parallel_group_foreach_and_subworkflow() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    let fast_branch_log = dir.path().join("fast_branch.log");
+    let child_prep_log = dir.path().join("child_prep.log");
+    let cfg = || DaemonConfig {
+        marklet_home: home.clone(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 60_000,
+    };
+
+    let state_a = DaemonState::initialize(cfg()).await.unwrap();
+    let ws = state_a.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_dir = std::path::PathBuf::from(&ws.path);
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        format!(
+            r#"tools:
+  - name: fast_branch_tool
+    type: bash
+    description: Fast branch
+    command: sh
+    args: ["-c", "echo fast >> '{}' && echo fast-done"]
+  - name: gated_branch_tool
+    type: bash
+    description: Gated branch
+    command: echo
+    args: ["gated-branch-done"]
+    require_approval: true
+  - name: child_prep_tool
+    type: bash
+    description: Child prep
+    command: sh
+    args: ["-c", "echo child-prep >> '{}' && echo child-prep-ok"]
+  - name: child_gated_tool
+    type: bash
+    description: Child gated
+    command: echo
+    args: ["child-gated-{{{{item}}}}"]
+    require_approval: true
+"#,
+            fast_branch_log.display(),
+            child_prep_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/m3_child_wf.md"),
+        r#"---
+name: m3_child_wf
+steps:
+  - id: child_prep
+    type: tool
+    tool: child_prep_tool
+  - id: child_fanout
+    type: tool
+    tool: child_gated_tool
+    foreach: "{{input.items}}"
+    concurrency: 2
+    args:
+      item: "{{item}}"
+---
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/m3_parent_pg_wf.md"),
+        r#"---
+name: m3_parent_pg_wf
+steps:
+  - id: pg_fast
+    type: tool
+    tool: fast_branch_tool
+    parallel: gather
+  - id: pg_gated
+    type: tool
+    tool: gated_branch_tool
+    parallel: gather
+  - id: call_child
+    type: workflow
+    workflow: m3_child_wf
+    args:
+      items: ["x", "y"]
+---
+"#,
+    )
+    .unwrap();
+    state_a.reload_workspace("starter").await.unwrap();
+
+    let started = state_a
+        .start_run(StartRunRequest {
+            workspace_id: "starter".into(),
+            workflow_name: "m3_parent_pg_wf".into(),
+            input: json!({}),
+            session_id: None,
+            source: "studio".into(),
+            origin: None,
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+    let parent_trace = started.trace_id.clone();
+
+    let paused_pg =
+        wait_for_run_status(&state_a, &parent_trace, &[RunStatus::WaitingApproval], 8_000).await;
+    for _ in 0..40 {
+        if count_lines_in_file(&fast_branch_log) >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(count_lines_in_file(&fast_branch_log), 1);
+    let pg_apr_id = paused_pg.approvals[0].approval_id.clone();
+
+    // Restart 1: mid parallel group
+    state_a.shutdown().await;
+    drop(state_a);
+    let state_b = DaemonState::initialize(cfg()).await.unwrap();
+    let dl1 = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    loop {
+        if let Ok(Some(d)) = state_b.store.get_run_detail(&parent_trace).await {
+            if !d.run.recovery_events.is_empty() && d.run.status == RunStatus::WaitingApproval {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < dl1);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        count_lines_in_file(&fast_branch_log),
+        1,
+        "completed parallel sibling must NOT be re-executed on recovery"
+    );
+
+    // Approve pg_gated -> advances into child subworkflow with foreach (concurrency: 2)
+    state_b
+        .approval_broker
+        .decide(
+            &pg_apr_id,
+            ApprovalDecision {
+                approved: true,
+                reason: None,
+                decided_by: "test".into(),
+                edited_args: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Wait until 2 child foreach approvals are pending
+    let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut child_aprs = Vec::new();
+    while tokio::time::Instant::now() < dl2 {
+        let pending = state_b.store.list_pending_approvals().await.unwrap();
+        if pending.len() == 2 && pending.iter().all(|a| a.tool_name == "child_gated_tool") {
+            child_aprs = pending;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(child_aprs.len(), 2, "expected 2 concurrent foreach approvals");
+    assert_eq!(count_lines_in_file(&child_prep_log), 1);
+    let child_trace = child_aprs[0].trace_id.clone();
+
+    // Approve ONLY item 0 before restart; leave item 1 pending across restart!
+    state_b
+        .approval_broker
+        .decide(
+            &child_aprs[0].approval_id,
+            ApprovalDecision {
+                approved: true,
+                reason: None,
+                decided_by: "test".into(),
+                edited_args: None,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let remaining_apr_id = child_aprs[1].approval_id.clone();
+
+    // Restart 2: mid sub-workflow + mid concurrent foreach
+    state_b.shutdown().await;
+    drop(state_b);
+    let state_c = DaemonState::initialize(cfg()).await.unwrap();
+    let dl3 = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        if let Ok(Some(d)) = state_c.store.get_run_detail(&child_trace).await {
+            if !d.run.recovery_events.is_empty() && d.run.status == RunStatus::WaitingApproval {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < dl3, "child subworkflow did not recover");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(count_lines_in_file(&fast_branch_log), 1);
+    assert_eq!(count_lines_in_file(&child_prep_log), 1);
+
+    // Approve remaining foreach item 1 -> both child and parent complete
+    state_c
+        .approval_broker
+        .decide(
+            &remaining_apr_id,
+            ApprovalDecision {
+                approved: true,
+                reason: None,
+                decided_by: "test".into(),
+                edited_args: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let parent_done =
+        wait_for_run_status(&state_c, &parent_trace, &[RunStatus::Completed], 8_000).await;
+    assert_eq!(parent_done.run.status, RunStatus::Completed);
+    assert_eq!(
+        state_c.store.count_journal_entries(&parent_trace).await.unwrap(),
+        0,
+        "parent run_journal deleted"
+    );
+    assert_eq!(
+        state_c.store.count_journal_entries(&child_trace).await.unwrap(),
+        0,
+        "child run_journal deleted with root tree"
+    );
+
+    state_c.shutdown().await;
+}
+
+#[tokio::test]
+async fn m3_executor_lease_cli_direct_eval_and_queued_fifo() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    let fifo_log = dir.path().join("fifo_order.log");
+    let cfg = || DaemonConfig {
+        marklet_home: home.clone(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 60_000,
+    };
+
+    let state_a = DaemonState::initialize(cfg()).await.unwrap();
+    let ws = state_a.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_dir = std::path::PathBuf::from(&ws.path);
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        format!(
+            r#"tools:
+  - name: fifo_gate
+    type: bash
+    description: Optional gate
+    command: sh
+    args: ["-c", "echo seq:{{{{seq}}}} >> '{}' && echo done-{{{{seq}}}}"]
+    require_approval: true
+"#,
+            fifo_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/m3_fifo_conv.md"),
+        r#"---
+name: m3_fifo_conv
+conversation:
+  max_turns: 10
+  ttl: "1h"
+steps:
+  - id: run_seq
+    type: tool
+    tool: fifo_gate
+    args:
+      seq: "{{input.seq}}"
+---
+"#,
+    )
+    .unwrap();
+    state_a.reload_workspace("starter").await.unwrap();
+
+    // Start 3 runs on the SAME conversation key: #1 pauses at approval, #2 and #3 queue in FIFO order
+    let r1 = state_a
+        .start_run(StartRunRequest {
+            workspace_id: "starter".into(),
+            workflow_name: "m3_fifo_conv".into(),
+            input: json!({ "seq": "1" }),
+            session_id: None,
+            source: "studio".into(),
+            origin: None,
+            actor: None,
+            conversation: Some(marklet_daemon::RunConversationInput {
+                key: "conv-fifo".into(),
+            }),
+        })
+        .await
+        .unwrap();
+    wait_for_run_status(&state_a, &r1.trace_id, &[RunStatus::WaitingApproval], 6_000).await;
+
+    let r2 = state_a
+        .start_run(StartRunRequest {
+            workspace_id: "starter".into(),
+            workflow_name: "m3_fifo_conv".into(),
+            input: json!({ "seq": "2" }),
+            session_id: None,
+            source: "studio".into(),
+            origin: None,
+            actor: None,
+            conversation: Some(marklet_daemon::RunConversationInput {
+                key: "conv-fifo".into(),
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r2.status, RunStatus::Queued);
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+    let r3 = state_a
+        .start_run(StartRunRequest {
+            workspace_id: "starter".into(),
+            workflow_name: "m3_fifo_conv".into(),
+            input: json!({ "seq": "3" }),
+            session_id: None,
+            source: "studio".into(),
+            origin: None,
+            actor: None,
+            conversation: Some(marklet_daemon::RunConversationInput {
+                key: "conv-fifo".into(),
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(r3.status, RunStatus::Queued);
+
+    state_a.shutdown().await;
+    drop(state_a);
+
+    // Seed: (a) live cli-direct (future lease), (b) expired cli-direct, (c) expired eval, (d) legacy pre-M3 daemon run (executor_id NULL)
+    let past = (chrono::Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+    let future = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+    {
+        let store = TursoStore::open(&home.join("state.db")).await.unwrap();
+        let mk_raw = |tid: &str, source: &str, origin_kind: &str| RunRecord {
+            trace_id: tid.into(),
+            session_id: format!("sess_{tid}"),
+            workspace_id: "starter".into(),
+            workspace_name: "Starter Workspace".into(),
+            workflow_name: "m3_fifo_conv".into(),
+            source: source.into(),
+            origin: RunOrigin::new(origin_kind, None),
+            actor: marklet_core::config::actors::Actor::local(),
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Running,
+            input_json: json!({}),
+            final_output: None,
+            error: None,
+            total_tokens: TokenUsage::default(),
+            latency_ms: 0,
+            started_at: past.clone(),
+            finished_at: None,
+            recovery_events: Vec::new(),
+        };
+
+        store
+            .insert_run(&mk_raw("trc_cli_live", "cli-direct", "manual"))
+            .await
+            .unwrap();
+        store
+            .set_run_lease_and_meta(
+                "trc_cli_live",
+                Some("cli-direct:99999:aaaa"),
+                Some(&future),
+                None,
+            )
+            .await
+            .unwrap();
+
+        store
+            .insert_run(&mk_raw("trc_cli_dead", "cli-direct", "manual"))
+            .await
+            .unwrap();
+        store
+            .set_run_lease_and_meta(
+                "trc_cli_dead",
+                Some("cli-direct:88888:bbbb"),
+                Some(&past),
+                None,
+            )
+            .await
+            .unwrap();
+
+        store
+            .insert_run(&mk_raw("trc_eval_dead", "eval", "eval"))
+            .await
+            .unwrap();
+        store
+            .set_run_lease_and_meta("trc_eval_dead", Some("daemon:old"), Some(&past), None)
+            .await
+            .unwrap();
+
+        store
+            .insert_run(&mk_raw("trc_legacy_null", "studio", "manual"))
+            .await
+            .unwrap();
+    }
+
+    // Boot Daemon B
+    let state_b = DaemonState::initialize(cfg()).await.unwrap();
+
+    // Verify (a) live cli-direct NOT touched
+    let cli_live = state_b.store.get_run_detail("trc_cli_live").await.unwrap().unwrap();
+    assert_eq!(
+        cli_live.run.status,
+        RunStatus::Running,
+        "live cli-direct must not be failed"
+    );
+
+    // Verify (b) expired cli-direct failed with cli_direct_interrupted
+    let cli_dead = state_b.store.get_run_detail("trc_cli_dead").await.unwrap().unwrap();
+    assert_eq!(cli_dead.run.status, RunStatus::Failed);
+    assert!(cli_dead
+        .run
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("cli_direct_interrupted")));
+
+    // Verify (c) expired eval failed with eval_interrupted
+    let eval_dead = state_b.store.get_run_detail("trc_eval_dead").await.unwrap().unwrap();
+    assert_eq!(eval_dead.run.status, RunStatus::Failed);
+    assert!(eval_dead
+        .run
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("eval_interrupted")));
+
+    // Verify (d) legacy NULL executor_id failed with migration message
+    let legacy = state_b
+        .store
+        .get_run_detail("trc_legacy_null")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy.run.status, RunStatus::Failed);
+    assert!(legacy
+        .run
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("Interrupted before run recovery was enabled")));
+
+    // Approve r1, then r2, then r3 one by one as each acquires the FIFO conversation lock!
+    for expected_tid in [&r1.trace_id, &r2.trace_id, &r3.trace_id] {
+        let paused =
+            wait_for_run_status(&state_b, expected_tid, &[RunStatus::WaitingApproval], 8_000).await;
+        let aid = paused
+            .approvals
+            .iter()
+            .find(|a| a.status == ApprovalStatus::Pending)
+            .unwrap()
+            .approval_id
+            .clone();
+        state_b
+            .approval_broker
+            .decide(
+                &aid,
+                ApprovalDecision {
+                    approved: true,
+                    reason: None,
+                    decided_by: "test".into(),
+                    edited_args: None,
+                },
+            )
+            .await
+            .unwrap();
+        wait_for_run_status(&state_b, expected_tid, &[RunStatus::Completed], 8_000).await;
+    }
+
+    let order_lines: Vec<String> = std::fs::read_to_string(&fifo_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        order_lines,
+        vec!["seq:1", "seq:2", "seq:3"],
+        "queued conversation runs must execute in original FIFO order across daemon restart"
+    );
+
+    state_b.shutdown().await;
+}
 }
 

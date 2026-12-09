@@ -115,6 +115,7 @@ async fn migrates_legacy_db_and_preserves_granular_usage() {
         latency_ms: 0,
         started_at: chrono::Utc::now().to_rfc3339(),
         finished_at: None,
+        recovery_events: Vec::new(),
     };
     store.insert_run(&run).await.unwrap();
     let mut step = StepExecutionRecord {
@@ -270,6 +271,7 @@ async fn tiered_retention_pruning_and_vacuum_preserve_valuable_runs() {
             latency_ms: 10,
             started_at: started_at.clone(),
             finished_at: finished_at.clone(),
+            recovery_events: Vec::new(),
         };
         let step = StepExecutionRecord {
             id: 0,
@@ -992,6 +994,7 @@ async fn migrates_origin_kind_and_retrieval_empty_backfill_and_wal_reader_pool()
             latency_ms: 1,
             started_at: chrono::Utc::now().to_rfc3339(),
             finished_at: Some(chrono::Utc::now().to_rfc3339()),
+            recovery_events: Vec::new(),
         };
         write_store.insert_run(&rec).await.unwrap();
     });
@@ -1028,6 +1031,7 @@ async fn finish_step_incremental_token_rollup_and_estimated_transitions() {
         latency_ms: 0,
         started_at: started_at.clone(),
         finished_at: None,
+        recovery_events: Vec::new(),
     };
     store.insert_run(&run).await.unwrap();
 
@@ -1188,6 +1192,7 @@ async fn global_runs_filter_indexes_used_by_turso_planner() {
         latency_ms: 10,
         started_at: started_at.into(),
         finished_at: Some(started_at.into()),
+        recovery_events: Vec::new(),
     };
 
     for r in [
@@ -1467,6 +1472,7 @@ async fn schedule_rule_state_crud_and_run_is_catch_up_column() {
         latency_ms: 10,
         started_at: "2026-12-10T09:00:00Z".to_string(),
         finished_at: Some("2026-12-10T09:00:01Z".to_string()),
+        recovery_events: Vec::new(),
     };
     store
         .insert_run(&mk_run("trc_normal", normal_origin))
@@ -1592,6 +1598,7 @@ async fn workflow_autorun_state_transitions_and_trigger_skips_crud() {
         latency_ms: 10,
         started_at: chrono::Utc::now().to_rfc3339(),
         finished_at: Some(chrono::Utc::now().to_rfc3339()),
+        recovery_events: Vec::new(),
     };
 
     // 1. Non-automatic and child runs never mutate streak

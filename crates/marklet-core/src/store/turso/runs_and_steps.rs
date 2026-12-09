@@ -788,12 +788,29 @@ impl TursoStore {
         }
         child_runs.sort_by(|a, b| a.started_at.cmp(&b.started_at));
 
+        let pending_inputs_sql = format!(
+            "SELECT {} FROM human_inputs WHERE trace_id = ?1 AND status = 'pending' ORDER BY created_at ASC",
+            super::human_inputs::HUMAN_INPUT_SELECT_COLS
+        );
+        let pending_human_inputs = query_all(
+            &conn,
+            &pending_inputs_sql,
+            params![trace_id],
+            super::human_inputs::row_to_stored_human_input,
+        )
+        .await?
+        .into_iter()
+        .map(|r| r.record)
+        .collect();
+
         Ok(Some(RunDetail {
             run,
             steps,
             approvals,
             sibling_runs,
             child_runs,
+            definition_changed: false,
+            pending_human_inputs,
         }))
     }
 
@@ -866,6 +883,15 @@ impl TursoStore {
             )
             .await
             .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE human_inputs SET status = 'cancelled', resolved_at = COALESCE(resolved_at, ?2) WHERE trace_id = ?1 AND status = 'pending'",
+                params![trace_id, finished_at],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            if existing.parent_trace_id.is_none() {
+                super::journal::delete_run_tree_journal_with_conn(&conn, trace_id).await?;
+            }
 
             let rollup = summarize_trace_steps(&conn, trace_id).await?;
             let (pt, ct, tt, cpt, rt, est) = if rollup.step_count > 0 {
@@ -922,6 +948,17 @@ impl TursoStore {
         conn.execute("COMMIT", ()).await.map_err(|e| e.to_string())?;
 
         query_optional(&conn, &run_sql, params![trace_id], row_to_run).await
+    }
+
+    pub async fn list_steps_for_trace(
+        &self,
+        trace_id: &str,
+    ) -> Result<Vec<StepExecutionRecord>, String> {
+        let conn = self.read_conn().await;
+        let step_sql = format!(
+            "SELECT {STEP_SELECT_COLS} FROM run_steps WHERE trace_id = ?1 ORDER BY step_index ASC, id ASC"
+        );
+        query_all(&conn, &step_sql, params![trace_id], row_to_step).await
     }
 
     pub async fn list_descendant_runs(

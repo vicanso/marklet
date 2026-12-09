@@ -78,6 +78,14 @@ struct LightStatsRunRow {
 
 impl TursoStore {
     pub async fn insert_approval(&self, apr: &ApprovalRequestRecord) -> Result<(), String> {
+        self.insert_approval_with_position(apr, None).await
+    }
+
+    pub async fn insert_approval_with_position(
+        &self,
+        apr: &ApprovalRequestRecord,
+        call_position: Option<&str>,
+    ) -> Result<(), String> {
         let conn = self.conn.lock().await;
         let args_str = serde_json::to_string(&apr.arguments).unwrap_or_else(|_| "{}".into());
         let edited_str = apr
@@ -100,15 +108,48 @@ impl TursoStore {
             Value::from(apr.decided_at.as_deref()),
             Value::from(apr.expires_at.as_str()),
             Value::from(edited_str),
+            Value::from(call_position),
         ];
         conn.execute(
-            "INSERT INTO approvals (approval_id, trace_id, session_id, workspace_id, workflow_name, step_id, tool_name, arguments_json, status, reason, decided_by, created_at, decided_at, expires_at, edited_args_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO approvals (approval_id, trace_id, session_id, workspace_id, workflow_name, step_id, tool_name, arguments_json, status, reason, decided_by, created_at, decided_at, expires_at, edited_args_json, call_position)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             p,
         )
         .await
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub async fn list_pending_approvals_with_position_for_trace(
+        &self,
+        trace_id: &str,
+    ) -> Result<Vec<(ApprovalRequestRecord, Option<String>)>, String> {
+        let conn = self.read_conn().await;
+        let sql = format!(
+            "SELECT {APPROVAL_SELECT_COLS}, call_position FROM approvals WHERE trace_id = ?1 AND status = 'pending' ORDER BY created_at ASC"
+        );
+        query_all(&conn, &sql, params![trace_id], |row| {
+            let apr = row_to_approval(row)?;
+            let pos = row_opt_str(row, 15)?;
+            Ok((apr, pos))
+        })
+        .await
+    }
+
+    pub async fn list_all_approvals_with_position_for_trace(
+        &self,
+        trace_id: &str,
+    ) -> Result<Vec<(ApprovalRequestRecord, Option<String>)>, String> {
+        let conn = self.read_conn().await;
+        let sql = format!(
+            "SELECT {APPROVAL_SELECT_COLS}, call_position FROM approvals WHERE trace_id = ?1 AND call_position IS NOT NULL ORDER BY created_at ASC"
+        );
+        query_all(&conn, &sql, params![trace_id], |row| {
+            let apr = row_to_approval(row)?;
+            let pos = row_opt_str(row, 15)?;
+            Ok((apr, pos))
+        })
+        .await
     }
 
     pub async fn resolve_approval_row(

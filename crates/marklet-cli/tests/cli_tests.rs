@@ -986,6 +986,7 @@ fn phase10_p2_cli_runs_and_deprecated_sessions_alias() {
             latency_ms: 5,
             started_at: ts.to_string(),
             finished_at: Some(ts.to_string()),
+            recovery_events: Vec::new(),
         };
         store
             .insert_run(&mk(
@@ -1217,4 +1218,204 @@ Sync on office network.
     );
     let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
     assert!(ok_stdout.contains("OK  office_sync.md"), "{ok_stdout}");
+}
+
+#[test]
+fn cli_check_validates_approval_timeout_and_input_7d_window() {
+    let bin = env!("CARGO_BIN_EXE_marklet");
+    let home = TempDirGuard::new("marklet_cli_m3_chk_home");
+    let ws = TempDirGuard::new("marklet_cli_m3_chk_ws");
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::create_dir_all(ws.path().join("workflows")).unwrap();
+    std::fs::write(
+        ws.path().join("config/tools.yaml"),
+        r#"tools:
+  - name: ok_gated
+    type: bash
+    description: Valid 7d approval timeout
+    command: echo
+    args: ["ok"]
+    require_approval: true
+    approval_timeout: "7d"
+  - name: warn_ungated
+    type: bash
+    description: Timeout without approval
+    command: echo
+    args: ["ok"]
+    require_approval: false
+    approval_timeout: "2h"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("workflows/input_7d.md"),
+        r#"---
+name: input_7d
+steps:
+  - id: ask
+    type: input
+    timeout: "7d"
+    form_schema:
+      type: object
+      properties:
+        note: { type: string }
+---
+## ask
+Provide note.
+"#,
+    )
+    .unwrap();
+
+    // Valid 7d input + 7d approval_timeout + warning on orphan approval_timeout -> exits 0
+    let ok_out = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(
+        ok_stdout.contains("APPROVAL_TIMEOUT_WITHOUT_APPROVAL"),
+        "{ok_stdout}"
+    );
+    assert!(ok_stdout.contains("OK  input_7d.md"), "{ok_stdout}");
+
+    // Invalid approval_timeout (8d) -> exits non-zero with INVALID_APPROVAL_TIMEOUT
+    std::fs::write(
+        ws.path().join("config/tools.yaml"),
+        r#"tools:
+  - name: bad_gated
+    type: bash
+    description: Over 7d
+    command: echo
+    args: ["ok"]
+    require_approval: true
+    approval_timeout: "8d"
+"#,
+    )
+    .unwrap();
+    let bad_out = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["check", "--workspace"])
+        .arg(ws.path())
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success(), "expected check failure on 8d approval_timeout");
+    let bad_stdout = String::from_utf8_lossy(&bad_out.stdout);
+    assert!(bad_stdout.contains("INVALID_APPROVAL_TIMEOUT"), "{bad_stdout}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_direct_ctrl_c_marks_run_cancelled_and_writes_lease() {
+    let bin = env!("CARGO_BIN_EXE_marklet");
+    let home = TempDirGuard::new("marklet_cli_m3_sigint_home");
+    let ws = TempDirGuard::new("marklet_cli_m3_sigint_ws");
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::create_dir_all(ws.path().join("workflows")).unwrap();
+    let started_flag = ws.path().join("started.flag");
+    std::fs::write(
+        ws.path().join("config/tools.yaml"),
+        format!(
+            r#"tools:
+  - name: sleepy_tool
+    type: bash
+    description: Sleeps
+    command: sh
+    args: ["-c", "touch '{}' && sleep 10"]
+"#,
+            started_flag.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("workflows/sleep_wf.md"),
+        r#"---
+name: sleep_wf
+steps:
+  - id: wait_step
+    type: tool
+    tool: sleepy_tool
+---
+"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args([
+            "run",
+            "sleep_wf",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--no-interactive",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait until the bash tool actually started (avoids racing `ensure_starter_workspace` DDL on state.db)
+    for _ in 0..100 {
+        if started_flag.exists() {
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "cli-direct exited early ({status}): stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(started_flag.exists(), "sleepy_tool never started");
+
+    // Send SIGINT (Ctrl-C) while sleepy_tool is running
+    let pid = child.id().to_string();
+    let _ = Command::new("kill").args(["-INT", &pid]).status();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !output.status.success(),
+        "SIGINT-cancelled run should exit non-zero"
+    );
+
+    let db_path = home.path().join("state.db");
+    let store = marklet_core::store::turso::TursoStore::open(&db_path)
+        .await
+        .unwrap();
+    let (runs, _) = store
+        .list_runs_page_with_filter(&marklet_core::store::turso::RunListFilter {
+            workflow_name: Some("sleep_wf"),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1, "expected 1 sleep_wf run: {runs:?}");
+    let run = &runs[0];
+    assert_eq!(
+        run.status,
+        marklet_core::engine::events::RunStatus::Cancelled,
+        "Ctrl-C in cli-direct must mark run Cancelled: {run:?}"
+    );
+    let (exec_id, lease_exp) = store
+        .get_run_lease_meta(&run.trace_id)
+        .await
+        .unwrap()
+        .expect("lease metadata present");
+    assert!(
+        exec_id
+            .as_deref()
+            .is_some_and(|e| e.starts_with("cli-direct:")),
+        "expected cli-direct executor_id: {exec_id:?}"
+    );
+    assert!(lease_exp.is_some(), "expected lease_expires_at to be set");
 }

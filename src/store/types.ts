@@ -113,6 +113,7 @@ export interface ApprovalRequestRecord {
   created_at: string;
   decided_at?: string | null;
   expires_at: string;
+  definition_changed?: boolean;
 }
 
 export interface HumanInputRequestRecord {
@@ -126,6 +127,7 @@ export interface HumanInputRequestRecord {
   prompt?: string | null;
   expires_at: string;
   created_at: string;
+  definition_changed?: boolean;
 }
 
 export type CitationMode = "required" | "optional";
@@ -175,6 +177,14 @@ export interface RunOrigin {
   catch_up?: boolean;
 }
 
+export interface RunRecoveryEvent {
+  recovered_at: string;
+  step_id: string;
+  step_index: number;
+  previous_status: string;
+  reason: string;
+}
+
 export interface RunRecord {
   trace_id: string;
   session_id: string;
@@ -195,6 +205,7 @@ export interface RunRecord {
   latency_ms: number;
   started_at: string;
   finished_at?: string | null;
+  recovery_events?: RunRecoveryEvent[];
 }
 
 export interface SessionSummary {
@@ -220,8 +231,10 @@ export interface RunDetail {
   run: RunRecord;
   steps: StepExecutionRecord[];
   approvals: ApprovalRequestRecord[];
+  pending_human_inputs?: HumanInputRequestRecord[];
   sibling_runs: RunRecord[];
   child_runs?: RunRecord[];
+  definition_changed?: boolean;
 }
 
 export interface InferredInputField {
@@ -526,6 +539,7 @@ export interface UnifiedToolInfo {
   parameters: unknown;
   output_schema?: Record<string, unknown> | null;
   require_approval: boolean;
+  approval_timeout_ms?: number | null;
   timeout_ms: number;
   max_output_chars: number;
 }
@@ -562,6 +576,7 @@ export interface ToolConfig {
   timeout_ms: number;
   max_output_chars: number;
   require_approval: boolean;
+  approval_timeout?: string | null;
   parameters?: Record<string, unknown> | null;
   output_schema?: Record<string, unknown> | null;
   source_file?: string | null;
@@ -1085,12 +1100,21 @@ export type RunEvent =
         step: StepExecutionRecord;
       };
     }
-  | { event: "approval_requested"; data: { approval: ApprovalRequestRecord } }
+  | { event: "approval_requested"; data: { approval: ApprovalRequestRecord; rearmed?: boolean } }
   | { event: "approval_resolved"; data: { approval: ApprovalRequestRecord } }
-  | { event: "human_input_requested"; data: HumanInputRequestRecord }
+  | { event: "human_input_requested"; data: HumanInputRequestRecord & { rearmed?: boolean } }
   | {
       event: "human_input_resolved";
       data: { request_id: string; trace_id: string; status: string };
+    }
+  | {
+      event: "run_recovered";
+      data: {
+        trace_id: string;
+        workspace_id: string;
+        workflow_name: string;
+        event: RunRecoveryEvent;
+      };
     }
   | {
       event: "run_finished";

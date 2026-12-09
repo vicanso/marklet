@@ -10,6 +10,7 @@ use crate::config::actors::Actor;
 use crate::config::models::ModelConfig;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::workflow::{NormalizedTokenBudget, ParsedWorkflow, StepDefinition, TokenBudgetStatus};
+use crate::engine::recovery::PausableActiveTimer;
 use crate::evals::EvalSandbox;
 use crate::registry::{ToolRegistry, UnifiedToolInfo, UnifiedToolSource};
 use crate::store::turso::{TursoStore, WorkspaceRecord};
@@ -21,6 +22,44 @@ use super::orchestrator::execute_workflow_run_with_origin;
 tokio::task_local! {
     static ACTIVE_TEST_SANDBOX: Arc<TestSandbox>;
     static ACTIVE_EVAL_SANDBOX: Arc<EvalSandbox>;
+    pub(super) static ACTIVE_ANCESTOR_TIMERS: Vec<Arc<PausableActiveTimer>>;
+    pub(super) static ACTIVE_LEASE_META: RunLeaseMeta;
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct RunLeaseMeta {
+    pub(super) executor_id: Option<String>,
+    pub(super) lease_ttl_ms: Option<u64>,
+}
+
+pub(super) fn current_ancestor_timers() -> Vec<Arc<PausableActiveTimer>> {
+    ACTIVE_ANCESTOR_TIMERS
+        .try_with(Clone::clone)
+        .unwrap_or_default()
+}
+
+pub(super) fn current_lease_meta() -> RunLeaseMeta {
+    ACTIVE_LEASE_META
+        .try_with(Clone::clone)
+        .unwrap_or_default()
+}
+
+/// Recovery metadata passed when the daemon resumes an interrupted Run via journal replay.
+#[derive(Debug, Clone)]
+pub struct RecoveryLaunchContext {
+    pub previous_status: String,
+    pub reason: String,
+    pub initial_active_exec_ms: u64,
+    pub started_at: String,
+}
+
+/// Optional lease and recovery configuration for `execute_workflow_run_with_options`.
+#[derive(Debug, Clone, Default)]
+pub struct RunExecutionOptions {
+    pub executor_id: Option<String>,
+    pub lease_ttl_ms: Option<u64>,
+    pub recovery: Option<RecoveryLaunchContext>,
+    pub already_inserted: bool,
 }
 
 /// Returns the active workflow test sandbox for the current async task, if any.

@@ -2,6 +2,8 @@ mod approvals_and_stats;
 pub mod autorun;
 pub mod conversations;
 pub mod evals_and_feedback;
+pub mod human_inputs;
+pub mod journal;
 pub mod knowledge_gaps;
 pub mod retention;
 mod rows;
@@ -29,6 +31,8 @@ pub use evals_and_feedback::{
     EvalCaseDiffStatus, EvalCaseResultRecord, EvalDiffSummary, EvalRunRecord, EvalRunWithCases,
     FeedbackRecord,
 };
+pub use human_inputs::StoredHumanInputRow;
+pub use journal::{ExpiredRunRecord, JournalEntryRecord};
 pub use knowledge_gaps::{KnowledgeGapGroup, KnowledgeGapRunRef, KnowledgeGapSignals};
 pub use retention::{DbStorageCounts, StorePruneResult};
 pub use rows::preview_input as preview_run_input;
@@ -68,7 +72,12 @@ CREATE TABLE IF NOT EXISTS runs (
     actor_json TEXT,
     conversation_key TEXT,
     conversation_owner TEXT,
-    is_catch_up INTEGER NOT NULL DEFAULT 0
+    is_catch_up INTEGER NOT NULL DEFAULT 0,
+    executor_id TEXT,
+    lease_expires_at TEXT,
+    definition_hash TEXT,
+    active_exec_ms INTEGER NOT NULL DEFAULT 0,
+    recovery_events_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_runs_session_started ON runs(session_id, started_at DESC);
@@ -130,7 +139,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     created_at TEXT NOT NULL,
     decided_at TEXT,
     expires_at TEXT NOT NULL,
-    edited_args_json TEXT
+    edited_args_json TEXT,
+    call_position TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_approvals_trace ON approvals(trace_id, created_at ASC);
@@ -276,6 +286,44 @@ CREATE INDEX IF NOT EXISTS idx_trigger_skip_ws_created
     ON trigger_skip_events(workspace_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trigger_skip_ws_wf
     ON trigger_skip_events(workspace_id, workflow_name, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS human_inputs (
+    request_id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    call_position TEXT NOT NULL,
+    form_schema_json TEXT NOT NULL,
+    prompt TEXT,
+    status TEXT NOT NULL,
+    response_json TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_human_inputs_status
+    ON human_inputs(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_human_inputs_trace
+    ON human_inputs(trace_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS run_journal (
+    trace_id TEXT NOT NULL,
+    position_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    tool_name TEXT,
+    side_effect INTEGER NOT NULL DEFAULT 0,
+    child_trace_id TEXT,
+    payload_json TEXT,
+    active_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (trace_id, position_key)
+);
+CREATE INDEX IF NOT EXISTS idx_run_journal_trace
+    ON run_journal(trace_id);
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -427,6 +475,11 @@ impl TursoStore {
         ensure_column(&conn, "runs", "conversation_key", "TEXT").await?;
         ensure_column(&conn, "runs", "conversation_owner", "TEXT").await?;
         ensure_column(&conn, "runs", "is_catch_up", "INTEGER NOT NULL DEFAULT 0").await?;
+        ensure_column(&conn, "runs", "executor_id", "TEXT").await?;
+        ensure_column(&conn, "runs", "lease_expires_at", "TEXT").await?;
+        ensure_column(&conn, "runs", "definition_hash", "TEXT").await?;
+        ensure_column(&conn, "runs", "active_exec_ms", "INTEGER NOT NULL DEFAULT 0").await?;
+        ensure_column(&conn, "runs", "recovery_events_json", "TEXT").await?;
         ensure_column(&conn, "run_steps", "cached_prompt_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "usage_estimated", "INTEGER NOT NULL DEFAULT 0").await?;
@@ -442,6 +495,7 @@ impl TursoStore {
         )
         .await?;
         ensure_column(&conn, "approvals", "edited_args_json", "TEXT").await?;
+        ensure_column(&conn, "approvals", "call_position", "TEXT").await?;
 
         if added_origin_kind {
             conn.execute(
@@ -492,6 +546,7 @@ impl TursoStore {
              CREATE INDEX IF NOT EXISTS idx_runs_origin_started_asc ON runs(origin_kind, started_at ASC);
              CREATE INDEX IF NOT EXISTS idx_run_steps_model_tokens ON run_steps(trace_id, model, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated) WHERE model IS NOT NULL;
              CREATE INDEX IF NOT EXISTS idx_run_steps_retrieval_empty ON run_steps(trace_id) WHERE has_retrieval_empty = 1;
+             CREATE INDEX IF NOT EXISTS idx_runs_active_lease ON runs(lease_expires_at) WHERE status IN ('queued', 'running', 'waiting_approval', 'waiting_input');
              DROP INDEX IF EXISTS idx_run_steps_has_error;
              CREATE INDEX IF NOT EXISTS idx_run_steps_error_cov ON run_steps(trace_id, step_index, id, error) WHERE error IS NOT NULL;",
         )

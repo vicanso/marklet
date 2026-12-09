@@ -78,6 +78,7 @@ export interface ToolEditorDraft {
   timeoutMs: number | null;
   maxOutputChars: number | null;
   requireApproval: boolean;
+  approvalTimeout?: string;
 }
 
 export function buildValidatedToolPayload(draft: ToolEditorDraft): {
@@ -203,6 +204,10 @@ export function buildValidatedToolPayload(draft: ToolEditorDraft): {
         ? Math.round(draft.maxOutputChars)
         : 8000,
     require_approval: draft.requireApproval,
+    approval_timeout:
+      draft.requireApproval && draft.approvalTimeout?.trim()
+        ? draft.approvalTimeout.trim()
+        : undefined,
     parameters,
     output_schema: outputSchema,
   };

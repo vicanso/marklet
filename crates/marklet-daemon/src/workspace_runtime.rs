@@ -102,8 +102,10 @@ impl DaemonState {
         std::fs::create_dir_all(&config.marklet_home).map_err(|e| e.to_string())?;
         let db_path = config.marklet_home.join("state.db");
         let store = Arc::new(TursoStore::open(&db_path).await?);
-        store.recover_orphaned_runs().await?;
         ensure_starter_workspace(&config.marklet_home, &store).await?;
+
+        let executor_id = format!("daemon:{}", uuid::Uuid::new_v4().simple());
+        let lease_ttl_ms = marklet_core::engine::recovery::effective_lease_ttl_ms();
 
         let (events_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let approval_broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
@@ -113,6 +115,8 @@ impl DaemonState {
         let (knowledge_watcher_tx, knowledge_watcher_rx) = tokio::sync::mpsc::unbounded_channel();
         let state = Arc::new(Self {
             marklet_home: config.marklet_home.clone(),
+            executor_id,
+            lease_ttl_ms,
             store,
             events_tx,
             approval_broker,
@@ -145,6 +149,8 @@ impl DaemonState {
             knowledge_watcher_rx: std::sync::Mutex::new(Some(knowledge_watcher_rx)),
             knowledge_watcher_started: AtomicBool::new(false),
             _scheduler_stop: RwLock::new(None),
+            _lease_renew_stop: RwLock::new(None),
+            _lease_adopt_stop: RwLock::new(None),
             panel_sessions: RwLock::new(HashMap::new()),
             active_panel_workspace: RwLock::new(None),
             active_panel_workbench: RwLock::new(HashMap::new()),
@@ -168,6 +174,9 @@ impl DaemonState {
         state.start_trigger_watcher().await;
         state.start_knowledge_watcher().await;
         state.start_panel_event_forwarder().await;
+        state.start_lease_renewer().await;
+        state.adopt_expired_runs().await;
+        state.start_lease_adoption_sweep().await;
         if std::env::var("MARKLET_DISABLE_SCHEDULER").ok().as_deref() != Some("1") {
             state.start_scheduler().await;
             let state_cleanup = Arc::downgrade(&state);
@@ -203,6 +212,22 @@ impl DaemonState {
                 }
             }
         }
+        {
+            let mut renew_stop = self._lease_renew_stop.write().await;
+            if let Some(tx) = renew_stop.take() {
+                let _ = tx.send(());
+            }
+        }
+        {
+            let mut adopt_stop = self._lease_adopt_stop.write().await;
+            if let Some(tx) = adopt_stop.take() {
+                let _ = tx.send(());
+            }
+        }
+        let _ = self
+            .store
+            .release_executor_leases(&self.executor_id, &Utc::now().to_rfc3339())
+            .await;
         {
             let mut sched_stop = self._scheduler_stop.write().await;
             if let Some(tx) = sched_stop.take() {
