@@ -444,6 +444,35 @@ export interface WorkflowDiagnostic {
   message: string;
 }
 
+export interface WorkflowAutorunState {
+  workspace_id: string;
+  workflow_name: string;
+  consecutive_failures: number;
+  suspended: boolean;
+  suspended_at?: string | null;
+  last_failure_trace_id?: string | null;
+  last_failure_error?: string | null;
+  last_failure_at?: string | null;
+  updated_at: string;
+}
+
+export interface AutorunStreakTransition {
+  consecutive_failures: number;
+  suspended: boolean;
+  newly_suspended: boolean;
+}
+
+export interface TriggerSkipEvent {
+  id: number;
+  workspace_id: string;
+  workflow_name: string;
+  origin_kind: string;
+  trigger_id?: string | null;
+  reason: string;
+  detail?: string | null;
+  created_at: string;
+}
+
 export interface WorkflowSummary {
   name: string;
   title?: string | null;
@@ -457,17 +486,20 @@ export interface WorkflowSummary {
   schedule?: ScheduleSummary | null;
   triggers?: TriggerConfig[];
   token_budget_status?: TokenBudgetStatus | null;
+  autorun_state?: WorkflowAutorunState | null;
   callable_as_tool?: boolean;
 }
 
 export interface WorkflowDetail {
   name: string;
+  title?: string | null;
   file_name: string;
   raw_markdown: string;
   parsed?: ParsedWorkflow | null;
   inputs: InferredInputField[];
   diagnostics: WorkflowDiagnostic[];
   token_budget_status?: TokenBudgetStatus | null;
+  autorun_state?: WorkflowAutorunState | null;
 }
 
 export type TsRuntime = "sandbox" | "host";
@@ -1014,6 +1046,7 @@ export interface ScheduleStatusItem {
   network_status?: ScheduleNetworkStatus | null;
   matched_network?: string | null;
   unconfigured_networks?: string[];
+  autorun_state?: WorkflowAutorunState | null;
 }
 
 export interface SecretInfo {
@@ -1059,7 +1092,18 @@ export type RunEvent =
       event: "human_input_resolved";
       data: { request_id: string; trace_id: string; status: string };
     }
-  | { event: "run_finished"; data: { run: RunRecord } }
+  | {
+      event: "run_finished";
+      data: { run: RunRecord; autorun_streak?: AutorunStreakTransition | null };
+    }
+  | {
+      event: "autorun_state_changed";
+      data: {
+        workspace_id: string;
+        workflow_name: string;
+        state: WorkflowAutorunState;
+      };
+    }
   | {
       event: "mcp_status_changed";
       data: { workspace_id: string; servers: McpServerStatus[] };

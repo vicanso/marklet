@@ -205,7 +205,7 @@ async fn run_via_daemon(
                         );
                     }
                 }
-                RunEvent::RunFinished { run } => {
+                RunEvent::RunFinished { run, .. } => {
                     final_run = Some(serde_json::to_value(&run).unwrap_or(Value::Null));
                     break;
                 }

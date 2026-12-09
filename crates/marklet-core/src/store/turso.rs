@@ -1,4 +1,5 @@
 mod approvals_and_stats;
+pub mod autorun;
 pub mod conversations;
 pub mod evals_and_feedback;
 pub mod knowledge_gaps;
@@ -22,6 +23,7 @@ use crate::engine::conversation::ConversationCoordinator;
 use crate::engine::events::RunStatus;
 use crate::llm::TokenUsage;
 
+pub use autorun::{AutorunTerminalOutcome, TriggerSkipEvent};
 pub use conversations::ConversationTurnRecord;
 pub use evals_and_feedback::{
     EvalCaseDiffStatus, EvalCaseResultRecord, EvalDiffSummary, EvalRunRecord, EvalRunWithCases,
@@ -244,6 +246,36 @@ CREATE TABLE IF NOT EXISTS schedule_rule_state (
 );
 CREATE INDEX IF NOT EXISTS idx_schedule_rule_state_ws_wf
     ON schedule_rule_state(workspace_id, workflow_name);
+
+CREATE TABLE IF NOT EXISTS workflow_autorun_state (
+    workspace_id TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    suspended INTEGER NOT NULL DEFAULT 0,
+    suspended_at TEXT,
+    last_failure_trace_id TEXT,
+    last_failure_error TEXT,
+    last_failure_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, workflow_name)
+);
+CREATE INDEX IF NOT EXISTS idx_autorun_state_suspended
+    ON workflow_autorun_state(workspace_id, suspended);
+
+CREATE TABLE IF NOT EXISTS trigger_skip_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    origin_kind TEXT NOT NULL,
+    trigger_id TEXT,
+    reason TEXT NOT NULL,
+    detail TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trigger_skip_ws_created
+    ON trigger_skip_events(workspace_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trigger_skip_ws_wf
+    ON trigger_skip_events(workspace_id, workflow_name, created_at DESC);
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

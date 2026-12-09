@@ -297,6 +297,33 @@ impl TursoStore {
                 .await
                 .map_err(|e| e.to_string())?;
             }
+
+            let skip_rows = query_all(
+                &conn,
+                "SELECT id, created_at FROM trigger_skip_events",
+                (),
+                |row| Ok((row_i64(row, 0)?, row_str(row, 1)?)),
+            )
+            .await?;
+            let expired_skip_ids: Vec<i64> = skip_rows
+                .into_iter()
+                .filter_map(|(id, ts)| {
+                    DateTime::parse_from_rfc3339(&ts)
+                        .ok()
+                        .filter(|dt| dt.with_timezone(&Utc) < cutoff)
+                        .map(|_| id)
+                })
+                .collect();
+            for chunk in expired_skip_ids.chunks(400) {
+                let placeholders = build_in_clause(chunk.len());
+                let bind: Vec<Value> = chunk.iter().map(|&id| Value::from(id)).collect();
+                conn.execute(
+                    &format!("DELETE FROM trigger_skip_events WHERE id IN ({placeholders})"),
+                    bind,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            }
         }
 
         let now_kv = crate::store::turso::tool_kv::format_kv_timestamp(Utc::now());

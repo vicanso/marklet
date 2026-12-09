@@ -8453,5 +8453,228 @@ test(
   60_000,
 );
 
+test("streak-aware failure notifications notify on 1st failure, stay silent on 2nd, notify Suspended on 3rd, and always notify manual runs", () => {
+  const prevLang = getLangPref();
+  setLangPref("en");
+  try {
+    const workflows = [{ name: "ops_patrol", title: "Ops Patrol" }];
+    const prefs = { mode: "enabled" as const, onFailure: true, onApproval: true };
+    const autoFail: RunRecord = {
+      trace_id: "trc_streak_1",
+      session_id: "sess_streak_1",
+      workspace_id: "ws1",
+      workspace_name: "WS 1",
+      workflow_name: "ops_patrol",
+      source: "schedule",
+      origin: { kind: "schedule" },
+      status: "failed",
+      input_json: {},
+      error: "Database **timeout** after 10s",
+      total_tokens: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      latency_ms: 120,
+      started_at: "2026-12-09T08:00:00Z",
+      finished_at: "2026-12-09T08:00:01Z",
+    };
+
+    // 1st automatic failure: standard failure notification
+    const fail1 = planFailureNotification(autoFail, prefs, workflows, {
+      consecutive_failures: 1,
+      suspended: false,
+      newly_suspended: false,
+    });
+    expect(fail1).toEqual({
+      id: "trace:trc_streak_1",
+      title: "Marklet Run Failed",
+      body: "Ops Patrol · Database timeout after 10s",
+      silent: false,
+      requestAttention: true,
+    });
+
+    // 2nd automatic failure: silent (null)
+    const fail2 = planFailureNotification(
+      { ...autoFail, trace_id: "trc_streak_2" },
+      prefs,
+      workflows,
+      {
+        consecutive_failures: 2,
+        suspended: false,
+        newly_suspended: false,
+      },
+    );
+    expect(fail2).toBeNull();
+
+    // 3rd automatic failure (newly_suspended): single Auto-run Suspension notification
+    const fail3 = planFailureNotification(
+      { ...autoFail, trace_id: "trc_streak_3" },
+      prefs,
+      workflows,
+      {
+        consecutive_failures: 3,
+        suspended: true,
+        newly_suspended: true,
+      },
+    );
+    expect(fail3).toEqual({
+      id: "suspend:ws1:ops_patrol",
+      title: "Auto-run suspended: Ops Patrol",
+      body: "3 consecutive failures · Database timeout after 10s",
+      silent: false,
+      requestAttention: true,
+    });
+
+    // Chinese locale copy for suspension notification
+    setLangPref("zh");
+    const fail3Zh = planFailureNotification(
+      { ...autoFail, trace_id: "trc_streak_3" },
+      prefs,
+      workflows,
+      {
+        consecutive_failures: 3,
+        suspended: true,
+        newly_suspended: true,
+      },
+    );
+    expect(fail3Zh).toEqual({
+      id: "suspend:ws1:ops_patrol",
+      title: "已挂起 Ops Patrol 的自动运行",
+      body: "连续失败 3 次 · Database timeout after 10s",
+      silent: false,
+      requestAttention: true,
+    });
+    setLangPref("en");
+
+    // Already suspended (!newly_suspended): silent (null)
+    const fail4 = planFailureNotification(
+      { ...autoFail, trace_id: "trc_streak_4" },
+      prefs,
+      workflows,
+      {
+        consecutive_failures: 4,
+        suspended: true,
+        newly_suspended: false,
+      },
+    );
+    expect(fail4).toBeNull();
+
+    // Manual failure (no streakTransition): always notifies
+    const manualFail = planFailureNotification(
+      {
+        ...autoFail,
+        trace_id: "trc_manual_fail",
+        source: "studio",
+        origin: { kind: "manual" },
+      },
+      prefs,
+      workflows,
+      null,
+    );
+    expect(manualFail).toEqual({
+      id: "trace:trc_manual_fail",
+      title: "Marklet Run Failed",
+      body: "Ops Patrol · Database timeout after 10s",
+      silent: false,
+      requestAttention: true,
+    });
+  } finally {
+    setLangPref(prevLang);
+  }
+});
+
+test("autorun_state_changed SSE event patches workflows, detail, schedules, and hidden dirty flags", () => {
+  const prevWs = storeSignals.activeWorkspaceId();
+  const prevWfs = storeSignals.workflows();
+  const prevDetail = storeSignals.workflowDetail();
+  const prevScheds = storeSignals.scheduleStatuses();
+  const prevVisible = isWindowVisible();
+  try {
+    storeSignals.activeWorkspaceId.set("ws_m2");
+    storeSignals.workflows.set([
+      {
+        name: "ops_patrol",
+        title: "Ops Patrol",
+        file_name: "ops_patrol.md",
+        step_count: 1,
+        error_count: 0,
+        warning_count: 0,
+        inputs: [],
+      },
+    ]);
+    storeSignals.workflowDetail.set({
+      name: "ops_patrol",
+      title: "Ops Patrol",
+      file_name: "ops_patrol.md",
+      raw_markdown: "",
+      inputs: [],
+      diagnostics: [],
+    });
+    storeSignals.scheduleStatuses.set([
+      {
+        workspace_id: "ws_m2",
+        workspace_name: "WS M2",
+        workflow_name: "ops_patrol",
+        expression: "every 1h",
+        enabled: true,
+      },
+    ]);
+
+    const suspendedState = {
+      workspace_id: "ws_m2",
+      workflow_name: "ops_patrol",
+      consecutive_failures: 3,
+      suspended: true,
+      suspended_at: "2026-12-09T08:15:00Z",
+      last_failure_trace_id: "trc_3",
+      last_failure_error: "boom",
+      last_failure_at: "2026-12-09T08:15:00Z",
+      updated_at: "2026-12-09T08:15:00Z",
+    };
+
+    // Visible path patches in-memory signals immediately
+    revealMainWindow();
+    handleIncomingEvent({
+      event: "autorun_state_changed",
+      data: {
+        workspace_id: "ws_m2",
+        workflow_name: "ops_patrol",
+        state: suspendedState,
+      },
+    });
+    expect(storeSignals.workflows()[0]?.autorun_state?.suspended).toBe(true);
+    expect(storeSignals.workflowDetail()?.autorun_state?.consecutive_failures).toBe(3);
+    expect(storeSignals.scheduleStatuses()[0]?.autorun_state?.suspended).toBe(true);
+
+    // Hidden path also patches signals and marks schedules + workflows dirty
+    consumeBackgroundDirtyFlags();
+    hideMainWindowToTray();
+    const resumedState = {
+      workspace_id: "ws_m2",
+      workflow_name: "ops_patrol",
+      consecutive_failures: 0,
+      suspended: false,
+      updated_at: "2026-12-09T08:20:00Z",
+    };
+    handleIncomingEvent({
+      event: "autorun_state_changed",
+      data: {
+        workspace_id: "ws_m2",
+        workflow_name: "ops_patrol",
+        state: resumedState,
+      },
+    });
+    expect(storeSignals.workflows()[0]?.autorun_state?.suspended).toBe(false);
+    expect(storeSignals.scheduleStatuses()[0]?.autorun_state?.consecutive_failures).toBe(0);
+    const dirty = consumeBackgroundDirtyFlags();
+    expect(dirty.schedules).toBe(true);
+    expect(dirty.workflows).toBe(true);
+  } finally {
+    storeSignals.activeWorkspaceId.set(prevWs);
+    storeSignals.workflows.set(prevWfs);
+    storeSignals.workflowDetail.set(prevDetail);
+    storeSignals.scheduleStatuses.set(prevScheds);
+    if (prevVisible) revealMainWindow();
+    else hideMainWindowToTray();
+  }
+});
+
 
 

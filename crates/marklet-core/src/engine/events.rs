@@ -214,6 +214,32 @@ impl Default for RunOrigin {
     }
 }
 
+pub const AUTO_RUN_SUSPENSION_THRESHOLD: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowAutorunState {
+    pub workspace_id: String,
+    pub workflow_name: String,
+    pub consecutive_failures: u32,
+    pub suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure_trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutorunStreakTransition {
+    pub consecutive_failures: u32,
+    pub suspended: bool,
+    pub newly_suspended: bool,
+}
+
 impl RunOrigin {
     pub fn new(kind: impl Into<String>, trigger_id: Option<String>) -> Self {
         Self {
@@ -229,6 +255,10 @@ impl RunOrigin {
 
     pub fn is_isolated(&self) -> bool {
         matches!(self.kind.as_str(), "debug" | "eval")
+    }
+
+    pub fn is_automatic(&self) -> bool {
+        matches!(self.kind.as_str(), "schedule" | "webhook" | "file_watch")
     }
 
     pub fn from_source(source: &str) -> Self {
@@ -369,6 +399,13 @@ pub enum RunEvent {
     },
     RunFinished {
         run: RunRecord,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        autorun_streak: Option<AutorunStreakTransition>,
+    },
+    AutorunStateChanged {
+        workspace_id: String,
+        workflow_name: String,
+        state: WorkflowAutorunState,
     },
     McpStatusChanged {
         workspace_id: String,

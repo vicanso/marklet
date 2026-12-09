@@ -222,7 +222,8 @@ impl DaemonState {
                         match res {
                             Ok(evt) => {
                                 let ws_id = match &evt {
-                                    RunEvent::RunStarted { run } | RunEvent::RunFinished { run } => {
+                                    RunEvent::RunStarted { run }
+                                    | RunEvent::RunFinished { run, .. } => {
                                         Some(run.workspace_id.as_str())
                                     }
                                     RunEvent::ApprovalRequested { approval }

@@ -131,6 +131,18 @@ impl TursoStore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM workflow_autorun_state WHERE workspace_id = ?1",
+            params![id],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM trigger_skip_events WHERE workspace_id = ?1",
+            params![id],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM workspaces WHERE id = ?1", params![id])
             .await
             .map_err(|e| e.to_string())?;

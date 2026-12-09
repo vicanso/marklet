@@ -208,7 +208,10 @@ pub async fn execute_workflow_run_with_ticket(
                     run.error = Some("Cancelled by user".to_string());
                     run.finished_at = Some(Utc::now().to_rfc3339());
                     params.store.finish_run(&run).await?;
-                    let _ = params.events_tx.send(RunEvent::RunFinished { run: run.clone() });
+                    let _ = params.events_tx.send(RunEvent::RunFinished {
+                        run: run.clone(),
+                        autorun_streak: None,
+                    });
                     return Ok(run);
                 }
             }
@@ -343,6 +346,7 @@ pub async fn execute_workflow_run_with_ticket(
         &timed_out,
         timeout_label.as_deref(),
         &watchdog_handle,
+        in_sandbox,
     ));
 
     let mut state = crate::registry::connections::current_run_state().unwrap_or_else(|| {
@@ -390,6 +394,7 @@ async fn execute_workflow_steps_loop(
     timed_out: &Arc<AtomicBool>,
     timeout_label: Option<&str>,
     watchdog_handle: &Option<tokio::task::JoinHandle<()>>,
+    in_sandbox: bool,
 ) -> Result<RunRecord, String> {
     let mut cursor: usize = 0;
     let mut executed_steps: usize = 0;
@@ -787,13 +792,32 @@ async fn execute_workflow_steps_loop(
     }
 
     params.store.finish_run(&run).await?;
+    let autorun_outcome = if !in_sandbox {
+        params
+            .store
+            .apply_run_terminal_autorun_transition(&run)
+            .await
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
     if let Some(buf) = crate::registry::connections::current_run_state()
         .filter(|s| s.run_id == run.trace_id)
         .and_then(|s| s.deferred_trace_steps)
     {
         flush_deferred_patrol_traces(buf, params, &run, ws_path).await;
     }
-    let _ = params.events_tx.send(RunEvent::RunFinished { run: run.clone() });
+    let _ = params.events_tx.send(RunEvent::RunFinished {
+        run: run.clone(),
+        autorun_streak: autorun_outcome.streak_transition,
+    });
+    if let Some(state) = autorun_outcome.state_changed {
+        let _ = params.events_tx.send(RunEvent::AutorunStateChanged {
+            workspace_id: run.workspace_id.clone(),
+            workflow_name: run.workflow_name.clone(),
+            state,
+        });
+    }
 
     Ok(run)
 }

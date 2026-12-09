@@ -10,7 +10,9 @@ use marklet_core::config::tools::{McpServerConfig, ToolConfig};
 use marklet_core::config::workflow::{
     InferredInputField, ParsedWorkflow, TokenBudgetStatus, TriggerConfig, WorkflowDiagnostic,
 };
-use marklet_core::engine::events::{ApprovalRequestRecord, RunOrigin, RunStatus};
+use marklet_core::engine::events::{
+    ApprovalRequestRecord, RunOrigin, RunStatus, WorkflowAutorunState,
+};
 use marklet_core::llm::TokenUsage;
 use marklet_core::registry::mcp::McpServerStatus;
 use marklet_core::registry::UnifiedToolInfo;
@@ -102,6 +104,8 @@ pub struct WorkflowSummary {
     pub triggers: Vec<TriggerConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget_status: Option<TokenBudgetStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autorun_state: Option<WorkflowAutorunState>,
     #[serde(default)]
     pub callable_as_tool: bool,
 }
@@ -119,6 +123,8 @@ pub struct WorkflowDetail {
     pub diagnostics: Vec<WorkflowDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget_status: Option<TokenBudgetStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autorun_state: Option<WorkflowAutorunState>,
 }
 
 /// Combined registry tools, MCP statuses, config items, and raw YAML for a workspace.
@@ -279,6 +285,8 @@ pub struct ScheduleStatusItem {
     pub unconfigured_networks: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub catch_up: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autorun_state: Option<WorkflowAutorunState>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

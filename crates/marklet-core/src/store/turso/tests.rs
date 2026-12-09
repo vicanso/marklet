@@ -1549,3 +1549,293 @@ async fn schedule_rule_state_crud_and_run_is_catch_up_column() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn workflow_autorun_state_transitions_and_trigger_skips_crud() {
+    use crate::config::preferences::RetentionPolicyConfig;
+    use crate::engine::events::AUTO_RUN_SUSPENSION_THRESHOLD;
+    use chrono::Duration as ChronoDuration;
+
+    assert_eq!(AUTO_RUN_SUSPENSION_THRESHOLD, 3);
+    let store = TursoStore::open_in_memory().await.unwrap();
+    store
+        .upsert_workspace(&super::WorkspaceRecord {
+            id: "ws1".to_string(),
+            name: "WS 1".to_string(),
+            path: "/tmp/ws1_autorun".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+
+    let mk_run = |trace_id: &str,
+                  origin_kind: &str,
+                  parent_trace_id: Option<&str>,
+                  status: RunStatus,
+                  error: Option<&str>| RunRecord {
+        trace_id: trace_id.to_string(),
+        session_id: format!("sess_{trace_id}"),
+        workspace_id: "ws1".to_string(),
+        workspace_name: "WS 1".to_string(),
+        workflow_name: "wf_auto".to_string(),
+        source: origin_kind.to_string(),
+        origin: RunOrigin::new(origin_kind, None),
+        actor: crate::config::actors::Actor::local(),
+        parent_trace_id: parent_trace_id.map(str::to_string),
+        conversation_key: None,
+        conversation_owner: None,
+        status,
+        input_json: serde_json::json!({}),
+        final_output: None,
+        error: error.map(str::to_string),
+        total_tokens: TokenUsage::default(),
+        latency_ms: 10,
+        started_at: chrono::Utc::now().to_rfc3339(),
+        finished_at: Some(chrono::Utc::now().to_rfc3339()),
+    };
+
+    // 1. Non-automatic and child runs never mutate streak
+    for (tid, kind, parent) in [
+        ("t_man", "manual", None),
+        ("t_dbg", "debug", None),
+        ("t_ev", "eval", None),
+        ("t_api", "api", None),
+        ("t_child", "schedule", Some("t_parent")),
+    ] {
+        let out = store
+            .apply_run_terminal_autorun_transition(&mk_run(
+                tid,
+                kind,
+                parent,
+                RunStatus::Failed,
+                Some("boom"),
+            ))
+            .await
+            .unwrap();
+        assert!(out.streak_transition.is_none());
+        assert!(out.state_changed.is_none());
+    }
+    assert!(store
+        .get_workflow_autorun_state("ws1", "wf_auto")
+        .await
+        .unwrap()
+        .is_none());
+
+    // 2. 1st automatic failure -> streak = 1, not suspended
+    let o1 = store
+        .apply_run_terminal_autorun_transition(&mk_run(
+            "t_fail_1",
+            "schedule",
+            None,
+            RunStatus::Failed,
+            Some("err 1"),
+        ))
+        .await
+        .unwrap();
+    let tr1 = o1.streak_transition.expect("streak transition on fail 1");
+    assert_eq!(tr1.consecutive_failures, 1);
+    assert!(!tr1.suspended);
+    assert!(!tr1.newly_suspended);
+    assert!(!store.is_autorun_suspended("ws1", "wf_auto").await.unwrap());
+
+    // 3. Interleaved Rejected & Cancelled automatic runs do NOT increment or reset streak
+    for (tid, st) in [
+        ("t_rej", RunStatus::Rejected),
+        ("t_can", RunStatus::Cancelled),
+    ] {
+        let out = store
+            .apply_run_terminal_autorun_transition(&mk_run(tid, "schedule", None, st, Some("skip")))
+            .await
+            .unwrap();
+        assert!(out.streak_transition.is_none());
+        assert!(out.state_changed.is_none());
+    }
+    let after_interleave = store
+        .get_workflow_autorun_state("ws1", "wf_auto")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_interleave.consecutive_failures, 1);
+    assert!(!after_interleave.suspended);
+
+    // 4. 2nd automatic failure (webhook) -> streak = 2, not suspended
+    let o2 = store
+        .apply_run_terminal_autorun_transition(&mk_run(
+            "t_fail_2",
+            "webhook",
+            None,
+            RunStatus::Failed,
+            Some("err 2"),
+        ))
+        .await
+        .unwrap();
+    let tr2 = o2.streak_transition.expect("streak transition on fail 2");
+    assert_eq!(tr2.consecutive_failures, 2);
+    assert!(!tr2.suspended);
+    assert!(!tr2.newly_suspended);
+
+    // 5. 3rd automatic failure (file_watch) -> newly_suspended = true
+    let o3 = store
+        .apply_run_terminal_autorun_transition(&mk_run(
+            "t_fail_3",
+            "file_watch",
+            None,
+            RunStatus::Failed,
+            Some("err 3"),
+        ))
+        .await
+        .unwrap();
+    let tr3 = o3.streak_transition.expect("streak transition on fail 3");
+    assert_eq!(tr3.consecutive_failures, 3);
+    assert!(tr3.suspended);
+    assert!(tr3.newly_suspended);
+    let st3 = o3.state_changed.expect("state changed on fail 3");
+    assert!(st3.suspended);
+    assert!(st3.suspended_at.is_some());
+    assert_eq!(st3.last_failure_trace_id.as_deref(), Some("t_fail_3"));
+    assert_eq!(st3.last_failure_error.as_deref(), Some("err 3"));
+    assert!(store.is_autorun_suspended("ws1", "wf_auto").await.unwrap());
+
+    // 6. Already suspended: 4th failure has newly_suspended = false; automatic Completed does NOT lift suspension
+    let o4 = store
+        .apply_run_terminal_autorun_transition(&mk_run(
+            "t_fail_4",
+            "schedule",
+            None,
+            RunStatus::Failed,
+            Some("err 4"),
+        ))
+        .await
+        .unwrap();
+    let tr4 = o4.streak_transition.unwrap();
+    assert_eq!(tr4.consecutive_failures, 4);
+    assert!(tr4.suspended);
+    assert!(!tr4.newly_suspended);
+
+    let o_auto_ok = store
+        .apply_run_terminal_autorun_transition(&mk_run(
+            "t_auto_ok",
+            "schedule",
+            None,
+            RunStatus::Completed,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(o_auto_ok.state_changed.is_none());
+    assert!(store.is_autorun_suspended("ws1", "wf_auto").await.unwrap());
+
+    // 7. Manual Completed lifts suspension, resets failures, and clears schedule_rule_state
+    store
+        .upsert_schedule_rule_last_fire("ws1", "wf_auto", "r0:every:3600s", "2026-12-10T06:00:00Z")
+        .await
+        .unwrap();
+    let o_man_ok = store
+        .apply_run_terminal_autorun_transition(&mk_run(
+            "t_man_ok",
+            "manual",
+            None,
+            RunStatus::Completed,
+            None,
+        ))
+        .await
+        .unwrap();
+    let lifted = o_man_ok.state_changed.expect("manual completion emits state");
+    assert!(!lifted.suspended);
+    assert_eq!(lifted.consecutive_failures, 0);
+    assert!(lifted.suspended_at.is_none());
+    assert!(lifted.last_failure_trace_id.is_none());
+    assert!(store
+        .get_schedule_rule_last_fire("ws1", "wf_auto", "r0:every:3600s")
+        .await
+        .unwrap()
+        .is_none());
+
+    // 8. Automatic Completed resets non-suspended streak
+    store
+        .apply_run_terminal_autorun_transition(&mk_run(
+            "t_s1",
+            "schedule",
+            None,
+            RunStatus::Failed,
+            Some("transient"),
+        ))
+        .await
+        .unwrap();
+    let o_reset = store
+        .apply_run_terminal_autorun_transition(&mk_run(
+            "t_s2",
+            "schedule",
+            None,
+            RunStatus::Completed,
+            None,
+        ))
+        .await
+        .unwrap();
+    let reset_st = o_reset.state_changed.expect("reset emits state");
+    assert_eq!(reset_st.consecutive_failures, 0);
+    assert!(!reset_st.suspended);
+
+    // 9. Trigger skip events CRUD, filtering, retention pruning, and workspace cleanup
+    let old_ts = (chrono::Utc::now() - ChronoDuration::days(40)).to_rfc3339();
+    {
+        let conn = store.conn.lock().await;
+        conn.execute(
+            "INSERT INTO trigger_skip_events (workspace_id, workflow_name, origin_kind, trigger_id, reason, detail, created_at)
+             VALUES ('ws1', 'wf_auto', 'webhook', 'hook1', 'autorun_suspended', 'old skip', ?1)",
+            turso::params![old_ts.as_str()],
+        )
+        .await
+        .unwrap();
+    }
+    let recent_skip = store
+        .insert_trigger_skip_event(
+            "ws1",
+            "wf_auto",
+            "file_watch",
+            Some("watch1"),
+            "autorun_suspended",
+            Some("inbox/a.md"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recent_skip.origin_kind, "file_watch");
+
+    let filtered = store
+        .list_trigger_skip_events(
+            "ws1",
+            Some(&(chrono::Utc::now() - ChronoDuration::minutes(5)).to_rfc3339()),
+            Some("wf_auto"),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, recent_skip.id);
+
+    store
+        .prune_history(&RetentionPolicyConfig {
+            run_retention_days: 30,
+            ..RetentionPolicyConfig::default()
+        })
+        .await
+        .unwrap();
+    let after_prune = store
+        .list_trigger_skip_events("ws1", None, None, 50)
+        .await
+        .unwrap();
+    assert_eq!(after_prune.len(), 1);
+    assert_eq!(after_prune[0].id, recent_skip.id);
+
+    store.delete_workspace("ws1").await.unwrap();
+    assert!(store
+        .list_workflow_autorun_states(Some("ws1"))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .list_trigger_skip_events("ws1", None, None, 50)
+        .await
+        .unwrap()
+        .is_empty());
+}

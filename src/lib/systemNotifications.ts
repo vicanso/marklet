@@ -1,5 +1,6 @@
 import type {
   ApprovalRequestRecord,
+  AutorunStreakTransition,
   HumanInputRequestRecord,
   RunRecord,
   WorkflowSummary,
@@ -45,20 +46,53 @@ function truncatePreview(text: string, maxLen: number): string {
   return `${trimmed.slice(0, maxLen).trimEnd()}…`;
 }
 
-/** Builds an OS notification payload for a failed top-level workflow run, or `null` if suppressed. */
+/**
+ * Builds an OS notification payload for a failed top-level workflow run, or `null` if suppressed.
+ *
+ * When `streakTransition` is present (automatic `schedule` / `webhook` / `file_watch` Runs):
+ * - 1st consecutive failure (`consecutive_failures === 1 && !suspended`): standard failure copy.
+ * - 2nd failure (or already suspended without `newly_suspended`): silent (`null`).
+ * - 3rd failure (`newly_suspended === true`): single Auto-run Suspension notification.
+ */
 export function planFailureNotification(
   run: Pick<
     RunRecord,
-    "trace_id" | "workflow_name" | "status" | "error" | "parent_trace_id" | "source" | "origin"
+    | "trace_id"
+    | "workspace_id"
+    | "workflow_name"
+    | "status"
+    | "error"
+    | "parent_trace_id"
+    | "source"
+    | "origin"
   >,
   prefs: NotificationPrefs,
   workflows: readonly Pick<WorkflowSummary, "name" | "title">[] = [],
+  streakTransition?: AutorunStreakTransition | null,
 ): SystemNotificationPlan | null {
   if (!shouldNotifyFailedRun(run) || prefs.mode === "muted" || !prefs.onFailure) {
     return null;
   }
   const wfLabel = resolveWorkflowLabel(run.workflow_name, workflows);
   const err = truncatePreview(cleanSingleLinePreview(run.error), 140);
+
+  if (streakTransition) {
+    if (streakTransition.newly_suspended) {
+      const count = streakTransition.consecutive_failures;
+      const prefix = L(`${count} consecutive failures`, `连续失败 ${count} 次`);
+      return {
+        id: `suspend:${run.workspace_id}:${run.workflow_name}`,
+        title: L(`Auto-run suspended: ${wfLabel}`, `已挂起 ${wfLabel} 的自动运行`),
+        body: err ? `${prefix} · ${err}` : prefix,
+        silent: prefs.mode === "silent",
+        requestAttention: prefs.mode === "enabled",
+      };
+    }
+    if (streakTransition.consecutive_failures !== 1 || streakTransition.suspended) {
+      return null;
+    }
+  }
+
   return {
     id: `trace:${run.trace_id}`,
     title: L("Marklet Run Failed", "Marklet 任务运行失败"),

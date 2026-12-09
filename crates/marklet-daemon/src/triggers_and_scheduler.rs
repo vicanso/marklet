@@ -17,7 +17,9 @@ use marklet_core::config::workflow::{
     WorkflowValidationOptions,
 };
 use marklet_core::config::workspace::resolve_effective_token_budget;
-use marklet_core::engine::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
+use marklet_core::engine::events::{
+    RunEvent, RunOrigin, RunRecord, RunStatus, AUTO_RUN_SUSPENSION_THRESHOLD,
+};
 use marklet_core::engine::runner::{
     apply_input_defaults, check_workflow_token_budget, validate_run_input,
 };
@@ -208,6 +210,14 @@ impl DaemonState {
                     continue;
                 };
                 if !sched.enabled {
+                    continue;
+                }
+                if self
+                    .store
+                    .is_autorun_suspended(&ws.id, &parsed.name)
+                    .await
+                    .unwrap_or(false)
+                {
                     continue;
                 }
 
@@ -476,7 +486,22 @@ impl DaemonState {
             finished_at: Some(now),
         };
         self.store.insert_run(&rec).await?;
-        let _ = self.events_tx.send(RunEvent::RunFinished { run: rec.clone() });
+        let autorun_outcome = self
+            .store
+            .apply_run_terminal_autorun_transition(&rec)
+            .await
+            .unwrap_or_default();
+        let _ = self.events_tx.send(RunEvent::RunFinished {
+            run: rec.clone(),
+            autorun_streak: autorun_outcome.streak_transition,
+        });
+        if let Some(state) = autorun_outcome.state_changed {
+            let _ = self.events_tx.send(RunEvent::AutorunStateChanged {
+                workspace_id: rec.workspace_id.clone(),
+                workflow_name: rec.workflow_name.clone(),
+                state,
+            });
+        }
         Ok(rec)
     }
 
@@ -555,6 +580,32 @@ impl DaemonState {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 "invalid or missing webhook secret".to_string(),
+            ));
+        }
+
+        if self
+            .store
+            .is_autorun_suspended(workspace_id, &workflow.name)
+            .await
+            .unwrap_or(false)
+        {
+            let _ = self
+                .store
+                .insert_trigger_skip_event(
+                    workspace_id,
+                    &workflow.name,
+                    "webhook",
+                    Some(trigger_id),
+                    "autorun_suspended",
+                    Some("Auto-run suspended after repeated failures"),
+                )
+                .await;
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "autorun_suspended: Auto-run is suspended for workflow `{}` after {} consecutive failures. Resume it in Marklet before retrying.",
+                    workflow.name, AUTO_RUN_SUSPENSION_THRESHOLD
+                ),
             ));
         }
 
@@ -1055,6 +1106,26 @@ impl DaemonState {
         }) else {
             return;
         };
+
+        if self
+            .store
+            .is_autorun_suspended(&evt.workspace_id, &workflow.name)
+            .await
+            .unwrap_or(false)
+        {
+            let _ = self
+                .store
+                .insert_trigger_skip_event(
+                    &evt.workspace_id,
+                    &workflow.name,
+                    "file_watch",
+                    Some(&evt.trigger_id),
+                    "autorun_suspended",
+                    Some(&evt.effective_path),
+                )
+                .await;
+            return;
+        }
 
         let mut event_obj = serde_json::Map::new();
         event_obj.insert("path".to_string(), Value::String(evt.effective_path.clone()));

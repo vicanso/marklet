@@ -8,7 +8,7 @@ use marklet_core::config::workflow::{
     TokenBudgetStatus, WorkflowValidationOptions,
 };
 use marklet_core::config::workspace::{resolve_effective_token_budget, WorkspaceConfig};
-use marklet_core::engine::events::RunEvent;
+use marklet_core::engine::events::{RunEvent, WorkflowAutorunState};
 use marklet_core::engine::runner::evaluate_workflow_token_budget;
 use marklet_core::testing::{
     discover_workspace_test_files, run_workspace_tests as run_core_workspace_tests,
@@ -86,6 +86,11 @@ impl DaemonState {
 
         let ws_path = Path::new(&rt.workspace.path);
         let configured_networks = self.load_configured_network_names();
+        let autorun_states = self
+            .store
+            .list_workflow_autorun_states(Some(workspace_id))
+            .await
+            .unwrap_or_default();
         let mut list = Vec::with_capacity(parsed_entries.len());
         for (file_name, fallback_name, parsed_res) in parsed_entries {
             match parsed_res {
@@ -132,6 +137,9 @@ impl DaemonState {
                         .is_some_and(|d| !d.trim().is_empty())
                         && parsed.input_schema.is_some()
                         && parsed.output_schema.is_some();
+                    let autorun_state = autorun_states
+                        .get(&(workspace_id.to_string(), parsed.name.clone()))
+                        .cloned();
                     list.push(WorkflowSummary {
                         name: parsed.name,
                         title: parsed.title,
@@ -145,10 +153,14 @@ impl DaemonState {
                         schedule,
                         triggers: parsed.triggers,
                         token_budget_status,
+                        autorun_state,
                         callable_as_tool,
                     });
                 }
                 Err(diags) => {
+                    let autorun_state = autorun_states
+                        .get(&(workspace_id.to_string(), fallback_name.clone()))
+                        .cloned();
                     list.push(WorkflowSummary {
                         name: fallback_name,
                         title: None,
@@ -162,6 +174,7 @@ impl DaemonState {
                         schedule: None,
                         triggers: Vec::new(),
                         token_budget_status: None,
+                        autorun_state,
                         callable_as_tool: false,
                     });
                 }
@@ -254,6 +267,12 @@ impl DaemonState {
                 let token_budget_status = self
                     .compute_token_budget_status(&rt.workspace.id, &rt.workspace_config, &parsed)
                     .await;
+                let autorun_state = self
+                    .store
+                    .get_workflow_autorun_state(&rt.workspace.id, &parsed.name)
+                    .await
+                    .ok()
+                    .flatten();
                 WorkflowDetail {
                     name: parsed.name.clone(),
                     title: parsed.title.clone(),
@@ -263,18 +282,28 @@ impl DaemonState {
                     inputs,
                     diagnostics,
                     token_budget_status,
+                    autorun_state,
                 }
             }
-            Err(diagnostics) => WorkflowDetail {
-                name: fallback_name.to_string(),
-                title: None,
-                file_name: file_name.to_string(),
-                raw_markdown: raw.to_string(),
-                parsed: None,
-                inputs: Vec::new(),
-                diagnostics,
-                token_budget_status: None,
-            },
+            Err(diagnostics) => {
+                let autorun_state = self
+                    .store
+                    .get_workflow_autorun_state(&rt.workspace.id, fallback_name)
+                    .await
+                    .ok()
+                    .flatten();
+                WorkflowDetail {
+                    name: fallback_name.to_string(),
+                    title: None,
+                    file_name: file_name.to_string(),
+                    raw_markdown: raw.to_string(),
+                    parsed: None,
+                    inputs: Vec::new(),
+                    diagnostics,
+                    token_budget_status: None,
+                    autorun_state,
+                }
+            }
         }
     }
 
@@ -316,6 +345,10 @@ impl DaemonState {
                     let _ = self
                         .store
                         .delete_schedule_rule_states(workspace_id, old_name)
+                        .await;
+                    let _ = self
+                        .store
+                        .delete_workflow_autorun_state(workspace_id, old_name)
                         .await;
                 }
             }
@@ -383,11 +416,19 @@ impl DaemonState {
             .store
             .delete_schedule_rule_states(workspace_id, workflow_name)
             .await;
+        let _ = self
+            .store
+            .delete_workflow_autorun_state(workspace_id, workflow_name)
+            .await;
         if let Some(ref pname) = deleted_parsed_name {
             if pname != workflow_name {
                 let _ = self
                     .store
                     .delete_schedule_rule_states(workspace_id, pname)
+                    .await;
+                let _ = self
+                    .store
+                    .delete_workflow_autorun_state(workspace_id, pname)
                     .await;
             }
         }
@@ -438,6 +479,57 @@ impl DaemonState {
             workspace_id: workspace_id.to_string(),
         });
         Ok(detail)
+    }
+
+    /// Lifts Auto-run Suspension for a workflow, resets failure counters and Schedule Rule clocks,
+    /// and emits `RunEvent::AutorunStateChanged` without modifying any workspace Markdown file.
+    pub async fn resume_workflow_autorun(
+        &self,
+        workspace_id: &str,
+        workflow_name: &str,
+    ) -> Result<WorkflowAutorunState, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let wf_dir = Path::new(&rt.workspace.path).join("workflows");
+        let canonical_name = match resolve_workflow_path(&wf_dir, workflow_name) {
+            Ok(path) => std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| parse_workflow_markdown(&raw).ok())
+                .map(|p| p.name)
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| workflow_name.to_string()),
+            Err(_) => {
+                if self
+                    .store
+                    .get_workflow_autorun_state(workspace_id, workflow_name)
+                    .await?
+                    .is_some()
+                {
+                    workflow_name.to_string()
+                } else {
+                    return Err(format!("workflow `{workflow_name}` not found"));
+                }
+            }
+        };
+
+        let state = self
+            .store
+            .resume_workflow_autorun(workspace_id, &canonical_name)
+            .await?;
+        let key = (workspace_id.to_string(), format!("wf:{canonical_name}"));
+        {
+            let mut fire_guard = self.scheduler_last_fire.write().await;
+            fire_guard.remove(&key);
+        }
+        {
+            let mut skip_guard = self.scheduler_last_skip.write().await;
+            skip_guard.remove(&key);
+        }
+        let _ = self.events_tx.send(RunEvent::AutorunStateChanged {
+            workspace_id: workspace_id.to_string(),
+            workflow_name: canonical_name,
+            state: state.clone(),
+        });
+        Ok(state)
     }
 
     /// Lists sealed `.test.yaml` suites and static validation diagnostics for `workspace_id`.

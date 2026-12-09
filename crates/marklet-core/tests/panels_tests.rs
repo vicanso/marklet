@@ -1039,12 +1039,15 @@ export default function WildcardPanel(ctx: PanelCtx) {
     };
     let evt_sync_finished = RunEvent::RunFinished {
         run: sample_test_run("sync-job", "manual", RunStatus::Completed, 120),
+        autorun_streak: None,
     };
     let evt_patrol_empty = RunEvent::RunFinished {
         run: sample_test_run("patrol", "schedule", RunStatus::Completed, 0),
+        autorun_streak: None,
     };
     let evt_patrol_active = RunEvent::RunFinished {
         run: sample_test_run("patrol", "schedule", RunStatus::Completed, 42),
+        autorun_streak: None,
     };
     let evt_approval = RunEvent::ApprovalRequested {
         approval: sample_test_approval("patrol"),

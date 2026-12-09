@@ -241,7 +241,30 @@ impl DaemonState {
 
         state_c.active_runs.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
-            let _ = execute_workflow_run_with_ticket(params, Some(run_origin), queued_ticket).await;
+            if let Ok(finished) =
+                execute_workflow_run_with_ticket(params, Some(run_origin), queued_ticket).await
+            {
+                if finished.origin.kind == "manual" && finished.status == RunStatus::Completed {
+                    let key = (
+                        finished.workspace_id.clone(),
+                        format!("wf:{}", finished.workflow_name),
+                    );
+                    if state_c
+                        .store
+                        .list_schedule_rule_states(Some(&finished.workspace_id))
+                        .await
+                        .map(|m| {
+                            !m.keys().any(|(w, wf, _)| {
+                                w == &finished.workspace_id && wf == &finished.workflow_name
+                            })
+                        })
+                        .unwrap_or(false)
+                    {
+                        state_c.scheduler_last_fire.write().await.remove(&key);
+                        state_c.scheduler_last_skip.write().await.remove(&key);
+                    }
+                }
+            }
             state_c.active_runs.fetch_sub(1, Ordering::Relaxed);
             let mut guard = state_c.running_cancels.write().await;
             guard.remove(&trace_id_c);
@@ -283,6 +306,7 @@ impl DaemonState {
         if updated.status == RunStatus::Cancelled {
             let _ = self.events_tx.send(RunEvent::RunFinished {
                 run: updated.clone(),
+                autorun_streak: None,
             });
         }
         Ok(updated)
@@ -611,6 +635,11 @@ impl DaemonState {
             .list_schedule_rule_states(ws_filter)
             .await
             .unwrap_or_default();
+        let autorun_states = self
+            .store
+            .list_workflow_autorun_states(ws_filter)
+            .await
+            .unwrap_or_default();
         let networks_file = self.load_networks_yaml_best_effort();
         let interfaces = marklet_core::config::networks::list_active_local_interfaces();
         let now_local = Local::now();
@@ -715,6 +744,10 @@ impl DaemonState {
                             )
                             .await;
 
+                        let autorun_state = autorun_states
+                            .get(&(ws.id.clone(), parsed.name.clone()))
+                            .cloned();
+
                         items.push(ScheduleStatusItem {
                             kind: ScheduleItemKind::Workflow,
                             item_id: parsed.name.clone(),
@@ -743,6 +776,7 @@ impl DaemonState {
                             matched_network,
                             unconfigured_networks,
                             catch_up: sched.catch_up,
+                            autorun_state,
                         });
                     }
                 }

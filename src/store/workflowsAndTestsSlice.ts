@@ -1,6 +1,7 @@
 import { L } from "../lib/i18n";
 import { pushToast } from "../ui";
 import { refreshTools } from "./registrySlice";
+import { refreshSchedules } from "./schedulesAndSystemSlice";
 import {
   apiJson,
   getActiveWorkspaceId,
@@ -16,6 +17,8 @@ import type {
   RunTestsSummary,
   SaveTestCaseResult,
   TestFileDiagnostic,
+  TriggerSkipEvent,
+  WorkflowAutorunState,
   WorkflowDetail,
   WorkflowSummary,
   WorkflowTestSuiteSummary,
@@ -114,6 +117,7 @@ export async function refreshActiveWorkflowDiagnostics(
         ...latest,
         diagnostics: res.workflow.diagnostics,
         token_budget_status: res.workflow.token_budget_status ?? latest.token_budget_status,
+        autorun_state: res.workflow.autorun_state ?? latest.autorun_state,
       });
       void validateWorkflowDraft(getWorkflowDraft(), curName, workspaceId);
       return;
@@ -122,6 +126,7 @@ export async function refreshActiveWorkflowDiagnostics(
       ...latest,
       diagnostics: res.workflow.diagnostics,
       token_budget_status: res.workflow.token_budget_status ?? latest.token_budget_status,
+      autorun_state: res.workflow.autorun_state ?? latest.autorun_state,
       inputs: res.workflow.inputs,
       parsed: res.workflow.parsed,
     });
@@ -153,6 +158,7 @@ export async function validateWorkflowDraft(
         raw_markdown: prev ? prev.raw_markdown : res.workflow.raw_markdown,
         file_name: prev ? prev.file_name : res.workflow.file_name,
         token_budget_status: res.workflow.token_budget_status ?? prev?.token_budget_status,
+        autorun_state: res.workflow.autorun_state ?? prev?.autorun_state,
       });
     }
     return res.workflow;
@@ -312,6 +318,51 @@ export async function deleteWorkflowConversation(
   );
   storeSignals.conversationRevision.update((n) => n + 1);
   return res;
+}
+
+export async function resumeWorkflowAutorun(
+  workflowName: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<WorkflowAutorunState> {
+  const res = await apiJson<{ ok: boolean; autorun_state: WorkflowAutorunState }>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/workflows/${encodeURIComponent(workflowName)}/autorun/resume`,
+  );
+  const nextState = res.autorun_state;
+  if (workspaceId === getActiveWorkspaceId()) {
+    storeSignals.workflows.update((list) =>
+      list.map((w) => (w.name === workflowName ? { ...w, autorun_state: nextState } : w)),
+    );
+    const cur = getWorkflowDetail();
+    if (cur && cur.name === workflowName) {
+      storeSignals.workflowDetail.set({ ...cur, autorun_state: nextState });
+    }
+  }
+  storeSignals.scheduleStatuses.update((list) =>
+    list.map((s) =>
+      s.workspace_id === workspaceId && s.workflow_name === workflowName
+        ? { ...s, autorun_state: nextState }
+        : s,
+    ),
+  );
+  await Promise.all([refreshWorkflows(workspaceId), refreshSchedules()]);
+  return nextState;
+}
+
+export async function fetchWorkspaceAutorunSkips(
+  workspaceId: string = getActiveWorkspaceId(),
+  opts?: { since?: string; workflow?: string; limit?: number },
+): Promise<TriggerSkipEvent[]> {
+  const params = new URLSearchParams();
+  if (opts?.since) params.set("since", opts.since);
+  if (opts?.workflow) params.set("workflow", opts.workflow);
+  if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+  const qs = params.toString();
+  const res = await apiJson<{ skips: TriggerSkipEvent[] }>(
+    "GET",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/autorun/skips${qs ? `?${qs}` : ""}`,
+  );
+  return res.skips ?? [];
 }
 
 export async function fetchRunDetail(traceId: string): Promise<RunDetail> {

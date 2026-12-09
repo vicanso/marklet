@@ -4789,7 +4789,7 @@ Prev={{conversation.last.output.text?}} Question={{input.question}}
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Ok(RunEvent::RunFinished { run })) if run.trace_id == trace_id => break run,
+                Ok(Ok(RunEvent::RunFinished { run, .. })) if run.trace_id == trace_id => break run,
                 Ok(Ok(_)) => continue,
                 _ => panic!("timed out waiting for {trace_id}"),
             }
@@ -7333,6 +7333,734 @@ async fn wall_clock_schedule_catch_up_and_first_run_seeding() {
     );
 
     drop(accept_handle);
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase11_m2_auto_run_suspension_streak_triggers_and_resume() {
+    use chrono::{Local, TimeZone, Utc};
+    use marklet_core::engine::events::{RunEvent, RunOrigin, RunStatus};
+    use marklet_daemon::StartRunRequest;
+
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon init");
+
+    let ws = state.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_path = std::path::PathBuf::from(&ws.path);
+    let inbox_dir = ws_path.join("inbox_m2");
+    std::fs::create_dir_all(&inbox_dir).unwrap();
+
+    // Configure tools: a bash tool that fails when flag file exists and succeeds otherwise,
+    // plus an approval-gated tool for testing Rejected runs, and a slow tool for Cancelled runs.
+    let fail_flag = ws_path.join("should_fail.flag");
+    std::fs::write(&fail_flag, "1").unwrap();
+    let tools_yaml = format!(
+        r#"tools:
+  - name: m2.maybe_fail
+    type: bash
+    description: Fails while flag file exists
+    command: "sh"
+    args: ["-c", "if [ -f '{}' ]; then echo 'boom from tool' >&2; exit 1; fi; echo 'all_good'"]
+    timeout_ms: 5000
+    max_output_chars: 4000
+  - name: m2.gated_action
+    type: bash
+    description: Approval gated tool
+    command: "sh"
+    args: ["-c", "echo approved_ok"]
+    require_approval: true
+    timeout_ms: 5000
+    max_output_chars: 4000
+  - name: m2.slow_action
+    type: bash
+    description: Slow tool for cancel test
+    command: "sh"
+    args: ["-c", "sleep 5; echo done"]
+    timeout_ms: 10000
+    max_output_chars: 4000
+"#,
+        fail_flag.display()
+    );
+    std::fs::write(ws_path.join("config/tools.yaml"), tools_yaml).unwrap();
+
+    // Set webhook secret in workspace .env
+    std::fs::write(ws_path.join(".env"), "M2_HOOK_SECRET=super_secret_m2\n").unwrap();
+
+    // Workflow supporting schedule, webhook, file_watch, and mode routing (fail / reject / cancel)
+    let wf_md = r#"---
+name: m2_auto_wf
+title: M2 Auto Workflow
+model: mock-smart
+schedule:
+  every: "1h"
+  enabled: true
+triggers:
+  - type: webhook
+    id: hook_m2
+    secret: "${M2_HOOK_SECRET}"
+  - type: file_watch
+    id: watch_m2
+    paths: ["inbox_m2/*.txt"]
+    events: [create, modify]
+    debounce: "120ms"
+input_schema:
+  type: object
+  properties:
+    mode:
+      type: string
+      default: "work"
+    path:
+      type: string
+    event:
+      type: string
+steps:
+  - id: route
+    type: branch
+    on: "{{input.mode}}"
+    cases:
+      reject: gated
+      cancel: slow
+      default: work
+  - id: gated
+    type: tool
+    tool: m2.gated_action
+    terminal: true
+  - id: slow
+    type: tool
+    tool: m2.slow_action
+    terminal: true
+  - id: work
+    type: tool
+    tool: m2.maybe_fail
+    terminal: true
+---
+"#;
+    let wf_file = ws_path.join("workflows/m2_auto_wf.md");
+    std::fs::write(&wf_file, wf_md).unwrap();
+
+    // Also add a Test Case file to verify sandbox tests never mutate workflow_autorun_state
+    let test_yaml = r#"workflow: m2_auto_wf
+cases:
+  - name: sandbox_failure_does_not_affect_streak
+    input:
+      mode: work
+    mocks:
+      tools:
+        m2.maybe_fail:
+          error: "mocked test error"
+    expect:
+      status: failed
+"#;
+    std::fs::write(ws_path.join("workflows/m2_auto_wf.test.yaml"), test_yaml).unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    let mut events_rx = state.events_tx.subscribe();
+
+    let wait_terminal = |trace_id: String| {
+        let state_c = state.clone();
+        async move {
+            for _ in 0..100 {
+                if let Ok(Some(det)) = state_c.store.get_run_detail(&trace_id).await {
+                    if matches!(
+                        det.run.status,
+                        RunStatus::Completed
+                            | RunStatus::Failed
+                            | RunStatus::Rejected
+                            | RunStatus::Cancelled
+                    ) {
+                        return det.run;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            panic!("run {trace_id} did not reach terminal status");
+        }
+    };
+
+    // 0. Running sealed Test Case sandbox (failing) must NOT create or mutate workflow_autorun_state
+    let (st_t, raw_t) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/tests/run",
+            Some(json!({ "workflow": "m2_auto_wf" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_t, 200, "{raw_t}");
+    assert!(
+        state
+            .store
+            .get_workflow_autorun_state("starter", "m2_auto_wf")
+            .await
+            .unwrap()
+            .is_none(),
+        "test sandbox must not mutate workflow_autorun_state"
+    );
+
+    // 1. Failure #1 (schedule): streak = 1, not suspended
+    let run1 = state
+        .start_run(StartRunRequest {
+            workspace_id: "starter".to_string(),
+            workflow_name: "m2_auto_wf".to_string(),
+            input: json!({ "mode": "work" }),
+            session_id: None,
+            source: "schedule".to_string(),
+            origin: Some(RunOrigin::new("schedule", None)),
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+    let r1 = wait_terminal(run1.trace_id.clone()).await;
+    assert_eq!(r1.status, RunStatus::Failed);
+    assert!(
+        r1.error.as_deref().unwrap_or("").contains("boom from tool"),
+        "expected tool failure error, got {:?}",
+        r1.error
+    );
+
+    let mut saw_r1_streak = None;
+    while let Ok(evt) = events_rx.try_recv() {
+        if let RunEvent::RunFinished {
+            run,
+            autorun_streak,
+        } = evt
+            && run.trace_id == r1.trace_id
+        {
+            saw_r1_streak = autorun_streak;
+        }
+    }
+    let st_tr1 = saw_r1_streak.expect("run1 should emit autorun_streak");
+    assert_eq!(st_tr1.consecutive_failures, 1);
+    assert!(!st_tr1.suspended);
+    assert!(!st_tr1.newly_suspended);
+
+    // 2. Interleave a Rejected schedule run (via approval rejection) -> streak stays 1
+    let run_rej = state
+        .start_run(StartRunRequest {
+            workspace_id: "starter".to_string(),
+            workflow_name: "m2_auto_wf".to_string(),
+            input: json!({ "mode": "reject" }),
+            session_id: None,
+            source: "schedule".to_string(),
+            origin: Some(RunOrigin::new("schedule", None)),
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+    let mut apr_id = None;
+    for _ in 0..60 {
+        let pending = state.store.list_pending_approvals().await.unwrap();
+        if let Some(a) = pending.into_iter().find(|a| a.trace_id == run_rej.trace_id) {
+            apr_id = Some(a.approval_id);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let apr_id = apr_id.expect("approval should become pending");
+    let (st_dec, raw_dec) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/approvals/{apr_id}/decide"),
+            Some(json!({ "approved": false, "reason": "operator rejected" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_dec, 200, "{raw_dec}");
+    let r_rej = wait_terminal(run_rej.trace_id.clone()).await;
+    assert_eq!(r_rej.status, RunStatus::Rejected);
+
+    // 3. Interleave a Cancelled schedule run -> streak still stays 1
+    let run_can = state
+        .start_run(StartRunRequest {
+            workspace_id: "starter".to_string(),
+            workflow_name: "m2_auto_wf".to_string(),
+            input: json!({ "mode": "cancel" }),
+            session_id: None,
+            source: "schedule".to_string(),
+            origin: Some(RunOrigin::new("schedule", None)),
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let cancelled = state.cancel_run(&run_can.trace_id).await.unwrap();
+    assert_eq!(cancelled.status, RunStatus::Cancelled);
+
+    let mid_state = state
+        .store
+        .get_workflow_autorun_state("starter", "m2_auto_wf")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mid_state.consecutive_failures, 1);
+    assert!(!mid_state.suspended);
+
+    // 4. Failure #2 & Failure #3 via schedule -> places workflow under Auto-run Suspension
+    let run2 = state
+        .start_run(StartRunRequest {
+            workspace_id: "starter".to_string(),
+            workflow_name: "m2_auto_wf".to_string(),
+            input: json!({ "mode": "work" }),
+            session_id: None,
+            source: "schedule".to_string(),
+            origin: Some(RunOrigin::new("schedule", None)),
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(wait_terminal(run2.trace_id.clone()).await.status, RunStatus::Failed);
+
+    let run3 = state
+        .start_run(StartRunRequest {
+            workspace_id: "starter".to_string(),
+            workflow_name: "m2_auto_wf".to_string(),
+            input: json!({ "mode": "work" }),
+            session_id: None,
+            source: "schedule".to_string(),
+            origin: Some(RunOrigin::new("schedule", None)),
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+    let r3 = wait_terminal(run3.trace_id.clone()).await;
+    assert_eq!(r3.status, RunStatus::Failed);
+
+    let mut saw_r3_streak = None;
+    let mut saw_suspend_event = false;
+    while let Ok(evt) = events_rx.try_recv() {
+        match evt {
+            RunEvent::RunFinished {
+                run,
+                autorun_streak,
+            } if run.trace_id == r3.trace_id => {
+                saw_r3_streak = autorun_streak;
+            }
+            RunEvent::AutorunStateChanged {
+                workspace_id,
+                workflow_name,
+                state: st,
+            } if workspace_id == "starter" && workflow_name == "m2_auto_wf" && st.suspended => {
+                saw_suspend_event = true;
+            }
+            _ => {}
+        }
+    }
+    let st_tr3 = saw_r3_streak.expect("run3 should emit autorun_streak");
+    assert_eq!(st_tr3.consecutive_failures, 3);
+    assert!(st_tr3.suspended);
+    assert!(st_tr3.newly_suspended);
+    assert!(saw_suspend_event, "expected AutorunStateChanged suspended=true");
+
+    // Workflow Markdown file must NEVER be modified by Auto-run Suspension
+    let md_after_suspend = std::fs::read_to_string(&wf_file).unwrap();
+    assert_eq!(md_after_suspend, wf_md, "suspension must not edit workflow .md");
+
+    // 5. While suspended: 4th scheduler tick does NOT fire, leaves schedule_rule_state untouched, writes 0 skips
+    let stale_fire = (Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
+    state
+        .store
+        .upsert_schedule_rule_last_fire("starter", "m2_auto_wf", "r0:every:3600s", &stale_fire)
+        .await
+        .unwrap();
+    let runs_before_tick = state
+        .store
+        .list_runs_and_sessions_page_with_filter(&marklet_core::store::turso::RunListFilter {
+            workspace_id: Some("starter"),
+            workflow_name: Some("m2_auto_wf"),
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .0
+        .len();
+    let t_tick = Local.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).earliest().unwrap();
+    state.run_scheduler_tick_at(t_tick).await;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let runs_after_tick = state
+        .store
+        .list_runs_and_sessions_page_with_filter(&marklet_core::store::turso::RunListFilter {
+            workspace_id: Some("starter"),
+            workflow_name: Some("m2_auto_wf"),
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .0
+        .len();
+    assert_eq!(
+        runs_after_tick, runs_before_tick,
+        "suspended schedule must not fire on scheduler tick"
+    );
+    assert_eq!(
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "m2_auto_wf", "r0:every:3600s")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(stale_fire.as_str()),
+        "suspended schedule tick must leave schedule_rule_state untouched"
+    );
+    assert!(
+        state
+            .store
+            .list_trigger_skip_events("starter", None, Some("m2_auto_wf"), 50)
+            .await
+            .unwrap()
+            .is_empty(),
+        "suspended schedule tick must not log trigger_skip_events"
+    );
+
+    // Toggling schedule.enabled off -> on does NOT lift Auto-run Suspension
+    state
+        .toggle_workflow_schedule("starter", "m2_auto_wf", false)
+        .await
+        .unwrap();
+    state
+        .toggle_workflow_schedule("starter", "m2_auto_wf", true)
+        .await
+        .unwrap();
+    assert!(
+        state
+            .store
+            .is_autorun_suspended("starter", "m2_auto_wf")
+            .await
+            .unwrap(),
+        "toggling schedule.enabled must not lift Auto-run Suspension"
+    );
+
+    // 6. Suspended webhook: invalid secret -> 401; unknown trigger -> 404; valid secret -> 409 + skip log
+    let (st_unauth, _) = state
+        .in_process_request_with_headers(
+            "POST",
+            "/hooks/starter/m2_auto_wf/hook_m2",
+            &[("x-marklet-secret", "wrong_secret")],
+            Some(json!({ "mode": "work" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_unauth, 401, "invalid secret must still return 401 when suspended");
+
+    let (st_404, _) = state
+        .in_process_request_with_headers(
+            "POST",
+            "/hooks/starter/m2_auto_wf/nonexistent_hook",
+            &[("x-marklet-secret", "super_secret_m2")],
+            Some(json!({ "mode": "work" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_404, 404, "unknown trigger must still return 404 when suspended");
+
+    let (st_409, raw_409) = state
+        .in_process_request_with_headers(
+            "POST",
+            "/hooks/starter/m2_auto_wf/hook_m2",
+            &[("x-marklet-secret", "super_secret_m2")],
+            Some(json!({ "mode": "work" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_409, 409, "suspended webhook must return 409 Conflict: {raw_409}");
+    let v_409: Value = serde_json::from_str(&raw_409).unwrap();
+    assert_eq!(v_409["code"], json!("autorun_suspended"));
+    assert!(
+        v_409["error"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("autorun_suspended:"),
+        "{v_409}"
+    );
+
+    // Suspended file_watch: touch watched file -> skipped + logged in trigger_skip_events, no Run started
+    std::fs::write(inbox_dir.join("incoming.txt"), "hello").unwrap();
+    let mut found_fw_skip = false;
+    for _ in 0..40 {
+        let skips = state
+            .store
+            .list_trigger_skip_events("starter", None, Some("m2_auto_wf"), 50)
+            .await
+            .unwrap();
+        if skips.iter().any(|s| s.origin_kind == "file_watch") {
+            found_fw_skip = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(found_fw_skip, "suspended file_watch must record a trigger_skip_events row");
+
+    // Verify GET /api/v1/workspaces/starter/autorun/skips returns both webhook and file_watch skips
+    let (st_skips, raw_skips) = state
+        .in_process_request(
+            "GET",
+            "/api/v1/workspaces/starter/autorun/skips?workflow=m2_auto_wf&limit=10",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_skips, 200, "{raw_skips}");
+    let skips_v: Value = serde_json::from_str(&raw_skips).unwrap();
+    let skips_arr = skips_v["skips"].as_array().unwrap();
+    assert!(skips_arr
+        .iter()
+        .any(|s| s["origin_kind"] == "webhook" && s["reason"] == "autorun_suspended"));
+    assert!(skips_arr.iter().any(|s| {
+        s["origin_kind"] == "file_watch"
+            && s["reason"] == "autorun_suspended"
+            && s["detail"] == "inbox_m2/incoming.txt"
+    }));
+
+    // Confirm neither webhook nor file_watch created a new Run or incremented streak beyond 3
+    let runs_after_skips = state
+        .store
+        .list_runs_and_sessions_page_with_filter(&marklet_core::store::turso::RunListFilter {
+            workspace_id: Some("starter"),
+            workflow_name: Some("m2_auto_wf"),
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .0
+        .len();
+    assert_eq!(runs_after_skips, runs_before_tick);
+    assert_eq!(
+        state
+            .store
+            .get_workflow_autorun_state("starter", "m2_auto_wf")
+            .await
+            .unwrap()
+            .unwrap()
+            .consecutive_failures,
+        3
+    );
+
+    // 7. API visibility: schedules, workflows list, and workflow detail expose autorun_state
+    let (st_sc, raw_sc) = state
+        .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
+        .await
+        .unwrap();
+    assert_eq!(st_sc, 200, "{raw_sc}");
+    let sc_item = serde_json::from_str::<Value>(&raw_sc).unwrap()["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["workflow_name"] == "m2_auto_wf")
+        .cloned()
+        .expect("m2_auto_wf in schedules");
+    assert_eq!(sc_item["autorun_state"]["suspended"], json!(true));
+    assert_eq!(sc_item["autorun_state"]["consecutive_failures"], json!(3));
+
+    let (st_wfl, raw_wfl) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/workflows", None)
+        .await
+        .unwrap();
+    assert_eq!(st_wfl, 200, "{raw_wfl}");
+    let wf_sum = serde_json::from_str::<Value>(&raw_wfl).unwrap()["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "m2_auto_wf")
+        .cloned()
+        .expect("m2_auto_wf in workflows list");
+    assert_eq!(wf_sum["autorun_state"]["suspended"], json!(true));
+
+    let (st_wfd, raw_wfd) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/workflows/m2_auto_wf", None)
+        .await
+        .unwrap();
+    assert_eq!(st_wfd, 200, "{raw_wfd}");
+    let wfd_v: Value = serde_json::from_str(&raw_wfd).unwrap();
+    assert_eq!(wfd_v["workflow"]["autorun_state"]["suspended"], json!(true));
+
+    // 8. Lifting suspension: debug Completed does NOT lift; /autorun/resume DOES lift + reset schedule_rule_state
+    std::fs::remove_file(&fail_flag).unwrap(); // make workflow succeed now
+
+    let dbg_run = state
+        .start_run(StartRunRequest {
+            workspace_id: "starter".to_string(),
+            workflow_name: "m2_auto_wf".to_string(),
+            input: json!({ "mode": "work" }),
+            session_id: None,
+            source: "debug".to_string(),
+            origin: Some(RunOrigin::new("debug", None)),
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+    let dbg_done = wait_terminal(dbg_run.trace_id).await;
+    assert_eq!(dbg_done.status, RunStatus::Completed, "dbg_done={dbg_done:?}");
+    assert!(
+        state
+            .store
+            .is_autorun_suspended("starter", "m2_auto_wf")
+            .await
+            .unwrap(),
+        "debug run must NOT lift Auto-run Suspension"
+    );
+
+    // Seed stale schedule_rule_state before resume
+    state
+        .store
+        .upsert_schedule_rule_last_fire("starter", "m2_auto_wf", "r0:every:3600s", &stale_fire)
+        .await
+        .unwrap();
+    let (st_res, raw_res) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/workflows/m2_auto_wf/autorun/resume",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_res, 200, "{raw_res}");
+    let res_v: Value = serde_json::from_str(&raw_res).unwrap();
+    assert_eq!(res_v["ok"], json!(true));
+    assert_eq!(res_v["autorun_state"]["suspended"], json!(false));
+    assert_eq!(res_v["autorun_state"]["consecutive_failures"], json!(0));
+    assert!(
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "m2_auto_wf", "r0:every:3600s")
+            .await
+            .unwrap()
+            .is_none(),
+        "resume must clear schedule_rule_state"
+    );
+
+    // 9. Re-suspend via 3 webhook failures, then lift via successful manual Run
+    std::fs::write(&fail_flag, "1").unwrap();
+    for _ in 0..3 {
+        let (st_wh, raw_wh) = state
+            .in_process_request_with_headers(
+                "POST",
+                "/hooks/starter/m2_auto_wf/hook_m2",
+                &[("x-marklet-secret", "super_secret_m2")],
+                Some(json!({ "mode": "work" }).to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_wh, 202, "{raw_wh}");
+        let tid = serde_json::from_str::<Value>(&raw_wh).unwrap()["trace_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(wait_terminal(tid).await.status, RunStatus::Failed);
+    }
+    assert!(state
+        .store
+        .is_autorun_suspended("starter", "m2_auto_wf")
+        .await
+        .unwrap());
+    state
+        .store
+        .upsert_schedule_rule_last_fire("starter", "m2_auto_wf", "r0:every:3600s", &stale_fire)
+        .await
+        .unwrap();
+
+    std::fs::remove_file(&fail_flag).unwrap();
+    let man_run = state
+        .start_run(StartRunRequest {
+            workspace_id: "starter".to_string(),
+            workflow_name: "m2_auto_wf".to_string(),
+            input: json!({ "mode": "work" }),
+            session_id: None,
+            source: "studio".to_string(),
+            origin: Some(RunOrigin::new("manual", None)),
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_terminal(man_run.trace_id).await.status,
+        RunStatus::Completed
+    );
+    let after_manual = state
+        .store
+        .get_workflow_autorun_state("starter", "m2_auto_wf")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!after_manual.suspended);
+    assert_eq!(after_manual.consecutive_failures, 0);
+    assert!(
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "m2_auto_wf", "r0:every:3600s")
+            .await
+            .unwrap()
+            .is_none(),
+        "manual completion lifting suspension must clear schedule_rule_state"
+    );
+
+    // 10. Renaming workflow cleans up old workflow's autorun state; deleting cleans up new name
+    let renamed_md = wf_md.replace("name: m2_auto_wf", "name: m2_auto_wf_renamed");
+    let (st_ren, raw_ren) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/workflows/m2_auto_wf",
+            Some(json!({ "content": renamed_md }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_ren, 200, "{raw_ren}");
+    assert!(
+        state
+            .store
+            .get_workflow_autorun_state("starter", "m2_auto_wf")
+            .await
+            .unwrap()
+            .is_none(),
+        "renaming workflow must clean up old workflow_autorun_state"
+    );
+    assert!(
+        state
+            .store
+            .list_trigger_skip_events("starter", None, Some("m2_auto_wf"), 50)
+            .await
+            .unwrap()
+            .is_empty(),
+        "renaming workflow must clean up old trigger_skip_events"
+    );
+
+    // Seed autorun state on renamed workflow, then delete it and confirm cleanup
+    state
+        .store
+        .resume_workflow_autorun("starter", "m2_auto_wf_renamed")
+        .await
+        .unwrap();
+    let (st_del, raw_del) = state
+        .in_process_request(
+            "DELETE",
+            "/api/v1/workspaces/starter/workflows/m2_auto_wf_renamed",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_del, 200, "{raw_del}");
+    assert!(state
+        .store
+        .get_workflow_autorun_state("starter", "m2_auto_wf_renamed")
+        .await
+        .unwrap()
+        .is_none());
+
     state.shutdown().await;
 }
 

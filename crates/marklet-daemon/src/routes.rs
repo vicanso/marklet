@@ -59,9 +59,10 @@ use runs_and_schedules::{
 };
 use workspaces_and_workflows::{
     create_workflow, create_workspace, delete_workflow_route, delete_workspace, events_sse,
-    get_workflow, health, list_workflows, list_workspace_tests_route, list_workspaces,
-    run_workspace_tests_route, save_run_as_test_route, save_workflow,
-    toggle_workflow_schedule_route, update_workspace, validate_workflow_draft,
+    get_workflow, health, list_autorun_skips_route, list_workflows, list_workspace_tests_route,
+    list_workspaces, resume_workflow_autorun_route, run_workspace_tests_route,
+    save_run_as_test_route, save_workflow, toggle_workflow_schedule_route, update_workspace,
+    validate_workflow_draft,
 };
 
 /// Builds the Axum HTTP/SSE router for the Marklet daemon API.
@@ -91,6 +92,14 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route(
             "/api/v1/workspaces/{id}/workflows/{name}/schedule/toggle",
             post(toggle_workflow_schedule_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/workflows/{name}/autorun/resume",
+            post(resume_workflow_autorun_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/autorun/skips",
+            get(list_autorun_skips_route),
         )
         .route(
             "/api/v1/workspaces/{id}/workflows/{name}/conversations/{key}",

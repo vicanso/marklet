@@ -405,7 +405,19 @@ pub(super) async fn webhook_trigger_route(
             &body_bytes,
         )
         .await
-        .map_err(|(status, msg)| api_err(status, msg))?;
+        .map_err(|(status, msg)| {
+            if status == StatusCode::CONFLICT && msg.starts_with("autorun_suspended:") {
+                (
+                    status,
+                    Json(json!({
+                        "error": msg,
+                        "code": "autorun_suspended"
+                    })),
+                )
+            } else {
+                api_err(status, msg)
+            }
+        })?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "trace_id": trace_id }))))
 }
 
@@ -446,7 +458,7 @@ pub(super) async fn start_run(
                 return None;
             };
             let matches = match &evt {
-                RunEvent::RunStarted { run } | RunEvent::RunFinished { run } => {
+                RunEvent::RunStarted { run } | RunEvent::RunFinished { run, .. } => {
                     run.trace_id == trace_id
                 }
                 RunEvent::StepStarted { trace_id: t, .. }
@@ -456,7 +468,8 @@ pub(super) async fn start_run(
                 | RunEvent::HumanInputResolved { trace_id: t, .. } => t == &trace_id,
                 RunEvent::ApprovalRequested { approval }
                 | RunEvent::ApprovalResolved { approval } => approval.trace_id == trace_id,
-                RunEvent::McpStatusChanged { .. }
+                RunEvent::AutorunStateChanged { .. }
+                | RunEvent::McpStatusChanged { .. }
                 | RunEvent::WorkspaceChanged { .. }
                 | RunEvent::PanelUpdated { .. }
                 | RunEvent::PanelDisposed { .. }

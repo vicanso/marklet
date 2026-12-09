@@ -53,7 +53,7 @@ impl PanelRunEventRule {
     pub fn matches(&self, evt: &RunEvent) -> bool {
         let (event_name, workflow_name, is_empty_patrol) = match evt {
             RunEvent::RunStarted { run } => ("run_started", run.workflow_name.as_str(), false),
-            RunEvent::RunFinished { run } => {
+            RunEvent::RunFinished { run, .. } => {
                 let empty_patrol = run.origin.kind == "schedule"
                     && run.parent_trace_id.is_none()
                     && run.status == RunStatus::Completed

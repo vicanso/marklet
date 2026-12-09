@@ -60,12 +60,14 @@ import {
 import type {
   Actor,
   ApprovalRequestRecord,
+  AutorunStreakTransition,
   HumanInputRequestRecord,
   RunDetail,
   RunEvent,
   RunOrigin,
   RunRecord,
   SessionSummary,
+  WorkflowAutorunState,
 } from "./types";
 import {
   refreshActiveWorkflowDiagnostics,
@@ -902,8 +904,49 @@ async function notifyPendingHumanInput(
   await deliverSystemNotification(plan);
 }
 
-async function notifyFailedRun(run: RunRecord) {
-  const plan = planFailureNotification(run, getNotificationPrefs(), untracked(getWorkflows));
+function closeSuspendNotification(workspaceId: string, workflowName: string) {
+  if (!desktopAvailable || !workspaceId || !workflowName) return;
+  void Notifications.close(`suspend:${workspaceId}:${workflowName}`).catch(() => {});
+}
+
+function applyAutorunStatePatch(
+  workspaceId: string,
+  workflowName: string,
+  state: WorkflowAutorunState,
+) {
+  batch(() => {
+    if (workspaceId === untracked(getActiveWorkspaceId)) {
+      storeSignals.workflows.update((list) =>
+        list.map((w) => (w.name === workflowName ? { ...w, autorun_state: state } : w)),
+      );
+      const detail = untracked(storeSignals.workflowDetail);
+      if (detail && detail.name === workflowName) {
+        storeSignals.workflowDetail.set({ ...detail, autorun_state: state });
+      }
+    }
+    storeSignals.scheduleStatuses.update((list) =>
+      list.map((s) =>
+        s.workspace_id === workspaceId && s.workflow_name === workflowName
+          ? { ...s, autorun_state: state }
+          : s,
+      ),
+    );
+  });
+  if (!state.suspended) {
+    closeSuspendNotification(workspaceId, workflowName);
+  }
+}
+
+async function notifyFailedRun(
+  run: RunRecord,
+  streakTransition?: AutorunStreakTransition | null,
+) {
+  const plan = planFailureNotification(
+    run,
+    getNotificationPrefs(),
+    untracked(getWorkflows),
+    streakTransition,
+  );
   await deliverSystemNotification(plan);
 }
 
@@ -1078,7 +1121,16 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       }
       upsertTraySessionFromFinishedRun(r);
       if (r.status === "failed") {
-        void notifyFailedRun(r);
+        void notifyFailedRun(r, evt.data.autorun_streak);
+      }
+      break;
+    }
+    case "autorun_state_changed": {
+      const { workspace_id, workflow_name, state } = evt.data;
+      applyAutorunStatePatch(workspace_id, workflow_name, state);
+      backgroundDirty.schedules = true;
+      if (workspace_id === untracked(getActiveWorkspaceId)) {
+        backgroundDirty.workflows = true;
       }
       break;
     }
@@ -1278,7 +1330,18 @@ export function handleIncomingEvent(evt: RunEvent) {
           description: r.error ?? L("Check step trace for details", "请查看步骤追踪详情"),
           tone: "danger",
         });
-        void notifyFailedRun(r);
+        void notifyFailedRun(r, evt.data.autorun_streak);
+      }
+      break;
+    }
+    case "autorun_state_changed": {
+      const { workspace_id, workflow_name, state } = evt.data;
+      applyAutorunStatePatch(workspace_id, workflow_name, state);
+      if (daemonReady) {
+        scheduleVisibleEventRefresh({
+          schedules: true,
+          workflowsWs: workspace_id === getActiveWorkspaceId() ? workspace_id : undefined,
+        });
       }
       break;
     }
