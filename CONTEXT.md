@@ -72,6 +72,14 @@ _Avoid_: Session, 会话, Trace, Job, Execution
 What started a Run — manual, debug, schedule, webhook, file watch, API/CLI, workflow call, or eval; debug and eval Runs are kept out of normal run history and statistics.
 _Avoid_: Run Source, Trigger source, Source (reserved for retrieved data)
 
+**Run Journal**:
+The durable record of every non-deterministic call result inside an unfinished Run, addressed by call position and used only for Run Recovery; it is deleted when the Run ends and is never read by Workflows or shown to people.
+_Avoid_: Event log, Replay log, Trace, History, Evidence Log
+
+**Run Recovery**:
+The daemon taking over an interrupted Run whose executor is gone, by replaying its Run Journal to rebuild execution and continue from where it stopped, without repeating journaled calls and failing on divergence.
+_Avoid_: Resume, Restore, Rehydrate
+
 ### Run memory
 
 **Run Context**:
@@ -97,7 +105,7 @@ _Avoid_: Cursor file, Dedup cache, Offset
 ### Human involvement
 
 **Approval Gate**:
-A human review pause before a side-effecting tool call, in which the reviewer approves — optionally after editing the call's arguments — or rejects; rejection ends the run.
+A human review pause before a side-effecting tool call, in which the reviewer approves — optionally after editing the call's arguments — or rejects before the gate's deadline; rejection and expiry both end the run.
 _Avoid_: Confirmation popup, Manual pause, Review step
 
 **Human Input Step**:
@@ -171,6 +179,14 @@ _Avoid_: Time slot, Cron entry, Sub-schedule
 **Trigger**:
 An external event source — an inbound webhook or a local file change — that starts a Workflow run with the event mapped onto the Workflow's input contract. A Schedule is not a Trigger.
 _Avoid_: Hook, Listener, Event subscription
+
+**Auto-run**:
+A Workflow's Schedule and Triggers taken together — everything that starts its Runs without a person asking.
+_Avoid_: Automation, Scheduled job, Cron
+
+**Auto-run Suspension**:
+A machine-local hold on a Workflow's Auto-run, placed automatically after repeated failed automatic Runs and lifted only by a person; distinct from an author disabling the Schedule in the Workflow file.
+_Avoid_: Disable, Pause, Circuit breaker, Kill switch
 
 **Managed Service**:
 A long-running local background process (such as an MCP server) supervised by the daemon with a restart policy.

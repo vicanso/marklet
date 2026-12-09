@@ -1,7 +1,7 @@
 # ADR-0014: Network-Gated Scheduled Workflows & Global Network Profiles
 
 ## Status
-Accepted (2026-12-06)
+Accepted (2026-12-06). Decision 4 amended by [ADR-0017](./0017-wall-clock-schedule-catch-up.md) (persisted wall-clock catch-up; opt-in cron catch-up).
 
 ## Context
 Scheduled **Workflows** often automate internal work (daily syncs, intranet checks, internal notifications) that should only execute when the user's machine is connected to a specific network such as the company LAN or corporate VPN. Storing internal CIDRs, private hostnames, or Wi-Fi SSIDs inside workspace repositories (`workflows/*.md` or `config/workspace.yaml`) risks leaking internal infrastructure details into Git and breaks portability across machines. Furthermore, macOS redacts Wi-Fi SSIDs without Location Services entitlements and misses wired docks or VPN-over-Ethernet topologies.

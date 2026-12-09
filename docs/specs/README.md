@@ -28,6 +28,7 @@ flowchart LR
     P7 --> P9
     P8 --> P9
     P9 --> P10["Phase 10: UX Overhaul"]
+    P10 --> P11["Phase 11: Unattended Operations"]
 ```
 
 > **Cross-phase note**: Phase 4 (`workflows/<name>.test.yaml`) depends only on Phase 0 for core execution, except mocking **Human Input Steps** (`type: input`), which requires Phase 3. Implementers running Phase 4 before Phase 3 must implement tool/llm/workflow mocks immediately and add `input`-step mock support once `StepType::Input` lands in Phase 3.
@@ -49,14 +50,16 @@ flowchart LR
 | **Phase 8** | [phase-8-conversation.md](./phase-8-conversation.md) | [ADR-0010](../adr/0010-conversation-scope-ownership.md) | Workflow `conversation:` policy, scope ownership by key-declaring layer (webhook/`workflow` step/API/Chat), `RunStatus::Queued` FIFO queue, `conversation_turns`, `{{conversation}}`, seeded test `conversation:`, Test Runner `"Chat"` mode |
 | **Phase 9** | [phase-9-evals-and-feedback.md](./phase-9-evals-and-feedback.md) | [ADR-0011](../adr/0011-eval-suites-separate-from-tests.md) | `workflows/<name>.eval.yaml`, live read + intercepted side effects, LLM judge, 20-run regression diff, `marklet eval`, **Feedback** (`builtin.feedback` + Run UI), 30-day **Knowledge Gaps** with human-approved KB writeback |
 | **Phase 10** | [phase-10-ux-overhaul.md](./phase-10-ux-overhaul.md) | [ADR-0012](../adr/0012-run-as-unit-and-run-origin.md), [DESIGN.md](../../DESIGN.md) | 4-item nav (`schedules` retired into Workflows Auto-run & Tools Background Services), slim Sidebar, **Run** + **Run Origin** (`debug`, `workflow_call`, retiring Session), workflow/step `title` + canonical step names, left-flow (Start/Output + flow rail + `"+"` picker) & right Configure \| Debug editor, Flow \| Tests \| Evals top tabs, goal-based New Workflow chooser, author-centric Overview, result-first Run detail |
+| **Phase 11** | [phase-11-unattended-operations.md](./phase-11-unattended-operations.md) | [ADR-0014](../adr/0014-network-gated-schedules.md), [ADR-0015](../adr/0015-run-recovery-via-journal-replay.md), [ADR-0016](../adr/0016-auto-run-suspension.md), [ADR-0017](../adr/0017-wall-clock-schedule-catch-up.md), [DESIGN.md §8](../../DESIGN.md#8-planned-unattended-operations-ux) | Persisted wall-clock **Schedule** catch-up (`every` + opt-in cron `catch_up: true`), **Auto-run Suspension** (threshold 3, webhook `409`, streak-aware notifications), **Run Recovery** via **Run Journal** replay + 24h/7d waits + per-tool `approval_timeout` + executor lease, Overview triage queue (`Needs me` `Accordion`, `Problem workflows`, `Since last visit`), Tray/Sidebar/Run detail/Workflows UX |
 
 ---
 
 ## Global Conventions
 
-1. **Duration Strings**: All YAML duration strings across Marklet (`workflow.timeout`, `step.timeout`, `retry.backoff`, `triggers[].debounce`) share one parser supporting `<N>ms`, `<N>s`, `<N>m`, and `<N>h` (`parse_workflow_timeout` in `crates/marklet-core/src/config/workflow.rs` is extended to accept `ms` via a shared duration parser).
+1. **Duration Strings**: All YAML duration strings across Marklet (`workflow.timeout`, `step.timeout`, `retry.backoff`, `triggers[].debounce`, `tool.approval_timeout`) share one parser supporting `<N>ms`, `<N>s`, `<N>m`, `<N>h`, and (where allowed) `<N>d` (`parse_duration_ms` / `parse_duration_ms_inner` in `crates/marklet-core/src/config/workflow/types.rs`).
    - Workflow-level `timeout` minimum remains `10s` (maximum `24h` / `86400s`).
-   - Step-level `timeout` minimum is `100ms` (maximum `24h`).
+   - Step-level `timeout` minimum is `100ms` (maximum `24h` for `tool`/`llm`/`workflow`; maximum `7d` with `<N>d` support for `type: input` from Phase 11).
+   - Tool-level `approval_timeout` (Phase 11) minimum is `1s` (maximum `7d`, default `24h`).
    - `retry.backoff` minimum is `0ms` (`0s` allowed for immediate retry in tests; default `1s`).
    - `triggers[].debounce` minimum is `100ms` (default `1s`).
 2. **Diagnostic & Runtime Error Codes**:
@@ -77,7 +80,7 @@ flowchart LR
 
 ---
 
-## Master Decision Table (35 Decisions)
+## Master Decision Table (39 Decisions)
 
 | # | Area | Decision Summary | Linked ADR / Doc | Phase |
 | --- | --- | --- | --- | --- |
@@ -97,7 +100,7 @@ flowchart LR
 | 14 | Evidence Selectors | Keep one **Evidence Log** and add per-step reads `{{context.<step_id>}}` and `{{context.<step_id>.last}}` | [CONTEXT.md](../../CONTEXT.md) | Phase 2 |
 | 15 | Event Triggers | Add workflow `triggers:` (`webhook` and `file_watch`) alongside **Schedule**, feeding one validated run entry point | [ADR-0007](../adr/0007-merge-scheduled-jobs-into-workflows.md) | Phase 3 |
 | 16 | Editable Approval Args | Reviewers can edit tool arguments during an **Approval Gate**, re-validating against `parameters` and recording original vs. edited args in traces | [CONTEXT.md](../../CONTEXT.md) | Phase 3 |
-| 17 | Human Input Step | Add `type: input` Action Step with `form_schema`; pending runs remain in-memory with explicit UI restart warning | [ADR-0004](../adr/0004-unified-step-modifiers.md) | Phase 3 |
+| 17 | Human Input Step | Add `type: input` Action Step with `form_schema`; pending runs remain in-memory with explicit UI restart warning (to be superseded by [ADR-0015](../adr/0015-run-recovery-via-journal-replay.md)) | [ADR-0004](../adr/0004-unified-step-modifiers.md) | Phase 3 |
 | 18 | Scheduled Job Merge | Remove **Scheduled Jobs**; represent scheduled scripts as single-`tool` Workflows with **Schedules** (`jobs:` auto-migrates); keep **Managed Services** | [ADR-0007](../adr/0007-merge-scheduled-jobs-into-workflows.md) | Phase 3 |
 | 19 | Sealed Test Cases | Declare `workflows/<name>.test.yaml` or generate from traces via `"Save as test case"`; side-effect tools never run real, read-only/LLM need opt-in | [ADR-0008](../adr/0008-sealed-by-default-workflow-tests.md) | Phase 4 |
 | 20 | Regression & Triggers | Generated cases assert structure (`path`, `branches`, `approvals`, `output_schema`); `marklet test` runs suite; workflow save runs caller tests; `marklet check` stays static | [ADR-0008](../adr/0008-sealed-by-default-workflow-tests.md) | Phase 4 |
@@ -116,6 +119,10 @@ flowchart LR
 | 33 | Eval Suites | Separate live read-only **Eval Suites** (`workflows/<name>.eval.yaml`) from sealed **Test Cases**, intercepting side-effect calls without executing them | [ADR-0011](../adr/0011-eval-suites-separate-from-tests.md) | Phase 9 |
 | 34 | Feedback & Knowledge Gaps | Capture **Feedback** (`up`/`down` + `builtin.feedback`) and aggregate 30-day **Knowledge Gaps** deterministically with human-approved KB writeback and Eval capture | [CONTEXT.md](../../CONTEXT.md) | Phase 9 |
 | 35 | Tools & Connections UI | Rename `"Tools & MCP"` to `"Tools & Connections"` (4 tabs, no extra sidebar item) and surface Chat mode, SQL browser, Citation chips, Evals tab, and Overview Gaps | [DESIGN.md](../../DESIGN.md) | Phase 5–9 |
+| 36 | Wall-Clock Schedule Catch-Up | Persist per-**Schedule Rule** wall-clock `last_fire_at` in `state.db`; overdue `every` catches up once, cron skips by default with opt-in `schedule.catch_up: true`, bounded by rule windows and `schedule.network` | [ADR-0017](../adr/0017-wall-clock-schedule-catch-up.md), [ADR-0014](../adr/0014-network-gated-schedules.md) | Phase 11 |
+| 37 | Auto-Run Suspension | Machine-local **Auto-run Suspension** after 3 consecutive failed automatic **Runs** (`schedule` skip, `webhook` `409`, `file_watch` skip + recorded event); lifted only by resume or successful manual **Run**; streak-aware notifications (1st notify, 2nd silent, 3rd Suspended) | [ADR-0016](../adr/0016-auto-run-suspension.md) | Phase 11 |
+| 38 | Run Recovery & Executor Lease | 24h default / 7d max waits + per-tool `approval_timeout`; active-execution-time timeouts; ephemeral **Run Journal** keyed by deterministic call position (deleted when root **Run** ends); 10s/30s executor lease replacing `recover_orphaned_runs`; `replay_diverged` & `interrupted_side_effect_unknown`; permanent recovery events on **Run** | [ADR-0015](../adr/0015-run-recovery-via-journal-replay.md) | Phase 11 |
+| 39 | Unattended Operations Triage UX | Reorder Overview as triage queue (`Needs me` `Accordion`, state-derived `Problem workflows`, `Since last visit` + `last_overview_visit_at`, `Quality`, collapsed `Healthy auto-runs`, `Usage & cost`); Tray & Sidebar problem hierarchy; Run detail deadlines, recovery marker, and side-effect re-run `AlertDialog` | [DESIGN.md §8](../../DESIGN.md#8-planned-unattended-operations-ux) | Phase 11 |
 
 ---
 
@@ -131,7 +138,7 @@ flowchart LR
 ## Explicitly Deferred
 
 - **Scenario Packs**: Cross-workspace packaging of workflows, tools, and scripts (deferred to a dedicated future ADR covering versioning, namespacing, secrets, and approval ownership).
-- **Resumable runs across daemon restart**: Durable checkpointing of mid-flight pending **Approval Gates** and **Human Input Steps** across process restarts is out of scope; UI displays an explicit restart warning.
+- **Resumable runs across daemon restart**: No longer deferred — decided in [ADR-0015](../adr/0015-run-recovery-via-journal-replay.md) (**Run Recovery** via **Run Journal** replay; accepted, not yet implemented). Until it lands, pending **Approval Gates** and **Human Input Steps** are still lost on restart and the UI shows the restart warning.
 - **Automatic LLM context compaction**: Explicitly out of scope per the original design doc; authors persist durable facts via `set_state`.
 - **Full DAG scheduling (`needs:`)**: Rejected in favor of linear Markdown steps + jumps + **Parallel Groups** ([ADR-0006](../adr/0006-parallel-groups-not-dag.md)).
 - **Built-in IM Trigger adapters / IM Connection kind**: Enterprise chat platforms (WeCom, Lark, Slack) stay outside the core engine via `webhook` **Triggers** and polling fan-out **Workflows** ([ADR-0010](../adr/0010-conversation-scope-ownership.md)).

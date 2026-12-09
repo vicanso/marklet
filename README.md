@@ -183,5 +183,5 @@ Repository layout:
 | [CONTEXT.md](./CONTEXT.md) | Canonical domain glossary and rejected terminology |
 | [DESIGN.md](./DESIGN.md) | Visual system, progressive disclosure rules, motion inventory, and bilingual UI vocabulary |
 | [docs/specs/README.md](./docs/specs/README.md) | Implementation specs (Phases 0–10) and master architectural decision index |
-| [docs/adr/](./docs/adr) | Architecture Decision Records (`0001`–`0013`) |
+| [docs/adr/](./docs/adr) | Architecture Decision Records (`0001`–`0017`) |
 | [markdown_workflow_agent_design.md](./markdown_workflow_agent_design.md) | Initial engine design proposal (Chinese) |

@@ -183,5 +183,5 @@ make bundle
 | [CONTEXT.md](./CONTEXT.md) | 领域术语规范与禁用词汇表 |
 | [DESIGN.md](./DESIGN.md) | 视觉规范、渐进式披露原则、动效清单与双语界面词表 |
 | [docs/specs/README.md](./docs/specs/README.md) | Phase 0–10 实现规格索引与核心架构决策汇总 |
-| [docs/adr/](./docs/adr) | 架构决策记录（`0001`–`0013`） |
+| [docs/adr/](./docs/adr) | 架构决策记录（`0001`–`0017`） |
 | [markdown_workflow_agent_design.md](./markdown_workflow_agent_design.md) | 初始架构设计与技术方案 |
