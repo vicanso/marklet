@@ -972,6 +972,7 @@ fn phase10_p2_cli_runs_and_deprecated_sessions_alias() {
             origin: RunOrigin {
                 kind: origin_kind.to_string(),
                 trigger_id: None,
+                catch_up: false,
             },
             actor: Actor::local(),
             parent_trace_id: parent.map(str::to_string),

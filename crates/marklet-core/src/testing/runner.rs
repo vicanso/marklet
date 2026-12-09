@@ -268,6 +268,7 @@ async fn evaluate_and_run_case(
         Some(RunOrigin {
             kind: "test".to_string(),
             trigger_id: Some(case_name.clone()),
+            catch_up: false,
         }),
         sandbox.clone(),
     )

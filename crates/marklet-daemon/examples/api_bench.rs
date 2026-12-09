@@ -57,6 +57,7 @@ async fn main() {
                 RunOrigin {
                     kind: "schedule".into(),
                     trigger_id: Some("sched_bench".into()),
+                    catch_up: false,
                 }
             } else {
                 RunOrigin::from_source("studio")

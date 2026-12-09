@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, StatusCode};
-use chrono::{Local, Utc};
+use chrono::{DateTime, Local, Utc};
 use marklet_core::config::actors::{Actor, ActorKind};
 use marklet_core::config::schedule::{
-    cron_matches, effective_rule_input, evaluate_schedule_at, NormalizedSchedule, ScheduleKind,
+    cron_matches, effective_rule_input, evaluate_schedule_at, schedule_rule_key,
+    NormalizedSchedule, ScheduleKind,
 };
 use marklet_core::config::template::{render_string, render_tool_args, RunContext};
 use marklet_core::config::workflow::{
@@ -44,8 +45,6 @@ impl DaemonState {
             let mut ticker = tokio::time::interval(Duration::from_secs(5));
             // Skip immediate first tick so startup settles cleanly before interval triggers.
             ticker.tick().await;
-            let mut last_interval_fire: HashMap<(String, String), Instant> = HashMap::new();
-            let mut last_cron_minute: HashMap<(String, String), i64> = HashMap::new();
             let mut last_storage_cleanup = Instant::now();
 
             loop {
@@ -55,9 +54,7 @@ impl DaemonState {
                         let Some(state) = state_weak.upgrade() else {
                             break;
                         };
-                        state
-                            .run_scheduler_tick(&mut last_interval_fire, &mut last_cron_minute)
-                            .await;
+                        state.run_scheduler_tick().await;
                         if last_storage_cleanup.elapsed() >= Duration::from_secs(600) {
                             last_storage_cleanup = Instant::now();
                             let _ = state.run_storage_cleanup(false).await;
@@ -162,18 +159,18 @@ impl DaemonState {
         built
     }
 
-    /// Runs one scheduler tick across all workspaces, returning immediately after spawning due runs.
-    pub async fn run_scheduler_tick(
-        self: &Arc<Self>,
-        last_interval_fire: &mut HashMap<(String, String), Instant>,
-        last_cron_minute: &mut HashMap<(String, String), i64>,
-    ) {
+    /// Runs one scheduler tick at current local wall-clock time across all workspaces.
+    pub async fn run_scheduler_tick(self: &Arc<Self>) {
+        self.run_scheduler_tick_at(Local::now()).await;
+    }
+
+    /// Runs one scheduler tick evaluated at `now_local`, returning immediately after spawning due runs.
+    pub async fn run_scheduler_tick_at(self: &Arc<Self>, now_local: DateTime<Local>) {
         let Ok(workspaces) = self.store.list_workspaces().await else {
             return;
         };
-        let now_local = Local::now();
-        let minute_key = now_local.timestamp().div_euclid(60);
-        let now_inst = Instant::now();
+        let now_utc = now_local.with_timezone(&Utc);
+        let now_utc_str = now_utc.to_rfc3339();
 
         let mut networks_ctx: Option<(
             marklet_core::config::networks::NetworksYamlFile,
@@ -214,18 +211,31 @@ impl DaemonState {
                     continue;
                 }
 
-                let key = (ws.id.clone(), format!("wf:{}", parsed.name));
-                let Some(active_rule_idx) = peek_multi_rule_schedule_due(
-                    sched,
-                    &key,
-                    now_inst,
-                    &now_local,
-                    last_interval_fire,
-                    last_cron_minute,
-                    minute_key,
-                ) else {
+                let eval = evaluate_schedule_at(sched, &now_local);
+                let Some(active_rule_idx) = eval.rule_index else {
                     continue;
                 };
+                let Some(active_rule) = sched.rules.get(active_rule_idx) else {
+                    continue;
+                };
+                let rule_key = schedule_rule_key(active_rule_idx, active_rule);
+                let last_fire_utc = self
+                    .store
+                    .get_schedule_rule_last_fire(&ws.id, &parsed.name, &rule_key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+
+                let decision = evaluate_schedule_rule_due(sched, last_fire_utc, &now_local);
+                if matches!(
+                    decision,
+                    ScheduleRuleTickDecision::NoActiveRule
+                        | ScheduleRuleTickDecision::NotDue { .. }
+                ) {
+                    continue;
+                }
 
                 if networks_ctx.is_none() {
                     let networks_file = self.load_networks_yaml_best_effort();
@@ -284,32 +294,77 @@ impl DaemonState {
                     continue;
                 }
 
+                let (is_catch_up, advance_on_network_skip) = match decision {
+                    ScheduleRuleTickDecision::NoActiveRule
+                    | ScheduleRuleTickDecision::NotDue { .. } => continue,
+                    ScheduleRuleTickDecision::SeedOnly { rule_key, .. }
+                    | ScheduleRuleTickDecision::ResetClock { rule_key, .. } => {
+                        let _ = self
+                            .store
+                            .upsert_schedule_rule_last_fire(
+                                &ws.id,
+                                &parsed.name,
+                                &rule_key,
+                                &now_utc_str,
+                            )
+                            .await;
+                        continue;
+                    }
+                    ScheduleRuleTickDecision::Due {
+                        is_catch_up,
+                        advance_on_network_skip,
+                        ..
+                    } => (is_catch_up, advance_on_network_skip),
+                };
+
                 if !sched.network.is_empty() {
                     let (net_status, _, _) = self
                         .evaluate_schedule_network_gate(networks_file, &sched.network, interfaces)
                         .await;
                     if net_status != Some(ScheduleNetworkStatus::Matched) {
-                        // Cron skips missed wall-clock minutes without catch-up;
-                        // interval schedules leave `last_interval_fire` untouched so
-                        // overdue tasks fire immediately on rejoining the network.
-                        if let Some(rule) = sched.rules.get(active_rule_idx)
-                            && matches!(rule.kind, ScheduleKind::Cron(_))
-                        {
-                            last_cron_minute.insert(key.clone(), minute_key);
+                        // Default cron skips missed wall-clock minutes without catch-up;
+                        // interval rules and `catch_up: true` cron rules leave `schedule_rule_state`
+                        // untouched so a single catch-up fires upon rejoining the matching network.
+                        if advance_on_network_skip {
+                            let _ = self
+                                .store
+                                .upsert_schedule_rule_last_fire(
+                                    &ws.id,
+                                    &parsed.name,
+                                    &rule_key,
+                                    &now_utc_str,
+                                )
+                                .await;
+                        } else if last_fire_utc.is_none() {
+                            // First-run exact-minute match on a `catch_up: true` cron rule while
+                            // off-network: anchor 1 minute before `now` so rejoining the network
+                            // later inside the window catches up this missed slot once.
+                            let prior_min = (now_utc - chrono::Duration::seconds(60)).to_rfc3339();
+                            let _ = self
+                                .store
+                                .upsert_schedule_rule_last_fire(
+                                    &ws.id,
+                                    &parsed.name,
+                                    &rule_key,
+                                    &prior_min,
+                                )
+                                .await;
                         }
                         continue;
                     }
                 }
 
-                commit_multi_rule_schedule_due(
-                    sched,
-                    active_rule_idx,
-                    &key,
-                    now_inst,
-                    minute_key,
-                    last_interval_fire,
-                    last_cron_minute,
-                );
+                let _ = self
+                    .store
+                    .upsert_schedule_rule_last_fire(
+                        &ws.id,
+                        &parsed.name,
+                        &rule_key,
+                        &now_utc_str,
+                    )
+                    .await;
+
+                let key = (ws.id.clone(), format!("wf:{}", parsed.name));
 
                 // Prevent overlapping scheduled runs when already active or waiting approval.
                 if self.has_inflight_run(&ws.id, &parsed.name).await {
@@ -331,7 +386,7 @@ impl DaemonState {
                     {
                         {
                             let mut guard = self.scheduler_last_fire.write().await;
-                            guard.insert(key.clone(), Utc::now().to_rfc3339());
+                            guard.insert(key.clone(), now_utc_str.clone());
                         }
                         {
                             let mut skip_guard = self.scheduler_last_skip.write().await;
@@ -347,7 +402,7 @@ impl DaemonState {
                 }
                 {
                     let mut guard = self.scheduler_last_fire.write().await;
-                    guard.insert(key.clone(), Utc::now().to_rfc3339());
+                    guard.insert(key.clone(), now_utc_str.clone());
                 }
 
                 let state_c = Arc::clone(self);
@@ -357,7 +412,11 @@ impl DaemonState {
                     input: effective_rule_input(sched, active_rule_idx),
                     session_id: None,
                     source: "schedule".to_string(),
-                    origin: None,
+                    origin: Some(RunOrigin {
+                        kind: "schedule".to_string(),
+                        trigger_id: None,
+                        catch_up: is_catch_up,
+                    }),
                     actor: None,
                     conversation: None,
                 };
@@ -401,6 +460,7 @@ impl DaemonState {
             origin: RunOrigin {
                 kind: source.to_string(),
                 trigger_id: Some(trigger_id.to_string()),
+                catch_up: false,
             },
             actor: failed_actor,
             parent_trace_id: None,
@@ -725,6 +785,7 @@ impl DaemonState {
                 origin: Some(RunOrigin {
                     kind: "webhook".to_string(),
                     trigger_id: Some(trigger_id.to_string()),
+                    catch_up: false,
                 }),
                 actor: mapped_actor,
                 conversation: mapped_conversation_key
@@ -1061,6 +1122,7 @@ impl DaemonState {
                 origin: Some(RunOrigin {
                     kind: "file_watch".to_string(),
                     trigger_id: Some(evt.trigger_id),
+                    catch_up: false,
                 }),
                 actor: None,
                 conversation: None,
@@ -1069,96 +1131,140 @@ impl DaemonState {
     }
 }
 
-/// Checks whether `sched`'s active rule is currently due without advancing clocks when due
-/// (on first interval observation, seeds `last_interval_fire` with `now_inst` and returns `None`).
-pub fn peek_multi_rule_schedule_due(
+/// Maximum lookback window (14 days in minutes) when scanning missed cron slots for `catch_up: true`.
+const CRON_CATCH_UP_MAX_LOOKBACK_MINS: i64 = 14 * 24 * 60;
+
+/// Outcome of evaluating a Schedule's active Schedule Rule against persisted wall-clock `last_fire_at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleRuleTickDecision {
+    NoActiveRule,
+    SeedOnly {
+        rule_index: usize,
+        rule_key: String,
+    },
+    ResetClock {
+        rule_index: usize,
+        rule_key: String,
+    },
+    NotDue {
+        rule_index: usize,
+        rule_key: String,
+    },
+    Due {
+        rule_index: usize,
+        rule_key: String,
+        is_catch_up: bool,
+        advance_on_network_skip: bool,
+    },
+}
+
+/// Evaluates `sched` at wall-clock `now_local` against the active Schedule Rule's optional persisted
+/// `last_fire_utc`, applying ADR-0017 wall-clock catch-up rules and rule-window boundaries.
+pub fn evaluate_schedule_rule_due(
     sched: &NormalizedSchedule,
-    key: &(String, String),
-    now_inst: Instant,
-    now_local: &chrono::DateTime<Local>,
-    last_interval_fire: &mut HashMap<(String, String), Instant>,
-    last_cron_minute: &HashMap<(String, String), i64>,
-    minute_key: i64,
-) -> Option<usize> {
+    last_fire_utc: Option<DateTime<Utc>>,
+    now_local: &DateTime<Local>,
+) -> ScheduleRuleTickDecision {
     let eval = evaluate_schedule_at(sched, now_local);
-    let rule_idx = eval.rule_index?;
-    let rule = sched.rules.get(rule_idx)?;
-    match &rule.kind {
-        ScheduleKind::IntervalSecs(secs) => match last_interval_fire.get(key) {
-            None => {
-                last_interval_fire.insert(key.clone(), now_inst);
-                None
-            }
-            Some(prev) => {
-                if now_inst.duration_since(*prev) >= Duration::from_secs(*secs) {
-                    Some(rule_idx)
+    let Some(rule_index) = eval.rule_index else {
+        return ScheduleRuleTickDecision::NoActiveRule;
+    };
+    let Some(rule) = sched.rules.get(rule_index) else {
+        return ScheduleRuleTickDecision::NoActiveRule;
+    };
+    let rule_key = schedule_rule_key(rule_index, rule);
+    let now_utc = now_local.with_timezone(&Utc);
+
+    let Some(last_fire) = last_fire_utc else {
+        return match &rule.kind {
+            ScheduleKind::IntervalSecs(_) => ScheduleRuleTickDecision::SeedOnly {
+                rule_index,
+                rule_key,
+            },
+            ScheduleKind::Cron(expr) => {
+                if cron_matches(expr, now_local) {
+                    ScheduleRuleTickDecision::Due {
+                        rule_index,
+                        rule_key,
+                        is_catch_up: false,
+                        advance_on_network_skip: !sched.catch_up,
+                    }
                 } else {
-                    None
+                    ScheduleRuleTickDecision::SeedOnly {
+                        rule_index,
+                        rule_key,
+                    }
                 }
             }
-        },
-        ScheduleKind::Cron(expr) => {
-            if cron_matches(expr, now_local) && last_cron_minute.get(key) != Some(&minute_key) {
-                Some(rule_idx)
+        };
+    };
+
+    if now_utc < last_fire {
+        return ScheduleRuleTickDecision::ResetClock {
+            rule_index,
+            rule_key,
+        };
+    }
+
+    match &rule.kind {
+        ScheduleKind::IntervalSecs(secs) => {
+            let elapsed_secs = (now_utc - last_fire).num_seconds();
+            let interval_secs = *secs as i64;
+            if elapsed_secs >= interval_secs {
+                let catch_up_threshold = interval_secs.saturating_add(interval_secs.min(15));
+                ScheduleRuleTickDecision::Due {
+                    rule_index,
+                    rule_key,
+                    is_catch_up: elapsed_secs >= catch_up_threshold,
+                    advance_on_network_skip: false,
+                }
             } else {
-                None
+                ScheduleRuleTickDecision::NotDue {
+                    rule_index,
+                    rule_key,
+                }
+            }
+        }
+        ScheduleKind::Cron(expr) => {
+            let last_local = last_fire.with_timezone(&Local);
+            let now_min = now_local.timestamp().div_euclid(60);
+            let last_min = last_local.timestamp().div_euclid(60);
+            if now_min <= last_min {
+                return ScheduleRuleTickDecision::NotDue {
+                    rule_index,
+                    rule_key,
+                };
+            }
+            if cron_matches(expr, now_local) {
+                return ScheduleRuleTickDecision::Due {
+                    rule_index,
+                    rule_key,
+                    is_catch_up: false,
+                    advance_on_network_skip: !sched.catch_up,
+                };
+            }
+            if sched.catch_up {
+                let scan_start = (last_min + 1).max(now_min - CRON_CATCH_UP_MAX_LOOKBACK_MINS);
+                for m in (scan_start..now_min).rev() {
+                    if let Some(utc_dt) = DateTime::from_timestamp(m * 60, 0) {
+                        let dt_m = utc_dt.with_timezone(&Local);
+                        if cron_matches(expr, &dt_m)
+                            && evaluate_schedule_at(sched, &dt_m).rule_index == Some(rule_index)
+                        {
+                            return ScheduleRuleTickDecision::Due {
+                                rule_index,
+                                rule_key,
+                                is_catch_up: true,
+                                advance_on_network_skip: false,
+                            };
+                        }
+                    }
+                }
+            }
+            ScheduleRuleTickDecision::NotDue {
+                rule_index,
+                rule_key,
             }
         }
     }
-}
-
-/// Records that `active_rule_idx` fired at `now_inst` / `minute_key`.
-pub fn commit_multi_rule_schedule_due(
-    sched: &NormalizedSchedule,
-    active_rule_idx: usize,
-    key: &(String, String),
-    now_inst: Instant,
-    minute_key: i64,
-    last_interval_fire: &mut HashMap<(String, String), Instant>,
-    last_cron_minute: &mut HashMap<(String, String), i64>,
-) {
-    let Some(rule) = sched.rules.get(active_rule_idx) else {
-        return;
-    };
-    match &rule.kind {
-        ScheduleKind::IntervalSecs(_) => {
-            last_interval_fire.insert(key.clone(), now_inst);
-        }
-        ScheduleKind::Cron(_) => {
-            last_cron_minute.insert(key.clone(), minute_key);
-            last_interval_fire.insert(key.clone(), now_inst);
-        }
-    }
-}
-
-/// Evaluates an ordered multi-rule `NormalizedSchedule` against the shared `last_interval_fire`
-/// and `last_cron_minute` clocks, returning `Some(rule_idx)` when the active rule is due to fire.
-pub fn check_multi_rule_schedule_due(
-    sched: &NormalizedSchedule,
-    key: &(String, String),
-    now_inst: Instant,
-    now_local: &chrono::DateTime<Local>,
-    minute_key: i64,
-    last_interval_fire: &mut HashMap<(String, String), Instant>,
-    last_cron_minute: &mut HashMap<(String, String), i64>,
-) -> Option<usize> {
-    let rule_idx = peek_multi_rule_schedule_due(
-        sched,
-        key,
-        now_inst,
-        now_local,
-        last_interval_fire,
-        last_cron_minute,
-        minute_key,
-    )?;
-    commit_multi_rule_schedule_due(
-        sched,
-        rule_idx,
-        key,
-        now_inst,
-        minute_key,
-        last_interval_fire,
-        last_cron_minute,
-    );
-    Some(rule_idx)
 }

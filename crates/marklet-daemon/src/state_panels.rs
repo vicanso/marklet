@@ -126,6 +126,7 @@ impl PanelHostCallbacks for DaemonPanelHost {
                     origin: Some(RunOrigin {
                         kind: "manual".to_string(),
                         trigger_id: Some(format!("panel:{panel_name}")),
+                        catch_up: false,
                     }),
                     actor: None,
                     conversation,

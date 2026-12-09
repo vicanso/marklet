@@ -66,6 +66,7 @@ pub async fn execute_workflow_run_with_ticket(
         Some(o) if eb_opt.is_some() => RunOrigin {
             kind: "eval".to_string(),
             trigger_id: o.trigger_id,
+            catch_up: false,
         },
         Some(o) => o,
         None if eb_opt.is_some() => {
@@ -76,6 +77,7 @@ pub async fn execute_workflow_run_with_ticket(
                 RunOrigin {
                     kind: "eval".to_string(),
                     trigger_id: None,
+                    catch_up: false,
                 }
             }
         }

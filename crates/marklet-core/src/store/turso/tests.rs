@@ -247,6 +247,7 @@ async fn tiered_retention_pruning_and_vacuum_preserve_valuable_runs() {
             origin: RunOrigin {
                 kind: origin_kind.to_string(),
                 trigger_id: Some(wf.to_string()),
+                catch_up: false,
             },
             actor: Actor::local(),
             parent_trace_id: parent.map(str::to_string),
@@ -1426,4 +1427,125 @@ async fn bench_real_state_db_copy() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn schedule_rule_state_crud_and_run_is_catch_up_column() {
+    let store = TursoStore::open_in_memory().await.unwrap();
+
+    // 1. RunOrigin JSON omits `catch_up` when false and includes `"catch_up": true` when true
+    let normal_origin = RunOrigin::new("schedule", None);
+    let normal_json = serde_json::to_value(&normal_origin).unwrap();
+    assert!(normal_json.get("catch_up").is_none());
+
+    let catch_up_origin = RunOrigin {
+        kind: "schedule".to_string(),
+        trigger_id: None,
+        catch_up: true,
+    };
+    let catch_up_json = serde_json::to_value(&catch_up_origin).unwrap();
+    assert_eq!(catch_up_json["catch_up"], serde_json::json!(true));
+
+    // 2. `runs.is_catch_up` column persists 0 vs 1 accurately
+    let mk_run = |trace_id: &str, origin: RunOrigin| RunRecord {
+        trace_id: trace_id.to_string(),
+        session_id: format!("sess_{trace_id}"),
+        workspace_id: "ws1".to_string(),
+        workspace_name: "WS 1".to_string(),
+        workflow_name: "wf_sched".to_string(),
+        source: "schedule".to_string(),
+        origin,
+        actor: crate::config::actors::Actor::local(),
+        parent_trace_id: None,
+        conversation_key: None,
+        conversation_owner: None,
+        status: RunStatus::Completed,
+        input_json: serde_json::json!({}),
+        final_output: Some("ok".to_string()),
+        error: None,
+        total_tokens: TokenUsage::default(),
+        latency_ms: 10,
+        started_at: "2026-12-10T09:00:00Z".to_string(),
+        finished_at: Some("2026-12-10T09:00:01Z".to_string()),
+    };
+    store
+        .insert_run(&mk_run("trc_normal", normal_origin))
+        .await
+        .unwrap();
+    store
+        .insert_run(&mk_run("trc_catchup", catch_up_origin))
+        .await
+        .unwrap();
+
+    {
+        let conn = store.read_conn().await;
+        let mut rows = conn
+            .query(
+                "SELECT trace_id, is_catch_up FROM runs ORDER BY trace_id ASC",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            let tid = super::rows::row_str(&row, 0).unwrap();
+            let flag = super::rows::row_i64(&row, 1).unwrap();
+            seen.push((tid, flag));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("trc_catchup".to_string(), 1),
+                ("trc_normal".to_string(), 0),
+            ]
+        );
+    }
+
+    // 3. `schedule_rule_state` CRUD & stale rule pruning
+    store
+        .upsert_schedule_rule_last_fire("ws1", "wf_sched", "r0:every:3600s", "2026-12-10T08:00:00Z")
+        .await
+        .unwrap();
+    store
+        .upsert_schedule_rule_last_fire("ws1", "wf_sched", "r1:cron:0 9 * * *", "2026-12-10T09:00:00Z")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_schedule_rule_last_fire("ws1", "wf_sched", "r0:every:3600s")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("2026-12-10T08:00:00Z")
+    );
+    let listed = store.list_schedule_rule_states(Some("ws1")).await.unwrap();
+    assert_eq!(listed.len(), 2);
+
+    store
+        .prune_stale_schedule_rule_states("ws1", "wf_sched", &["r1:cron:0 9 * * *".to_string()])
+        .await
+        .unwrap();
+    assert!(store
+        .get_schedule_rule_last_fire("ws1", "wf_sched", "r0:every:3600s")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store
+            .get_schedule_rule_last_fire("ws1", "wf_sched", "r1:cron:0 9 * * *")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("2026-12-10T09:00:00Z")
+    );
+
+    store
+        .delete_schedule_rule_states("ws1", "wf_sched")
+        .await
+        .unwrap();
+    assert!(store
+        .list_schedule_rule_states(Some("ws1"))
+        .await
+        .unwrap()
+        .is_empty());
 }

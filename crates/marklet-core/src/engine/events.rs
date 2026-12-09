@@ -191,11 +191,17 @@ pub struct StepExecutionRecord {
     pub parallel_group: Option<String>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunOrigin {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub catch_up: bool,
 }
 
 impl Default for RunOrigin {
@@ -203,11 +209,20 @@ impl Default for RunOrigin {
         Self {
             kind: "manual".to_string(),
             trigger_id: None,
+            catch_up: false,
         }
     }
 }
 
 impl RunOrigin {
+    pub fn new(kind: impl Into<String>, trigger_id: Option<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            trigger_id,
+            catch_up: false,
+        }
+    }
+
     pub fn is_eval(&self) -> bool {
         self.kind == "eval"
     }
@@ -241,6 +256,7 @@ impl RunOrigin {
         Self {
             kind: kind.to_string(),
             trigger_id: None,
+            catch_up: false,
         }
     }
 }

@@ -590,6 +590,7 @@ async fn seed_synthetic_db(dir: &TempDir) -> (PathBuf, String, String) {
             RunOrigin {
                 kind: "schedule".into(),
                 trigger_id: Some("sched_1".into()),
+                catch_up: false,
             }
         } else {
             RunOrigin::from_source("studio")

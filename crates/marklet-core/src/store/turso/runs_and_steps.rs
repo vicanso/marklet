@@ -125,6 +125,12 @@ impl TursoStore {
 
     pub async fn delete_workspace(&self, id: &str) -> Result<(), String> {
         let conn = self.conn.lock().await;
+        conn.execute(
+            "DELETE FROM schedule_rule_state WHERE workspace_id = ?1",
+            params![id],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM workspaces WHERE id = ?1", params![id])
             .await
             .map_err(|e| e.to_string())?;
@@ -163,10 +169,11 @@ impl TursoStore {
             Value::from(actor_str),
             Value::from(run.conversation_key.as_deref()),
             Value::from(run.conversation_owner.as_deref()),
+            Value::from(if run.origin.catch_up { 1i64 } else { 0i64 }),
         ];
         conn.execute(
-            "INSERT INTO runs (trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, latency_ms, started_at, finished_at, parent_trace_id, origin_kind, origin_json, actor_json, conversation_key, conversation_owner)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+            "INSERT INTO runs (trace_id, session_id, workspace_id, workspace_name, workflow_name, source, status, input_json, final_output, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, reasoning_tokens, usage_estimated, latency_ms, started_at, finished_at, parent_trace_id, origin_kind, origin_json, actor_json, conversation_key, conversation_owner, is_catch_up)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             p,
         )
         .await

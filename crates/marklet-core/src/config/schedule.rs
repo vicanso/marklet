@@ -86,6 +86,10 @@ fn is_empty_object(v: &Value) -> bool {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScheduleRuleSpec {
     #[serde(
@@ -124,6 +128,8 @@ pub struct WorkflowScheduleSpec {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub network: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub catch_up: bool,
 }
 
 impl Default for WorkflowScheduleSpec {
@@ -135,6 +141,7 @@ impl Default for WorkflowScheduleSpec {
             input: default_input(),
             rules: None,
             network: Vec::new(),
+            catch_up: false,
         }
     }
 }
@@ -184,6 +191,19 @@ pub struct NormalizedSchedule {
     pub rules: Vec<NormalizedScheduleRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub catch_up: bool,
+}
+
+/// Deterministic persistence key for a single Schedule Rule inside `schedule_rule_state`.
+pub fn schedule_rule_key(rule_index: usize, rule: &NormalizedScheduleRule) -> String {
+    match &rule.kind {
+        ScheduleKind::IntervalSecs(secs) => format!("r{rule_index}:every:{secs}s"),
+        ScheduleKind::Cron(expr) => {
+            let norm = expr.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("r{rule_index}:cron:{norm}")
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +365,7 @@ pub fn parse_schedule(input: &WorkflowScheduleInput) -> Result<NormalizedSchedul
                 input: default_input(),
                 rules: vec![rule],
                 network: Vec::new(),
+                catch_up: false,
             })
         }
         WorkflowScheduleInput::Detailed(spec) => {
@@ -397,6 +418,7 @@ pub fn parse_schedule(input: &WorkflowScheduleInput) -> Result<NormalizedSchedul
                     input: base_input,
                     rules,
                     network,
+                    catch_up: spec.catch_up,
                 });
             }
 
@@ -416,6 +438,7 @@ pub fn parse_schedule(input: &WorkflowScheduleInput) -> Result<NormalizedSchedul
                 input: base_input,
                 rules: vec![single_rule],
                 network,
+                catch_up: spec.catch_up,
             })
         }
     }
@@ -956,4 +979,54 @@ fn field_matches(field: &str, value: u32, min: u32, max: u32, is_dow: bool) -> b
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_schedule_catch_up_and_rule_keys() {
+        let shorthand = parse_schedule(&WorkflowScheduleInput::Shorthand("0 9 * * *".to_string()))
+            .expect("shorthand cron");
+        assert!(!shorthand.catch_up);
+        assert_eq!(
+            schedule_rule_key(0, &shorthand.rules[0]),
+            "r0:cron:0 9 * * *"
+        );
+
+        let detailed: WorkflowScheduleInput = serde_yaml::from_str(
+            r#"
+cron: "0  9  * * *"
+enabled: true
+catch_up: true
+"#,
+        )
+        .expect("detailed yaml");
+        let parsed = parse_schedule(&detailed).expect("parse detailed");
+        assert!(parsed.catch_up);
+        assert_eq!(schedule_rule_key(0, &parsed.rules[0]), "r0:cron:0 9 * * *");
+
+        let multi: WorkflowScheduleInput = serde_yaml::from_str(
+            r#"
+enabled: true
+catch_up: true
+rules:
+  - window: "09:00-18:00"
+    cron: "0 9 * * *"
+  - every: "1h"
+"#,
+        )
+        .expect("multi yaml");
+        let parsed_multi = parse_schedule(&multi).expect("parse multi");
+        assert!(parsed_multi.catch_up);
+        assert_eq!(
+            schedule_rule_key(0, &parsed_multi.rules[0]),
+            "r0:cron:0 9 * * *"
+        );
+        assert_eq!(
+            schedule_rule_key(1, &parsed_multi.rules[1]),
+            "r1:every:3600s"
+        );
+    }
 }

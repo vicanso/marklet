@@ -912,6 +912,7 @@ fn sample_test_run(
         origin: RunOrigin {
             kind: origin_kind.to_string(),
             trigger_id: None,
+            catch_up: false,
         },
         actor: Actor::default(),
         parent_trace_id: None,

@@ -831,6 +831,7 @@ steps:
         Some(RunOrigin {
             kind: "manual".to_string(),
             trigger_id: None,
+            catch_up: false,
         }),
     )
     .await

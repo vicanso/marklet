@@ -1588,10 +1588,7 @@ Shorthand body untouched.
         0,
         50,
     );
-    r_empty_latest.origin = marklet_core::engine::events::RunOrigin {
-        kind: "schedule".to_string(),
-        trigger_id: None,
-    };
+    r_empty_latest.origin = marklet_core::engine::events::RunOrigin::new("schedule", None);
     state.store.insert_run(&r_empty_latest).await.unwrap();
 
     // Background debug run & child workflow_call run newer than trc_s_empty_latest must NOT hide it
@@ -1603,10 +1600,7 @@ Shorthand body untouched.
         120,
         20,
     );
-    r_debug_newer.origin = marklet_core::engine::events::RunOrigin {
-        kind: "debug".to_string(),
-        trigger_id: None,
-    };
+    r_debug_newer.origin = marklet_core::engine::events::RunOrigin::new("debug", None);
     state.store.insert_run(&r_debug_newer).await.unwrap();
 
     let mut r_child_newer = mk_run(
@@ -1618,10 +1612,7 @@ Shorthand body untouched.
         10,
     );
     r_child_newer.parent_trace_id = Some("trc_s_heavy".to_string());
-    r_child_newer.origin = marklet_core::engine::events::RunOrigin {
-        kind: "workflow_call".to_string(),
-        trigger_id: None,
-    };
+    r_child_newer.origin = marklet_core::engine::events::RunOrigin::new("workflow_call", None);
     state.store.insert_run(&r_child_newer).await.unwrap();
 
     let (st, latest_kept_raw) = state
@@ -1686,10 +1677,7 @@ Shorthand body untouched.
         0,
         5,
     );
-    r_empty_next.origin = marklet_core::engine::events::RunOrigin {
-        kind: "schedule".to_string(),
-        trigger_id: None,
-    };
+    r_empty_next.origin = marklet_core::engine::events::RunOrigin::new("schedule", None);
     state.store.insert_run(&r_empty_next).await.unwrap();
 
     let (st, replaced_raw) = state
@@ -1723,10 +1711,7 @@ Shorthand body untouched.
         0,
         80,
     );
-    r_subwf_router.origin = marklet_core::engine::events::RunOrigin {
-        kind: "schedule".to_string(),
-        trigger_id: None,
-    };
+    r_subwf_router.origin = marklet_core::engine::events::RunOrigin::new("schedule", None);
     state.store.insert_run(&r_subwf_router).await.unwrap();
 
     let mut r_subwf_worker = mk_run(
@@ -1738,10 +1723,7 @@ Shorthand body untouched.
         79,
     );
     r_subwf_worker.parent_trace_id = Some("trc_s_subwf_router".to_string());
-    r_subwf_worker.origin = marklet_core::engine::events::RunOrigin {
-        kind: "workflow_call".to_string(),
-        trigger_id: None,
-    };
+    r_subwf_worker.origin = marklet_core::engine::events::RunOrigin::new("workflow_call", None);
     state.store.insert_run(&r_subwf_worker).await.unwrap();
 
     let (st_subwf, subwf_raw) = state
@@ -2095,13 +2077,11 @@ steps:
 
 #[tokio::test]
 async fn daemon_multi_rule_schedule_preview_toggle_jobs_and_shared_clock() {
-    use chrono::{Local, NaiveDate, TimeZone};
+    use chrono::{Local, NaiveDate, TimeZone, Utc};
     use marklet_core::config::schedule::{
         parse_schedule, ScheduleRuleSpec, WorkflowScheduleInput, WorkflowScheduleSpec,
     };
-    use marklet_daemon::check_multi_rule_schedule_due;
-    use std::collections::HashMap;
-    use std::time::{Duration, Instant};
+    use marklet_daemon::{evaluate_schedule_rule_due, ScheduleRuleTickDecision};
 
     let home = TempDir::new().unwrap();
     let state = DaemonState::initialize(DaemonConfig {
@@ -2317,58 +2297,43 @@ Tiered body untouched.
         Local.from_local_datetime(&naive).earliest().unwrap()
     };
 
-    let key = ("starter".to_string(), "wf:tiered_qa".to_string());
-    let base_inst = Instant::now();
-    let mut last_interval: HashMap<(String, String), Instant> = HashMap::new();
-    let mut last_cron: HashMap<(String, String), i64> = HashMap::new();
-
-    // Seed last_fire at 07:59:00
-    last_interval.insert(key.clone(), base_inst);
+    // Per-rule wall-clock state (ADR-0017): rule 0 (`every 10s`, 08:00-18:00) and rule 1 (`every 5m`, fallback).
+    // Seed rule 0 last_fire at 07:59:00; at 08:00:00 (60s later) rule 0 is overdue and catches up immediately.
+    let t_0759_utc = local_dt(7, 59, 0).with_timezone(&Utc);
     let t_0800 = local_dt(8, 0, 0);
-    assert_eq!(
-        check_multi_rule_schedule_due(
-            &sched,
-            &key,
-            base_inst + Duration::from_secs(60),
-            &t_0800,
-            t_0800.timestamp().div_euclid(60),
-            &mut last_interval,
-            &mut last_cron,
+    assert!(
+        matches!(
+            evaluate_schedule_rule_due(&sched, Some(t_0759_utc), &t_0800),
+            ScheduleRuleTickDecision::Due {
+                rule_index: 0,
+                is_catch_up: true,
+                ..
+            }
         ),
-        Some(0),
-        "crossing from 5m rule at 07:59 into 10s rule at 08:00 must fire immediately"
+        "overdue 10s rule at 08:00 after 07:59 last_fire must fire immediately as catch-up"
     );
 
-    // Seed last_fire at 17:59:55
-    let inst_175955 = base_inst + Duration::from_secs(36_000);
-    last_interval.insert(key.clone(), inst_175955);
+    // Seed rule 1 last_fire at 17:59:55; at 18:00:05 (10s later) rule 1 (`every 5m`) must wait.
+    let t_175955_utc = local_dt(17, 59, 55).with_timezone(&Utc);
     let t_180005 = local_dt(18, 0, 5);
-    assert_eq!(
-        check_multi_rule_schedule_due(
-            &sched,
-            &key,
-            inst_175955 + Duration::from_secs(10),
-            &t_180005,
-            t_180005.timestamp().div_euclid(60),
-            &mut last_interval,
-            &mut last_cron,
+    assert!(
+        matches!(
+            evaluate_schedule_rule_due(&sched, Some(t_175955_utc), &t_180005),
+            ScheduleRuleTickDecision::NotDue { rule_index: 1, .. }
         ),
-        None,
-        "crossing from 10s rule at 17:59:55 into 5m rule at 18:00:05 must wait 5m"
+        "10s after 17:59:55 last_fire, 5m rule at 18:00:05 must wait"
     );
     let t_180455 = local_dt(18, 4, 55);
-    assert_eq!(
-        check_multi_rule_schedule_due(
-            &sched,
-            &key,
-            inst_175955 + Duration::from_secs(300),
-            &t_180455,
-            t_180455.timestamp().div_euclid(60),
-            &mut last_interval,
-            &mut last_cron,
+    assert!(
+        matches!(
+            evaluate_schedule_rule_due(&sched, Some(t_175955_utc), &t_180455),
+            ScheduleRuleTickDecision::Due {
+                rule_index: 1,
+                is_catch_up: false,
+                ..
+            }
         ),
-        Some(1),
-        "5m after 17:59:55 fire at 18:04:55 must trigger rule 1"
+        "5m after 17:59:55 fire at 18:04:55 must trigger rule 1 on time"
     );
 
     state.shutdown().await;
@@ -5287,10 +5252,7 @@ parent:{{steps.call_sub.output}}
         workspace_name: "Starter Workspace".to_string(),
         workflow_name: wf.to_string(),
         source: source.to_string(),
-        origin: RunOrigin {
-            kind: origin_kind.to_string(),
-            trigger_id: None,
-        },
+        origin: RunOrigin::new(origin_kind, None),
         actor: Actor::local(),
         parent_trace_id: parent.map(str::to_string),
         conversation_key: None,
@@ -5643,10 +5605,10 @@ async fn storage_retention_pruning_skip_empty_jsonl_and_vacuum() {
             workspace_name: "Starter Workspace".to_string(),
             workflow_name: wf.to_string(),
             source: "schedule".to_string(),
-            origin: marklet_core::engine::events::RunOrigin {
-                kind: "schedule".to_string(),
-                trigger_id: Some(wf.to_string()),
-            },
+            origin: marklet_core::engine::events::RunOrigin::new(
+                "schedule",
+                Some(wf.to_string()),
+            ),
             actor: marklet_core::config::actors::Actor::local(),
             parent_trace_id: None,
             conversation_key: None,
@@ -6285,15 +6247,15 @@ Cron office check.
         .unwrap();
     assert_eq!(s1["network_status"], "waiting", "{s1}");
 
-    // Scheduler tick while waiting: seed interval 30s overdue; neither interval nor cron should launch
-    let mut last_interval = std::collections::HashMap::new();
-    let overdue_ts = std::time::Instant::now() - std::time::Duration::from_secs(30);
-    last_interval.insert(
-        ("starter".to_string(), "wf:office_interval".to_string()),
-        overdue_ts,
-    );
-    let mut last_cron = std::collections::HashMap::new();
-    state.run_scheduler_tick(&mut last_interval, &mut last_cron).await;
+    // Scheduler tick while waiting: seed interval 30s overdue in `schedule_rule_state`; neither interval nor cron should launch
+    let fixed_now = chrono::Local::now();
+    let overdue_utc = (fixed_now.with_timezone(&chrono::Utc) - chrono::Duration::seconds(30)).to_rfc3339();
+    state
+        .store
+        .upsert_schedule_rule_last_fire("starter", "office_interval", "r0:every:10s", &overdue_utc)
+        .await
+        .unwrap();
+    state.run_scheduler_tick_at(fixed_now).await;
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
     assert!(
@@ -6314,16 +6276,23 @@ Cron office check.
             .is_none(),
         "cron run must skip when office network does not match"
     );
-    // Cron minute was marked as skipped; interval timestamp was left overdue for immediate catch-up
+    // Cron minute was marked as skipped in `schedule_rule_state`; interval timestamp was left overdue for immediate catch-up
     assert_eq!(
-        last_interval
-            .get(&("starter".to_string(), "wf:office_interval".to_string()))
-            .copied(),
-        Some(overdue_ts)
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "office_interval", "r0:every:10s")
+            .await
+            .unwrap(),
+        Some(overdue_utc)
     );
     assert!(
-        last_cron.contains_key(&("starter".to_string(), "wf:office_cron".to_string())),
-        "cron minute should be recorded when skipped"
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "office_cron", "r0:cron:* * * * *")
+            .await
+            .unwrap()
+            .is_some(),
+        "cron minute should be recorded in schedule_rule_state when skipped"
     );
 
     // 4. Bring up a real local TCP listener & update `office` -> `matched`
@@ -6383,7 +6352,7 @@ Cron office check.
     assert_eq!(s2["matched_network"], "office", "{s2}");
 
     // Scheduler tick after network recovery: overdue `every` catches up immediately; missed `cron` minute does not
-    state.run_scheduler_tick(&mut last_interval, &mut last_cron).await;
+    state.run_scheduler_tick_at(fixed_now).await;
     let mut caught_up = false;
     for _ in 0..20 {
         if state
@@ -6852,6 +6821,518 @@ async fn daemon_pauses_hidden_workspace_tabs_and_disposes_idle_paused_panels() {
     }
     assert!(saw_panel_disposed, "expected RunEvent::PanelDisposed for starter::p2");
 
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn wall_clock_schedule_catch_up_and_first_run_seeding() {
+    use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
+    use marklet_core::store::turso::RunListFilter;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut cfg = DaemonConfig::default();
+    cfg.marklet_home = home.path().to_path_buf();
+    let state = DaemonState::initialize(cfg).await.unwrap();
+
+    let local_dt = |day: u32, hh: u32, mm: u32, ss: u32| {
+        let naive = NaiveDate::from_ymd_opt(2026, 12, day)
+            .unwrap()
+            .and_hms_opt(hh, mm, ss)
+            .unwrap();
+        Local.from_local_datetime(&naive).earliest().unwrap()
+    };
+
+    // Helper to save a simple fast `end`-step workflow with a given schedule YAML block
+    let put_wf = |name: &'static str, sched_yaml: String| {
+        let st_ref = state.clone();
+        async move {
+            let md = format!(
+                "---\nname: {name}\nschedule:\n{sched_yaml}\nsteps:\n  - id: done\n    type: end\n---\n\n## done\nok\n"
+            );
+            let (st, raw) = st_ref
+                .in_process_request(
+                    "PUT",
+                    &format!("/api/v1/workspaces/starter/workflows/{name}"),
+                    Some(json!({ "content": md }).to_string()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(st, 200, "save {name}: {raw}");
+        }
+    };
+
+    let wait_for_runs = |wf: &'static str, expected: usize| {
+        let st_ref = state.clone();
+        async move {
+            for _ in 0..40 {
+                let runs = st_ref
+                    .store
+                    .list_runs_with_filter(&RunListFilter {
+                        workspace_id: Some("starter"),
+                        workflow_name: Some(wf),
+                        limit: 20,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                if runs.len() >= expected {
+                    return runs;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            st_ref
+                .store
+                .list_runs_with_filter(&RunListFilter {
+                    workspace_id: Some("starter"),
+                    workflow_name: Some(wf),
+                    limit: 20,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. First-run rule seeding: new `every: 1h` rule seeds cleanly without spurious catch-up across two ticks 5s apart
+    put_wf("wf_hourly", "  every: \"1h\"\n  enabled: true".to_string()).await;
+    let t0 = local_dt(10, 10, 0, 0);
+    state.run_scheduler_tick_at(t0).await;
+    state
+        .run_scheduler_tick_at(t0 + ChronoDuration::seconds(5))
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let seeded_at = state
+        .store
+        .get_schedule_rule_last_fire("starter", "wf_hourly", "r0:every:3600s")
+        .await
+        .unwrap();
+    assert!(
+        seeded_at.is_some(),
+        "first tick must seed schedule_rule_state"
+    );
+    assert!(
+        state
+            .store
+            .latest_run_for_workflow("starter", "wf_hourly")
+            .await
+            .unwrap()
+            .is_none(),
+        "brand new every:1h rule must not fire spurious catch-up on first ticks"
+    );
+
+    // 2. `every` wall-clock catch-up across restart/sleep: backdate last_fire_at 3h ago -> fires ONCE with catch_up=true
+    let three_hours_ago = (t0.with_timezone(&Utc) - ChronoDuration::hours(3)).to_rfc3339();
+    state
+        .store
+        .upsert_schedule_rule_last_fire("starter", "wf_hourly", "r0:every:3600s", &three_hours_ago)
+        .await
+        .unwrap();
+    let t_wake = t0 + ChronoDuration::seconds(10);
+    state.run_scheduler_tick_at(t_wake).await;
+    let hourly_runs = wait_for_runs("wf_hourly", 1).await;
+    assert_eq!(hourly_runs.len(), 1, "overdue every:1h must fire once");
+    assert!(
+        hourly_runs[0].origin.catch_up,
+        "overdue every:1h run must be tagged with origin.catch_up=true"
+    );
+    // Verify SQLite `is_catch_up` column persisted as 1
+    let detail = state
+        .store
+        .get_run_detail(&hourly_runs[0].trace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(detail.run.origin.catch_up);
+    let updated_last_fire = state
+        .store
+        .get_schedule_rule_last_fire("starter", "wf_hourly", "r0:every:3600s")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_last_fire, t_wake.with_timezone(&Utc).to_rfc3339());
+    // Subsequent tick 5s later must not fire again
+    state
+        .run_scheduler_tick_at(t_wake + ChronoDuration::seconds(5))
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(wait_for_runs("wf_hourly", 1).await.len(), 1);
+
+    // 3. Cron default skip vs opt-in `catch_up: true` across multiple missed days
+    put_wf(
+        "wf_cron_default",
+        "  cron: \"0 9 * * *\"\n  enabled: true".to_string(),
+    )
+    .await;
+    put_wf(
+        "wf_cron_catchup",
+        "  cron: \"0 9 * * *\"\n  enabled: true\n  catch_up: true".to_string(),
+    )
+    .await;
+    let three_days_before = local_dt(7, 8, 0, 0).with_timezone(&Utc).to_rfc3339();
+    state
+        .store
+        .upsert_schedule_rule_last_fire(
+            "starter",
+            "wf_cron_default",
+            "r0:cron:0 9 * * *",
+            &three_days_before,
+        )
+        .await
+        .unwrap();
+    state
+        .store
+        .upsert_schedule_rule_last_fire(
+            "starter",
+            "wf_cron_catchup",
+            "r0:cron:0 9 * * *",
+            &three_days_before,
+        )
+        .await
+        .unwrap();
+
+    let t_0930 = local_dt(10, 9, 30, 0);
+    state.run_scheduler_tick_at(t_0930).await;
+    let catchup_runs = wait_for_runs("wf_cron_catchup", 1).await;
+    assert_eq!(
+        catchup_runs.len(),
+        1,
+        "catch_up:true cron must fire once across multiple missed days"
+    );
+    assert!(
+        catchup_runs[0].origin.catch_up,
+        "cron catch-up run must be tagged with origin.catch_up=true"
+    );
+    assert!(
+        state
+            .store
+            .latest_run_for_workflow("starter", "wf_cron_default")
+            .await
+            .unwrap()
+            .is_none(),
+        "default cron without catch_up:true must skip missed 09:00 slot"
+    );
+    // Next tick at 09:35 must not re-fire
+    state
+        .run_scheduler_tick_at(local_dt(10, 9, 35, 0))
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(wait_for_runs("wf_cron_catchup", 1).await.len(), 1);
+
+    // 4. Rule window & network gate composition
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    let (st_net1, raw_net1) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/networks/item",
+            Some(
+                json!({
+                    "name": "office",
+                    "label": "Office LAN",
+                    "cidrs": [],
+                    "probes": [format!("tcp://127.0.0.1:{closed_port}")],
+                    "exclude_vpn": false
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_net1, 200, "{raw_net1}");
+
+    put_wf(
+        "wf_win_net_every",
+        "  enabled: true\n  network: office\n  rules:\n    - window: \"09:00-18:00\"\n      every: \"1h\""
+            .to_string(),
+    )
+    .await;
+    put_wf(
+        "wf_win_net_cron",
+        "  enabled: true\n  catch_up: true\n  network: office\n  rules:\n    - window: \"09:00-18:00\"\n      cron: \"0 9 * * *\""
+            .to_string(),
+    )
+    .await;
+    let before_win = local_dt(10, 7, 0, 0).with_timezone(&Utc).to_rfc3339();
+    state
+        .store
+        .upsert_schedule_rule_last_fire(
+            "starter",
+            "wf_win_net_every",
+            "r0:every:3600s",
+            &before_win,
+        )
+        .await
+        .unwrap();
+    state
+        .store
+        .upsert_schedule_rule_last_fire(
+            "starter",
+            "wf_win_net_cron",
+            "r0:cron:0 9 * * *",
+            &before_win,
+        )
+        .await
+        .unwrap();
+
+    // Outside window (20:00): must NOT fire and must NOT touch schedule_rule_state
+    state.run_scheduler_tick_at(local_dt(10, 20, 0, 0)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(state
+        .store
+        .latest_run_for_workflow("starter", "wf_win_net_every")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(state
+        .store
+        .latest_run_for_workflow("starter", "wf_win_net_cron")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "wf_win_net_every", "r0:every:3600s")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(before_win.as_str())
+    );
+    assert_eq!(
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "wf_win_net_cron", "r0:cron:0 9 * * *")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(before_win.as_str())
+    );
+
+    // Inside window (10:00) while off-network: must NOT fire and must keep last_fire_at unchanged
+    state.run_scheduler_tick_at(local_dt(10, 10, 0, 0)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(state
+        .store
+        .latest_run_for_workflow("starter", "wf_win_net_every")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(state
+        .store
+        .latest_run_for_workflow("starter", "wf_win_net_cron")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "wf_win_net_every", "r0:every:3600s")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(before_win.as_str())
+    );
+    assert_eq!(
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "wf_win_net_cron", "r0:cron:0 9 * * *")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(before_win.as_str())
+    );
+
+    // Match `office` network profile -> inside window (10:05) both catch up once with catch_up=true
+    let open_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let open_port = open_listener.local_addr().unwrap().port();
+    let accept_handle = std::thread::spawn(move || {
+        for _ in 0..16 {
+            if let Ok((_sock, _)) = open_listener.accept() {}
+        }
+    });
+    let (st_net2, raw_net2) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/networks/item",
+            Some(
+                json!({
+                    "previous_name": "office",
+                    "name": "office",
+                    "label": "Office LAN",
+                    "cidrs": [],
+                    "probes": [format!("tcp://127.0.0.1:{open_port}")],
+                    "exclude_vpn": false
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_net2, 200, "{raw_net2}");
+
+    state.run_scheduler_tick_at(local_dt(10, 10, 5, 0)).await;
+    let win_every_runs = wait_for_runs("wf_win_net_every", 1).await;
+    let win_cron_runs = wait_for_runs("wf_win_net_cron", 1).await;
+    assert_eq!(win_every_runs.len(), 1);
+    assert!(win_every_runs[0].origin.catch_up);
+    assert_eq!(win_cron_runs.len(), 1);
+    assert!(win_cron_runs[0].origin.catch_up);
+
+    // 5. Toggling schedule off -> on clears schedule_rule_state and preserves `catch_up: true`
+    let toggled_off = state
+        .toggle_workflow_schedule("starter", "wf_cron_catchup", false)
+        .await
+        .unwrap();
+    assert!(!toggled_off.parsed.as_ref().unwrap().schedule.as_ref().unwrap().enabled);
+    assert!(toggled_off.parsed.as_ref().unwrap().schedule.as_ref().unwrap().catch_up);
+    assert!(
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "wf_cron_catchup", "r0:cron:0 9 * * *")
+            .await
+            .unwrap()
+            .is_none(),
+        "toggling schedule off must clear schedule_rule_state"
+    );
+
+    let toggled_on = state
+        .toggle_workflow_schedule("starter", "wf_cron_catchup", true)
+        .await
+        .unwrap();
+    assert!(toggled_on.parsed.as_ref().unwrap().schedule.as_ref().unwrap().enabled);
+    assert!(toggled_on.parsed.as_ref().unwrap().schedule.as_ref().unwrap().catch_up);
+    // Tick at 11:00 after re-enabling seeds cleanly instead of firing a stale catch-up
+    state.run_scheduler_tick_at(local_dt(10, 11, 0, 0)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        wait_for_runs("wf_cron_catchup", 1).await.len(),
+        1,
+        "re-enabling paused catch_up cron must seed cleanly without firing stale catch-up"
+    );
+
+    // 6. Clock rollback guard: future last_fire_at resets to now without firing
+    let runs_before_rollback = wait_for_runs("wf_hourly", 1).await.len();
+    let future_ts = local_dt(10, 14, 0, 0).with_timezone(&Utc).to_rfc3339();
+    state
+        .store
+        .upsert_schedule_rule_last_fire("starter", "wf_hourly", "r0:every:3600s", &future_ts)
+        .await
+        .unwrap();
+    let t_rollback = local_dt(10, 12, 0, 0);
+    state.run_scheduler_tick_at(t_rollback).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        wait_for_runs("wf_hourly", runs_before_rollback).await.len(),
+        runs_before_rollback,
+        "clock rollback must not fire a run"
+    );
+    assert_eq!(
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "wf_hourly", "r0:every:3600s")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(t_rollback.with_timezone(&Utc).to_rfc3339().as_str()),
+        "clock rollback must reset last_fire_at to now"
+    );
+
+    // 7. API contract: GET /api/v1/schedules, GET /api/v1/workspaces/starter/workflows, POST /api/v1/schedules/preview
+    let (st_sched, raw_sched) = state
+        .in_process_request("GET", "/api/v1/schedules?workspace_id=starter", None)
+        .await
+        .unwrap();
+    assert_eq!(st_sched, 200, "{raw_sched}");
+    let sched_json: serde_json::Value = serde_json::from_str(&raw_sched).unwrap();
+    let sched_items = sched_json["schedules"].as_array().unwrap();
+    let catchup_item = sched_items
+        .iter()
+        .find(|s| s["workflow_name"] == "wf_cron_catchup")
+        .expect("wf_cron_catchup in GET /api/v1/schedules");
+    assert_eq!(catchup_item["catch_up"], json!(true));
+    assert!(catchup_item["last_run_at"].as_str().is_some());
+    let default_item = sched_items
+        .iter()
+        .find(|s| s["workflow_name"] == "wf_cron_default")
+        .expect("wf_cron_default in GET /api/v1/schedules");
+    assert!(default_item.get("catch_up").is_none() || default_item["catch_up"] == json!(false));
+
+    let (st_wfs, raw_wfs) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/workflows", None)
+        .await
+        .unwrap();
+    assert_eq!(st_wfs, 200, "{raw_wfs}");
+    let wfs_json: serde_json::Value = serde_json::from_str(&raw_wfs).unwrap();
+    let wf_entry = wfs_json["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "wf_cron_catchup")
+        .expect("wf_cron_catchup in workflows list");
+    assert_eq!(wf_entry["schedule"]["catch_up"], json!(true));
+
+    let (st_prev, raw_prev) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/schedules/preview",
+            Some(
+                json!({
+                    "schedule": {
+                        "cron": "0 9 * * *",
+                        "enabled": true,
+                        "catch_up": true
+                    },
+                    "count": 3
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_prev, 200, "{raw_prev}");
+    let prev_json: serde_json::Value = serde_json::from_str(&raw_prev).unwrap();
+    assert_eq!(prev_json["ok"], json!(true));
+    assert_eq!(prev_json["upcoming_runs"].as_array().unwrap().len(), 3);
+
+    // 8. Editing rules prunes stale rule_key; deleting workflow clears schedule_rule_state
+    put_wf("wf_hourly", "  every: \"2h\"\n  enabled: true".to_string()).await;
+    assert!(
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "wf_hourly", "r0:every:3600s")
+            .await
+            .unwrap()
+            .is_none(),
+        "saving edited schedule rules must prune stale rule_key rows"
+    );
+    state
+        .store
+        .upsert_schedule_rule_last_fire(
+            "starter",
+            "wf_hourly",
+            "r0:every:7200s",
+            &t_rollback.with_timezone(&Utc).to_rfc3339(),
+        )
+        .await
+        .unwrap();
+    let (st_del, raw_del) = state
+        .in_process_request("DELETE", "/api/v1/workspaces/starter/workflows/wf_hourly", None)
+        .await
+        .unwrap();
+    assert_eq!(st_del, 200, "{raw_del}");
+    assert!(
+        state
+            .store
+            .get_schedule_rule_last_fire("starter", "wf_hourly", "r0:every:7200s")
+            .await
+            .unwrap()
+            .is_none(),
+        "deleting workflow must clear schedule_rule_state"
+    );
+
+    drop(accept_handle);
     state.shutdown().await;
 }
 

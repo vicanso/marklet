@@ -718,6 +718,7 @@ async fn execute_single_subworkflow(
     let workflow_call_origin = || RunOrigin {
         kind: "workflow_call".to_string(),
         trigger_id: None,
+        catch_up: false,
     };
 
     if let Some(sb) = current_test_sandbox() {

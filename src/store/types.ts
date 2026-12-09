@@ -172,6 +172,7 @@ export interface RunOrigin {
     | "eval"
     | string;
   trigger_id?: string | null;
+  catch_up?: boolean;
 }
 
 export interface RunRecord {
@@ -267,6 +268,7 @@ export type ScheduleInputSpec =
   | string
   | {
       enabled?: boolean;
+      catch_up?: boolean;
       every?: string;
       cron?: string;
       input?: Record<string, unknown>;
@@ -283,6 +285,7 @@ export type ScheduleInputSpec =
 export interface WorkflowSchedule {
   expression: string;
   enabled: boolean;
+  catch_up?: boolean;
   input?: Record<string, unknown>;
   rules?: ScheduleRule[];
   network?: string[];
@@ -352,6 +355,7 @@ export interface StepDefinition {
 export interface ScheduleSummary {
   expression: string;
   enabled: boolean;
+  catch_up?: boolean;
   network?: string[];
 }
 
@@ -993,6 +997,7 @@ export interface ScheduleStatusItem {
   workflow_name: string;
   expression: string;
   enabled: boolean;
+  catch_up?: boolean;
   rules?: ScheduleRule[];
   active_rule_index?: number | null;
   active_rule_label?: string | null;

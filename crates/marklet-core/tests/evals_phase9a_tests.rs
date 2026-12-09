@@ -1127,6 +1127,7 @@ async fn knowledge_gap_30_day_grouping_signals_and_eval_exclusion() {
             origin: RunOrigin {
                 kind: origin_kind.to_string(),
                 trigger_id: None,
+                catch_up: false,
             },
             actor: Actor::local(),
             parent_trace_id: None,

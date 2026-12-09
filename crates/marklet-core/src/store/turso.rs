@@ -5,6 +5,7 @@ pub mod knowledge_gaps;
 pub mod retention;
 mod rows;
 mod runs_and_steps;
+pub mod schedules;
 pub mod tool_kv;
 #[cfg(test)]
 mod tests;
@@ -64,7 +65,8 @@ CREATE TABLE IF NOT EXISTS runs (
     origin_json TEXT,
     actor_json TEXT,
     conversation_key TEXT,
-    conversation_owner TEXT
+    conversation_owner TEXT,
+    is_catch_up INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_runs_session_started ON runs(session_id, started_at DESC);
@@ -231,6 +233,17 @@ CREATE TABLE IF NOT EXISTS gap_dismissals (
     dismissed_at TEXT NOT NULL,
     PRIMARY KEY (workspace_id, group_key)
 );
+
+CREATE TABLE IF NOT EXISTS schedule_rule_state (
+    workspace_id TEXT NOT NULL,
+    workflow_name TEXT NOT NULL,
+    rule_key TEXT NOT NULL,
+    last_fire_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, workflow_name, rule_key)
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_rule_state_ws_wf
+    ON schedule_rule_state(workspace_id, workflow_name);
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,6 +394,7 @@ impl TursoStore {
         ensure_column(&conn, "runs", "actor_json", "TEXT").await?;
         ensure_column(&conn, "runs", "conversation_key", "TEXT").await?;
         ensure_column(&conn, "runs", "conversation_owner", "TEXT").await?;
+        ensure_column(&conn, "runs", "is_catch_up", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "cached_prompt_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0").await?;
         ensure_column(&conn, "run_steps", "usage_estimated", "INTEGER NOT NULL DEFAULT 0").await?;

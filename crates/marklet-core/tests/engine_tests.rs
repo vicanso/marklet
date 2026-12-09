@@ -12368,10 +12368,10 @@ async fn phase10_p2_run_origin_workflow_call_debug_and_isolation() {
     use tokio::net::TcpListener;
 
     // 1. RunOrigin helpers & from_source coverage
-    assert!(RunOrigin { kind: "debug".into(), trigger_id: None }.is_isolated());
-    assert!(RunOrigin { kind: "eval".into(), trigger_id: None }.is_isolated());
-    assert!(!RunOrigin { kind: "manual".into(), trigger_id: None }.is_isolated());
-    assert!(!RunOrigin { kind: "workflow_call".into(), trigger_id: None }.is_isolated());
+    assert!(RunOrigin::new("debug", None).is_isolated());
+    assert!(RunOrigin::new("eval", None).is_isolated());
+    assert!(!RunOrigin::new("manual", None).is_isolated());
+    assert!(!RunOrigin::new("workflow_call", None).is_isolated());
     assert_eq!(RunOrigin::from_source("debug").kind, "debug");
     assert_eq!(RunOrigin::from_source("workflow_call").kind, "workflow_call");
     assert_eq!(RunOrigin::from_source("subworkflow:parent").kind, "workflow_call");
@@ -12611,10 +12611,7 @@ eval_ok
     // A) Normal parent run calling `workflow` step -> child has origin=workflow_call + parent_trace_id
     let prod_parent = execute_workflow_run_with_origin(
         mk_params("trc_prod_step", parent_step_wf.clone(), "manual", "prod q"),
-        Some(RunOrigin {
-            kind: "manual".to_string(),
-            trigger_id: None,
-        }),
+        Some(RunOrigin::new("manual", None)),
     )
     .await
     .unwrap();
@@ -12630,10 +12627,7 @@ eval_ok
     // B) LLM `workflows:` tool call -> child has origin=workflow_call + parent_trace_id
     let llm_parent = execute_workflow_run_with_origin(
         mk_params("trc_prod_llm", parent_llm_wf, "manual", "llm q"),
-        Some(RunOrigin {
-            kind: "manual".to_string(),
-            trigger_id: None,
-        }),
+        Some(RunOrigin::new("manual", None)),
     )
     .await
     .unwrap();
@@ -12649,10 +12643,7 @@ eval_ok
     // C) Debug run calling child workflow -> origin=debug on parent, workflow_call on child
     let debug_parent = execute_workflow_run_with_origin(
         mk_params("trc_dbg_parent", parent_step_wf, "debug", "debug q"),
-        Some(RunOrigin {
-            kind: "debug".to_string(),
-            trigger_id: None,
-        }),
+        Some(RunOrigin::new("debug", None)),
     )
     .await
     .unwrap();
@@ -12679,10 +12670,7 @@ eval_ok
     ));
     let eval_parent = execute_workflow_run_in_eval_sandbox(
         mk_params("trc_eval_parent", eval_parent_wf, "eval", "eval q"),
-        Some(RunOrigin {
-            kind: "eval".to_string(),
-            trigger_id: None,
-        }),
+        Some(RunOrigin::new("eval", None)),
         eval_sb.clone(),
     )
     .await
@@ -12855,10 +12843,7 @@ eval_ok
         workspace_name: "ws_p10".to_string(),
         workflow_name: "parent_llm_wf".to_string(),
         source: "debug".to_string(),
-        origin: RunOrigin {
-            kind: "debug".to_string(),
-            trigger_id: None,
-        },
+        origin: RunOrigin::new("debug", None),
         actor: Actor::local(),
         parent_trace_id: None,
         conversation_key: None,

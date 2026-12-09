@@ -111,6 +111,7 @@ async fn run_single_eval_case(
         Some(RunOrigin {
             kind: "eval".to_string(),
             trigger_id: None,
+            catch_up: false,
         }),
         sandbox.clone(),
     )

@@ -68,6 +68,10 @@ pub struct DaemonDiscovery {
     pub started_at: String,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Compact summary of a workflow's schedule configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleSummary {
@@ -75,6 +79,8 @@ pub struct ScheduleSummary {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub catch_up: bool,
 }
 
 /// Directory listing entry for a workspace workflow.
@@ -271,6 +277,8 @@ pub struct ScheduleStatusItem {
     pub matched_network: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconfigured_networks: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub catch_up: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -319,6 +327,7 @@ where
                 Some(RunOrigin {
                     kind: trimmed,
                     trigger_id: None,
+                    catch_up: false,
                 })
             }
         }

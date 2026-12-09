@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use marklet_core::config::schedule::ScheduleKind;
+use marklet_core::config::schedule::{schedule_rule_key, ScheduleKind};
 use marklet_core::config::workflow::{
     collect_workspace_workflow_names_and_contracts, infer_input_fields_with_workspace,
     parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity, ParsedWorkflow,
@@ -121,6 +121,7 @@ impl DaemonState {
                         expression: s.expression.clone(),
                         enabled: s.enabled,
                         network: s.network.clone(),
+                        catch_up: s.catch_up,
                     });
                     let token_budget_status = self
                         .compute_token_budget_status(workspace_id, &rt.workspace_config, &parsed)
@@ -300,10 +301,56 @@ impl DaemonState {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
+        let old_parsed_meta = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|old_raw| parse_workflow_markdown(&old_raw).ok())
+            .map(|old_parsed| (old_parsed.name, old_parsed.schedule.is_some_and(|s| s.enabled)));
+        let was_schedule_enabled = old_parsed_meta.as_ref().is_some_and(|(_, en)| *en);
         std::fs::write(&path, raw_markdown).map_err(|e| e.to_string())?;
         let detail = self
             .validate_workflow_markdown(&rt, workflow_name, &file_name, raw_markdown)
             .await;
+        if let Some(ref parsed) = detail.parsed {
+            if let Some((ref old_name, _)) = old_parsed_meta {
+                if old_name != &parsed.name {
+                    let _ = self
+                        .store
+                        .delete_schedule_rule_states(workspace_id, old_name)
+                        .await;
+                }
+            }
+            match &parsed.schedule {
+                Some(sched) if sched.enabled => {
+                    if !was_schedule_enabled {
+                        let _ = self
+                            .store
+                            .delete_schedule_rule_states(workspace_id, &parsed.name)
+                            .await;
+                    } else {
+                        let active_keys: Vec<String> = sched
+                            .rules
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, r)| schedule_rule_key(idx, r))
+                            .collect();
+                        let _ = self
+                            .store
+                            .prune_stale_schedule_rule_states(
+                                workspace_id,
+                                &parsed.name,
+                                &active_keys,
+                            )
+                            .await;
+                    }
+                }
+                _ => {
+                    let _ = self
+                        .store
+                        .delete_schedule_rule_states(workspace_id, &parsed.name)
+                        .await;
+                }
+            }
+        }
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: workspace_id.to_string(),
         });
@@ -327,7 +374,23 @@ impl DaemonState {
                 "refusing to delete path outside workflows directory: `{workflow_name}`"
             ));
         }
+        let deleted_parsed_name = std::fs::read_to_string(&canon_path)
+            .ok()
+            .and_then(|raw| parse_workflow_markdown(&raw).ok())
+            .map(|p| p.name);
         std::fs::remove_file(&canon_path).map_err(|e| e.to_string())?;
+        let _ = self
+            .store
+            .delete_schedule_rule_states(workspace_id, workflow_name)
+            .await;
+        if let Some(ref pname) = deleted_parsed_name {
+            if pname != workflow_name {
+                let _ = self
+                    .store
+                    .delete_schedule_rule_states(workspace_id, pname)
+                    .await;
+            }
+        }
         if let Some(stem) = canon_path.file_stem().and_then(|s| s.to_str()) {
             let test_path = canon_dir.join(format!("{stem}.test.yaml"));
             let _ = std::fs::remove_file(&test_path);
@@ -364,6 +427,10 @@ impl DaemonState {
         })?;
         let updated = patch_workflow_schedule_enabled(&raw, &parsed, enabled)?;
         std::fs::write(&path, &updated).map_err(|e| e.to_string())?;
+        let _ = self
+            .store
+            .delete_schedule_rule_states(workspace_id, &parsed.name)
+            .await;
         let detail = self
             .validate_workflow_markdown(&rt, workflow_name, &file_name, &updated)
             .await;

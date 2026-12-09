@@ -8,6 +8,7 @@ export interface ScheduleRuleModel {
 
 export interface WorkflowScheduleModel {
   enabled: boolean;
+  catchUp?: boolean;
   mode: "interval" | "cron";
   expression: string;
   input?: Record<string, unknown>;
@@ -19,6 +20,7 @@ export type ScheduleApiSpec =
   | string
   | {
       enabled?: boolean;
+      catch_up?: boolean;
       every?: string;
       cron?: string;
       input?: Record<string, unknown>;
@@ -82,6 +84,7 @@ export function scheduleApiToModel(raw: unknown, enabledFallback = true): Workfl
 
   if (isPlainObject(raw)) {
     const enabled = typeof raw.enabled === "boolean" ? raw.enabled : enabledFallback;
+    const catchUp = raw.catch_up === true ? true : undefined;
     const network = normalizeScheduleNetworkList(raw.network ?? raw.networks);
     const baseInput =
       isPlainObject(raw.input) && Object.keys(raw.input).length > 0
@@ -132,6 +135,7 @@ export function scheduleApiToModel(raw: unknown, enabledFallback = true): Workfl
           Boolean(primary.input);
         return {
           enabled,
+          catchUp,
           mode: primary.mode,
           expression: primary.expression,
           input: baseInput,
@@ -154,6 +158,7 @@ export function scheduleApiToModel(raw: unknown, enabledFallback = true): Workfl
           : "cron";
     return {
       enabled,
+      catchUp,
       mode,
       expression: expr,
       input: baseInput,
@@ -215,24 +220,32 @@ export function scheduleModelToApiSpec(
 
     const out: {
       enabled?: boolean;
+      catch_up?: boolean;
       input?: Record<string, unknown>;
       network?: string | string[];
       rules: typeof apiRules;
     } = { rules: apiRules };
     if (includeEnabled) out.enabled = model.enabled;
+    if (model.catchUp) out.catch_up = true;
     if (networkVal !== undefined) out.network = networkVal;
     if (hasBaseInput && model.input) out.input = model.input;
     return out;
   }
 
   const expr = (model.expression || model.rules?.[0]?.expression || "").trim();
-  if ((!includeEnabled || model.enabled) && !hasBaseInput && networkVal === undefined) {
+  if (
+    (!includeEnabled || model.enabled) &&
+    !model.catchUp &&
+    !hasBaseInput &&
+    networkVal === undefined
+  ) {
     return expr;
   }
 
   const isInterval = model.mode === "interval" || isIntervalExpression(expr);
   const out: {
     enabled?: boolean;
+    catch_up?: boolean;
     every?: string;
     cron?: string;
     input?: Record<string, unknown>;
@@ -244,6 +257,7 @@ export function scheduleModelToApiSpec(
     out.cron = expr;
   }
   if (includeEnabled) out.enabled = model.enabled;
+  if (model.catchUp) out.catch_up = true;
   if (networkVal !== undefined) out.network = networkVal;
   if (hasBaseInput && model.input) out.input = model.input;
   return out;

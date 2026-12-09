@@ -452,6 +452,7 @@ async fn execute_llm_callable_workflow(
         Some(RunOrigin {
             kind: "workflow_call".to_string(),
             trigger_id: None,
+            catch_up: false,
         }),
     ))
     .await

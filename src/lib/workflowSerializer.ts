@@ -261,12 +261,16 @@ function serializeScheduleFrontmatter(schedule: WorkflowScheduleModel): string[]
   const lines: string[] = [];
   const hasBaseInput = schedule.input !== undefined && Object.keys(schedule.input).length > 0;
   const hasNetworks = Boolean(normalizeScheduleNetworkList(schedule.network));
+  const hasCatchUp = schedule.catchUp === true;
 
   if (isMultiRuleSchedule(schedule)) {
     const validRules = (schedule.rules ?? []).filter((r) => r.expression.trim().length > 0);
     if (validRules.length === 0) return lines;
     lines.push("schedule:");
     lines.push(`  enabled: ${schedule.enabled ? "true" : "false"}`);
+    if (hasCatchUp) {
+      lines.push("  catch_up: true");
+    }
     appendScheduleNetworkLines(lines, schedule.network);
     if (hasBaseInput && schedule.input) {
       lines.push(...serializeYamlKeyValue("  ", 2, "input", schedule.input));
@@ -298,7 +302,7 @@ function serializeScheduleFrontmatter(schedule: WorkflowScheduleModel): string[]
 
   if (!schedule.expression.trim()) return lines;
   const expr = schedule.expression.trim();
-  if (schedule.enabled && !hasBaseInput && !hasNetworks) {
+  if (schedule.enabled && !hasBaseInput && !hasNetworks && !hasCatchUp) {
     lines.push(`schedule: ${JSON.stringify(expr)}`);
     return lines;
   }
@@ -307,6 +311,9 @@ function serializeScheduleFrontmatter(schedule: WorkflowScheduleModel): string[]
   const isInterval = schedule.mode === "interval" || isIntervalExpression(expr);
   lines.push(isInterval ? `  every: ${JSON.stringify(expr)}` : `  cron: ${JSON.stringify(expr)}`);
   lines.push(`  enabled: ${schedule.enabled ? "true" : "false"}`);
+  if (hasCatchUp) {
+    lines.push("  catch_up: true");
+  }
   appendScheduleNetworkLines(lines, schedule.network);
   if (hasBaseInput && schedule.input) {
     lines.push(...serializeYamlKeyValue("  ", 2, "input", schedule.input));

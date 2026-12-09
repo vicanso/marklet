@@ -10,6 +10,7 @@ use chrono::{Duration as ChronoDuration, Local, TimeZone, Utc};
 use marklet_core::config::models::{ModelConfig, PricingCurrency};
 use marklet_core::config::schedule::{
     effective_rule_input, evaluate_schedule_at, preview_next_fires_with_last_fire,
+    schedule_rule_key,
 };
 use marklet_core::config::schedules::{
     parse_schedules_yaml, serialize_schedules_yaml, ManagedServiceConfig,
@@ -605,6 +606,11 @@ impl DaemonState {
         let workspaces = self.store.list_workspaces().await?;
         let last_fire_map = self.scheduler_last_fire.read().await.clone();
         let last_skip_map = self.scheduler_last_skip.read().await.clone();
+        let persisted_rule_states = self
+            .store
+            .list_schedule_rule_states(ws_filter)
+            .await
+            .unwrap_or_default();
         let networks_file = self.load_networks_yaml_best_effort();
         let interfaces = marklet_core::config::networks::list_active_local_interfaces();
         let now_local = Local::now();
@@ -642,14 +648,41 @@ impl DaemonState {
                             .latest_run_for_workflow(&ws.id, &parsed.name)
                             .await?;
                         let mem_ts = last_fire_map.get(&key);
+                        let eval = evaluate_schedule_at(sched, &now_local);
+                        let persisted_ts = eval
+                            .rule_index
+                            .and_then(|idx| sched.rules.get(idx).map(|r| schedule_rule_key(idx, r)))
+                            .and_then(|rk| {
+                                persisted_rule_states.get(&(
+                                    ws.id.clone(),
+                                    parsed.name.clone(),
+                                    rk,
+                                ))
+                            })
+                            .or_else(|| {
+                                sched
+                                    .rules
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(idx, r)| {
+                                        persisted_rule_states.get(&(
+                                            ws.id.clone(),
+                                            parsed.name.clone(),
+                                            schedule_rule_key(idx, r),
+                                        ))
+                                    })
+                                    .max()
+                            });
+                        let effective_mem_or_persisted = persisted_ts.or(mem_ts);
                         let (last_trace_id, last_run_at, last_run_status) = match latest {
                             Some((tid, ts, st)) => (Some(tid), Some(ts), Some(st)),
-                            None => (None, mem_ts.cloned(), None),
+                            None => (None, effective_mem_or_persisted.cloned(), None),
                         };
 
-                        let eval = evaluate_schedule_at(sched, &now_local);
-                        let last_fire_local =
-                            Self::parse_last_fire_local(mem_ts, last_run_at.as_ref());
+                        let last_fire_local = Self::parse_last_fire_local(
+                            effective_mem_or_persisted,
+                            last_run_at.as_ref(),
+                        );
                         let upcoming_runs = if sched.enabled {
                             preview_next_fires_with_last_fire(
                                 sched,
@@ -709,6 +742,7 @@ impl DaemonState {
                             network_status,
                             matched_network,
                             unconfigured_networks,
+                            catch_up: sched.catch_up,
                         });
                     }
                 }

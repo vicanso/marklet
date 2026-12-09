@@ -8350,5 +8350,108 @@ test(
   60_000,
 );
 
+test("serializes and hydrates schedule.catch_up without collapsing to string shorthand", () => {
+  const plainCron = scheduleApiToModel({ cron: "0 9 * * *", enabled: true });
+  expect(plainCron.catchUp).toBeUndefined();
+  expect(scheduleModelToApiSpec(plainCron)).toBe("0 9 * * *");
+
+  const catchUpCron = scheduleApiToModel({
+    cron: "0 9 * * *",
+    enabled: true,
+    catch_up: true,
+  });
+  expect(catchUpCron.catchUp).toBe(true);
+  expect(scheduleModelToApiSpec(catchUpCron)).toEqual({
+    cron: "0 9 * * *",
+    enabled: true,
+    catch_up: true,
+  });
+
+  const multiCatchUp = scheduleApiToModel({
+    enabled: true,
+    catch_up: true,
+    rules: [
+      { window: "09:00-18:00", cron: "0 9 * * *" },
+      { every: "1h" },
+    ],
+  });
+  expect(multiCatchUp.catchUp).toBe(true);
+  expect(scheduleModelToApiSpec(multiCatchUp)).toEqual({
+    enabled: true,
+    catch_up: true,
+    rules: [
+      { window: "09:00-18:00", cron: "0 9 * * *" },
+      { every: "1h" },
+    ],
+  });
+
+  const doc: EditableWorkflowDoc = {
+    name: "morning_digest",
+    title: "Morning Digest",
+    description: "Catches up missed morning run",
+    model: "mock-smart",
+    is_single_prompt: true,
+    max_tool_steps: 4,
+    max_workflow_steps: 10,
+    schedule: catchUpCron,
+    token_budget: null,
+    triggers: [],
+    allowed_actors: [],
+    conversation: null,
+    input_schema: null,
+    output_schema: null,
+    steps: [{ id: "main", type: "llm", terminal: true }],
+    prompts: { main: "Summarize today." },
+  };
+  const md = serializeWorkflowMarkdown(doc);
+  expect(md).toContain("schedule:");
+  expect(md).toContain('cron: "0 9 * * *"');
+  expect(md).toContain("catch_up: true");
+});
+
+test(
+  "ScheduleEditor shows catch_up switch for cron schedules and auto-catch-up note for intervals",
+  async () => {
+    let appRef: Awaited<ReturnType<typeof open>> | null = null;
+    try {
+      const app = await open("./App.tsx", {
+        platform: "macos",
+        width: 1320,
+        height: 840,
+      });
+      appRef = app;
+
+      await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+      await app.press("id:workflow-item-after_sale_qa");
+      await app.waitFor("id:wf-node-start", { timeout: 10_000 });
+      await app.press("id:wf-node-start");
+      await app.waitFor("id:wf-schedule-toggle", { timeout: 10_000 });
+      await app.press("id:wf-schedule-toggle");
+
+      // Default interval mode hides sched-catch-up-switch and shows interval auto-catch-up note
+      await app.waitFor("id:sched-interval-catch-up-note", { timeout: 10_000 });
+      expect(app.shows("id:sched-catch-up-switch")).toBe(false);
+
+      // Switching to Cron mode reveals sched-catch-up-switch and hides interval note
+      await app.press("id:sched-single-mode-cron");
+      await app.waitFor("id:sched-catch-up-switch", { timeout: 10_000 });
+      expect(app.shows("id:sched-interval-catch-up-note")).toBe(false);
+
+      // Toggle catch_up on, then switch back to Interval mode
+      await app.press("id:sched-catch-up-switch");
+      await app.press("id:sched-single-mode-interval");
+      await app.waitFor("id:sched-interval-catch-up-note", { timeout: 10_000 });
+      expect(app.shows("id:sched-catch-up-switch")).toBe(false);
+
+      await app.press("id:wf-schedule-clear-btn");
+    } finally {
+      appRef?.dispose();
+    }
+  },
+  60_000,
+);
+
 
 

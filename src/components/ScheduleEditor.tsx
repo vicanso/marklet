@@ -1,4 +1,4 @@
-import { cleanup, effect, signal, untracked, View } from "nsh";
+import { cleanup, effect, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { schedulePresetLabel } from "../lib/workflowI18n";
 import {
@@ -20,6 +20,7 @@ import {
   Field,
   Input,
   Segmented,
+  Switch,
   Textarea,
   ToggleChip,
   ToggleChipGroup,
@@ -231,6 +232,7 @@ export function ScheduleEditor(props: ScheduleEditorProps) {
       const first = activeRules()[0];
       props.onChange({
         enabled: cur.enabled,
+        catchUp: cur.catchUp,
         mode: first?.mode ?? cur.mode,
         expression: first?.expression || cur.expression || "every 5m",
         input: cur.input,
@@ -276,6 +278,21 @@ export function ScheduleEditor(props: ScheduleEditorProps) {
     commitRules(next);
   };
 
+  const hasCronRule = () => {
+    const cur = props.value;
+    if (editorMode() === "multi") {
+      return activeRules().some(
+        (r) =>
+          r.mode === "cron" ||
+          (!isIntervalExpression(r.expression) && r.expression.trim().split(/\s+/).length === 5),
+      );
+    }
+    return (
+      cur.mode === "cron" ||
+      (!isIntervalExpression(cur.expression) && cur.expression.trim().split(/\s+/).length === 5)
+    );
+  };
+
   return (
     <View
       style={{
@@ -317,8 +334,8 @@ export function ScheduleEditor(props: ScheduleEditorProps) {
               size="small"
               value={props.value.mode}
               options={[
-                { value: "interval", label: L("Interval", "固定间隔") },
-                { value: "cron", label: "Cron" },
+                { value: "interval", label: L("Interval", "固定间隔"), testID: "sched-single-mode-interval" },
+                { value: "cron", label: "Cron", testID: "sched-single-mode-cron" },
               ]}
               onChange={(mode) => {
                 const curExpr = props.value.expression;
@@ -453,6 +470,53 @@ export function ScheduleEditor(props: ScheduleEditorProps) {
           onMoveRule={handleMoveRule}
           onDeleteRule={handleDeleteRule}
         />
+      </If>
+
+      {/* Catch-up policy (ADR-0017) */}
+      <If
+        when={hasCronRule()}
+        else={
+          <Text
+            testID="sched-interval-catch-up-note"
+            style={{ fontSize: 12, color: colors.muted }}
+          >
+            {L(
+              "Interval schedules automatically catch up once after sleep or restart.",
+              "固定间隔定时会在休眠或重启后自动补跑一次。",
+            )}
+          </Text>
+        }
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+          }}
+        >
+          <View style={{ flex: 1, gap: 2 }}>
+            <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
+              {L("Catch up missed runs", "补跑错过的定时")}
+            </Text>
+            <Text style={{ fontSize: 12, color: colors.muted }}>
+              {L(
+                "Run once after sleep, restart, or network absence if a cron time was missed.",
+                "休眠、重启或离线错过 Cron 触发时间后，恢复时自动补跑一次。",
+              )}
+            </Text>
+          </View>
+          <Switch
+            testID="sched-catch-up-switch"
+            checked={Boolean(props.value.catchUp)}
+            onChange={(val) =>
+              props.onChange({
+                ...props.value,
+                catchUp: val ? true : undefined,
+              })
+            }
+          />
+        </View>
       </If>
 
       {/* Base Scheduled Input JSON (Workflows only) */}

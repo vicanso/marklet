@@ -35,9 +35,7 @@ use tokio_util::sync::CancellationToken;
 use crate::services::ServiceManager;
 
 pub use state_panels::{DaemonPanelEntry, PanelSourceResponse};
-pub use triggers_and_scheduler::{
-    check_multi_rule_schedule_due, commit_multi_rule_schedule_due, peek_multi_rule_schedule_due,
-};
+pub use triggers_and_scheduler::{evaluate_schedule_rule_due, ScheduleRuleTickDecision};
 pub use types::{
     default_daemon_port, DaemonConfig, DaemonDiscovery, ManagedServicesOverview, ModelUsageStats,
     ModelsOverview, NetworkProfileOverviewItem, NetworksOverview, RunConversationInput,
