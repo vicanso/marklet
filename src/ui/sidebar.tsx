@@ -1,9 +1,9 @@
 /** The sidebar's row: one look for every entry, with its own context menu. */
 import type { JSX, ViewStyle } from "nsh";
-import { signal, View } from "nsh";
+import { reduceMotion, signal, View } from "nsh";
 import { Button as BaseButton, ContextMenu } from "nsh/base";
 import { MenuPanel, menuBox, menuEnter } from "./menu";
-import { alpha, colors, focusRing } from "./theme";
+import { alpha, colors, focusRing, spring, springTiming } from "./theme";
 import { corner, duration, fill, press, size } from "./tokens";
 import { Tooltip } from "./tooltip";
 
@@ -26,9 +26,9 @@ export function SidebarRow(props: { onPress?: () => void; selected?: boolean; ti
     borderRadius: corner.item,
     borderCurve: "continuous",
     backgroundColor: props.selected ? alpha(colors.text, fill.selected) : menuOpen() ? alpha(colors.text, fill.menuOpen) : "transparent",
-    transitionProperty: "background-color, transform",
-    transitionDuration: duration.settle,
-    transitionTimingFunction: "ease-out",
+    transitionProperty: reduceMotion() ? "background-color" : "background-color, transform",
+    transitionDuration: duration.press,
+    transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.press),
   });
   const row = props.onPress ? (
     <BaseButton
@@ -37,7 +37,7 @@ export function SidebarRow(props: { onPress?: () => void; selected?: boolean; ti
       onPress={props.onPress}
       accessibilityLabel={props.title}
       hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
-      activeStyle={{ transform: [{ scale: press.row }] }}
+      activeStyle={reduceMotion() ? { backgroundColor: alpha(colors.text, fill.press) } : { transform: [{ scale: press.row }] }}
       focusVisibleStyle={focusRing()}
       style={rowStyle()}
     >
@@ -55,7 +55,7 @@ export function SidebarRow(props: { onPress?: () => void; selected?: boolean; ti
   );
   if (!props.menu) return row;
   return (
-    <ContextMenu margin={8} popupStyle={menuBox()} popupStartingStyle={menuEnter()} onOpenChange={({ open }) => menuOpen.set(open)} trigger={row}>
+    <ContextMenu margin={8} popupStyle={menuBox()} popupStartingStyle={menuEnter()} popupEndingStyle={menuEnter()} onOpenChange={({ open }) => menuOpen.set(open)} trigger={row}>
       <MenuPanel>{props.menu}</MenuPanel>
     </ContextMenu>
   );

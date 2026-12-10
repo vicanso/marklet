@@ -125,6 +125,21 @@ impl MarkletNative {
         }
     }
 
+    /// Triggers an asynchronous allocator and idle QuickJS sandbox memory reclamation pass
+    /// (`mi_collect` + platform `malloc_zone_pressure_relief` / `malloc_trim`).
+    pub fn reclaim_memory() {
+        ensure_allocator_reclaim_hook();
+        if let Some(rt) = TOKIO_RT.get() {
+            rt.spawn_blocking(|| {
+                let _ = marklet_core::registry::evict_idle_sandbox_runtimes();
+                marklet_core::memory::reclaim_process_memory();
+            });
+        } else {
+            let _ = marklet_core::registry::evict_idle_sandbox_runtimes();
+            marklet_core::memory::reclaim_process_memory();
+        }
+    }
+
     /// Dispatches a REST API request (`GET`, `POST`, `PUT`, `DELETE`) against the local
     /// daemon (in-process when owned, or HTTP when attached to an external daemon).
     pub async fn request(

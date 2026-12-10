@@ -198,23 +198,29 @@ export function SettingsPage() {
         </Column>
       </Scroll>
 
-      <ModelEditorDialog
-        open={modelDialogOpen()}
-        initial={editingModel()}
-        onOpenChange={(open) => modelDialogOpen.set(open)}
-      />
+      <If when={modelDialogOpen()}>
+        <ModelEditorDialog
+          open={modelDialogOpen()}
+          initial={editingModel()}
+          onOpenChange={(open) => modelDialogOpen.set(open)}
+        />
+      </If>
 
-      <NetworkEditorDialog
-        open={networkDialogOpen()}
-        initial={editingNetwork()}
-        onOpenChange={(open) => networkDialogOpen.set(open)}
-      />
+      <If when={networkDialogOpen()}>
+        <NetworkEditorDialog
+          open={networkDialogOpen()}
+          initial={editingNetwork()}
+          onOpenChange={(open) => networkDialogOpen.set(open)}
+        />
+      </If>
 
-      <QuickRunPresetDialog
-        open={presetDialogOpen()}
-        initial={editingPreset()}
-        onOpenChange={(open) => presetDialogOpen.set(open)}
-      />
+      <If when={presetDialogOpen()}>
+        <QuickRunPresetDialog
+          open={presetDialogOpen()}
+          initial={editingPreset()}
+          onOpenChange={(open) => presetDialogOpen.set(open)}
+        />
+      </If>
 
       <ModalDialog
         open={secretDialogOpen()}

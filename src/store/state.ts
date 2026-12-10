@@ -74,6 +74,7 @@ export const storeSignals = {
   daemonHealth: signal<DaemonHealth | null>(null),
 
   workspaces: signal<WorkspaceRecord[]>([]),
+  defaultWorkspacesDir: signal<string>(""),
   activeWorkspaceId: signal<string>("starter"),
   sessionWorkspaceFilter: signal<string>("all"),
   sessionWorkflowFilter: signal<string>("all"),
@@ -167,6 +168,7 @@ export const storeSignals = {
   storageStats: signal<StorageStatsOverview | null>(null),
 
   newRunModalOpen: signal(false),
+  newWorkspaceModalOpen: signal(false),
   commandPaletteOpen: signal(false),
   windowVisible: signal(true),
   hiddenRunningCount: signal(0),
@@ -223,6 +225,7 @@ export const getDaemonMode = () => storeSignals.daemonMode();
 export const getDaemonHealth = () => storeSignals.daemonHealth();
 
 export const getWorkspaces = () => storeSignals.workspaces();
+export const getDefaultWorkspacesDir = () => storeSignals.defaultWorkspacesDir();
 export const getActiveWorkspaceId = () => storeSignals.activeWorkspaceId();
 export const getSessionWorkspaceFilter = () => storeSignals.sessionWorkspaceFilter();
 export const getSessionWorkflowFilter = () => storeSignals.sessionWorkflowFilter();
@@ -385,6 +388,7 @@ export const isStatsLoading = () => storeSignals.statsLoading();
 export const getStorageStats = () => storeSignals.storageStats();
 
 export const isNewRunModalOpen = () => storeSignals.newRunModalOpen();
+export const isNewWorkspaceModalOpen = () => storeSignals.newWorkspaceModalOpen();
 export const isCommandPaletteOpen = () => storeSignals.commandPaletteOpen();
 export const isWindowVisible = () => storeSignals.windowVisible();
 export const getHiddenRunningCount = () => storeSignals.hiddenRunningCount();
@@ -424,11 +428,42 @@ export function setSidebarOpen(next: boolean) {
   savePersistedSidebarOpen(next);
 }
 
+let memoryReclaimTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function cancelPendingMemoryReclaim(): void {
+  if (memoryReclaimTimer !== null) {
+    clearTimeout(memoryReclaimTimer);
+    memoryReclaimTimer = null;
+  }
+}
+
+export function scheduleMemoryReclaim(delayMs = 2500): void {
+  cancelPendingMemoryReclaim();
+  if (!storeSignals.booted()) return;
+  memoryReclaimTimer = setTimeout(() => {
+    memoryReclaimTimer = null;
+    try {
+      MarkletNative.reclaimMemory?.();
+    } catch {
+      // ignore on older/mocked native module
+    }
+  }, delayMs);
+}
+
 export function closeRunDetail() {
-  storeSignals.runDetailOpen.set(false);
+  const wasOpen = untracked(storeSignals.runDetailOpen);
+  batch(() => {
+    storeSignals.runDetailOpen.set(false);
+    storeSignals.selectedTraceId.set(null);
+    storeSignals.selectedDetail.set(null);
+  });
+  if (wasOpen) {
+    scheduleMemoryReclaim(2500);
+  }
 }
 
 export function closeWorkflowEditor() {
+  const wasOpen = untracked(storeSignals.workflowEditorOpen);
   batch(() => {
     storeSignals.workflowEditorOpen.set(false);
     storeSignals.workflowChooserOpen.set(false);
@@ -441,6 +476,9 @@ export function closeWorkflowEditor() {
     storeSignals.workflowEditorCapturedKey.set("");
     storeSignals.workflowEditorHydratedInputKey.set("");
   });
+  if (wasOpen) {
+    scheduleMemoryReclaim(2500);
+  }
 }
 
 export function setWorkflowChooserOpen(next: boolean) {
@@ -449,6 +487,10 @@ export function setWorkflowChooserOpen(next: boolean) {
 
 export function setNewRunModalOpen(next: boolean) {
   storeSignals.newRunModalOpen.set(next);
+}
+
+export function setNewWorkspaceModalOpen(next: boolean) {
+  storeSignals.newWorkspaceModalOpen.set(next);
 }
 
 export function setCommandPaletteOpen(next: boolean) {

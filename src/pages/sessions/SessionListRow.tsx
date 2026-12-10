@@ -220,11 +220,15 @@ export function SessionListRow(props: SessionListRowProps) {
             variant={runStatusBadgeVariant(status())}
             label={runStatusLabel(status())}
           />
-          <Badge
-            size="sm"
-            variant="neutral"
-            label={originLabel()}
-          />
+          <Text
+            style={{
+              fontSize: 11.5,
+              color: colors.faint,
+              numberOfLines: 1,
+            }}
+          >
+            {originLabel()}
+          </Text>
           <If when={Boolean(origin()?.catch_up)}>
             <Badge
               size="sm"
@@ -274,28 +278,17 @@ export function SessionListRow(props: SessionListRowProps) {
       </View>
 
       <View style={{ alignItems: "flex-end", gap: props.compact ? 2 : 3, flexShrink: 0 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Text
-            style={{
-              fontSize: 13,
-              fontWeight: (totalTokens()?.total_tokens ?? 0) > 0 ? "600" : "400",
-              color: (totalTokens()?.total_tokens ?? 0) > 0 ? colors.text : colors.faint,
-              fontVariant: ["tabular-nums"],
-            }}
-          >
-            {`${totalTokens()?.estimated ? "~" : ""}${formatIntComma(totalTokens()?.total_tokens)} tok`}
-          </Text>
-          <Text style={{ fontSize: 12, color: colors.faint }}>·</Text>
-          <Text
-            style={{
-              fontSize: 12.5,
-              color: (totalTokens()?.total_tokens ?? 0) > 0 ? colors.muted : colors.faint,
-              fontVariant: ["tabular-nums"],
-            }}
-          >
-            {formatDuration(latencyMs())}
-          </Text>
-        </View>
+        <Text
+          style={{
+            fontSize: 12.5,
+            fontWeight: (totalTokens()?.total_tokens ?? 0) > 0 ? "600" : "400",
+            color: (totalTokens()?.total_tokens ?? 0) > 0 ? colors.text : colors.faint,
+            fontVariant: ["tabular-nums"],
+            numberOfLines: 1,
+          }}
+        >
+          {`${totalTokens()?.estimated ? "~" : ""}${formatIntComma(totalTokens()?.total_tokens)} tok · ${formatDuration(latencyMs())}`}
+        </Text>
         <Text
           style={{
             fontSize: 11.5,

@@ -25,7 +25,10 @@ interface ToolsOverviewResponse {
   files?: string[];
 }
 
-function applyToolsOverview(res: ToolsOverviewResponse) {
+function applyToolsOverview(
+  res: ToolsOverviewResponse,
+  opts?: { includeRaw?: boolean; forceRaw?: boolean },
+) {
   batch(() => {
     storeSignals.tools.set(res.tools);
     storeSignals.mcpServers.set(res.mcp_servers);
@@ -39,7 +42,11 @@ function applyToolsOverview(res: ToolsOverviewResponse) {
     if (!nextFiles.includes(getSelectedToolsFile())) {
       storeSignals.selectedToolsFile.set(nextFiles[0] ?? "config/tools.yaml");
     }
-    if (getSelectedToolsFile() === "config/tools.yaml") {
+    if (
+      getSelectedToolsFile() === "config/tools.yaml" &&
+      opts?.includeRaw !== false &&
+      (opts?.forceRaw || storeSignals.toolsYamlDraft() !== "")
+    ) {
       storeSignals.toolsYamlDraft.set(res.raw_yaml);
     }
   });
@@ -48,10 +55,11 @@ function applyToolsOverview(res: ToolsOverviewResponse) {
 export async function refreshTools(workspaceId: string = getActiveWorkspaceId()) {
   const res = await apiJson<ToolsOverviewResponse>(
     "GET",
-    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tools`,
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tools?include_raw=false`,
   );
-  applyToolsOverview(res);
-  if (getSelectedToolsFile() !== "config/tools.yaml") {
+  const hasDraft = storeSignals.toolsYamlDraft() !== "";
+  applyToolsOverview(res, { includeRaw: false });
+  if (hasDraft) {
     await loadToolsRawFile(getSelectedToolsFile(), workspaceId);
   }
 }
@@ -80,7 +88,7 @@ export async function saveToolsYaml(
       : `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/tools/raw?file=${encodeURIComponent(targetFile)}`;
   const res = await apiJson<ToolsOverviewResponse>("PUT", url, { raw_yaml: rawYaml });
   storeSignals.selectedToolsFile.set(targetFile);
-  applyToolsOverview(res);
+  applyToolsOverview(res, { forceRaw: targetFile === "config/tools.yaml" });
   if (targetFile !== "config/tools.yaml") {
     storeSignals.toolsYamlDraft.set(rawYaml);
   }

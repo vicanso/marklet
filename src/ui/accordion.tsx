@@ -9,8 +9,8 @@ import {
 } from "nsh/base";
 import { Icon, type IconName } from "./icons";
 import { cardEdge } from "./settings";
-import { alpha, colors, focusRing, motion } from "./theme";
-import { corner, duration, fill, font, leading, space, touch } from "./tokens";
+import { alpha, colors, focusRing, motion, spring, springTiming } from "./theme";
+import { corner, duration, fill, font, leading, space, touch, tracking } from "./tokens";
 
 interface AccordionCtxValue {
   openValues: () => string[];
@@ -105,7 +105,7 @@ function AccordionChevron(props: { open: boolean }) {
         transform: [{ rotate: props.open ? "90deg" : "0deg" }],
         transitionProperty: reduceMotion() ? "none" : "transform",
         transitionDuration: reduceMotion() ? 0 : duration.settle,
-        transitionTimingFunction: "ease-out",
+        transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.control),
       }}
     >
       <Icon name="chevron" size={14} tint={colors.muted} />
@@ -115,7 +115,7 @@ function AccordionChevron(props: { open: boolean }) {
 
 /**
  * Stacked expandable sections backed by `nsh/base`'s `Accordion`, styled with
- * `colors.surface`, `cardEdge()`, and `duration.settle` chevron rotation.
+ * `colors.surface`, `cardEdge()`, and critically damped `spring.control` chevron rotation.
  */
 export function Accordion(props: AccordionProps): JSX.Element {
   const internal = signal<string[]>(props.defaultValue ?? []);
@@ -249,6 +249,7 @@ export function AccordionTrigger(props: AccordionTriggerProps): JSX.Element {
             style={{
               fontSize: touch ? font.md : font.sm,
               lineHeight: touch ? leading.md : leading.sm,
+              letterSpacing: tracking.body,
               fontWeight: "600",
               color: colors.text,
             }}
@@ -261,6 +262,7 @@ export function AccordionTrigger(props: AccordionTriggerProps): JSX.Element {
             style={{
               fontSize: font.xs,
               lineHeight: leading.xs,
+              letterSpacing: tracking.caption,
               color: colors.muted,
             }}
           >

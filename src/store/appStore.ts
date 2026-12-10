@@ -97,8 +97,10 @@ import {
 } from "./schedulesAndSystemSlice";
 import {
   apiJson,
+  cancelPendingMemoryReclaim,
   getActiveWorkspaceId,
   getPendingAttentionCount,
+  scheduleMemoryReclaim,
   type SettingsTab,
   storeSignals,
   updateDockBadge,
@@ -124,6 +126,7 @@ export {
   type WorkflowDirectoryFilter,
   type WorkflowEditorSelectionTarget,
   activeSection,
+  cancelPendingMemoryReclaim,
   closeRunDetail,
   closeWorkflowEditor,
   getActiveWorkspaceId,
@@ -154,6 +157,7 @@ export {
   getDaemonMode,
   getDaemonUrl,
   getDefaultModel,
+  getDefaultWorkspacesDir,
   getEvalRunsForWorkflow,
   getFeedbackForRun,
   getHiddenRunningCount,
@@ -242,6 +246,7 @@ export {
   isGroupBySession,
   isKnowledgeGapsLoading,
   isNewRunModalOpen,
+  isNewWorkspaceModalOpen,
   isRunDetailOpen,
   isSessionsLoading,
   isSidebarOpen,
@@ -257,6 +262,7 @@ export {
   setModelsYamlDraft,
   setNetworksYamlDraft,
   setNewRunModalOpen,
+  setNewWorkspaceModalOpen,
   setOverviewFocusTarget,
   setSchedulesYamlDraft,
   setSidebarOpen,
@@ -477,7 +483,9 @@ export function hideMainWindowToTray() {
   storeSignals.newRunModalOpen.set(false);
   if (hasDetached) {
     void disposeNonDetachedPanels();
+    scheduleMemoryReclaim(800);
   } else {
+    cancelPendingMemoryReclaim();
     void disposeAllPanels();
   }
   pruneStreamingOutputs();
@@ -539,6 +547,7 @@ export async function syncAfterWindowReopen(): Promise<void> {
 }
 
 export function revealMainWindow() {
+  cancelPendingMemoryReclaim();
   const wasHidden = !storeSignals.windowVisible();
   setToastSuppressed(false);
   try {
@@ -670,6 +679,9 @@ export function selectSection(next: AppSection) {
     captureOverviewVisitBaseline();
   }
   storeSignals.section.set(next);
+  if (storeSignals.booted() && next !== prev) {
+    scheduleMemoryReclaim(2500);
+  }
   if (!storeSignals.booted() && storeSignals.daemonHealth() === null) {
     return;
   }
@@ -831,12 +843,16 @@ export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
         preferencesPath?: string;
       };
       const fallbackPrefsPath = info.markletHome ? `${info.markletHome}/config/preferences.yaml` : "";
+      const inferredWsRoot = inferDefaultWorkspacesDir(info.markletHome, info.workspaces);
       let resolvedWs = info.workspaces[0]?.id ?? "starter";
       batch(() => {
         storeSignals.daemonUrl.set(info.daemonUrl);
         storeSignals.daemonMode.set(info.mode);
         storeSignals.daemonHealth.set(info.health);
         storeSignals.workspaces.set(info.workspaces);
+        if (inferredWsRoot) {
+          storeSignals.defaultWorkspacesDir.set(inferredWsRoot);
+        }
         storeSignals.pendingApprovals.set(info.pendingApprovals ?? []);
         updateDockBadge(getPendingAttentionCount());
 
@@ -966,14 +982,69 @@ export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
   return run;
 }
 
+function inferDefaultWorkspacesDir(markletHome?: string, workspaces?: WorkspaceRecord[]): string {
+  const cleanHome = markletHome?.trim().replace(/[\\/]+$/, "");
+  if (cleanHome) {
+    return `${cleanHome}/workspaces`;
+  }
+  const starterPath = workspaces?.find((w) => w.id === "starter")?.path?.trim();
+  if (starterPath && (starterPath.endsWith("/starter") || starterPath.endsWith("\\starter"))) {
+    return starterPath.slice(0, -8);
+  }
+  return "";
+}
+
+export async function refreshWorkspacesList(): Promise<void> {
+  const wsRes = await apiJson<{ workspaces: WorkspaceRecord[]; default_workspaces_dir?: string }>(
+    "GET",
+    "/api/v1/workspaces",
+  );
+  batch(() => {
+    storeSignals.workspaces.set(wsRes.workspaces);
+    const nextDefault =
+      wsRes.default_workspaces_dir?.trim() || inferDefaultWorkspacesDir(undefined, wsRes.workspaces);
+    if (nextDefault) {
+      storeSignals.defaultWorkspacesDir.set(nextDefault);
+    }
+  });
+}
+
+export async function createWorkspace(opts: {
+  name: string;
+  path?: string;
+  template: "blank" | "starter";
+}): Promise<WorkspaceRecord> {
+  const trimmedName = opts.name.trim();
+  if (!trimmedName) {
+    throw new Error(L("Workspace name cannot be empty.", "工作区名称不能为空。"));
+  }
+  const trimmedPath = opts.path?.trim();
+  const res = await apiJson<{ workspace: WorkspaceRecord }>("POST", "/api/v1/workspaces", {
+    name: trimmedName,
+    path: trimmedPath || undefined,
+    seed_if_empty: opts.template === "starter",
+    create_if_missing: true,
+  });
+  await refreshWorkspacesList();
+  await selectWorkspace(res.workspace.id);
+  pushToast({
+    title: L(
+      `Created workspace "${res.workspace.name}"`,
+      `已创建工作区「${res.workspace.name}」`,
+    ),
+    tone: "success",
+  });
+  return res.workspace;
+}
+
 export async function registerWorkspacePath(path: string, name?: string): Promise<void> {
   const res = await apiJson<{ workspace: WorkspaceRecord }>("POST", "/api/v1/workspaces", {
     path,
     name: name || undefined,
     seed_if_empty: true,
+    create_if_missing: true,
   });
-  const wsRes = await apiJson<{ workspaces: WorkspaceRecord[] }>("GET", "/api/v1/workspaces");
-  storeSignals.workspaces.set(wsRes.workspaces);
+  await refreshWorkspacesList();
   await selectWorkspace(res.workspace.id);
   pushToast({
     title: L(`Added workspace ${res.workspace.name}`, `已添加工作区 ${res.workspace.name}`),
@@ -996,10 +1067,10 @@ export async function removeWorkspace(id: string): Promise<void> {
     storeSignals.detachedPanels.set(nextDetached);
     savePersistedDetachedPanels(nextDetached);
   }
-  const wsRes = await apiJson<{ workspaces: WorkspaceRecord[] }>("GET", "/api/v1/workspaces");
-  storeSignals.workspaces.set(wsRes.workspaces);
+  await refreshWorkspacesList();
+  const wsList = storeSignals.workspaces();
   if (getActiveWorkspaceId() === id) {
-    const fallback = wsRes.workspaces[0]?.id ?? "starter";
+    const fallback = wsList[0]?.id ?? "starter";
     await selectWorkspace(fallback);
   }
   pushToast({ title: L("Removed workspace", "已移除工作区"), tone: "info" });
@@ -1015,8 +1086,7 @@ export async function renameWorkspace(id: string, name: string): Promise<Workspa
     `/api/v1/workspaces/${encodeURIComponent(id)}`,
     { name: trimmed },
   );
-  const wsRes = await apiJson<{ workspaces: WorkspaceRecord[] }>("GET", "/api/v1/workspaces");
-  storeSignals.workspaces.set(wsRes.workspaces);
+  await refreshWorkspacesList();
   pushToast({
     title: L(
       `Renamed workspace to "${res.workspace.name}"`,

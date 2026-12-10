@@ -5,7 +5,6 @@ import {
   alpha,
   Badge,
   Button,
-  Collapsible,
   colors,
   Column,
   corner,
@@ -175,27 +174,24 @@ function ToolRowEntry(props: {
           </If>
         </View>
 
-        <Collapsible
-          open={expanded()}
-          content={
-            <ToolTestFormSection
-              toolName={props.tool.name}
-              parameters={props.tool.parameters}
-              schemaFields={schemaFields()}
-              testInputMode={props.testInputMode}
-              showRawSchema={props.showRawSchema}
-              testFormValues={props.testFormValues}
-              testArgsJson={props.testArgsJson}
-              testResult={props.testResult}
-              testing={props.testing}
-              onSwitchTestInputMode={props.onSwitchTestInputMode}
-              onToggleRawSchema={props.onToggleRawSchema}
-              onTestFormValueChange={props.onTestFormValueChange}
-              onTestArgsJsonChange={props.onTestArgsJsonChange}
-              onRunTest={props.onRunTest}
-            />
-          }
-        />
+        <If when={expanded()}>
+          <ToolTestFormSection
+            toolName={props.tool.name}
+            parameters={props.tool.parameters}
+            schemaFields={schemaFields()}
+            testInputMode={props.testInputMode}
+            showRawSchema={props.showRawSchema}
+            testFormValues={props.testFormValues}
+            testArgsJson={props.testArgsJson}
+            testResult={props.testResult}
+            testing={props.testing}
+            onSwitchTestInputMode={props.onSwitchTestInputMode}
+            onToggleRawSchema={props.onToggleRawSchema}
+            onTestFormValueChange={props.onTestFormValueChange}
+            onTestArgsJsonChange={props.onTestArgsJsonChange}
+            onRunTest={props.onRunTest}
+          />
+        </If>
       </View>
     </SettingsItem>
   );

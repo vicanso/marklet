@@ -320,6 +320,7 @@ export function parseToolArgInput(
 /** Preview inferred JSON Schema for bash/http/sql/ts tools omitting explicit `parameters`. */
 export function inferClientToolParameters(opts: {
   toolType: "bash" | "http" | "ts" | "sql";
+  codeText?: string;
   argsLines: string[];
   url: string;
   headersText: string;
@@ -344,7 +345,9 @@ export function inferClientToolParameters(opts: {
     }
   } else {
     const sources: string[] =
-      opts.toolType === "bash" ? [...opts.argsLines] : [opts.url, opts.headersText, opts.bodyText];
+      opts.toolType === "bash"
+        ? [opts.codeText ?? "", ...opts.argsLines]
+        : [opts.url, opts.headersText, opts.bodyText];
     const re = /\{\{\s*([A-Za-z0-9_.-]+)(\?)?\s*\}\}/g;
     for (const src of sources) {
       for (const m of src.matchAll(re)) {

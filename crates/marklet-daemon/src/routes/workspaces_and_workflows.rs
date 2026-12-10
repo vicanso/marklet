@@ -98,15 +98,21 @@ pub(super) async fn list_workspaces(
         .list_workspaces()
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(json!({ "workspaces": list })))
+    Ok(Json(json!({
+        "workspaces": list,
+        "default_workspaces_dir": state.marklet_home.join("workspaces").to_string_lossy().to_string(),
+    })))
 }
 
 #[derive(Deserialize)]
 pub(super) struct CreateWorkspaceBody {
     name: Option<String>,
-    path: String,
+    #[serde(default)]
+    path: Option<String>,
     #[serde(default = "default_true")]
     seed_if_empty: bool,
+    #[serde(default)]
+    create_if_missing: bool,
 }
 
 fn default_true() -> bool {
@@ -118,7 +124,12 @@ pub(super) async fn create_workspace(
     Json(body): Json<CreateWorkspaceBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let ws = state
-        .register_workspace(body.name, &body.path, body.seed_if_empty)
+        .create_workspace(
+            body.name,
+            body.path.as_deref(),
+            body.seed_if_empty,
+            body.create_if_missing,
+        )
         .await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({ "workspace": ws })))

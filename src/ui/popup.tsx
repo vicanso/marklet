@@ -1,34 +1,43 @@
 // The popup families' one surface and the motion they come in with.
 import type { JSX, MotionSpec, ViewStyle } from "nsh";
-import { createMotion, Easing, View } from "nsh";
+import { createMotion, Easing, reduceMotion, View } from "nsh";
 import { Icon } from "./icons";
-import { finish } from "./theme";
+import { colors, spring } from "./theme";
+import { corner, duration, menuGlass, space } from "./tokens";
 
 /** The side of its trigger a popup is on. */
 export type PopupSide = "top" | "bottom" | "left" | "right";
 
 /**
  * The surface every anchored popup shares (menus, popovers, a select's
- * list): the floating tier, one edge, a soft shadow, 10-point corners and
- * 4 points around its rows (Design Guides, "Surfaces and elevation").
+ * list): light floating glass (`menuGlass`) at `corner.field` with `4pt` padding.
  */
-export const popupSurface = (): ViewStyle => ({ borderRadius: 10, borderWidth: 1, padding: 4, ...finish.menu });
+export const popupSurface = (): ViewStyle => ({ padding: space.xs, ...menuGlass(colors.popover, corner.field) });
 
 /** Where a popup grows from: the edge that faces its trigger. */
 const origins: Record<PopupSide, string> = { bottom: "top", top: "bottom", left: "right", right: "left" };
 
+/** Trigger-facing `transformOrigin` for anchored popups and menus. */
+export const popupOrigin = (side: PopupSide = "bottom"): string => origins[side];
+
 /**
- * How a popup comes in, as shadcn/ui's popups do (`fade-in-0 zoom-in-95
- * slide-in-from-*`, gpui-component's 150 ms): it fades up from nothing,
- * grows from 96 % and slides the last `distance` points out of its
- * trigger's edge, decelerating into place. Reduced motion lands it at once.
+ * Anchored popup entrance (`popIn`): emerges from its trigger edge using a
+ * critically damped Apple spring (`spring.control`, zero overshoot). Under
+ * `reduceMotion()`, plays a crisp `160ms` opacity cross-fade instead of motion.
  */
 export function popIn(side: PopupSide = "bottom", distance = 4): MotionSpec {
+  if (reduceMotion()) {
+    return {
+      duration: duration.fade,
+      easing: Easing.out(Easing.cubic),
+      ignoreReduceMotion: true,
+      keyframes: { opacity: [0, 1] },
+    };
+  }
   const away = side === "top" || side === "left" ? distance : -distance;
   const axis = side === "top" || side === "bottom" ? "translateY" : "translateX";
   return {
-    duration: 150,
-    easing: Easing.bezier(0.16, 1, 0.3, 1),
+    spring: spring.control,
     keyframes: { opacity: [0, 1], scale: [0.96, 1], [axis]: [away, 0] },
   };
 }
@@ -43,7 +52,7 @@ export function popIn(side: PopupSide = "bottom", distance = 4): MotionSpec {
 export function PopIn(props: { side?: PopupSide; testID?: string; class?: string; style?: ViewStyle; children: JSX.Element }) {
   const m = createMotion({ enter: popIn(props.side) });
   return (
-    <View testID={props.testID} class={props.class} style={[props.style ?? null, { transformOrigin: origins[props.side ?? "bottom"], ...m.style }]}>
+    <View testID={props.testID} class={props.class} style={[props.style ?? null, { transformOrigin: popupOrigin(props.side), ...m.style }]}>
       {props.children}
     </View>
   );
@@ -57,7 +66,7 @@ export function PopIn(props: { side?: PopupSide; testID?: string; class?: string
 export function createPresence(side: PopupSide = "top") {
   const m = createMotion({ initial: { opacity: 0 } });
   return {
-    style: { transformOrigin: origins[side], ...m.style } satisfies ViewStyle,
+    style: { transformOrigin: popupOrigin(side), ...m.style } satisfies ViewStyle,
     show: () => void m.play(popIn(side, 3)),
     hide: () => {
       m.stop();

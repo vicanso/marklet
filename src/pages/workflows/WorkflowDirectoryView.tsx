@@ -6,6 +6,7 @@ import {
 import { TokenBudgetBadge } from "../../components/TokenBudgetView";
 import { L } from "../../lib/i18n";
 import { getUiDensity } from "../../lib/preferences";
+import { formatScheduleExpression } from "../../lib/workflowI18n";
 import { applyTemplateIdentity } from "../../lib/workflowTemplates";
 import {
   closeWorkflowEditor,
@@ -448,9 +449,10 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                     const scheduleLabel = () => {
                       const nets = (wf().schedule!.network ?? []).map((n) => n.trim()).filter(Boolean);
                       const netSuffix = nets.length > 0 ? ` · @${nets.join(",")}` : "";
+                      const exprText = formatScheduleExpression(wf().schedule!.expression);
                       return wf().schedule!.enabled
-                        ? `${L(`Schedule · ${wf().schedule!.expression}`, `定时 · ${wf().schedule!.expression}`)}${netSuffix}`
-                        : `${L(`Paused · ${wf().schedule!.expression}`, `已暂停 · ${wf().schedule!.expression}`)}${netSuffix}`;
+                        ? `${L(`Schedule · ${exprText}`, `定时 · ${exprText}`)}${netSuffix}`
+                        : `${L(`Paused · ${exprText}`, `已暂停 · ${exprText}`)}${netSuffix}`;
                     };
 
                     return (

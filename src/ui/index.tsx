@@ -1,10 +1,11 @@
 import type { JSX, ViewStyle } from "nsh";
-import { effect, Text, View } from "nsh";
+import { cleanup, effect, Text, View } from "nsh";
 import { reduceMotion } from "nsh";
 import { type AnimatedValue, createAnimatedValue } from "nsh";
 import { platform } from "nsh";
 import { Button as BaseButton, Progress } from "nsh/base";
-import { alpha, colors, finish, focusRing, motion, toneColor, type Tone } from "./theme";
+import { alpha, colors, finish, focusRing, motion, spring, toneColor, type Tone } from "./theme";
+import { tracking } from "./tokens";
 
 export * from "./theme";
 export { Segmented, TabStrip, TabStripItem } from "./segmented";
@@ -47,8 +48,12 @@ export function Press(props: {
       selected={props.accessibilityState?.selected}
       hoverStyle={props.disabled ? undefined : (props.hoverStyle ?? { opacity: 0.86 })}
       focusVisibleStyle={focusRing()}
-      onPressDown={() => s.spring(props.scale ?? 0.97, motion.press)}
-      onPressUp={() => s.spring(1, motion.press)}
+      onPressDown={() => {
+        if (!reduceMotion()) void s.spring(props.scale ?? 0.97, spring.press);
+      }}
+      onPressUp={() => {
+        if (!reduceMotion()) void s.spring(1, spring.press);
+      }}
       role={props.role ?? "button"}
       accessibilityLabel={props.accessibilityLabel}
       accessibilityState={props.accessibilityState}
@@ -61,18 +66,27 @@ export function Press(props: {
 }
 
 /**
- * Fades and lifts its content in once mounted; `index` staggers siblings
- * (40 ms apart). `flex` lets it wrap a page that fills its parent.
+ * Fades and lifts its content in once mounted via `spring.surface` (`12pt` rise); `index` staggers siblings
+ * (`40 ms` apart). Under `reduceMotion()`, falls back to a `160ms` opacity cross-fade with zero slide.
  */
 export function Appear(props: { index?: number; flex?: boolean; children: JSX.Element }) {
   const t = createAnimatedValue(0);
-  t.timing(1, { ...motion.enter, delay: Math.min(8, props.index ?? 0) * 40 });
+  const reduced = reduceMotion();
+  const delay = Math.min(8, props.index ?? 0) * 40;
+  if (reduced) {
+    void t.timing(1, { ...motion.enter, delay });
+  } else if (delay > 0) {
+    const id = setTimeout(() => void t.spring(1, spring.surface), delay);
+    cleanup(() => clearTimeout(id));
+  } else {
+    void t.spring(1, spring.surface);
+  }
   return (
     <View
       style={{
         flex: props.flex ? 1 : undefined,
         opacity: t,
-        transform: [{ translateY: t.interpolate({ inputRange: [0, 1], outputRange: [14, 0] }) }],
+        transform: [{ translateY: reduced ? 0 : t.interpolate({ inputRange: [0, 1], outputRange: [12, 0] }) }],
       }}
     >
       {props.children}
@@ -128,8 +142,8 @@ function SectionHead(props: { title: string; subtitle?: JSX.Element; right?: JSX
         <Text
           style={
             pointer
-              ? { fontSize: density.title, fontWeight: "600", color: colors.text }
-              : { fontSize: 15, fontWeight: "600", color: colors.text }
+              ? { fontSize: density.title, letterSpacing: tracking.meta, fontWeight: "600", color: colors.text }
+              : { fontSize: 15, letterSpacing: tracking.section, fontWeight: "600", color: colors.text }
           }
         >
           {props.title}

@@ -1,6 +1,6 @@
 import { Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import { formatPreviewFireTime } from "../../lib/workflowI18n";
+import { formatPreviewFireTime, formatScheduleExpression } from "../../lib/workflowI18n";
 import type { SchedulePreviewResult } from "../../store/types";
 import {
   alpha,
@@ -73,8 +73,8 @@ export function SchedulePreviewPanel(props: {
                     size="sm"
                     variant="info"
                     label={L(
-                      `Active: ${props.previewResult!.active_rule_label}`,
-                      `当前命中：${props.previewResult!.active_rule_label}`,
+                      `Active: ${formatScheduleExpression(props.previewResult!.active_rule_label!)}`,
+                      `当前命中：${formatScheduleExpression(props.previewResult!.active_rule_label!)}`,
                     )}
                   />
                 </If>

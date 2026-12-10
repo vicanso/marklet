@@ -1,4 +1,4 @@
-import { effect, Scroll, signal, View } from "nsh";
+import { cleanup, effect, Scroll, signal, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { getEditorFontSize } from "../lib/preferences";
 import {
@@ -13,12 +13,14 @@ import {
   getMcpServers,
   getMcpUsedBy,
   getSchedulesYamlDraft,
+  getSelectedToolsFile,
   getServiceStatuses,
   getToolConfigs,
   getTools,
   getToolsTab,
   getToolUsedBy,
   getToolsYamlDraft,
+  loadToolsRawFile,
   reconnectMcpServer,
   refreshServices,
   restartManagedService,
@@ -123,6 +125,18 @@ export function ToolsMcpPage() {
     if (tab() === "services") {
       void refreshServices();
     }
+  });
+
+  effect(() => {
+    if (tab() === "tools" && showToolsYaml()) {
+      void loadToolsRawFile(untracked(getSelectedToolsFile));
+    } else {
+      setToolsYamlDraft("");
+    }
+  });
+
+  cleanup(() => {
+    setToolsYamlDraft("");
   });
 
   const openNewConn = () => {
@@ -459,51 +473,51 @@ export function ToolsMcpPage() {
             <Scroll style={{ flex: 1 }}>
               <ToolsRegistryView
                 allTools={getTools()}
-                builtinTools={toolViews().builtinTools}
-                filteredTools={toolViews().filteredTools}
-                allCount={toolViews().allCount}
-                builtinCount={toolViews().builtinCount}
-                customCount={toolViews().customCount}
-                connectionCount={toolViews().connectionCount}
-                mcpCount={toolViews().mcpCount}
-                mcpServers={getMcpServers()}
-                mcpUsedBy={getMcpUsedBy()}
-                expandedMcpName={expandedMcpName()}
-                reconnectingMcp={reconnecting()}
-                toolUsedBy={getToolUsedBy()}
-                toolSourceFilter={toolSourceFilter()}
-                toolSearch={toolSearch()}
-                selectedToolName={selectedToolName()}
-                testInputMode={testInputMode()}
-                showRawSchema={showRawSchema()}
-                testFormValues={testFormValues()}
-                testArgsJson={testArgsJson()}
-                testResult={testResult()}
-                testing={testingTool()}
-                togglingApproval={togglingApproval()}
-                onToolSourceFilterChange={(v) => toolSourceFilter.set(v)}
-                onToolSearchChange={(val) => toolSearch.set(val)}
-                onToggleTool={handleToggleTool}
-                onToggleMcpApproval={(srv, tname, checked) =>
-                  void handleToggleMcpApproval(srv, tname, checked)
-                }
-                onEditTool={openEditTool}
-                onDeleteTool={(name) => void handleDeleteTool(name)}
-                onSwitchTestInputMode={handleSwitchTestInputMode}
-                onToggleRawSchema={() => showRawSchema.set(!showRawSchema())}
-                onTestFormValueChange={(key, val) =>
-                  testFormValues.update((prev) => ({ ...prev, [key]: val }))
-                }
-                onTestArgsJsonChange={(val) => testArgsJson.set(val)}
-                onRunTest={(name, schema) => void handleRunTest(name, schema)}
-                onNewTool={openNewTool}
-                onAddMcp={openNewMcp}
-                onToggleMcp={(name) => expandedMcpName.set(expandedMcpName() === name ? null : name)}
-                onEditMcp={openEditMcp}
-                onDeleteMcp={(name) => void handleDeleteMcp(name)}
-                onReconnectMcp={(name) => void handleReconnect(name)}
-                onInspectMcpTool={handleInspectMcpTool}
-              />
+              builtinTools={toolViews().builtinTools}
+              filteredTools={toolViews().filteredTools}
+              allCount={toolViews().allCount}
+              builtinCount={toolViews().builtinCount}
+              customCount={toolViews().customCount}
+              connectionCount={toolViews().connectionCount}
+              mcpCount={toolViews().mcpCount}
+              mcpServers={getMcpServers()}
+              mcpUsedBy={getMcpUsedBy()}
+              expandedMcpName={expandedMcpName()}
+              reconnectingMcp={reconnecting()}
+              toolUsedBy={getToolUsedBy()}
+              toolSourceFilter={toolSourceFilter()}
+              toolSearch={toolSearch()}
+              selectedToolName={selectedToolName()}
+              testInputMode={testInputMode()}
+              showRawSchema={showRawSchema()}
+              testFormValues={testFormValues()}
+              testArgsJson={testArgsJson()}
+              testResult={testResult()}
+              testing={testingTool()}
+              togglingApproval={togglingApproval()}
+              onToolSourceFilterChange={(v) => toolSourceFilter.set(v)}
+              onToolSearchChange={(val) => toolSearch.set(val)}
+              onToggleTool={handleToggleTool}
+              onToggleMcpApproval={(srv, tname, checked) =>
+                void handleToggleMcpApproval(srv, tname, checked)
+              }
+              onEditTool={openEditTool}
+              onDeleteTool={(name) => void handleDeleteTool(name)}
+              onSwitchTestInputMode={handleSwitchTestInputMode}
+              onToggleRawSchema={() => showRawSchema.set(!showRawSchema())}
+              onTestFormValueChange={(key, val) =>
+                testFormValues.update((prev) => ({ ...prev, [key]: val }))
+              }
+              onTestArgsJsonChange={(val) => testArgsJson.set(val)}
+              onRunTest={(name, schema) => void handleRunTest(name, schema)}
+              onNewTool={openNewTool}
+              onAddMcp={openNewMcp}
+              onToggleMcp={(name) => expandedMcpName.set(expandedMcpName() === name ? null : name)}
+              onEditMcp={openEditMcp}
+              onDeleteMcp={(name) => void handleDeleteMcp(name)}
+              onReconnectMcp={(name) => void handleReconnect(name)}
+              onInspectMcpTool={handleInspectMcpTool}
+            />
             </Scroll>
           }
         >

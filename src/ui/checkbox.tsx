@@ -4,7 +4,7 @@ import { Checkbox as BaseCheckbox } from "nsh/base";
 import { Icon } from "./icons";
 import { follow } from "./index";
 import { alpha, colors, focusRing, motion } from "./theme";
-import { corner, duration, edge, font, leading, press, space, touch } from "./tokens";
+import { corner, duration, edge, font, leading, press, space, touch, tracking } from "./tokens";
 
 export interface CheckboxProps {
   /** Checked state owned by the caller. */
@@ -135,6 +135,7 @@ export function Checkbox(props: CheckboxProps): JSX.Element {
               style={{
                 fontSize: sm() ? font.xs : font.sm,
                 lineHeight: labelLine(),
+                letterSpacing: sm() ? tracking.caption : tracking.body,
                 fontWeight: "500",
                 color: props.invalid ? colors.danger : colors.text,
               }}
@@ -147,6 +148,7 @@ export function Checkbox(props: CheckboxProps): JSX.Element {
               style={{
                 fontSize: font.xs,
                 lineHeight: leading.xs,
+                letterSpacing: tracking.caption,
                 color: colors.muted,
               }}
             >

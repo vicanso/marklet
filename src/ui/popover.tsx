@@ -7,8 +7,8 @@ import {
   type Placement,
   Popover as BasePopover,
 } from "nsh/base";
-import { PopIn, popupSurface } from "./popup";
-import { finish } from "./theme";
+import { PopIn, popupOrigin, popupSurface } from "./popup";
+import { spring, springTiming } from "./theme";
 import { duration, space } from "./tokens";
 
 export interface PopoverProps {
@@ -61,18 +61,31 @@ export interface HoverCardProps {
   children: JSX.Element;
 }
 
-const popupExitStyle = () =>
-  reduceMotion() ? undefined : ({ opacity: 0, transform: [{ scale: 0.96 }] } satisfies ViewStyle);
+const popupExitStyle = (side: Placement): ViewStyle => {
+  if (reduceMotion()) return { opacity: 0 };
+  const away = side === "top" || side === "left" ? 4 : -4;
+  const slide = side === "top" || side === "bottom" ? { translateY: away } : { translateX: away };
+  return { opacity: 0, filter: "blur(4px)", transform: [{ scale: 0.96 }, slide] };
+};
 
-const popupTransitionStyle = (): ViewStyle => ({
-  transitionProperty: reduceMotion() ? "none" : "opacity, transform",
-  transitionDuration: reduceMotion() ? 0 : duration.quick,
-  transitionTimingFunction: "ease-in",
+const popupTransitionStyle = (side: Placement): ViewStyle => ({
+  transformOrigin: popupOrigin(side),
+  filter: "none",
+  ...(reduceMotion()
+    ? {
+        transitionProperty: "opacity",
+        transitionDuration: duration.fade,
+        transitionTimingFunction: "ease-out",
+      }
+    : {
+        transitionProperty: "opacity, transform, filter",
+        transitionTimingFunction: springTiming(spring.control),
+      }),
 });
 
 /**
  * Anchored popover wrapping `nsh/base`'s `Popover` with `popupSurface()`,
- * `finish.menu`, `PopIn` (`popIn`), Escape dismissal, and `reduceMotion()` support.
+ * trigger-anchored `PopIn` (`spring.control`), Escape dismissal, and `reduceMotion()` cross-fade.
  */
 export function Popover(props: PopoverProps): JSX.Element {
   const resolvedSide = signal<Placement>(props.placement ?? "bottom");
@@ -89,8 +102,8 @@ export function Popover(props: PopoverProps): JSX.Element {
       margin={props.margin ?? 8}
       closeOnEscape={props.closeOnEscape ?? true}
       closeOnPressOutside={props.closeOnPressOutside ?? true}
-      popupStyle={popupTransitionStyle()}
-      popupEndingStyle={popupExitStyle()}
+      popupStyle={popupTransitionStyle(resolvedSide())}
+      popupEndingStyle={popupExitStyle(resolvedSide())}
       onOpenChange={
         props.onOpenChange ? ({ open, reason }) => props.onOpenChange?.(open, reason) : undefined
       }
@@ -106,7 +119,6 @@ export function Popover(props: PopoverProps): JSX.Element {
         testID={props.contentTestID ?? (props.testID ? `${props.testID}-content` : undefined)}
         style={{
           ...popupSurface(),
-          ...finish.menu,
           padding: props.padding ?? space.lg,
           minWidth: props.minWidth ?? 220,
           maxWidth: props.maxWidth ?? 380,
@@ -121,7 +133,7 @@ export function Popover(props: PopoverProps): JSX.Element {
 
 /**
  * Hover/focus preview card wrapping `nsh/base`'s `HoverCard` with the shared
- * `popupSurface()`, `finish.menu`, `PopIn`, and `reduceMotion()` contract.
+ * `popupSurface()`, trigger-anchored `PopIn`, and `reduceMotion()` cross-fade contract.
  */
 export function HoverCard(props: HoverCardProps): JSX.Element {
   const resolvedSide = signal<Placement>(props.placement ?? "bottom");
@@ -138,8 +150,8 @@ export function HoverCard(props: HoverCardProps): JSX.Element {
       align={props.align ?? "center"}
       offset={props.offset ?? 6}
       margin={props.margin ?? 8}
-      popupStyle={popupTransitionStyle()}
-      popupEndingStyle={popupExitStyle()}
+      popupStyle={popupTransitionStyle(resolvedSide())}
+      popupEndingStyle={popupExitStyle(resolvedSide())}
       onOpenChange={
         props.onOpenChange ? ({ open, reason }) => props.onOpenChange?.(open, reason) : undefined
       }
@@ -153,7 +165,6 @@ export function HoverCard(props: HoverCardProps): JSX.Element {
         testID={props.contentTestID ?? (props.testID ? `${props.testID}-content` : undefined)}
         style={{
           ...popupSurface(),
-          ...finish.menu,
           padding: props.padding ?? space.lg,
           minWidth: props.minWidth ?? 220,
           maxWidth: props.maxWidth ?? 360,

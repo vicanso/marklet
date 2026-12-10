@@ -1,4 +1,4 @@
-import { keymap, Scroll, signal, Text, View, type JSX, type Signal } from "nsh";
+import { keymap, reduceMotion, Scroll, signal, Text, View, type JSX, type Signal } from "nsh";
 import { L } from "../lib/i18n";
 import {
   getQuickRunPresets,
@@ -32,6 +32,7 @@ import {
   selectWorkspace,
   setCommandPaletteOpen,
   setNewRunModalOpen,
+  setNewWorkspaceModalOpen,
   setSettingsTab,
   setSidebarOpen,
   startWorkflowRun,
@@ -41,6 +42,7 @@ import {
   alpha,
   Badge,
   Button,
+  chromeGlass,
   colors,
   corner,
   Count,
@@ -61,6 +63,9 @@ import {
   Separator,
   SidebarRow,
   size,
+  spring,
+  springTiming,
+  tracking,
   WindowTitleBar,
 } from "../ui";
 import { QuickRunPresetDialog } from "./QuickRunPresetDialog";
@@ -81,7 +86,7 @@ function SideHeading(props: {
   const handleToggle = o ? () => o.set(!o()) : props.onToggle;
   const headingContent = (
     <>
-      <Text style={{ flexShrink: 1, fontSize: 12, fontWeight: "600", color: colors.muted, letterSpacing: 0.4 }}>
+      <Text style={{ flexShrink: 1, fontSize: 12, fontWeight: "600", color: colors.muted, letterSpacing: tracking.eyebrow }}>
         {props.title}
       </Text>
       <If when={collapsible}>
@@ -238,17 +243,17 @@ export function Sidebar() {
     );
 
   return (
-    <View style={{ flex: 1, minWidth: 0 }}>
+    <View style={{ flex: 1, minWidth: 0, ...chromeGlass(colors.sidebar) }}>
       {/* Title header row aligned level with macOS traffic lights */}
       <WindowTitleBar
         style={{
           height: size.bar,
-          paddingLeft: 18,
+          paddingLeft: 12,
           paddingRight: 10,
           gap: 10,
         }}
       >
-        <Text style={{ flex: 1, fontSize: 16, fontWeight: "600", color: colors.text }}>Marklet</Text>
+        <Text style={{ flex: 1, fontSize: 16, lineHeight: 22, letterSpacing: tracking.title, fontWeight: "600", color: colors.text }}>Marklet</Text>
         <IconButton
           icon="sidebar"
           label={L("Hide sidebar", "收起侧栏")}
@@ -270,7 +275,7 @@ export function Sidebar() {
                   testID="workspace-switcher"
                   accessibilityLabel={activeWs()?.name ?? L("Workspace switcher", "切换工作区")}
                   hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-                  activeStyle={{ transform: [{ scale: press.row }] }}
+                  activeStyle={reduceMotion() ? { backgroundColor: alpha(colors.text, fill.ghostPress) } : { transform: [{ scale: press.row }] }}
                   style={{
                     minHeight: size.row,
                     minWidth: 0,
@@ -283,9 +288,9 @@ export function Sidebar() {
                     paddingHorizontal: 10,
                     borderRadius: corner.item,
                     borderCurve: "continuous",
-                    transitionProperty: "background-color, transform",
-                    transitionDuration: duration.settle,
-                    transitionTimingFunction: "ease-out",
+                    transitionProperty: reduceMotion() ? "background-color" : "background-color, transform",
+                    transitionDuration: duration.press,
+                    transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.press),
                   }}
                 >
                   <>
@@ -308,8 +313,14 @@ export function Sidebar() {
                 </Each>
                 <MenuSep />
                 <MenuRow
+                  testID="sidebar-new-workspace"
                   icon="plus"
-                  label={L("Add workspace…", "添加工作区…")}
+                  label={L("New workspace…", "新建工作区…")}
+                  onSelect={() => setNewWorkspaceModalOpen(true)}
+                />
+                <MenuRow
+                  icon="folder"
+                  label={L("Open existing folder…", "打开已有文件夹…")}
                   onSelect={() => void pickAndAddWorkspace()}
                 />
                 <MenuRow
@@ -603,7 +614,7 @@ export function Sidebar() {
             selectSection("settings");
           }}
           hoverStyle={hovered()}
-          activeStyle={{ transform: [{ scale: press.control }] }}
+          activeStyle={reduceMotion() ? undefined : { transform: [{ scale: press.control }] }}
           focusStyle={focusRing()}
           style={{
             flex: 1,
@@ -615,9 +626,9 @@ export function Sidebar() {
             paddingHorizontal: 8,
             borderRadius: corner.control,
             borderCurve: "continuous",
-            transitionProperty: "background-color, transform",
-            transitionDuration: duration.settle,
-            transitionTimingFunction: "ease-out",
+            transitionProperty: reduceMotion() ? "background-color" : "background-color, transform",
+            transitionDuration: duration.press,
+            transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.press),
           }}
         >
           <>

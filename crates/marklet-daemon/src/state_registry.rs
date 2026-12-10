@@ -31,8 +31,21 @@ use crate::DaemonState;
 impl DaemonState {
     /// Builds the unified tools & MCP overview snapshot for `rt`.
     pub async fn build_tools_overview(&self, rt: &WorkspaceRuntime) -> ToolsOverview {
+        self.build_tools_overview_opts(rt, true).await
+    }
+
+    /// Builds the unified tools & MCP overview snapshot for `rt`, optionally omitting `raw_yaml`.
+    pub async fn build_tools_overview_opts(
+        &self,
+        rt: &WorkspaceRuntime,
+        include_raw: bool,
+    ) -> ToolsOverview {
         let ws_path = Path::new(&rt.workspace.path);
-        let raw_yaml = read_single_tools_file(ws_path, "config/tools.yaml").unwrap_or_default();
+        let raw_yaml = if include_raw {
+            read_single_tools_file(ws_path, "config/tools.yaml").unwrap_or_default()
+        } else {
+            String::new()
+        };
         let files = list_tool_config_files(ws_path)
             .unwrap_or_else(|_| vec!["config/tools.yaml".to_string()]);
         let tools = rt.registry.list_tools().await;
@@ -175,6 +188,9 @@ impl DaemonState {
         config.name = config.name.trim().to_string();
         config.display_name = normalize_opt_string(config.display_name);
         config.command = normalize_opt_string(config.command);
+        if config.code.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            config.code = None;
+        }
         config.cwd = normalize_opt_string(config.cwd);
         config.url = normalize_opt_string(config.url);
         config.method = normalize_opt_string(config.method);

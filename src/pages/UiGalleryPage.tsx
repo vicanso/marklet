@@ -7,19 +7,24 @@ import {
   AccordionItem,
   AccordionPanel,
   AccordionTrigger,
+  alpha,
   Badge,
   Button,
   Checkbox,
+  chromeGlass,
   colors,
+  corner,
   Count,
   DataTable,
   type DataTableSort,
   Field,
+  follow,
   HoverCard,
   IconButton,
   Indicator,
   Input,
   Kbd,
+  menuGlass,
   Popover,
   pushToast,
   SearchField,
@@ -28,6 +33,8 @@ import {
   SelectField,
   SettingsGroup,
   SettingsItem,
+  Sheet,
+  spring,
   Switch,
   Table,
   TableBody,
@@ -37,6 +44,7 @@ import {
   TableHeader,
   TableRow,
   Textarea,
+  tracking,
   type UiDataTableColumn,
 } from "../ui";
 
@@ -79,6 +87,14 @@ export function UiGalleryPage() {
   const popoverOpen = signal(false);
   const tableSort = signal<DataTableSort | null>(null);
   const showEmptyTable = signal(false);
+  const reducedTransparency = signal(false);
+  const springTarget = signal(false);
+  const sheetOpen = signal(false);
+
+  const pressTrack = follow(() => (springTarget() ? 1 : 0), spring.press);
+  const controlTrack = follow(() => (springTarget() ? 1 : 0), spring.control);
+  const surfaceTrack = follow(() => (springTarget() ? 1 : 0), spring.surface);
+  const momentumTrack = follow(() => (springTarget() ? 1 : 0), spring.momentum);
 
   const selectAllChecked = () => checkPrimary() && checkSecondary();
   const selectAllIndeterminate = () =>
@@ -430,6 +446,251 @@ export function UiGalleryPage() {
 
       <Section title={L("Approval card", "审批卡片")}>
         <ApprovalCard approval={SAMPLE_APPROVAL} />
+      </Section>
+
+      <Section
+        title={L("Material tiers", "分级材质")}
+        note={L("Canvas / Heavy chrome / Light glass", "画布 / 重半透明栏 / 轻浮层玻璃")}
+      >
+        <View testID="gallery-materials" style={{ gap: 12 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+            <Text style={{ fontSize: 13, letterSpacing: tracking.meta, color: colors.muted }}>
+              {L("Preview Reduced Transparency fallback", "预览降低透明度（实色）降级")}
+            </Text>
+            <Switch
+              testID="gallery-reduced-transparency-switch"
+              label={L("Reduced transparency", "降低透明度")}
+              checked={reducedTransparency()}
+              onChange={(v) => reducedTransparency.set(v)}
+            />
+          </View>
+          <View
+            style={{
+              position: "relative",
+              borderRadius: corner.field,
+              borderCurve: "continuous",
+              borderWidth: 1,
+              borderColor: colors.border,
+              backgroundColor: colors.inset,
+              overflow: "hidden",
+              padding: 14,
+              gap: 10,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 12.5,
+                lineHeight: 19,
+                letterSpacing: tracking.meta,
+                color: colors.muted,
+              }}
+            >
+              {"RUN #4081 · CRM_REFUND · VERIFIED · 842ms · POLICY_CHECK_OK · WORKFLOW_STAGE_2 · "}
+              {L(
+                "Background content passes beneath translucent chrome without obstructing structure.",
+                "正文内容从半透明栏下方经过，材质重量区分布局与浮层层级。",
+              )}
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+              <View
+                style={{
+                  flex: 1,
+                  minWidth: 150,
+                  padding: 12,
+                  gap: 4,
+                  borderRadius: corner.control,
+                  borderCurve: "continuous",
+                  borderWidth: 1,
+                  borderColor: colors.line,
+                  backgroundColor: colors.background,
+                }}
+              >
+                <Text style={{ fontSize: 12, letterSpacing: tracking.caption, fontWeight: "600", color: colors.text }}>
+                  {L("Canvas (Opaque)", "实色画布")}
+                </Text>
+                <Text style={{ fontSize: 12, letterSpacing: tracking.caption, color: colors.muted }}>
+                  background
+                </Text>
+              </View>
+              <View
+                style={{
+                  flex: 1,
+                  minWidth: 150,
+                  padding: 12,
+                  gap: 4,
+                  borderRadius: corner.control,
+                  borderCurve: "continuous",
+                  borderWidth: 1,
+                  borderColor: alpha(colors.text, 0.1),
+                  ...chromeGlass(colors.sidebar, { opaque: reducedTransparency() }),
+                }}
+              >
+                <Text style={{ fontSize: 12, letterSpacing: tracking.caption, fontWeight: "600", color: colors.text }}>
+                  {L("Heavy Chrome", "重半透明结构层")}
+                </Text>
+                <Text style={{ fontSize: 12, letterSpacing: tracking.caption, color: colors.muted }}>
+                  blur(24px) saturate(180%)
+                </Text>
+              </View>
+              <View
+                style={{
+                  flex: 1,
+                  minWidth: 150,
+                  padding: 12,
+                  gap: 4,
+                  ...menuGlass(colors.popover, corner.control, { opaque: reducedTransparency() }),
+                }}
+              >
+                <Text style={{ fontSize: 12, letterSpacing: tracking.caption, fontWeight: "600", color: colors.popoverText }}>
+                  {L("Light Glass", "轻浮层玻璃")}
+                </Text>
+                <Text style={{ fontSize: 12, letterSpacing: tracking.caption, color: colors.muted }}>
+                  blur(20px) + specular
+                </Text>
+              </View>
+            </View>
+          </View>
+        </View>
+      </Section>
+
+      <Section
+        title={L("Optical typography", "光学字距与行高")}
+        note="size / leading / tracking"
+      >
+        <View testID="gallery-typography" style={{ gap: 10 }}>
+          {(
+            [
+              { role: "display", label: L("Run headline", "运行标题"), size: 20, line: 26, track: tracking.display, weight: "600" as const },
+              { role: "title", label: L("Page bar & dialog title", "顶栏与弹窗标题"), size: 16, line: 22, track: tracking.title, weight: "600" as const },
+              { role: "section", label: L("Section title", "分组标题"), size: 15, line: 21, track: tracking.section, weight: "600" as const },
+              { role: "body", label: L("Primary workflow row & prose", "主正文与列表行"), size: 14, line: 21, track: tracking.body, weight: "400" as const },
+              { role: "meta", label: L("Secondary description & timestamp", "次级说明与时间"), size: 13, line: 19, track: tracking.meta, weight: "400" as const },
+              { role: "caption", label: L("Caption / Badge / Eyebrow", "角标 / 标签 / 栏头"), size: 12, line: 16, track: tracking.caption, weight: "500" as const },
+              { role: "count", label: "42 · 99+", size: 11, line: 14, track: tracking.count, weight: "600" as const },
+            ] as const
+          ).map((spec) => (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                paddingVertical: 4,
+              }}
+            >
+              <Text
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  numberOfLines: 1,
+                  fontSize: spec.size,
+                  lineHeight: spec.line,
+                  letterSpacing: spec.track,
+                  fontWeight: spec.weight,
+                  color: colors.text,
+                  ...(spec.role === "count" ? { fontVariant: ["tabular-nums"] } : {}),
+                }}
+              >
+                {spec.label}
+              </Text>
+              <Text style={{ fontSize: 12, letterSpacing: tracking.caption, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                {`${spec.role}: ${spec.size} / ${spec.line} / ${spec.track >= 0 ? "+" : ""}${spec.track}pt`}
+              </Text>
+            </View>
+          ))}
+        </View>
+      </Section>
+
+      <Section
+        title={L("Interruptible springs & sheet", "可打断弹簧与侧拉抽屉")}
+        note="damping ratio ζ · response T"
+      >
+        <View testID="gallery-springs" style={{ gap: 12 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+            <Button
+              testID="gallery-spring-toggle"
+              size="sm"
+              variant="secondary"
+              icon="play"
+              label={springTarget() ? L("Retarget ←", "反向重定向 ←") : L("Animate →", "触发弹簧 →")}
+              onPress={() => springTarget.update((v) => !v)}
+            />
+            <Button
+              testID="gallery-sheet-trigger"
+              size="sm"
+              variant="outline"
+              label={L("Preview Sheet", "预览玻璃抽屉")}
+              onPress={() => sheetOpen.set(true)}
+            />
+          </View>
+          <View style={{ gap: 8 }}>
+            {(
+              [
+                { name: "spring.press (1.0, 0.16s)", track: pressTrack },
+                { name: "spring.control (1.0, 0.25s)", track: controlTrack },
+                { name: "spring.surface (1.0, 0.35s)", track: surfaceTrack },
+                { name: "spring.momentum (0.82, 0.32s)", track: momentumTrack },
+              ] as const
+            ).map((row) => (
+              <View style={{ gap: 4 }}>
+                <Text style={{ fontSize: 12, letterSpacing: tracking.caption, color: colors.muted, fontVariant: ["tabular-nums"] }}>
+                  {row.name}
+                </Text>
+                <View
+                  style={{
+                    height: 28,
+                    padding: 3,
+                    justifyContent: "center",
+                    borderRadius: corner.control,
+                    borderCurve: "continuous",
+                    backgroundColor: colors.inset,
+                    borderWidth: 0.5,
+                    borderColor: colors.line,
+                  }}
+                >
+                  <View
+                    style={{
+                      width: 44,
+                      height: 20,
+                      borderRadius: corner.icon,
+                      borderCurve: "continuous",
+                      backgroundColor: colors.accentFill,
+                      transform: [
+                        {
+                          translateX: row.track.interpolate({
+                            inputRange: [0, 1],
+                            outputRange: [0, 180],
+                          }),
+                        },
+                      ],
+                    }}
+                  />
+                </View>
+              </View>
+            ))}
+          </View>
+        </View>
+        <Sheet
+          testID="gallery-sheet"
+          open={sheetOpen()}
+          side="right"
+          width={380}
+          title={L("Glass inspection sheet", "玻璃侧拉检验面板")}
+          description={L("Symmetric right-edge enter & exit with dimmed backdrop.", "右侧对称进出路径配压暗背景，可随时按 Escape 关闭。")}
+          onOpenChange={(open) => sheetOpen.set(open)}
+          footer={
+            <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+              <Button size="sm" variant="primary" label={L("Done", "完成")} onPress={() => sheetOpen.set(false)} />
+            </View>
+          }
+        >
+          <Text style={{ fontSize: 14, lineHeight: 21, letterSpacing: tracking.body, color: colors.text }}>
+            {L(
+              "Floating sheets carry light elevated glass (`menuGlass`) while structural bars stay heavier.",
+              "浮层抽屉使用轻浮层玻璃（menuGlass），而侧边栏与顶栏维持较厚结构半透明材质。",
+            )}
+          </Text>
+        </Sheet>
       </Section>
     </View>
   );

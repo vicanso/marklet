@@ -1,4 +1,4 @@
-import { keymap, signal, Text, View, type JSX, type ViewStyle } from "nsh";
+import { keymap, reduceMotion, signal, Text, View, type JSX, type ViewStyle } from "nsh";
 import {
   Button as BaseButton,
   ResizablePanel,
@@ -11,8 +11,8 @@ import {
 import { L } from "../lib/i18n";
 import { IconButton } from "./controls";
 import { Icon, type IconName } from "./icons";
-import { colors, focusRing, hovered } from "./theme";
-import { corner, press, size, touch } from "./tokens";
+import { colors, focusRing, hovered, spring, springTiming } from "./theme";
+import { chromeGlass, corner, duration, press, scrollEdgeSep, size, touch, tracking } from "./tokens";
 
 const pageBarTrailingSlot = signal<{ render: () => JSX.Element | null } | null>(null);
 
@@ -24,23 +24,61 @@ export function setPageBarTrailing(render: (() => JSX.Element | null) | null): v
 const handleThumb =
   "h-11 w-[3px] rounded-full bg-muted-foreground opacity-0 scale-y-0 transition duration-150 ease-out group-hover:opacity-40 group-hover:scale-y-[0.45] group-active:opacity-90 group-active:scale-y-100";
 
+function splitTitleBarStyle(style?: ViewStyle): { outer: ViewStyle; inner: ViewStyle } {
+  const {
+    padding,
+    paddingHorizontal,
+    paddingVertical,
+    paddingLeft,
+    paddingRight,
+    paddingTop,
+    paddingBottom,
+    paddingStart,
+    paddingEnd,
+    gap,
+    alignItems,
+    justifyContent,
+    ...outer
+  } = style ?? {};
+  const inner: ViewStyle = {
+    flex: 1,
+    minWidth: 0,
+    alignSelf: "stretch",
+    flexDirection: "row",
+    alignItems: alignItems ?? "center",
+    gap: gap ?? 8,
+    ...(justifyContent !== undefined ? { justifyContent } : {}),
+    ...(padding !== undefined ? { padding } : {}),
+    ...(paddingHorizontal !== undefined ? { paddingHorizontal } : {}),
+    ...(paddingVertical !== undefined ? { paddingVertical } : {}),
+    ...(paddingLeft !== undefined ? { paddingLeft } : {}),
+    ...(paddingRight !== undefined ? { paddingRight } : {}),
+    ...(paddingTop !== undefined ? { paddingTop } : {}),
+    ...(paddingBottom !== undefined ? { paddingBottom } : {}),
+    ...(paddingStart !== undefined ? { paddingStart } : {}),
+    ...(paddingEnd !== undefined ? { paddingEnd } : {}),
+  };
+  return { outer, inner };
+}
+
 /** Native window title bar wrapper (`nsh/base`'s `TitleBar`) handling drag, double-click zoom, and traffic-light insets. */
 export function WindowTitleBar(props: {
   testID?: string;
   style?: ViewStyle;
   children?: JSX.Element;
 }) {
+  // BaseTitleBar owns its host paddingLeft/paddingRight for system window-control insets;
+  // caller padding and row layout live on the inner container so insets aren't overwritten.
   return (
     <BaseTitleBar
       testID={props.testID}
       style={{
         minHeight: size.bar,
         alignItems: "center",
-        gap: 8,
-        ...props.style,
+        ...splitTitleBarStyle(props.style).outer,
       }}
     >
-      {props.children}
+      <View style={splitTitleBarStyle(props.style).inner}>{props.children}</View>
     </BaseTitleBar>
   );
 }
@@ -108,7 +146,7 @@ export function ToolbarSeparator(props: { axis?: "horizontal" | "vertical"; styl
   );
 }
 
-/** Draggable window title / page bar aligned with macOS traffic lights when sidebar is hidden. */
+/** Draggable window title / page bar using heavy translucent chrome (`chromeGlass`) and preserving macOS traffic-light insets. */
 export function PageBar(props: {
   title: string;
   detail?: string | JSX.Element;
@@ -126,9 +164,8 @@ export function PageBar(props: {
         height: size.bar,
         paddingLeft: 24,
         paddingRight: 16,
-        borderBottomWidth: 0.5,
-        borderBottomColor: colors.line,
-        backgroundColor: colors.background,
+        ...scrollEdgeSep(),
+        ...chromeGlass(colors.background),
       }}
     >
       <If when={!open() && props.onOpenSidebar}>
@@ -144,7 +181,7 @@ export function PageBar(props: {
           accessibilityLabel={L(`Back to ${props.back!.label}`, `返回${props.back!.label}`)}
           onPress={() => props.back!.onPress()}
           hoverStyle={hovered()}
-          activeStyle={{ transform: [{ scale: press.control }] }}
+          activeStyle={reduceMotion() ? undefined : { transform: [{ scale: press.control }] }}
           focusVisibleStyle={focusRing()}
           style={{
             height: touch ? 44 : 32,
@@ -155,10 +192,13 @@ export function PageBar(props: {
             paddingRight: 10,
             borderRadius: corner.control,
             borderCurve: "continuous",
+            transitionProperty: reduceMotion() ? "background-color" : "background-color, transform",
+            transitionDuration: duration.press,
+            transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.press),
           }}
         >
           <Icon name="back" size={18} tint={colors.accent} />
-          <Text style={{ fontSize: 14.5, fontWeight: "500", color: colors.accent }}>
+          <Text style={{ fontSize: 14.5, letterSpacing: tracking.body, fontWeight: "500", color: colors.accent }}>
             {props.back!.label}
           </Text>
         </BaseButton>
@@ -166,11 +206,11 @@ export function PageBar(props: {
       <View
         style={{ flex: 1, minWidth: 0, alignSelf: "stretch", flexDirection: "row", alignItems: "center", gap: 8 }}
       >
-        <Text style={{ flexShrink: 1, minWidth: 0, fontSize: 16, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>
+        <Text style={{ flexShrink: 1, minWidth: 0, fontSize: 16, lineHeight: 22, letterSpacing: tracking.title, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>
           {props.title}
         </Text>
         <If when={typeof props.detail === "string"} else={props.detail}>
-          <Text style={{ flexShrink: 2, minWidth: 0, fontSize: 13.5, color: colors.muted, numberOfLines: 1 }}>
+          <Text style={{ flexShrink: 2, minWidth: 0, fontSize: 13.5, lineHeight: 19, letterSpacing: tracking.meta, color: colors.muted, numberOfLines: 1 }}>
             {props.detail as string}
           </Text>
         </If>
@@ -218,7 +258,7 @@ export function Column(props: { children: JSX.Element; max?: number; gap?: numbe
 export function SectionLabel(props: { title: string; right?: JSX.Element }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
-      <Text style={{ fontSize: 13, fontWeight: "600", color: colors.muted }}>{props.title}</Text>
+      <Text style={{ fontSize: 13, letterSpacing: tracking.caption, fontWeight: "600", color: colors.muted }}>{props.title}</Text>
       {props.right}
     </View>
   );
@@ -246,7 +286,7 @@ export function Empty(props: {
       <If when={props.icon}>
         <Icon name={props.icon!} size={24} tint={colors.faint} />
       </If>
-      <Text style={{ fontSize: 15, fontWeight: "600", color: colors.text, textAlign: "center" }}>
+      <Text style={{ fontSize: 15, lineHeight: 21, letterSpacing: tracking.section, fontWeight: "600", color: colors.text, textAlign: "center" }}>
         {props.title}
       </Text>
       <If when={props.description}>
@@ -254,6 +294,7 @@ export function Empty(props: {
           style={{
             fontSize: 13.5,
             lineHeight: 20,
+            letterSpacing: tracking.meta,
             color: colors.muted,
             textAlign: "center",
             maxWidth: 360,

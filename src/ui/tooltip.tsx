@@ -2,31 +2,26 @@ import type { ViewStyle } from "nsh";
 import { Text, View } from "nsh";
 import { Tooltip as BaseTooltip } from "nsh/base";
 import { createPresence, type PopupSide } from "./popup";
-import { alpha, colors } from "./theme";
-import { corner, font, leading, space } from "./tokens";
+import { colors } from "./theme";
+import { corner, font, leading, menuGlass, space, tracking } from "./tokens";
 
-/** The bubble: the popup surface (the theme's `popover`, one hairline, a soft shadow) at the badge's tighter radius. */
+/** Light floating glass tooltip bubble (`menuGlass`) at `corner.icon`. */
 const bubble = (): ViewStyle => ({
   flexDirection: "row",
   alignItems: "center",
   gap: space.md,
   paddingHorizontal: space.md,
   paddingVertical: space.xs,
-  borderRadius: corner.icon,
-  borderCurve: "continuous",
-  borderWidth: 0.5,
-  borderColor: alpha(colors.text, 0.12),
-  backgroundColor: colors.popover,
-  boxShadow: "0 4px 12px rgba(0,0,0,0.12)",
+  ...menuGlass(colors.popover, corner.icon),
 });
 
 /** What a tooltip shows: its text, then the keys of a `shortcut`, faint. Also the static sample of the preview. */
 export function TooltipContent(props: { label: string; shortcut?: string; style?: ViewStyle }) {
   return (
     <View style={[bubble(), props.style ?? null]}>
-      <Text style={{ fontSize: font.badge, lineHeight: leading.badge, color: colors.popoverText }}>{props.label}</Text>
+      <Text style={{ fontSize: font.badge, lineHeight: leading.badge, letterSpacing: tracking.caption, color: colors.popoverText }}>{props.label}</Text>
       <If when={props.shortcut}>
-        <Text style={{ fontSize: font.badge, lineHeight: leading.badge, color: colors.faint, fontVariant: ["tabular-nums"] }}>{props.shortcut}</Text>
+        <Text style={{ fontSize: font.badge, lineHeight: leading.badge, letterSpacing: tracking.caption, color: colors.faint, fontVariant: ["tabular-nums"] }}>{props.shortcut}</Text>
       </If>
     </View>
   );

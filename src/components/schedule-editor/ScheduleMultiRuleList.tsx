@@ -1,6 +1,6 @@
 import { Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import { schedulePresetLabel } from "../../lib/workflowI18n";
+import { formatScheduleRuleLabel, schedulePresetLabel } from "../../lib/workflowI18n";
 import { isIntervalExpression, type ScheduleRuleModel } from "../../lib/workflowSerializer";
 import {
   alpha,
@@ -58,12 +58,16 @@ function parseDaysText(text: string): string[] {
 }
 
 function formatRuleSummary(rule: ScheduleRuleModel): string {
-  const parts: string[] = [];
-  if (rule.days.length > 0) parts.push(rule.days.join(","));
-  if (rule.window.trim()) parts.push(rule.window.trim());
-  if (parts.length === 0) parts.push(L("All other times", "其余时段"));
-  if (rule.expression.trim()) parts.push(rule.expression.trim());
-  return parts.join(" · ");
+  const hasDaysOrWindow =
+    rule.days.some((d) => d.trim().length > 0) || Boolean(rule.window.trim());
+  const expr = rule.expression.trim();
+  if (!hasDaysOrWindow) {
+    const fallbackLabel = L("All other times", "其余时段");
+    return expr
+      ? `${fallbackLabel} · ${formatScheduleRuleLabel({ expression: expr })}`
+      : fallbackLabel;
+  }
+  return formatScheduleRuleLabel(rule);
 }
 
 export function ScheduleMultiRuleList(props: {

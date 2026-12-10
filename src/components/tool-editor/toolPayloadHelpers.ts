@@ -7,7 +7,9 @@ import { parseAllowedHostsText } from "./ToolTsFields";
 
 export function detectToolTemplateParams(opts: {
   toolType: ToolConfig["type"];
+  bashSourceMode?: "command" | "code";
   command: string;
+  bashCode?: string;
   argsText: string;
   cwd: string;
   url: string;
@@ -15,7 +17,14 @@ export function detectToolTemplateParams(opts: {
   bodyText: string;
   sqlQuery: string;
 }): string[] {
-  if (opts.toolType === "bash") return extractTemplateParams([opts.command, opts.argsText, opts.cwd]);
+  if (opts.toolType === "bash") {
+    return extractTemplateParams([
+      opts.command,
+      opts.bashSourceMode === "code" ? (opts.bashCode ?? "") : "",
+      opts.argsText,
+      opts.cwd,
+    ]);
+  }
   if (opts.toolType === "http") return extractTemplateParams([opts.url, opts.headersText, opts.bodyText]);
   if (opts.toolType === "sql") return extractSqlBindParams(opts.sqlQuery);
   return [];
@@ -52,7 +61,9 @@ export interface ToolEditorDraft {
   displayName: string;
   name: string;
   description: string;
+  bashSourceMode: "command" | "code";
   command: string;
+  bashCode: string;
   argsText: string;
   cwd: string;
   httpConnection: string | null;
@@ -181,11 +192,15 @@ export function buildValidatedToolPayload(draft: ToolEditorDraft): {
     runtime: isTs ? draft.tsRuntime : undefined,
     script: isTs && draft.tsSourceMode === "script" ? draft.tsScript.trim() || undefined : undefined,
     code:
-      isTs && draft.tsSourceMode === "code"
-        ? draft.tsCode.trim()
-          ? draft.tsCode
+      currentType === "bash"
+        ? draft.bashSourceMode === "code" && draft.bashCode.trim()
+          ? draft.bashCode
           : undefined
-        : undefined,
+        : isTs && draft.tsSourceMode === "code"
+          ? draft.tsCode.trim()
+            ? draft.tsCode
+            : undefined
+          : undefined,
     env: parsedTsEnv && Object.keys(parsedTsEnv).length > 0 ? parsedTsEnv : undefined,
     allowed_hosts:
       parsedTsAllowedHosts && parsedTsAllowedHosts.length > 0 ? parsedTsAllowedHosts : undefined,
@@ -212,10 +227,18 @@ export function buildValidatedToolPayload(draft: ToolEditorDraft): {
     output_schema: outputSchema,
   };
 
-  if (payload.type === "bash" && !payload.command) {
-    return {
-      error: L("Executable command is required for Bash tools.", "Bash 工具必须填写可执行命令。"),
-    };
+  if (payload.type === "bash") {
+    if (draft.bashSourceMode === "code") {
+      if (!payload.code) {
+        return {
+          error: L("Inline shell script is required.", "请填写内联 Shell 脚本。"),
+        };
+      }
+    } else if (!payload.command) {
+      return {
+        error: L("Executable command is required for Bash tools.", "Bash 工具必须填写可执行命令。"),
+      };
+    }
   }
   if (payload.type === "http" && !payload.url) {
     return { error: L("Request URL is required for HTTP tools.", "HTTP 工具必须填写请求 URL。") };

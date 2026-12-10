@@ -83,11 +83,9 @@ function tokens<K extends string>(names: Record<K, keyof Tokens>): Record<K, str
 }
 
 /**
- * The shared example UI's look: a graphite page (or a paper one in light
- * appearance), cards with an inset surface, tabular numbers and one citrus
- * accent, its colors the tokens of `theme.json`. Desktops are compact
- * (28-point controls, 13-point labels), touch screens roomier (36 to 40
- * points).
+ * Marklet's semantic palette: a Paper (light) or Graphite (dark) canvas with
+ * quiet monochrome neutral ink accent (`brand` `#111111` / `#f5f5f5`),
+ * cards and recessed wells, and tabular numerals from `theme.json`.
  */
 export const colors: Palette = tokens<keyof Palette>({
   background: "background",
@@ -127,8 +125,8 @@ export function alpha(color: string, a: number) {
 }
 
 /** The charts' series colors, in order (`theme.json`'s `chart-1` to
- * `chart-5`): the brand's citrus first, then graphite from dark to light,
- * so one series leads and the rest stay as quiet as the interface. */
+ * `chart-5`): primary neutral ink first, then stepped slate tones so one
+ * series leads and the rest stay quiet. */
 export const chart = tokens({
   s1: "chart-1",
   s2: "chart-2",
@@ -198,19 +196,72 @@ export const header = {
 };
 
 
+/** Unit-mass spring parameters accepted by NSH `Animated.spring` and `MotionSpec.spring`. */
+export interface SpringParams {
+  stiffness: number;
+  damping: number;
+}
+
 /**
- * The motion every control shares: quick, slightly springy. `control` and
- * `move` are gpui-kit's `spring_control` (a 180 ms response, no overshoot:
- * a mark or a fill coming and going) and `spring_move` (280 ms, a damping
- * ratio of 0.85: a thumb or an indicator traveling) as a unit mass's
- * stiffness (2π / response)² and damping 2 · ratio · 2π / response.
+ * Converts Apple's two-parameter spring `(dampingRatio, responseSeconds)` into
+ * NSH unit-mass `(stiffness, damping)` constants (`ω₀ = 2π/T`, `stiffness = ω₀²`,
+ * `damping = 2 · ζ · ω₀`). `dampingRatio = 1.0` gives a critically damped spring
+ * with zero overshoot.
+ */
+export function springSpec(dampingRatio: number, responseSeconds: number): SpringParams {
+  const omega = (2 * Math.PI) / Math.max(0.05, responseSeconds);
+  return {
+    stiffness: Math.round(omega * omega),
+    damping: Math.round(2 * dampingRatio * omega),
+  };
+}
+
+/** Formats a spring spec as an NSH `transitionTimingFunction` CSS string. */
+export const springTiming = (s: SpringParams): `spring(${string})` =>
+  `spring(${s.stiffness}, ${s.damping})`;
+
+/**
+ * Apple's exponential-decay momentum projection (`Designing Fluid Interfaces`):
+ * projects where velocity (px/s) would naturally decelerate (`d ≈ 0.998`), so
+ * snap-point decisions commit to where the gesture is *going*.
+ */
+export function projectMomentum(velocity: number, decelerationRate = 0.998): number {
+  return ((velocity / 1000) * decelerationRate) / (1 - decelerationRate);
+}
+
+/**
+ * Progressive boundary resistance (`constant = 0.55`): smoothly compresses
+ * overshoots against `dimension` instead of hitting a hard stop.
+ */
+export function rubberband(overshoot: number, dimension: number, constant = 0.55): number {
+  if (dimension <= 0) return 0;
+  return (overshoot * dimension * constant) / (dimension + constant * Math.abs(overshoot));
+}
+
+/**
+ * Normative Apple spring presets (`DESIGN.md §5.3`):
+ * - `press`    (ζ=1.0,  T=0.16s): instant press settle, no bounce
+ * - `control`  (ζ=1.0,  T=0.25s): critically damped UI default (popups, dialogs, accordions, checkboxes)
+ * - `surface`  (ζ=1.0,  T=0.35s): layout collapse, panels, entrance settles
+ * - `momentum` (ζ=0.82, T=0.32s): slight bounce reserved exclusively for momentum/thumb interactions
+ */
+export const spring = {
+  press: { stiffness: 1542, damping: 78 },
+  control: { stiffness: 632, damping: 50 },
+  surface: { stiffness: 322, damping: 36 },
+  momentum: { stiffness: 386, damping: 32 },
+} as const satisfies Record<"press" | "control" | "surface" | "momentum", SpringParams>;
+
+/**
+ * Shared motion tokens keeping compatibility aliases mapped onto Apple springs.
+ * `enter` provides a crisp 160ms easing curve for `reduceMotion()` cross-fades.
  */
 export const motion = {
-  press: { stiffness: 520, damping: 34 },
-  settle: { stiffness: 320, damping: 30 },
-  control: { stiffness: 1218, damping: 70 },
-  move: { stiffness: 504, damping: 38 },
-  enter: { duration: 420, easing: Easing.out(Easing.cubic) },
+  press: spring.press,
+  settle: spring.surface,
+  control: spring.control,
+  move: spring.momentum,
+  enter: { duration: 160, easing: Easing.out(Easing.cubic) },
 } as const;
 
 /**

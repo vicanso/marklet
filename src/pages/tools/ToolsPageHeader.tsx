@@ -85,28 +85,36 @@ export function ToolsPageModals(props: {
 }) {
   return (
     <>
-      <ConnectionEditorDialog
-        open={props.connDialogOpen}
-        initial={props.editingConn}
-        onOpenChange={props.onConnDialogChange}
-      />
-      <ToolEditorDialog
-        open={props.toolDialogOpen}
-        initial={props.editingTool}
-        onOpenChange={props.onToolDialogChange}
-        onSaved={props.onToolSaved}
-      />
-      <McpEditorDialog
-        open={props.mcpDialogOpen}
-        initial={props.editingMcp}
-        onOpenChange={props.onMcpDialogChange}
-        onSaved={props.onMcpSaved}
-      />
-      <ServiceEditorDialog
-        open={props.serviceDialogOpen}
-        initial={props.editingService}
-        onOpenChange={props.onServiceDialogChange}
-      />
+      <If when={props.connDialogOpen}>
+        <ConnectionEditorDialog
+          open={props.connDialogOpen}
+          initial={props.editingConn}
+          onOpenChange={props.onConnDialogChange}
+        />
+      </If>
+      <If when={props.toolDialogOpen}>
+        <ToolEditorDialog
+          open={props.toolDialogOpen}
+          initial={props.editingTool}
+          onOpenChange={props.onToolDialogChange}
+          onSaved={props.onToolSaved}
+        />
+      </If>
+      <If when={props.mcpDialogOpen}>
+        <McpEditorDialog
+          open={props.mcpDialogOpen}
+          initial={props.editingMcp}
+          onOpenChange={props.onMcpDialogChange}
+          onSaved={props.onMcpSaved}
+        />
+      </If>
+      <If when={props.serviceDialogOpen}>
+        <ServiceEditorDialog
+          open={props.serviceDialogOpen}
+          initial={props.editingService}
+          onOpenChange={props.onServiceDialogChange}
+        />
+      </If>
     </>
   );
 }

@@ -76,9 +76,9 @@ export function SettingsItem(props: {
       onPress={props.onPress}
       role={props.onPress ? "button" : undefined}
       hoverStyle={
-        props.compact && !props.onPress
-          ? undefined
-          : { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
+        props.onPress
+          ? { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
+          : undefined
       }
       style={{
         gap: props.compact ? 10 : 12,
@@ -86,8 +86,12 @@ export function SettingsItem(props: {
         paddingVertical: props.compact ? 10 : 14,
         borderTopWidth: props.first ? 0 : 1,
         borderTopColor: cardEdge(),
-        transitionProperty: "background-color",
-        transitionDuration: duration.quick,
+        ...(props.onPress
+          ? {
+              transitionProperty: "background-color",
+              transitionDuration: duration.quick,
+            }
+          : {}),
         ...props.style,
       }}
     >

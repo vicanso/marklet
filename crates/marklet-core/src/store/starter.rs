@@ -178,6 +178,16 @@ pub fn seed_workspace_files(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Initializes a blank workspace skeleton (`config/tools.yaml`, `workflows/`, `logs/`)
+/// without seeding example workflows or scripts.
+pub fn init_blank_workspace_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir.join("config")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir.join("workflows")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir.join("logs")).map_err(|e| e.to_string())?;
+    write_if_missing(&dir.join("config").join("tools.yaml"), "tools: []\n")?;
+    Ok(())
+}
+
 fn write_if_missing(path: &Path, content: &str) -> Result<(), String> {
     if !path.exists() {
         std::fs::write(path, content).map_err(|e| e.to_string())?;
@@ -262,5 +272,22 @@ mod tests {
             true,
         );
         assert!(custom_ns.starts_with("dev:") && custom_ns.ends_with(':') && custom_ns.len() > 5);
+    }
+
+    #[test]
+    fn initializes_blank_workspace_skeleton_without_starter_files() {
+        let dir = std::env::temp_dir().join(format!("marklet-blank-ws-{}", uuid::Uuid::new_v4()));
+        init_blank_workspace_dir(&dir).expect("init blank workspace");
+        assert!(dir.join("config").join("tools.yaml").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config").join("tools.yaml")).unwrap(),
+            "tools: []\n"
+        );
+        assert!(dir.join("workflows").is_dir());
+        assert!(dir.join("logs").is_dir());
+        assert_eq!(std::fs::read_dir(dir.join("workflows")).unwrap().count(), 0);
+        assert!(!dir.join("config").join("models.yaml").exists());
+        assert!(!dir.join("scripts").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

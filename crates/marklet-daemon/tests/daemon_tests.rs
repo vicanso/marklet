@@ -10006,5 +10006,149 @@ Say ok.
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn create_workspace_supports_default_paths_blank_skeletons_dedup_and_cjk_names() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .expect("daemon init");
+
+    let expected_default_dir = home.path().join("workspaces").to_string_lossy().to_string();
+    let (st_list, raw_list) = state
+        .in_process_request("GET", "/api/v1/workspaces", None)
+        .await
+        .unwrap();
+    assert_eq!(st_list, 200, "{raw_list}");
+    let list_val: Value = serde_json::from_str(&raw_list).unwrap();
+    assert_eq!(
+        list_val["default_workspaces_dir"].as_str(),
+        Some(expected_default_dir.as_str()),
+        "{raw_list}"
+    );
+
+    // 1. Blank workspace with default path (path omitted, seed_if_empty: false)
+    let (st_blank, raw_blank) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces",
+            Some(
+                json!({
+                    "name": "Ops Team",
+                    "seed_if_empty": false,
+                    "create_if_missing": true
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_blank, 200, "{raw_blank}");
+    let blank_ws = &serde_json::from_str::<Value>(&raw_blank).unwrap()["workspace"];
+    let blank_id = blank_ws["id"].as_str().unwrap();
+    let blank_path = std::path::PathBuf::from(blank_ws["path"].as_str().unwrap());
+    assert!(blank_id.starts_with("ops-team-"), "unexpected id: {blank_id}");
+    assert_eq!(
+        blank_path.file_name().and_then(|s| s.to_str()),
+        Some("ops-team")
+    );
+    assert!(blank_path.join("config/tools.yaml").is_file());
+    assert!(!blank_path.join("workflows/after_sale_qa.md").exists());
+
+    let (st_bwf, raw_bwf) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/{blank_id}/workflows"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_bwf, 200, "{raw_bwf}");
+    let bwf_val: Value = serde_json::from_str(&raw_bwf).unwrap();
+    assert_eq!(bwf_val["workflows"].as_array().unwrap().len(), 0);
+
+    // 2. Duplicate display name deduplicates folder path instead of clobbering
+    let (st_dup, raw_dup) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces",
+            Some(
+                json!({
+                    "name": "Ops Team",
+                    "seed_if_empty": false,
+                    "create_if_missing": true
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_dup, 200, "{raw_dup}");
+    let dup_ws = &serde_json::from_str::<Value>(&raw_dup).unwrap()["workspace"];
+    let dup_path = std::path::PathBuf::from(dup_ws["path"].as_str().unwrap());
+    assert_ne!(dup_path, blank_path);
+    assert!(dup_path.join("config/tools.yaml").is_file());
+
+    // 3. Starter template with default path seeds example workflows
+    let (st_starter, raw_starter) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces",
+            Some(
+                json!({
+                    "name": "Sandbox Lab",
+                    "seed_if_empty": true
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_starter, 200, "{raw_starter}");
+    let starter_ws = &serde_json::from_str::<Value>(&raw_starter).unwrap()["workspace"];
+    let starter_id = starter_ws["id"].as_str().unwrap();
+    let starter_path = std::path::PathBuf::from(starter_ws["path"].as_str().unwrap());
+    assert!(starter_path.join("workflows/after_sale_qa.md").is_file());
+    let (st_swf, raw_swf) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/{starter_id}/workflows"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_swf, 200, "{raw_swf}");
+    let swf_val: Value = serde_json::from_str(&raw_swf).unwrap();
+    assert!(swf_val["workflows"].as_array().unwrap().len() >= 2);
+
+    // 4. Chinese name produces valid non-leading-dash workspace ID and folder
+    let (st_cjk, raw_cjk) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces",
+            Some(
+                json!({
+                    "name": "测试研发区",
+                    "seed_if_empty": false,
+                    "create_if_missing": true
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_cjk, 200, "{raw_cjk}");
+    let cjk_ws = &serde_json::from_str::<Value>(&raw_cjk).unwrap()["workspace"];
+    let cjk_id = cjk_ws["id"].as_str().unwrap();
+    assert!(!cjk_id.starts_with('-'), "unexpected leading dash id: {cjk_id}");
+    assert_eq!(cjk_ws["name"].as_str(), Some("测试研发区"));
+
+    state.shutdown().await;
+}
 }
 

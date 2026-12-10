@@ -4,7 +4,7 @@
  */
 import type { ViewStyle } from "nsh";
 import { platform } from "nsh";
-import { alpha, colors } from "./theme";
+import { alpha, colors, isDark } from "./theme";
 
 /** A touch screen: 44-point targets. */
 export const touch = !(platform.idiom === "desktop" || platform.idiom === "mac");
@@ -38,6 +38,22 @@ export const font = touch
 export const leading = touch
   ? ({ key: 16, badge: 16, xs: 18, sm: 20, md: 22, lg: 25 } as const)
   : ({ key: 16, badge: 16, xs: 16, sm: 20, md: 22, lg: 24 } as const);
+
+/**
+ * Optical letter-spacing paired by typographic role (`DESIGN.md §4`):
+ * negative tracking tightens large headings while captions and count pills
+ * open slightly for legibility; body copy stays at `0`.
+ */
+export const tracking = {
+  display: -0.4,
+  title: -0.24,
+  section: -0.15,
+  body: 0,
+  meta: 0.05,
+  caption: 0.12,
+  eyebrow: 0.4,
+  count: 0.15,
+} as const;
 
 /** What moves with a control's size: its height, side padding, gaps, glyph and type. Shared by every control. */
 export const controlMetrics = (sm: boolean) =>
@@ -79,17 +95,48 @@ export const fill = { rest: 0.07, hover: 0.12, press: 0.16, ghostHover: 0.1, gho
 /** A control's edge: a neutral hairline of the text color, so it reads as part of the surface rather than a grey line. */
 export const edge = { rest: 0.11, hover: 0.18 } as const;
 
-/** Durations shared by hover / state transitions (milliseconds). */
-export const duration = { quick: 120, settle: 180, enter: 420 } as const;
+/** Durations shared by discrete state transitions and reduced-motion cross-fades (milliseconds). */
+export const duration = { press: 100, quick: 120, fade: 160, settle: 180, enter: 320 } as const;
 
 /**
- * Press feedback, kept small: a control gives a little under the finger and settles back (`duration.settle`). Rows
- * barely move.
+ * Press feedback, kept small: pointer-down responds immediately (`press.control`)
+ * and releases back on `spring.press`. Rows barely move.
  */
-export const press = { control: 0.96, row: 0.985 } as const;
+export const press = { control: 0.97, row: 0.985 } as const;
+
+/** Native Apple Liquid Glass availability (iOS 26+ and macOS 26+). */
+export const nativeLiquidGlass =
+  (platform.os === "ios" || platform.os === "macos") && Number.parseFloat(platform.version) >= 26;
+
+/** iOS 26 and later draw Liquid Glass; earlier iOS falls back to a blur. */
+export const iosGlass = platform.os === "ios" && Number.parseFloat(platform.version) >= 26;
+
+const noBackdropBlur = () =>
+  platform.os === "linux" || (platform.os === "android" && Number(platform.version) < 31);
 
 /**
- * A floating surface, for the composer and the sidebar: Apple's Liquid Glass where it is drawn (iOS 26, macOS 26), a
+ * Heavy structural translucent chrome for persistent navigation (`Sidebar`, `PageBar`):
+ * thicker blur and higher opacity than floating overlays so structural regions anchor
+ * the window while content scrolls cleanly beneath. Falls back to opaque `tint` when
+ * backdrop filtering is unavailable or `opts.opaque` (reduced transparency) is requested.
+ */
+export const chromeGlass = (tint: string, opts?: { opaque?: boolean }): ViewStyle =>
+  noBackdropBlur() || opts?.opaque
+    ? { backgroundColor: tint }
+    : {
+        backgroundColor: iosGlass ? "transparent" : alpha(tint, isDark() ? 0.84 : 0.8),
+        glassEffect: "regular" as const,
+        backdropFilter: "blur(24px) saturate(180%)",
+      };
+
+/** Soft scroll-edge hairline where floating chrome meets scrolling content (`DESIGN.md §2`). */
+export const scrollEdgeSep = (): ViewStyle => ({
+  borderBottomWidth: 0.5,
+  borderBottomColor: alpha(colors.text, isDark() ? 0.08 : 0.07),
+});
+
+/**
+ * A floating surface, for the composer and cards: Apple's Liquid Glass where it is drawn (iOS 26, macOS 26), a
  * blur elsewhere. Linux and Android before 12 draw no backdrop, so they stay opaque there, or what is behind would show
  * through the text on it.
  */
@@ -99,30 +146,68 @@ export const glass = (tint: string, cornerRadius: number): ViewStyle => ({
   borderWidth: 1,
   borderColor: alpha(colors.text, 0.1),
   boxShadow: "0 8px 28px rgba(0,0,0,0.1)",
-  ...(platform.os === "linux" || (platform.os === "android" && Number(platform.version) < 31)
+  ...(noBackdropBlur()
     ? { backgroundColor: tint }
-    : { backgroundColor: alpha(tint, 0.55), glassEffect: "regular" as const, backdropFilter: "blur(20px)" }),
+    : {
+        backgroundColor: alpha(tint, 0.55),
+        glassEffect: "regular" as const,
+        backdropFilter: "blur(20px) saturate(180%)",
+      }),
 });
-
-/** iOS 26 and later draw Liquid Glass; earlier iOS falls back to a blur. */
-export const iosGlass = platform.os === "ios" && Number.parseFloat(platform.version) >= 26;
 
 /** The elevated shadow on the floating page edge when the sidebar is open. */
 export const pageShadow: ViewStyle = { boxShadow: "-3px 0 18px rgba(0,0,0,0.08)" };
 
 /**
- * The surface of a menu or sheet on iOS. On iOS 26 it is the bare native glass: no fill over the material, which would
- * hide it, and no hairline or shadow, since the material draws its own edge. Earlier iOS has no glass, so the blur
- * there carries a nearly opaque `tint` with a hairline, which keeps the rows readable over whatever is behind.
+ * Light floating glass for overlays (`DropdownMenu`, `Popover`, `HoverCard`, `CommandPalette`, `Sheet`, `Toast`).
+ * Uses native Liquid Glass on iOS 26+ / macOS 26+ with `blur(20px) saturate(180%)` fallback, specular top edge,
+ * and context-scaled elevation shadow (`elevated: true` for large modals/sheets). Falls back to opaque `tint` on
+ * Linux, Android < 12, or when `opts.opaque` (reduced transparency) is active.
  */
-export const menuGlass = (tint: string, cornerRadius: number): ViewStyle => ({
-  borderRadius: cornerRadius,
-  borderCurve: "continuous",
-  ...(iosGlass
-    ? { borderWidth: 0, backgroundColor: "transparent", boxShadow: "none", glassEffect: "regular" as const, backdropFilter: "blur(20px)" }
-    : { borderWidth: 1, borderColor: alpha(colors.text, 0.1), backgroundColor: alpha(tint, 0.9), backdropFilter: "blur(20px)",
-        boxShadow: "0 10px 32px rgba(0,0,0,0.16)" }),
-});
+export const menuGlass = (
+  tint: string,
+  cornerRadius: number,
+  opts?: { opaque?: boolean; elevated?: boolean },
+): ViewStyle => {
+  const borderProps: ViewStyle = {
+    borderRadius: cornerRadius,
+    borderCurve: "continuous",
+  };
+  if (noBackdropBlur() || opts?.opaque) {
+    return {
+      ...borderProps,
+      borderWidth: 1,
+      borderColor: alpha(colors.text, isDark() ? 0.14 : 0.11),
+      backgroundColor: tint,
+      boxShadow: opts?.elevated
+        ? "0 18px 42px -12px rgba(0,0,0,0.28), 0 4px 12px rgba(0,0,0,0.12)"
+        : "0 10px 30px -8px rgba(0,0,0,0.18), 0 2px 8px rgba(0,0,0,0.08)",
+    };
+  }
+  if (iosGlass) {
+    return {
+      ...borderProps,
+      borderWidth: 0,
+      backgroundColor: "transparent",
+      boxShadow: "none",
+      glassEffect: "regular" as const,
+      backdropFilter: "blur(20px) saturate(180%)",
+    };
+  }
+  const dark = isDark();
+  const topHighlight = dark ? "rgba(255,255,255,0.09)" : "rgba(255,255,255,0.85)";
+  return {
+    ...borderProps,
+    borderWidth: 1,
+    borderColor: alpha(colors.text, dark ? 0.13 : 0.1),
+    backgroundColor: alpha(tint, dark ? 0.84 : 0.88),
+    glassEffect: "regular" as const,
+    backdropFilter: "blur(20px) saturate(180%)",
+    boxShadow: opts?.elevated
+      ? `inset 0 1px 0 ${topHighlight}, 0 20px 48px -12px rgba(0,0,0,${dark ? 0.55 : 0.24}), 0 4px 12px rgba(0,0,0,${dark ? 0.35 : 0.1})`
+      : `inset 0 1px 0 ${topHighlight}, 0 10px 30px -8px rgba(0,0,0,${dark ? 0.45 : 0.18}), 0 2px 6px rgba(0,0,0,${dark ? 0.25 : 0.08})`,
+  };
+};
 
 /**
  * The floating surface of a message composer, which the conversation scrolls under. On iOS 26 it is the bare native

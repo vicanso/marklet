@@ -60,8 +60,10 @@ export function ToolEditorDialog(props: {
   const name = signal("");
   const description = signal("");
 
+  const bashSourceMode = signal<"command" | "code">("command");
   const quickCommand = signal("");
   const command = signal("");
+  const bashCode = signal("");
   const argsText = signal("");
   const cwd = signal("");
 
@@ -109,7 +111,9 @@ export function ToolEditorDialog(props: {
     displayName.set(next.displayName);
     name.set(next.name);
     description.set(next.description);
+    bashSourceMode.set(next.bashSourceMode);
     command.set(next.command);
+    bashCode.set(next.bashCode);
     argsText.set(next.argsText);
     cwd.set(next.cwd);
     httpConnection.set(next.httpConnection);
@@ -154,7 +158,9 @@ export function ToolEditorDialog(props: {
   const detectedTemplateParams = () =>
     detectToolTemplateParams({
       toolType: toolType(),
+      bashSourceMode: bashSourceMode(),
       command: command(),
+      bashCode: bashCode(),
       argsText: argsText(),
       cwd: cwd(),
       url: url(),
@@ -208,7 +214,9 @@ export function ToolEditorDialog(props: {
       displayName: displayName(),
       name: name(),
       description: description(),
+      bashSourceMode: bashSourceMode(),
       command: command(),
+      bashCode: bashCode(),
       argsText: argsText(),
       cwd: cwd(),
       httpConnection: httpConnection(),
@@ -270,6 +278,7 @@ export function ToolEditorDialog(props: {
     JSON.stringify(
       inferClientToolParameters({
         toolType: toolType(),
+        codeText: bashSourceMode() === "code" ? bashCode() : "",
         argsLines: argsText()
           .split(/\r?\n/)
           .map((line) => line.trimEnd())
@@ -323,12 +332,16 @@ export function ToolEditorDialog(props: {
 
             <If when={toolType() === "bash"}>
               <ToolBashBasicFields
+                sourceMode={bashSourceMode()}
                 quickCommand={quickCommand()}
                 command={command()}
+                code={bashCode()}
                 argsText={argsText()}
+                onSourceModeChange={(v) => bashSourceMode.set(v)}
                 onQuickCommandChange={(v) => quickCommand.set(v)}
                 onParseQuickCommand={handleParseQuickCommand}
                 onCommandChange={(v) => command.set(v)}
+                onCodeChange={(v) => bashCode.set(v)}
                 onArgsTextChange={(v) => argsText.set(v)}
               />
             </If>

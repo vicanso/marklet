@@ -28,8 +28,8 @@ import { Icon } from "./icons";
 import { MenuPanel, menuBox, menuEnter } from "./menu";
 import { popIn } from "./popup";
 import { cardEdge } from "./settings";
-import { alpha, colors, finish } from "./theme";
-import { corner, fill, menuGlass } from "./tokens";
+import { alpha, colors } from "./theme";
+import { corner, fill, menuGlass, tracking } from "./tokens";
 
 export type ToastTone = "info" | "success" | "warning" | "danger";
 
@@ -183,11 +183,11 @@ export function AppToastStack() {
                       <Indicator status={toneDotStatus(data().tone)} />
                     </View>
                     <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <Text style={{ fontSize: 13.5, lineHeight: 19, fontWeight: "500", color: colors.popoverText }}>
+                      <Text style={{ fontSize: 13.5, lineHeight: 19, letterSpacing: tracking.meta, fontWeight: "500", color: colors.popoverText }}>
                         {data().title}
                       </Text>
                       <If when={data().description}>
-                        <Text style={{ fontSize: 12.5, lineHeight: 18, color: colors.muted, numberOfLines: 2 }}>
+                        <Text style={{ fontSize: 12.5, lineHeight: 18, letterSpacing: tracking.caption, color: colors.muted, numberOfLines: 2 }}>
                           {data().description}
                         </Text>
                       </If>
@@ -210,7 +210,7 @@ export function AppToastStack() {
   );
 }
 
-/** Centered modal dialog using Noop's dialog tokens and popIn entrance. */
+/** Centered modal dialog using light floating glass (`menuGlass`) and `spring.control` entrance. */
 export function ModalDialog(props: {
   open: boolean;
   title: string;
@@ -227,48 +227,47 @@ export function ModalDialog(props: {
   });
 
   return (
-    <BaseDialog
-      open={props.open}
-      autoFocus={props.autoFocus}
-      testID={props.testID}
-      animation="fade"
-      accessibilityLabel={props.title}
-      accessibilityDescription={props.description}
-      onOpenChange={({ open }) => props.onOpenChange(open)}
-      backdropStyle={{ backgroundColor: token("scrim") }}
-      style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 16, pointerEvents: "box-none" }}
-    >
-      <View
-        style={{
-          width: "100%",
-          maxWidth: props.width ?? 480,
-          maxHeight: "100%",
-          borderRadius: corner.dialog,
-          borderCurve: "continuous",
-          padding: 20,
-          gap: 16,
-          backgroundColor: colors.popover,
-          ...finish.menu,
-          ...m.style,
-        }}
+    <If when={props.open}>
+      <BaseDialog
+        open={props.open}
+        autoFocus={props.autoFocus}
+        testID={props.testID}
+        animation="fade"
+        accessibilityLabel={props.title}
+        accessibilityDescription={props.description}
+        onOpenChange={({ open }) => props.onOpenChange(open)}
+        backdropStyle={{ backgroundColor: token("scrim") }}
+        style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 16, pointerEvents: "box-none" }}
       >
-        <View style={{ gap: 4 }}>
-          <Text style={{ fontSize: 16, lineHeight: 22, fontWeight: "600", color: colors.text }}>
-            {props.title}
-          </Text>
-          <If when={props.description}>
-            <Text style={{ fontSize: 13.5, lineHeight: 19, color: colors.muted }}>
-              {props.description}
+        <View
+          style={{
+            width: "100%",
+            maxWidth: props.width ?? 480,
+            maxHeight: "100%",
+            padding: 20,
+            gap: 16,
+            ...menuGlass(colors.popover, corner.dialog, { elevated: true }),
+            ...m.style,
+          }}
+        >
+          <View style={{ gap: 4 }}>
+            <Text style={{ fontSize: 16, lineHeight: 22, letterSpacing: tracking.title, fontWeight: "600", color: colors.text }}>
+              {props.title}
             </Text>
-          </If>
+            <If when={props.description}>
+              <Text style={{ fontSize: 13, lineHeight: 19, letterSpacing: tracking.meta, color: colors.muted }}>
+                {props.description}
+              </Text>
+            </If>
+          </View>
+          {props.children}
         </View>
-        {props.children}
-      </View>
-    </BaseDialog>
+      </BaseDialog>
+    </If>
   );
 }
 
-/** Edge-docked slide-over sheet wrapping `nsh/base`'s `Sheet` with Marklet surface/hairline styling and focus restoration. */
+/** Edge-docked slide-over sheet wrapping `nsh/base`'s `Sheet` with floating glass, symmetric edge path, and focus restoration. */
 export function Sheet(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -280,6 +279,7 @@ export function Sheet(props: {
   autoFocus?: boolean;
   closeOnEscape?: boolean;
   closeOnBackdropPress?: boolean;
+  closeOnSwipe?: boolean;
   testID?: string;
   accessibilityLabel?: string;
   children: JSX.Element;
@@ -301,15 +301,15 @@ export function Sheet(props: {
       autoFocus={props.autoFocus}
       closeOnEscape={props.closeOnEscape ?? true}
       closeOnBackdropPress={props.closeOnBackdropPress ?? true}
+      closeOnSwipe={props.closeOnSwipe ?? side() === "bottom"}
       accessibilityLabel={props.accessibilityLabel ?? props.title}
       onOpenChange={({ open }) => props.onOpenChange(open)}
       backdropStyle={{ backgroundColor: token("scrim") }}
       popupStyle={{
         width: horizontalEdge() ? (props.width ?? 520) : "100%",
         maxWidth: horizontalEdge() ? "92%" : "100%",
-        backgroundColor: colors.popover,
+        ...menuGlass(colors.popover, 0, { elevated: true }),
         ...edgeBorders(),
-        ...finish.menu,
       }}
       footer={props.footer}
       footerStyle={
@@ -319,7 +319,6 @@ export function Sheet(props: {
               paddingVertical: 12,
               borderTopWidth: 1,
               borderTopColor: cardEdge(),
-              backgroundColor: colors.popover,
             }
           : undefined
       }
@@ -336,12 +335,12 @@ export function Sheet(props: {
             }}
           >
             <If when={props.title}>
-              <Text style={{ fontSize: 14, lineHeight: 20, fontWeight: "600", color: colors.text }}>
+              <Text style={{ fontSize: 15, lineHeight: 21, letterSpacing: tracking.section, fontWeight: "600", color: colors.text }}>
                 {props.title!}
               </Text>
             </If>
             <If when={props.description}>
-              <Text style={{ fontSize: 12.5, lineHeight: 18, color: colors.muted }}>
+              <Text style={{ fontSize: 13, lineHeight: 19, letterSpacing: tracking.meta, color: colors.muted }}>
                 {props.description!}
               </Text>
             </If>
@@ -384,6 +383,10 @@ export function CommandPalette(props: {
   searchAccessibilityLabel?: string;
 }) {
   const query = signal("");
+  const m = createMotion({ enter: popIn("bottom", 6) });
+  effect(() => {
+    if (props.open) void m.play(popIn("bottom", 6));
+  });
 
   return (
     <BaseDialog
@@ -401,10 +404,9 @@ export function CommandPalette(props: {
         style={{
           width: "100%",
           maxWidth: 560,
-          borderRadius: corner.dialog,
-          borderCurve: "continuous",
           overflow: "hidden",
-          ...menuGlass(colors.popover, corner.dialog),
+          ...menuGlass(colors.popover, corner.dialog, { elevated: true }),
+          ...m.style,
         }}
       >
         <Command
@@ -446,6 +448,7 @@ export function CommandPalette(props: {
             paddingTop: 10,
             paddingBottom: 4,
             fontSize: 11.5,
+            letterSpacing: tracking.eyebrow,
             fontWeight: "600",
             color: colors.faint,
           }}
@@ -483,7 +486,7 @@ export function CommandPalette(props: {
   );
 }
 
-/** Anchored dropdown menu matching Noop's MenuPanel surface. */
+/** Anchored dropdown menu matching light floating glass `MenuPanel` surface with symmetric enter/exit. */
 export function DropdownMenu(props: {
   trigger: JSX.Element;
   placement?: "top" | "bottom" | "left" | "right";
@@ -498,8 +501,9 @@ export function DropdownMenu(props: {
       align={props.align ?? "start"}
       offset={6}
       margin={8}
-      popupStyle={menuBox()}
+      popupStyle={menuBox(undefined, side())}
       popupStartingStyle={menuEnter(side())}
+      popupEndingStyle={menuEnter(side())}
     >
       <MenuPanel>{props.children}</MenuPanel>
     </BaseMenu>

@@ -1,6 +1,7 @@
 import { reduceMotion, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { formatUpcoming, since } from "../../lib/time";
+import { formatScheduleExpression } from "../../lib/workflowI18n";
 import {
   getActiveWorkspaceId,
   openWorkflowEditor,
@@ -140,7 +141,7 @@ export function OverviewHealthyAutorunsSection(props: {
                               <Badge
                                 size="sm"
                                 variant="neutral"
-                                label={item().schedule_expression!}
+                                label={formatScheduleExpression(item().schedule_expression!)}
                               />
                             </If>
                             <If when={item().trigger_kinds.includes("webhook")}>

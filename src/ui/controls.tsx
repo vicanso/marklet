@@ -7,7 +7,7 @@
  * (`fill.press`), keyboard focus the field's ring (`focusRing`), disabled half strength with no hover or press.
  */
 import type { JSX, ViewRef, ViewStyle } from "nsh";
-import { signal, Text, View } from "nsh";
+import { reduceMotion, signal, Text, View } from "nsh";
 import {
   Button as BaseButton,
   Input as BaseInput,
@@ -15,8 +15,8 @@ import {
   Switch as BaseSwitch,
 } from "nsh/base";
 import { Icon, type IconName } from "./icons";
-import { alpha, colors, focusRing, motion, tints } from "./theme";
-import { controlMetrics, corner, duration, edge, fill, font, leading, press as give, size, space, touch } from "./tokens";
+import { alpha, colors, focusRing, motion, spring, springTiming, tints } from "./theme";
+import { controlMetrics, corner, duration, edge, fill, font, leading, press as give, size, space, touch, tracking } from "./tokens";
 import { follow, Spinner } from "./index";
 import { Tooltip } from "./tooltip";
 
@@ -86,12 +86,12 @@ export function Button(props: {
     if (props.checked) return { ...wash(fill.selected), borderColor: "transparent" };
     switch (variant()) {
       case "primary":
-        return { backgroundColor: colors.accentFill, borderColor: "transparent", boxShadow: "0 1px 2px rgba(0,0,0,0.12)" };
-      // a raised control: a hairline edge and a soft drop, on the field's fill
+        return { backgroundColor: colors.accentFill, borderColor: "transparent" };
+      // a raised control: a hairline edge, on the field's fill
       case "secondary":
-        return { backgroundColor: colors.field, borderColor: alpha(colors.text, edge.rest), boxShadow: "0 1px 2px rgba(0,0,0,0.06)" };
+        return { backgroundColor: colors.field, borderColor: alpha(colors.text, edge.rest) };
       case "outline":
-        return { backgroundColor: "transparent", borderColor: toned() ? alpha(toned()!, 0.45) : alpha(colors.text, edge.rest), boxShadow: "0 1px 2px rgba(0,0,0,0.04)" };
+        return { backgroundColor: "transparent", borderColor: toned() ? alpha(toned()!, 0.45) : alpha(colors.text, edge.rest) };
       case "ghost":
         return { backgroundColor: "transparent", borderColor: "transparent" };
       case "danger":
@@ -121,7 +121,7 @@ export function Button(props: {
         return { backgroundColor: alpha(colors.danger, 0.22) };
       case "secondary":
       case "outline":
-        return toned() ? { backgroundColor: alpha(toned()!, 0.14), borderColor: alpha(toned()!, 0.7), boxShadow: "none" } : { ...wash(fill.ghostPress / 2), borderColor: alpha(colors.text, edge.hover), boxShadow: "none" };
+        return toned() ? { backgroundColor: alpha(toned()!, 0.14), borderColor: alpha(toned()!, 0.7) } : { ...wash(fill.ghostPress / 2), borderColor: alpha(colors.text, edge.hover) };
       default:
         return wash(fill.ghostPress);
     }
@@ -140,7 +140,11 @@ export function Button(props: {
       onMouseEnter={() => over.set(true)}
       onMouseLeave={() => over.set(false)}
       hoverStyle={hover()}
-      activeStyle={idle() || props.checked ? undefined : { ...press(), transform: [{ scale: give.control }] }}
+      activeStyle={
+        idle() || props.checked
+          ? undefined
+          : { ...press(), ...(reduceMotion() ? {} : { transform: [{ scale: give.control }] }) }
+      }
       focusStyle={focusRing()}
       style={{
         minHeight: m().height,
@@ -160,9 +164,11 @@ export function Button(props: {
         borderWidth: 1,
         opacity: props.disabled && !props.checked ? DISABLED : 1,
         cursor: "default",
-        transitionProperty: "background-color, border-color, box-shadow, opacity, transform",
-        transitionDuration: duration.settle,
-        transitionTimingFunction: "ease-out",
+        transitionProperty: reduceMotion()
+          ? "background-color, border-color, box-shadow, opacity"
+          : "background-color, border-color, box-shadow, opacity, transform",
+        transitionDuration: duration.press,
+        transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.press),
         ...look(),
       }}
     >
@@ -173,9 +179,20 @@ export function Button(props: {
         <View style={{ marginTop: (m().line - m().icon) / 2 }}><Icon name={props.icon!} size={m().icon} tint={fg()} /></View>
       </If>
       <View style={{ flexShrink: 1, minWidth: 0, gap: 2 }}>
-        <Text style={{ textAlign: props.grow ? "center" : "left", fontSize: m().font, lineHeight: m().line, fontWeight: "500", color: fg() }}>{props.label}</Text>
+        <Text
+          style={{
+            textAlign: props.grow ? "center" : "left",
+            fontSize: m().font,
+            lineHeight: m().line,
+            letterSpacing: props.size === "sm" ? tracking.caption : tracking.body,
+            fontWeight: "500",
+            color: fg(),
+          }}
+        >
+          {props.label}
+        </Text>
         <If when={props.note}>
-          <Text style={{ fontSize: font.sm, lineHeight: leading.sm, color: variant() === "primary" && !props.checked ? alpha(colors.onAccent, 0.7) : colors.faint }}>{props.note}</Text>
+          <Text style={{ fontSize: font.sm, lineHeight: leading.sm, letterSpacing: tracking.caption, color: variant() === "primary" && !props.checked ? alpha(colors.onAccent, 0.7) : colors.faint }}>{props.note}</Text>
         </If>
       </View>
       <If when={props.kbd}>
@@ -248,7 +265,14 @@ export function IconButton(props: {
       onMouseLeave={() => over.set(false)}
       tooltip={showTip() ? <Tooltip label={props.label} shortcut={props.shortcut} /> : undefined}
       hoverStyle={props.disabled ? undefined : primary() ? { opacity: 0.88 } : wash(fill.ghostHover)}
-      activeStyle={props.disabled ? undefined : { ...(primary() ? { opacity: 0.78 } : wash(fill.ghostPress)), transform: [{ scale: give.control }] }}
+      activeStyle={
+        props.disabled
+          ? undefined
+          : {
+              ...(primary() ? { opacity: 0.78 } : wash(fill.ghostPress)),
+              ...(reduceMotion() ? {} : { transform: [{ scale: give.control }] }),
+            }
+      }
       focusStyle={focusRing()}
       style={{
         width: box(),
@@ -262,9 +286,9 @@ export function IconButton(props: {
         borderColor: "transparent",
         opacity: props.disabled ? DISABLED : 1,
         cursor: "default",
-        transitionProperty: "background-color, opacity, transform",
-        transitionDuration: duration.settle,
-        transitionTimingFunction: "ease-out",
+        transitionProperty: reduceMotion() ? "background-color, opacity" : "background-color, opacity, transform",
+        transitionDuration: duration.press,
+        transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.press),
         ...(props.selected && !primary() ? wash(fill.selected) : {}),
       }}
     >
@@ -302,11 +326,11 @@ function Glyph(props: { name: IconName; size: number; tint: string }) {
         height: props.size,
         alignItems: "center",
         justifyContent: "center",
-        opacity: pop() ? 0 : 1,
-        transform: [{ scale: pop() ? 0.6 : 1 }],
-        transitionProperty: pop() ? "none" : "opacity, transform",
-        transitionDuration: duration.settle,
-        transitionTimingFunction: "ease-out",
+        opacity: pop() && !reduceMotion() ? 0 : 1,
+        transform: [{ scale: pop() && !reduceMotion() ? 0.6 : 1 }],
+        transitionProperty: pop() || reduceMotion() ? "none" : "opacity, transform",
+        transitionDuration: reduceMotion() ? 0 : duration.press,
+        transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.press),
       }}
     >
       <Icon name={name()} size={props.size} tint={props.tint} />
@@ -350,6 +374,7 @@ export function Badge(props: {
         style={{
           fontSize: sm() ? 11 : font.badge,
           lineHeight: sm() ? 14 : leading.badge,
+          letterSpacing: tracking.caption,
           fontWeight: "500",
           color: fg(),
           numberOfLines: 1,
@@ -402,7 +427,7 @@ export function Count(props: { value: number | string; variant?: "accent" | "neu
         backgroundColor: bg(),
       }}
     >
-      <Text style={{ fontSize: 10.5, lineHeight: 14, fontWeight: "600", color: fg(), fontVariant: ["tabular-nums"] }}>
+      <Text style={{ fontSize: 10.5, lineHeight: 14, letterSpacing: tracking.count, fontWeight: "600", color: fg(), fontVariant: ["tabular-nums"] }}>
         {typeof props.value === "number" && props.value > 99 ? "99+" : String(props.value)}
       </Text>
     </View>
@@ -436,7 +461,7 @@ export function Kbd(props: { keys: string; inverted?: boolean }) {
         backgroundColor: props.inverted ? alpha(colors.onAccent, 0.18) : alpha(colors.text, fill.rest),
       }}
     >
-      <Text style={{ fontSize: font.key, lineHeight: leading.key, fontWeight: "500", color: props.inverted ? colors.onAccent : colors.muted, fontVariant: ["tabular-nums"] }}>{props.keys}</Text>
+      <Text style={{ fontSize: font.key, lineHeight: leading.key, letterSpacing: tracking.caption, fontWeight: "500", color: props.inverted ? colors.onAccent : colors.muted, fontVariant: ["tabular-nums"] }}>{props.keys}</Text>
     </View>
   );
 }

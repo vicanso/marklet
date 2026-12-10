@@ -1,4 +1,4 @@
-import { effect, signal, Text, untracked, View, type JSX, type ViewRef, type ViewStyle } from "nsh";
+import { effect, reduceMotion, signal, Text, untracked, View, type JSX, type ViewRef, type ViewStyle } from "nsh";
 import {
   Button as BaseButton,
   Collapsible as BaseCollapsible,
@@ -13,9 +13,10 @@ import {
 } from "nsh/base";
 import { L } from "../lib/i18n";
 import { Icon, type IconName } from "./icons";
+import { menuBox, menuEnter } from "./menu";
 import { popupSurface } from "./popup";
 import { cardEdge } from "./settings";
-import { alpha, colors, focusRing, mono, motion, tints } from "./theme";
+import { alpha, colors, focusRing, mono, motion, spring, springTiming, tints } from "./theme";
 import { corner, duration, edge, fill, font, press, size, space, touch } from "./tokens";
 
 export type SelectOption = SelectItem;
@@ -31,7 +32,7 @@ export function Collapsible(props: {
   return (
     <BaseCollapsible
       open={props.open}
-      reveal={props.reveal ?? true}
+      reveal={props.reveal ?? !reduceMotion()}
       revealSpring={motion.control}
       content={props.content}
       style={props.style}
@@ -81,13 +82,24 @@ export function AdvancedSection(props: {
 }) {
   const expanded = signal<boolean>(props.defaultExpanded ?? props.configuredCount > 0);
   let lastResetKey = props.resetKey;
+  let userToggled = false;
 
   effect(() => {
     const nextKey = props.resetKey;
     if (nextKey !== lastResetKey) {
       lastResetKey = nextKey;
+      userToggled = false;
       const count = untracked(() => props.configuredCount);
       expanded.set(props.defaultExpanded ?? count > 0);
+      return;
+    }
+    if (
+      !userToggled &&
+      props.defaultExpanded === undefined &&
+      !untracked(expanded) &&
+      props.configuredCount > 0
+    ) {
+      expanded.set(true);
     }
   });
 
@@ -118,7 +130,10 @@ export function AdvancedSection(props: {
         expanded={expanded()}
         testID={props.testID}
         accessibilityLabel={headerText()}
-        onPress={() => expanded.update((v) => !v)}
+        onPress={() => {
+          userToggled = true;
+          expanded.update((v) => !v);
+        }}
         hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
         style={{
           flexDirection: "row",
@@ -132,8 +147,9 @@ export function AdvancedSection(props: {
           <View
             style={{
               transform: [{ rotate: expanded() ? "90deg" : "0deg" }],
-              transitionProperty: "transform",
-              transitionDuration: duration.settle,
+              transitionProperty: reduceMotion() ? "none" : "transform",
+              transitionDuration: reduceMotion() ? 0 : duration.settle,
+              transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.control),
             }}
           >
             <Icon name="chevron" size={13} tint={colors.faint} />
@@ -284,14 +300,9 @@ export function SelectField(props: {
       accessibilityLabel={props.accessibilityLabel ?? props.placeholder ?? "Select option"}
       accessibilityDescribedBy={props.accessibilityDescribedBy}
       onChange={({ value }) => props.onChange(value)}
-      popupStyle={{
-        ...popupSurface(),
-        minWidth: 180,
-        transitionProperty: "opacity, transform",
-        transitionDuration: 150,
-        transitionTimingFunction: "ease-out",
-      }}
-      popupStartingStyle={{ opacity: 0, transform: [{ scale: 0.96 }, { translateY: -4 }] }}
+      popupStyle={menuBox({ ...popupSurface(), minWidth: 180 }, "bottom")}
+      popupStartingStyle={menuEnter("bottom")}
+      popupEndingStyle={menuEnter("bottom")}
       searchStyle={{
         color: colors.text,
         fontSize: 13.5,
@@ -463,7 +474,7 @@ export function ToggleChip(props: {
                 : alpha(colors.text, xs() ? fill.hover : fill.ghostHover),
             }
       }
-      activeStyle={props.disabled ? undefined : { transform: [{ scale: press.control }] }}
+      activeStyle={props.disabled || reduceMotion() ? undefined : { transform: [{ scale: press.control }] }}
       style={{
         height: xs() ? 22 : 28,
         paddingHorizontal: xs() ? 8 : 10,
@@ -480,8 +491,9 @@ export function ToggleChip(props: {
             ? alpha(colors.text, fill.rest)
             : colors.inset,
         opacity: props.disabled ? 0.45 : 1,
-        transitionProperty: "background-color, border-color, transform",
-        transitionDuration: duration.quick,
+        transitionProperty: reduceMotion() ? "background-color, border-color" : "background-color, border-color, transform",
+        transitionDuration: duration.press,
+        transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.press),
       }}
     >
       <If when={Boolean(props.showCheck && props.pressed)}>

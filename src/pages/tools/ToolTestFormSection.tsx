@@ -6,7 +6,6 @@ import {
   Button,
   cardEdge,
   CodeBlock,
-  Collapsible,
   colors,
   corner,
   DisclosureButton,
@@ -88,10 +87,9 @@ export function ToolTestFormSection(props: {
         </DisclosureButton>
       </View>
 
-      <Collapsible
-        open={props.showRawSchema}
-        content={<CodeBlock text={JSON.stringify(props.parameters ?? {}, null, 2)} />}
-      />
+      <If when={props.showRawSchema}>
+        <CodeBlock text={JSON.stringify(props.parameters ?? {}, null, 2)} />
+      </If>
 
       <If
         when={props.testInputMode === "form"}

@@ -1,7 +1,10 @@
 import type { TokenBudgetStatus } from "../store/types";
 import { currentLang, L } from "./i18n";
+import { formatScheduleExpression, formatScheduleRuleLabel } from "./scheduleFormat";
 import { formatUpcoming } from "./time";
 import { isMultiRuleSchedule, type WorkflowScheduleModel } from "./workflowSerializer";
+
+export { formatScheduleExpression, formatScheduleRuleLabel };
 
 /** Localized Workflow Studio helper reading active locale from `src/lib/i18n.ts`. */
 export function WL<T>(en: T, zh: T): T {
@@ -59,11 +62,10 @@ export function formatScheduleBadgeLabel(schedule: WorkflowScheduleModel): strin
     }
     const only = rules[0];
     if (only) {
-      const prefix = [only.days.join(","), only.window].filter(Boolean).join(" ");
-      return `${prefix ? `${prefix} · ${only.expression}` : only.expression}${netSuffix}`;
+      return `${formatScheduleRuleLabel(only)}${netSuffix}`;
     }
   }
-  return `${schedule.expression || "every 5m"}${netSuffix}`;
+  return `${formatScheduleExpression(schedule.expression || "every 5m")}${netSuffix}`;
 }
 
 /** Compact local timestamp formatter for predicted schedule fire previews. */

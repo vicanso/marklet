@@ -33,6 +33,8 @@ import {
   Icon,
   Indicator,
   type IndicatorStatus,
+  spring,
+  springTiming,
   MarkdownView,
   mono,
 } from "../ui";
@@ -373,7 +375,7 @@ export function ChildRunsCallTree(props: ChildRunsCallTreeProps): JSX.Element {
                         transform: [{ rotate: open() ? "90deg" : "0deg" }],
                         transitionProperty: reduceMotion() ? "none" : "transform",
                         transitionDuration: reduceMotion() ? 0 : duration.settle,
-                        transitionTimingFunction: "ease-out",
+                        transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.control),
                       }}
                     >
                       <Icon name="chevron" size={12} tint={colors.faint} />
@@ -844,7 +846,7 @@ export function StepTimeline(props: StepTimelineProps) {
                       transform: [{ rotate: open() ? "90deg" : "0deg" }],
                       transitionProperty: reduceMotion() ? "none" : "transform",
                       transitionDuration: reduceMotion() ? 0 : duration.settle,
-                      transitionTimingFunction: "ease-out",
+                      transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.control),
                     }}
                   >
                     <Icon name="chevron" size={14} tint={colors.faint} />

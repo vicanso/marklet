@@ -3,6 +3,7 @@ import { Application, isAvailable as desktopAvailable, Menu, type MenuItem, Tray
 import { MarkletNative } from "marklet-native";
 import trayIcon from "./assets/tray.svg";
 import { NewRunDialog } from "./src/components/NewRunDialog";
+import { NewWorkspaceDialog } from "./src/components/NewWorkspaceDialog";
 import { DetachedPanelWindow } from "./src/components/panels/DetachedPanelWindow";
 import { WorkspacePanelColumn } from "./src/components/panels/WorkspacePanelColumn";
 import { Sidebar } from "./src/components/Sidebar";
@@ -23,6 +24,7 @@ import { WorkflowsPage } from "./src/pages/WorkflowsPage";
 import {
   activeSection,
   bootstrapApp,
+  cancelPendingMemoryReclaim,
   closeRunDetail,
   closeWorkflowEditor,
   createStarterPanel,
@@ -54,6 +56,7 @@ import {
   hideMainWindowToTray,
   isBooted,
   isCommandPaletteOpen,
+  isNewWorkspaceModalOpen,
   isPanelCapableSection,
   isRightPanelVisible,
   isSidebarOpen,
@@ -68,6 +71,7 @@ import {
   selectSection,
   setCommandPaletteOpen,
   setNewRunModalOpen,
+  setNewWorkspaceModalOpen,
   setPanelColumnWidth,
   setSettingsTab,
   setSidebarOpen,
@@ -189,6 +193,12 @@ function WorkbenchShell() {
         keywords: ["customize", "preferences", "density", "sidebar", "font", "自定义", "密度", "侧栏", "偏好"],
       },
       { id: "action:new-run", label: L("New workflow run…", "新建工作流运行…"), group: actionGroup, shortcut: "mod+n" },
+      {
+        id: "action:new-workspace",
+        label: L("New Workspace…", "新建工作区…"),
+        group: actionGroup,
+        keywords: ["workspace", "new", "create", "工作区", "新建"],
+      },
       { id: "action:toggle-sidebar", label: L("Toggle sidebar", "切换侧栏"), group: actionGroup, shortcut: "mod+b" },
       { id: "action:toggle-panels", label: L("Toggle Workspace Panel", "切换工作区面板"), group: actionGroup, shortcut: "mod+\\" },
       { id: "action:new-panel", label: L("New Workspace Panel", "新建工作区面板"), group: actionGroup },
@@ -316,6 +326,8 @@ function WorkbenchShell() {
       selectSection("settings");
     } else if (id === "action:new-run") {
       setNewRunModalOpen(true);
+    } else if (id === "action:new-workspace") {
+      setNewWorkspaceModalOpen(true);
     } else if (id === "action:toggle-sidebar") {
       setSidebarOpen(!isSidebarOpen());
     } else if (id === "action:toggle-panels") {
@@ -446,13 +458,18 @@ function WorkbenchShell() {
               visible={isRightPanelVisible()}
               onResize={({ size: nextSize }) => setPanelColumnWidth(nextSize)}
             >
-              <WorkspacePanelColumn />
+              <If when={isRightPanelVisible()}>
+                <WorkspacePanelColumn />
+              </If>
             </SplitPane>
           </SplitPaneGroup>
         </If>
       </View>
 
       <NewRunDialog />
+      <If when={isNewWorkspaceModalOpen()}>
+        <NewWorkspaceDialog />
+      </If>
       <If when={isCommandPaletteOpen()}>
         <CommandPalette
           open={isCommandPaletteOpen()}
@@ -485,6 +502,7 @@ function App() {
       if (quitting) return;
       quitting = true;
       clearTrayExpiryTimer();
+      cancelPendingMemoryReclaim();
       markOverviewVisitedIfActive();
       try {
         await flushPreferencesSave();
@@ -504,7 +522,10 @@ function App() {
     Application.on("quitRequest", () => {
       void shutdownAndQuit();
     });
-    Application.on("quit", () => MarkletNative.shutdown().catch(() => {}));
+    Application.on("quit", () => {
+      cancelPendingMemoryReclaim();
+      void MarkletNative.shutdown().catch(() => {});
+    });
 
     effect(() => {
       const langPref = getLangPref();

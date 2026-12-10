@@ -21,7 +21,9 @@ use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::RunEvent;
 use marklet_core::registry::mcp::McpServerState;
 use marklet_core::registry::{register_connection_secrets, ToolRegistry};
-use marklet_core::store::starter::{ensure_starter_workspace, seed_workspace_files};
+use marklet_core::store::starter::{
+    ensure_starter_workspace, init_blank_workspace_dir, seed_workspace_files,
+};
 use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
 use notify::{EventKind, RecursiveMode, Watcher};
 use tokio::sync::{broadcast, RwLock};
@@ -917,21 +919,67 @@ impl DaemonState {
         self.reload_workspace(workspace_id).await
     }
 
-    /// Registers a workspace path (seeding starter files if requested) and loads its runtime.
-    pub async fn register_workspace(
+    /// Creates or registers a workspace directory, optionally deriving a default path under
+    /// `<marklet_home>/workspaces/` and seeding starter examples or a blank skeleton.
+    pub async fn create_workspace(
         &self,
         name: Option<String>,
-        path: &str,
+        path: Option<&str>,
         seed_if_empty: bool,
+        create_if_missing: bool,
     ) -> Result<WorkspaceRecord, String> {
-        let ws_path = PathBuf::from(path);
-        if !ws_path.exists() {
-            if seed_if_empty {
-                seed_workspace_files(&ws_path)?;
-            } else {
-                return Err(format!("workspace path `{}` does not exist", ws_path.display()));
+        let trimmed_name = name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref n) = trimmed_name {
+            if n.chars().count() > 80 {
+                return Err("workspace name must be 80 characters or fewer".to_string());
             }
         }
+
+        let trimmed_path = path.map(str::trim).filter(|s| !s.is_empty());
+        let ws_path = match trimmed_path {
+            Some(raw_path) => {
+                let candidate = expand_tilde_path(raw_path);
+                if !candidate.exists() {
+                    if seed_if_empty {
+                        seed_workspace_files(&candidate)?;
+                    } else if create_if_missing {
+                        init_blank_workspace_dir(&candidate)?;
+                    } else {
+                        return Err(format!("workspace path `{}` does not exist", candidate.display()));
+                    }
+                }
+                candidate
+            }
+            None => {
+                let display_name = trimmed_name
+                    .as_deref()
+                    .ok_or_else(|| "workspace name cannot be empty".to_string())?;
+                let root = self.marklet_home.join("workspaces");
+                std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+                let slug = derive_workspace_slug(display_name);
+                let base_folder = if slug == "ws" {
+                    format!("workspace-{}", &uuid::Uuid::new_v4().simple().to_string()[..6])
+                } else {
+                    slug
+                };
+                let mut candidate = root.join(&base_folder);
+                if candidate.exists() {
+                    candidate = root.join(format!(
+                        "{base_folder}-{}",
+                        &uuid::Uuid::new_v4().simple().to_string()[..6]
+                    ));
+                }
+                if seed_if_empty {
+                    seed_workspace_files(&candidate)?;
+                } else {
+                    init_blank_workspace_dir(&candidate)?;
+                }
+                candidate
+            }
+        };
+
         let canonical = ws_path
             .canonicalize()
             .unwrap_or_else(|_| ws_path.clone())
@@ -943,11 +991,12 @@ impl DaemonState {
             return Ok(existing);
         }
 
-        if seed_if_empty
-            && !ws_path.join("workflows").exists()
-            && !ws_path.join("config").exists()
-        {
-            seed_workspace_files(&ws_path)?;
+        if !ws_path.join("workflows").exists() && !ws_path.join("config").exists() {
+            if seed_if_empty {
+                seed_workspace_files(&ws_path)?;
+            } else if create_if_missing {
+                init_blank_workspace_dir(&ws_path)?;
+            }
         }
 
         let dir_name = ws_path
@@ -955,19 +1004,18 @@ impl DaemonState {
             .and_then(|s| s.to_str())
             .unwrap_or("workspace")
             .to_string();
-        let slug: String = dir_name
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
+        let id_prefix = trimmed_name
+            .as_deref()
+            .map(derive_workspace_slug)
+            .filter(|s| s != "ws")
+            .unwrap_or_else(|| derive_workspace_slug(&dir_name));
         let id = format!(
-            "{}-{}",
-            slug.trim_matches('-'),
+            "{id_prefix}-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..6]
         );
         let rec = WorkspaceRecord {
             id,
-            name: name.filter(|s| !s.trim().is_empty()).unwrap_or(dir_name),
+            name: trimmed_name.unwrap_or(dir_name),
             path: canonical,
             created_at: Utc::now().to_rfc3339(),
         };
@@ -977,6 +1025,17 @@ impl DaemonState {
             workspace_id: rec.id.clone(),
         });
         Ok(rec)
+    }
+
+    /// Registers a workspace path (seeding starter files if requested) and loads its runtime.
+    pub async fn register_workspace(
+        &self,
+        name: Option<String>,
+        path: &str,
+        seed_if_empty: bool,
+    ) -> Result<WorkspaceRecord, String> {
+        self.create_workspace(name, Some(path), seed_if_empty, false)
+            .await
     }
 
     /// Renames a registered workspace's display name without altering its ID, disk path, or live connections.
@@ -1030,6 +1089,39 @@ impl DaemonState {
         });
         Ok(updated)
     }
+}
+
+fn derive_workspace_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "ws".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
 }
 
 fn record_exact_tool_ref(

@@ -96,20 +96,19 @@ function inferNumericType(typeName?: string, rows?: Record<string, unknown>[], k
 export function RunActorBadge(props: { actor?: Actor | null; testID?: string }) {
   return (
     <If when={Boolean(props.actor)}>
-      <View testID={props.testID ?? "run-actor-badge"}>
-        <Badge
-          size="sm"
-          variant="info"
-          label={
-            props.actor?.display_name
-              ? L(
-                  `Actor: ${props.actor.display_name} (${props.actor.id})`,
-                  `主体: ${props.actor.display_name} (${props.actor.id})`,
-                )
-              : L(`Actor: ${props.actor?.id ?? ""}`, `主体: ${props.actor?.id ?? ""}`)
-          }
-        />
-      </View>
+      <Badge
+        testID={props.testID ?? "run-actor-badge"}
+        size="sm"
+        variant="info"
+        label={
+          props.actor?.display_name
+            ? L(
+                `Actor: ${props.actor.display_name} (${props.actor.id})`,
+                `主体: ${props.actor.display_name} (${props.actor.id})`,
+              )
+            : L(`Actor: ${props.actor?.id ?? ""}`, `主体: ${props.actor?.id ?? ""}`)
+        }
+      />
     </If>
   );
 }

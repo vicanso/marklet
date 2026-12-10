@@ -269,6 +269,9 @@ impl ToolConfig {
         let mut required_map = HashMap::new();
         match self.tool_type {
             ToolType::Bash => {
+                if let Some(code) = &self.code {
+                    scan_template_placeholders(code, &re, &mut order, &mut required_map);
+                }
                 for arg in &self.args {
                     scan_template_placeholders(arg, &re, &mut order, &mut required_map);
                 }
@@ -394,6 +397,7 @@ pub fn validate_tools_diagnostics_with_connections(
         let has_partial = match tool.tool_type {
             ToolType::Bash => {
                 tool.command.as_deref().is_some_and(has_partial_syntax)
+                    || tool.code.as_deref().is_some_and(has_partial_syntax)
                     || tool.cwd.as_deref().is_some_and(has_partial_syntax)
                     || tool.args.iter().any(|a| has_partial_syntax(a))
             }
@@ -976,9 +980,11 @@ pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError>
         }
         match tool.tool_type {
             ToolType::Bash => {
-                if tool.command.as_deref().unwrap_or("").trim().is_empty() {
+                let has_cmd = !tool.command.as_deref().unwrap_or("").trim().is_empty();
+                let has_code = !tool.code.as_deref().unwrap_or("").trim().is_empty();
+                if !has_cmd && !has_code {
                     return Err(ToolsConfigError::Validation(format!(
-                        "bash tool `{}` requires `command`",
+                        "bash tool `{}` requires `command` or `code`",
                         tool.name
                     )));
                 }
@@ -1062,4 +1068,66 @@ fn is_valid_tool_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.' || c == '-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bash_tool_supports_inline_code_with_optional_shell_and_infers_placeholders() {
+        let yaml_no_cmd = r#"
+tools:
+  - name: inline_pull
+    type: bash
+    description: Run inline script
+    code: |
+      echo "prefix={{prefix?}}"
+      echo "dir=$1"
+    args:
+      - "{{dir}}"
+"#;
+        let parsed =
+            parse_tools_yaml(yaml_no_cmd, "config/tools.yaml").expect("bash with inline code should parse");
+        assert_eq!(parsed.tools.len(), 1);
+        let t = &parsed.tools[0];
+        assert!(t.command.is_none());
+        assert!(t.code.as_deref().unwrap_or("").contains("echo"));
+        assert_eq!(
+            t.scan_placeholders(),
+            vec![
+                ("prefix".to_string(), false),
+                ("dir".to_string(), true),
+            ]
+        );
+        let schema = t.effective_parameters();
+        assert_eq!(schema["required"], json!(["dir"]));
+        assert!(schema["properties"]["prefix"].is_object());
+        assert!(schema["properties"]["dir"].is_object());
+
+        let yaml_with_shell = r#"
+tools:
+  - name: inline_bash
+    type: bash
+    description: Run with explicit shell
+    command: /bin/sh
+    code: "echo hello"
+"#;
+        let parsed_shell = parse_tools_yaml(yaml_with_shell, "config/tools.yaml")
+            .expect("bash with shell + code should parse");
+        assert_eq!(parsed_shell.tools[0].command.as_deref(), Some("/bin/sh"));
+
+        let yaml_empty = r#"
+tools:
+  - name: missing_both
+    type: bash
+    description: Empty bash tool
+"#;
+        let err = parse_tools_yaml(yaml_empty, "config/tools.yaml")
+            .expect_err("bash without command or code must fail");
+        assert!(
+            err.to_string().contains("requires `command` or `code`"),
+            "unexpected error: {err}"
+        );
+    }
 }

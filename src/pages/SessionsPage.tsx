@@ -566,6 +566,7 @@ export function SessionsPage() {
             <List
               each={runEntries()}
               keyExtractor={(entry) => entry.key}
+              estimatedItemSize={compact() ? 56 : 74}
               style={{ flex: 1 }}
               header={
                 <View
@@ -982,25 +983,23 @@ export function SessionsPage() {
                         label={runStatusLabel(detail()!.run.status)}
                         variant={runStatusBadgeVariant(detail()!.run.status)}
                       />
-                      <View testID="session-run-origin-badge">
-                        <Badge
-                          size="sm"
-                          variant="neutral"
-                          label={
-                            detail()!.run.origin?.trigger_id
-                              ? `${localizeOriginKind(detail()!.run.source, detail()!.run.origin)}:${detail()!.run.origin!.trigger_id}`
-                              : localizeOriginKind(detail()!.run.source, detail()!.run.origin)
-                          }
-                        />
-                      </View>
+                      <Badge
+                        testID="session-run-origin-badge"
+                        size="sm"
+                        variant="neutral"
+                        label={
+                          detail()!.run.origin?.trigger_id
+                            ? `${localizeOriginKind(detail()!.run.source, detail()!.run.origin)}:${detail()!.run.origin!.trigger_id}`
+                            : localizeOriginKind(detail()!.run.source, detail()!.run.origin)
+                        }
+                      />
                       <RunActorBadge actor={detail()!.run.actor} testID="session-run-actor-badge" />
                       <If when={Boolean(detail()!.run.conversation_key)}>
-                        <View testID="session-run-conversation-badge">
-                          <Badge
-                            variant="neutral"
-                            label={`${L("Conv", "对话")}: ${detail()!.run.conversation_key}`}
-                          />
-                        </View>
+                        <Badge
+                          testID="session-run-conversation-badge"
+                          variant="neutral"
+                          label={`${L("Conv", "对话")}: ${detail()!.run.conversation_key}`}
+                        />
                       </If>
                       <If when={Boolean(detail()!.run.parent_trace_id)}>
                         <Button

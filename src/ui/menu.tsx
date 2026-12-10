@@ -3,52 +3,59 @@
  * App code passes `menuPopup()` as `popupStyle` and fills it with `MenuRow` / `MenuSep`; it does not restyle them.
  */
 import type { JSX, ViewStyle } from "nsh";
-import { platform, Text, View } from "nsh";
+import { platform, reduceMotion, Text, View } from "nsh";
 import { MenuItem, MenuSeparator } from "nsh/base";
 import { Icon, type IconName } from "./icons";
-import type { PopupSide } from "./popup";
-import { alpha, colors } from "./theme";
-import { corner, duration, fill, font, leading, menuGlass, space, touch } from "./tokens";
+import { popupOrigin, type PopupSide } from "./popup";
+import { alpha, colors, spring, springTiming } from "./theme";
+import { corner, duration, fill, font, leading, menuGlass, space, touch, tracking } from "./tokens";
 
-/** iOS menus float as Liquid Glass with the system's rounder corners; other platforms keep the solid popup. */
+/** iOS menus float with the system's rounder corners (`corner.sheet`). */
 const ios = platform.os === "ios";
 
 /**
- * The popup of a menu: on iOS the glass surface (`menuGlass`), elsewhere the surface, one hairline, a soft shadow.
+ * Light floating glass popup for menus across all platforms (`menuGlass`), falling
+ * back to opaque `popover` only where backdrop filtering is unavailable.
  */
-export const menuPopup = (): ViewStyle => ios
-  ? { minWidth: 200, padding: space.sm, ...menuGlass(colors.surface, corner.sheet) }
-  : {
-      minWidth: 160,
-      padding: space.xs,
-      borderRadius: corner.field,
-      borderCurve: "continuous",
-      borderWidth: 1,
-      borderColor: colors.line,
-      backgroundColor: colors.surface,
-      boxShadow: "0 4px 14px rgba(0,0,0,0.08), 0 1px 3px rgba(0,0,0,0.05)",
-    };
+export const menuPopup = (): ViewStyle => ({
+  minWidth: ios ? 200 : 160,
+  padding: ios ? space.sm : space.xs,
+  ...menuGlass(colors.popover, ios ? corner.sheet : corner.field),
+});
 
 /** A row's corner inside the popup: concentric with the popup's corner across its padding. */
 export const menuRowCorner = ios ? corner.sheet - space.sm : corner.control - 2;
 
 /**
- * The popup box a `Menu` / `ContextMenu` gets (`popupStyle`, which its submenus take too): it carries the surface and
- * its shadow itself, since the menu scrolls its contents in a clipping view and a shadow drawn inside would be cut at
- * the box's edges. It comes in with `menuEnter` as `popupStartingStyle`.
+ * The popup box a `Menu` / `ContextMenu` gets (`popupStyle`, which its submenus take too):
+ * anchored to its trigger edge via `transformOrigin`, materializing blur + scale on a critically
+ * damped `spring.control`, or cross-fading over `160ms` under `reduceMotion()`.
  */
-export const menuBox = (look: ViewStyle = menuPopup()): ViewStyle => ({
+export const menuBox = (look: ViewStyle = menuPopup(), side: PopupSide = "bottom"): ViewStyle => ({
   ...look,
-  transitionProperty: "opacity, transform",
-  transitionDuration: 150,
-  transitionTimingFunction: "ease-out",
+  transformOrigin: popupOrigin(side),
+  filter: "none",
+  ...(reduceMotion()
+    ? {
+        transitionProperty: "opacity",
+        transitionDuration: duration.fade,
+        transitionTimingFunction: "ease-out",
+      }
+    : {
+        transitionProperty: "opacity, transform, filter",
+        transitionTimingFunction: springTiming(spring.control),
+      }),
 });
 
-/** The first frame of a menu's box (`popupStartingStyle`): `popIn`'s fade, grow and slide out of the trigger. */
+/**
+ * Symmetric starting/ending frame of a menu's box (`popupStartingStyle` / `popupEndingStyle`):
+ * glass materializes from `blur(6px)` + `0.96` scale out of the trigger edge, or pure opacity under `reduceMotion()`.
+ */
 export const menuEnter = (side: PopupSide = "bottom"): ViewStyle => {
+  if (reduceMotion()) return { opacity: 0 };
   const away = side === "top" || side === "left" ? 4 : -4;
   const slide = side === "top" || side === "bottom" ? { translateY: away } : { translateX: away };
-  return { opacity: 0, transform: [{ scale: 0.96 }, slide] };
+  return { opacity: 0, filter: "blur(6px)", transform: [{ scale: 0.96 }, slide] };
 };
 
 /** A menu's contents; the surface is the popup box's (`menuBox`). */
@@ -93,7 +100,7 @@ export function MenuRow(props: {
       }}
     >
       {props.icon ? <Icon name={props.icon} size={15} tint={props.danger ? colors.danger : colors.muted} /> : null}
-      {props.label ? <Text style={{ flex: 1, minWidth: 0, numberOfLines: 1, fontSize: font.sm + 1, lineHeight: leading.sm, color: fg() }}>{props.label}</Text> : null}
+      {props.label ? <Text style={{ flex: 1, minWidth: 0, numberOfLines: 1, fontSize: font.sm + 1, lineHeight: leading.sm, letterSpacing: tracking.body, color: fg() }}>{props.label}</Text> : null}
       {props.children}
     </MenuItem>
   );

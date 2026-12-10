@@ -185,7 +185,9 @@ export function resolveInitialToolDraft(
       displayName: "",
       name: "",
       description: "",
+      bashSourceMode: "command" as const,
       command: "",
+      bashCode: "",
       argsText: "",
       cwd: "",
       httpConnection: null as string | null,
@@ -227,7 +229,12 @@ export function resolveInitialToolDraft(
     displayName: init.display_name ?? "",
     name: init.name,
     description: init.description ?? "",
+    bashSourceMode:
+      init.type === "bash" && Boolean(init.code && init.code.trim())
+        ? ("code" as const)
+        : ("command" as const),
     command: init.command ?? "",
+    bashCode: init.type === "bash" ? (init.code ?? "") : "",
     argsText: (init.args ?? []).join("\n"),
     cwd: init.cwd ?? "",
     httpConnection: init.type === "http" ? (init.connection ?? null) : null,

@@ -67,7 +67,12 @@ import {
 } from "./src/components/workflow-builder/helpers";
 import { mergeAllFieldDiagnostics } from "./src/components/workflow-builder/inspector/inlineDiagnostics";
 import { getLangPref, setLangPref } from "./src/lib/i18n";
-import { stepTypeLabel } from "./src/lib/workflowI18n";
+import {
+  formatScheduleBadgeLabel,
+  formatScheduleExpression,
+  formatScheduleRuleLabel,
+  stepTypeLabel,
+} from "./src/lib/workflowI18n";
 import {
   cleanSingleLinePreview,
   formatCompactTokens,
@@ -9313,6 +9318,231 @@ test(
   },
   90_000,
 );
+
+test(
+  "creates and reopens an inline-script bash tool without splitting multi-line code into args",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+    const multilineScript = 'target="$1"\necho "dir=$target"\necho "prefix={{prefix?}}"';
+    try {
+      await app.waitFor("id:nav-tools", { timeout: 15_000 });
+      await app.press("id:nav-tools");
+      await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
+      await app.press("id:tools-tab-tools");
+      await app.waitFor("id:add-tool-source-btn", { timeout: 10_000 });
+      await app.press("id:add-tool-source-btn");
+      await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
+      await app.press("id:add-tool-btn");
+
+      await app.waitFor("id:tool-bash-mode-code", { timeout: 10_000 });
+      await app.press("id:tool-bash-mode-code");
+      await app.waitFor("id:tool-bash-code-input", { timeout: 10_000 });
+
+      await app.type("id:tool-name-input", "inline_bash_demo");
+      await app.type("id:tool-desc-input", "Inline multi-line bash tool");
+      await app.type("id:tool-bash-code-input", multilineScript);
+      await app.type("id:tool-args-input", "{{dir}}");
+
+      await app.press("id:tool-save-btn");
+      await app.waitUntil(() => !app.shows("id:tool-editor-dialog"), { timeout: 10_000 });
+      await app.waitFor("id:tool-row-inline_bash_demo", { timeout: 10_000 });
+
+      await app.press("id:edit-tool-inline_bash_demo");
+      await app.waitFor("id:tool-bash-code-input", { timeout: 10_000 });
+      expect(app.shows("id:tool-command-input")).toBe(false);
+      expect(app.value("id:tool-bash-code-input")).toBe(multilineScript);
+      expect(app.value("id:tool-args-input")).toBe("{{dir}}");
+
+      await app.press("id:tool-save-btn");
+      await app.waitUntil(() => !app.shows("id:tool-editor-dialog"), { timeout: 10_000 });
+
+      await app.press("id:tool-row-inline_bash_demo");
+      await app.waitFor("id:execute-tool-test-btn", { timeout: 10_000 });
+      expect(app.texts().some((t) => t.includes("dir"))).toBe(true);
+      expect(app.texts().some((t) => t.includes("prefix"))).toBe(true);
+    } finally {
+      try {
+        await MarkletNative.request(
+          "DELETE",
+          "/api/v1/workspaces/starter/tools/item/inline_bash_demo",
+          undefined,
+        );
+      } catch {
+        // ignore cleanup errors
+      }
+      app.dispose();
+    }
+  },
+  45_000,
+);
+
+test(
+  "creates a new blank workspace from NewWorkspaceDialog, switches into it, and shows empty workflows",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+    let createdWorkspaceId: string | null = null;
+    try {
+      await app.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app.press("id:nav-settings");
+      await app.waitFor("id:settings-tab-workspaces", { timeout: 10_000 });
+      await app.press("id:settings-tab-workspaces");
+
+      await app.waitFor("id:settings-new-workspace-btn", { timeout: 10_000 });
+      await app.press("id:settings-new-workspace-btn");
+
+      await app.waitFor("id:new-ws-name-input", { timeout: 10_000 });
+      await app.waitFor("id:new-ws-default-path-preview", { timeout: 10_000 });
+
+      await app.type("id:new-ws-name-input", "Ops Team");
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("/ops-team") || t.includes("\\ops-team")),
+        { timeout: 10_000 },
+      );
+
+      await app.press("id:new-ws-submit");
+      await app.waitUntil(
+        () =>
+          !app.shows("id:new-workspace-dialog") &&
+          app.accessibility("id:workspace-switcher")?.label === "Ops Team" &&
+          app.texts().filter((t) => t === "Ops Team").length >= 2,
+        { timeout: 15_000 },
+      );
+
+      const wsRaw = await MarkletNative.request("GET", "/api/v1/workspaces", undefined);
+      const wsList = (JSON.parse(wsRaw) as { workspaces: { id: string; name: string }[] })
+        .workspaces;
+      const created = wsList.find((w) => w.name === "Ops Team" && w.id.startsWith("ops-team-"));
+      expect(created).toBeTruthy();
+      createdWorkspaceId = created!.id;
+
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+      const wfsRaw = await MarkletNative.request(
+        "GET",
+        `/api/v1/workspaces/${encodeURIComponent(createdWorkspaceId)}/workflows`,
+        undefined,
+      );
+      const wfs = (JSON.parse(wfsRaw) as { workflows: unknown[] }).workflows;
+      expect(wfs.length).toBe(0);
+    } finally {
+      try {
+        await MarkletNative.request(
+          "PUT",
+          "/api/v1/preferences",
+          JSON.stringify({ active_workspace_id: "starter" }),
+        );
+        if (createdWorkspaceId) {
+          await MarkletNative.request(
+            "DELETE",
+            `/api/v1/workspaces/${encodeURIComponent(createdWorkspaceId)}`,
+            undefined,
+          );
+        }
+      } catch {
+        // ignore cleanup errors
+      }
+      app.dispose();
+    }
+  },
+  45_000,
+);
+
+test("formats cron and structured schedule rules into unified bilingual labels", () => {
+  const prevLang = getLangPref();
+  try {
+    expect(formatScheduleExpression("30 17 * * 1-5", "zh")).toBe("工作日 17:30");
+    expect(formatScheduleExpression("30 17 * * 1-5", "en")).toBe("Mon-Fri 17:30");
+
+    expect(formatScheduleExpression("0 17 * * 4", "zh")).toBe("每周四 17:00");
+    expect(formatScheduleExpression("0 17 * * 4", "en")).toBe("Thu 17:00");
+
+    expect(formatScheduleExpression("0 9 * * *", "zh")).toBe("每天 09:00");
+    expect(formatScheduleExpression("0 9 * * *", "en")).toBe("Daily 09:00");
+
+    expect(formatScheduleExpression("0 9 * * 1,3,5", "zh")).toBe("周一、三、五 09:00");
+    expect(formatScheduleExpression("0 9 * * 1,3,5", "en")).toBe("Mon,Wed,Fri 09:00");
+
+    expect(formatScheduleExpression("0 10 * * 6,0", "zh")).toBe("周末 10:00");
+    expect(formatScheduleExpression("0 10 * * 6,0", "en")).toBe("Sat-Sun 10:00");
+
+    expect(formatScheduleExpression("0 9 1 * *", "zh")).toBe("每月1日 09:00");
+    expect(formatScheduleExpression("0 9 1 * *", "en")).toBe("Day 1 09:00");
+
+    expect(formatScheduleExpression("5m", "zh")).toBe("每5分");
+    expect(formatScheduleExpression("5m", "en")).toBe("every 5m");
+    expect(formatScheduleExpression("every 5m", "zh")).toBe("每5分");
+    expect(formatScheduleExpression("every 5m", "en")).toBe("every 5m");
+
+    expect(formatScheduleExpression("mon-fri 08:30-19:30 5m", "zh")).toBe(
+      "工作日 08:30-19:30 每5分",
+    );
+    expect(formatScheduleExpression("mon-fri 08:30-19:30 5m", "en")).toBe(
+      "Mon-Fri 08:30-19:30 5m",
+    );
+
+    expect(formatScheduleExpression("mon-fri 08:00-18:00 every 10s; +1", "zh")).toBe(
+      "工作日 08:00-18:00 每10秒 +1",
+    );
+    expect(formatScheduleExpression("mon-fri 08:00-18:00 every 10s; +1", "en")).toBe(
+      "Mon-Fri 08:00-18:00 10s +1",
+    );
+
+    expect(formatScheduleExpression("mon,tue,wed,thu,fri 08:30-12:00 15s; +2", "zh")).toBe(
+      "工作日 08:30-12:00 每15秒 +2",
+    );
+    expect(formatScheduleExpression("mon,tue,wed,thu,fri 08:30-12:00 15s; +2", "en")).toBe(
+      "Mon-Fri 08:30-12:00 15s +2",
+    );
+
+    expect(
+      formatScheduleRuleLabel({ days: ["mon-fri"], window: "", expression: "30 17 * * *" }, "zh"),
+    ).toBe("工作日 17:30");
+    expect(
+      formatScheduleRuleLabel(
+        { days: ["mon-fri"], window: "09:00-18:00", expression: "0 * * * *" },
+        "zh",
+      ),
+    ).toBe("工作日 09:00-18:00 每小时");
+
+    expect(formatScheduleExpression("0 9 1-15 1,6 *", "zh")).toBe("0 9 1-15 1,6 *");
+    expect(formatScheduleExpression("0 9 1-15 1,6 *", "en")).toBe("0 9 1-15 1,6 *");
+
+    // Verify reactive currentLang() integration via formatScheduleBadgeLabel
+    const singleRuleCron = scheduleApiToModel({
+      enabled: true,
+      network: ["office"],
+      rules: [{ cron: "0 17 * * 4", input: { start: "-205h", stop: "-37h" } }],
+    });
+    const singleRuleInterval = scheduleApiToModel({
+      enabled: true,
+      network: ["office"],
+      rules: [{ days: ["mon-fri"], window: "08:30-19:30", every: "5m" }],
+    });
+
+    setLangPref("zh");
+    expect(formatScheduleBadgeLabel(singleRuleCron)).toBe("每周四 17:00 · @office");
+    expect(formatScheduleBadgeLabel(singleRuleInterval)).toBe(
+      "工作日 08:30-19:30 每5分 · @office",
+    );
+
+    setLangPref("en");
+    expect(formatScheduleBadgeLabel(singleRuleCron)).toBe("Thu 17:00 · @office");
+    expect(formatScheduleBadgeLabel(singleRuleInterval)).toBe(
+      "Mon-Fri 08:30-19:30 5m · @office",
+    );
+  } finally {
+    setLangPref(prevLang);
+  }
+});
+
 
 
 

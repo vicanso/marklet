@@ -13,6 +13,7 @@ import {
   renameWorkspace,
   saveWorkspaceConfig,
   selectWorkspace,
+  setNewWorkspaceModalOpen,
 } from "../../store/appStore";
 import type { WeekStart, WorkflowTokenBudget, WorkspaceRecord } from "../../store/types";
 import {
@@ -499,30 +500,58 @@ export function WorkspacesSettingsTab() {
 
       <ActorGroupsCard />
 
-      <SettingsGroup title={L("Add workspace", "添加工作区")}>
+      <SettingsGroup title={L("Add or create workspace", "新建或添加工作区")}>
         <SettingsItem first>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Input
-              value={manualPath()}
-              placeholder="/path/to/workspace"
-              onChange={(val) => manualPath.set(val)}
-              onSubmit={() => void handleAddManualWorkspace()}
-              style={{ flex: 1 }}
-            />
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>
+                {L("Create a new workspace", "创建新工作区")}
+              </Text>
+              <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                {L(
+                  "Create a blank or starter-seeded workspace directory automatically.",
+                  "输入名称即可自动创建空白工作区或含示例模板的工作区目录。",
+                )}
+              </Text>
+            </View>
             <Button
+              testID="settings-new-workspace-btn"
               size="md"
-              variant="outline"
-              label={L("Add", "添加")}
-              disabled={!manualPath().trim()}
-              onPress={() => void handleAddManualWorkspace()}
+              variant="primary"
+              icon="plus"
+              label={L("New workspace…", "新建工作区…")}
+              onPress={() => setNewWorkspaceModalOpen(true)}
             />
-            <Button
-              size="md"
-              variant="secondary"
-              icon="folder"
-              label={L("Choose folder…", "选择文件夹…")}
-              onPress={() => void pickAndAddWorkspace()}
-            />
+          </View>
+        </SettingsItem>
+        <SettingsItem>
+          <View style={{ gap: 8 }}>
+            <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.muted }}>
+              {L("Or open an existing workspace folder", "或关联已有工作区文件夹")}
+            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Input
+                value={manualPath()}
+                placeholder="/path/to/workspace"
+                onChange={(val) => manualPath.set(val)}
+                onSubmit={() => void handleAddManualWorkspace()}
+                style={{ flex: 1 }}
+              />
+              <Button
+                size="md"
+                variant="outline"
+                label={L("Add", "添加")}
+                disabled={!manualPath().trim()}
+                onPress={() => void handleAddManualWorkspace()}
+              />
+              <Button
+                size="md"
+                variant="secondary"
+                icon="folder"
+                label={L("Choose folder…", "选择文件夹…")}
+                onPress={() => void pickAndAddWorkspace()}
+              />
+            </View>
           </View>
         </SettingsItem>
       </SettingsGroup>

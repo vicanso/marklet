@@ -164,10 +164,35 @@ pub async fn execute_bash_tool(
         return ToolExecOutcome::ValidationError(err);
     }
 
-    let raw_cmd = config.command.as_deref().unwrap_or("").trim();
-    if raw_cmd.is_empty() {
-        return ToolExecOutcome::Error(format!("bash tool `{}` has empty command", config.name));
-    }
+    let inline_code = config.code.as_deref().filter(|s| !s.trim().is_empty());
+
+    let raw_cmd = match inline_code {
+        Some(_) => {
+            let explicit = config.command.as_deref().unwrap_or("").trim();
+            if explicit.is_empty() {
+                #[cfg(windows)]
+                {
+                    "cmd"
+                }
+                #[cfg(not(windows))]
+                {
+                    "/bin/sh"
+                }
+            } else {
+                explicit
+            }
+        }
+        None => {
+            let explicit = config.command.as_deref().unwrap_or("").trim();
+            if explicit.is_empty() {
+                return ToolExecOutcome::Error(format!(
+                    "bash tool `{}` has empty command",
+                    config.name
+                ));
+            }
+            explicit
+        }
+    };
 
     let resolved_cmd = if raw_cmd.starts_with("./")
         || raw_cmd.starts_with("../")
@@ -198,6 +223,31 @@ pub async fn execute_bash_tool(
             };
         rendered_args.push(with_secrets);
     }
+
+    let final_args = if let Some(raw_code) = inline_code {
+        let rendered_code = match render_tool_param_template(raw_code, args) {
+            Ok(s) => s,
+            Err(e) => return ToolExecOutcome::ValidationError(e),
+        };
+        let shell_name = Path::new(raw_cmd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(raw_cmd)
+            .to_ascii_lowercase();
+        let mut out = Vec::with_capacity(rendered_args.len() + 3);
+        if matches!(shell_name.as_str(), "cmd" | "cmd.exe") {
+            out.push("/C".to_string());
+            out.push(rendered_code);
+        } else {
+            out.push("-c".to_string());
+            out.push(rendered_code);
+            out.push(config.name.clone());
+        }
+        out.extend(rendered_args);
+        out
+    } else {
+        rendered_args
+    };
 
     let cwd = match &config.cwd {
         Some(c) if !c.trim().is_empty() => {
@@ -230,7 +280,7 @@ pub async fn execute_bash_tool(
     let resolved_cmd = crate::shell_env::resolve_program_in_path(&resolved_cmd, effective_child_path);
 
     let mut cmd = Command::new(&resolved_cmd);
-    cmd.args(&rendered_args)
+    cmd.args(&final_args)
         .current_dir(&cwd)
         .env("PATH", crate::shell_env::effective_path())
         .envs(&resolved_env)
@@ -613,6 +663,85 @@ mod tests {
                 assert!(!out.contains("super_secret_token_999"));
             }
             other => panic!("expected success, got: {other:?}"),
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn bash_tool_inline_code_supports_positional_args_templates_and_secrets() {
+        use crate::config::tools::ToolType;
+        use serde_json::json;
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join(".env"), "MY_SECRET=super_secret_token_999\n").unwrap();
+
+        let resolver = SecretResolver::new(home, Some(&ws));
+        let redactor = SecretRedactor::new();
+        let mut env = BTreeMap::new();
+        env.insert("API_TOKEN".to_string(), "${MY_SECRET}".to_string());
+
+        let cfg = ToolConfig {
+            name: "inline_pos".to_string(),
+            display_name: None,
+            tool_type: ToolType::Bash,
+            description: "inline code positional args".to_string(),
+            command: None,
+            args: vec!["{{dir}}".to_string()],
+            cwd: None,
+            runtime: None,
+            script: None,
+            code: Some(
+                "fallback=\"ok\"; printf 'arg=%s env=%s tok=%s\\n' \"$1\" \"${UNSET:-$fallback}\" \"$API_TOKEN\""
+                    .to_string(),
+            ),
+            env,
+            allowed_hosts: Vec::new(),
+            url: None,
+            method: None,
+            headers: BTreeMap::new(),
+            body: None,
+            connection: None,
+            connections: Vec::new(),
+            query: None,
+            timeout_ms: 5_000,
+            max_output_chars: 4_000,
+            require_approval: false,
+            approval_timeout: None,
+            parameters: None,
+            output_schema: None,
+            source_file: None,
+        };
+
+        let outcome =
+            execute_bash_tool(&cfg, &json!({ "dir": "/tmp/my codes" }), &ws, &resolver, &redactor)
+                .await;
+        match outcome {
+            ToolExecOutcome::Success(out) => {
+                assert!(out.contains("arg=/tmp/my codes"), "got: {out}");
+                assert!(out.contains("env=ok"), "got: {out}");
+                assert!(out.contains("tok=[REDACTED]"), "got: {out}");
+                assert!(!out.contains("super_secret_token_999"));
+            }
+            other => panic!("expected success, got: {other:?}"),
+        }
+
+        let cfg_tpl = ToolConfig {
+            name: "inline_tpl".to_string(),
+            command: Some("/bin/sh".to_string()),
+            args: Vec::new(),
+            code: Some("printf 'msg={{msg}}\\n'".to_string()),
+            env: BTreeMap::new(),
+            ..cfg
+        };
+        let outcome_tpl =
+            execute_bash_tool(&cfg_tpl, &json!({ "msg": "hi" }), &ws, &resolver, &redactor).await;
+        match outcome_tpl {
+            ToolExecOutcome::Success(out) => assert_eq!(out, "msg=hi"),
+            other => panic!("expected template success, got: {other:?}"),
         }
     }
 }

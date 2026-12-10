@@ -21,15 +21,26 @@ use crate::{DaemonState, ModelsOverview, ToolsOverview};
 
 use super::api_err;
 
+#[derive(Deserialize, Default)]
+pub(super) struct GetToolsQuery {
+    #[serde(default)]
+    include_raw: Option<bool>,
+}
+
 pub(super) async fn get_tools(
     State(state): State<Arc<DaemonState>>,
     Path(id): Path<String>,
+    Query(query): Query<GetToolsQuery>,
 ) -> Result<Json<ToolsOverview>, (StatusCode, Json<Value>)> {
     let rt = state
         .ensure_runtime(&id)
         .await
         .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
-    Ok(Json(state.build_tools_overview(&rt).await))
+    Ok(Json(
+        state
+            .build_tools_overview_opts(&rt, query.include_raw.unwrap_or(true))
+            .await,
+    ))
 }
 
 #[derive(Deserialize)]
