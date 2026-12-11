@@ -18,6 +18,7 @@ use marklet_core::config::tools::{
 };
 use marklet_core::config::workflow::{collect_workspace_workflows, DiagnosticSeverity, ParsedWorkflow};
 use marklet_core::engine::events::RunEvent;
+use marklet_core::engine::runner::collect_authorized_secret_keys;
 use marklet_core::registry::bash::is_inline_shell_script_arg;
 use marklet_core::registry::mcp::McpServerState;
 use marklet_core::registry::ts_http::normalize_host_patterns;
@@ -658,7 +659,28 @@ impl DaemonState {
                 }
             }
         }
+        let wf_dir = ws_path.join("workflows");
+        if wf_dir.is_dir() {
+            let mut seen_wf_names = HashSet::new();
+            let mut workflows: Vec<ParsedWorkflow> = collect_workspace_workflows(&wf_dir)
+                .into_values()
+                .filter(|wf| seen_wf_names.insert(wf.name.clone()))
+                .collect();
+            workflows.sort_by(|a, b| a.name.cmp(&b.name));
+            for wf in &workflows {
+                let label = format!("workflow:{}", wf.name);
+                for key in collect_authorized_secret_keys(wf, &serde_json::Value::Null) {
+                    let entries = refs.entry(key).or_default();
+                    if !entries.contains(&label) {
+                        entries.push(label.clone());
+                    }
+                }
+            }
+        }
         for key in rt.resolver.store().list_stored_keys() {
+            refs.entry(key).or_default();
+        }
+        for key in rt.resolver.store().list_remarks().into_keys() {
             refs.entry(key).or_default();
         }
         let mut all_keys: BTreeSet<String> = refs.keys().cloned().collect();
@@ -674,7 +696,9 @@ impl DaemonState {
 
         let mut out = Vec::new();
         for key in all_keys {
-            let used_by = refs.remove(&key).unwrap_or_default();
+            let mut used_by = refs.remove(&key).unwrap_or_default();
+            let mut seen_refs = HashSet::new();
+            used_by.retain(|entry| seen_refs.insert(entry.clone()));
             out.push(rt.resolver.inspect_key(&key, used_by));
         }
         Ok(out)

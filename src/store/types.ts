@@ -245,6 +245,7 @@ export interface InferredInputField {
   description?: string | null;
   default_value?: unknown;
   enum_values: string[];
+  secret?: boolean;
 }
 
 export interface PromptSection {
@@ -1069,6 +1070,7 @@ export interface SecretInfo {
   source: "env" | "dotenv" | "keychain" | "missing";
   is_set: boolean;
   referenced_by: string[];
+  remark?: string;
 }
 
 export type RunEvent =

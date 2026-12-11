@@ -7,6 +7,7 @@ export interface ToolSchemaField {
   required: boolean;
   enumValues: string[];
   defaultValue?: unknown;
+  secret?: boolean;
 }
 
 const KNOWN_SCHEMA_FIELD_TYPES = new Set<ToolSchemaField["type"]>([
@@ -80,6 +81,7 @@ export function extractSchemaFields(schema: unknown): ToolSchemaField[] {
       required: requiredSet.has(name),
       enumValues,
       defaultValue: def?.default,
+      secret: def?.["x-secret"] === true,
     };
   });
 }

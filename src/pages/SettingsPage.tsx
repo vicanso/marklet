@@ -46,6 +46,8 @@ export function SettingsPage() {
   const secretDialogOpen = signal(false);
   const editingSecretKey = signal("");
   const editingSecretVal = signal("");
+  const editingSecretRemark = signal("");
+  const editingSecretExists = signal(false);
 
   // Sync external tab jumps (e.g., OnboardingBanner -> Models, Sidebar -> Workspaces)
   let lastStoreTab = getSettingsTab();
@@ -98,18 +100,21 @@ export function SettingsPage() {
     return base;
   };
 
-  const openSecretModal = (key: string) => {
+  const openSecretModal = (key: string, remark = "", isSet = false) => {
     editingSecretKey.set(key);
     editingSecretVal.set("");
+    editingSecretRemark.set(remark);
+    editingSecretExists.set(isSet);
     secretDialogOpen.set(true);
   };
 
   const handleSaveSecret = async () => {
     const k = editingSecretKey().trim();
     const v = editingSecretVal();
-    if (!k || !v) return;
+    const r = editingSecretRemark().trim();
+    if (!k || (!v && !editingSecretExists())) return;
     try {
-      await saveSecret(k, v);
+      await saveSecret(k, v || undefined, r);
       secretDialogOpen.set(false);
     } catch (err) {
       pushToast({
@@ -224,6 +229,7 @@ export function SettingsPage() {
 
       <ModalDialog
         open={secretDialogOpen()}
+        testID="secret-editor-dialog"
         title={L("Store Secret", "保存凭据")}
         description={L(
           "Plaintext secrets are never written to YAML files or JSONL traces.",
@@ -234,23 +240,50 @@ export function SettingsPage() {
         <View style={{ gap: 14 }}>
           <Field label={L("Variable Name", "环境变量名")} required>
             <Input
+              testID="secret-key-input"
               value={editingSecretKey()}
               placeholder="OPENAI_API_KEY"
               onChange={(val) => editingSecretKey.set(val)}
             />
           </Field>
-          <Field label={L("Secret Value", "凭据密钥值")} required>
+          <Field label={L("Secret Value", "凭据密钥值")} required={!editingSecretExists()}>
             <Input
+              testID="secret-value-input"
               value={editingSecretVal()}
-              placeholder="sk-..."
+              placeholder={
+                editingSecretExists()
+                  ? L("Leave blank to keep current value", "留空则保持原密钥不变")
+                  : "sk-..."
+              }
               masked
               onChange={(val) => editingSecretVal.set(val)}
               onSubmit={() => void handleSaveSecret()}
             />
           </Field>
+          <Field
+            label={L("Remark", "备注")}
+            description={L(
+              "Optional note describing what this secret is used for.",
+              "可选，用于说明该凭据的用途或对应服务。",
+            )}
+          >
+            <Input
+              testID="secret-remark-input"
+              value={editingSecretRemark()}
+              placeholder={L("e.g. WeCom Dev Group Webhook", "例如：研发群机器人 Webhook")}
+              onChange={(val) => editingSecretRemark.set(val)}
+              onSubmit={() => void handleSaveSecret()}
+            />
+          </Field>
           <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
             <Button variant="ghost" label={L("Cancel", "取消")} onPress={() => secretDialogOpen.set(false)} />
-            <Button variant="primary" label={L("Save Secret", "保存凭据")} onPress={() => void handleSaveSecret()} />
+            <Button
+              variant="primary"
+              testID="secret-save-btn"
+              disabled={!editingSecretKey().trim() || (!editingSecretVal() && !editingSecretExists())}
+              label={L("Save Secret", "保存凭据")}
+              onPress={() => void handleSaveSecret()}
+            />
           </View>
         </View>
       </ModalDialog>

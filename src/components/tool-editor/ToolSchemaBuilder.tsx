@@ -40,6 +40,7 @@ export interface ParamRow {
   itemType: ToolArrayItemType;
   description: string;
   required: boolean;
+  secret?: boolean;
   extraSchema?: Record<string, unknown>;
 }
 
@@ -151,7 +152,7 @@ export function rowsFromSchema(schema: Record<string, unknown> | undefined): Par
 
     const extraSchema: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(def)) {
-      if (k === "type" || k === "description") continue;
+      if (k === "type" || k === "description" || k === "x-secret") continue;
       if (type === "array" && hasSimpleItems && k === "items") continue;
       extraSchema[k] = v;
     }
@@ -163,6 +164,7 @@ export function rowsFromSchema(schema: Record<string, unknown> | undefined): Par
       itemType,
       description: typeof def.description === "string" ? def.description : "",
       required: requiredSet.has(name),
+      secret: def["x-secret"] === true,
       ...(Object.keys(extraSchema).length > 0 ? { extraSchema } : {}),
     };
   });
@@ -198,6 +200,11 @@ export function rowsToSchema(
       entry.description = row.description.trim();
     } else {
       delete entry.description;
+    }
+    if (row.type === "string" && row.secret) {
+      entry["x-secret"] = true;
+    } else {
+      delete entry["x-secret"];
     }
     properties[key] = entry;
     if (row.required) {
@@ -346,10 +353,23 @@ export function ToolSchemaBuilderSection(props: {
                           props.onUpdateParamRow(row().id, {
                             type: nextType,
                             itemType: nextType === "array" ? (row().itemType || "string") : row().itemType,
+                            secret: nextType === "string" ? Boolean(row().secret) : false,
                           });
                         }}
                       />
                     </View>
+                    <If when={row().type === "string"}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Text style={{ fontSize: 12, color: colors.muted }}>
+                          {L("Secret", "凭据")}
+                        </Text>
+                        <Switch
+                          testID={`tool-param-secret-${idx()}`}
+                          checked={Boolean(row().secret)}
+                          onChange={(val) => props.onUpdateParamRow(row().id, { secret: val })}
+                        />
+                      </View>
+                    </If>
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                       <Text style={{ fontSize: 12, color: colors.muted }}>
                         {L("Req", "必填")}

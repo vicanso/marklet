@@ -54,6 +54,8 @@ pub struct SecretInfo {
     pub source: SecretSource,
     pub is_set: bool,
     pub referenced_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remark: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -244,6 +246,10 @@ impl SecretStore {
         self.marklet_home.join("secret_keys.json")
     }
 
+    fn metadata_file(&self) -> PathBuf {
+        self.marklet_home.join("secret_metadata.json")
+    }
+
     fn read_file_map(&self) -> Result<BTreeMap<String, String>, SecretError> {
         let path = self.secrets_file();
         let meta = match std::fs::metadata(&path) {
@@ -344,6 +350,59 @@ impl SecretStore {
         std::fs::write(self.key_index_file(), data)
             .map_err(|e| SecretError::Store(e.to_string()))?;
         Ok(())
+    }
+
+    fn read_remarks(&self) -> BTreeMap<String, String> {
+        let path = self.metadata_file();
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return BTreeMap::new();
+        };
+        let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(&raw) else {
+            return BTreeMap::new();
+        };
+        parsed
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let trimmed = v.trim();
+                (!trimmed.is_empty()).then(|| (k, trimmed.to_string()))
+            })
+            .collect()
+    }
+
+    fn write_remarks(&self, map: &BTreeMap<String, String>) -> Result<(), SecretError> {
+        std::fs::create_dir_all(&self.marklet_home)
+            .map_err(|e| SecretError::Store(e.to_string()))?;
+        let mut data =
+            serde_json::to_string_pretty(map).map_err(|e| SecretError::Store(e.to_string()))?;
+        data.push('\n');
+        std::fs::write(self.metadata_file(), data)
+            .map_err(|e| SecretError::Store(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_remark(&self, key: &str) -> Option<String> {
+        self.read_remarks().get(key).cloned()
+    }
+
+    pub fn list_remarks(&self) -> BTreeMap<String, String> {
+        self.read_remarks()
+    }
+
+    pub fn set_remark(&self, key: &str, remark: &str) -> Result<(), SecretError> {
+        let trimmed_key = key.trim();
+        if trimmed_key.is_empty() {
+            return Err(SecretError::Store("secret key cannot be empty".into()));
+        }
+        let mut map = self.read_remarks();
+        let trimmed_remark = remark.trim();
+        if trimmed_remark.is_empty() {
+            if map.remove(trimmed_key).is_some() && self.metadata_file().exists() {
+                self.write_remarks(&map)?;
+            }
+            return Ok(());
+        }
+        map.insert(trimmed_key.to_string(), trimmed_remark.to_string());
+        self.write_remarks(&map)
     }
 
     pub fn list_stored_keys(&self) -> Vec<String> {
@@ -447,15 +506,22 @@ impl SecretStore {
         if self.use_file_backend {
             let mut map = self.read_file_map()?;
             map.remove(key);
-            return self.write_file_map(&map);
+            self.write_file_map(&map)?;
+        } else {
+            let _ = Command::new("/usr/bin/security")
+                .args(["delete-generic-password", "-a", key, "-s", KEYCHAIN_SERVICE])
+                .output();
+            self.store_keychain_cache(key, None);
+            let mut idx = self.read_key_index();
+            idx.remove(key);
+            self.write_key_index(&idx)?;
         }
-        let _ = Command::new("/usr/bin/security")
-            .args(["delete-generic-password", "-a", key, "-s", KEYCHAIN_SERVICE])
-            .output();
-        self.store_keychain_cache(key, None);
-        let mut idx = self.read_key_index();
-        idx.remove(key);
-        self.write_key_index(&idx)?;
+        if self.metadata_file().exists() {
+            let mut remarks = self.read_remarks();
+            if remarks.remove(key).is_some() {
+                self.write_remarks(&remarks)?;
+            }
+        }
         Ok(())
     }
 }
@@ -577,6 +643,7 @@ impl SecretResolver {
             source,
             is_set: val.is_some(),
             referenced_by,
+            remark: self.store.get_remark(key),
         }
     }
 }
@@ -704,5 +771,30 @@ mod tests {
         clone.register("late_secret_999");
         assert_eq!(redactor.version(), 4);
         assert_eq!(redactor.redact_str("v=late_secret_999"), "v=[REDACTED]");
+    }
+
+    #[test]
+    fn remark_metadata_roundtrips_clears_and_deletes_with_secret() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SecretStore {
+            marklet_home: dir.path().to_path_buf(),
+            use_file_backend: true,
+        };
+        store.set("WECOM_WEBHOOK_DEV", "https://example.invalid/hook").expect("set secret");
+        store.set_remark("WECOM_WEBHOOK_DEV", "  研发群机器人  ").expect("set remark");
+
+        let resolver = SecretResolver::new(dir.path().to_path_buf(), None);
+        let info = resolver.inspect_key("WECOM_WEBHOOK_DEV", vec!["workflow:demo".to_string()]);
+        assert_eq!(info.remark.as_deref(), Some("研发群机器人"));
+        assert!(info.is_set);
+
+        store.set_remark("WECOM_WEBHOOK_DEV", "   ").expect("clear remark");
+        assert_eq!(store.get_remark("WECOM_WEBHOOK_DEV"), None);
+
+        store.set_remark("WECOM_WEBHOOK_DEV", "二次备注").expect("re-set remark");
+        assert_eq!(store.get_remark("WECOM_WEBHOOK_DEV").as_deref(), Some("二次备注"));
+
+        store.delete("WECOM_WEBHOOK_DEV").expect("delete secret");
+        assert_eq!(store.get_remark("WECOM_WEBHOOK_DEV"), None);
     }
 }

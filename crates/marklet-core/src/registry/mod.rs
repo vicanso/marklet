@@ -26,7 +26,7 @@ mod ts_std_time_js;
 pub mod ts_strip;
 pub mod ts_types;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -38,7 +38,7 @@ use crate::config::connections::{
     load_connections_yaml, ConnectionAccess, ConnectionKind, ConnectionsYamlFile,
 };
 use crate::config::models::{load_models_for_workspace, ModelConfig};
-use crate::config::secrets::{SecretRedactor, SecretResolver};
+use crate::config::secrets::{extract_env_var_names, SecretRedactor, SecretResolver};
 use crate::config::sql_check::{validate_sql_ast, SqlAstError};
 use crate::config::tools::{ToolConfig, ToolsYamlFile, TsRuntime};
 use crate::config::workspace::{load_workspace_config, WorkspaceConfig};
@@ -612,6 +612,26 @@ impl ToolRegistry {
         redactor: &SecretRedactor,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
     ) -> ToolDetailedResult {
+        self.execute_tool_detailed_with_secret_scope(
+            name,
+            args,
+            resolver,
+            redactor,
+            cancel_token,
+            None,
+        )
+        .await
+    }
+
+    pub async fn execute_tool_detailed_with_secret_scope(
+        &self,
+        name: &str,
+        args: &Value,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        allowed_secret_keys: Option<&BTreeSet<String>>,
+    ) -> ToolDetailedResult {
         let t0 = std::time::Instant::now();
         let registered = self
             .ensure_mcp_tool_registered(name, resolver, redactor)
@@ -626,6 +646,31 @@ impl ToolRegistry {
                 sql_trace: None,
             };
         };
+        let resolved_args = match resolve_secret_marked_args(
+            &tool.info.parameters,
+            args,
+            resolver,
+            redactor,
+            allowed_secret_keys,
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                let outcome = if msg.starts_with("secret_scope_denied:") {
+                    ToolExecOutcome::ValidationError(msg)
+                } else {
+                    ToolExecOutcome::Error(msg)
+                };
+                return ToolDetailedResult {
+                    outcome,
+                    sources: Vec::new(),
+                    logs: Vec::new(),
+                    connection_calls: Vec::new(),
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                    sql_trace: None,
+                };
+            }
+        };
+        let args = &resolved_args;
         let ws = self.workspace_dir.read().await.clone();
         let call_sources = Arc::new(Mutex::new(Vec::new()));
         let call_conns = Arc::new(Mutex::new(Vec::new()));
@@ -857,6 +902,78 @@ impl ToolRegistry {
             duration_ms: t0.elapsed().as_millis() as u64,
             sql_trace,
         }
+    }
+}
+
+pub fn resolve_secret_marked_args(
+    schema: &Value,
+    args: &Value,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+    allowed_secret_keys: Option<&BTreeSet<String>>,
+) -> Result<Value, String> {
+    let schema_is_secret = schema
+        .get("x-secret")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    match args {
+        Value::String(raw) if schema_is_secret => {
+            let vars = extract_env_var_names(raw);
+            if vars.is_empty() {
+                return Ok(Value::String(raw.clone()));
+            }
+            if let Some(allowed) = allowed_secret_keys {
+                for var in &vars {
+                    if !allowed.contains(var) {
+                        return Err(format!(
+                            "secret_scope_denied: secret `{var}` is not authorized for LLM tool calls in this run"
+                        ));
+                    }
+                }
+            }
+            resolver
+                .resolve_template(raw, redactor)
+                .map(Value::String)
+                .map_err(|e| format!("secret_resolution_error: {e}"))
+        }
+        Value::Object(map) => {
+            let props = schema.get("properties").and_then(|v| v.as_object());
+            let additional_schema = schema
+                .get("additionalProperties")
+                .filter(|v| v.is_object());
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let child_schema = props
+                    .and_then(|p| p.get(k))
+                    .or(additional_schema)
+                    .unwrap_or(&Value::Null);
+                let resolved_child = resolve_secret_marked_args(
+                    child_schema,
+                    v,
+                    resolver,
+                    redactor,
+                    allowed_secret_keys,
+                )?;
+                out.insert(k.clone(), resolved_child);
+            }
+            Ok(Value::Object(out))
+        }
+        Value::Array(items) => {
+            let item_schema = schema.get("items").unwrap_or(&Value::Null);
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(resolve_secret_marked_args(
+                    item_schema,
+                    item,
+                    resolver,
+                    redactor,
+                    allowed_secret_keys,
+                )?);
+            }
+            Ok(Value::Array(out))
+        }
+        _ => Ok(args.clone()),
     }
 }
 

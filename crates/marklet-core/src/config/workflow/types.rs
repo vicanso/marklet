@@ -751,6 +751,10 @@ pub struct WorkflowDiagnostic {
     pub message: String,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InferredInputField {
     pub name: String,
@@ -760,4 +764,6 @@ pub struct InferredInputField {
     pub description: Option<String>,
     pub default_value: Option<Value>,
     pub enum_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub secret: bool,
 }

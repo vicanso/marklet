@@ -59,7 +59,8 @@ tools:
       properties:
         webhook_url:
           type: string
-          description: "企业微信群机器人 Webhook 通知地址（多个地址以 \",\" 分隔，将依次发送多条），例如 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+          x-secret: true
+          description: "企业微信群机器人 Webhook 通知地址（多个地址以 \",\" 分隔，将依次发送多条），支持凭据引用如 ${WECOM_WEBHOOK_DEV}"
         content:
           type: string
           description: "markdown_v2 格式消息正文（仅支持 1-6级标题且#后加空格、*斜体*、**加粗**、无序/有序列表、1-3级引用、链接/图片、---分割线、行内/独立代码块、表格；不支持 <@userid> @群成员扩展语法，@群成员需改用 text 或 markdown 消息类型）"

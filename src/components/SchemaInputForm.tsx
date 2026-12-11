@@ -1,6 +1,7 @@
 import { effect, signal, Text, View } from "nsh";
 import { L } from "../lib/i18n";
 import type { InferredInputField } from "../store/types";
+import { SecretRefInput } from "./SecretRefInput";
 import {
   alpha,
   cardEdge,
@@ -44,6 +45,7 @@ export function inferFieldsFromJsonSchema(schema: unknown): InferredInputField[]
       description: typeof prop.description === "string" ? prop.description : null,
       default_value: prop.default,
       enum_values: enumValues,
+      ...(prop["x-secret"] === true ? { secret: true } : {}),
     });
   }
   return fields;
@@ -212,12 +214,24 @@ export function SchemaInputForm(props: SchemaInputFormProps) {
           <If
             when={field().enum_values.length > 0}
             else={
-              <Input
-                testID={fieldTestId(field().name)}
-                value={props.values[field().name] ?? ""}
-                placeholder={field().name}
-                onChange={(val) => setFieldValue(field().name, val)}
-              />
+              <If
+                when={Boolean(field().secret)}
+                else={
+                  <Input
+                    testID={fieldTestId(field().name)}
+                    value={props.values[field().name] ?? ""}
+                    placeholder={field().name}
+                    onChange={(val) => setFieldValue(field().name, val)}
+                  />
+                }
+              >
+                <SecretRefInput
+                  testID={fieldTestId(field().name)}
+                  value={props.values[field().name] ?? ""}
+                  placeholder={field().name}
+                  onChange={(val) => setFieldValue(field().name, val)}
+                />
+              </If>
             }
           >
             <SelectField

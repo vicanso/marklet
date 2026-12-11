@@ -607,7 +607,9 @@ export function WorkspacesSettingsTab() {
   );
 }
 
-export function SecretsSettingsTab(props: { onOpenSecretModal: (key: string) => void }) {
+export function SecretsSettingsTab(props: {
+  onOpenSecretModal: (key: string, remark?: string, isSet?: boolean) => void;
+}) {
   return (
     <SettingsGroup
       title={L("Secrets & Keychain", "凭据与钥匙串")}
@@ -633,6 +635,11 @@ export function SecretsSettingsTab(props: { onOpenSecretModal: (key: string) => 
                       label={localizeSecretSource(sec().source)}
                     />
                   </View>
+                  <If when={Boolean(sec().remark)}>
+                    <Text style={{ fontSize: 13, color: colors.muted }}>
+                      {sec().remark}
+                    </Text>
+                  </If>
                   <Text style={{ fontSize: 12.5, color: colors.faint }}>
                     {sec().referenced_by.length > 0
                       ? L(
@@ -645,8 +652,9 @@ export function SecretsSettingsTab(props: { onOpenSecretModal: (key: string) => 
                 <Button
                   size="sm"
                   variant="ghost"
+                  testID={`secret-set-btn-${sec().key}`}
                   label={L("Set…", "设置…")}
-                  onPress={() => props.onOpenSecretModal(sec().key)}
+                  onPress={() => props.onOpenSecretModal(sec().key, sec().remark ?? "", sec().is_set)}
                 />
                 <If when={sec().source === "keychain"}>
                   <Button
@@ -667,8 +675,9 @@ export function SecretsSettingsTab(props: { onOpenSecretModal: (key: string) => 
               size="sm"
               variant="outline"
               icon="plus"
+              testID="add-secret-btn"
               label={L("Add secret…", "添加凭据…")}
-              onPress={() => props.onOpenSecretModal("")}
+              onPress={() => props.onOpenSecretModal("", "", false)}
             />
           </View>
         </SettingsItem>

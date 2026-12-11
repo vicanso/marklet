@@ -78,6 +78,10 @@ pub fn infer_input_fields_with_workspace(
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
                 let default_value = obj.and_then(|o| o.get("default")).cloned();
+                let secret = obj
+                    .and_then(|o| o.get("x-secret"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let enum_values = obj
                     .and_then(|o| o.get("enum"))
                     .and_then(|v| v.as_array())
@@ -96,6 +100,7 @@ pub fn infer_input_fields_with_workspace(
                     description,
                     default_value,
                     enum_values,
+                    secret,
                 });
             }
             return fields;
@@ -146,6 +151,7 @@ pub fn infer_input_fields_with_workspace(
             description: None,
             default_value: None,
             enum_values: Vec::new(),
+            secret: false,
         })
         .collect()
 }

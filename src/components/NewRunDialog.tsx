@@ -295,6 +295,7 @@ export function NewRunDialog() {
               fields={inputs()}
               values={fieldValues()}
               onChange={(next) => fieldValues.set(next)}
+              testIdPrefix="new-run-field"
               defaultsToggleTestID="new-run-defaults-toggle"
               resetKey={isNewRunModalOpen() ? chosenWorkflow() : null}
             />

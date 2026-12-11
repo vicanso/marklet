@@ -22,10 +22,10 @@ use super::super::recovery::{
     is_recovery_fatal_error, ActiveTimerPauseGuard, PausableActiveTimer,
 };
 use super::budget_and_input::{
-    classify_retrieval_empty, current_ancestor_timers, current_lease_meta, current_test_sandbox,
-    is_test_isolation_error, maybe_intercept_eval_tool, maybe_record_eval_sql_rows,
-    validate_tool_output_against_schema, ExecuteRunParams, RecoveryLaunchContext,
-    RunExecutionOptions, ACTIVE_ANCESTOR_TIMERS,
+    classify_retrieval_empty, collect_authorized_secret_keys, current_ancestor_timers,
+    current_lease_meta, current_test_sandbox, is_test_isolation_error, maybe_intercept_eval_tool,
+    maybe_record_eval_sql_rows, validate_tool_output_against_schema, ExecuteRunParams,
+    RecoveryLaunchContext, RunExecutionOptions, ACTIVE_ANCESTOR_TIMERS,
 };
 use super::citations::verify_step_citations;
 use super::control_and_state::{AttemptOutcome, AttemptResult};
@@ -1239,14 +1239,17 @@ async fn execute_llm_registered_tool(
                 )
                 .await;
             let call_t0 = Instant::now();
+            let allowed_secrets =
+                collect_authorized_secret_keys(&params.workflow, &params.input);
             let det = params
                 .registry
-                .execute_tool_detailed(
+                .execute_tool_detailed_with_secret_scope(
                     &tc.function.name,
                     &effective_args,
                     &params.resolver,
                     &params.redactor,
                     None,
+                    Some(&allowed_secrets),
                 )
                 .await;
             let active_ms = call_t0.elapsed().as_millis() as u64;

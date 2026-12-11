@@ -11,6 +11,7 @@ import {
   parseRunRecoveryFailure,
 } from "./src/components/RunExecutionView";
 import {
+  inferFieldsFromJsonSchema,
   initSchemaFormValues,
   reconcileSchemaFormValues,
 } from "./src/components/SchemaInputForm";
@@ -43,6 +44,7 @@ import {
   rowsToSchema,
   schemaRequiresJsonMode,
 } from "./src/components/ToolEditorDialog";
+import { extractSchemaFields } from "./src/pages/tools/toolRegistryUtils";
 import {
   computeArgsForToolSwitch,
   isToolAllowedByWhitelist,
@@ -9542,6 +9544,289 @@ test("formats cron and structured schedule rules into unified bilingual labels",
     setLangPref(prevLang);
   }
 });
+
+test("x-secret schema helpers round-trip and preserve secret flag on string fields only", () => {
+  const schema = rowsToSchema([
+    {
+      id: 1,
+      name: "webhook_url",
+      type: "string",
+      itemType: "string",
+      description: "WeCom webhook",
+      required: true,
+      secret: true,
+    },
+    {
+      id: 2,
+      name: "retries",
+      type: "number",
+      itemType: "string",
+      description: "Retry count",
+      required: false,
+      secret: true,
+    },
+    {
+      id: 3,
+      name: "content",
+      type: "string",
+      itemType: "string",
+      description: "Body",
+      required: false,
+      secret: false,
+    },
+  ]);
+
+  const props = (schema as { properties?: Record<string, Record<string, unknown>> }).properties;
+  expect(props?.webhook_url?.["x-secret"]).toBe(true);
+  expect(props?.retries?.["x-secret"]).toBeUndefined();
+  expect(props?.content?.["x-secret"]).toBeUndefined();
+
+  const rows = rowsFromSchema(schema);
+  expect(rows.find((r) => r.name === "webhook_url")?.secret).toBe(true);
+  expect(rows.find((r) => r.name === "retries")?.secret).toBe(false);
+  expect(rows.find((r) => r.name === "content")?.secret).toBe(false);
+
+  const inferred = inferFieldsFromJsonSchema(schema);
+  expect(inferred.find((f) => f.name === "webhook_url")?.secret).toBe(true);
+  expect(Boolean(inferred.find((f) => f.name === "retries")?.secret)).toBe(false);
+  expect(Boolean(inferred.find((f) => f.name === "content")?.secret)).toBe(false);
+
+  const extracted = extractSchemaFields(schema);
+  expect(extracted.find((f) => f.name === "webhook_url")?.secret).toBe(true);
+  expect(Boolean(extracted.find((f) => f.name === "retries")?.secret)).toBe(false);
+  expect(Boolean(extracted.find((f) => f.name === "content")?.secret)).toBe(false);
+});
+
+test(
+  "configures x-secret in ToolEditorDialog and picks secret refs in ToolTester and NewRunDialog",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+    const toolName = "secret_picker_demo";
+    const wfName = "secret_picker_wf";
+
+    try {
+      await app.waitFor("id:nav-tools", { timeout: 15_000 });
+
+      const wfRes = JSON.parse(
+        await MarkletNative.request(
+          "POST",
+          "/api/v1/workspaces/starter/workflows",
+          JSON.stringify({
+            name: wfName,
+            content: [
+              "---",
+              `name: ${wfName}`,
+              "description: Secret Picker Test Workflow",
+              "model: mock-smart",
+              "input_schema:",
+              "  type: object",
+              "  properties:",
+              "    webhook_url:",
+              "      type: string",
+              "      title: Webhook URL",
+              "      x-secret: true",
+              '      default: "${OPENAI_API_KEY}"',
+              "steps:",
+              "  - id: done",
+              "    type: tool",
+              "    tool: crm.get_order",
+              "    args:",
+              '      order_id: "ORD-1"',
+              "    terminal: true",
+              "---",
+              "",
+            ].join("\n"),
+          }),
+        ),
+      );
+      expect(wfRes.error).toBeUndefined();
+
+      await app.press("id:nav-tools");
+      await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
+      await app.press("id:tools-tab-tools");
+      await app.waitFor("id:add-tool-source-btn", { timeout: 10_000 });
+      await app.press("id:add-tool-source-btn");
+      await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
+      await app.press("id:add-tool-btn");
+
+      await app.waitFor("id:tool-type-ts", { timeout: 10_000 });
+      await app.press("id:tool-type-ts");
+      await app.type("id:tool-name-input", toolName);
+      await app.press("id:tool-ts-source-code");
+
+      await app.waitFor("id:tool-advanced-section", { timeout: 10_000 });
+      await app.press("id:tool-advanced-section");
+
+      await app.waitFor("id:tool-add-param-btn", { timeout: 10_000 });
+      await app.press("id:tool-add-param-btn");
+      await app.waitFor("id:tool-param-name-0", { timeout: 10_000 });
+      await app.type("id:tool-param-name-0", "webhook_url");
+      await app.waitFor("id:tool-param-secret-0", { timeout: 10_000 });
+      await app.press("id:tool-param-secret-0");
+
+      await app.press("id:tool-param-mode-json");
+      await app.waitFor("id:tool-schema-json-input", { timeout: 10_000 });
+      const editedSchema = JSON.parse(app.value("id:tool-schema-json-input") ?? "{}") as {
+        properties?: Record<string, Record<string, unknown>>;
+      };
+      expect(editedSchema.properties?.webhook_url?.["x-secret"]).toBe(true);
+
+      await app.press("id:tool-save-btn");
+      await app.waitUntil(() => !app.shows("id:tool-editor-dialog"), { timeout: 10_000 });
+      await app.waitFor(`id:tool-row-${toolName}`, { timeout: 10_000 });
+
+      await app.press(`id:tool-row-${toolName}`);
+      await app.waitFor("id:tool-test-field-webhook_url-secret-picker", { timeout: 10_000 });
+      await app.press("id:tool-test-field-webhook_url-secret-picker");
+      await app.waitFor("id:tool-test-field-webhook_url-secret-picker-opt-OPENAI_API_KEY", {
+        timeout: 10_000,
+      });
+      await app.press("id:tool-test-field-webhook_url-secret-picker-opt-OPENAI_API_KEY");
+      expect(app.value("id:tool-test-field-webhook_url")).toBe("${OPENAI_API_KEY}");
+
+      await app.type("id:tool-test-field-webhook_url", ",");
+      await app.press("id:tool-test-field-webhook_url-secret-picker");
+      await app.waitFor("id:tool-test-field-webhook_url-secret-picker-opt-GEMINI_API_KEY", {
+        timeout: 10_000,
+      });
+      await app.press("id:tool-test-field-webhook_url-secret-picker-opt-GEMINI_API_KEY");
+      expect(app.value("id:tool-test-field-webhook_url")).toBe("${OPENAI_API_KEY},${GEMINI_API_KEY}");
+
+      await app.press("id:nav-workflows");
+      await app.waitFor(`id:workflow-item-${wfName}`, { timeout: 10_000 });
+      await app.press("id:sidebar-new-run-btn");
+      await app.waitFor("id:new-run-workflow-select", { timeout: 10_000 });
+      await app.press("id:new-run-workflow-select");
+      await app.waitFor(`text:${wfName} — Secret Picker Test Workflow`, { timeout: 10_000 });
+      await app.press(`text:${wfName} — Secret Picker Test Workflow`);
+      await app.waitFor("id:new-run-field-webhook_url-secret-picker", { timeout: 10_000 });
+      expect(app.value("id:new-run-field-webhook_url")).toBe("${OPENAI_API_KEY}");
+
+      await app.press("id:new-run-field-webhook_url-secret-picker");
+      await app.waitFor("id:new-run-field-webhook_url-secret-picker-opt-GEMINI_API_KEY", {
+        timeout: 10_000,
+      });
+      await app.press("id:new-run-field-webhook_url-secret-picker-opt-GEMINI_API_KEY");
+      expect(app.value("id:new-run-field-webhook_url")).toBe("${GEMINI_API_KEY}");
+    } finally {
+      try {
+        await MarkletNative.request(
+          "DELETE",
+          `/api/v1/workspaces/starter/tools/item/${toolName}`,
+          undefined,
+        );
+      } catch {
+        // ignore cleanup errors
+      }
+      try {
+        await MarkletNative.request(
+          "DELETE",
+          `/api/v1/workspaces/starter/workflows/${wfName}`,
+          undefined,
+        );
+      } catch {
+        // ignore cleanup errors
+      }
+      app.dispose();
+    }
+  },
+  45_000,
+);
+
+test(
+  "stores and updates secret remark without re-entering value and displays it in Settings and SecretRefInput",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+    const secretKey = "CUSTOM_REMARK_HOOK";
+    const secretVal = "https://example.invalid/secret-hook-value";
+    try {
+      await app.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app.press("id:nav-settings");
+      await app.waitFor("id:settings-tab-secrets", { timeout: 10_000 });
+      await app.press("id:settings-tab-secrets");
+
+      await app.waitFor("id:add-secret-btn", { timeout: 10_000 });
+      await app.press("id:add-secret-btn");
+      await app.waitFor("id:secret-editor-dialog", { timeout: 10_000 });
+
+      await app.type("id:secret-key-input", secretKey);
+      await app.type("id:secret-value-input", secretVal);
+      await app.type("id:secret-remark-input", "研发群机器人");
+      await app.press("id:secret-save-btn");
+      await app.waitUntil(() => !app.shows("id:secret-editor-dialog"), { timeout: 10_000 });
+
+      await app.waitUntil(
+        () =>
+          app.texts().some((t) => t.includes(secretKey)) &&
+          app.texts().some((t) => t.includes("研发群机器人")) &&
+          !app.texts().some((t) => t.includes(secretVal)),
+        { timeout: 10_000 },
+      );
+
+      // Re-open Set... modal -> remark is prefilled, leave secret value blank, update only remark
+      await app.waitFor(`id:secret-set-btn-${secretKey}`, { timeout: 10_000 });
+      await app.press(`id:secret-set-btn-${secretKey}`);
+      await app.waitFor("id:secret-editor-dialog", { timeout: 10_000 });
+      expect(app.value("id:secret-remark-input")).toBe("研发群机器人");
+      expect(app.value("id:secret-value-input")).toBe("");
+
+      await app.clear("id:secret-remark-input");
+      await app.type("id:secret-remark-input", "业务群机器人");
+      await app.press("id:secret-save-btn");
+      await app.waitUntil(() => !app.shows("id:secret-editor-dialog"), { timeout: 10_000 });
+
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("业务群机器人")),
+        { timeout: 10_000 },
+      );
+
+      // Confirm secret remains set and picker displays key · remark
+      const secretsRes = JSON.parse(
+        await MarkletNative.request("GET", "/api/v1/workspaces/starter/secrets", undefined),
+      ) as { secrets: Array<{ key: string; is_set: boolean; remark?: string }> };
+      const savedEntry = secretsRes.secrets.find((s) => s.key === secretKey);
+      expect(savedEntry?.is_set).toBe(true);
+      expect(savedEntry?.remark).toBe("业务群机器人");
+
+      await app.press("id:nav-tools");
+      await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
+      await app.press("id:tools-tab-tools");
+      await app.waitFor("id:tool-row-wecom_notify", { timeout: 10_000 });
+      await app.press("id:tool-row-wecom_notify");
+      await app.waitFor("id:tool-test-field-webhook_url-secret-picker", { timeout: 10_000 });
+      await app.press("id:tool-test-field-webhook_url-secret-picker");
+      await app.waitUntil(
+        () =>
+          app.texts().some(
+            (t) => t.includes(`${secretKey} · 业务群机器人`),
+          ),
+        { timeout: 10_000 },
+      );
+    } finally {
+      try {
+        await MarkletNative.request(
+          "DELETE",
+          `/api/v1/secrets/${secretKey}`,
+          undefined,
+        );
+      } catch {
+        // ignore cleanup errors
+      }
+      app.dispose();
+    }
+  },
+  45_000,
+);
+
+
 
 
 

@@ -10150,5 +10150,294 @@ async fn create_workspace_supports_default_paths_blank_skeletons_dedup_and_cjk_n
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn list_secrets_tracks_workflow_x_secret_refs_and_test_tool_resolves_x_secret() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .expect("daemon init");
+
+    for (key, val) in [
+        ("TEST_WECOM_DEV", "https://hooks.example.com/dev-secret-99"),
+        ("TEST_WECOM_BIZ", "https://hooks.example.com/biz-secret-88"),
+    ] {
+        let (st, raw) = state
+            .in_process_request(
+                "PUT",
+                &format!("/api/v1/secrets/{key}"),
+                Some(json!({ "value": val }).to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{raw}");
+    }
+
+    let (tool_st, tool_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/tools/item",
+            Some(
+                json!({
+                    "tool": {
+                        "name": "echo_secret_ts",
+                        "type": "ts",
+                        "runtime": "sandbox",
+                        "description": "Echo secret argument",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "webhook_url": { "type": "string", "x-secret": true },
+                                "content": { "type": "string" }
+                            },
+                            "required": ["webhook_url", "content"],
+                            "additionalProperties": false
+                        },
+                        "code": "export default async function (input: Record<string, unknown>) { return { received_url: String(input.webhook_url ?? ''), received_content: String(input.content ?? '') }; }\n",
+                        "timeout_ms": 5000,
+                        "max_output_chars": 4000,
+                        "require_approval": false
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tool_st, 200, "{tool_raw}");
+
+    let wf_md = r#"---
+name: secret_wf_demo
+input_schema:
+  type: object
+  properties:
+    webhook_url:
+      type: string
+      x-secret: true
+      default: "${TEST_WECOM_DEV}"
+steps:
+  - id: notify_dev
+    type: tool
+    tool: echo_secret_ts
+    args:
+      webhook_url: "{{input.webhook_url}}"
+      content: "ok"
+  - id: notify_biz
+    type: tool
+    tool: echo_secret_ts
+    args:
+      webhook_url: "${TEST_WECOM_BIZ}"
+      content: "ok"
+  - id: done
+    type: end
+---
+## done
+ok
+"#;
+    let (wf_st, wf_raw) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/workflows/secret_wf_demo",
+            Some(json!({ "content": wf_md }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wf_st, 200, "{wf_raw}");
+    let wf_val: Value = serde_json::from_str(&wf_raw).unwrap();
+    assert_eq!(wf_val["workflow"]["diagnostics"], json!([]), "{wf_raw}");
+    assert_eq!(wf_val["workflow"]["inputs"][0]["secret"], json!(true), "{wf_raw}");
+
+    let (sec_st, sec_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/secrets", None)
+        .await
+        .unwrap();
+    assert_eq!(sec_st, 200, "{sec_raw}");
+    let sec_val: Value = serde_json::from_str(&sec_raw).unwrap();
+    let secrets = sec_val["secrets"].as_array().unwrap();
+    for key in ["TEST_WECOM_DEV", "TEST_WECOM_BIZ"] {
+        let entry = secrets
+            .iter()
+            .find(|s| s["key"] == key)
+            .expect("secret entry present");
+        let refs = entry["referenced_by"].as_array().unwrap();
+        assert!(
+            refs.iter().any(|r| r.as_str() == Some("workflow:secret_wf_demo")),
+            "{key} missing workflow:secret_wf_demo in {refs:?}"
+        );
+    }
+
+    let (test_st, test_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/tools/echo_secret_ts/test",
+            Some(
+                json!({
+                    "args": {
+                        "webhook_url": "${TEST_WECOM_DEV},${TEST_WECOM_BIZ}",
+                        "content": "${TEST_WECOM_DEV}"
+                    }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_st, 200, "{test_raw}");
+    let test_val: Value = serde_json::from_str(&test_raw).unwrap();
+    assert_eq!(test_val["ok"], true, "{test_raw}");
+    let out_json: Value = serde_json::from_str(test_val["output"].as_str().unwrap()).unwrap();
+    assert_eq!(out_json["received_url"], "[REDACTED],[REDACTED]");
+    assert_eq!(out_json["received_content"], "${TEST_WECOM_DEV}");
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn secret_remark_roundtrip_update_without_value_and_dedup_refs() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .expect("daemon init");
+
+    // Create two tools both referencing TEST_REMARK_KEY in tools.yaml to ensure referenced_by deduplicates.
+    for tool_name in ["remark_tool_1", "remark_tool_2"] {
+        let (st, raw) = state
+            .in_process_request(
+                "POST",
+                "/api/v1/workspaces/starter/tools/item",
+                Some(
+                    json!({
+                        "tool": {
+                            "name": tool_name,
+                            "type": "http",
+                            "description": "Remark ref test",
+                            "method": "POST",
+                            "url": "https://example.invalid/hook",
+                            "headers": {
+                                "Authorization": "Bearer ${TEST_REMARK_KEY}"
+                            }
+                        }
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{raw}");
+    }
+
+    // 1. Save secret + remark together
+    let (st, raw) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/secrets/TEST_REMARK_KEY",
+            Some(json!({ "value": "s3cr3t_val", "remark": "研发群 Webhook" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 200, "{raw}");
+
+    let (sec_st, sec_raw) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/secrets", None)
+        .await
+        .unwrap();
+    assert_eq!(sec_st, 200, "{sec_raw}");
+    let sec_val: Value = serde_json::from_str(&sec_raw).unwrap();
+    let entry = sec_val["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "TEST_REMARK_KEY")
+        .expect("TEST_REMARK_KEY entry");
+    assert_eq!(entry["is_set"], json!(true));
+    assert_eq!(entry["remark"], json!("研发群 Webhook"));
+    let refs = entry["referenced_by"].as_array().unwrap();
+    assert_eq!(
+        refs.iter().filter(|r| r.as_str() == Some("config/tools.yaml")).count(),
+        1,
+        "expected deduplicated config/tools.yaml in {refs:?}"
+    );
+
+    // 2. Update remark WITHOUT re-sending value -> preserves secret value & is_set
+    let (st2, raw2) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/secrets/TEST_REMARK_KEY",
+            Some(json!({ "remark": "更新后的备注" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st2, 200, "{raw2}");
+
+    let (_, sec_raw2) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/secrets", None)
+        .await
+        .unwrap();
+    let sec_val2: Value = serde_json::from_str(&sec_raw2).unwrap();
+    let entry2 = sec_val2["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "TEST_REMARK_KEY")
+        .unwrap();
+    assert_eq!(entry2["is_set"], json!(true));
+    assert_eq!(entry2["remark"], json!("更新后的备注"));
+
+    // Verify stored value was preserved via SecretStore directly
+    let store = marklet_core::config::secrets::SecretStore::new(home.path().to_path_buf());
+    assert_eq!(store.get("TEST_REMARK_KEY").as_deref(), Some("s3cr3t_val"));
+
+    // 3. Clear remark with empty string
+    let (st3, raw3) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/secrets/TEST_REMARK_KEY",
+            Some(json!({ "remark": "" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st3, 200, "{raw3}");
+    let (_, sec_raw3) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/secrets", None)
+        .await
+        .unwrap();
+    let sec_val3: Value = serde_json::from_str(&sec_raw3).unwrap();
+    let entry3 = sec_val3["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "TEST_REMARK_KEY")
+        .unwrap();
+    assert!(entry3.get("remark").is_none() || entry3["remark"].is_null());
+
+    // 4. Re-set remark then delete secret -> removes both secret and remark
+    let _ = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/secrets/TEST_REMARK_KEY",
+            Some(json!({ "remark": "待删除" }).to_string()),
+        )
+        .await
+        .unwrap();
+    let (del_st, del_raw) = state
+        .in_process_request("DELETE", "/api/v1/secrets/TEST_REMARK_KEY", None)
+        .await
+        .unwrap();
+    assert_eq!(del_st, 200, "{del_raw}");
+    assert_eq!(store.get("TEST_REMARK_KEY"), None);
+    assert_eq!(store.get_remark("TEST_REMARK_KEY"), None);
+
+    state.shutdown().await;
+}
 }
 

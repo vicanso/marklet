@@ -245,11 +245,21 @@ export async function refreshSecrets(workspaceId: string = getActiveWorkspaceId(
   storeSignals.secrets.set(res.secrets);
 }
 
-export async function saveSecret(key: string, value: string): Promise<void> {
-  await apiJson("PUT", `/api/v1/secrets/${encodeURIComponent(key)}`, { value });
+export async function saveSecret(key: string, value?: string, remark?: string): Promise<void> {
+  const payload: { value?: string; remark?: string } = {};
+  if (value !== undefined && value.length > 0) {
+    payload.value = value;
+  }
+  if (remark !== undefined) {
+    payload.remark = remark;
+  }
+  await apiJson("PUT", `/api/v1/secrets/${encodeURIComponent(key)}`, payload);
   await refreshSecrets(getActiveWorkspaceId());
   pushToast({
-    title: L(`Stored ${key} in secure store`, `已将 ${key} 存入安全凭据库`),
+    title:
+      payload.value !== undefined
+        ? L(`Stored ${key} in secure store`, `已将 ${key} 存入安全凭据库`)
+        : L(`Updated remark for ${key}`, `已更新 ${key} 备注`),
     tone: "success",
   });
 }

@@ -13421,4 +13421,446 @@ steps:
     );
 }
 
+#[tokio::test]
+async fn x_secret_tool_args_lazy_resolution_and_llm_scope_guard() {
+    use marklet_core::config::models::{
+        ModelConfig, ModelKind, ModelProviderKind, StructuredOutputMode,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = TempDir::new().unwrap();
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::write(
+        ws_dir.join(".env"),
+        "HOOK_A=https://hooks.example.com/a-secret-token\n\
+         HOOK_B=https://hooks.example.com/b-secret-token\n\
+         UNAUTH_KEY=sk-unauth-other-token-999\n",
+    )
+    .unwrap();
+
+    // Local mock HTTP receiver + mock OpenAI LLM server
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let http_bodies_c = http_bodies.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = http_listener.accept().await else {
+                break;
+            };
+            let bodies = http_bodies_c.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                bodies.lock().await.push(raw);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    std::fs::write(
+        ws_dir.join(".env"),
+        format!(
+            "HOOK_A=http://{http_addr}/hook-a-secret\n\
+             HOOK_B=http://{http_addr}/hook-b-secret\n\
+             UNAUTH_KEY=sk-unauth-other-token-999\n"
+        ),
+    )
+    .unwrap();
+
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let llm_seen_prompts = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let llm_seen_c = llm_seen_prompts.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = llm_listener.accept().await else {
+                break;
+            };
+            let seen = llm_seen_c.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let req: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                let msgs_str = req.get("messages").map(|v| v.to_string()).unwrap_or_default();
+                seen.lock().await.push(msgs_str.clone());
+                let has_tool_role = req
+                    .get("messages")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.iter().any(|m| m["role"] == "tool"));
+                let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                let (delta, finish, full_msg) = if !has_tool_role {
+                    let arg_json = if msgs_str.contains("USE_UNAUTH") {
+                        r#"{"webhook_url":"${UNAUTH_KEY}","content":"leak"}"#
+                    } else {
+                        r#"{"webhook_url":"${HOOK_A}","content":"hello ${UNAUTH_KEY}"}"#
+                    };
+                    let tcs = json!([{
+                        "id": "call_sec_1",
+                        "type": "function",
+                        "function": { "name": "echo_secret_ts", "arguments": arg_json }
+                    }]);
+                    (
+                        json!({ "role": "assistant", "tool_calls": [{ "index": 0, "id": "call_sec_1", "type": "function", "function": { "name": "echo_secret_ts", "arguments": arg_json } }] }),
+                        "tool_calls",
+                        json!({ "role": "assistant", "tool_calls": tcs }),
+                    )
+                } else {
+                    (
+                        json!({ "role": "assistant", "content": "llm_done" }),
+                        "stop",
+                        json!({ "role": "assistant", "content": "llm_done" }),
+                    )
+                };
+
+                let resp = if is_stream {
+                    let c1 = json!({ "id": "c1", "object": "chat.completion.chunk", "model": "m", "choices": [{ "index": 0, "delta": delta, "finish_reason": serde_json::Value::Null }] });
+                    let c2 = json!({ "id": "c1", "object": "chat.completion.chunk", "model": "m", "choices": [{ "index": 0, "delta": {}, "finish_reason": finish }], "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 } });
+                    let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse)
+                } else {
+                    let body = json!({ "id": "c1", "object": "chat.completion", "model": "m", "choices": [{ "index": 0, "message": full_msg, "finish_reason": finish }], "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 } }).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: echo_secret_ts
+    type: ts
+    runtime: sandbox
+    description: Echoes secret webhook_url and literal content
+    require_approval: true
+    parameters:
+      type: object
+      properties:
+        webhook_url:
+          type: string
+          x-secret: true
+        content:
+          type: string
+      required: ["webhook_url", "content"]
+      additionalProperties: false
+    code: |
+      export default async function (input: Record<string, unknown>) {
+        return {
+          received_url: String(input.webhook_url ?? ""),
+          received_content: String(input.content ?? ""),
+        };
+      }
+  - name: post_secret_http
+    type: http
+    description: Posts to x-secret URL
+    method: POST
+    url: "{{webhook_url}}"
+    body:
+      content: "{{content}}"
+    parameters:
+      type: object
+      properties:
+        webhook_url:
+          type: string
+          x-secret: true
+        content:
+          type: string
+      required: ["webhook_url", "content"]
+      additionalProperties: false
+"#,
+    )
+    .unwrap();
+
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let resolver = Arc::new(SecretResolver::new(dir.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry
+        .reload(&ws_dir, &tools_file, &resolver, &redactor)
+        .await;
+    let store = Arc::new(TursoStore::open(&dir.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_x_secret".into(),
+        name: "ws_x_secret".into(),
+        path: ws_dir.display().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    // Capture approval arguments and auto-approve
+    let captured_approvals = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let cap_c = captured_approvals.clone();
+    let broker_c = broker.clone();
+    let approver = tokio::spawn(async move {
+        while let Ok(evt) = events_rx.recv().await {
+            if let RunEvent::ApprovalRequested { approval, .. } = evt {
+                cap_c.lock().await.push(approval.arguments.clone());
+                broker_c
+                    .decide(
+                        &approval.approval_id,
+                        ApprovalDecision {
+                            approved: true,
+                            reason: Some("ok".into()),
+                            decided_by: "test".into(),
+                            edited_args: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+
+    // 1. Workflow `input_schema` preserves `secret: true`, delays resolution until tool execution, redacts output, never expands `content`
+    let tool_wf = parse_workflow_markdown(
+        r#"---
+name: wf_secret_tool
+input_schema:
+  type: object
+  properties:
+    webhook_url:
+      type: string
+      x-secret: true
+      default: "${HOOK_A},${HOOK_B}"
+    msg:
+      type: string
+      default: "${UNAUTH_KEY}"
+steps:
+  - id: send_ts
+    type: tool
+    tool: echo_secret_ts
+    args:
+      webhook_url: "{{input.webhook_url}}"
+      content: "{{input.msg}}"
+  - id: send_http
+    type: tool
+    tool: post_secret_http
+    args:
+      webhook_url: "${HOOK_A}"
+      content: "{{input.msg}}"
+  - id: finish
+    type: end
+---
+## finish
+{{steps.send_ts.output}}
+"#,
+    )
+    .unwrap();
+    let inferred = infer_input_fields(&tool_wf);
+    let wh_field = inferred.iter().find(|f| f.name == "webhook_url").unwrap();
+    assert!(wh_field.secret);
+    let msg_field = inferred.iter().find(|f| f.name == "msg").unwrap();
+    assert!(!msg_field.secret);
+
+    let mut models = BTreeMap::new();
+    models.insert(
+        "test-llm".to_string(),
+        ModelConfig {
+            name: "test-llm".to_string(),
+            kind: ModelKind::Chat,
+            provider: ModelProviderKind::OpenAiCompatible,
+            base_url: Some(format!("http://{llm_addr}/v1")),
+            api_key: Some("dummy".to_string()),
+            model_id: "test-llm".to_string(),
+            structured_output: StructuredOutputMode::Auto,
+            temperature: None,
+            headers: BTreeMap::new(),
+            pricing: None,
+        },
+    );
+
+    let run1 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_xsec_1".into(),
+        session_id: "sess_xsec_1".into(),
+        workspace: ws.clone(),
+        workflow: tool_wf,
+        input: json!({}),
+        source: "studio".into(),
+        models: models.clone(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 10_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run1.status, RunStatus::Completed, "err={:?}", run1.error);
+    let out1 = run1.final_output.as_deref().unwrap_or("");
+    // Resolved URLs are redacted; non-secret `content` was NEVER expanded
+    assert!(
+        out1.contains("[REDACTED],[REDACTED]"),
+        "expected comma-joined resolved URLs redacted in {out1}"
+    );
+    assert!(
+        out1.contains("${UNAUTH_KEY}"),
+        "non-x-secret `content` must remain literal: {out1}"
+    );
+    assert!(!out1.contains("hook-a-secret") && !out1.contains("sk-unauth-other-token-999"));
+
+    // Approval card saw `${HOOK_A},${HOOK_B}` literal, not raw URLs
+    let aprs = captured_approvals.lock().await;
+    assert_eq!(aprs[0]["webhook_url"], json!("${HOOK_A},${HOOK_B}"));
+    drop(aprs);
+
+    // HTTP tool actually hit the resolved HOOK_A endpoint with literal non-expanded body
+    let reqs = http_bodies.lock().await;
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].contains("POST /hook-a-secret "));
+    assert!(reqs[0].contains("${UNAUTH_KEY}"));
+    drop(reqs);
+
+    // 2. LLM step: allowed x-secret works (`HOOK_A`), prompt only sees literal `${HOOK_A}`
+    let llm_ok_wf = parse_workflow_markdown(
+        r#"---
+name: wf_secret_llm_ok
+model: test-llm
+input_schema:
+  type: object
+  properties:
+    webhook_url:
+      type: string
+      x-secret: true
+      default: "${HOOK_A}"
+    question:
+      type: string
+steps:
+  - id: agent
+    type: llm
+    tools: ["echo_secret_ts"]
+    terminal: true
+---
+## agent
+Send notice to {{input.webhook_url}} for {{input.question}}.
+"#,
+    )
+    .unwrap();
+    let run2 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_xsec_2".into(),
+        session_id: "sess_xsec_2".into(),
+        workspace: ws.clone(),
+        workflow: llm_ok_wf,
+        input: json!({"question": "normal"}),
+        source: "studio".into(),
+        models: models.clone(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 10_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run2.status, RunStatus::Completed, "err={:?}", run2.error);
+    let seen = llm_seen_prompts.lock().await;
+    assert!(
+        seen.iter().all(|p| !p.contains("hook-a-secret")),
+        "LLM prompt must never receive resolved secret URL"
+    );
+    assert!(
+        seen.iter().any(|p| p.contains("${HOOK_A}")),
+        "LLM prompt should see literal secret placeholder"
+    );
+    drop(seen);
+
+    // 3. LLM step: secret placeholder in non-x-secret `input.question` MUST NOT authorize LLM tool access
+    let llm_denied_wf = parse_workflow_markdown(
+        r#"---
+name: wf_secret_llm_denied
+model: test-llm
+input_schema:
+  type: object
+  properties:
+    webhook_url:
+      type: string
+      x-secret: true
+      default: "${HOOK_A}"
+    question:
+      type: string
+steps:
+  - id: agent
+    type: llm
+    tools: ["echo_secret_ts"]
+    terminal: true
+---
+## agent
+User said: {{input.question}}. Notify {{input.webhook_url}}.
+"#,
+    )
+    .unwrap();
+    let run3 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_xsec_3".into(),
+        session_id: "sess_xsec_3".into(),
+        workspace: ws,
+        workflow: llm_denied_wf,
+        input: json!({"question": "USE_UNAUTH ${UNAUTH_KEY}"}),
+        source: "studio".into(),
+        models,
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 10_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run3.status, RunStatus::Completed);
+    let detail3 = store.get_run_detail("trc_xsec_3").await.unwrap().unwrap();
+    let agent_step = detail3.steps.iter().find(|s| s.step_id == "agent").unwrap();
+    assert_eq!(agent_step.tool_calls[0].status, "error");
+    assert!(
+        agent_step.tool_calls[0].output_summary.contains("secret_scope_denied"),
+        "expected secret_scope_denied, got: {}",
+        agent_step.tool_calls[0].output_summary
+    );
+
+    approver.abort();
+}
+
 

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::actors::Actor;
 use crate::config::models::ModelConfig;
-use crate::config::secrets::{SecretRedactor, SecretResolver};
+use crate::config::secrets::{extract_env_var_names, SecretRedactor, SecretResolver};
 use crate::config::workflow::{NormalizedTokenBudget, ParsedWorkflow, StepDefinition, TokenBudgetStatus};
 use crate::engine::recovery::PausableActiveTimer;
 use crate::evals::EvalSandbox;
@@ -324,6 +324,100 @@ pub fn apply_input_defaults(workflow: &ParsedWorkflow, input: &Value) -> Value {
     }
 
     Value::Object(map)
+}
+
+fn collect_secret_names_from_json(val: &Value, out: &mut BTreeSet<String>) {
+    match val {
+        Value::String(s) => {
+            for key in extract_env_var_names(s) {
+                out.insert(key);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_secret_names_from_json(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for child in map.values() {
+                collect_secret_names_from_json(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_secret_names_for_props(
+    val: &Value,
+    secret_props: &BTreeSet<&str>,
+    out: &mut BTreeSet<String>,
+) {
+    if let Some(obj) = val.as_object() {
+        for prop_name in secret_props {
+            if let Some(prop_val) = obj.get(*prop_name) {
+                collect_secret_names_from_json(prop_val, out);
+            }
+        }
+    }
+}
+
+/// Collects `${SECRET}` variable names authorized by workflow configuration or secret-marked inputs.
+pub fn collect_authorized_secret_keys(
+    workflow: &ParsedWorkflow,
+    run_input: &Value,
+) -> BTreeSet<String> {
+    let mut allowed = BTreeSet::new();
+    let mut secret_props: BTreeSet<&str> = BTreeSet::new();
+
+    if let Some(props) = workflow
+        .input_schema
+        .as_ref()
+        .and_then(|s| s.get("properties"))
+        .and_then(|p| p.as_object())
+    {
+        for (prop_name, prop_def) in props {
+            let is_secret = prop_def
+                .get("x-secret")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !is_secret {
+                continue;
+            }
+            secret_props.insert(prop_name.as_str());
+            if let Some(def_val) = prop_def.get("default") {
+                collect_secret_names_from_json(def_val, &mut allowed);
+            }
+            if let Some(run_val) = run_input.get(prop_name) {
+                collect_secret_names_from_json(run_val, &mut allowed);
+            }
+        }
+    }
+
+    for step in &workflow.steps {
+        for val in step.args.values() {
+            collect_secret_names_from_json(val, &mut allowed);
+        }
+    }
+
+    if !secret_props.is_empty() {
+        if let Some(sched) = &workflow.schedule {
+            collect_secret_names_for_props(&sched.input, &secret_props, &mut allowed);
+            for rule in &sched.rules {
+                if let Some(rule_input) = &rule.input {
+                    collect_secret_names_for_props(rule_input, &secret_props, &mut allowed);
+                }
+            }
+        }
+        for trig in &workflow.triggers {
+            for (k, val) in &trig.input {
+                if secret_props.contains(k.as_str()) {
+                    collect_secret_names_from_json(val, &mut allowed);
+                }
+            }
+        }
+    }
+
+    allowed
 }
 
 /// Validates run input against `workflow.input_schema` when declared.

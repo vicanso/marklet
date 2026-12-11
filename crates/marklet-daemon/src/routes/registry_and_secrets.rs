@@ -404,7 +404,10 @@ pub(super) async fn list_secrets(
 
 #[derive(Deserialize)]
 pub(super) struct SetSecretBody {
-    value: String,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    remark: Option<String>,
 }
 
 pub(super) async fn set_secret(
@@ -412,27 +415,49 @@ pub(super) async fn set_secret(
     Path(key): Path<String>,
     Json(body): Json<SetSecretBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if key.trim().is_empty() {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "secret key cannot be empty",
+        ));
+    }
+    let has_value = body.value.as_deref().is_some_and(|v| !v.is_empty());
+    let has_remark = body.remark.is_some();
+    if !has_value && !has_remark {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "secret value or remark is required",
+        ));
+    }
+
     let store = marklet_core::config::secrets::SecretStore::new(state.marklet_home.clone());
-    store
-        .set(&key, &body.value)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    // Refresh workspace runtimes so resolver/redactor pick up new secret
-    let ws_ids: Vec<String> = state
-        .store
-        .list_workspaces()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|w| w.id)
-        .collect();
-    futures::future::join_all(ws_ids.into_iter().map(|wid| {
-        let state = state.clone();
-        let key = key.clone();
-        async move {
-            let _ = state.reload_workspace_for_secret(&wid, &key).await;
-        }
-    }))
-    .await;
+    if let Some(val) = body.value.as_deref().filter(|v| !v.is_empty()) {
+        store
+            .set(&key, val)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        // Refresh workspace runtimes so resolver/redactor pick up new secret
+        let ws_ids: Vec<String> = state
+            .store
+            .list_workspaces()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        futures::future::join_all(ws_ids.into_iter().map(|wid| {
+            let state = state.clone();
+            let key = key.clone();
+            async move {
+                let _ = state.reload_workspace_for_secret(&wid, &key).await;
+            }
+        }))
+        .await;
+    }
+    if let Some(remark) = body.remark.as_deref() {
+        store
+            .set_remark(&key, remark)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
     Ok(Json(json!({ "key": key, "saved": true })))
 }
 

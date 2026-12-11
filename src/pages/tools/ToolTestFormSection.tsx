@@ -1,4 +1,5 @@
 import { Text, View } from "nsh";
+import { SecretRefInput } from "../../components/SecretRefInput";
 import { L } from "../../lib/i18n";
 import type { ToolTestResult } from "../../store/types";
 import {
@@ -121,19 +122,31 @@ export function ToolTestFormSection(props: {
                     <If
                       when={field().enumValues.length > 0}
                       else={
-                        <Input
-                          value={props.testFormValues[field().name] ?? ""}
-                          placeholder={
-                            field().type === "array"
-                              ? '["item1", "item2"]'
-                              : field().type === "object"
-                                ? '{"key": "value"}'
-                                : field().type === "any"
-                                  ? L("string or JSON", "文本或 JSON")
-                                  : field().type
+                        <If
+                          when={Boolean(field().secret)}
+                          else={
+                            <Input
+                              value={props.testFormValues[field().name] ?? ""}
+                              placeholder={
+                                field().type === "array"
+                                  ? '["item1", "item2"]'
+                                  : field().type === "object"
+                                    ? '{"key": "value"}'
+                                    : field().type === "any"
+                                      ? L("string or JSON", "文本或 JSON")
+                                      : field().type
+                              }
+                              onChange={(val) => props.onTestFormValueChange(field().name, val)}
+                            />
                           }
-                          onChange={(val) => props.onTestFormValueChange(field().name, val)}
-                        />
+                        >
+                          <SecretRefInput
+                            testID={`tool-test-field-${field().name}`}
+                            value={props.testFormValues[field().name] ?? ""}
+                            placeholder={L("${SECRET_KEY} or literal", "${凭据名} 或直接输入")}
+                            onChange={(val) => props.onTestFormValueChange(field().name, val)}
+                          />
+                        </If>
                       }
                     >
                       <SelectField
