@@ -1,5 +1,13 @@
-import { cleanup, colorScheme, effect, keymap, mount, signal, Text, untracked, View } from "nsh";
-import { Application, isAvailable as desktopAvailable, Menu, type MenuItem, Tray, Window } from "nsh/desktop";
+import { cleanup, colorScheme, effect, keymap, mount, signal, Text, untracked, UrlScheme, View } from "nsh";
+import {
+  Application,
+  GlobalShortcut,
+  isAvailable as desktopAvailable,
+  Menu,
+  type MenuItem,
+  Tray,
+  Window,
+} from "nsh/desktop";
 import { MarkletNative } from "marklet-native";
 import trayIcon from "./assets/tray.svg";
 import { NewRunDialog } from "./src/components/NewRunDialog";
@@ -12,9 +20,11 @@ import {
   flushPreferencesSave,
   getNotificationPrefs,
   getQuickRunPresets,
+  getQuickRunShortcut,
   setCustomizeTabActive,
   setNotificationMode,
 } from "./src/lib/preferences";
+import { parseQuickTriggerUrl } from "./src/lib/quickTriggerUrl";
 import { buildTrayDescriptor } from "./src/lib/trayMenu";
 import { OverviewPage } from "./src/pages/OverviewPage";
 import { SessionsPage } from "./src/pages/SessionsPage";
@@ -64,6 +74,7 @@ import {
   markOverviewVisitedIfActive,
   mountPanel,
   openOverviewProblems,
+  openQuickRunModal,
   openRunDetail,
   openWorkflowEditor,
   panelKey,
@@ -486,7 +497,54 @@ function WorkbenchShell() {
 function App() {
   void bootstrapApp();
 
+  const offUrlScheme = UrlScheme.on("open", ({ url }) => {
+    const parsed = parseQuickTriggerUrl(url);
+    if (!parsed) return;
+    revealMainWindow();
+    void openQuickRunModal({
+      workflow: parsed.workflow,
+      workspace: parsed.workspace,
+      input: parsed.input,
+      autoFillClipboard: parsed.clipboard,
+    });
+  });
+  cleanup(offUrlScheme);
+
   if (desktopAvailable) {
+    let registeredGlobalShortcut: string | null = null;
+    cleanup(() => {
+      if (registeredGlobalShortcut) {
+        GlobalShortcut.unregister(registeredGlobalShortcut);
+        registeredGlobalShortcut = null;
+      }
+    });
+    effect(() => {
+      const nextShortcut = getQuickRunShortcut().trim();
+      if (registeredGlobalShortcut && registeredGlobalShortcut !== nextShortcut) {
+        GlobalShortcut.unregister(registeredGlobalShortcut);
+        registeredGlobalShortcut = null;
+      }
+      if (!nextShortcut || nextShortcut === registeredGlobalShortcut) return;
+      registeredGlobalShortcut = nextShortcut;
+      void GlobalShortcut.register(nextShortcut, () => {
+        revealMainWindow();
+        void openQuickRunModal({ autoFillClipboard: true });
+      })
+        .then((ok) => {
+          if (!ok && registeredGlobalShortcut === nextShortcut) {
+            registeredGlobalShortcut = null;
+            pushToast({
+              title: L(
+                `Global shortcut "${nextShortcut}" could not be registered`,
+                `全局快捷键「${nextShortcut}」注册失败，可能已被其他应用占用`,
+              ),
+              tone: "warning",
+              timeoutMs: 3500,
+            });
+          }
+        })
+        .catch(() => {});
+    });
     let quitting = false;
     const trayClockTick = signal(0);
     let trayExpiryTimer: ReturnType<typeof setTimeout> | null = null;

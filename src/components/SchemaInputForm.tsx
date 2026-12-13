@@ -167,6 +167,8 @@ export interface SchemaInputFormProps {
   resetKey?: string | null;
   /** Compact spacing for side drawers. */
   compact?: boolean;
+  /** Optional Enter-key submit handler forwarded to text inputs. */
+  onSubmit?: () => void;
 }
 
 /** Shared schema-driven input form with typed controls and collapsible defaulted optional fields. */
@@ -222,6 +224,7 @@ export function SchemaInputForm(props: SchemaInputFormProps) {
                     value={props.values[field().name] ?? ""}
                     placeholder={field().name}
                     onChange={(val) => setFieldValue(field().name, val)}
+                    onSubmit={props.onSubmit}
                   />
                 }
               >

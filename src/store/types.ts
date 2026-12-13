@@ -245,6 +245,7 @@ export interface InferredInputField {
   description?: string | null;
   default_value?: unknown;
   enum_values: string[];
+  format?: string | null;
   secret?: boolean;
 }
 
@@ -1357,6 +1358,14 @@ export interface OverviewSinceResponse {
   failed_runs: number;
   catch_up_runs: number;
   notable_events: NotableRunEvent[];
+}
+
+export interface QuickRunLaunchIntent {
+  workflow?: string | null;
+  workspace?: string | null;
+  input?: Record<string, unknown> | null;
+  autoFillClipboard?: boolean;
+  seq?: number;
 }
 
 export * from "./evalTypes";

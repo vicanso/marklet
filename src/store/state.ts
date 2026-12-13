@@ -28,6 +28,7 @@ import type {
   PanelEntry,
   PanelStateSnapshot,
   ProblemWorkflowItem,
+  QuickRunLaunchIntent,
   RunDetail,
   RunRecord,
   RunTestsSummary,
@@ -168,6 +169,8 @@ export const storeSignals = {
   storageStats: signal<StorageStatsOverview | null>(null),
 
   newRunModalOpen: signal(false),
+  quickRunLaunchIntent: signal<QuickRunLaunchIntent | null>(null),
+  lastQuickRunWorkflow: signal<string | null>(null),
   newWorkspaceModalOpen: signal(false),
   commandPaletteOpen: signal(false),
   windowVisible: signal(true),
@@ -388,6 +391,8 @@ export const isStatsLoading = () => storeSignals.statsLoading();
 export const getStorageStats = () => storeSignals.storageStats();
 
 export const isNewRunModalOpen = () => storeSignals.newRunModalOpen();
+export const getQuickRunLaunchIntent = () => storeSignals.quickRunLaunchIntent();
+export const getLastQuickRunWorkflow = () => storeSignals.lastQuickRunWorkflow();
 export const isNewWorkspaceModalOpen = () => storeSignals.newWorkspaceModalOpen();
 export const isCommandPaletteOpen = () => storeSignals.commandPaletteOpen();
 export const isWindowVisible = () => storeSignals.windowVisible();
@@ -486,7 +491,18 @@ export function setWorkflowChooserOpen(next: boolean) {
 }
 
 export function setNewRunModalOpen(next: boolean) {
+  if (!next) {
+    storeSignals.quickRunLaunchIntent.set(null);
+  }
   storeSignals.newRunModalOpen.set(next);
+}
+
+export function setQuickRunLaunchIntent(intent: QuickRunLaunchIntent | null) {
+  storeSignals.quickRunLaunchIntent.set(intent);
+}
+
+export function setLastQuickRunWorkflow(name: string | null) {
+  storeSignals.lastQuickRunWorkflow.set(name);
 }
 
 export function setNewWorkspaceModalOpen(next: boolean) {

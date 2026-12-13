@@ -126,6 +126,7 @@ export interface PreferencesFilePayload {
     on_failure: boolean;
     on_approval: boolean;
   };
+  quick_run_shortcut?: string;
   quick_run_presets: {
     id: string;
     title: string;
@@ -201,6 +202,7 @@ interface PersistedPrefs {
   retention: RetentionPolicyPrefs;
   kvCache: GlobalKvCachePrefs;
   notifications: NotificationPrefs;
+  quickRunShortcut: string;
   detachedPanels: DetachedPanelPref[];
 }
 
@@ -259,6 +261,7 @@ const DEFAULT_PREFS: PersistedPrefs = {
   retention: { ...DEFAULT_RETENTION_POLICY },
   kvCache: { ...DEFAULT_KV_CACHE_PREFS },
   notifications: { ...DEFAULT_NOTIFICATION_PREFS },
+  quickRunShortcut: "",
   detachedPanels: [],
 };
 
@@ -293,6 +296,7 @@ const lastOverviewVisitAtPref = signal<string | null>(DEFAULT_PREFS.lastOverview
 const retentionPolicy = signal<RetentionPolicyPrefs>({ ...DEFAULT_RETENTION_POLICY });
 const kvCachePrefs = signal<GlobalKvCachePrefs>({ ...DEFAULT_KV_CACHE_PREFS });
 const notificationPrefs = signal<NotificationPrefs>({ ...DEFAULT_NOTIFICATION_PREFS });
+const quickRunShortcutPref = signal<string>(DEFAULT_PREFS.quickRunShortcut);
 const detachedPanelsPref = signal<DetachedPanelPref[]>([]);
 const preferencesFilePath = signal<string>("");
 
@@ -345,6 +349,7 @@ function snapshotPrefs(): PersistedPrefs {
     retention: { ...retentionPolicy() },
     kvCache: { ...kvCachePrefs() },
     notifications: { ...notificationPrefs() },
+    quickRunShortcut: quickRunShortcutPref(),
     detachedPanels: detachedPanelsPref().map((d) => ({ ...d })),
   };
 }
@@ -403,6 +408,7 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
       on_failure: notif.onFailure,
       on_approval: notif.onApproval,
     },
+    ...(quickRunShortcutPref().trim() ? { quick_run_shortcut: quickRunShortcutPref().trim() } : {}),
     quick_run_presets: quickRunPresets().map((p) => ({
       id: p.id,
       title: p.title,
@@ -704,6 +710,9 @@ export async function initUserPreferences(): Promise<void> {
         if (parsed.notifications && typeof parsed.notifications === "object") {
           notificationPrefs.set(sanitizeNotificationPrefs(parsed.notifications));
         }
+        if (typeof parsed.quickRunShortcut === "string") {
+          quickRunShortcutPref.set(parsed.quickRunShortcut.trim());
+        }
         if (Array.isArray(parsed.detachedPanels)) {
           detachedPanelsPref.set(sanitizeDetachedPanels(parsed.detachedPanels));
         }
@@ -880,6 +889,9 @@ export function hydratePreferencesFromFile(
             onApproval: filePrefs.notifications.on_approval,
           }),
         );
+      }
+      if (typeof filePrefs.quick_run_shortcut === "string") {
+        quickRunShortcutPref.set(filePrefs.quick_run_shortcut.trim());
       }
 
       if (Array.isArray(filePrefs.quick_run_presets)) {
@@ -1101,6 +1113,15 @@ export function setNotificationMode(mode: NotificationModePref): void {
   updateNotificationPrefs({ mode });
 }
 
+export function getQuickRunShortcut(): string {
+  return quickRunShortcutPref();
+}
+
+export function setQuickRunShortcut(shortcut: string): void {
+  quickRunShortcutPref.set(shortcut.trim());
+  persistPrefs();
+}
+
 export function savePersistedWorkspaceId(workspaceId: string): void {
   const trimmed = workspaceId.trim();
   if (!trimmed) return;
@@ -1261,6 +1282,7 @@ export function resetPreferences(): void {
     retentionPolicy.set({ ...DEFAULT_RETENTION_POLICY });
     kvCachePrefs.set({ ...DEFAULT_KV_CACHE_PREFS });
     notificationPrefs.set({ ...DEFAULT_NOTIFICATION_PREFS });
+    quickRunShortcutPref.set(DEFAULT_PREFS.quickRunShortcut);
     detachedPanelsPref.set([]);
   });
   void Storage.removeItem(scopedKey(PREFS_STORAGE_KEY)).catch(() => {});

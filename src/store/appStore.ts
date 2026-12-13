@@ -164,6 +164,7 @@ export {
   getKnowledgeGaps,
   getKnowledgeIndexStatuses,
   getKnowledgeIndexStatusFor,
+  getLastQuickRunWorkflow,
   getLastTestRunSummary,
   getLiveRunRecords,
   getManagedServices,
@@ -185,6 +186,7 @@ export {
   getPendingAttentionCount,
   getPendingHumanInputs,
   getPendingRunWaitsCount,
+  getQuickRunLaunchIntent,
   getRuns,
   getRunsIncludeDebug,
   getRunsOriginFilter,
@@ -259,11 +261,13 @@ export {
   setCommandPaletteOpen,
   setConnectionsYamlDraft,
   setGroupBySession,
+  setLastQuickRunWorkflow,
   setModelsYamlDraft,
   setNetworksYamlDraft,
   setNewRunModalOpen,
   setNewWorkspaceModalOpen,
   setOverviewFocusTarget,
+  setQuickRunLaunchIntent,
   setSchedulesYamlDraft,
   setSidebarOpen,
   setToolsTab,
@@ -544,6 +548,30 @@ export async function syncAfterWindowReopen(): Promise<void> {
   if (tasks.length > 0) {
     await Promise.allSettled(tasks);
   }
+}
+
+let quickRunIntentSeq = 0;
+
+/**
+ * Opens `NewRunDialog` with optional workflow/workspace/input pre-fill and clipboard auto-fill intent.
+ * Switches workspace first when `intent.workspace` matches a known workspace.
+ */
+export async function openQuickRunModal(intent?: import("./types").QuickRunLaunchIntent) {
+  if (!storeSignals.booted()) {
+    await bootstrapApp();
+  }
+  const targetWs = intent?.workspace?.trim();
+  if (targetWs && targetWs !== storeSignals.activeWorkspaceId()) {
+    const known = storeSignals.workspaces().some((w) => w.id === targetWs);
+    if (known) {
+      await selectWorkspace(targetWs);
+    }
+  }
+  quickRunIntentSeq += 1;
+  storeSignals.quickRunLaunchIntent.set(
+    intent ? { ...intent, seq: quickRunIntentSeq } : { seq: quickRunIntentSeq },
+  );
+  storeSignals.newRunModalOpen.set(true);
 }
 
 export function revealMainWindow() {

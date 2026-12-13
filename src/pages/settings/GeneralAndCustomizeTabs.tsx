@@ -1,4 +1,4 @@
-import { Text, View } from "nsh";
+import { effect, signal, Text, View } from "nsh";
 import { getLangPref, getThemePref, L, type LangPref, setLangPref, setThemePref, type ThemePref } from "../../lib/i18n";
 import {
   type DefaultEditorMode,
@@ -11,6 +11,7 @@ import {
   getNotificationPrefs,
   getOnboardingDismissed,
   getQuickRunPresets,
+  getQuickRunShortcut,
   getRecentRunsLimit,
   getShowDevGallery,
   getShowTestRunnerByDefault,
@@ -26,6 +27,7 @@ import {
   setEditorFontSize,
   setNotificationMode,
   setOnboardingDismissed,
+  setQuickRunShortcut,
   setRecentRunsLimit,
   setShowDevGallery,
   setShowTestRunnerByDefault,
@@ -39,6 +41,7 @@ import {
   Button,
   colors,
   IconButton,
+  Input,
   mono,
   pushToast,
   Segmented,
@@ -48,8 +51,44 @@ import {
   Switch,
 } from "../../ui";
 
+const SHORTCUT_PRESETS = ["mod+shift+m", "alt+space", "ctrl+shift+m"] as const;
+
+export function isValidShortcutChord(raw: string): boolean {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return true;
+  const parts = trimmed.split("+").map((p) => p.trim()).filter(Boolean);
+  if (parts.length < 2) return false;
+  const key = parts[parts.length - 1];
+  const mods = parts.slice(0, -1);
+  const validMods = new Set(["mod", "cmd", "command", "ctrl", "control", "alt", "option", "shift", "super", "meta"]);
+  return mods.every((m) => validMods.has(m)) && /^[a-z0-9\\/\[\];',.`=-]|space|enter|tab|escape$/i.test(key);
+}
+
 export function GeneralSettingsTab() {
   const notif = () => getNotificationPrefs();
+  const shortcutDraft = signal(getQuickRunShortcut());
+  const shortcutError = signal<string | null>(null);
+
+  effect(() => {
+    shortcutDraft.set(getQuickRunShortcut());
+    shortcutError.set(null);
+  });
+
+  const applyShortcut = (raw: string) => {
+    const trimmed = raw.trim().toLowerCase();
+    if (!isValidShortcutChord(trimmed)) {
+      shortcutError.set(
+        L(
+          "Use modifier + key format, e.g. mod+shift+m or alt+space.",
+          "请使用「修饰键+按键」格式，例如 mod+shift+m 或 alt+space。",
+        ),
+      );
+      return;
+    }
+    shortcutError.set(null);
+    setQuickRunShortcut(trimmed);
+    shortcutDraft.set(trimmed);
+  };
 
   return (
     <View style={{ gap: 28 }}>
@@ -202,6 +241,99 @@ export function GeneralSettingsTab() {
                 disabled={notif().mode === "muted"}
                 onChange={(checked) => updateNotificationPrefs({ onApproval: checked })}
               />
+            </View>
+          </SettingsItem>
+        </>
+      </SettingsGroup>
+
+      <SettingsGroup
+        title={L("Quick Trigger", "快速触发")}
+        hint={L(
+          "Summon Marklet from anywhere with a global shortcut (auto-fills clipboard) or launch via marklet://run/<workflow> links.",
+          "设置全局快捷键随时唤起运行弹窗（自动填入剪贴板内容），也支持通过 marklet://run/<workflow> 深链接从 Raycast/快捷指令唤起。",
+        )}
+      >
+        <>
+          <SettingsItem first>
+            <View style={{ gap: 10 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
+                  <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>
+                    {L("Global Quick-Run Shortcut", "全局快速运行快捷键")}
+                  </Text>
+                  <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                    {L(
+                      "`mod` maps to ⌘ on macOS and Ctrl on Windows/Linux.",
+                      "`mod` 在 macOS 上对应 ⌘，在 Windows/Linux 上对应 Ctrl。",
+                    )}
+                  </Text>
+                </View>
+                <Segmented
+                  size="small"
+                  value={
+                    getQuickRunShortcut() === ""
+                      ? "off"
+                      : (SHORTCUT_PRESETS as readonly string[]).includes(getQuickRunShortcut())
+                        ? getQuickRunShortcut()
+                        : "custom"
+                  }
+                  options={[
+                    { value: "off", label: L("Disabled", "关闭"), testID: "quick-run-shortcut-off" },
+                    { value: "mod+shift+m", label: "⌘⇧M", testID: "quick-run-shortcut-mod-shift-m" },
+                    { value: "alt+space", label: "⌥Space", testID: "quick-run-shortcut-alt-space" },
+                    { value: "ctrl+shift+m", label: "⌃⇧M", testID: "quick-run-shortcut-ctrl-shift-m" },
+                    ...(!getQuickRunShortcut() ||
+                    (SHORTCUT_PRESETS as readonly string[]).includes(getQuickRunShortcut())
+                      ? []
+                      : [{ value: "custom", label: L("Custom", "自定义") }]),
+                  ]}
+                  onChange={(v) => {
+                    if (v === "off") applyShortcut("");
+                    else if (v !== "custom") applyShortcut(v);
+                  }}
+                />
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Input
+                  testID="quick-run-shortcut-input"
+                  value={shortcutDraft()}
+                  placeholder="mod+shift+m"
+                  onChange={(v) => {
+                    shortcutDraft.set(v);
+                    shortcutError.set(null);
+                  }}
+                  onSubmit={() => applyShortcut(shortcutDraft())}
+                  style={{ flex: 1 }}
+                />
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  label={L("Apply", "应用")}
+                  testID="quick-run-shortcut-apply"
+                  onPress={() => applyShortcut(shortcutDraft())}
+                />
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  label={L("Clear", "清空")}
+                  testID="quick-run-shortcut-clear"
+                  disabled={!getQuickRunShortcut() && !shortcutDraft().trim()}
+                  onPress={() => applyShortcut("")}
+                />
+              </View>
+              <If when={Boolean(shortcutError())}>
+                <Text style={{ fontSize: 12, color: colors.danger }}>{shortcutError()!}</Text>
+              </If>
+            </View>
+          </SettingsItem>
+          <SettingsItem>
+            <View style={{ gap: 4 }}>
+              <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
+                {L("URL Scheme Deep Link", "URL Scheme 深链接")}
+              </Text>
+              <Text style={{ fontFamily: mono, fontSize: 12, color: colors.muted }}>
+                {"marklet://run/<workflow>?workspace=<id>&clipboard=1"}
+              </Text>
             </View>
           </SettingsItem>
         </>

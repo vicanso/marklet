@@ -8,7 +8,9 @@ use futures::StreamExt;
 use marklet_core::config::models::{load_default_model_for_workspace, load_models_for_workspace};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::tools::load_tools_for_workspace;
-use marklet_core::config::workflow::parse_workflow_markdown;
+use marklet_core::config::workflow::{
+    infer_input_fields_with_workspace, parse_workflow_markdown, InferredInputField,
+};
 use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
 use marklet_core::engine::events::{RunEvent, RunStatus};
 use marklet_core::engine::recovery::{effective_lease_renew_interval_ms, effective_lease_ttl_ms};
@@ -32,6 +34,8 @@ pub(super) async fn cmd_run(
     conversation_key: Option<String>,
     from_run: Option<String>,
     from_step: Option<String>,
+    clipboard: bool,
+    clipboard_field: Option<String>,
     no_interactive: bool,
     json_output: bool,
 ) -> Result<(), String> {
@@ -48,17 +52,46 @@ pub(super) async fn cmd_run(
             return Err("`--from-run` and `--from-step` must be specified together".to_string());
         }
     };
-    let input: Value =
+    let input_was_default = input_raw.trim() == "{}";
+    let base_input: Value =
         serde_json::from_str(&input_raw).map_err(|e| format!("invalid --input JSON: {e}"))?;
+    let clip_text = if clipboard {
+        Some(read_system_clipboard_text()?)
+    } else {
+        None
+    };
     let marklet_home = default_marklet_home();
 
     if let Some(daemon) = discover_healthy_daemon(&marklet_home).await {
+        let client = reqwest::Client::new();
+        let workspace_id =
+            resolve_daemon_workspace(&client, &daemon.url, workspace.as_deref()).await?;
+        let input = if let Some(ref text) = clip_text {
+            let inferred_fields = fetch_daemon_workflow_inputs(
+                &client,
+                &daemon.url,
+                &workspace_id,
+                &workflow,
+            )
+            .await
+            .unwrap_or_default();
+            merge_clipboard_into_run_input(
+                base_input,
+                input_was_default,
+                text,
+                clipboard_field.as_deref(),
+                &inferred_fields,
+            )?
+        } else {
+            base_input
+        };
         return run_via_daemon(
+            &client,
             &daemon.url,
+            &workspace_id,
             &workflow,
             input,
             session,
-            workspace,
             conversation_key,
             rerun_seed,
             no_interactive,
@@ -70,7 +103,10 @@ pub(super) async fn cmd_run(
     run_offline_direct(
         &marklet_home,
         &workflow,
-        input,
+        base_input,
+        input_was_default,
+        clip_text,
+        clipboard_field,
         session,
         workspace,
         conversation_key,
@@ -83,18 +119,17 @@ pub(super) async fn cmd_run(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_via_daemon(
+    client: &reqwest::Client,
     base_url: &str,
+    workspace_id: &str,
     workflow: &str,
     input: Value,
     session: Option<String>,
-    workspace: Option<String>,
     conversation_key: Option<String>,
     rerun_seed: Option<DebugRerunSeed>,
     no_interactive: bool,
     json_output: bool,
 ) -> Result<(), String> {
-    let client = reqwest::Client::new();
-    let workspace_id = resolve_daemon_workspace(&client, base_url, workspace.as_deref()).await?;
 
     let mut payload = json!({
         "workspace_id": workspace_id,
@@ -335,7 +370,10 @@ async fn resolve_daemon_workspace(
 async fn run_offline_direct(
     marklet_home: &Path,
     workflow_name: &str,
-    input: Value,
+    base_input: Value,
+    input_was_default: bool,
+    clip_text: Option<String>,
+    clipboard_field: Option<String>,
     session: Option<String>,
     workspace: Option<String>,
     conversation_key: Option<String>,
@@ -417,6 +455,18 @@ async fn run_offline_direct(
             .collect::<Vec<_>>()
             .join("\n")
     })?;
+    let input = if let Some(ref text) = clip_text {
+        let inferred_fields = infer_input_fields_with_workspace(&wf, Some(&ws_dir));
+        merge_clipboard_into_run_input(
+            base_input,
+            input_was_default,
+            text,
+            clipboard_field.as_deref(),
+            &inferred_fields,
+        )?
+    } else {
+        base_input
+    };
     if let Some(err) = &wf.conversation_error {
         return Err(format!(
             "Workflow `{}` has invalid `conversation` configuration: {err}",
@@ -639,5 +689,197 @@ fn prompt_terminal_approval() -> Option<(bool, Option<String>)> {
         Some((true, Some("Approved in CLI".to_string())))
     } else {
         Some((false, Some("Rejected in CLI".to_string())))
+    }
+}
+
+async fn fetch_daemon_workflow_inputs(
+    client: &reqwest::Client,
+    base_url: &str,
+    workspace_id: &str,
+    workflow: &str,
+) -> Result<Vec<InferredInputField>, String> {
+    let resp = client
+        .get(format!(
+            "{base_url}/api/v1/workspaces/{workspace_id}/workflows/{workflow}"
+        ))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let inputs_val = val
+        .get("workflow")
+        .and_then(|w| w.get("inputs"))
+        .cloned()
+        .unwrap_or(Value::Array(Vec::new()));
+    serde_json::from_value(inputs_val).map_err(|e| e.to_string())
+}
+
+fn read_system_clipboard_text() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("pbpaste")
+            .output()
+            .map_err(|e| format!("failed to run pbpaste: {e}"))?;
+        if !out.status.success() {
+            return Err("pbpaste failed to read clipboard".to_string());
+        }
+        return String::from_utf8(out.stdout)
+            .map_err(|e| format!("clipboard text is not valid UTF-8: {e}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+            .output()
+            .map_err(|e| format!("failed to read clipboard via PowerShell: {e}"))?;
+        if !out.status.success() {
+            return Err("PowerShell Get-Clipboard failed".to_string());
+        }
+        return String::from_utf8(out.stdout)
+            .map_err(|e| format!("clipboard text is not valid UTF-8: {e}"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for (cmd, args) in [
+            ("wl-paste", vec!["--no-newline"]),
+            ("xclip", vec!["-selection", "clipboard", "-o"]),
+            ("xsel", vec!["--clipboard", "--output"]),
+        ] {
+            if let Ok(out) = std::process::Command::new(cmd).args(&args).output() {
+                if out.status.success() {
+                    return String::from_utf8(out.stdout)
+                        .map_err(|e| format!("clipboard text is not valid UTF-8: {e}"));
+                }
+            }
+        }
+        return Err(
+            "failed to read clipboard: install wl-paste, xclip, or xsel".to_string(),
+        );
+    }
+}
+
+pub(crate) fn merge_clipboard_into_run_input(
+    base_input: Value,
+    input_was_default: bool,
+    clip_text: &str,
+    clipboard_field: Option<&str>,
+    inferred_fields: &[InferredInputField],
+) -> Result<Value, String> {
+    let mut obj = match base_input {
+        Value::Object(m) => m,
+        _ => {
+            return Err("`--input` must be a JSON object when combined with `--clipboard`".to_string());
+        }
+    };
+
+    if let Some(field) = clipboard_field.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert(field.to_string(), Value::String(clip_text.to_string()));
+        return Ok(Value::Object(obj));
+    }
+
+    let trimmed = clip_text.trim();
+    if trimmed.is_empty() {
+        return Err("system clipboard is empty".to_string());
+    }
+
+    if trimmed.starts_with('{')
+        && let Ok(Value::Object(clip_obj)) = serde_json::from_str::<Value>(trimmed)
+    {
+        for (k, v) in clip_obj {
+            if input_was_default || !obj.contains_key(&k) {
+                obj.insert(k, v);
+            }
+        }
+        return Ok(Value::Object(obj));
+    }
+
+    let candidates: Vec<&InferredInputField> = inferred_fields
+        .iter()
+        .filter(|f| f.field_type == "string" && !f.secret && f.enum_values.is_empty())
+        .collect();
+    let target = candidates
+        .iter()
+        .copied()
+        .find(|f| f.required)
+        .or_else(|| candidates.first().copied());
+    let Some(field) = target else {
+        return Err(
+            "could not infer a target string input field for `--clipboard`; pass `--clipboard-field <name>` or put JSON on the clipboard"
+                .to_string(),
+        );
+    };
+    obj.insert(field.name.clone(), Value::String(clip_text.to_string()));
+    Ok(Value::Object(obj))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn str_field(name: &str, required: bool) -> InferredInputField {
+        InferredInputField {
+            name: name.to_string(),
+            title: name.to_string(),
+            field_type: "string".to_string(),
+            required,
+            description: None,
+            default_value: None,
+            enum_values: Vec::new(),
+            secret: false,
+        }
+    }
+
+    #[test]
+    fn clipboard_merge_supports_explicit_field_json_and_inferred_field() {
+        let fields = vec![
+            InferredInputField {
+                name: "token".to_string(),
+                title: "token".to_string(),
+                field_type: "string".to_string(),
+                required: true,
+                description: None,
+                default_value: None,
+                enum_values: Vec::new(),
+                secret: true,
+            },
+            str_field("note", false),
+            str_field("question", true),
+        ];
+
+        // Plain text maps to first required non-secret string field ("question")
+        let mapped = merge_clipboard_into_run_input(
+            json!({}),
+            true,
+            "why is my order delayed?",
+            None,
+            &fields,
+        )
+        .unwrap();
+        assert_eq!(mapped, json!({ "question": "why is my order delayed?" }));
+
+        // Explicit --clipboard-field overrides inference
+        let explicit = merge_clipboard_into_run_input(
+            json!({ "question": "q" }),
+            false,
+            "extra note",
+            Some("note"),
+            &fields,
+        )
+        .unwrap();
+        assert_eq!(explicit, json!({ "question": "q", "note": "extra note" }));
+
+        // JSON object on clipboard merges missing keys while preserving explicit --input
+        let merged = merge_clipboard_into_run_input(
+            json!({ "question": "override" }),
+            false,
+            r#"{"question": "ignored", "note": "from json"}"#,
+            None,
+            &fields,
+        )
+        .unwrap();
+        assert_eq!(merged, json!({ "question": "override", "note": "from json" }));
     }
 }

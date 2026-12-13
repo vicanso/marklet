@@ -57,6 +57,12 @@ enum Commands {
         /// Resume debug execution starting at this step ID (requires `--from-run`)
         #[arg(long)]
         from_step: Option<String>,
+        /// Read system clipboard text and merge/map it into workflow input
+        #[arg(long)]
+        clipboard: bool,
+        /// Target input field name for `--clipboard` plain text (auto-inferred when omitted)
+        #[arg(long)]
+        clipboard_field: Option<String>,
         #[arg(long)]
         no_interactive: bool,
         #[arg(long)]
@@ -214,6 +220,8 @@ async fn main() {
             conversation_key,
             from_run,
             from_step,
+            clipboard,
+            clipboard_field,
             no_interactive,
             json,
         } => {
@@ -225,6 +233,8 @@ async fn main() {
                 conversation_key,
                 from_run,
                 from_step,
+                clipboard,
+                clipboard_field,
                 no_interactive,
                 json,
             )

@@ -254,6 +254,8 @@ pub struct UserPreferencesFile {
     pub kv_cache: GlobalKvCacheConfig,
     #[serde(default)]
     pub notifications: NotificationPrefsConfig,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quick_run_shortcut: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quick_run_presets: Vec<QuickRunPresetConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -295,6 +297,7 @@ impl Default for UserPreferencesFile {
             retention: RetentionPolicyConfig::default(),
             kv_cache: GlobalKvCacheConfig::default(),
             notifications: NotificationPrefsConfig::default(),
+            quick_run_shortcut: String::new(),
             quick_run_presets: Vec::new(),
             custom_templates: Vec::new(),
             detached_panels: Vec::new(),
@@ -378,6 +381,12 @@ impl UserPreferencesFile {
         self.retention.sanitize();
         self.kv_cache.sanitize();
         self.notifications.sanitize();
+        self.quick_run_shortcut = self
+            .quick_run_shortcut
+            .trim()
+            .chars()
+            .take(64)
+            .collect();
 
         for preset in &mut self.quick_run_presets {
             if !preset.input.is_object() {
@@ -770,5 +779,18 @@ mod tests {
         bad.last_overview_visit_at = Some("not-a-timestamp".to_string());
         bad.sanitize();
         assert_eq!(bad.last_overview_visit_at, None);
+    }
+
+    #[test]
+    fn quick_run_shortcut_roundtrips_and_trims() {
+        let dir = tempdir().unwrap();
+        let mut prefs = UserPreferencesFile::default();
+        prefs.quick_run_shortcut = "  mod+shift+m  ".to_string();
+        let (saved, _) = save_preferences(dir.path(), &prefs).unwrap();
+        assert_eq!(saved.quick_run_shortcut, "mod+shift+m");
+
+        let (reloaded, exists) = load_preferences_with_status(dir.path());
+        assert!(exists);
+        assert_eq!(reloaded.quick_run_shortcut, "mod+shift+m");
     }
 }

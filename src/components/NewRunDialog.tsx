@@ -1,12 +1,15 @@
-import { effect, Scroll, signal, Text, View } from "nsh";
+import { Clipboard, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { getQuickRunPresets, upsertQuickRunPreset } from "../lib/preferences";
 import {
   getActiveWorkspaceId,
+  getLastQuickRunWorkflow,
+  getQuickRunLaunchIntent,
   getWorkflowDetail,
   getWorkflows,
   isNewRunModalOpen,
   openWorkflow,
+  setLastQuickRunWorkflow,
   setNewRunModalOpen,
   startWorkflowRun,
 } from "../store/appStore";
@@ -43,25 +46,10 @@ export function NewRunDialog() {
   const presetPinned = signal(true);
   const running = signal(false);
 
-  // When applying a preset, keep pending override so workflowDetail load preserves it
+  // When applying a preset or deep-link/shortcut intent, preserve override until workflowDetail loads
   const pendingPresetInput = signal<Record<string, unknown> | null>(null);
-
-  effect(() => {
-    if (!isNewRunModalOpen()) {
-      savingPresetOpen.set(false);
-      selectedPresetId.set(null);
-      pendingPresetInput.set(null);
-      return;
-    }
-    const list = getWorkflows();
-    const current = chosenWorkflow() ?? list[0]?.name ?? null;
-    if (current && current !== chosenWorkflow()) {
-      chosenWorkflow.set(current);
-      void openWorkflow(current);
-    } else if (current && getWorkflowDetail()?.name !== current) {
-      void openWorkflow(current);
-    }
-  });
+  const pendingClipboardFill = signal(false);
+  let lastAppliedIntentSeq = -1;
 
   const inputs = (): InferredInputField[] => {
     const det = getWorkflowDetail();
@@ -69,16 +57,232 @@ export function NewRunDialog() {
     return getWorkflows().find((w) => w.name === chosenWorkflow())?.inputs ?? [];
   };
 
+  const applyValueMapToForm = (fields: InferredInputField[], patch: Record<string, unknown>) => {
+    const merged: Record<string, string> = { ...fieldValues() };
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined || v === null) continue;
+      merged[k] = typeof v === "string" ? v : JSON.stringify(v);
+    }
+    fieldValues.set(merged);
+    rawJson.set(JSON.stringify(buildPayloadFromSchemaValues(fields, merged), null, 2));
+  };
+
+  const pickTargetStringField = (
+    fields: InferredInputField[],
+    opts?: { preferImage?: boolean },
+  ): InferredInputField | undefined => {
+    const stringFields = fields.filter(
+      (f) => f.field_type === "string" && !f.secret && f.enum_values.length === 0,
+    );
+    if (opts?.preferImage) {
+      const imgField = stringFields.find((f) => f.format === "image");
+      if (imgField) return imgField;
+      return undefined;
+    }
+    const textFields = stringFields.filter((f) => f.format !== "image");
+    const curVals = untracked(fieldValues);
+    const emptyTextFields = textFields.filter((f) => !(curVals[f.name] ?? "").trim());
+    return (
+      emptyTextFields.find((f) => f.required) ??
+      emptyTextFields[0] ??
+      textFields.find((f) => f.required) ??
+      textFields[0] ??
+      stringFields.find((f) => f.required) ??
+      stringFields[0]
+    );
+  };
+
+  const fillFromClipboard = async (opts?: {
+    silentIfEmpty?: boolean;
+    currentFields?: InferredInputField[];
+  }) => {
+    const silent = Boolean(opts?.silentIfEmpty);
+    const fields = opts?.currentFields ?? inputs();
+    try {
+      let hasText = false;
+      try {
+        hasText = await Clipboard.hasText();
+      } catch {
+        hasText = false;
+      }
+      if (hasText) {
+        const text = await Clipboard.readText().catch(() => "");
+        const trimmed = text.trim();
+        if (trimmed) {
+          if (trimmed.startsWith("{")) {
+            try {
+              const parsed = JSON.parse(trimmed);
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                const obj = parsed as Record<string, unknown>;
+                const knownKeys = new Set(fields.map((f) => f.name));
+                const overlaps = Object.keys(obj).some((k) => knownKeys.has(k));
+                if (mode() === "json" || fields.length === 0) {
+                  rawJson.set(JSON.stringify(obj, null, 2));
+                  if (overlaps) {
+                    fieldValues.set(initSchemaFormValues(fields, obj));
+                  }
+                  return;
+                }
+                if (overlaps) {
+                  applyValueMapToForm(fields, obj);
+                  return;
+                }
+              }
+            } catch {
+              // Not JSON; fall through to plain text mapping
+            }
+          }
+
+          const target = pickTargetStringField(fields);
+          if (target) {
+            mode.set("form");
+            applyValueMapToForm(fields, { [target.name]: text });
+            return;
+          }
+          if (!silent) {
+            pushToast({
+              title: L("No matching text input field in this workflow", "当前工作流没有匹配的文本输入字段"),
+              tone: "info",
+              timeoutMs: 2500,
+            });
+          }
+          return;
+        }
+      }
+
+      let hasImg = false;
+      try {
+        hasImg = await Clipboard.hasImage();
+      } catch {
+        hasImg = false;
+      }
+      if (hasImg) {
+        const img = await Clipboard.readImage().catch(() => null);
+        if (img?.url) {
+          const imgField = pickTargetStringField(fields, { preferImage: true });
+          if (imgField) {
+            mode.set("form");
+            applyValueMapToForm(fields, { [imgField.name]: img.url });
+            return;
+          }
+          if (!silent) {
+            pushToast({
+              title: L(
+                "Clipboard holds an image, but this workflow has no image field",
+                "剪贴板中是图片，但当前工作流没有图片输入字段",
+              ),
+              tone: "info",
+            });
+          }
+          return;
+        }
+      }
+
+      const files = await Clipboard.readFiles().catch(() => [] as string[]);
+      if (files.length > 0) {
+        const rawUrl = files[0];
+        let localPath = rawUrl;
+        if (rawUrl.startsWith("file://")) {
+          try {
+            localPath = decodeURIComponent(rawUrl.slice("file://".length));
+          } catch {
+            localPath = rawUrl.slice("file://".length);
+          }
+        }
+        const isImgPath = /\.(png|jpe?g|webp|gif)$/i.test(localPath);
+        const target =
+          (isImgPath ? pickTargetStringField(fields, { preferImage: true }) : undefined) ??
+          pickTargetStringField(fields);
+        if (target) {
+          mode.set("form");
+          applyValueMapToForm(fields, { [target.name]: localPath });
+          return;
+        }
+      }
+
+      if (!silent) {
+        pushToast({
+          title: L("Clipboard is empty", "剪贴板为空"),
+          tone: "info",
+          timeoutMs: 2000,
+        });
+      }
+    } catch {
+      if (!silent) {
+        pushToast({
+          title: L("Could not read system clipboard", "无法读取系统剪贴板"),
+          tone: "warning",
+          timeoutMs: 2500,
+        });
+      }
+    }
+  };
+
+  effect(() => {
+    if (!isNewRunModalOpen()) {
+      savingPresetOpen.set(false);
+      selectedPresetId.set(null);
+      pendingPresetInput.set(null);
+      pendingClipboardFill.set(false);
+      lastAppliedIntentSeq = -1;
+      return;
+    }
+    const list = getWorkflows();
+    const intent = getQuickRunLaunchIntent();
+    if (intent && (intent.seq ?? 0) !== lastAppliedIntentSeq) {
+      lastAppliedIntentSeq = intent.seq ?? 0;
+      if (intent.input) {
+        pendingPresetInput.set(intent.input);
+      }
+      if (intent.autoFillClipboard) {
+        pendingClipboardFill.set(true);
+      }
+      const requested = intent.workflow?.trim() || null;
+      const remembered = getLastQuickRunWorkflow();
+      const validRemembered =
+        remembered && list.some((w) => w.name === remembered) ? remembered : null;
+      const target =
+        (requested && list.some((w) => w.name === requested) ? requested : requested) ??
+        untracked(chosenWorkflow) ??
+        validRemembered ??
+        list[0]?.name ??
+        null;
+      if (target && target !== untracked(chosenWorkflow)) {
+        chosenWorkflow.set(target);
+        void openWorkflow(target);
+      } else if (target && untracked(getWorkflowDetail)?.name !== target) {
+        void openWorkflow(target);
+      }
+      return;
+    }
+
+    const remembered = getLastQuickRunWorkflow();
+    const validRemembered =
+      remembered && list.some((w) => w.name === remembered) ? remembered : null;
+    const current = untracked(chosenWorkflow) ?? validRemembered ?? list[0]?.name ?? null;
+    if (current && current !== untracked(chosenWorkflow)) {
+      chosenWorkflow.set(current);
+      void openWorkflow(current);
+    } else if (current && getWorkflowDetail()?.name !== current) {
+      void openWorkflow(current);
+    }
+  });
+
   effect(() => {
     if (!isNewRunModalOpen()) return;
+    const _intentSeq = getQuickRunLaunchIntent()?.seq ?? 0;
     const det = getWorkflowDetail();
     if (!det || det.name !== chosenWorkflow()) return;
-    const override = pendingPresetInput();
+    const override = untracked(pendingPresetInput);
     const defaults = initSchemaFormValues(det.inputs, override ?? undefined);
     fieldValues.set(defaults);
     rawJson.set(JSON.stringify(override ?? buildPayloadFromSchemaValues(det.inputs, defaults), null, 2));
     if (override) {
       pendingPresetInput.set(null);
+    }
+    if (untracked(pendingClipboardFill)) {
+      pendingClipboardFill.set(false);
+      void fillFromClipboard({ silentIfEmpty: true, currentFields: det.inputs });
     }
   });
 
@@ -186,6 +390,7 @@ export function NewRunDialog() {
         origin: "manual",
         switchToSessions: true,
       });
+      setLastQuickRunWorkflow(wfName);
       setNewRunModalOpen(false);
     } catch (err) {
       pushToast({
@@ -250,33 +455,44 @@ export function NewRunDialog() {
           />
         </Field>
 
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>
             {L("Input payload", "输入参数")}
           </Text>
-          <Segmented
-            size="small"
-            value={mode()}
-            options={[
-              { value: "form", label: L("Form", "表单") },
-              { value: "json", label: L("Raw JSON", "原始 JSON") },
-            ]}
-            onChange={(id) => {
-              if (id === "json") {
-                rawJson.set(JSON.stringify(buildPayloadFromSchemaValues(inputs(), fieldValues()), null, 2));
-              } else {
-                try {
-                  const parsed = JSON.parse(rawJson()) as Record<string, unknown>;
-                  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                    fieldValues.set(initSchemaFormValues(inputs(), parsed));
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon="copy"
+              label={L("Paste from clipboard", "从剪贴板填入")}
+              testID="new-run-paste-clipboard"
+              disabled={!chosenWorkflow()}
+              onPress={() => void fillFromClipboard()}
+            />
+            <Segmented
+              size="small"
+              value={mode()}
+              options={[
+                { value: "form", label: L("Form", "表单") },
+                { value: "json", label: L("Raw JSON", "原始 JSON") },
+              ]}
+              onChange={(id) => {
+                if (id === "json") {
+                  rawJson.set(JSON.stringify(buildPayloadFromSchemaValues(inputs(), fieldValues()), null, 2));
+                } else {
+                  try {
+                    const parsed = JSON.parse(rawJson()) as Record<string, unknown>;
+                    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                      fieldValues.set(initSchemaFormValues(inputs(), parsed));
+                    }
+                  } catch {
+                    // preserve current form values if JSON is incomplete
                   }
-                } catch {
-                  // preserve current form values if JSON is incomplete
                 }
-              }
-              mode.set(id);
-            }}
-          />
+                mode.set(id);
+              }}
+            />
+          </View>
         </View>
 
         <If
@@ -295,6 +511,7 @@ export function NewRunDialog() {
               fields={inputs()}
               values={fieldValues()}
               onChange={(next) => fieldValues.set(next)}
+              onSubmit={() => void handleRun()}
               testIdPrefix="new-run-field"
               defaultsToggleTestID="new-run-defaults-toggle"
               resetKey={isNewRunModalOpen() ? chosenWorkflow() : null}

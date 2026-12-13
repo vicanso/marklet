@@ -69,6 +69,8 @@ import {
 } from "./src/components/workflow-builder/helpers";
 import { mergeAllFieldDiagnostics } from "./src/components/workflow-builder/inspector/inlineDiagnostics";
 import { getLangPref, setLangPref } from "./src/lib/i18n";
+import { parseQuickTriggerUrl } from "./src/lib/quickTriggerUrl";
+import { isValidShortcutChord } from "./src/pages/settings/GeneralAndCustomizeTabs";
 import {
   formatScheduleBadgeLabel,
   formatScheduleExpression,
@@ -9918,6 +9920,80 @@ test(
     }
   },
   45_000,
+);
+
+test("Quick Trigger: parses marklet:// deep links and validates shortcut chords", () => {
+  const parsedJson = parseQuickTriggerUrl(
+    "marklet://run/after_sale_qa?workspace=starter&input=%7B%22order_id%22%3A%22ORD-7%22%7D&clipboard=1",
+  );
+  expect(parsedJson).toEqual({
+    workflow: "after_sale_qa",
+    workspace: "starter",
+    input: { order_id: "ORD-7" },
+    clipboard: true,
+  });
+
+  const parsedQuery = parseQuickTriggerUrl(
+    "marklet://run/after_sale_qa?question=hello%20world&autorun=1",
+  );
+  expect(parsedQuery).toEqual({
+    workflow: "after_sale_qa",
+    workspace: null,
+    input: { question: "hello world" },
+    clipboard: false,
+  });
+
+  expect(parseQuickTriggerUrl("https://evil.example.com/run/after_sale_qa")).toBeNull();
+  expect(parseQuickTriggerUrl("marklet://unknown/foo")).toBeNull();
+
+  expect(isValidShortcutChord("")).toBe(true);
+  expect(isValidShortcutChord("mod+shift+m")).toBe(true);
+  expect(isValidShortcutChord("alt+space")).toBe(true);
+  expect(isValidShortcutChord("m")).toBe(false);
+});
+
+test(
+  "Quick Trigger: deep link pre-fills NewRunDialog without auto-run, clipboard button fills input, and Settings persists shortcut",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+      clipboard: JSON.stringify({ question: "Clipboard pasted question" }),
+    });
+    try {
+      await app.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app.press("id:nav-settings");
+      await app.waitFor("id:quick-run-shortcut-mod-shift-m", { timeout: 10_000 });
+      await app.press("id:quick-run-shortcut-mod-shift-m");
+      await app.waitFor("id:quick-run-shortcut-input", { timeout: 5_000 });
+      expect(app.value("id:quick-run-shortcut-input")).toBe("mod+shift+m");
+
+      // Open via marklet:// deep link (even with &autorun=1, it must NOT start without confirmation)
+      await app.openWithUrl("marklet://run/after_sale_qa?order_id=ORD-DEEP-1&autorun=1");
+      await app.waitFor("id:new-run-dialog", { timeout: 10_000 });
+      await app.waitFor("id:new-run-field-order_id", { timeout: 10_000 });
+      await app.waitUntil(() => app.value("id:new-run-field-order_id") === "ORD-DEEP-1", {
+        timeout: 5_000,
+      });
+
+      // Manual Paste from clipboard fills question while preserving pre-filled order_id
+      await app.waitFor("id:new-run-paste-clipboard", { timeout: 5_000 });
+      await app.press("id:new-run-paste-clipboard");
+      await app.waitUntil(
+        () => app.value("id:new-run-field-question") === "Clipboard pasted question",
+        { timeout: 5_000 },
+      );
+      expect(app.value("id:new-run-field-order_id")).toBe("ORD-DEEP-1");
+
+      // Confirm and run manually
+      await app.press("id:modal-start-run-btn");
+      await app.waitUntil(() => !app.shows("id:new-run-dialog"), { timeout: 10_000 });
+    } finally {
+      app.dispose();
+    }
+  },
+  60_000,
 );
 
 
