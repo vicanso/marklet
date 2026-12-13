@@ -931,6 +931,8 @@ mod tests {
             method: None,
             headers: BTreeMap::new(),
             body: None,
+            pagination: None,
+            poll: None,
             connection: None,
             connections: Vec::new(),
             query: None,

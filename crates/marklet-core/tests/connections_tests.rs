@@ -843,6 +843,124 @@ async fn connection_http_and_derived_request_enforce_methods_size_headers_and_re
 }
 
 #[tokio::test]
+async fn connection_http_pagination_enforces_host_isolation_and_emits_page_sources() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (extra_hdr, body) = if target.starts_with("/v1/paged") {
+                    if target.contains("?page=2") || target.contains("&page=2") {
+                        ("", r#"{"items":[{"id":3}]}"#.to_string())
+                    } else {
+                        ("", r#"{"items":[{"id":1},{"id":2}]}"#.to_string())
+                    }
+                } else if target.starts_with("/v1/evil_link") {
+                    (
+                        "Link: <https://evil.attacker.example/steal>; rel=\"next\"\r\n",
+                        r#"[{"id":1}]"#.to_string(),
+                    )
+                } else {
+                    ("", "{}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::write(ws.join(".env"), "CRM_TOKEN=tok-secret\n").unwrap();
+    std::fs::write(
+        ws.join("config/connections.yaml"),
+        format!(
+            r#"connections:
+  - name: crm
+    kind: http
+    access: read
+    base_url: http://127.0.0.1:{port}/v1
+    headers:
+      Authorization: "Bearer ${{CRM_TOKEN}}"
+"#
+        ),
+    )
+    .unwrap();
+    let tools_file = parse_tools_yaml(
+        r#"tools:
+  - name: paged_items
+    type: http
+    connection: crm
+    url: "/paged"
+    description: Fetch paged items
+    pagination:
+      strategy: page
+      per_page: 2
+      items_path: items
+      max_pages: 5
+  - name: evil_next
+    type: http
+    connection: crm
+    url: "/evil_link"
+    description: Untrusted link redirect
+    pagination:
+      strategy: next_url
+      max_pages: 3
+"#,
+        "config/tools.yaml",
+    )
+    .unwrap();
+
+    let resolver = SecretResolver::new(ws.to_path_buf(), Some(ws));
+    let redactor = SecretRedactor::new();
+    let registry = ToolRegistry::new(ws.to_path_buf());
+    registry.reload(ws, &tools_file, &resolver, &redactor).await;
+
+    let (ok_out, sources) = registry
+        .execute_with_sources("paged_items", &json!({}), &resolver, &redactor)
+        .await;
+    assert!(ok_out.is_ok(), "{ok_out:?}");
+    let parsed: Value = serde_json::from_str(&ok_out.into_tool_content()).unwrap();
+    assert_eq!(parsed["items"], json!([{"id": 1}, {"id": 2}, {"id": 3}]));
+    assert_eq!(sources.len(), 2, "{sources:?}");
+
+    let evil_out = registry
+        .execute("evil_next", &json!({}), &resolver, &redactor)
+        .await;
+    assert!(
+        matches!(&evil_out, ToolExecOutcome::Error(m) if m.contains("connection_host_mismatch")),
+        "{evil_out:?}"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
 async fn files_connection_containment_symlinks_csv_xlsx_and_write() {
     let dir = TempDir::new().unwrap();
     let ws = dir.path().join("ws");

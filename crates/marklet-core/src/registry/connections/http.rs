@@ -8,7 +8,9 @@ use crate::config::connections::{ConnectionConfig, ConnectionKind};
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::ToolConfig;
 use crate::registry::bash::{truncate_chars, validate_tool_args, ToolExecOutcome};
-use crate::registry::http::{render_http_string_template, render_json_template};
+use crate::registry::http::{
+    execute_http_paginated_or_polled, render_http_string_template, render_json_template,
+};
 
 use super::{emit_source, redact_json_strings, resolve_connection_secret_str, SourceRecord};
 
@@ -196,41 +198,56 @@ pub async fn execute_connection_http_tool(
     };
 
     let timeout = Duration::from_millis(config.timeout_ms.min(conn.effective_timeout_ms()).max(100));
-    let mut req = client.request(method.clone(), target_url.clone()).timeout(timeout);
-    for (k, v) in &headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    if let Some(b) = &body {
-        req = req.json(b);
-    }
+    let headers_ref = &headers;
+    let body_ref = &body;
+    let method_ref = &method;
+    let max_resp_bytes = conn.effective_max_response_bytes();
+    let max_output_chars = config.max_output_chars;
+    let base_url_ref = &base_url;
 
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => return ToolExecOutcome::Error(format!("HTTP request failed: {e}")),
-    };
-    let (status, _, bytes) = match read_response_bounded(resp, conn.effective_max_response_bytes()).await {
-        Ok(v) => v,
-        Err(e) => return ToolExecOutcome::Error(e),
-    };
-    let text = String::from_utf8_lossy(&bytes).trim().to_string();
-    let redacted = redactor.redact_str(&text);
-    if !(200..300).contains(&status) {
-        return ToolExecOutcome::Error(truncate_chars(
-            &format!("ERROR (HTTP {status}): {redacted}"),
-            config.max_output_chars,
-        ));
-    }
+    let res = execute_http_paginated_or_polled(config, target_url, |page_url| async move {
+        let verified_url = join_connection_url(base_url_ref, page_url.as_str())?;
+        let mut req = client
+            .request(method_ref.clone(), verified_url.clone())
+            .timeout(timeout);
+        for (k, v) in headers_ref {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(b) = body_ref {
+            req = req.json(b);
+        }
 
-    let redacted_url = redactor.redact_str(target_url.as_str());
-    emit_source(SourceRecord {
-        kind: "http".to_string(),
-        connection: Some(conn.name.clone()),
-        method: Some(method.as_str().to_string()),
-        url: Some(redacted_url),
-        status: Some(status),
-        ..Default::default()
-    });
-    ToolExecOutcome::Success(truncate_chars(&redacted, config.max_output_chars))
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("HTTP request failed: {e}"))?;
+        let (status, resp_headers, bytes) = read_response_bounded(resp, max_resp_bytes).await?;
+        let text = String::from_utf8_lossy(&bytes).trim().to_string();
+        let redacted = redactor.redact_str(&text);
+        if !(200..300).contains(&status) {
+            return Err(truncate_chars(
+                &format!("ERROR (HTTP {status}): {redacted}"),
+                max_output_chars,
+            ));
+        }
+
+        let redacted_url = redactor.redact_str(verified_url.as_str());
+        emit_source(SourceRecord {
+            kind: "http".to_string(),
+            connection: Some(conn.name.clone()),
+            method: Some(method_ref.as_str().to_string()),
+            url: Some(redacted_url),
+            status: Some(status),
+            ..Default::default()
+        });
+        Ok((resp_headers, redacted))
+    })
+    .await;
+
+    match res {
+        Ok(out) => ToolExecOutcome::Success(truncate_chars(&out, config.max_output_chars)),
+        Err(err) => ToolExecOutcome::Error(err),
+    }
 }
 
 pub(crate) struct HttpRawResponse {

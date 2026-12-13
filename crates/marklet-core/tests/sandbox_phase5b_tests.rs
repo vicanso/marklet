@@ -1334,6 +1334,8 @@ async fn host_ts_tool_bridges_ctx_kv_and_ctx_conn_and_validates_requires_bins() 
         method: None,
         headers: BTreeMap::new(),
         body: None,
+        pagination: None,
+        poll: None,
         connection: None,
         connections: Vec::new(),
         query: None,

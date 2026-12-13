@@ -38,6 +38,71 @@ impl TsRuntime {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpPaginationStrategy {
+    Page,
+    Offset,
+    Cursor,
+    NextUrl,
+}
+
+fn default_max_pages() -> usize {
+    10
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpPaginationConfig {
+    pub strategy: HttpPaginationStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_path: Option<String>,
+    #[serde(default = "default_max_pages")]
+    pub max_pages: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_page: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_page_param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_page: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_url_path: Option<String>,
+}
+
+fn default_poll_interval_ms() -> u64 {
+    1_000
+}
+
+fn default_poll_max_attempts() -> usize {
+    10
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HttpPollConfig {
+    pub until_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equals: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_values: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fail_in_values: Vec<Value>,
+    #[serde(default = "default_poll_interval_ms")]
+    pub interval_ms: u64,
+    #[serde(default = "default_poll_max_attempts")]
+    pub max_attempts: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolConfig {
     pub name: String,
@@ -72,6 +137,10 @@ pub struct ToolConfig {
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pagination: Option<HttpPaginationConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll: Option<HttpPollConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1054,6 +1123,77 @@ pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError>
                         tool.name
                     ))
                 })?;
+            }
+        }
+        if (tool.pagination.is_some() || tool.poll.is_some()) && tool.tool_type != ToolType::Http {
+            return Err(ToolsConfigError::Validation(format!(
+                "tool `{}` can only configure `pagination` or `poll` when `type: http`",
+                tool.name
+            )));
+        }
+        if tool.pagination.is_some() && tool.poll.is_some() {
+            return Err(ToolsConfigError::Validation(format!(
+                "http tool `{}` cannot combine `pagination` and `poll`",
+                tool.name
+            )));
+        }
+        if let Some(pag) = &tool.pagination {
+            if pag.max_pages == 0 || pag.max_pages > 100 {
+                return Err(ToolsConfigError::Validation(format!(
+                    "http tool `{}` `pagination.max_pages` must be between 1 and 100 (got {})",
+                    tool.name, pag.max_pages
+                )));
+            }
+            if pag.per_page == Some(0) {
+                return Err(ToolsConfigError::Validation(format!(
+                    "http tool `{}` `pagination.per_page` must be at least 1",
+                    tool.name
+                )));
+            }
+            if pag.limit == Some(0) {
+                return Err(ToolsConfigError::Validation(format!(
+                    "http tool `{}` `pagination.limit` must be at least 1",
+                    tool.name
+                )));
+            }
+            if pag.strategy == HttpPaginationStrategy::Cursor
+                && pag
+                    .next_cursor_path
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                return Err(ToolsConfigError::Validation(format!(
+                    "http tool `{}` with `pagination.strategy: cursor` requires `next_cursor_path`",
+                    tool.name
+                )));
+            }
+        }
+        if let Some(poll) = &tool.poll {
+            if poll.until_path.trim().is_empty() {
+                return Err(ToolsConfigError::Validation(format!(
+                    "http tool `{}` `poll.until_path` cannot be empty",
+                    tool.name
+                )));
+            }
+            if poll.equals.is_none() && poll.in_values.is_empty() {
+                return Err(ToolsConfigError::Validation(format!(
+                    "http tool `{}` `poll` must specify `equals` or `in_values`",
+                    tool.name
+                )));
+            }
+            if poll.interval_ms < 50 || poll.interval_ms > 60_000 {
+                return Err(ToolsConfigError::Validation(format!(
+                    "http tool `{}` `poll.interval_ms` must be between 50 and 60000 (got {})",
+                    tool.name, poll.interval_ms
+                )));
+            }
+            if poll.max_attempts == 0 || poll.max_attempts > 120 {
+                return Err(ToolsConfigError::Validation(format!(
+                    "http tool `{}` `poll.max_attempts` must be between 1 and 120 (got {})",
+                    tool.name, poll.max_attempts
+                )));
             }
         }
         if !tool.requires_bins.is_empty() {
