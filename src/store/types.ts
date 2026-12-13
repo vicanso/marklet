@@ -693,6 +693,7 @@ export interface ConnectionConfig {
   kind: ConnectionKind;
   access: ConnectionAccess;
   require_approval_writes?: boolean | null;
+  allow_unapproved_delete?: boolean | null;
   description?: string | null;
   base_url?: string | null;
   headers?: Record<string, string>;

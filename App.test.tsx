@@ -3340,6 +3340,43 @@ test("Phase 7B: serializer citations round-trip, embedding model filtering, know
     }),
   ).toBe(2);
 
+  const filesWithUnapprovedDel = validateConnectionDraft({
+    kind: "files",
+    name: "notes_box",
+    description: "",
+    access: "read_write",
+    requireApprovalWrites: false,
+    allowUnapprovedDelete: true,
+    baseUrl: "",
+    sqlDriver: "sqlite",
+    sqlUrl: "",
+    filesRoot: "./notes",
+    timeoutMs: 15000,
+    statementTimeoutMs: null,
+    maxRows: null,
+    maxResponseBytes: null,
+    maxFileBytes: null,
+    headersText: "",
+    allowedMethodsText: "",
+    includeText: "",
+  });
+  expect(filesWithUnapprovedDel.error).toBeUndefined();
+  expect(filesWithUnapprovedDel.payload?.allow_unapproved_delete).toBe(true);
+  expect(
+    countConnectionAdvancedConfig({
+      kind: "files",
+      timeoutMs: 15000,
+      statementTimeoutMs: null,
+      maxRows: null,
+      maxResponseBytes: null,
+      maxFileBytes: null,
+      headersText: "",
+      allowedMethodsText: "",
+      includeText: "",
+      allowUnapprovedDelete: true,
+    }),
+  ).toBe(1);
+
   // 4. Citation resolution across Knowledge + SQL sources & unresolved [S99]
   expect(extractCitationIds("见 [S1] 与 [S99] 和 [S1]。")).toEqual(["S1", "S99"]);
   const mockSteps: StepExecutionRecord[] = [

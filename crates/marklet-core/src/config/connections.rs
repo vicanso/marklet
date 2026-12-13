@@ -185,6 +185,8 @@ pub struct ConnectionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_approval_writes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_unapproved_delete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
@@ -231,6 +233,13 @@ impl ConnectionConfig {
         match self.access {
             ConnectionAccess::Read => false,
             ConnectionAccess::ReadWrite => self.require_approval_writes.unwrap_or(true),
+        }
+    }
+
+    pub fn effective_require_approval_delete(&self) -> bool {
+        match self.access {
+            ConnectionAccess::Read => false,
+            ConnectionAccess::ReadWrite => !self.allow_unapproved_delete.unwrap_or(false),
         }
     }
 

@@ -20,7 +20,10 @@ use crate::store::turso::tool_kv::{serialize_kv_value, validate_kv_key, KvScope,
 use crate::store::turso::TursoStore;
 use crate::testing::TestSandbox;
 
-use super::connections::files::{files_list_raw, files_read_raw, files_write_raw};
+use super::connections::files::{
+    files_append_raw, files_delete_raw, files_list_raw, files_move_raw, files_read_raw,
+    files_write_raw,
+};
 use super::connections::http::execute_http_raw;
 use super::connections::sql::execute_sql_raw;
 use super::connections::{
@@ -32,6 +35,7 @@ use super::ts_conn_knowledge::handle_knowledge_conn_call;
 #[derive(Clone)]
 pub struct SandboxBridgeDeps {
     pub tool_name: String,
+    pub tool_require_approval: bool,
     pub declared_connections: HashSet<String>,
     pub force_read_only: bool,
     pub connections: BTreeMap<String, ConnectionConfig>,
@@ -58,6 +62,25 @@ fn ok_json(val: Value) -> String {
 
 fn err_json(msg: &str) -> String {
     json!({ "ok": false, "error": msg }).to_string()
+}
+
+fn check_files_write_gate(
+    deps: &SandboxBridgeDeps,
+    conn_name: &str,
+    op_name: &str,
+    req: &Value,
+) -> Option<String> {
+    if deps.force_read_only {
+        return Some(err_json(
+            "panel_read_only_connection: Workspace Panel files connections are read-only",
+        ));
+    }
+    if let Some(eb) = &deps.eval_sandbox {
+        let redacted_args = deps.redactor.redact_json(req);
+        eb.record_intercepted_call(format!("{conn_name}.{op_name}"), redacted_args);
+        return Some(ok_json(json!({ "marklet_eval_blocked": true })));
+    }
+    None
 }
 
 pub(crate) fn handle_conn_resolve(deps: &SandboxBridgeDeps, name: &str) -> String {
@@ -283,12 +306,17 @@ pub(crate) fn handle_conn_call(
                 .get("maxRows")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
+            let max_chars = req
+                .get("maxChars")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
             let (mut payload, rel_str, sheet) = match files_read_raw(
                 &deps.workspace_dir,
                 conn,
                 raw_path,
                 sheet_arg,
                 max_rows,
+                max_chars,
                 &deps.resolver,
                 &deps.redactor,
             ) {
@@ -320,6 +348,12 @@ pub(crate) fn handle_conn_call(
                 if let Some(rc) = obj.remove("row_count") {
                     obj.insert("rowCount".to_string(), rc);
                 }
+                if let Some(pc) = obj.remove("page_count") {
+                    obj.insert("pageCount".to_string(), pc);
+                }
+                if let Some(et) = obj.remove("empty_text") {
+                    obj.insert("emptyText".to_string(), et);
+                }
                 if obj.get("sheet").is_some_and(Value::is_null) {
                     obj.remove("sheet");
                 }
@@ -328,15 +362,8 @@ pub(crate) fn handle_conn_call(
             ok_json(payload)
         }
         (ConnectionKind::Files, "write") => {
-            if deps.force_read_only {
-                return err_json(
-                    "panel_read_only_connection: Workspace Panel files connections are read-only",
-                );
-            }
-            if let Some(eb) = &deps.eval_sandbox {
-                let redacted_args = deps.redactor.redact_json(&req);
-                eb.record_intercepted_call(format!("{name}.write"), redacted_args);
-                return ok_json(json!({ "marklet_eval_blocked": true }));
+            if let Some(early) = check_files_write_gate(deps, name, "write", &req) {
+                return early;
             }
             let raw_path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let Some(content_val) = req.get("content") else {
@@ -364,6 +391,112 @@ pub(crate) fn handle_conn_call(
                 },
             );
             ok_json(json!({ "bytesWritten": bytes_written }))
+        }
+        (ConnectionKind::Files, "append") => {
+            if let Some(early) = check_files_write_gate(deps, name, "append", &req) {
+                return early;
+            }
+            let raw_path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(content_val) = req.get("content") else {
+                return err_json("validation_error: content is required");
+            };
+            let ensure_newline = req
+                .get("ensureNewline")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let (rel_str, bytes_written, created) = match files_append_raw(
+                &deps.workspace_dir,
+                conn,
+                raw_path,
+                content_val,
+                ensure_newline,
+                &deps.resolver,
+                &deps.redactor,
+            ) {
+                Ok(v) => v,
+                Err(e) => return err_json(&deps.redactor.redact_str(&e)),
+            };
+            emit_connection_call_with_handle(
+                deps.connection_calls.as_ref(),
+                ConnectionCallRecord {
+                    connection: conn.name.clone(),
+                    operation: "files.append".to_string(),
+                    detail: Some(rel_str.clone()),
+                    source_id: None,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+            ok_json(json!({ "path": rel_str, "bytesWritten": bytes_written, "created": created }))
+        }
+        (ConnectionKind::Files, "move") => {
+            if let Some(early) = check_files_write_gate(deps, name, "move", &req) {
+                return early;
+            }
+            let raw_from = req.get("from").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_to = req.get("to").and_then(|v| v.as_str()).unwrap_or("");
+            let overwrite = req
+                .get("overwrite")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let (from_rel, to_rel, overwritten) = match files_move_raw(
+                &deps.workspace_dir,
+                conn,
+                raw_from,
+                raw_to,
+                overwrite,
+                &deps.resolver,
+                &deps.redactor,
+            ) {
+                Ok(v) => v,
+                Err(e) => return err_json(&deps.redactor.redact_str(&e)),
+            };
+            emit_connection_call_with_handle(
+                deps.connection_calls.as_ref(),
+                ConnectionCallRecord {
+                    connection: conn.name.clone(),
+                    operation: "files.move".to_string(),
+                    detail: Some(format!("{from_rel} -> {to_rel}")),
+                    source_id: None,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+            ok_json(json!({ "from": from_rel, "to": to_rel, "overwritten": overwritten }))
+        }
+        (ConnectionKind::Files, "delete") => {
+            if let Some(early) = check_files_write_gate(deps, name, "delete", &req) {
+                return early;
+            }
+            if conn.access == ConnectionAccess::ReadWrite
+                && conn.effective_require_approval_delete()
+                && !deps.tool_require_approval
+            {
+                return err_json(&format!(
+                    "delete_requires_approval: connection '{}' requires approval for delete (set require_approval: true on the TypeScript tool or allow_unapproved_delete: true on the connection)",
+                    conn.name
+                ));
+            }
+            let raw_path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let rel_str = match files_delete_raw(
+                &deps.workspace_dir,
+                conn,
+                raw_path,
+                &deps.resolver,
+                &deps.redactor,
+            ) {
+                Ok(v) => v,
+                Err(e) => return err_json(&deps.redactor.redact_str(&e)),
+            };
+            emit_connection_call_with_handle(
+                deps.connection_calls.as_ref(),
+                ConnectionCallRecord {
+                    connection: conn.name.clone(),
+                    operation: "files.delete".to_string(),
+                    detail: Some(rel_str.clone()),
+                    source_id: None,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+            ok_json(json!({ "path": rel_str, "deleted": true }))
         }
         (ConnectionKind::Knowledge, method) => {
             if let Some(out) = handle_knowledge_conn_call(deps, conn, method, &req, t0) {

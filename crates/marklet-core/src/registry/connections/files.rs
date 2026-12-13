@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -8,7 +9,9 @@ use crate::config::connections::{ConnectionAccess, ConnectionConfig, DEFAULT_SQL
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::registry::bash::{validate_tool_args, ToolExecOutcome};
 
-use super::files_formats::{read_delimited_table, read_json_file, read_spreadsheet, read_text_file};
+use super::files_formats::{
+    read_delimited_table, read_json_file, read_pdf_file, read_spreadsheet, read_text_file,
+};
 use super::{emit_source, resolve_connection_secret_str, SourceRecord};
 
 const DEFAULT_TEXT_READ_MAX_CHARS: usize = 50_000;
@@ -160,6 +163,15 @@ pub fn execute_files_tool(
         }
         super::ConnectionToolOp::FilesWrite => {
             exec_write(&canon_root, &include_set, conn, args)
+        }
+        super::ConnectionToolOp::FilesAppend => {
+            exec_append(&canon_root, &include_set, conn, args)
+        }
+        super::ConnectionToolOp::FilesMove => {
+            exec_move(&canon_root, &include_set, conn, args)
+        }
+        super::ConnectionToolOp::FilesDelete => {
+            exec_delete(&canon_root, &include_set, conn, args)
         }
         super::ConnectionToolOp::HttpRequest
         | super::ConnectionToolOp::SqlDescribe
@@ -343,6 +355,7 @@ fn read_with_root(
             read_spreadsheet(&canon_target, sheet_arg, max_rows, redactor)?
         }
         "json" => read_json_file(&canon_target, redactor)?,
+        "pdf" => read_pdf_file(&canon_target, max_chars, redactor)?,
         _ => read_text_file(&canon_target, max_chars, redactor)?,
     };
     let sheet = payload
@@ -358,6 +371,7 @@ pub(crate) fn files_read_raw(
     raw_path: &str,
     sheet_arg: Option<&str>,
     max_rows_opt: Option<usize>,
+    max_chars_opt: Option<usize>,
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> Result<(Value, String, Option<String>), String> {
@@ -370,7 +384,7 @@ pub(crate) fn files_read_raw(
         raw_path,
         sheet_arg,
         max_rows_opt,
-        None,
+        max_chars_opt,
         redactor,
     )
 }
@@ -382,23 +396,7 @@ fn write_with_root(
     raw_path: &str,
     content_val: &Value,
 ) -> Result<(String, usize), String> {
-    if conn.access != ConnectionAccess::ReadWrite {
-        return Err(format!(
-            "connection_read_only: connection '{}' does not permit writes",
-            conn.name
-        ));
-    }
-    let rel = validate_rel_path_components(raw_path)?;
-    if rel.as_os_str().is_empty() {
-        return Err("validation_error: path is required".to_string());
-    }
-    let rel_str = norm_rel_str(&rel);
-    if !include_set.is_match(&rel_str) {
-        return Err(format!(
-            "file_not_included: '{rel_str}' does not match connection include globs"
-        ));
-    }
-    let dest = verify_containment_for_write(canon_root, &rel, raw_path)?;
+    let (rel_str, dest) = ensure_rw_write_target(canon_root, include_set, conn, raw_path, "path")?;
     let content_str = match content_val {
         Value::String(s) => s.clone(),
         other => serde_json::to_string_pretty(other)
@@ -429,6 +427,257 @@ pub(crate) fn files_write_raw(
     let canon_root = resolve_canonical_root(workspace_dir, conn, resolver, redactor)?;
     let include_set = build_include_globset(&conn.effective_include_globs())?;
     write_with_root(&canon_root, &include_set, conn, raw_path, content_val)
+}
+
+fn ensure_rw_write_target(
+    canon_root: &Path,
+    include_set: &GlobSet,
+    conn: &ConnectionConfig,
+    raw_path: &str,
+    field_name: &str,
+) -> Result<(String, PathBuf), String> {
+    if conn.access != ConnectionAccess::ReadWrite {
+        return Err(format!(
+            "connection_read_only: connection '{}' does not permit writes",
+            conn.name
+        ));
+    }
+    let rel = validate_rel_path_components(raw_path)?;
+    if rel.as_os_str().is_empty() {
+        return Err(format!("validation_error: {field_name} is required"));
+    }
+    let rel_str = norm_rel_str(&rel);
+    if !include_set.is_match(&rel_str) {
+        return Err(format!(
+            "file_not_included: '{rel_str}' does not match connection include globs"
+        ));
+    }
+    let dest = verify_containment_for_write(canon_root, &rel, raw_path)?;
+    Ok((rel_str, dest))
+}
+
+fn ensure_rw_existing_file(
+    canon_root: &Path,
+    include_set: &GlobSet,
+    conn: &ConnectionConfig,
+    raw_path: &str,
+    field_name: &str,
+    op_label: &str,
+) -> Result<(String, PathBuf), String> {
+    if conn.access != ConnectionAccess::ReadWrite {
+        return Err(format!(
+            "connection_read_only: connection '{}' does not permit writes",
+            conn.name
+        ));
+    }
+    let rel = validate_rel_path_components(raw_path)?;
+    if rel.as_os_str().is_empty() {
+        return Err(format!("validation_error: {field_name} is required"));
+    }
+    let canon_target = verify_containment_for_existing(canon_root, &rel, raw_path)?;
+    let rel_str = norm_rel_str(canon_target.strip_prefix(canon_root).unwrap_or(&rel));
+    if !include_set.is_match(&rel_str) {
+        return Err(format!(
+            "file_not_included: '{rel_str}' does not match connection include globs"
+        ));
+    }
+    if canon_target.is_dir() {
+        return Err(format!(
+            "file_{op_label}_error: '{rel_str}' is a directory; directories are not supported"
+        ));
+    }
+    Ok((rel_str, canon_target))
+}
+
+fn append_with_root(
+    canon_root: &Path,
+    include_set: &GlobSet,
+    conn: &ConnectionConfig,
+    raw_path: &str,
+    content_val: &Value,
+    ensure_newline: bool,
+) -> Result<(String, usize, bool), String> {
+    let (rel_str, dest) = ensure_rw_write_target(canon_root, include_set, conn, raw_path, "path")?;
+    let mut existing_len: usize = 0;
+    let mut existed = false;
+    if let Ok(sym_meta) = fs::symlink_metadata(&dest) {
+        if sym_meta.is_dir() {
+            return Err(format!("file_write_error: '{rel_str}' is a directory"));
+        }
+        let canon_existing =
+            fs::canonicalize(&dest).map_err(|e| format!("file_write_error: {e}"))?;
+        if !canon_existing.starts_with(canon_root) {
+            return Err(format!(
+                "path_outside_root: '{raw_path}' resolves outside connection root"
+            ));
+        }
+        if canon_existing.is_dir() {
+            return Err(format!("file_write_error: '{rel_str}' is a directory"));
+        }
+        let meta = fs::metadata(&canon_existing).map_err(|e| format!("file_write_error: {e}"))?;
+        existing_len = meta.len() as usize;
+        existed = true;
+    }
+
+    let lower = rel_str.to_ascii_lowercase();
+    let is_jsonl = lower.ends_with(".jsonl") || lower.ends_with(".ndjson");
+    let body_str = match content_val {
+        Value::String(s) => s.clone(),
+        other if is_jsonl => {
+            let line = serde_json::to_string(other)
+                .map_err(|e| format!("file_serialize_error: {e}"))?;
+            if ensure_newline {
+                format!("{line}\n")
+            } else {
+                line
+            }
+        }
+        other => serde_json::to_string_pretty(other)
+            .map_err(|e| format!("file_serialize_error: {e}"))?,
+    };
+
+    let to_write = if existed && existing_len > 0 && ensure_newline && !body_str.starts_with('\n') {
+        let mut f = fs::File::open(&dest).map_err(|e| format!("file_write_error: {e}"))?;
+        f.seek(SeekFrom::End(-1))
+            .map_err(|e| format!("file_write_error: {e}"))?;
+        let mut tail = [0u8; 1];
+        f.read_exact(&mut tail)
+            .map_err(|e| format!("file_write_error: {e}"))?;
+        if tail[0] != b'\n' {
+            format!("\n{body_str}")
+        } else {
+            body_str
+        }
+    } else {
+        body_str
+    };
+
+    let max_bytes = conn.effective_max_file_bytes();
+    if existing_len.saturating_add(to_write.len()) > max_bytes {
+        return Err(format!(
+            "file_too_large: appended file ({} bytes) exceeds max_file_bytes ({max_bytes})",
+            existing_len.saturating_add(to_write.len())
+        ));
+    }
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("file_write_error: {e}"))?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&dest)
+        .map_err(|e| format!("file_write_error: {e}"))?;
+    file.write_all(to_write.as_bytes())
+        .map_err(|e| format!("file_write_error: {e}"))?;
+    Ok((rel_str, to_write.len(), !existed))
+}
+
+pub(crate) fn files_append_raw(
+    workspace_dir: &Path,
+    conn: &ConnectionConfig,
+    raw_path: &str,
+    content_val: &Value,
+    ensure_newline: bool,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<(String, usize, bool), String> {
+    let canon_root = resolve_canonical_root(workspace_dir, conn, resolver, redactor)?;
+    let include_set = build_include_globset(&conn.effective_include_globs())?;
+    append_with_root(
+        &canon_root,
+        &include_set,
+        conn,
+        raw_path,
+        content_val,
+        ensure_newline,
+    )
+}
+
+fn move_with_root(
+    canon_root: &Path,
+    include_set: &GlobSet,
+    conn: &ConnectionConfig,
+    raw_from: &str,
+    raw_to: &str,
+    overwrite: bool,
+) -> Result<(String, String, bool), String> {
+    let (from_rel, canon_from) =
+        ensure_rw_existing_file(canon_root, include_set, conn, raw_from, "from", "move")?;
+    let (to_rel, dest) = ensure_rw_write_target(canon_root, include_set, conn, raw_to, "to")?;
+
+    if from_rel == to_rel {
+        return Ok((from_rel, to_rel, false));
+    }
+
+    let mut overwritten = false;
+    if let Ok(dest_sym_meta) = fs::symlink_metadata(&dest) {
+        if dest_sym_meta.is_dir() {
+            return Err(format!("file_move_error: destination '{to_rel}' is a directory"));
+        }
+        let same_case_insensitive_target = fs::canonicalize(&dest)
+            .map(|c| c == canon_from)
+            .unwrap_or(false);
+        if !same_case_insensitive_target {
+            if !overwrite {
+                return Err(format!(
+                    "file_already_exists: '{to_rel}' already exists (set overwrite: true to replace)"
+                ));
+            }
+            overwritten = true;
+        }
+    }
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("file_move_error: {e}"))?;
+    }
+    if let Err(err) = fs::rename(&canon_from, &dest) {
+        if err.kind() == std::io::ErrorKind::CrossesDevices {
+            fs::copy(&canon_from, &dest).map_err(|e| format!("file_move_error: {e}"))?;
+            fs::remove_file(&canon_from).map_err(|e| format!("file_move_error: {e}"))?;
+        } else {
+            return Err(format!("file_move_error: {err}"));
+        }
+    }
+    Ok((from_rel, to_rel, overwritten))
+}
+
+pub(crate) fn files_move_raw(
+    workspace_dir: &Path,
+    conn: &ConnectionConfig,
+    raw_from: &str,
+    raw_to: &str,
+    overwrite: bool,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<(String, String, bool), String> {
+    let canon_root = resolve_canonical_root(workspace_dir, conn, resolver, redactor)?;
+    let include_set = build_include_globset(&conn.effective_include_globs())?;
+    move_with_root(&canon_root, &include_set, conn, raw_from, raw_to, overwrite)
+}
+
+fn delete_with_root(
+    canon_root: &Path,
+    include_set: &GlobSet,
+    conn: &ConnectionConfig,
+    raw_path: &str,
+) -> Result<String, String> {
+    let (rel_str, canon_target) =
+        ensure_rw_existing_file(canon_root, include_set, conn, raw_path, "path", "delete")?;
+    fs::remove_file(&canon_target).map_err(|e| format!("file_delete_error: {e}"))?;
+    Ok(rel_str)
+}
+
+pub(crate) fn files_delete_raw(
+    workspace_dir: &Path,
+    conn: &ConnectionConfig,
+    raw_path: &str,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<String, String> {
+    let canon_root = resolve_canonical_root(workspace_dir, conn, resolver, redactor)?;
+    let include_set = build_include_globset(&conn.effective_include_globs())?;
+    delete_with_root(&canon_root, &include_set, conn, raw_path)
 }
 
 fn outcome_from_raw_err(err: String) -> ToolExecOutcome {
@@ -497,6 +746,84 @@ fn exec_write(
             json!({
                 "path": rel_str,
                 "bytes_written": bytes_written,
+            })
+            .to_string(),
+        ),
+        Err(e) => outcome_from_raw_err(e),
+    }
+}
+
+fn exec_append(
+    canon_root: &Path,
+    include_set: &GlobSet,
+    conn: &ConnectionConfig,
+    args: &Value,
+) -> ToolExecOutcome {
+    let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(content_val) = args.get("content") else {
+        return ToolExecOutcome::ValidationError("content is required".to_string());
+    };
+    let ensure_newline = args
+        .get("ensure_newline")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    match append_with_root(
+        canon_root,
+        include_set,
+        conn,
+        raw_path,
+        content_val,
+        ensure_newline,
+    ) {
+        Ok((rel_str, bytes_written, created)) => ToolExecOutcome::Success(
+            json!({
+                "path": rel_str,
+                "bytes_written": bytes_written,
+                "created": created,
+            })
+            .to_string(),
+        ),
+        Err(e) => outcome_from_raw_err(e),
+    }
+}
+
+fn exec_move(
+    canon_root: &Path,
+    include_set: &GlobSet,
+    conn: &ConnectionConfig,
+    args: &Value,
+) -> ToolExecOutcome {
+    let raw_from = args.get("from").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_to = args.get("to").and_then(|v| v.as_str()).unwrap_or("");
+    let overwrite = args
+        .get("overwrite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    match move_with_root(canon_root, include_set, conn, raw_from, raw_to, overwrite) {
+        Ok((from_rel, to_rel, overwritten)) => ToolExecOutcome::Success(
+            json!({
+                "from": from_rel,
+                "to": to_rel,
+                "overwritten": overwritten,
+            })
+            .to_string(),
+        ),
+        Err(e) => outcome_from_raw_err(e),
+    }
+}
+
+fn exec_delete(
+    canon_root: &Path,
+    include_set: &GlobSet,
+    conn: &ConnectionConfig,
+    args: &Value,
+) -> ToolExecOutcome {
+    let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    match delete_with_root(canon_root, include_set, conn, raw_path) {
+        Ok(rel_str) => ToolExecOutcome::Success(
+            json!({
+                "path": rel_str,
+                "deleted": true,
             })
             .to_string(),
         ),

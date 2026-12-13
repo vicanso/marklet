@@ -1,7 +1,7 @@
-import { View } from "nsh";
+import { Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import type { ConnectionKind } from "../../store/types";
-import { Field, Input, NumberField, Textarea } from "../../ui";
+import type { ConnectionAccess, ConnectionKind } from "../../store/types";
+import { alpha, cardEdge, colors, corner, Field, Input, NumberField, Switch, Textarea } from "../../ui";
 import {
   DEFAULT_CONN_TIMEOUT_MS,
   DEFAULT_FILES_MAX_BYTES,
@@ -14,6 +14,7 @@ import {
 
 export function ConnectionAdvancedFields(props: {
   kind: ConnectionKind;
+  access: ConnectionAccess;
   timeoutMs: number | null;
   statementTimeoutMs: number | null;
   maxRows: number | null;
@@ -22,6 +23,7 @@ export function ConnectionAdvancedFields(props: {
   headersText: string;
   allowedMethodsText: string;
   includeText: string;
+  allowUnapprovedDelete: boolean;
   chunkMaxChars: number | null;
   chunkOverlapChars: number | null;
   onTimeoutMsChange: (v: number | null) => void;
@@ -32,6 +34,7 @@ export function ConnectionAdvancedFields(props: {
   onHeadersTextChange: (v: string) => void;
   onAllowedMethodsTextChange: (v: string) => void;
   onIncludeTextChange: (v: string) => void;
+  onAllowUnapprovedDeleteChange: (v: boolean) => void;
   onChunkMaxCharsChange: (v: number | null) => void;
   onChunkOverlapCharsChange: (v: number | null) => void;
 }) {
@@ -138,16 +141,50 @@ export function ConnectionAdvancedFields(props: {
       </If>
 
       <If when={props.kind === "files"}>
-        <Field label={L("Include globs (one per line)", "包含路径 Glob（每行一条）")}>
-          <Textarea
-            testID="conn-include-input"
-            value={props.includeText}
-            monospace
-            minHeight={60}
-            placeholder={"**/*.csv\n**/*.xlsx\n**/*.md"}
-            onChange={props.onIncludeTextChange}
-          />
-        </Field>
+        <View style={{ gap: 10 }}>
+          <Field label={L("Include globs (one per line)", "包含路径 Glob（每行一条）")}>
+            <Textarea
+              testID="conn-include-input"
+              value={props.includeText}
+              monospace
+              minHeight={60}
+              placeholder={"**/*.csv\n**/*.xlsx\n**/*.md"}
+              onChange={props.onIncludeTextChange}
+            />
+          </Field>
+          <If when={props.access === "read_write"}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: 12,
+                borderRadius: corner.field,
+                borderCurve: "continuous",
+                borderWidth: 1,
+                borderColor: cardEdge(),
+                backgroundColor: alpha(colors.text, 0.025),
+              }}
+            >
+              <View style={{ flex: 1, paddingRight: 12, gap: 2 }}>
+                <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
+                  {L("Allow unapproved file deletion", "允许免审批删除文件")}
+                </Text>
+                <Text style={{ fontSize: 12, color: colors.muted }}>
+                  {L(
+                    "By default, delete always pauses for human approval even when unapproved writes are enabled.",
+                    "默认情况下，即使关闭了写操作审批，delete 仍会暂停等待人工审批。",
+                  )}
+                </Text>
+              </View>
+              <Switch
+                testID="conn-allow-unapproved-delete-switch"
+                checked={props.allowUnapprovedDelete}
+                onChange={props.onAllowUnapprovedDeleteChange}
+              />
+            </View>
+          </If>
+        </View>
       </If>
 
       <If when={props.kind === "knowledge"}>

@@ -372,6 +372,9 @@ pub enum ConnectionToolOp {
     FilesList,
     FilesRead,
     FilesWrite,
+    FilesAppend,
+    FilesMove,
+    FilesDelete,
     SqlDescribe,
     SqlQuery,
     KnowledgeSearch,
@@ -444,7 +447,7 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                 out.push(DerivedConnectionTool {
                     name: format!("{}.read", conn.name),
                     description: format!(
-                        "Read CSV, XLSX/XLS, JSON, or text file from '{}' connection",
+                        "Read CSV, XLSX/XLS, PDF, JSON, or text file from '{}' connection",
                         conn.name
                     ),
                     parameters: json!({
@@ -482,6 +485,67 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                         max_output_chars: 16_384,
                         connection: conn.clone(),
                         op: ConnectionToolOp::FilesWrite,
+                    });
+                    out.push(DerivedConnectionTool {
+                        name: format!("{}.append", conn.name),
+                        description: format!(
+                            "Append content to a file inside '{}' connection root (creates file if missing)",
+                            conn.name
+                        ),
+                        parameters: json!({
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Relative file path under root" },
+                                "content": { "type": ["string", "object", "array", "number", "boolean"] },
+                                "ensure_newline": { "type": "boolean", "description": "Prepend newline when appending to non-empty file without trailing newline (default true)" }
+                            },
+                            "required": ["path", "content"],
+                            "additionalProperties": false
+                        }),
+                        require_approval: conn.effective_require_approval_writes(),
+                        timeout_ms,
+                        max_output_chars: 16_384,
+                        connection: conn.clone(),
+                        op: ConnectionToolOp::FilesAppend,
+                    });
+                    out.push(DerivedConnectionTool {
+                        name: format!("{}.move", conn.name),
+                        description: format!(
+                            "Move or rename a file inside '{}' connection root",
+                            conn.name
+                        ),
+                        parameters: json!({
+                            "type": "object",
+                            "properties": {
+                                "from": { "type": "string", "description": "Existing relative source file path" },
+                                "to": { "type": "string", "description": "Target relative destination file path" },
+                                "overwrite": { "type": "boolean", "description": "Replace existing destination file (default false)" }
+                            },
+                            "required": ["from", "to"],
+                            "additionalProperties": false
+                        }),
+                        require_approval: conn.effective_require_approval_writes(),
+                        timeout_ms,
+                        max_output_chars: 16_384,
+                        connection: conn.clone(),
+                        op: ConnectionToolOp::FilesMove,
+                    });
+                    out.push(DerivedConnectionTool {
+                        name: format!("{}.delete", conn.name),
+                        description: format!("Delete a file inside '{}' connection root", conn.name),
+                        parameters: json!({
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Relative file path under root" }
+                            },
+                            "required": ["path"],
+                            "additionalProperties": false
+                        }),
+                        require_approval: conn.effective_require_approval_delete(),
+                        timeout_ms,
+                        max_output_chars: 16_384,
+                        connection: conn.clone(),
+                        op: ConnectionToolOp::FilesDelete,
                     });
                 }
             }

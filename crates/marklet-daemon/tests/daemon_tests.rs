@@ -3930,6 +3930,7 @@ async fn phase6a_daemon_introspect_actors_runs_and_webhook_actor() {
         driver: Some(SqlDriver::Sqlite),
         url: Some("sqlite://analytics.sqlite".to_string()),
         require_approval_writes: None,
+        allow_unapproved_delete: None,
         description: None,
         base_url: None,
         headers: Default::default(),

@@ -85,6 +85,7 @@ export function countConnectionAdvancedConfig(opts: {
   includeText: string;
   chunkMaxChars?: number | null;
   chunkOverlapChars?: number | null;
+  allowUnapprovedDelete?: boolean;
 }): number {
   let count = 0;
   if (opts.timeoutMs !== null && opts.timeoutMs !== DEFAULT_CONN_TIMEOUT_MS) {
@@ -116,6 +117,7 @@ export function countConnectionAdvancedConfig(opts: {
       count += 1;
     }
     if (opts.includeText.trim()) count += 1;
+    if (opts.allowUnapprovedDelete) count += 1;
   }
   if (opts.kind === "knowledge") {
     if (
@@ -279,6 +281,7 @@ export function validateConnectionDraft(draft: {
   description: string;
   access: ConnectionAccess;
   requireApprovalWrites: boolean;
+  allowUnapprovedDelete?: boolean;
   baseUrl: string;
   sqlDriver: SqlDriver;
   sqlUrl: string;
@@ -434,6 +437,9 @@ export function validateConnectionDraft(draft: {
             draft.maxFileBytes !== null && draft.maxFileBytes > 0
               ? Math.round(draft.maxFileBytes)
               : undefined,
+          ...(draft.access === "read_write" && draft.allowUnapprovedDelete
+            ? { allow_unapproved_delete: true }
+            : {}),
         }
       : {}),
     ...(draft.kind === "knowledge"

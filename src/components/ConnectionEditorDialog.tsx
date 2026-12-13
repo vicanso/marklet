@@ -52,6 +52,7 @@ export function ConnectionEditorDialog(props: {
   const description = signal("");
   const access = signal<ConnectionAccess>("read");
   const requireApprovalWrites = signal(true);
+  const allowUnapprovedDelete = signal(false);
 
   const baseUrl = signal("");
   const sqlDriver = signal<SqlDriver>("sqlite");
@@ -100,6 +101,7 @@ export function ConnectionEditorDialog(props: {
       description.set(init.description ?? "");
       access.set(init.access ?? "read");
       requireApprovalWrites.set(init.require_approval_writes ?? true);
+      allowUnapprovedDelete.set(init.allow_unapproved_delete ?? false);
       baseUrl.set(init.base_url ?? "");
       sqlDriver.set(init.driver ?? "sqlite");
       sqlUrl.set(init.url ?? "");
@@ -125,6 +127,7 @@ export function ConnectionEditorDialog(props: {
       description.set("");
       access.set("read");
       requireApprovalWrites.set(true);
+      allowUnapprovedDelete.set(false);
       baseUrl.set("");
       sqlDriver.set("sqlite");
       sqlUrl.set("");
@@ -153,6 +156,7 @@ export function ConnectionEditorDialog(props: {
       description: description(),
       access: access(),
       requireApprovalWrites: requireApprovalWrites(),
+      allowUnapprovedDelete: allowUnapprovedDelete(),
       baseUrl: baseUrl(),
       sqlDriver: sqlDriver(),
       sqlUrl: sqlUrl(),
@@ -265,6 +269,7 @@ export function ConnectionEditorDialog(props: {
       headersText: headersText(),
       allowedMethodsText: allowedMethodsText(),
       includeText: includeText(),
+      allowUnapprovedDelete: allowUnapprovedDelete(),
       chunkMaxChars: chunkMaxChars(),
       chunkOverlapChars: chunkOverlapChars(),
     });
@@ -383,6 +388,7 @@ export function ConnectionEditorDialog(props: {
             >
               <ConnectionAdvancedFields
                 kind={kind()}
+                access={access()}
                 timeoutMs={timeoutMs()}
                 statementTimeoutMs={statementTimeoutMs()}
                 maxRows={maxRows()}
@@ -391,6 +397,7 @@ export function ConnectionEditorDialog(props: {
                 headersText={headersText()}
                 allowedMethodsText={allowedMethodsText()}
                 includeText={includeText()}
+                allowUnapprovedDelete={allowUnapprovedDelete()}
                 chunkMaxChars={chunkMaxChars()}
                 chunkOverlapChars={chunkOverlapChars()}
                 onTimeoutMsChange={(v) => timeoutMs.set(v)}
@@ -401,6 +408,7 @@ export function ConnectionEditorDialog(props: {
                 onHeadersTextChange={(v) => headersText.set(v)}
                 onAllowedMethodsTextChange={(v) => allowedMethodsText.set(v)}
                 onIncludeTextChange={(v) => includeText.set(v)}
+                onAllowUnapprovedDeleteChange={(v) => allowUnapprovedDelete.set(v)}
                 onChunkMaxCharsChange={(v) => chunkMaxChars.set(v)}
                 onChunkOverlapCharsChange={(v) => chunkOverlapChars.set(v)}
               />

@@ -499,6 +499,7 @@ pub(super) async fn execute_ts_sandbox(
         .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
     let bridge_deps = Arc::new(SandboxBridgeDeps {
         tool_name: config.name.clone(),
+        tool_require_approval: config.require_approval,
         declared_connections: config.connections.iter().cloned().collect::<HashSet<_>>(),
         force_read_only: false,
         connections: exec_ctx.connections,

@@ -48,10 +48,34 @@ pub(super) const SANDBOX_BOOTSTRAP_JS: &str = r#"(function(global) {
           },
           async read(path, opts) {
             const o = opts && typeof opts === "object" ? opts : {};
-            return unwrapBridge(global.__marklet_conn_call(name, "read", JSON.stringify({ path: String(path ?? ""), sheet: o.sheet ?? null, maxRows: o.maxRows ?? null })));
+            return unwrapBridge(global.__marklet_conn_call(name, "read", JSON.stringify({
+              path: String(path ?? ""),
+              sheet: o.sheet ?? null,
+              maxRows: o.maxRows ?? null,
+              maxChars: o.maxChars ?? null,
+            })));
           },
           async write(path, content) {
             return unwrapBridge(global.__marklet_conn_call(name, "write", JSON.stringify({ path: String(path ?? ""), content })));
+          },
+          async append(path, content, opts) {
+            const o = opts && typeof opts === "object" ? opts : {};
+            return unwrapBridge(global.__marklet_conn_call(name, "append", JSON.stringify({
+              path: String(path ?? ""),
+              content,
+              ensureNewline: o.ensureNewline ?? true,
+            })));
+          },
+          async move(from, to, opts) {
+            const o = opts && typeof opts === "object" ? opts : {};
+            return unwrapBridge(global.__marklet_conn_call(name, "move", JSON.stringify({
+              from: String(from ?? ""),
+              to: String(to ?? ""),
+              overwrite: o.overwrite ?? false,
+            })));
+          },
+          async delete(path) {
+            return unwrapBridge(global.__marklet_conn_call(name, "delete", JSON.stringify({ path: String(path ?? "") })));
           },
         });
       }

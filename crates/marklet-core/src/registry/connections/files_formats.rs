@@ -198,3 +198,39 @@ pub(super) fn read_text_file(
         "truncated": truncated,
     }))
 }
+
+pub(super) fn read_pdf_file(
+    path: &Path,
+    max_chars: usize,
+    redactor: &SecretRedactor,
+) -> Result<Value, String> {
+    let bytes = fs::read(path).map_err(|e| format!("file_read_error: {e}"))?;
+    let (raw, page_count) = super::knowledge::pdf::extract_pdf_text_with_meta_from_bytes(&bytes)
+        .map_err(|e| format!("pdf_read_error: {e}"))?;
+    let redacted = redactor.redact_str(&raw);
+    if redacted.trim().is_empty() {
+        return Ok(json!({
+            "kind": "text",
+            "format": "pdf",
+            "page_count": page_count,
+            "content": "",
+            "truncated": false,
+            "empty_text": true,
+            "warning": "PDF contains no extractable text layer (likely a scanned image PDF)",
+        }));
+    }
+    let mut truncated = false;
+    let content: String = if redacted.chars().count() > max_chars {
+        truncated = true;
+        redacted.chars().take(max_chars).collect()
+    } else {
+        redacted
+    };
+    Ok(json!({
+        "kind": "text",
+        "format": "pdf",
+        "page_count": page_count,
+        "content": content,
+        "truncated": truncated,
+    }))
+}

@@ -60,9 +60,18 @@ interface FilesConn {
   list(glob?: string): Promise<Array<{ path: string; size: number; modifiedAt: string }>>;
   read(
     path: string,
-    opts?: { sheet?: string; maxRows?: number },
+    opts?: { sheet?: string; maxRows?: number; maxChars?: number },
   ): Promise<
-    | { kind: "text"; content: string; truncated: boolean; sourceId: string }
+    | {
+        kind: "text";
+        content: string;
+        truncated: boolean;
+        format?: "pdf";
+        pageCount?: number;
+        emptyText?: boolean;
+        warning?: string;
+        sourceId: string;
+      }
     | { kind: "json"; value: unknown; sourceId: string }
     | {
         kind: "table";
@@ -75,7 +84,18 @@ interface FilesConn {
         sourceId: string;
       }
   >;
-  write(path: string, content: string): Promise<{ bytesWritten: number }>;
+  write(path: string, content: unknown): Promise<{ bytesWritten: number }>;
+  append(
+    path: string,
+    content: unknown,
+    opts?: { ensureNewline?: boolean },
+  ): Promise<{ path: string; bytesWritten: number; created: boolean }>;
+  move(
+    from: string,
+    to: string,
+    opts?: { overwrite?: boolean },
+  ): Promise<{ from: string; to: string; overwritten: boolean }>;
+  delete(path: string): Promise<{ path: string; deleted: boolean }>;
 }
 
 interface KnowledgeConn {

@@ -35,10 +35,13 @@ use marklet_core::config::workspace::{
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::RunStatus;
 use marklet_core::engine::runner::{
-    execute_workflow_run, execute_workflow_run_in_sandbox, ExecuteRunParams,
+    execute_workflow_run, execute_workflow_run_in_eval_sandbox, execute_workflow_run_in_sandbox,
+    ExecuteRunParams,
 };
+use marklet_core::evals::{EvalCase, EvalExpectation, EvalSandbox};
 use marklet_core::llm::genai_adapter::sanitize_wire_tool_name;
 use marklet_core::registry::bash::ToolExecOutcome;
+use marklet_core::registry::ts_types::generate_marklet_env_dts;
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
 use marklet_core::testing::{
@@ -1929,4 +1932,478 @@ fixtures:
         .await
         .unwrap();
     assert_eq!(persisted, None);
+}
+
+fn build_minimal_pdf_bytes(text: Option<&str>) -> Vec<u8> {
+    let stream_body = match text {
+        Some(t) => format!("BT\n/F1 12 Tf\n72 720 Td\n({t}) Tj\nET\n"),
+        None => String::new(),
+    };
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n".to_string(),
+        "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        format!(
+            "5 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+            stream_body.len(),
+            stream_body
+        ),
+    ];
+
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = Vec::with_capacity(objects.len());
+    for obj in &objects {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(obj.as_bytes());
+    }
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[tokio::test]
+async fn files_connection_pdf_append_move_delete_and_ts_sandbox() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    let root = ws.join("data");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("scripts")).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    std::fs::write(outside.join("secret.txt"), "top secret").unwrap();
+    std::fs::write(root.join("valid.pdf"), build_minimal_pdf_bytes(Some("Hello Marklet PDF"))).unwrap();
+    std::fs::write(root.join("scanned.pdf"), build_minimal_pdf_bytes(None)).unwrap();
+    std::fs::write(root.join("broken.pdf"), b"%PDF-1.4\nnot valid xref").unwrap();
+
+    std::fs::write(
+        ws.join("config/connections.yaml"),
+        r#"connections:
+  - name: ro_docs
+    kind: files
+    root: ./data
+    access: read
+  - name: notes
+    kind: files
+    root: ./data
+    access: read_write
+    max_file_bytes: 2048
+    require_approval_writes: false
+  - name: unprotected
+    kind: files
+    root: ./data
+    access: read_write
+    require_approval_writes: false
+    allow_unapproved_delete: true
+  - name: bad_http
+    kind: http
+    base_url: "https://example.com"
+    allow_unapproved_delete: true
+"#,
+    )
+    .unwrap();
+
+    let conns = load_connections_yaml(&ws).unwrap();
+    let diags = validate_connections_diagnostics(&conns, &ws, &BTreeSet::new());
+    assert!(
+        diags.iter().any(|d| {
+            d.connection_name == "bad_http"
+                && d.severity == DiagnosticSeverity::Error
+                && d.code == "INVALID_CONNECTION"
+        }),
+        "{diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| {
+            d.connection_name == "unprotected"
+                && d.severity == DiagnosticSeverity::Warning
+                && d.code == "UNAPPROVED_DELETE_ENABLED"
+        }),
+        "{diags:?}"
+    );
+
+    // Strip bad_http before running registry tests
+    std::fs::write(
+        ws.join("config/connections.yaml"),
+        r#"connections:
+  - name: ro_docs
+    kind: files
+    root: ./data
+    access: read
+  - name: notes
+    kind: files
+    root: ./data
+    access: read_write
+    max_file_bytes: 2048
+    require_approval_writes: false
+  - name: unprotected
+    kind: files
+    root: ./data
+    access: read_write
+    require_approval_writes: false
+    allow_unapproved_delete: true
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws.join("scripts/files_ops.ts"),
+        r#"export default async function(input: { mode: string }, ctx: any) {
+  const fs = ctx.conn("notes");
+  if (input.mode === "pdf") {
+    return await fs.read("valid.pdf");
+  }
+  if (input.mode === "append_and_move") {
+    const a = await fs.append("ts/log.txt", "alpha");
+    const b = await fs.append("ts/log.txt", "beta");
+    const m = await fs.move("ts/log.txt", "ts/moved.txt");
+    return { a, b, m };
+  }
+  if (input.mode === "delete") {
+    return await fs.delete("ts/moved.txt");
+  }
+  return null;
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: ts_files_unapproved
+    type: ts
+    runtime: sandbox
+    connections: ["notes"]
+    require_approval: false
+    script: ./scripts/files_ops.ts
+    description: TS files test without approval
+    parameters:
+      type: object
+      properties:
+        mode: { type: string }
+      required: ["mode"]
+  - name: ts_files_approved
+    type: ts
+    runtime: sandbox
+    connections: ["notes"]
+    require_approval: true
+    script: ./scripts/files_ops.ts
+    description: TS files test with approval
+    parameters:
+      type: object
+      properties:
+        mode: { type: string }
+      required: ["mode"]
+"#,
+    )
+    .unwrap();
+
+    let resolver = SecretResolver::new(home.clone(), Some(&ws));
+    let redactor = SecretRedactor::new();
+    let store = Arc::new(TursoStore::open(&home.join("state.db")).await.unwrap());
+    let registry = Arc::new(ToolRegistry::new(ws.clone()));
+    registry
+        .attach_store("ws_files_eval".to_string(), store.clone())
+        .await;
+    registry
+        .reload(&ws, &load_tools_file(&ws).unwrap(), &resolver, &redactor)
+        .await;
+
+    // 1. Verify derived tool names, side-effect flags, and forced approval on delete
+    let names = registry.registered_names().await;
+    assert!(!names.contains("ro_docs.append"));
+    assert!(!names.contains("ro_docs.move"));
+    assert!(!names.contains("ro_docs.delete"));
+    assert!(names.contains("notes.append"));
+    assert!(names.contains("notes.move"));
+    assert!(names.contains("notes.delete"));
+    let gated = registry.approval_gated_names().await;
+    assert!(!gated.contains("notes.write"));
+    assert!(!gated.contains("notes.append"));
+    assert!(!gated.contains("notes.move"));
+    assert!(gated.contains("notes.delete"), "delete must default to approval-gated");
+    assert!(!gated.contains("unprotected.delete"));
+
+    assert!(registry.is_side_effect_tool_call("notes.append", &json!({})).await);
+    assert!(registry.is_side_effect_tool_call("notes.move", &json!({})).await);
+    assert!(registry.is_side_effect_tool_call("notes.delete", &json!({})).await);
+    assert!(registry.is_side_effect_tool_call("unprotected.delete", &json!({})).await);
+
+    // 2. Verify PDF read (text, blank/scanned, corrupt)
+    let (pdf_out, pdf_src) = registry
+        .execute_with_sources("notes.read", &json!({ "path": "valid.pdf" }), &resolver, &redactor)
+        .await;
+    assert!(pdf_out.is_ok(), "{pdf_out:?}");
+    let pdf_val: Value = serde_json::from_str(&pdf_out.into_tool_content()).unwrap();
+    assert_eq!(pdf_val["kind"], "text");
+    assert_eq!(pdf_val["format"], "pdf");
+    assert_eq!(pdf_val["page_count"], 1);
+    assert!(pdf_val["content"].as_str().unwrap().contains("Hello Marklet PDF"), "{pdf_val}");
+    assert_eq!(pdf_src.len(), 1);
+    assert_eq!(pdf_src[0].path.as_deref(), Some("valid.pdf"));
+
+    let blank_out = registry
+        .execute("notes.read", &json!({ "path": "scanned.pdf" }), &resolver, &redactor)
+        .await;
+    assert!(blank_out.is_ok(), "{blank_out:?}");
+    let blank_val: Value = serde_json::from_str(&blank_out.into_tool_content()).unwrap();
+    assert_eq!(blank_val["kind"], "text");
+    assert_eq!(blank_val["format"], "pdf");
+    assert_eq!(blank_val["page_count"], 1);
+    assert_eq!(blank_val["content"], "");
+    assert_eq!(blank_val["empty_text"], true);
+
+    let broken_out = registry
+        .execute("notes.read", &json!({ "path": "broken.pdf" }), &resolver, &redactor)
+        .await;
+    assert!(
+        matches!(&broken_out, ToolExecOutcome::Error(m) if m.starts_with("pdf_read_error:")),
+        "{broken_out:?}"
+    );
+
+    // 3. Verify files.append (create, ensure_newline, jsonl, size cap, traversal)
+    let app1 = registry
+        .execute("notes.append", &json!({ "path": "logs/journal.md", "content": "line 1" }), &resolver, &redactor)
+        .await;
+    assert!(app1.is_ok(), "{app1:?}");
+    let app1_v: Value = serde_json::from_str(&app1.into_tool_content()).unwrap();
+    assert_eq!(app1_v["created"], true);
+
+    let app2 = registry
+        .execute("notes.append", &json!({ "path": "logs/journal.md", "content": "line 2" }), &resolver, &redactor)
+        .await;
+    assert!(app2.is_ok(), "{app2:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("logs/journal.md")).unwrap(),
+        "line 1\nline 2"
+    );
+
+    let app3 = registry
+        .execute(
+            "notes.append",
+            &json!({ "path": "logs/journal.md", "content": "!", "ensure_newline": false }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(app3.is_ok(), "{app3:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("logs/journal.md")).unwrap(),
+        "line 1\nline 2!"
+    );
+
+    let j1 = registry
+        .execute("notes.append", &json!({ "path": "events.jsonl", "content": { "ev": 1 } }), &resolver, &redactor)
+        .await;
+    assert!(j1.is_ok(), "{j1:?}");
+    let j2 = registry
+        .execute("notes.append", &json!({ "path": "events.jsonl", "content": { "ev": 2 } }), &resolver, &redactor)
+        .await;
+    assert!(j2.is_ok(), "{j2:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("events.jsonl")).unwrap(),
+        "{\"ev\":1}\n{\"ev\":2}\n"
+    );
+
+    let big_str = "x".repeat(3000);
+    let too_big = registry
+        .execute("notes.append", &json!({ "path": "logs/journal.md", "content": big_str }), &resolver, &redactor)
+        .await;
+    assert!(
+        matches!(&too_big, ToolExecOutcome::Error(m) if m.starts_with("file_too_large:")),
+        "{too_big:?}"
+    );
+
+    // 4. Verify files.move (move, overwrite guard, overwrite: true, containment)
+    let mv1 = registry
+        .execute("notes.move", &json!({ "from": "logs/journal.md", "to": "archive/2026.md" }), &resolver, &redactor)
+        .await;
+    assert!(mv1.is_ok(), "{mv1:?}");
+    assert!(!root.join("logs/journal.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("archive/2026.md")).unwrap(),
+        "line 1\nline 2!"
+    );
+
+    let mv_conflict = registry
+        .execute("notes.move", &json!({ "from": "events.jsonl", "to": "archive/2026.md" }), &resolver, &redactor)
+        .await;
+    assert!(
+        matches!(&mv_conflict, ToolExecOutcome::Error(m) if m.starts_with("file_already_exists:")),
+        "{mv_conflict:?}"
+    );
+
+    let mv_overwrite = registry
+        .execute(
+            "notes.move",
+            &json!({ "from": "events.jsonl", "to": "archive/2026.md", "overwrite": true }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(mv_overwrite.is_ok(), "{mv_overwrite:?}");
+    let mv_ow_v: Value = serde_json::from_str(&mv_overwrite.into_tool_content()).unwrap();
+    assert_eq!(mv_ow_v["overwritten"], true);
+
+    let mv_esc = registry
+        .execute("notes.move", &json!({ "from": "archive/2026.md", "to": "../escape.md" }), &resolver, &redactor)
+        .await;
+    assert!(
+        matches!(&mv_esc, ToolExecOutcome::Error(m) if m.starts_with("path_outside_root:")),
+        "{mv_esc:?}"
+    );
+
+    // 5. Verify files.delete
+    let del_ok = registry
+        .execute("notes.delete", &json!({ "path": "archive/2026.md" }), &resolver, &redactor)
+        .await;
+    assert!(del_ok.is_ok(), "{del_ok:?}");
+    assert!(!root.join("archive/2026.md").exists());
+
+    // 6. Verify .d.ts and TypeScript sandbox ctx.conn
+    let dts = generate_marklet_env_dts();
+    assert!(dts.contains("append("), "{dts}");
+    assert!(dts.contains("move("), "{dts}");
+    assert!(dts.contains("delete(path: string)"), "{dts}");
+
+    let ts_pdf = registry
+        .execute_tool_detailed("ts_files_unapproved", &json!({ "mode": "pdf" }), &resolver, &redactor, None)
+        .await;
+    assert!(ts_pdf.outcome.is_ok(), "{:?}", ts_pdf.outcome);
+    let ts_pdf_v: Value = serde_json::from_str(&ts_pdf.outcome.into_tool_content()).unwrap();
+    assert_eq!(ts_pdf_v["format"], "pdf");
+    assert_eq!(ts_pdf_v["pageCount"], 1);
+
+    let ts_rw = registry
+        .execute_tool_detailed(
+            "ts_files_unapproved",
+            &json!({ "mode": "append_and_move" }),
+            &resolver,
+            &redactor,
+            None,
+        )
+        .await;
+    assert!(ts_rw.outcome.is_ok(), "{:?}", ts_rw.outcome);
+    assert_eq!(std::fs::read_to_string(root.join("ts/moved.txt")).unwrap(), "alpha\nbeta");
+
+    // Unapproved TS tool cannot invoke ctx.conn().delete without allow_unapproved_delete
+    let ts_del_blocked = registry
+        .execute_tool_detailed("ts_files_unapproved", &json!({ "mode": "delete" }), &resolver, &redactor, None)
+        .await;
+    assert!(!ts_del_blocked.outcome.is_ok());
+    assert!(
+        ts_del_blocked.outcome.into_tool_content().contains("delete_requires_approval"),
+    );
+    assert!(root.join("ts/moved.txt").exists());
+
+    // Approved TS tool CAN delete
+    let ts_del_ok = registry
+        .execute_tool_detailed("ts_files_approved", &json!({ "mode": "delete" }), &resolver, &redactor, None)
+        .await;
+    assert!(ts_del_ok.outcome.is_ok(), "{:?}", ts_del_ok.outcome);
+    assert!(!root.join("ts/moved.txt").exists());
+
+    // 7. Verify EvalSandbox intercepts files.append / move / delete (and TS equivalents) without disk side effects
+    let wf = parse_workflow_markdown(
+        r#"---
+name: eval_files_ops
+tools: ["notes.*", "ts_files_unapproved"]
+steps:
+  - id: app
+    type: tool
+    tool: notes.append
+    args: { path: "eval/a.txt", content: "hi" }
+  - id: mv
+    type: tool
+    tool: notes.move
+    args: { from: "valid.pdf", to: "eval/valid.pdf" }
+  - id: del
+    type: tool
+    tool: notes.delete
+    args: { path: "valid.pdf" }
+  - id: ts_app
+    type: tool
+    tool: ts_files_unapproved
+    args: { mode: "append_and_move" }
+  - id: done
+    type: end
+---
+## done
+ok
+"#,
+    )
+    .unwrap();
+    let eval_case = EvalCase {
+        id: "eval_files_case".to_string(),
+        input: json!({}),
+        actor: None,
+        conversation: None,
+        inputs: BTreeMap::new(),
+        expect: EvalExpectation::default(),
+    };
+    let eval_sandbox = Arc::new(EvalSandbox::new(
+        &eval_case,
+        None,
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        None,
+    ));
+    let (tx, _rx) = broadcast::channel(64);
+    let eval_params = ExecuteRunParams {
+        trace_id: "trc_eval_files_ops".to_string(),
+        session_id: "sess_eval_files_ops".to_string(),
+        workspace: WorkspaceRecord {
+            id: "ws_files_eval".to_string(),
+            name: "ws".to_string(),
+            path: ws.display().to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        },
+        workflow: wf,
+        input: json!({}),
+        source: "eval".to_string(),
+        models: load_models_for_workspace(&home, Some(&ws)).unwrap(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: Arc::new(resolver),
+        redactor: Arc::new(redactor),
+        store: store.clone(),
+        approval_broker: Arc::new(ApprovalBroker::new(tx.clone(), store.clone())),
+        events_tx: tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    };
+    let eval_run = execute_workflow_run_in_eval_sandbox(eval_params, None, eval_sandbox.clone())
+        .await
+        .unwrap();
+    assert_eq!(eval_run.status, RunStatus::Completed, "{:?}", eval_run.error);
+    assert!(root.join("valid.pdf").exists(), "eval must not delete real files");
+    assert!(!root.join("eval/a.txt").exists(), "eval must not create real files");
+    assert!(!root.join("ts/moved.txt").exists(), "eval must not mutate via TS ctx.conn");
+    let intercepted: Vec<String> = eval_sandbox
+        .intercepted_calls()
+        .into_iter()
+        .map(|c| c.tool)
+        .collect();
+    assert!(intercepted.contains(&"notes.append".to_string()), "{intercepted:?}");
+    assert!(intercepted.contains(&"notes.move".to_string()), "{intercepted:?}");
+    assert!(intercepted.contains(&"notes.delete".to_string()), "{intercepted:?}");
 }

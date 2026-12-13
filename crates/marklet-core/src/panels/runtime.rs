@@ -543,6 +543,7 @@ fn run_panel_thread(
     let declared_conns: HashSet<String> = bundle.meta.connections.iter().cloned().collect();
     let bridge_deps = Arc::new(SandboxBridgeDeps {
         tool_name: format!("panel:{panel_name}"),
+        tool_require_approval: false,
         declared_connections: declared_conns,
         force_read_only: true,
         connections: deps.connections.clone(),

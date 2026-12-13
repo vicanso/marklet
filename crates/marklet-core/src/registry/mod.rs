@@ -390,6 +390,9 @@ impl ToolRegistry {
                     !is_read_only_http_method(method)
                 }
                 ConnectionToolOp::FilesWrite
+                | ConnectionToolOp::FilesAppend
+                | ConnectionToolOp::FilesMove
+                | ConnectionToolOp::FilesDelete
                 | ConnectionToolOp::KnowledgeUpsert
                 | ConnectionToolOp::KnowledgeDelete => {
                     derived.connection.access == ConnectionAccess::ReadWrite
@@ -752,7 +755,10 @@ impl ToolRegistry {
                             }
                             ConnectionToolOp::FilesList
                             | ConnectionToolOp::FilesRead
-                            | ConnectionToolOp::FilesWrite => connections::files::execute_files_tool(
+                            | ConnectionToolOp::FilesWrite
+                            | ConnectionToolOp::FilesAppend
+                            | ConnectionToolOp::FilesMove
+                            | ConnectionToolOp::FilesDelete => connections::files::execute_files_tool(
                                 derived.op,
                                 &derived.connection,
                                 &derived.parameters,

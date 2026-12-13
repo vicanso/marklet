@@ -245,6 +245,15 @@ fn validate_kind_specific_fields(
             diags,
         );
     }
+    if conn.kind != ConnectionKind::Files && conn.allow_unapproved_delete.is_some() {
+        push_diag(
+            conn,
+            DiagnosticSeverity::Error,
+            "INVALID_CONNECTION",
+            "allow_unapproved_delete is only supported on 'files' connections",
+            diags,
+        );
+    }
     match conn.kind {
         ConnectionKind::Http => validate_http_fields(conn, diags),
         ConnectionKind::Sql => validate_sql_fields(conn, workspace_dir, diags),
@@ -477,6 +486,18 @@ fn validate_files_fields(conn: &ConnectionConfig, diags: &mut Vec<ConnectionConf
             DiagnosticSeverity::Error,
             "INVALID_CONNECTION",
             "max_file_bytes must be > 0",
+            diags,
+        );
+    }
+    if conn.access == ConnectionAccess::ReadWrite && conn.allow_unapproved_delete == Some(true) {
+        push_diag(
+            conn,
+            DiagnosticSeverity::Warning,
+            "UNAPPROVED_DELETE_ENABLED",
+            format!(
+                "connection '{}' enables allow_unapproved_delete: true; file deletions will execute without human approval",
+                conn.name
+            ),
             diags,
         );
     }

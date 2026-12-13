@@ -133,6 +133,8 @@ fn connections_schema() -> Value {
                         "name": { "type": "string", "pattern": "^[a-z0-9_.-]+$" },
                         "kind": { "type": "string", "enum": ["http", "sql", "files", "knowledge"] },
                         "access": { "type": "string", "enum": ["read", "read_write"] },
+                        "require_approval_writes": { "type": "boolean" },
+                        "allow_unapproved_delete": { "type": "boolean" },
                         "description": { "type": "string" },
                         "base_url": { "type": "string" },
                         "headers": {

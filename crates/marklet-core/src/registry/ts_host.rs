@@ -365,6 +365,7 @@ pub(super) async fn execute_ts_host_detailed(
     crate::ensure_tls_provider();
     let bridge_deps = Arc::new(SandboxBridgeDeps {
         tool_name: config.name.clone(),
+        tool_require_approval: config.require_approval,
         declared_connections: config.connections.iter().cloned().collect::<HashSet<_>>(),
         force_read_only: false,
         connections: exec_ctx.connections,
@@ -704,7 +705,12 @@ function makeConn(rawName) {
           op: "conn_call",
           name,
           connOp: "read",
-          reqJson: JSON.stringify({ path: String(path ?? ""), sheet: o.sheet ?? null, maxRows: o.maxRows ?? null }),
+          reqJson: JSON.stringify({
+            path: String(path ?? ""),
+            sheet: o.sheet ?? null,
+            maxRows: o.maxRows ?? null,
+            maxChars: o.maxChars ?? null,
+          }),
         });
       },
       async write(path, content) {
@@ -713,6 +719,40 @@ function makeConn(rawName) {
           name,
           connOp: "write",
           reqJson: JSON.stringify({ path: String(path ?? ""), content }),
+        });
+      },
+      async append(path, content, opts) {
+        const o = opts && typeof opts === "object" ? opts : {};
+        return callBridge({
+          op: "conn_call",
+          name,
+          connOp: "append",
+          reqJson: JSON.stringify({
+            path: String(path ?? ""),
+            content,
+            ensureNewline: o.ensureNewline ?? true,
+          }),
+        });
+      },
+      async move(from, to, opts) {
+        const o = opts && typeof opts === "object" ? opts : {};
+        return callBridge({
+          op: "conn_call",
+          name,
+          connOp: "move",
+          reqJson: JSON.stringify({
+            from: String(from ?? ""),
+            to: String(to ?? ""),
+            overwrite: o.overwrite ?? false,
+          }),
+        });
+      },
+      async delete(path) {
+        return callBridge({
+          op: "conn_call",
+          name,
+          connOp: "delete",
+          reqJson: JSON.stringify({ path: String(path ?? "") }),
         });
       },
     });
