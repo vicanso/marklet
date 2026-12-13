@@ -281,8 +281,19 @@ export function applyPanelSnapshot(
 ): void {
   const key = panelKey(workspaceId, snap.panel_name);
   const prevSnap = untracked(storeSignals.panelSnapshots)[key];
-  if (!opts?.resetRevision && prevSnap && snap.revision < prevSnap.revision) {
-    return;
+  if (!opts?.resetRevision && prevSnap) {
+    const prevEpoch = prevSnap.epoch ?? 0;
+    const nextEpoch = snap.epoch ?? 0;
+    if (prevEpoch > 0 && nextEpoch > 0) {
+      if (
+        nextEpoch < prevEpoch ||
+        (nextEpoch === prevEpoch && snap.revision < prevSnap.revision)
+      ) {
+        return;
+      }
+    } else if (snap.revision < prevSnap.revision) {
+      return;
+    }
   }
   storeSignals.panelSnapshots.update((prev) => ({
     ...prev,

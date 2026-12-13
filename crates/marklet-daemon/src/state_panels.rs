@@ -9,7 +9,7 @@ use marklet_core::config::connections::{load_connections_yaml, ConnectionConfig}
 use marklet_core::config::workflow::DiagnosticSeverity;
 use marklet_core::engine::events::{RunEvent, RunOrigin};
 use marklet_core::panels::{
-    discover_workspace_panels, load_single_panel_bundle, starter_panel_template,
+    discover_workspace_panels, load_single_panel_bundle, next_panel_epoch, starter_panel_template,
     validate_panel_name, PanelDiagnostic, PanelHostCallbacks, PanelRuntimeDeps,
     PanelSessionHandle, PanelStateSnapshot, PanelViewportState, PanelWorkbenchState,
     PanelWorkflowSummary,
@@ -167,6 +167,7 @@ fn join_error_diagnostics(diags: &[PanelDiagnostic]) -> Option<String> {
 fn error_snapshot(panel_name: &str, paused: bool, message: String) -> PanelStateSnapshot {
     PanelStateSnapshot {
         panel_name: panel_name.to_string(),
+        epoch: next_panel_epoch(),
         revision: 1,
         mounted: false,
         paused,
@@ -471,8 +472,15 @@ impl DaemonState {
         if let Some(prev) = self.panel_sessions.write().await.remove(&key) {
             prev.dispose();
         }
-        self.mount_workspace_panel(workspace_id, name, workbench, viewport, paused, keep_panels)
-            .await
+        let snap = self
+            .mount_workspace_panel(workspace_id, name, workbench, viewport, paused, keep_panels)
+            .await?;
+        let _ = self.events_tx.send(RunEvent::PanelUpdated {
+            workspace_id: workspace_id.to_string(),
+            panel_name: name.to_string(),
+            revision: snap.revision,
+        });
+        Ok(snap)
     }
 
     /// Updates live viewport width/height and detached window status for an already-mounted panel session.

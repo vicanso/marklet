@@ -1198,6 +1198,7 @@ export interface PanelUiNode {
 
 export interface PanelStateSnapshot {
   panel_name: string;
+  epoch?: number;
   revision: number;
   mounted: boolean;
   paused: boolean;

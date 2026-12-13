@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -36,6 +36,13 @@ const PANEL_CALL_BUDGET_MS: u64 = 2_000;
 const PANEL_GC_EVENT_INTERVAL: u32 = 32;
 const PANEL_GC_MIN_INTERVAL: Duration = Duration::from_secs(30);
 const PANEL_IDLE_GC_TIMEOUT: Duration = Duration::from_secs(45);
+
+static NEXT_PANEL_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a monotonically increasing mount epoch ID for a panel VM session.
+pub fn next_panel_epoch() -> u64 {
+    NEXT_PANEL_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Host-evaluated filter rule mirroring a single `ctx.onRunEvent(listener, filter?)` registration.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -169,8 +176,10 @@ impl PanelSessionHandle {
         initial_viewport: PanelViewportState,
     ) -> Self {
         let panel_name = bundle.meta.name.clone();
+        let epoch = next_panel_epoch();
         let initial_snap = PanelStateSnapshot {
             panel_name: panel_name.clone(),
+            epoch,
             revision: 0,
             mounted: false,
             paused: false,
@@ -196,6 +205,7 @@ impl PanelSessionHandle {
                 run_panel_thread(
                     bundle,
                     deps,
+                    epoch,
                     initial_workbench,
                     initial_viewport,
                     rx,
@@ -442,6 +452,7 @@ fn format_qjs_error(_qctx: &rquickjs::Ctx<'_>, e: rquickjs::CaughtError<'_>) -> 
 fn run_panel_thread(
     bundle: PanelBundleSpec,
     deps: PanelRuntimeDeps,
+    epoch: u64,
     initial_workbench: PanelWorkbenchState,
     initial_viewport: PanelViewportState,
     rx: Receiver<PanelCmd>,
@@ -468,6 +479,7 @@ fn run_panel_thread(
         let log_vec = logs.lock().map(|g| g.clone()).unwrap_or_default();
         let snap = PanelStateSnapshot {
             panel_name: panel_name.clone(),
+            epoch,
             revision: rev,
             mounted: false,
             paused,
@@ -907,6 +919,7 @@ fn run_panel_thread(
                             nav_commands.extend(parsed.nav_commands);
                             let snap = PanelStateSnapshot {
                                 panel_name: panel_name.clone(),
+                                epoch,
                                 revision: rev,
                                 mounted: true,
                                 paused: paused_val,

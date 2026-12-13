@@ -10,7 +10,7 @@ pub use manifest::{
     validate_panel_name, validate_workspace_panels, PanelBundleSpec,
 };
 pub use runtime::{
-    PanelHostCallbacks, PanelRunEventRule, PanelRuntimeDeps, PanelSessionHandle,
+    next_panel_epoch, PanelHostCallbacks, PanelRunEventRule, PanelRuntimeDeps, PanelSessionHandle,
 };
 pub use types::{
     PanelDiagnostic, PanelMeta, PanelNavCommand, PanelStateSnapshot, PanelUiNode,

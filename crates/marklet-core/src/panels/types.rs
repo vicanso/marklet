@@ -79,6 +79,8 @@ pub struct PanelUiNode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PanelStateSnapshot {
     pub panel_name: String,
+    #[serde(default)]
+    pub epoch: u64,
     pub revision: u64,
     pub mounted: bool,
     pub paused: bool,

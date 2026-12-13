@@ -10441,3 +10441,132 @@ async fn secret_remark_roundtrip_update_without_value_and_dedup_refs() {
 }
 }
 
+#[tokio::test]
+async fn panel_reload_bumps_epoch_and_broadcasts_panel_updated() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .expect("daemon init");
+
+    let (st_c, raw_c) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/panels",
+            Some(json!({ "name": "epoch_test", "title": "Epoch Test" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_c, 201, "{raw_c}");
+
+    let tsx = r#"import { signal, Text, View } from "nsh";
+import { Button } from "marklet:ui";
+
+export const panel = {
+  title: "Epoch Test",
+  icon: "panel-right",
+  order: 1,
+};
+
+export default function EpochPanel() {
+  const count = signal(0);
+  return (
+    <View>
+      <Text testID="count-text">{String(count())}</Text>
+      <Button testID="inc-btn" label="Inc" onPress={() => count.set(count() + 1)} />
+    </View>
+  );
+}
+"#;
+    let (st_put, raw_put) = state
+        .in_process_request(
+            "PUT",
+            "/api/v1/workspaces/starter/panels/epoch_test/source",
+            Some(json!({ "content": tsx }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_put, 200, "{raw_put}");
+
+    let (st_m, raw_m) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/panels/epoch_test/mount",
+            Some(json!({ "workbench": { "active_section": "overview" }, "paused": false }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_m, 200, "{raw_m}");
+    let mount_v: Value = serde_json::from_str(&raw_m).unwrap();
+    let epoch_1 = mount_v["snapshot"]["epoch"].as_u64().unwrap();
+    assert!(epoch_1 >= 1, "{mount_v}");
+    let cb_id = mount_v["snapshot"]["root"]["children"][1]["props"]["onPress"]["__cb"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Trigger two UI events so revision >= 3
+    let mut prev_rev = mount_v["snapshot"]["revision"].as_u64().unwrap();
+    for _ in 0..2 {
+        let (st_ev, raw_ev) = state
+            .in_process_request(
+                "POST",
+                "/api/v1/workspaces/starter/panels/epoch_test/event",
+                Some(json!({ "handler_id": cb_id }).to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_ev, 200, "{raw_ev}");
+        let ev_v: Value = serde_json::from_str(&raw_ev).unwrap();
+        assert_eq!(ev_v["snapshot"]["epoch"].as_u64().unwrap(), epoch_1);
+        let rev = ev_v["snapshot"]["revision"].as_u64().unwrap();
+        assert!(rev > prev_rev, "{ev_v}");
+        prev_rev = rev;
+    }
+    assert!(prev_rev >= 3, "expected revision >= 3, got {prev_rev}");
+
+    let mut events_rx = state.events_tx.subscribe();
+    let (st_rel, raw_rel) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces/starter/panels/epoch_test/reload",
+            Some(json!({ "workbench": { "active_section": "overview" }, "paused": false }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_rel, 200, "{raw_rel}");
+    let rel_v: Value = serde_json::from_str(&raw_rel).unwrap();
+    let epoch_2 = rel_v["snapshot"]["epoch"].as_u64().unwrap();
+    let rev_2 = rel_v["snapshot"]["revision"].as_u64().unwrap();
+    assert!(
+        epoch_2 > epoch_1,
+        "expected reloaded epoch ({epoch_2}) > previous epoch ({epoch_1})"
+    );
+    assert_eq!(rev_2, 1, "expected fresh VM revision to reset to 1: {rel_v}");
+
+    // Confirm PanelUpdated event was broadcast on reload
+    let mut saw_panel_updated = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(200), events_rx.recv()).await {
+            Ok(Ok(RunEvent::PanelUpdated {
+                workspace_id,
+                panel_name,
+                revision,
+            })) if workspace_id == "starter" && panel_name == "epoch_test" && revision == rev_2 => {
+                saw_panel_updated = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(saw_panel_updated, "expected RunEvent::PanelUpdated after panel reload");
+
+    state.shutdown().await;
+}
+
