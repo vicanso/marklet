@@ -13868,4 +13868,236 @@ User said: {{input.question}}. Notify {{input.webhook_url}}.
     approver.abort();
 }
 
+#[tokio::test]
+async fn step_transform_modifier_and_boolean_branch_rules() {
+    use marklet_core::config::models::ModelConfig;
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::config::tools::parse_tools_yaml;
+    use marklet_core::config::workflow::{
+        infer_input_fields, parse_workflow_markdown, validate_workflow, DiagnosticSeverity,
+    };
+    use marklet_core::engine::approval::ApprovalBroker;
+    use marklet_core::engine::events::RunStatus;
+    use marklet_core::engine::runner::{execute_workflow_run, ExecuteRunParams};
+    use marklet_core::registry::ToolRegistry;
+    use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use tokio::sync::broadcast;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let ws_dir = tmp.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+
+    let tools = parse_tools_yaml(
+        r#"tools:
+  - name: fetch_scores
+    type: bash
+    description: emit raw items JSON
+    command: /bin/sh
+    args:
+      - "-c"
+      - 'printf "{\"items\":[{\"id\":\"a\",\"score\":90},{\"id\":\"b\",\"score\":40}]}"'
+  - name: score_one
+    type: bash
+    description: score single item
+    command: /bin/sh
+    args:
+      - "-c"
+      - 'printf "{\"id\":\"{{id}}\",\"ok\":true}"'
+  - name: emit_ok
+    type: bash
+    description: emit static ok
+    command: /bin/sh
+    args:
+      - "-c"
+      - 'printf "{\"result\":\"{{msg}}\"}"'
+"#,
+        "config/tools.yaml",
+    )
+    .unwrap();
+
+    let wf_md = r#"---
+name: transform_and_rules_demo
+steps:
+  - id: fetch
+    type: tool
+    tool: fetch_scores
+    transform: |
+      (() => {
+        const min = Number(input.min_score || 0);
+        const kept = (output.items || []).filter((x) => x.score >= min);
+        return { count: kept.length, ids: kept.map((x) => x.id) };
+      })()
+    set_state:
+      kept_count: "{{steps.fetch.output.count}}"
+  - id: batch
+    type: tool
+    tool: score_one
+    foreach: "{{steps.fetch.output.ids}}"
+    args:
+      id: "{{item}}"
+    transform: "({ total: output.processed, ids: output.items.map((x) => x.output.id) })"
+    set_state:
+      batch_total: "{{steps.batch.output.total}}"
+  - id: route
+    type: branch
+    rules:
+      - when: "steps.fetch.output.count > 0 && !input.mute && Number(state.batch_total) === steps.fetch.output.count"
+        to: notify
+      - when: "steps.fetch.output.count > 0 && input.mute"
+        to: muted
+    default: __end__
+  - id: notify
+    type: tool
+    tool: emit_ok
+    args:
+      msg: "sent:{{steps.batch.output.ids.0}}:{{steps.fetch.output.count}}"
+    terminal: true
+  - id: muted
+    type: tool
+    tool: emit_ok
+    args:
+      msg: "muted"
+    terminal: true
+---
+"#;
+
+    let wf = parse_workflow_markdown(wf_md).unwrap();
+    let diags = validate_workflow(&wf, None, None);
+    assert!(diags.is_empty(), "{diags:?}");
+
+    let inferred: Vec<String> = infer_input_fields(&wf)
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    assert!(inferred.contains(&"min_score".to_string()), "{inferred:?}");
+    assert!(inferred.contains(&"mute".to_string()), "{inferred:?}");
+
+    let store = Arc::new(TursoStore::open(&tmp.path().join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_tr".to_string(),
+        name: "ws_tr".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: "2026-12-13T00:00:00Z".to_string(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+
+    let resolver = Arc::new(SecretResolver::new(home, Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry.reload(&ws_dir, &tools, &resolver, &redactor).await;
+    let models: BTreeMap<String, ModelConfig> = BTreeMap::new();
+    let (events_tx, _) = broadcast::channel(32);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let run1 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_tr_1".into(),
+        session_id: "sess_tr".into(),
+        workspace: ws.clone(),
+        workflow: wf.clone(),
+        input: json!({ "min_score": 80, "mute": false }),
+        source: "cli".into(),
+        models: models.clone(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run1.status, RunStatus::Completed, "{run1:?}");
+    assert_eq!(run1.final_output.as_deref(), Some(r#"{"result":"sent:a:1"}"#));
+    let detail1 = store.get_run_detail("trc_tr_1").await.unwrap().unwrap();
+    let route_step1 = detail1.steps.iter().find(|s| s.step_id == "route").unwrap();
+    let bd1 = route_step1.branch_decision.as_ref().unwrap();
+    assert_eq!(bd1.target_step_id, "notify");
+    assert_eq!(bd1.on_value, "true");
+
+    // High threshold filters out all items -> rules miss -> hits `default: __end__`
+    let run2 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_tr_2".into(),
+        session_id: "sess_tr".into(),
+        workspace: ws,
+        workflow: wf,
+        input: json!({ "min_score": 999, "mute": false }),
+        source: "cli".into(),
+        models,
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: broker,
+        events_tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run2.status, RunStatus::Completed, "{run2:?}");
+    let detail2 = store.get_run_detail("trc_tr_2").await.unwrap().unwrap();
+    let route_step2 = detail2.steps.iter().find(|s| s.step_id == "route").unwrap();
+    assert_eq!(route_step2.branch_decision.as_ref().unwrap().matched_case, "default");
+    assert_eq!(route_step2.branch_decision.as_ref().unwrap().target_step_id, "__end__");
+
+    // Validation diagnostics check
+    let bad_wf = parse_workflow_markdown(
+        r#"---
+name: bad_transform_and_rules
+steps:
+  - id: a
+    type: tool
+    tool: emit_ok
+    parallel: grp1
+    transform: "steps.b.output"
+  - id: b
+    type: tool
+    tool: emit_ok
+    parallel: grp1
+    transform: "invalid((("
+  - id: c
+    type: branch
+    on: "{{input.x}}"
+    cases:
+      x: b
+    rules:
+      - when: "bad syntax((("
+        to: b
+    default: missing_step
+---
+"#,
+    )
+    .unwrap();
+    let bad_diags = validate_workflow(&bad_wf, None, None);
+    let has_err = |code: &str| {
+        bad_diags
+            .iter()
+            .any(|d| d.code == code && d.severity == DiagnosticSeverity::Error)
+    };
+    assert!(has_err("PARALLEL_SIBLING_REFERENCE"), "{bad_diags:?}");
+    assert!(has_err("INVALID_TRANSFORM_EXPRESSION"), "{bad_diags:?}");
+    assert!(has_err("AMBIGUOUS_BRANCH_MODE"), "{bad_diags:?}");
+    assert!(has_err("INVALID_BRANCH_RULE"), "{bad_diags:?}");
+    assert!(has_err("UNKNOWN_BRANCH_TARGET"), "{bad_diags:?}");
+    assert!(has_err("PARALLEL_GROUP_JUMP_INTO_MIDDLE"), "{bad_diags:?}");
+}
+
+
 

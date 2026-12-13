@@ -1,3 +1,4 @@
+import { effectiveBranchCases } from "../workflow-builder/helpers/branchHelpers";
 import type {
   RunDetail,
   RunRecord,
@@ -203,9 +204,9 @@ export function computeFlowGeometry(steps: readonly StepDefinition[]): FlowGeome
     const isParallelMiddle =
       spanInfo?.role === "start" || spanInfo?.role === "middle";
 
-    // 1. Explicit branch cases
-    if (step.type === "branch" && step.cases) {
-      const entries = Object.entries(step.cases);
+    // 1. Explicit branch cases / rules
+    if (step.type === "branch") {
+      const entries = Object.entries(effectiveBranchCases(step));
       entries.forEach(([caseKey, rawTarget]) => {
         const target = rawTarget?.trim();
         if (!target) return;

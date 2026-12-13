@@ -41,11 +41,29 @@ export interface BranchTailResolution {
   editable: boolean;
 }
 
+export function effectiveBranchCases(step: StepDefinition): Record<string, string> {
+  if (Array.isArray(step.rules) && step.rules.length > 0) {
+    const out: Record<string, string> = {};
+    step.rules.forEach((rule, idx) => {
+      const label = rule.when?.trim() || `rule_${idx + 1}`;
+      const key = Object.prototype.hasOwnProperty.call(out, label)
+        ? `${label} (#${idx + 1})`
+        : label;
+      out[key] = rule.to ?? "";
+    });
+    if (step.default?.trim()) {
+      out.default = step.default.trim();
+    }
+    return out;
+  }
+  return step.cases ?? {};
+}
+
 function collectAllBranchTargets(steps: StepDefinition[]): Set<string> {
   const targets = new Set<string>();
   for (const s of steps) {
-    if (s.type !== "branch" || !s.cases) continue;
-    for (const target of Object.values(s.cases)) {
+    if (s.type !== "branch") continue;
+    for (const target of Object.values(effectiveBranchCases(s))) {
       const t = target?.trim();
       if (t && t !== "__end__") targets.add(t);
     }

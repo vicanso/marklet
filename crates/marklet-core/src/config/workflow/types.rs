@@ -120,6 +120,14 @@ pub struct ConversationPolicy {
     pub max_chars: usize,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchRule {
+    #[serde(default)]
+    pub when: String,
+    #[serde(default)]
+    pub to: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StepDefinition {
     pub id: String,
@@ -171,6 +179,12 @@ pub struct StepDefinition {
     pub on: Option<String>,
     #[serde(default)]
     pub cases: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<BranchRule>,
+    #[serde(default, rename = "default", skip_serializing_if = "Option::is_none")]
+    pub default_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<String>,
     #[serde(default)]
     pub next: Option<String>,
     #[serde(default)]

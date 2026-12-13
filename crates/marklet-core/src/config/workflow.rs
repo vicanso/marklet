@@ -1,4 +1,5 @@
 mod inference;
+mod js_expr;
 mod parser;
 mod types;
 mod validate_actors;
@@ -12,12 +13,13 @@ pub use inference::{
     collect_workspace_workflows, extract_workflow_call_targets, infer_input_fields,
     infer_input_fields_with_workspace, is_allowed_tool, tool_pattern_matches,
 };
+pub use js_expr::{build_js_steps_object, check_js_expression_syntax, eval_workflow_js_expression};
 pub use parser::parse_workflow_markdown;
 pub use types::{
     compile_trigger_glob, expand_tilde_path, parse_approval_timeout, parse_conversation_policy,
     parse_conversation_ttl_ms, parse_duration_ms, parse_input_step_timeout, parse_kv_ttl_ms,
     parse_step_timeout, parse_token_budget, parse_workflow_timeout, ActorMappingConfig,
-    CitationMode, ConversationKeyConfig, ConversationPolicy, ConversationPolicyInput,
+    BranchRule, CitationMode, ConversationKeyConfig, ConversationPolicy, ConversationPolicyInput,
     DiagnosticSeverity, InferredInputField, NormalizedTokenBudget, ParsedWorkflow, PromptSection,
     RetryPolicy, StepDefinition, StepType, TokenBudgetStatus, TriggerConfig, TriggerGlobRegex,
     WorkflowDiagnostic, WorkflowFrontmatter, WorkflowTokenBudgetInput, BRANCH_EMPTY_CASE,

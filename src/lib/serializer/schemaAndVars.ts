@@ -383,6 +383,17 @@ export function renameStepIdAndReferences(
       on_error: s.on_error?.trim() === oldId ? newId : s.on_error,
       on_limit: s.on_limit?.trim() === oldId ? newId : s.on_limit,
       cases: updatedCases,
+      rules: s.rules
+        ? s.rules.map((r) => ({
+            when: rewriteTemplateStepRefs(r.when, oldId, newId),
+            to: r.to.trim() === oldId ? newId : r.to,
+          }))
+        : s.rules,
+      default: s.default?.trim() === oldId ? newId : s.default,
+      transform:
+        typeof s.transform === "string"
+          ? rewriteTemplateStepRefs(s.transform, oldId, newId)
+          : s.transform,
       on: typeof s.on === "string" ? rewriteTemplateStepRefs(s.on, oldId, newId) : s.on,
       workflow:
         typeof s.workflow === "string"

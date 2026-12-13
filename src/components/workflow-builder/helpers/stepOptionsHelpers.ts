@@ -364,6 +364,9 @@ export function buildStepSummary(step: StepDefinition, doc: EditableWorkflowDoc)
     return L(`${cnt} routes`, `${cnt} 条工作流路由`);
   }
   if (step.type === "branch") {
+    if (Array.isArray(step.rules) && step.rules.length > 0) {
+      return L(`${step.rules.length} branch rules`, `${step.rules.length} 条条件分支`);
+    }
     const expr = step.on?.trim();
     return expr
       ? L(`On: ${expr}`, `判断: ${expr}`)
@@ -681,6 +684,7 @@ export function countStepAdvancedConfig(step: StepDefinition): number {
   if (isAction && step.next && step.next.trim()) count += 1;
   if (isAction && step.terminal) count += 1;
   if (step.set_state && Object.keys(step.set_state).length > 0) count += 1;
+  if (isAction && step.transform && step.transform.trim()) count += 1;
   if (isAction && step.append_context) count += 1;
   if (typeof step.max_visits === "number" || (step.on_limit && step.on_limit.trim())) count += 1;
 

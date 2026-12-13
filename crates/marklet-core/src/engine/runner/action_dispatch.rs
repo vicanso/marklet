@@ -7,8 +7,11 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::secrets::SecretRedactor;
 use crate::config::template::{RunContext, TemplateScope};
-use crate::config::workflow::{StepDefinition, StepType};
+use crate::config::workflow::{
+    build_js_steps_object, eval_workflow_js_expression, StepDefinition, StepType,
+};
 use crate::llm::TokenUsage;
 
 use super::super::events::{BranchDecision, CitationRecord, RunRecord, RunStatus, ToolCallTrace};
@@ -272,6 +275,57 @@ async fn execute_foreach_item(
     }
 }
 
+async fn apply_step_transform(
+    expr: &str,
+    raw_text: &str,
+    parsed_val: Option<&Value>,
+    ctx_snapshot: &RunContext,
+    redactor: &SecretRedactor,
+) -> Result<(String, Value), String> {
+    let expr_owned = expr.to_string();
+    let raw_output_val = Value::String(raw_text.to_string());
+    let output_val = parsed_val
+        .cloned()
+        .or_else(|| serde_json::from_str::<Value>(raw_text).ok())
+        .unwrap_or_else(|| raw_output_val.clone());
+    let input_val = ctx_snapshot.input.clone();
+    let steps_val = build_js_steps_object(ctx_snapshot);
+    let state_val = Value::Object(ctx_snapshot.state.clone());
+    let item_val = ctx_snapshot
+        .item
+        .as_ref()
+        .map(|(_, v)| v.clone())
+        .unwrap_or(Value::Null);
+    let index_val = ctx_snapshot
+        .item_index
+        .map(Value::from)
+        .unwrap_or(Value::Null);
+
+    let evaluated = tokio::task::spawn_blocking(move || {
+        eval_workflow_js_expression(
+            &expr_owned,
+            &[
+                ("output", output_val),
+                ("raw_output", raw_output_val),
+                ("input", input_val),
+                ("steps", steps_val),
+                ("state", state_val),
+                ("item", item_val),
+                ("index", index_val),
+            ],
+        )
+    })
+    .await
+    .map_err(|e| format!("transform worker failed: {e}"))??;
+
+    let redacted_val = redactor.redact_json(&evaluated);
+    let rendered_text = match &redacted_val {
+        Value::String(s) => s.clone(),
+        _ => serde_json::to_string(&redacted_val).unwrap_or_else(|_| redacted_val.to_string()),
+    };
+    Ok((rendered_text, redacted_val))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_action_step_core(
     params: &ExecuteRunParams,
@@ -491,38 +545,74 @@ pub(super) async fn execute_action_step_core(
                             "skipped": skipped,
                             "failed": failed
                         });
-                        let agg_str = if items.is_empty() {
+                        let raw_agg_str = if items.is_empty() {
                             "No items to process (0)".to_string()
                         } else {
                             serde_json::to_string_pretty(&agg)
                                 .unwrap_or_else(|_| agg.to_string())
                         };
-                        should_record_output = true;
-                        ctx_parsed = Some(agg.clone());
-                        if step_def.append_context && !items.is_empty() {
-                            append_evidence = Some(agg_str.clone());
-                        }
-                        if step_def.set_state.is_empty() {
-                            status = RunStatus::Completed;
-                            output_text = agg_str.clone();
-                            output_json = Some(agg);
-                            last_output = Some(agg_str);
+                        let transform_res = if let Some(expr) = step_def
+                            .transform
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            apply_step_transform(
+                                expr,
+                                &raw_agg_str,
+                                Some(&agg),
+                                ctx_snapshot,
+                                &params.redactor,
+                            )
+                            .await
                         } else {
-                            let base_scope = TemplateScope::new(ctx_snapshot);
-                            let state_scope =
-                                base_scope.with_step_output(&step_def.id, &agg_str, ctx_parsed.as_ref());
-                            match eval_set_state_entries(&step_def.set_state, &state_scope) {
-                                Err(e) => {
-                                    output_text = agg_str;
-                                    output_json = Some(agg);
-                                    step_level_failure = Some(e);
+                            Ok((raw_agg_str, agg))
+                        };
+                        match transform_res {
+                            Err(e) => {
+                                output_text = serde_json::to_string_pretty(&serde_json::json!({
+                                    "items": Vec::<Value>::new(),
+                                    "processed": processed,
+                                    "skipped": skipped,
+                                    "failed": failed
+                                }))
+                                .unwrap_or_default();
+                                step_level_failure = Some(format!("transform_error: {e}"));
+                            }
+                            Ok((agg_str, final_val)) => {
+                                should_record_output = true;
+                                ctx_parsed = Some(final_val.clone());
+                                if step_def.append_context
+                                    && (!items.is_empty() || step_def.transform.is_some())
+                                {
+                                    append_evidence = Some(agg_str.clone());
                                 }
-                                Ok(entries) => {
-                                    resolved_state = entries;
+                                if step_def.set_state.is_empty() {
                                     status = RunStatus::Completed;
                                     output_text = agg_str.clone();
-                                    output_json = Some(agg);
+                                    output_json = Some(final_val);
                                     last_output = Some(agg_str);
+                                } else {
+                                    let base_scope = TemplateScope::new(ctx_snapshot);
+                                    let state_scope = base_scope.with_step_output(
+                                        &step_def.id,
+                                        &agg_str,
+                                        ctx_parsed.as_ref(),
+                                    );
+                                    match eval_set_state_entries(&step_def.set_state, &state_scope) {
+                                        Err(e) => {
+                                            output_text = agg_str;
+                                            output_json = Some(final_val);
+                                            step_level_failure = Some(e);
+                                        }
+                                        Ok(entries) => {
+                                            resolved_state = entries;
+                                            status = RunStatus::Completed;
+                                            output_text = agg_str.clone();
+                                            output_json = Some(final_val);
+                                            last_output = Some(agg_str);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -685,34 +775,63 @@ pub(super) async fn execute_action_step_core(
                                 .await;
                         }
 
-                        should_record_output = true;
-                        ctx_parsed = cp.or_else(|| oj.clone());
-                        if step_def.append_context && !ot.trim().is_empty() {
-                            append_evidence = Some(ot.clone());
-                        }
-                        if step_def.set_state.is_empty() {
-                            status = RunStatus::Completed;
-                            output_text = ot.clone();
-                            output_json = oj;
-                            last_output = Some(ot);
-                        } else {
-                            let state_scope = base_scope.with_step_output(
-                                &step_def.id,
+                        let base_parsed = cp.or_else(|| oj.clone());
+                        let transform_res = if let Some(expr) = step_def
+                            .transform
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            apply_step_transform(
+                                expr,
                                 &ot,
-                                ctx_parsed.as_ref(),
-                            );
-                            match eval_set_state_entries(&step_def.set_state, &state_scope) {
-                                Err(e) => {
-                                    output_text = ot;
-                                    output_json = oj;
-                                    step_level_failure = Some(e);
+                                base_parsed.as_ref(),
+                                ctx_snapshot,
+                                &params.redactor,
+                            )
+                            .await
+                            .map(|(txt, val)| (txt, Some(val.clone()), Some(val)))
+                        } else {
+                            Ok((ot, oj, base_parsed))
+                        };
+
+                        match transform_res {
+                            Err(e) => {
+                                output_text = String::new();
+                                output_json = None;
+                                step_level_failure = Some(format!("transform_error: {e}"));
+                            }
+                            Ok((final_text, final_json, final_ctx_parsed)) => {
+                                should_record_output = true;
+                                ctx_parsed = final_ctx_parsed;
+                                if step_def.append_context && !final_text.trim().is_empty() {
+                                    append_evidence = Some(final_text.clone());
                                 }
-                                Ok(entries) => {
-                                    resolved_state = entries;
+                                if step_def.set_state.is_empty() {
                                     status = RunStatus::Completed;
-                                    output_text = ot.clone();
-                                    output_json = oj;
-                                    last_output = Some(ot);
+                                    output_text = final_text.clone();
+                                    output_json = final_json;
+                                    last_output = Some(final_text);
+                                } else {
+                                    let state_scope = base_scope.with_step_output(
+                                        &step_def.id,
+                                        &final_text,
+                                        ctx_parsed.as_ref(),
+                                    );
+                                    match eval_set_state_entries(&step_def.set_state, &state_scope) {
+                                        Err(e) => {
+                                            output_text = final_text;
+                                            output_json = final_json;
+                                            step_level_failure = Some(e);
+                                        }
+                                        Ok(entries) => {
+                                            resolved_state = entries;
+                                            status = RunStatus::Completed;
+                                            output_text = final_text.clone();
+                                            output_json = final_json;
+                                            last_output = Some(final_text);
+                                        }
+                                    }
                                 }
                             }
                         }

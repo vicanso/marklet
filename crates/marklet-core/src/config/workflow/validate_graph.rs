@@ -295,10 +295,29 @@ fn validate_parallel_groups(
                     }
                 }
             }
+            if let Some(transform_expr) = member.transform.as_deref() {
+                for cap in step_ref_re.captures_iter(transform_expr) {
+                    let ref_id = &cap[1];
+                    if ref_id != member.id
+                        && group_member_ids.contains(ref_id)
+                        && reported_siblings.insert(ref_id.to_string())
+                    {
+                        diags.push(diag(
+                            m_line,
+                            DiagnosticSeverity::Error,
+                            "PARALLEL_SIBLING_REFERENCE",
+                            format!(
+                                "Parallel group member `{}` cannot reference sibling `{ref_id}` in the same group `{}`",
+                                member.id, sp.group
+                            ),
+                        ));
+                    }
+                }
+            }
         }
     }
 
-    // Reject jumps (`next`, `on_error`, `on_limit`, `branch.cases`) into non-first parallel members
+    // Reject jumps (`next`, `on_error`, `on_limit`, `branch.cases`, `branch.rules`, `branch.default`) into non-first parallel members
     for step in &wf.steps {
         let s_line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
         let mut jump_targets: Vec<&str> = Vec::new();
@@ -314,6 +333,12 @@ fn validate_parallel_groups(
         if step.step_type == StepType::Branch {
             for t in step.cases.values() {
                 jump_targets.push(t.as_str());
+            }
+            for rule in &step.rules {
+                jump_targets.push(rule.to.as_str());
+            }
+            if let Some(t) = step.default_target.as_deref() {
+                jump_targets.push(t);
             }
         }
         for target in jump_targets {
@@ -362,12 +387,16 @@ fn validate_partials_and_field_refs(
             step.workflow.as_deref(),
             step.foreach.as_deref(),
             step.checkpoint_key.as_deref(),
+            step.transform.as_deref(),
             step.conversation.as_ref().map(|c| c.key.as_str()),
         ]
         .into_iter()
         .flatten()
         {
             yaml_scan_texts.push((line, expr.to_string()));
+        }
+        for rule in &step.rules {
+            yaml_scan_texts.push((line, rule.when.clone()));
         }
     }
     let mut scan_texts: Vec<(u32, String)> = Vec::new();
@@ -560,6 +589,10 @@ fn validate_output_schema_compatibility(
             continue;
         }
         let line = wf.step_lines.get(&step.id).copied().unwrap_or(1);
+        if step.transform.is_some() && !matches!(step.step_type, StepType::End | StepType::Branch) {
+            push_unverified_output_schema(&step.id, line, diags);
+            continue;
+        }
         match step.step_type {
             StepType::Llm => {
                 if let Some(props) = step

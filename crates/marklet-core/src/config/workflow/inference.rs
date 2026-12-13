@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
+use regex::Regex;
 use serde_json::Value;
 
 use crate::config::template::{expand_prompt_partials, extract_input_fields_from_str};
@@ -127,6 +129,21 @@ pub fn infer_input_fields_with_workspace(
         .flatten()
         {
             names.extend(extract_input_fields_from_str(expr));
+        }
+        static JS_INPUT_RE: OnceLock<Regex> = OnceLock::new();
+        let js_input_re = JS_INPUT_RE.get_or_init(|| {
+            Regex::new(r"(?:^|[^A-Za-z0-9_.])input\.([A-Za-z0-9_]+)").expect("regex")
+        });
+        for js_expr in step
+            .transform
+            .as_deref()
+            .into_iter()
+            .chain(step.rules.iter().map(|r| r.when.as_str()))
+        {
+            names.extend(extract_input_fields_from_str(js_expr));
+            for cap in js_input_re.captures_iter(js_expr) {
+                names.insert(cap[1].to_string());
+            }
         }
     }
     for section in wf.prompts.values() {

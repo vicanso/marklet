@@ -9,7 +9,10 @@ use crate::config::template::{
     expand_prompt_partials_with_home, render_json_value_with_scope, render_string, render_string_with_scope,
     EvidenceEntry, RunContext, StepOutputValue, TemplateScope,
 };
-use crate::config::workflow::{resolve_case_map, StepDefinition, StepType, END_TARGET_ID};
+use crate::config::workflow::{
+    build_js_steps_object, eval_workflow_js_expression, resolve_case_map, StepDefinition, StepType,
+    END_TARGET_ID,
+};
 use crate::llm::TokenUsage;
 use crate::registry::bash::truncate_chars;
 use crate::store::trace_jsonl::append_step_traces_async;
@@ -104,8 +107,18 @@ pub(super) fn build_step_meta(
     obj
 }
 
+fn is_js_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0 && !x.is_nan()),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_control_step(
+pub(super) async fn execute_control_step(
     params: &ExecuteRunParams,
     step_def: &StepDefinition,
     ctx: &mut RunContext,
@@ -118,26 +131,109 @@ pub(super) fn execute_control_step(
 ) {
     match step_def.step_type {
         StepType::Branch => {
-            let on_tpl = step_def.on.as_deref().unwrap_or("");
-            match render_string(on_tpl, ctx) {
-                Err(e) => {
-                    step_record.status = RunStatus::Failed;
-                    step_record.error = Some(e.to_string());
-                }
-                Ok(val) => {
-                    let trimmed = val.trim().to_string();
-                    step_record.input_summary = format!("on={trimmed}");
-                    match resolve_case_map(&step_def.cases, &trimmed) {
-                        None => {
-                            step_record.status = RunStatus::Failed;
-                            step_record.error = Some(format!(
-                                "case_not_matched: Branch `{}` value `{trimmed}` matched no case and no `default`",
-                                step_def.id
+            let route_outcome: Result<(String, String, String, String), String> = if !step_def
+                .rules
+                .is_empty()
+            {
+                let input_val = ctx.input.clone();
+                let steps_val = build_js_steps_object(ctx);
+                let state_val = Value::Object(ctx.state.clone());
+                let rules = step_def.rules.clone();
+                let default_target = step_def
+                    .default_target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let step_id = step_def.id.clone();
+                tokio::task::spawn_blocking(move || {
+                    for rule in &rules {
+                        let val = eval_workflow_js_expression(
+                            &rule.when,
+                            &[
+                                ("input", input_val.clone()),
+                                ("steps", steps_val.clone()),
+                                ("state", state_val.clone()),
+                            ],
+                        )?;
+                        if is_js_truthy(&val) {
+                            let matched = rule.when.trim().to_string();
+                            return Ok((
+                                format!("when={matched}"),
+                                "true".to_string(),
+                                matched,
+                                rule.to.trim().to_string(),
                             ));
                         }
-                        Some((matched_case, target_ref)) => {
-                            let target_id = target_ref.clone();
-                            if target_id == END_TARGET_ID {
+                    }
+                    if let Some(def) = default_target {
+                        Ok((
+                            "rules=default".to_string(),
+                            "false".to_string(),
+                            "default".to_string(),
+                            def,
+                        ))
+                    } else {
+                        Err(format!(
+                            "case_not_matched: Branch `{step_id}` matched no rule and no `default`"
+                        ))
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("branch rules worker failed: {e}")))
+            } else {
+                let on_tpl = step_def.on.as_deref().unwrap_or("");
+                match render_string(on_tpl, ctx) {
+                    Err(e) => Err(e.to_string()),
+                    Ok(val) => {
+                        let trimmed = val.trim().to_string();
+                        match resolve_case_map(&step_def.cases, &trimmed) {
+                            None => Err(format!(
+                                "case_not_matched: Branch `{}` value `{trimmed}` matched no case and no `default`",
+                                step_def.id
+                            )),
+                            Some((matched_case, target_ref)) => Ok((
+                                format!("on={trimmed}"),
+                                trimmed,
+                                matched_case,
+                                target_ref.clone(),
+                            )),
+                        }
+                    }
+                }
+            };
+
+            match route_outcome {
+                Err(e) => {
+                    step_record.status = RunStatus::Failed;
+                    step_record.error = Some(e);
+                }
+                Ok((summary, on_value, matched_case, target_id)) => {
+                    step_record.input_summary = summary;
+                    if target_id == END_TARGET_ID {
+                        if let Err(e) = apply_set_state(&step_def.set_state, ctx) {
+                            step_record.status = RunStatus::Failed;
+                            step_record.error = Some(e);
+                        } else {
+                            step_record.status = RunStatus::Completed;
+                            step_record.output_text = target_id.clone();
+                            step_record.branch_decision = Some(BranchDecision {
+                                on_value,
+                                matched_case,
+                                target_step_id: target_id,
+                            });
+                            *should_terminate = true;
+                        }
+                    } else {
+                        match step_index_map.get(&target_id).copied() {
+                            None => {
+                                step_record.status = RunStatus::Failed;
+                                step_record.error = Some(format!(
+                                    "Branch `{}` target `{target_id}` not found",
+                                    step_def.id
+                                ));
+                            }
+                            Some(target_idx) => {
                                 if let Err(e) = apply_set_state(&step_def.set_state, ctx) {
                                     step_record.status = RunStatus::Failed;
                                     step_record.error = Some(e);
@@ -145,36 +241,11 @@ pub(super) fn execute_control_step(
                                     step_record.status = RunStatus::Completed;
                                     step_record.output_text = target_id.clone();
                                     step_record.branch_decision = Some(BranchDecision {
-                                        on_value: trimmed,
+                                        on_value,
                                         matched_case,
                                         target_step_id: target_id,
                                     });
-                                    *should_terminate = true;
-                                }
-                            } else {
-                                match step_index_map.get(&target_id).copied() {
-                                    None => {
-                                        step_record.status = RunStatus::Failed;
-                                        step_record.error = Some(format!(
-                                            "Branch `{}` target `{target_id}` not found",
-                                            step_def.id
-                                        ));
-                                    }
-                                    Some(target_idx) => {
-                                        if let Err(e) = apply_set_state(&step_def.set_state, ctx) {
-                                            step_record.status = RunStatus::Failed;
-                                            step_record.error = Some(e);
-                                        } else {
-                                            step_record.status = RunStatus::Completed;
-                                            step_record.output_text = target_id.clone();
-                                            step_record.branch_decision = Some(BranchDecision {
-                                                on_value: trimmed,
-                                                matched_case,
-                                                target_step_id: target_id,
-                                            });
-                                            *next_cursor = Some(target_idx);
-                                        }
-                                    }
+                                    *next_cursor = Some(target_idx);
                                 }
                             }
                         }

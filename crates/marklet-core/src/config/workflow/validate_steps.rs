@@ -7,6 +7,7 @@ use crate::config::models::ModelKind;
 use crate::config::template::has_partial_syntax;
 
 use super::inference::tool_pattern_matches;
+use super::js_expr::check_js_expression_syntax;
 use super::types::{
     parse_input_step_timeout, parse_step_timeout, CitationMode, DiagnosticSeverity, ParsedWorkflow,
     StepDefinition, StepType, WorkflowDiagnostic, BRANCH_EMPTY_CASE, BRANCH_NON_EMPTY_CASE,
@@ -242,6 +243,7 @@ fn validate_step_field_matrix(
             (step.next.is_some(), "next"),
             (step.terminal, "terminal"),
             (step.concurrency.is_some(), "concurrency"),
+            (step.transform.is_some(), "transform"),
         ] {
             if present {
                 diags.push(disallow_diag(name));
@@ -338,6 +340,28 @@ fn validate_step_field_matrix(
     }
     if step.form_schema.is_some() && step.step_type != StepType::Input {
         diags.push(disallow_diag("form_schema"));
+    }
+    if (!step.rules.is_empty() || step.default_target.is_some()) && step.step_type != StepType::Branch {
+        if !step.rules.is_empty() {
+            diags.push(disallow_diag("rules"));
+        }
+        if step.default_target.is_some() {
+            diags.push(disallow_diag("default"));
+        }
+    }
+    if !matches!(step.step_type, StepType::Branch | StepType::End)
+        && let Some(expr) = step.transform.as_deref()
+        && let Err(err) = check_js_expression_syntax(
+            expr,
+            &["output", "raw_output", "input", "steps", "state", "item", "index"],
+        )
+    {
+        diags.push(diag(
+            line,
+            DiagnosticSeverity::Error,
+            "INVALID_TRANSFORM_EXPRESSION",
+            format!("Step `{}` has invalid `transform` expression: {err}", step.id),
+        ));
     }
 
     if let Some(retry) = &step.retry {
@@ -714,52 +738,159 @@ fn validate_step_type_specific(
             }
         }
         StepType::Branch => {
-            if step.on.as_deref().unwrap_or("").trim().is_empty() {
-                diags.push(diag(
-                    line,
-                    DiagnosticSeverity::Error,
-                    "MISSING_CASE_ON",
-                    format!("Step `{}` must specify `on` expression alongside `cases`", step.id),
-                ));
-            }
-            if step.cases.is_empty() {
-                diags.push(diag(
-                    line,
-                    DiagnosticSeverity::Error,
-                    "EMPTY_CASES",
-                    format!("Step `{}` must define non-empty `cases`", step.id),
-                ));
-            } else {
-                let has_exhaustive_empty_split = (step.cases.contains_key("")
-                    || step.cases.contains_key(BRANCH_EMPTY_CASE))
-                    && step.cases.contains_key(BRANCH_NON_EMPTY_CASE);
-                if !step.cases.contains_key("default") && !has_exhaustive_empty_split {
+            if !step.rules.is_empty() {
+                let has_on = step.on.as_deref().is_some_and(|s| !s.trim().is_empty());
+                if has_on || !step.cases.is_empty() {
                     diags.push(diag(
                         line,
-                        DiagnosticSeverity::Warning,
-                        "MISSING_CASE_DEFAULT",
+                        DiagnosticSeverity::Error,
+                        "AMBIGUOUS_BRANCH_MODE",
                         format!(
-                            "Step `{}` has no `default` case; unmatched values will fail at runtime",
+                            "Branch `{}` cannot combine boolean `rules` with `on`/`cases`",
                             step.id
                         ),
                     ));
                 }
-                for (case_key, target_id) in &step.cases {
-                    if target_id == END_TARGET_ID {
-                        continue;
+                for (r_idx, rule) in step.rules.iter().enumerate() {
+                    if let Err(err) =
+                        check_js_expression_syntax(&rule.when, &["input", "steps", "state"])
+                    {
+                        diags.push(diag(
+                            line,
+                            DiagnosticSeverity::Error,
+                            "INVALID_BRANCH_RULE",
+                            format!(
+                                "Branch `{}` rule #{} has invalid `when` expression: {err}",
+                                step.id,
+                                r_idx + 1
+                            ),
+                        ));
                     }
-                    if !step_index.contains_key(target_id) {
+                    let target_id = rule.to.trim();
+                    if target_id.is_empty() {
                         diags.push(diag(
                             line,
                             DiagnosticSeverity::Error,
                             "UNKNOWN_BRANCH_TARGET",
                             format!(
-                                "Branch `{}` case `{case_key}` targets missing step `{target_id}`",
+                                "Branch `{}` rule #{} must specify non-empty `to` target",
+                                step.id,
+                                r_idx + 1
+                            ),
+                        ));
+                    } else if target_id != END_TARGET_ID {
+                        if !step_index.contains_key(target_id) {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Error,
+                                "UNKNOWN_BRANCH_TARGET",
+                                format!(
+                                    "Branch `{}` rule #{} targets missing step `{target_id}`",
+                                    step.id,
+                                    r_idx + 1
+                                ),
+                            ));
+                        } else {
+                            branch_targets.insert(target_id.to_string());
+                        }
+                    }
+                }
+                match step.default_target.as_deref().map(str::trim) {
+                    None => {
+                        diags.push(diag(
+                            line,
+                            DiagnosticSeverity::Warning,
+                            "MISSING_CASE_DEFAULT",
+                            format!(
+                                "Step `{}` has no `default` target; unmatched rules will fail at runtime",
                                 step.id
                             ),
                         ));
-                    } else {
-                        branch_targets.insert(target_id.clone());
+                    }
+                    Some("") => {
+                        diags.push(diag(
+                            line,
+                            DiagnosticSeverity::Error,
+                            "UNKNOWN_BRANCH_TARGET",
+                            format!("Branch `{}` `default` target cannot be empty", step.id),
+                        ));
+                    }
+                    Some(target_id) if target_id != END_TARGET_ID => {
+                        if !step_index.contains_key(target_id) {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Error,
+                                "UNKNOWN_BRANCH_TARGET",
+                                format!(
+                                    "Branch `{}` `default` targets missing step `{target_id}`",
+                                    step.id
+                                ),
+                            ));
+                        } else {
+                            branch_targets.insert(target_id.to_string());
+                        }
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                if step.default_target.is_some() {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "AMBIGUOUS_BRANCH_MODE",
+                        format!(
+                            "Branch `{}` specifies `default` without `rules`; put `default` inside `cases` or define `rules`",
+                            step.id
+                        ),
+                    ));
+                }
+                if step.on.as_deref().unwrap_or("").trim().is_empty() {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "MISSING_CASE_ON",
+                        format!("Step `{}` must specify `on` expression alongside `cases`", step.id),
+                    ));
+                }
+                if step.cases.is_empty() {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "EMPTY_CASES",
+                        format!("Step `{}` must define non-empty `cases`", step.id),
+                    ));
+                } else {
+                    let has_exhaustive_empty_split = (step.cases.contains_key("")
+                        || step.cases.contains_key(BRANCH_EMPTY_CASE))
+                        && step.cases.contains_key(BRANCH_NON_EMPTY_CASE);
+                    if !step.cases.contains_key("default") && !has_exhaustive_empty_split {
+                        diags.push(diag(
+                            line,
+                            DiagnosticSeverity::Warning,
+                            "MISSING_CASE_DEFAULT",
+                            format!(
+                                "Step `{}` has no `default` case; unmatched values will fail at runtime",
+                                step.id
+                            ),
+                        ));
+                    }
+                    for (case_key, target_id) in &step.cases {
+                        if target_id == END_TARGET_ID {
+                            continue;
+                        }
+                        if !step_index.contains_key(target_id) {
+                            diags.push(diag(
+                                line,
+                                DiagnosticSeverity::Error,
+                                "UNKNOWN_BRANCH_TARGET",
+                                format!(
+                                    "Branch `{}` case `{case_key}` targets missing step `{target_id}`",
+                                    step.id
+                                ),
+                            ));
+                        } else {
+                            branch_targets.insert(target_id.clone());
+                        }
                     }
                 }
             }

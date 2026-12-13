@@ -191,6 +191,12 @@ export function parsedToEditableDoc(
           : undefined,
       on: st.on ?? undefined,
       cases: st.cases ? { ...st.cases } : undefined,
+      rules:
+        st.type === "branch" && Array.isArray(st.rules) && st.rules.length > 0
+          ? st.rules.map((r) => ({ when: String(r.when ?? ""), to: String(r.to ?? "") }))
+          : undefined,
+      default: st.type === "branch" ? (st.default ?? undefined) : undefined,
+      transform: isAction ? (st.transform ?? undefined) : undefined,
       next: isAction ? (st.next ?? undefined) : undefined,
       max_visits: typeof st.max_visits === "number" ? st.max_visits : undefined,
       on_limit: st.on_limit ?? undefined,
@@ -362,10 +368,21 @@ function serializeStepYaml(step: StepDefinition): string[] {
       lines.push(...serializeYamlKeyValue("    ", 4, "output_schema", step.output_schema));
     }
   } else if (step.type === "branch") {
-    if (step.on !== undefined && step.on !== null) {
-      lines.push(`    on: ${JSON.stringify(step.on)}`);
+    if (Array.isArray(step.rules) && step.rules.length > 0) {
+      lines.push("    rules:");
+      for (const rule of step.rules) {
+        lines.push(`      - when: ${JSON.stringify(String(rule.when ?? ""))}`);
+        lines.push(`        to: ${formatYamlScalar(String(rule.to ?? "").trim())}`);
+      }
+      if (step.default && step.default.trim()) {
+        lines.push(`    default: ${formatYamlScalar(step.default.trim())}`);
+      }
+    } else {
+      if (step.on !== undefined && step.on !== null) {
+        lines.push(`    on: ${JSON.stringify(step.on)}`);
+      }
+      lines.push(...serializeStringMapYaml("cases", step.cases));
     }
-    lines.push(...serializeStringMapYaml("cases", step.cases));
   } else if (step.type === "workflow") {
     if (step.workflow && step.workflow.trim()) {
       lines.push(`    workflow: ${formatYamlScalar(step.workflow.trim())}`);
@@ -449,6 +466,9 @@ function serializeStepYaml(step: StepDefinition): string[] {
   }
   if (step.set_state && Object.keys(step.set_state).length > 0) {
     lines.push(...serializeYamlKeyValue("    ", 4, "set_state", step.set_state));
+  }
+  if (isAction && step.transform && step.transform.trim()) {
+    lines.push(...serializeYamlKeyValue("    ", 4, "transform", step.transform));
   }
 
   if (isAction) {

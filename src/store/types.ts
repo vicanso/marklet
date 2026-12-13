@@ -332,6 +332,11 @@ export interface StepRetryPolicy {
   backoff?: string;
 }
 
+export interface BranchRule {
+  when: string;
+  to: string;
+}
+
 export interface StepDefinition {
   id: string;
   title?: string | null;
@@ -356,6 +361,9 @@ export interface StepDefinition {
   form_schema?: unknown;
   on?: string | null;
   cases?: Record<string, string>;
+  rules?: BranchRule[];
+  default?: string | null;
+  transform?: string | null;
   next?: string | null;
   max_visits?: number | null;
   on_limit?: string | null;

@@ -1,3 +1,4 @@
+import { effectiveBranchCases } from "../workflow-builder/helpers/branchHelpers";
 import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
 import type { StepDefinition } from "../../store/types";
 import {
@@ -448,7 +449,7 @@ export function buildStructuredFlowTree(
     });
 
     if (s.type === "branch") {
-      const merged = mergeBranchCasesByTarget(s.id, s.cases);
+      const merged = mergeBranchCasesByTarget(s.id, effectiveBranchCases(s));
       mergedCasesByStepIdx.set(idx, merged);
       for (const grp of merged) {
         const targetIdx =
@@ -982,6 +983,24 @@ function replaceTargetReferences(
       changed = true;
     }
   }
+  if (updated.type === "branch" && Array.isArray(updated.rules) && updated.rules.length > 0) {
+    let rulesChanged = false;
+    const nextRules = updated.rules.map((r) => {
+      if (r.to?.trim() === oldTargetId) {
+        rulesChanged = true;
+        return { ...r, to: newTargetId };
+      }
+      return r;
+    });
+    if (rulesChanged) {
+      updated = { ...updated, rules: nextRules };
+      changed = true;
+    }
+  }
+  if (updated.type === "branch" && updated.default?.trim() === oldTargetId) {
+    updated = { ...updated, default: newTargetId };
+    changed = true;
+  }
 
   if (updated.next?.trim() === oldTargetId) {
     if (newTargetId === "__end__") {
@@ -1310,9 +1329,10 @@ export function deleteStepInContext(
   const resolveSuccessor = (): string => {
     if (removed.type === "end") return "__end__";
     if (removed.type === "branch") {
-      const def = removed.cases?.default?.trim();
+      const eff = effectiveBranchCases(removed);
+      const def = eff.default?.trim();
       if (def) return def;
-      const firstVal = Object.values(removed.cases ?? {})
+      const firstVal = Object.values(eff)
         .map((v) => v?.trim())
         .find(Boolean);
       if (firstVal) return firstVal;

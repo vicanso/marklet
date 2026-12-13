@@ -768,7 +768,8 @@ async fn execute_workflow_steps_loop(
                 &mut step_record,
                 &mut next_cursor,
                 &mut should_terminate,
-            );
+            )
+            .await;
             if step_record.status != RunStatus::Completed {
                 terminal_status = step_record.status;
                 run_error = step_record.error.clone();
