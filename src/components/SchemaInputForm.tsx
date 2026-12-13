@@ -1,9 +1,18 @@
-import { effect, signal, Text, View } from "nsh";
+import { Clipboard, effect, Image, type PasteEvent, Picker, signal, Text, View } from "nsh";
+import {
+  arrayBufferToDataUrl,
+  extractAttachmentFilename,
+  fetchAttachmentPreview,
+  fileToDataUrl,
+  isDataImageUri,
+  uploadDataUrlAttachment,
+} from "../lib/attachments";
 import { L } from "../lib/i18n";
 import type { InferredInputField } from "../store/types";
 import { SecretRefInput } from "./SecretRefInput";
 import {
   alpha,
+  Button,
   cardEdge,
   Collapsible,
   colors,
@@ -12,6 +21,7 @@ import {
   Field,
   Icon,
   Input,
+  mono,
   SelectField,
   Switch,
   Textarea,
@@ -41,6 +51,7 @@ export function inferFieldsFromJsonSchema(schema: unknown): InferredInputField[]
       name,
       title: typeof prop.title === "string" ? prop.title : name,
       field_type: rawType,
+      format: typeof prop.format === "string" ? prop.format : null,
       required: requiredSet.has(name),
       description: typeof prop.description === "string" ? prop.description : null,
       default_value: prop.default,
@@ -171,6 +182,227 @@ export interface SchemaInputFormProps {
   onSubmit?: () => void;
 }
 
+function ImageInputField(props: {
+  testID?: string;
+  placeholder: string;
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit?: () => void;
+}) {
+  const uploading = signal(false);
+  const errorMsg = signal<string | null>(null);
+  const previewSrc = signal<string | null>(null);
+
+  let lastPreviewKey = "";
+  effect(() => {
+    const val = props.value.trim();
+    if (!val) {
+      lastPreviewKey = "";
+      previewSrc.set(null);
+      return;
+    }
+    if (isDataImageUri(val)) {
+      lastPreviewKey = val;
+      previewSrc.set(val);
+      return;
+    }
+    const filename = extractAttachmentFilename(val);
+    if (!filename) {
+      lastPreviewKey = "";
+      previewSrc.set(null);
+      return;
+    }
+    if (lastPreviewKey === filename) return;
+    lastPreviewKey = filename;
+    void fetchAttachmentPreview(filename)
+      .then((dataUrl) => {
+        if (lastPreviewKey === filename) {
+          previewSrc.set(dataUrl);
+        }
+      })
+      .catch(() => {
+        if (lastPreviewKey === filename) {
+          previewSrc.set(null);
+        }
+      });
+  });
+
+  const handleUploadDataUrl = async (dataUrl: string) => {
+    uploading.set(true);
+    errorMsg.set(null);
+    try {
+      const spooled = await uploadDataUrlAttachment(dataUrl);
+      previewSrc.set(dataUrl);
+      props.onChange(spooled.path);
+    } catch (err) {
+      errorMsg.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      uploading.set(false);
+    }
+  };
+
+  const handleChooseFile = async () => {
+    errorMsg.set(null);
+    try {
+      const picked = await Picker.pickFiles({
+        filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif"] }],
+        maxSize: 10 * 1024 * 1024,
+      });
+      const first = picked[0];
+      if (!first) return;
+      if (first.status === "tooLarge" || !first.file) {
+        errorMsg.set(L("Image exceeds 10 MiB limit", "图片超过 10 MiB 限制"));
+        return;
+      }
+      const dataUrl = await fileToDataUrl(first.file);
+      await handleUploadDataUrl(dataUrl);
+    } catch (err) {
+      errorMsg.set(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePasteFromClipboard = async () => {
+    errorMsg.set(null);
+    try {
+      const clipImg = await Clipboard.readImage();
+      if (clipImg?.url) {
+        const resp = await fetch(clipImg.url);
+        const buf = await resp.arrayBuffer();
+        const dataUrl = arrayBufferToDataUrl(buf, "image/png");
+        await handleUploadDataUrl(dataUrl);
+        return;
+      }
+      const clipText = (await Clipboard.readText()).trim();
+      if (isDataImageUri(clipText)) {
+        await handleUploadDataUrl(clipText);
+        return;
+      }
+      if (clipText) {
+        props.onChange(clipText);
+      } else {
+        errorMsg.set(L("Clipboard has no image or path", "剪贴板中没有图片或路径"));
+      }
+    } catch (err) {
+      errorMsg.set(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePasteEvent = (e: PasteEvent) => {
+    const pastedFile = e.files[0];
+    if (pastedFile) {
+      void fileToDataUrl(pastedFile)
+        .then((dataUrl) => handleUploadDataUrl(dataUrl))
+        .catch((err) => {
+          errorMsg.set(err instanceof Error ? err.message : String(err));
+        });
+      return;
+    }
+    const text = e.text.trim();
+    if (isDataImageUri(text)) {
+      void handleUploadDataUrl(text);
+    }
+  };
+
+  return (
+    <View style={{ gap: 8 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Input
+            testID={props.testID}
+            value={props.value}
+            placeholder={`${props.placeholder} (path, <conn>:<path>, or data:image/...)`}
+            pasteBehavior="report"
+            pasteMaxSize={10 * 1024 * 1024}
+            onPaste={(e) => {
+              if (e.files.length > 0 || isDataImageUri(e.text)) {
+                handlePasteEvent(e);
+              } else if (e.text) {
+                props.onChange(e.text);
+              }
+            }}
+            onChange={(val) => {
+              errorMsg.set(null);
+              props.onChange(val);
+            }}
+            onSubmit={props.onSubmit}
+          />
+        </View>
+        <Button
+          size="sm"
+          variant="outline"
+          icon="folder"
+          loading={uploading()}
+          label={L("Choose", "选择图片")}
+          testID={props.testID ? `${props.testID}-pick-btn` : undefined}
+          onPress={() => void handleChooseFile()}
+        />
+        <Button
+          size="sm"
+          variant="ghost"
+          icon="copy"
+          loading={uploading()}
+          label={L("Paste", "粘贴截图")}
+          testID={props.testID ? `${props.testID}-paste-btn` : undefined}
+          onPress={() => void handlePasteFromClipboard()}
+        />
+        <If when={Boolean(props.value.trim())}>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="close"
+            label={L("Clear", "清除")}
+            onPress={() => {
+              errorMsg.set(null);
+              previewSrc.set(null);
+              props.onChange("");
+            }}
+          />
+        </If>
+      </View>
+
+      <If when={Boolean(previewSrc())}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 10,
+            padding: 8,
+            borderRadius: corner.item,
+            borderCurve: "continuous",
+            borderWidth: 1,
+            borderColor: cardEdge(),
+            backgroundColor: alpha(colors.text, 0.02),
+          }}
+        >
+          <Image
+            testID={props.testID ? `${props.testID}-preview` : undefined}
+            src={previewSrc()!}
+            style={{
+              width: 56,
+              height: 56,
+              borderRadius: corner.item - 2,
+              borderCurve: "continuous",
+              objectFit: "cover",
+            }}
+          />
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text style={{ fontSize: 12, fontWeight: "500", color: colors.text }}>
+              {L("Image ready", "图片已就绪")}
+            </Text>
+            <Text style={{ fontSize: 11.5, fontFamily: mono, color: colors.faint, numberOfLines: 1 }}>
+              {props.value}
+            </Text>
+          </View>
+        </View>
+      </If>
+
+      <If when={Boolean(errorMsg())}>
+        <Text style={{ fontSize: 12, color: colors.danger }}>{errorMsg()!}</Text>
+      </If>
+    </View>
+  );
+}
+
 /** Shared schema-driven input form with typed controls and collapsible defaulted optional fields. */
 export function SchemaInputForm(props: SchemaInputFormProps) {
   const defaultsOpen = signal(false);
@@ -217,22 +449,35 @@ export function SchemaInputForm(props: SchemaInputFormProps) {
             when={field().enum_values.length > 0}
             else={
               <If
-                when={Boolean(field().secret)}
+                when={field().field_type === "string" && field().format === "image"}
                 else={
-                  <Input
-                    testID={fieldTestId(field().name)}
-                    value={props.values[field().name] ?? ""}
-                    placeholder={field().name}
-                    onChange={(val) => setFieldValue(field().name, val)}
-                    onSubmit={props.onSubmit}
-                  />
+                  <If
+                    when={Boolean(field().secret)}
+                    else={
+                      <Input
+                        testID={fieldTestId(field().name)}
+                        value={props.values[field().name] ?? ""}
+                        placeholder={field().name}
+                        onChange={(val) => setFieldValue(field().name, val)}
+                        onSubmit={props.onSubmit}
+                      />
+                    }
+                  >
+                    <SecretRefInput
+                      testID={fieldTestId(field().name)}
+                      value={props.values[field().name] ?? ""}
+                      placeholder={field().name}
+                      onChange={(val) => setFieldValue(field().name, val)}
+                    />
+                  </If>
                 }
               >
-                <SecretRefInput
+                <ImageInputField
                   testID={fieldTestId(field().name)}
-                  value={props.values[field().name] ?? ""}
                   placeholder={field().name}
+                  value={props.values[field().name] ?? ""}
                   onChange={(val) => setFieldValue(field().name, val)}
+                  onSubmit={props.onSubmit}
                 />
               </If>
             }

@@ -189,7 +189,16 @@ impl LlmProvider for MockSmartProvider {
         }
 
         // 3. Final Markdown response synthesizing tool outputs
-        let final_text = synthesize_final_reply(&user_prompt, &tool_messages);
+        let mut final_text = synthesize_final_reply(&user_prompt, &tool_messages);
+        let image_count: usize = req
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.images.len())
+            .sum();
+        if image_count > 0 {
+            final_text.push_str(&format!("\n\n[attached_images: {image_count}]"));
+        }
         stream_chunks(&final_text, req.stream_tx.as_ref()).await;
         let completion_tokens = ((final_text.len() / 4) + 16) as u64;
 

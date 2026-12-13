@@ -638,9 +638,23 @@ fn build_chat_request(req: &LlmCompletionRequest) -> (ChatRequest, usize, ToolNa
                 converted.push(GenAiChatMessage::from(tool_resp));
             }
             _ => {
-                converted.push(GenAiChatMessage::user(
-                    msg.content.clone().unwrap_or_default(),
-                ));
+                let text = msg.content.clone().unwrap_or_default();
+                if msg.images.is_empty() {
+                    converted.push(GenAiChatMessage::user(text));
+                } else {
+                    let mut parts = Vec::with_capacity(msg.images.len() + 1);
+                    if !text.is_empty() {
+                        parts.push(ContentPart::from_text(text));
+                    }
+                    for img in &msg.images {
+                        parts.push(ContentPart::from_binary_base64(
+                            img.mime_type.clone(),
+                            std::sync::Arc::<str>::from(img.data_base64.as_str()),
+                            img.name.clone(),
+                        ));
+                    }
+                    converted.push(GenAiChatMessage::user(MessageContent::from_parts(parts)));
+                }
             }
         }
     }
@@ -837,6 +851,7 @@ mod tests {
                 ChatMessage {
                     role: "assistant".to_string(),
                     content: None,
+                    images: Vec::new(),
                     tool_calls: Some(vec![ToolCallRequest {
                         id: "call_1".to_string(),
                         call_type: "function".to_string(),
@@ -850,6 +865,7 @@ mod tests {
                 ChatMessage {
                     role: "tool".to_string(),
                     content: Some("matched loginHandler".to_string()),
+                    images: Vec::new(),
                     tool_calls: None,
                     tool_call_id: Some("call_1".to_string()),
                 },
@@ -902,5 +918,31 @@ mod tests {
             &codec,
         );
         assert_eq!(mapped.function.name, "codegraph.codegraph_explore");
+    }
+
+    #[test]
+    fn build_chat_request_builds_multipart_user_message_for_images() {
+        let req = LlmCompletionRequest {
+            messages: vec![ChatMessage::user_with_images(
+                "Describe the receipt",
+                vec![crate::llm::ImageAttachment {
+                    mime_type: "image/png".to_string(),
+                    data_base64: "iVBORw0KGgo=".to_string(),
+                    name: Some("receipt.png".to_string()),
+                }],
+            )],
+            tools: Vec::new(),
+            disable_tool_calls: true,
+            output_schema: None,
+            response_format_mode: None,
+            temperature: 0.2,
+            stream_tx: None,
+        };
+        let (chat_req, _, _) = build_chat_request(&req);
+        assert_eq!(chat_req.messages.len(), 1);
+        let parts = chat_req.messages[0].content.parts();
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(parts[0], ContentPart::Text(_)));
+        assert!(matches!(parts[1], ContentPart::Binary(_)));
     }
 }

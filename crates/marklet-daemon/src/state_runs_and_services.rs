@@ -110,7 +110,8 @@ impl DaemonState {
             .await?;
             raw_input = loaded.merged_input;
         }
-        let input = apply_input_defaults(&workflow, &raw_input);
+        let mut input = apply_input_defaults(&workflow, &raw_input);
+        marklet_core::attachments::normalize_input_data_images(&self.marklet_home, &mut input)?;
         validate_run_input(&workflow, &input)?;
 
         if let Some((budget, _)) = resolve_effective_token_budget(&workflow, &rt.workspace_config) {
@@ -1176,23 +1177,28 @@ impl DaemonState {
             .iter()
             .map(|ws| std::path::PathBuf::from(&ws.path))
             .collect();
-        let (trace_log_files, trace_logs_bytes) = tokio::task::spawn_blocking(move || {
-            let mut total_files = 0usize;
-            let mut total_bytes = 0u64;
-            for ws_path in ws_paths {
-                let (files, bytes) =
-                    marklet_core::store::trace_jsonl::workspace_trace_logs_usage(&ws_path);
-                total_files += files;
-                total_bytes = total_bytes.saturating_add(bytes);
-            }
-            (total_files, total_bytes)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let marklet_home_for_stats = self.marklet_home.clone();
+        let (trace_log_files, trace_logs_bytes, attachment_bytes) =
+            tokio::task::spawn_blocking(move || {
+                let mut total_files = 0usize;
+                let mut total_bytes = 0u64;
+                for ws_path in ws_paths {
+                    let (files, bytes) =
+                        marklet_core::store::trace_jsonl::workspace_trace_logs_usage(&ws_path);
+                    total_files += files;
+                    total_bytes = total_bytes.saturating_add(bytes);
+                }
+                let (_, att_bytes) =
+                    marklet_core::attachments::attachments_dir_usage(&marklet_home_for_stats);
+                (total_files, total_bytes, att_bytes)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
 
         let total_bytes = db_bytes
             .saturating_add(wal_bytes)
-            .saturating_add(trace_logs_bytes);
+            .saturating_add(trace_logs_bytes)
+            .saturating_add(attachment_bytes);
         Ok(StorageStatsOverview {
             db_bytes,
             wal_bytes,
@@ -1222,6 +1228,8 @@ impl DaemonState {
             .map(|ws| std::path::PathBuf::from(&ws.path))
             .collect();
         let keep_days = prefs.retention.trace_log_retention_days;
+        let retention_policy = prefs.retention.clone();
+        let marklet_home_for_cleanup = self.marklet_home.clone();
         let deleted_log_files = tokio::task::spawn_blocking(move || {
             let mut removed = 0usize;
             for ws_path in ws_paths {
@@ -1231,6 +1239,10 @@ impl DaemonState {
                     );
                 removed += files_removed;
             }
+            let _ = marklet_core::store::turso::prune_expired_attachments(
+                &marklet_home_for_cleanup,
+                &retention_policy,
+            );
             removed
         })
         .await

@@ -382,6 +382,9 @@ fn validate_partials_and_field_refs(
             let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
             yaml_scan_texts.push((line, s));
         }
+        for img in &step.images {
+            yaml_scan_texts.push((line, img.clone()));
+        }
         for expr in [
             step.on.as_deref(),
             step.workflow.as_deref(),

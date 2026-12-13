@@ -34,7 +34,9 @@ export function resolveChatInputField(inputs: InferredInputField[]): string {
   for (const name of PREFERRED_CHAT_FIELDS) {
     if (inputs.some((f) => f.name === name)) return name;
   }
-  const firstStr = inputs.find((f) => f.field_type === "string" || !f.field_type);
+  const firstStr = inputs.find(
+    (f) => (f.field_type === "string" || !f.field_type) && f.format !== "image",
+  );
   return firstStr?.name || inputs[0]?.name || "message";
 }
 

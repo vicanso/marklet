@@ -328,6 +328,15 @@ pub fn validate_workflow_with_options(
         }
     }
 
+    if !wf.is_single_prompt && !wf.frontmatter_images.is_empty() {
+        diags.push(diag(
+            2,
+            DiagnosticSeverity::Error,
+            "FRONTMATTER_IMAGES_WITH_STEPS",
+            "Top-level `images` is only allowed on single-prompt workflows without `steps`; move `images` onto the target `type: llm` step",
+        ));
+    }
+
     if let Some(schema) = &wf.input_schema {
         if let Err(err) = crate::config::schema_cache::cached_validator(schema) {
             diags.push(diag(

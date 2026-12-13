@@ -10,7 +10,7 @@ import type { WorkflowScheduleModel } from "./scheduleModel";
 export interface InputFieldSchemaRow {
   name: string;
   title: string;
-  type: "string" | "number" | "integer" | "boolean";
+  type: "string" | "image" | "number" | "integer" | "boolean";
   description: string;
   defaultValue: string;
   required: boolean;
@@ -55,10 +55,13 @@ export function inputSchemaToRows(schema: unknown): InputFieldSchemaRow[] {
 
   return Object.entries(props).map(([name, def]) => {
     const rawType = typeof def?.type === "string" ? def.type : "string";
+    const rawFormat = typeof def?.format === "string" ? def.format : "";
     const type: InputFieldSchemaRow["type"] =
       rawType === "number" || rawType === "integer" || rawType === "boolean"
         ? rawType
-        : "string";
+        : rawType === "string" && rawFormat === "image"
+          ? "image"
+          : "string";
     const enumValues = Array.isArray(def?.enum)
       ? def.enum.filter((v): v is string => typeof v === "string")
       : [];
@@ -88,7 +91,8 @@ export function rowsToInputSchema(
     const key = row.name.trim();
     if (!key) continue;
 
-    const entry: Record<string, unknown> = { type: row.type };
+    const entry: Record<string, unknown> =
+      row.type === "image" ? { type: "string", format: "image" } : { type: row.type };
     if (row.title.trim() && row.title.trim() !== key) {
       entry.title = row.title.trim();
     }
@@ -146,6 +150,11 @@ export function scanInputVariables(doc: EditableWorkflowDoc): string[] {
     if (step.workflow) scanStr(step.workflow);
     if (step.foreach) scanStr(step.foreach);
     if (step.checkpoint_key) scanStr(step.checkpoint_key);
+    if (Array.isArray(step.images)) {
+      for (const img of step.images) {
+        if (typeof img === "string") scanStr(img);
+      }
+    }
     if (step.args) {
       for (const val of Object.values(step.args)) {
         scanStr(typeof val === "string" ? val : JSON.stringify(val));

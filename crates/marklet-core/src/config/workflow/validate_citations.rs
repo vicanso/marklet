@@ -59,6 +59,25 @@ fn step_directly_produces_sources(
             {
                 return true;
             }
+            if let Some(conns) = opts.connections {
+                let has_files_image = step.images.iter().any(|raw| {
+                    let trimmed = raw.trim();
+                    if let Some((prefix, rest)) = trimmed.split_once(':') {
+                        let is_win_drive =
+                            prefix.len() == 1 && prefix.bytes().all(|b| b.is_ascii_alphabetic());
+                        !is_win_drive
+                            && !rest.trim().is_empty()
+                            && conns
+                                .iter()
+                                .any(|c| c.name == prefix && c.kind == ConnectionKind::Files)
+                    } else {
+                        false
+                    }
+                });
+                if has_files_image {
+                    return true;
+                }
+            }
             step.workflows
                 .iter()
                 .any(|w| workflow_ref_produces_sources(w, opts, visited_wfs))

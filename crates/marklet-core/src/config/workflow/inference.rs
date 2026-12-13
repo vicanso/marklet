@@ -75,6 +75,10 @@ pub fn infer_input_fields_with_workspace(
                     .and_then(|v| v.as_str())
                     .unwrap_or("string")
                     .to_string();
+                let format = obj
+                    .and_then(|o| o.get("format"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
                 let description = obj
                     .and_then(|o| o.get("description"))
                     .and_then(|v| v.as_str())
@@ -98,6 +102,7 @@ pub fn infer_input_fields_with_workspace(
                     name: name.clone(),
                     title,
                     field_type,
+                    format,
                     required: required_set.contains(name),
                     description,
                     default_value,
@@ -117,6 +122,9 @@ pub fn infer_input_fields_with_workspace(
             } else {
                 names.extend(extract_input_fields_from_str(&v.to_string()));
             }
+        }
+        for img in &step.images {
+            names.extend(extract_input_fields_from_str(img));
         }
         for expr in [
             step.on.as_deref(),
@@ -164,6 +172,7 @@ pub fn infer_input_fields_with_workspace(
             title: name.clone(),
             name,
             field_type: "string".to_string(),
+            format: None,
             required: false,
             description: None,
             default_value: None,

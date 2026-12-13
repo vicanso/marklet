@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::{Duration as StdDuration, SystemTime};
 
 use chrono::{DateTime, Duration, Utc};
 
+use crate::attachments::{attachments_dir, is_valid_attachment_filename};
 use crate::config::preferences::RetentionPolicyConfig;
 use crate::engine::events::RunStatus;
 
@@ -385,4 +388,48 @@ impl TursoStore {
         drop(reader_guards);
         Ok(())
     }
+}
+
+/// Removes expired content-addressed files from `<marklet_home>/attachments` older than `run_retention_days`.
+pub fn prune_expired_attachments(
+    marklet_home: &Path,
+    policy: &RetentionPolicyConfig,
+) -> (usize, u64) {
+    let mut policy = policy.clone();
+    policy.sanitize();
+    if policy.run_retention_days == 0 {
+        return (0, 0);
+    }
+    let dir = attachments_dir(marklet_home);
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return (0, 0);
+    };
+    let max_age = StdDuration::from_secs(u64::from(policy.run_retention_days) * 86_400);
+    let Some(cutoff) = SystemTime::now().checked_sub(max_age) else {
+        return (0, 0);
+    };
+    let mut removed_files = 0usize;
+    let mut removed_bytes = 0u64;
+    for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_valid_attachment_filename(&name) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if modified < cutoff && std::fs::remove_file(entry.path()).is_ok() {
+            removed_files += 1;
+            removed_bytes = removed_bytes.saturating_add(meta.len());
+        }
+    }
+    (removed_files, removed_bytes)
 }

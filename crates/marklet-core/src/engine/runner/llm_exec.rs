@@ -1,20 +1,31 @@
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use base64::Engine as _;
 use futures::future::join_all;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::attachments::{
+    decode_data_uri_image, is_spooled_attachment_path, validate_image_bytes, MAX_IMAGE_BYTES,
+};
+use crate::config::connections::{
+    expand_tilde_path, load_connections_yaml, ConnectionConfig, ConnectionKind,
+};
 use crate::config::template::{expand_prompt_partials_with_home, render_string_with_scope, TemplateScope};
 use crate::config::workflow::StepDefinition;
 use crate::config::workspace::resolve_effective_token_budget;
 use crate::llm::{
-    build_provider, complete_with_structured_fallback, ChatMessage, LlmCompletionResponse,
-    TokenUsage,
+    build_provider, complete_with_structured_fallback, ChatMessage, ImageAttachment,
+    LlmCompletionResponse, TokenUsage,
 };
 use crate::registry::bash::truncate_chars;
+use crate::registry::connections::{
+    emit_source, files::read_files_connection_raw_bytes, SourceRecord,
+};
 
 use super::super::events::{RunEvent, RunRecord, RunStatus, ToolCallTrace};
 use super::super::journal::{JournalLookupOutcome, RunJournalSession, StepPositionContext};
@@ -59,6 +70,34 @@ pub(super) async fn execute_llm_attempt(
     )
         .map_err(|e| e.to_string())
         .and_then(|expanded| render_string_with_scope(&expanded, scope).map_err(|e| e.to_string()));
+
+    let resolved_images_res = if rendered_prompt_res.is_ok() {
+        resolve_step_images(params, run, step_def, scope)
+    } else {
+        Ok(Vec::new())
+    };
+
+    if let Some(err) = resolved_images_res.as_ref().err() {
+        let summary = rendered_prompt_res
+            .as_ref()
+            .map(|p| params.redactor.redact_str(&truncate_chars(p, 400)))
+            .unwrap_or_default();
+        return AttemptResult {
+            outcome: AttemptOutcome::FatalFailure {
+                error: err.clone(),
+                input_summary: Some(summary),
+                output_text: String::new(),
+                output_json: None,
+                branch_decision: None,
+                reasoning_text: None,
+                child_meta: None,
+            },
+            tool_calls: Vec::new(),
+            citations: Vec::new(),
+            token_usage: TokenUsage::default(),
+        };
+    }
+    let resolved_images = resolved_images_res.unwrap_or_default();
 
     if let Some(sb) = current_test_sandbox() {
         let step_key = if params.depth == 0 {
@@ -216,7 +255,7 @@ pub(super) async fn execute_llm_attempt(
     if step_def.citations.is_some() {
         messages.push(ChatMessage::system(CITATION_SYSTEM_PROMPT));
     }
-    messages.push(ChatMessage::user(rendered_prompt));
+    messages.push(ChatMessage::user_with_images(rendered_prompt, resolved_images));
     let mut final_text = String::new();
     let mut step_failed: Option<String> = None;
     let mut step_cancelled = false;
@@ -416,6 +455,7 @@ pub(super) async fn execute_llm_attempt(
                     } else {
                         Some(resp.content.clone())
                     },
+                    images: Vec::new(),
                     tool_calls: Some(resp.tool_calls.clone()),
                     tool_call_id: None,
                 });
@@ -575,4 +615,167 @@ pub(super) async fn execute_llm_attempt(
         citations: step_citations,
         token_usage: attempt_usage,
     }
+}
+
+fn is_windows_drive_prefix(prefix: &str) -> bool {
+    prefix.len() == 1 && prefix.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn is_trusted_local_image_actor(run: &RunRecord) -> bool {
+    let actor_id = run.actor.id.trim();
+    run.origin.kind != "webhook" && (actor_id.is_empty() || actor_id == "local")
+}
+
+fn resolve_step_images(
+    params: &ExecuteRunParams,
+    run: &RunRecord,
+    step_def: &StepDefinition,
+    scope: &TemplateScope<'_>,
+) -> Result<Vec<ImageAttachment>, String> {
+    if step_def.images.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let ws_dir = Path::new(&params.workspace.path);
+    let marklet_home = params.resolver.marklet_home();
+    let mut cached_connections: Option<Vec<ConnectionConfig>> = None;
+    let mut attachments = Vec::new();
+
+    for raw_tpl in &step_def.images {
+        let rendered = render_string_with_scope(raw_tpl, scope).map_err(|e| {
+            format!("image_template_error: failed rendering image expression in step `{}`: {e}", step_def.id)
+        })?;
+        let spec = rendered.trim();
+        if spec.is_empty() {
+            continue;
+        }
+
+        // Case 1: Inline base64 data:image/... URI
+        if spec.len() >= "data:image/".len()
+            && spec[.."data:image/".len()].eq_ignore_ascii_case("data:image/")
+        {
+            let bytes = decode_data_uri_image(spec)?;
+            let (mime, _) = validate_image_bytes(&bytes)?;
+            attachments.push(ImageAttachment {
+                mime_type: mime.to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                name: None,
+            });
+            continue;
+        }
+
+        // Case 2: Declared `<files_conn>:<rel_path>` reference
+        if let Some((prefix, rest)) = spec.split_once(':')
+            && !is_windows_drive_prefix(prefix)
+        {
+            if cached_connections.is_none() {
+                let loaded = load_connections_yaml(ws_dir)?;
+                cached_connections = Some(loaded.connections);
+            }
+            if let Some(conn) = cached_connections
+                .as_ref()
+                .and_then(|list| list.iter().find(|c| c.name == prefix))
+            {
+                if conn.kind != ConnectionKind::Files {
+                    return Err(format!(
+                        "invalid_step_image: image `{spec}` references non-files connection `{prefix}`"
+                    ));
+                }
+                let (bytes, rel_str) = read_files_connection_raw_bytes(
+                    ws_dir,
+                    conn,
+                    rest.trim(),
+                    MAX_IMAGE_BYTES,
+                    &params.resolver,
+                    &params.redactor,
+                )?;
+                let (mime, _) = validate_image_bytes(&bytes)?;
+                let file_name = Path::new(&rel_str)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string());
+                let _ = emit_source(SourceRecord {
+                    kind: "files".to_string(),
+                    connection: Some(conn.name.clone()),
+                    path: Some(rel_str),
+                    ..Default::default()
+                });
+                attachments.push(ImageAttachment {
+                    mime_type: mime.to_string(),
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    name: file_name,
+                });
+                continue;
+            }
+        }
+
+        // Case 3: Content-addressed spooled attachment in <marklet_home>/attachments/
+        let candidate_path = Path::new(spec);
+        if is_spooled_attachment_path(marklet_home, candidate_path) {
+            let meta = fs::metadata(candidate_path)
+                .map_err(|e| format!("image_read_error: failed accessing attachment `{spec}`: {e}"))?;
+            if meta.len() as usize > MAX_IMAGE_BYTES {
+                return Err(format!(
+                    "image_too_large: attachment `{spec}` is {} bytes, exceeding maximum {} bytes",
+                    meta.len(),
+                    MAX_IMAGE_BYTES
+                ));
+            }
+            let bytes = fs::read(candidate_path)
+                .map_err(|e| format!("image_read_error: failed reading attachment `{spec}`: {e}"))?;
+            let (mime, _) = validate_image_bytes(&bytes)?;
+            let file_name = candidate_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string());
+            attachments.push(ImageAttachment {
+                mime_type: mime.to_string(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                name: file_name,
+            });
+            continue;
+        }
+
+        // Case 4: Arbitrary local filesystem path (local trusted actor & non-webhook trigger only)
+        if !is_trusted_local_image_actor(run) {
+            let actor_id = run.actor.id.as_str();
+            return Err(format!(
+                "image_path_forbidden: external trigger `{}` / actor `{actor_id}` cannot read local path `{spec}`; pass data:image/* or <files_conn>:<path>",
+                run.origin.kind
+            ));
+        }
+        let expanded = expand_tilde_path(spec)
+            .map_err(|e| format!("image_read_error: invalid path `{spec}`: {e}"))?;
+        let local_path = if expanded.is_absolute() {
+            expanded
+        } else {
+            ws_dir.join(expanded)
+        };
+        let meta = fs::metadata(&local_path)
+            .map_err(|e| format!("image_read_error: cannot access image `{spec}`: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("image_read_error: `{spec}` is not a file"));
+        }
+        if meta.len() as usize > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "image_too_large: image `{spec}` is {} bytes, exceeding maximum {} bytes",
+                meta.len(),
+                MAX_IMAGE_BYTES
+            ));
+        }
+        let bytes = fs::read(&local_path)
+            .map_err(|e| format!("image_read_error: failed reading `{spec}`: {e}"))?;
+        let (mime, _) = validate_image_bytes(&bytes)?;
+        let file_name = local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string());
+        attachments.push(ImageAttachment {
+            mime_type: mime.to_string(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            name: file_name,
+        });
+    }
+
+    Ok(attachments)
 }

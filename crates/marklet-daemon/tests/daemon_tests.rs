@@ -11045,3 +11045,140 @@ steps:
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn attachments_upload_get_and_run_input_normalization() {
+    let dir = TempDir::new().unwrap();
+    let cfg = DaemonConfig {
+        marklet_home: dir.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    };
+    let state = DaemonState::initialize(cfg).await.unwrap();
+    let ws = state.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_dir = std::path::PathBuf::from(&ws.path);
+    std::fs::write(
+        ws_dir.join("workflows/vision_echo.md"),
+        r#"---
+name: vision_echo
+model: mock-smart
+images:
+  - "{{input.screenshot}}"
+input_schema:
+  type: object
+  properties:
+    screenshot:
+      type: string
+      format: image
+---
+Examine the screenshot.
+"#,
+    )
+    .unwrap();
+    state.reload_workspace(&ws.id).await.unwrap();
+
+    let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    let data_uri = format!("data:image/png;base64,{tiny_png_b64}");
+
+    // 1. POST /api/v1/attachments spools PNG and returns hash filename + path
+    let (st_up, raw_up) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/attachments",
+            Some(json!({ "data_url": data_uri }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_up, 200, "{raw_up}");
+    let up_val: Value = serde_json::from_str(&raw_up).unwrap();
+    let filename = up_val["filename"].as_str().unwrap().to_string();
+    let spooled_path = up_val["path"].as_str().unwrap().to_string();
+    assert_eq!(up_val["mime"], "image/png");
+    assert!(filename.ends_with(".png"));
+
+    // Reject spoofed non-image bytes
+    let (st_bad_img, _) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/attachments",
+            Some(json!({ "data_url": "data:image/png;base64,PHN2Zz48L3N2Zz4=" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_bad_img, 400);
+
+    // 2. GET /api/v1/attachments/{filename}?format=json returns data URL preview
+    let (st_get, raw_get) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/attachments/{filename}?format=json"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_get, 200, "{raw_get}");
+    let get_val: Value = serde_json::from_str(&raw_get).unwrap();
+    assert_eq!(get_val["mime"], "image/png");
+    assert!(get_val["data_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+
+    // Traversal rejected
+    let (st_trav, _) = state
+        .in_process_request("GET", "/api/v1/attachments/..%2Fstate.db", None)
+        .await
+        .unwrap();
+    assert_eq!(st_trav, 404);
+
+    // 3. POST /api/v1/runs normalizes data:image/* to spooled path before persistence
+    let (st_run, raw_run) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": ws.id,
+                    "workflow_name": "vision_echo",
+                    "input": { "screenshot": data_uri },
+                    "source": "studio"
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(st_run == 200 || st_run == 202, "{st_run}: {raw_run}");
+    let run_val: Value = serde_json::from_str(&raw_run).unwrap();
+    let trace_id = run_val["run"]["trace_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        run_val["run"]["input_json"]["screenshot"].as_str(),
+        Some(spooled_path.as_str())
+    );
+
+    let mut detail_val: Option<Value> = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        let (_, rd) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+            .await
+            .unwrap();
+        let dv: Value = serde_json::from_str(&rd).unwrap();
+        if dv["detail"]["run"]["status"] == "completed" {
+            detail_val = Some(dv["detail"].clone());
+            break;
+        }
+        assert_ne!(dv["detail"]["run"]["status"], "failed", "{dv}");
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    let detail = detail_val.expect("multimodal run completed");
+    assert!(
+        detail["run"]["final_output"]
+            .as_str()
+            .is_some_and(|out| out.contains("[attached_images: 1]")),
+        "{detail}"
+    );
+
+    state.shutdown().await;
+}
+

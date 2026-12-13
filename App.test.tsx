@@ -9996,6 +9996,123 @@ test(
   60_000,
 );
 
+test("Multimodal: serializes image input schema and step images round-trip for single and multi-step workflows", () => {
+  const fields = inferFieldsFromJsonSchema({
+    type: "object",
+    required: ["screenshot"],
+    properties: {
+      screenshot: { type: "string", format: "image", title: "Screenshot" },
+      note: { type: "string" },
+    },
+  });
+  expect(fields).toHaveLength(2);
+  expect(fields[0]?.format).toBe("image");
+
+  const singleDoc = parsedToEditableDoc({
+    name: "vision_single",
+    description: "Inspect a receipt",
+    model: "mock-smart",
+    is_single_prompt: true,
+    max_tool_steps: 5,
+    max_workflow_steps: 50,
+    input_schema: {
+      type: "object",
+      properties: {
+        screenshot: { type: "string", format: "image" },
+      },
+      required: ["screenshot"],
+    },
+    frontmatter_images: ["{{input.screenshot}}", "docs:receipt.png"],
+    steps: [
+      {
+        id: "main",
+        type: "llm",
+        images: ["{{input.screenshot}}", "docs:receipt.png"],
+        terminal: true,
+      },
+    ],
+    prompts: { main: { step_id: "main", line: 10, template: "Read the receipt." } },
+  });
+  const singleMd = serializeWorkflowMarkdown(singleDoc);
+  expect(singleMd).toContain("images:");
+  expect(singleMd).toContain("{{input.screenshot}}");
+  expect(singleMd).toContain("docs:receipt.png");
+
+  const multiDoc = convertToMultiStep(singleDoc);
+  const multiMd = serializeWorkflowMarkdown(multiDoc);
+  expect(multiMd).toContain("steps:");
+  expect(multiMd).toContain('images: ["{{input.screenshot}}", "docs:receipt.png"]');
+});
+
+test(
+  "Multimodal: SchemaInputForm uploads pasted data:image/ URI in NewRunDialog and renders thumbnail preview",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+    try {
+      await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+      await MarkletNative.request(
+        "PUT",
+        "/api/v1/workspaces/starter/workflows/ui_vision_demo",
+        JSON.stringify({
+          content: `---
+name: ui_vision_demo
+title: UI Vision Demo
+model: mock-smart
+images:
+  - "{{input.screenshot}}"
+input_schema:
+  type: object
+  required:
+    - screenshot
+  properties:
+    screenshot:
+      type: string
+      format: image
+      title: Screenshot
+---
+Inspect screenshot.
+`,
+        }),
+      );
+
+      await app.press("id:nav-workflows");
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("ui_vision_demo") || t.includes("UI Vision Demo")),
+        { timeout: 10_000 },
+      );
+
+      await app.openWithUrl("marklet://run/ui_vision_demo");
+      await app.waitFor("id:new-run-dialog", { timeout: 10_000 });
+      await app.waitFor("id:new-run-field-screenshot", { timeout: 10_000 });
+
+      const tinyPngUri =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+      await app.paste("id:new-run-field-screenshot", { text: tinyPngUri });
+
+      await app.waitFor("id:new-run-field-screenshot-preview", { timeout: 10_000 });
+      await app.waitUntil(
+        () => /attachments[\\/][0-9a-f]{64}\.png$/i.test(app.value("id:new-run-field-screenshot") ?? ""),
+        { timeout: 10_000 },
+      );
+
+      await app.press("id:modal-start-run-btn");
+      await app.waitUntil(() => !app.shows("id:new-run-dialog"), { timeout: 10_000 });
+
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("[attached_images: 1]")),
+        { timeout: 15_000 },
+      );
+    } finally {
+      app.dispose();
+    }
+  },
+  60_000,
+);
+
 
 
 

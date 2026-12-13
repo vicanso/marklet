@@ -673,3 +673,62 @@ pub(super) async fn cleanup_storage_route(
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({ "result": result })))
 }
+
+#[derive(Deserialize)]
+pub(super) struct UploadAttachmentBody {
+    data_url: String,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct GetAttachmentQuery {
+    #[serde(default)]
+    format: Option<String>,
+}
+
+pub(super) async fn upload_attachment_route(
+    State(state): State<Arc<DaemonState>>,
+    Json(body): Json<UploadAttachmentBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let spooled = marklet_core::attachments::spool_data_uri_image(&state.marklet_home, &body.data_url)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({
+        "path": spooled.path.to_string_lossy(),
+        "filename": spooled.filename,
+        "mime": spooled.mime,
+        "size_bytes": spooled.size_bytes,
+    })))
+}
+
+pub(super) async fn get_attachment_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(filename): Path<String>,
+    Query(query): Query<GetAttachmentQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    let (file_path, mime) =
+        marklet_core::attachments::resolve_attachment_file(&state.marklet_home, &filename)
+            .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    let bytes = std::fs::read(&file_path)
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, format!("failed reading attachment: {e}")))?;
+
+    if query.format.as_deref() == Some("json") {
+        let (data_url, validated_mime) = marklet_core::attachments::encode_data_uri_image(&bytes)
+            .map_err(|e| api_err(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        return Ok(Json(json!({
+            "filename": filename,
+            "mime": validated_mime,
+            "size_bytes": bytes.len(),
+            "data_url": data_url,
+        }))
+        .into_response());
+    }
+
+    Ok((
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, mime),
+            (axum::http::header::CACHE_CONTROL, "private, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response())
+}

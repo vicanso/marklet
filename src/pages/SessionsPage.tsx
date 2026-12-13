@@ -1,4 +1,5 @@
-import { batch, cleanup, Clipboard, computed, List, reduceMotion, Scroll, signal, Text, View } from "nsh";
+import { batch, cleanup, Clipboard, computed, effect, Image, List, reduceMotion, Scroll, signal, Text, View } from "nsh";
+import { extractAttachmentFilename, fetchAttachmentPreview, isDataImageUri } from "../lib/attachments";
 import { OnboardingBanner } from "../components/OnboardingBanner";
 import {
   computeEffectiveRunMetrics,
@@ -139,6 +140,60 @@ function wfTitleOrName(workflowName: string): string {
   const wf = getWorkflows().find((w) => w.name === workflowName);
   const title = wf?.title?.trim();
   return title ? title : workflowName;
+}
+
+function RunInputValueCell(props: { value: string }) {
+  const thumbSrc = signal<string | null>(null);
+  let lastKey = "";
+
+  effect(() => {
+    const val = props.value.trim();
+    if (isDataImageUri(val)) {
+      lastKey = val;
+      thumbSrc.set(val);
+      return;
+    }
+    const filename = extractAttachmentFilename(val);
+    if (!filename) {
+      lastKey = "";
+      thumbSrc.set(null);
+      return;
+    }
+    if (lastKey === filename) return;
+    lastKey = filename;
+    void fetchAttachmentPreview(filename)
+      .then((dataUrl) => {
+        if (lastKey === filename) {
+          thumbSrc.set(dataUrl);
+        }
+      })
+      .catch(() => {
+        if (lastKey === filename) {
+          thumbSrc.set(null);
+        }
+      });
+  });
+
+  return (
+    <View style={{ gap: 6 }}>
+      <Text style={{ fontSize: 13.5, lineHeight: 20, color: colors.text }}>
+        {props.value}
+      </Text>
+      <If when={Boolean(thumbSrc())}>
+        <Image
+          testID="run-input-image-preview"
+          src={thumbSrc()!}
+          style={{
+            width: 84,
+            height: 84,
+            borderRadius: corner.item,
+            borderCurve: "continuous",
+            objectFit: "cover",
+          }}
+        />
+      </If>
+    </View>
+  );
 }
 
 function inputEntries(input: unknown): [string, string][] {
@@ -1172,9 +1227,7 @@ export function SessionsPage() {
                                       {entry()[0]}
                                     </Text>
                                     <View selectable style={{ flex: 1 }}>
-                                      <Text style={{ fontSize: 13.5, lineHeight: 20, color: colors.text }}>
-                                        {entry()[1]}
-                                      </Text>
+                                      <RunInputValueCell value={entry()[1]} />
                                     </View>
                                   </View>
                                 )}

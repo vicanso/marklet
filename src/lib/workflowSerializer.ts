@@ -181,6 +181,15 @@ export function parsedToEditableDoc(
           : undefined,
       tools: Array.isArray(st.tools) ? [...st.tools] : undefined,
       workflows: Array.isArray(st.workflows) && st.workflows.length > 0 ? [...st.workflows] : undefined,
+      images:
+        st.type === "llm" && Array.isArray(st.images) && st.images.length > 0
+          ? [...st.images]
+          : st.type === "llm" &&
+              parsed.is_single_prompt &&
+              Array.isArray(parsed.frontmatter_images) &&
+              parsed.frontmatter_images.length > 0
+            ? [...parsed.frontmatter_images]
+            : undefined,
       output_schema:
         st.output_schema !== undefined && st.output_schema !== null
           ? JSON.parse(JSON.stringify(st.output_schema))
@@ -361,6 +370,7 @@ function serializeStepYaml(step: StepDefinition): string[] {
     }
     lines.push(...serializeInlineOrListYaml("tools", step.tools));
     lines.push(...serializeInlineOrListYaml("workflows", step.workflows));
+    lines.push(...serializeInlineOrListYaml("images", step.images));
     if (step.citations === "required" || step.citations === "optional") {
       lines.push(`    citations: ${step.citations}`);
     }
@@ -614,7 +624,14 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
     fm.push(...serializeYamlKeyValue("", 0, "output_schema", doc.output_schema));
   }
 
-  if (!doc.is_single_prompt) {
+  if (doc.is_single_prompt) {
+    const singleImages = Array.isArray(doc.steps[0]?.images)
+      ? doc.steps[0].images.map((x) => x.trim()).filter(Boolean)
+      : [];
+    if (singleImages.length > 0) {
+      fm.push(...serializeYamlKeyValue("", 0, "images", singleImages));
+    }
+  } else {
     if (doc.steps.length === 0) {
       fm.push("steps: []");
     } else {

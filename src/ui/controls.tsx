@@ -6,7 +6,7 @@
  * States, the same on every control: hover is a whisper of the text color (`fill.hover`), a press a step more
  * (`fill.press`), keyboard focus the field's ring (`focusRing`), disabled half strength with no hover or press.
  */
-import type { JSX, ViewRef, ViewStyle } from "nsh";
+import type { JSX, PasteEvent, ViewRef, ViewStyle } from "nsh";
 import { reduceMotion, signal, Text, View } from "nsh";
 import {
   Button as BaseButton,
@@ -544,6 +544,9 @@ export function Input(props: {
   /** Hides what is typed (a password, a code). */
   masked?: boolean;
   readonly?: boolean;
+  pasteBehavior?: "insert" | "report";
+  pasteMaxSize?: number;
+  onPaste?: (e: PasteEvent) => void;
   onSubmit?: () => void;
   testID?: string;
   accessibilityLabel?: string;
@@ -558,10 +561,13 @@ export function Input(props: {
       placeholder={props.placeholder}
       masked={props.masked}
       readonly={props.readonly}
+      pasteBehavior={props.pasteBehavior}
+      pasteMaxSize={props.pasteMaxSize}
       accessibilityLabel={props.accessibilityLabel ?? props.placeholder}
       accessibilityDescribedBy={props.accessibilityDescribedBy}
       class="placeholder:text-faint"
       onChange={({ value }) => props.onChange(value)}
+      onPaste={(e) => props.onPaste?.(e)}
       onSubmit={() => props.onSubmit?.()}
       hoverStyle={{ borderColor: alpha(colors.text, 0.28) }}
       focusStyle={focusRing()}

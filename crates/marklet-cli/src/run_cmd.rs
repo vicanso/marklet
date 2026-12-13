@@ -455,7 +455,7 @@ async fn run_offline_direct(
             .collect::<Vec<_>>()
             .join("\n")
     })?;
-    let input = if let Some(ref text) = clip_text {
+    let mut input = if let Some(ref text) = clip_text {
         let inferred_fields = infer_input_fields_with_workspace(&wf, Some(&ws_dir));
         merge_clipboard_into_run_input(
             base_input,
@@ -467,6 +467,7 @@ async fn run_offline_direct(
     } else {
         base_input
     };
+    marklet_core::attachments::normalize_input_data_images(marklet_home, &mut input)?;
     if let Some(err) = &wf.conversation_error {
         return Err(format!(
             "Workflow `{}` has invalid `conversation` configuration: {err}",
@@ -824,6 +825,7 @@ mod tests {
             name: name.to_string(),
             title: name.to_string(),
             field_type: "string".to_string(),
+            format: None,
             required,
             description: None,
             default_value: None,
@@ -839,6 +841,7 @@ mod tests {
                 name: "token".to_string(),
                 title: "token".to_string(),
                 field_type: "string".to_string(),
+                format: None,
                 required: true,
                 description: None,
                 default_value: None,

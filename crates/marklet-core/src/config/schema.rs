@@ -303,6 +303,7 @@ fn workflow_step_item_schema() -> Value {
     props.insert("citations".into(), json!({ "type": "string", "enum": ["required", "optional"] }));
     props.insert("tools".into(), json!({ "type": "array", "items": { "type": "string" } }));
     props.insert("workflows".into(), json!({ "type": "array", "items": { "type": "string" } }));
+    props.insert("images".into(), json!({ "type": "array", "items": { "type": "string" } }));
     props.insert("output_schema".into(), json!({ "type": "object" }));
     props.insert("form_schema".into(), json!({ "type": "object" }));
     props.insert("on".into(), json!({ "type": "string" }));
@@ -397,6 +398,7 @@ fn workflow_frontmatter_schema() -> Value {
             },
             "input_schema": { "type": "object" },
             "output_schema": { "type": "object" },
+            "images": { "type": "array", "items": { "type": "string" } },
             "steps": {
                 "type": "array",
                 "items": workflow_step_item_schema()

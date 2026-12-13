@@ -171,6 +171,8 @@ pub struct StepDefinition {
     pub tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     #[serde(default)]
     pub output_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -421,6 +423,8 @@ pub struct WorkflowFrontmatter {
     pub input_schema: Option<Value>,
     #[serde(default)]
     pub output_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     #[serde(default)]
     pub steps: Vec<StepDefinition>,
 }
@@ -739,6 +743,8 @@ pub struct ParsedWorkflow {
     pub input_schema: Option<Value>,
     #[serde(default)]
     pub output_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frontmatter_images: Vec<String>,
     pub steps: Vec<StepDefinition>,
     pub prompts: BTreeMap<String, PromptSection>,
     pub raw_markdown: String,
@@ -774,6 +780,8 @@ pub struct InferredInputField {
     pub name: String,
     pub title: String,
     pub field_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
     pub required: bool,
     pub description: Option<String>,
     pub default_value: Option<Value>,

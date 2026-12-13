@@ -332,6 +332,9 @@ fn validate_step_field_matrix(
     if !step.workflows.is_empty() && step.step_type != StepType::Llm {
         diags.push(disallow_diag("workflows"));
     }
+    if !step.images.is_empty() && step.step_type != StepType::Llm {
+        diags.push(disallow_diag("images"));
+    }
     if step.output_schema.is_some() && step.step_type != StepType::Llm {
         diags.push(disallow_diag("output_schema"));
     }
@@ -683,6 +686,40 @@ fn validate_step_type_specific(
                             DiagnosticSeverity::Error,
                             "UNKNOWN_ALLOWED_TOOL",
                             format!("Step `{}` whitelists unregistered tool `{t}`", step.id),
+                        ));
+                    }
+                }
+            }
+            for img in &step.images {
+                let trimmed = img.trim();
+                if trimmed.is_empty() {
+                    diags.push(diag(
+                        line,
+                        DiagnosticSeverity::Error,
+                        "INVALID_STEP_IMAGE",
+                        format!("Step `{}` contains an empty entry in `images`", step.id),
+                    ));
+                    continue;
+                }
+                if !trimmed.contains("{{")
+                    && let Some((prefix, _)) = trimmed.split_once(':')
+                {
+                    let is_win_drive =
+                        prefix.len() == 1 && prefix.bytes().all(|b| b.is_ascii_alphabetic());
+                    if !is_win_drive
+                        && !prefix.eq_ignore_ascii_case("data")
+                        && let Some(conns) = opts.connections
+                        && let Some(conn) = conns.iter().find(|c| c.name == prefix)
+                        && conn.kind != ConnectionKind::Files
+                    {
+                        diags.push(diag(
+                            line,
+                            DiagnosticSeverity::Error,
+                            "INVALID_STEP_IMAGE",
+                            format!(
+                                "Step `{}` image `{trimmed}` references non-files connection `{prefix}`",
+                                step.id
+                            ),
                         ));
                     }
                 }

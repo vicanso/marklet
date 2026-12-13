@@ -35,7 +35,7 @@ pub use evals_and_feedback::{
 pub use human_inputs::StoredHumanInputRow;
 pub use journal::{ExpiredRunRecord, JournalEntryRecord};
 pub use knowledge_gaps::{KnowledgeGapGroup, KnowledgeGapRunRef, KnowledgeGapSignals};
-pub use retention::{DbStorageCounts, StorePruneResult};
+pub use retention::{prune_expired_attachments, DbStorageCounts, StorePruneResult};
 pub use rows::preview_input as preview_run_input;
 pub use runs_and_steps::RunListFilter;
 use rows::ensure_column;

@@ -309,16 +309,13 @@ pub(crate) fn files_list_raw(
     Ok(entries)
 }
 
-fn read_with_root(
+fn resolve_existing_included_file(
     canon_root: &Path,
     include_set: &GlobSet,
     conn: &ConnectionConfig,
     raw_path: &str,
-    sheet_arg: Option<&str>,
-    max_rows_opt: Option<usize>,
-    max_chars_opt: Option<usize>,
-    redactor: &SecretRedactor,
-) -> Result<(Value, String, Option<String>), String> {
+    max_bytes_cap: Option<usize>,
+) -> Result<(PathBuf, String, u64), String> {
     let rel = validate_rel_path_components(raw_path)?;
     if rel.as_os_str().is_empty() {
         return Err("validation_error: path is required".to_string());
@@ -331,13 +328,31 @@ fn read_with_root(
         ));
     }
     let meta = fs::metadata(&canon_target).map_err(|e| format!("file_read_error: {e}"))?;
-    let max_bytes = conn.effective_max_file_bytes();
+    let max_bytes = match max_bytes_cap {
+        Some(cap) => conn.effective_max_file_bytes().min(cap),
+        None => conn.effective_max_file_bytes(),
+    };
     if meta.len() as usize > max_bytes {
         return Err(format!(
             "file_too_large: '{rel_str}' ({} bytes) exceeds max_file_bytes ({max_bytes})",
             meta.len()
         ));
     }
+    Ok((canon_target, rel_str, meta.len()))
+}
+
+fn read_with_root(
+    canon_root: &Path,
+    include_set: &GlobSet,
+    conn: &ConnectionConfig,
+    raw_path: &str,
+    sheet_arg: Option<&str>,
+    max_rows_opt: Option<usize>,
+    max_chars_opt: Option<usize>,
+    redactor: &SecretRedactor,
+) -> Result<(Value, String, Option<String>), String> {
+    let (canon_target, rel_str, _) =
+        resolve_existing_included_file(canon_root, include_set, conn, raw_path, None)?;
     let max_rows = max_rows_opt
         .map(|n| n.clamp(1, MAX_SQL_MAX_ROWS))
         .unwrap_or(DEFAULT_SQL_MAX_ROWS);
@@ -387,6 +402,28 @@ pub(crate) fn files_read_raw(
         max_chars_opt,
         redactor,
     )
+}
+
+/// Reads raw bytes from a `files` connection respecting root containment, include globs, and size caps.
+pub(crate) fn read_files_connection_raw_bytes(
+    workspace_dir: &Path,
+    conn: &ConnectionConfig,
+    raw_path: &str,
+    max_bytes_cap: usize,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<(Vec<u8>, String), String> {
+    let canon_root = resolve_canonical_root(workspace_dir, conn, resolver, redactor)?;
+    let include_set = build_include_globset(&conn.effective_include_globs())?;
+    let (canon_target, rel_str, _) = resolve_existing_included_file(
+        &canon_root,
+        &include_set,
+        conn,
+        raw_path,
+        Some(max_bytes_cap),
+    )?;
+    let bytes = fs::read(&canon_target).map_err(|e| format!("file_read_error: {e}"))?;
+    Ok((bytes, rel_str))
 }
 
 fn write_with_root(

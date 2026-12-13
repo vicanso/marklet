@@ -165,6 +165,7 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         );
     }
 
+    let frontmatter_images = fm.images.clone();
     let mut steps = fm.steps;
     let mut is_single_prompt = false;
     if steps.is_empty() && !has_h2_heading {
@@ -181,6 +182,7 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
             steps.push(StepDefinition {
                 id: "main".to_string(),
                 step_type: StepType::Llm,
+                images: fm.images,
                 terminal: true,
                 ..Default::default()
             });
@@ -268,6 +270,7 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         schedule_has_conversation,
         input_schema: fm.input_schema,
         output_schema: fm.output_schema,
+        frontmatter_images,
         steps,
         prompts,
         raw_markdown: normalized,

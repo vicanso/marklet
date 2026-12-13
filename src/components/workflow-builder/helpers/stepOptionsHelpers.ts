@@ -41,6 +41,7 @@ export const TOKEN_WINDOW_PRESETS = ["10m", "1h", "24h", "7d"] as const;
 
 export const INPUT_TYPE_OPTIONS: SelectOption[] = [
   { value: "string", title: "string" },
+  { value: "image", title: "image" },
   { value: "number", title: "number" },
   { value: "integer", title: "integer" },
   { value: "boolean", title: "boolean" },

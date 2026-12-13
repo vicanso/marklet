@@ -25,11 +25,21 @@ pub struct ToolCallRequest {
     pub function: FunctionCallSpec,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageAttachment {
+    pub mime_type: String,
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallRequest>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -41,6 +51,7 @@ impl ChatMessage {
         Self {
             role: "system".to_string(),
             content: Some(content.into()),
+            images: Vec::new(),
             tool_calls: None,
             tool_call_id: None,
         }
@@ -50,6 +61,17 @@ impl ChatMessage {
         Self {
             role: "user".to_string(),
             content: Some(content.into()),
+            images: Vec::new(),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn user_with_images(content: impl Into<String>, images: Vec<ImageAttachment>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: Some(content.into()),
+            images,
             tool_calls: None,
             tool_call_id: None,
         }
@@ -59,6 +81,7 @@ impl ChatMessage {
         Self {
             role: "tool".to_string(),
             content: Some(content.into()),
+            images: Vec::new(),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
         }
@@ -260,6 +283,7 @@ pub async fn complete_with_structured_fallback(
         retry_msgs.push(ChatMessage {
             role: "assistant".to_string(),
             content: Some(resp.content.clone()),
+            images: Vec::new(),
             tool_calls: None,
             tool_call_id: None,
         });

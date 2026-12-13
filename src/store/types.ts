@@ -358,6 +358,7 @@ export interface StepDefinition {
   model?: string | null;
   tools?: string[];
   workflows?: string[];
+  images?: string[];
   output_schema?: unknown;
   form_schema?: unknown;
   on?: string | null;
@@ -450,6 +451,7 @@ export interface ParsedWorkflow {
   conversation_error?: string | null;
   input_schema?: unknown;
   output_schema?: unknown;
+  frontmatter_images?: string[];
   steps: StepDefinition[];
   prompts?: Record<string, PromptSection>;
   raw_markdown?: string;

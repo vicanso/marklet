@@ -19,6 +19,8 @@ import {
   Field,
   fill,
   Icon,
+  IconButton,
+  Input,
   mono,
   NumberField,
   press,
@@ -109,6 +111,7 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
   const outputSchemaOpen = signal(false);
   const outputSchemaDraft = signal("");
   const outputSchemaError = signal<string | null>(null);
+  const imagesOpen = signal(false);
 
   let lastSyncedStepId: string | null = null;
   let lastSyncedVersion = -1;
@@ -120,6 +123,7 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
     lastSyncedStepId = sid;
     lastSyncedVersion = ver;
     const step = untracked(() => props.step);
+    imagesOpen.set(Array.isArray(step.images) && step.images.length > 0);
     if (step.output_schema && typeof step.output_schema === "object") {
       outputSchemaDraft.set(JSON.stringify(step.output_schema, null, 2));
       outputSchemaOpen.set(true);
@@ -129,6 +133,21 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
     }
     outputSchemaError.set(null);
   });
+
+  const imageVariableChips = () =>
+    props.inputRows
+      .filter((r) => r.type === "image" && r.name.trim())
+      .map((r) => `{{input.${r.name.trim()}}}`);
+
+  const appendImageSpec = (spec: string) => {
+    const prev = props.step.images ?? [];
+    if (prev.includes(spec)) return;
+    imagesOpen.set(true);
+    props.onUpdateStep((s) => ({
+      ...s,
+      images: [...(s.images ?? []), spec],
+    }));
+  };
 
   const variableChips = () =>
     buildVariableChips(props.doc, props.inputRows, props.step, props.stepIndex);
@@ -176,6 +195,148 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
           summary={props.fieldDiagnostics?.prompt}
           onApplyQuickFix={props.onApplyQuickFix}
           testIDPrefix="wf-diag-step-prompt"
+        />
+      </View>
+
+      {/* Optional Multimodal Images */}
+      <View style={{ gap: 8 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+          }}
+        >
+          <View
+            role="button"
+            onPress={() => imagesOpen.update((v) => !v)}
+            hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              paddingVertical: 3,
+              paddingHorizontal: 4,
+              borderRadius: corner.icon,
+            }}
+          >
+            <View
+              style={{
+                transform: [{ rotate: imagesOpen() ? "90deg" : "0deg" }],
+                transitionProperty: "transform",
+                transitionDuration: duration.settle,
+              }}
+            >
+              <Icon name="chevron" size={13} tint={colors.faint} />
+            </View>
+            <Text style={{ fontSize: 13, fontWeight: "500", color: colors.muted }}>
+              {L("Images (multimodal)", "附带图片（多模态）")}
+            </Text>
+            <If when={(props.step.images?.length ?? 0) > 0}>
+              <Badge size="sm" variant="info" label={String(props.step.images?.length ?? 0)} />
+            </If>
+          </View>
+
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="plus"
+            label={L("Add image", "添加图片")}
+            testID="wf-step-add-image-btn"
+            onPress={() => {
+              imagesOpen.set(true);
+              props.onUpdateStep((s) => ({
+                ...s,
+                images: [...(s.images ?? []), ""],
+              }));
+            }}
+          />
+        </View>
+
+        <If when={imagesOpen()}>
+          <View style={{ gap: 8 }}>
+            <If when={imageVariableChips().length > 0}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+                <Each of={imageVariableChips()} key={(c) => c}>
+                  {(chip) => (
+                    <View
+                      role="button"
+                      accessibilityLabel={chip()}
+                      onPress={() => appendImageSpec(chip())}
+                      hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
+                      activeStyle={{ transform: [{ scale: press.control }] }}
+                      style={{
+                        height: 24,
+                        paddingHorizontal: 8,
+                        justifyContent: "center",
+                        borderRadius: corner.badge,
+                        borderCurve: "continuous",
+                        backgroundColor: alpha(colors.text, fill.rest),
+                        transitionProperty: "background-color, transform",
+                        transitionDuration: duration.quick,
+                      }}
+                    >
+                      <Text style={{ fontFamily: mono, fontSize: 11.5, color: colors.code }}>
+                        {chip()}
+                      </Text>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </If>
+
+            <If
+              when={(props.step.images?.length ?? 0) > 0}
+              else={
+                <Text style={{ fontSize: 12.5, color: colors.faint }}>
+                  {L(
+                    "Attach {{input.*}} fields, local file paths, or <files_conn>:<path> references.",
+                    "支持 {{input.*}} 变量、本地图片路径或 <files连接名>:<相对路径>。",
+                  )}
+                </Text>
+              }
+            >
+              <Each of={props.step.images ?? []} key={(_, i) => String(i)}>
+                {(item, idx) => (
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Input
+                        testID={`wf-step-image-input-${idx()}`}
+                        value={item()}
+                        placeholder="{{input.screenshot}} or files_conn:receipt.png"
+                        onChange={(val) =>
+                          props.onUpdateStep((s) => {
+                            const next = [...(s.images ?? [])];
+                            next[idx()] = val;
+                            return { ...s, images: next };
+                          })
+                        }
+                      />
+                    </View>
+                    <IconButton
+                      icon="trash"
+                      size="sm"
+                      label={L("Remove image", "删除图片")}
+                      onPress={() =>
+                        props.onUpdateStep((s) => {
+                          const next = (s.images ?? []).filter((_, i) => i !== idx());
+                          return {
+                            ...s,
+                            images: next.length > 0 ? next : undefined,
+                          };
+                        })
+                      }
+                    />
+                  </View>
+                )}
+              </Each>
+            </If>
+          </View>
+        </If>
+        <InlineFieldDiagnosticCallout
+          summary={props.fieldDiagnostics?.images}
+          onApplyQuickFix={props.onApplyQuickFix}
+          testIDPrefix="wf-diag-step-images"
         />
       </View>
 
