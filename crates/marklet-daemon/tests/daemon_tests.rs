@@ -10570,3 +10570,155 @@ export default function EpochPanel() {
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn file_watcher_tracks_dynamically_created_workspaces_and_hot_reloads_mounted_panels() {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .expect("daemon init");
+
+    let ws = state
+        .create_workspace(Some("DynamicWs".to_string()), None, false, true)
+        .await
+        .expect("create blank workspace");
+    let ws_dir = std::path::PathBuf::from(&ws.path);
+    std::fs::create_dir_all(ws_dir.join("panels")).unwrap();
+
+    // Let watcher settle on newly registered workspace directories
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    // Write config/tools.yaml, workflows/ping.md, and panels/live.tsx directly to disk
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: disk_echo
+    type: bash
+    description: Echo input
+    command: echo
+    args: ["ok"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/ping.md"),
+        r#"---
+name: ping
+model: mock-smart
+steps:
+  - id: s1
+    type: tool
+    tool: disk_echo
+    args: {}
+  - id: done
+    type: end
+---
+## done
+ok
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("panels/live.tsx"),
+        r#"import { Text, View } from "nsh";
+export const panel = { title: "Live", icon: "panel-right", order: 0 };
+export default function LivePanel() {
+  return <View><Text testID="live-txt">v1</Text></View>;
+}
+"#,
+    )
+    .unwrap();
+
+    // Poll workflows until file watcher reloads config/tools.yaml and ping has 0 errors
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut ping_ok = false;
+    while tokio::time::Instant::now() < deadline {
+        let (st, raw) = state
+            .in_process_request(
+                "GET",
+                &format!("/api/v1/workspaces/{}/workflows", ws.id),
+                None,
+            )
+            .await
+            .unwrap();
+        if st == 200 {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            if let Some(wf) = v["workflows"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|w| w["name"] == "ping"))
+                && wf["error_count"].as_u64() == Some(0)
+            {
+                ping_ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        ping_ok,
+        "expected file watcher to reload config/tools.yaml in dynamically created workspace"
+    );
+
+    // Mount live panel -> verify initial v1 and epoch_1
+    let (st_m, raw_m) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{}/panels/live/mount", ws.id),
+            Some(json!({ "workbench": { "active_section": "overview" }, "paused": false }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_m, 200, "{raw_m}");
+    let mv: Value = serde_json::from_str(&raw_m).unwrap();
+    let epoch_1 = mv["snapshot"]["epoch"].as_u64().unwrap();
+    assert_eq!(
+        mv["snapshot"]["root"]["children"][0]["children"][0]["text"].as_str(),
+        Some("v1")
+    );
+
+    // Modify panels/live.tsx directly on disk -> mounted panel hot-reloads in place
+    std::fs::write(
+        ws_dir.join("panels/live.tsx"),
+        r#"import { Text, View } from "nsh";
+export const panel = { title: "Live", icon: "panel-right", order: 0 };
+export default function LivePanel() {
+  return <View><Text testID="live-txt">v2</Text></View>;
+}
+"#,
+    )
+    .unwrap();
+
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut reloaded_ok = false;
+    while tokio::time::Instant::now() < deadline2 {
+        let (st_s, raw_s) = state
+            .in_process_request(
+                "GET",
+                &format!("/api/v1/workspaces/{}/panels/live/snapshot", ws.id),
+                None,
+            )
+            .await
+            .unwrap();
+        if st_s == 200 {
+            let sv: Value = serde_json::from_str(&raw_s).unwrap();
+            let txt = sv["snapshot"]["root"]["children"][0]["children"][0]["text"].as_str();
+            let epoch_2 = sv["snapshot"]["epoch"].as_u64().unwrap_or(0);
+            if txt == Some("v2") && epoch_2 > epoch_1 {
+                reloaded_ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        reloaded_ok,
+        "expected mounted panel to hot-reload to v2 with bumped epoch after on-disk edit"
+    );
+
+    state.shutdown().await;
+}
+

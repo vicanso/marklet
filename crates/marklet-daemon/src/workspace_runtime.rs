@@ -142,6 +142,7 @@ impl DaemonState {
             storage_cleanup_lock: tokio::sync::Mutex::new(()),
             shutdown_done: Arc::new(AtomicBool::new(false)),
             _watcher_stop: RwLock::new(None),
+            watcher_reg_tx: RwLock::new(None),
             _trigger_watcher_stop: RwLock::new(None),
             trigger_watcher_tx,
             trigger_watcher_rx: std::sync::Mutex::new(Some(trigger_watcher_rx)),
@@ -242,6 +243,9 @@ impl DaemonState {
                 let _ = tx.send(());
             }
         }
+        {
+            *self.watcher_reg_tx.write().await = None;
+        }
         self.trigger_watcher_started.store(false, Ordering::SeqCst);
         {
             let mut trig_stop = self._trigger_watcher_stop.write().await;
@@ -312,12 +316,74 @@ impl DaemonState {
             .any(|((ws_id, _), until)| ws_id == workspace_id && *until > now)
     }
 
-    /// Starts the workspace `workflows/` and `config/` filesystem watcher.
+    fn canonical_or_self(p: &Path) -> PathBuf {
+        if let Ok(canon) = p.canonicalize() {
+            return canon;
+        }
+        if let (Some(parent), Some(name)) = (p.parent(), p.file_name())
+            && let Ok(canon_parent) = parent.canonicalize()
+        {
+            return canon_parent.join(name);
+        }
+        p.to_path_buf()
+    }
+
+    fn watch_dir_if_new(
+        watcher: &mut notify::RecommendedWatcher,
+        dir: &Path,
+        mode: RecursiveMode,
+        watched_dirs: &mut HashSet<PathBuf>,
+    ) {
+        if !dir.exists() {
+            return;
+        }
+        let canon = Self::canonical_or_self(dir);
+        if watched_dirs.contains(&canon) {
+            return;
+        }
+        if watcher.watch(&canon, mode).is_ok() {
+            watched_dirs.insert(canon);
+        }
+    }
+
+    fn register_watched_workspace_dirs(
+        watcher: &mut notify::RecommendedWatcher,
+        ws_path: &Path,
+        watched_dirs: &mut HashSet<PathBuf>,
+    ) {
+        Self::watch_dir_if_new(watcher, ws_path, RecursiveMode::NonRecursive, watched_dirs);
+        for rel in ["workflows", "config", "panels", "prompts", "scripts"] {
+            Self::watch_dir_if_new(watcher, &ws_path.join(rel), RecursiveMode::Recursive, watched_dirs);
+        }
+    }
+
+    fn register_watched_global_dirs(
+        watcher: &mut notify::RecommendedWatcher,
+        marklet_home: &Path,
+        watched_dirs: &mut HashSet<PathBuf>,
+    ) {
+        Self::watch_dir_if_new(watcher, marklet_home, RecursiveMode::NonRecursive, watched_dirs);
+        for rel in ["config", "prompts"] {
+            Self::watch_dir_if_new(
+                watcher,
+                &marklet_home.join(rel),
+                RecursiveMode::Recursive,
+                watched_dirs,
+            );
+        }
+    }
+
+    /// Starts the workspace `workflows/`, `config/`, `panels/`, `prompts/`, `scripts/`, and global config filesystem watcher.
     pub async fn start_file_watcher(self: &Arc<Self>) {
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         {
             let mut guard = self._watcher_stop.write().await;
             *guard = Some(stop_tx);
+        }
+        let (reg_tx, mut reg_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+        {
+            let mut guard = self.watcher_reg_tx.write().await;
+            *guard = Some(reg_tx);
         }
 
         let (fs_tx, mut fs_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
@@ -338,37 +404,35 @@ impl DaemonState {
             return;
         };
 
-        let mut watched_panel_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut watched_dirs: HashSet<PathBuf> = HashSet::new();
+        Self::register_watched_global_dirs(&mut watcher, &self.marklet_home, &mut watched_dirs);
         if let Ok(workspaces) = self.store.list_workspaces().await {
             for ws in workspaces {
-                let p = PathBuf::from(&ws.path);
-                if p.exists() {
-                    let _ = watcher.watch(&p, RecursiveMode::NonRecursive);
-                }
-                if p.join("workflows").exists() {
-                    let _ = watcher.watch(&p.join("workflows"), RecursiveMode::NonRecursive);
-                }
-                if p.join("config").exists() {
-                    let _ = watcher.watch(&p.join("config"), RecursiveMode::NonRecursive);
-                }
-                if p.join("config/connections").exists() {
-                    let _ = watcher.watch(&p.join("config/connections"), RecursiveMode::NonRecursive);
-                }
-                let panels_dir = p.join("panels");
-                if panels_dir.exists() && watcher.watch(&panels_dir, RecursiveMode::Recursive).is_ok() {
-                    watched_panel_dirs.insert(panels_dir);
-                }
+                Self::register_watched_workspace_dirs(
+                    &mut watcher,
+                    Path::new(&ws.path),
+                    &mut watched_dirs,
+                );
             }
         }
 
         let state_weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut watcher = watcher;
-            let mut watched_panel_dirs = watched_panel_dirs;
+            let mut watched_dirs = watched_dirs;
             let mut pending_paths: Vec<PathBuf> = Vec::new();
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
+                    maybe_reg = reg_rx.recv() => {
+                        if let Some(new_ws_path) = maybe_reg {
+                            Self::register_watched_workspace_dirs(
+                                &mut watcher,
+                                &new_ws_path,
+                                &mut watched_dirs,
+                            );
+                        }
+                    }
                     maybe_path = fs_rx.recv() => {
                         match maybe_path {
                             None => break,
@@ -384,7 +448,7 @@ impl DaemonState {
                                 };
                                 let paths = std::mem::take(&mut pending_paths);
                                 state
-                                    .handle_fs_changes(paths, &mut watcher, &mut watched_panel_dirs)
+                                    .handle_fs_changes(paths, &mut watcher, &mut watched_dirs)
                                     .await;
                             }
                         }
@@ -418,53 +482,87 @@ impl DaemonState {
     }
 
     async fn handle_fs_changes(
-        &self,
+        self: &Arc<Self>,
         paths: Vec<PathBuf>,
         watcher: &mut notify::RecommendedWatcher,
-        watched_panel_dirs: &mut HashSet<PathBuf>,
+        watched_dirs: &mut HashSet<PathBuf>,
     ) {
+        let canon_paths: Vec<PathBuf> = paths.into_iter().map(|p| Self::canonical_or_self(&p)).collect();
+        let home_canon = Self::canonical_or_self(&self.marklet_home);
+        Self::register_watched_global_dirs(watcher, &home_canon, watched_dirs);
+
         let Ok(workspaces) = self.store.list_workspaces().await else {
             return;
         };
+
+        let global_cfg_dir = home_canon.join("config");
+        let global_tools_dir = global_cfg_dir.join("tools");
+        let global_prompts_dir = home_canon.join("prompts");
+        let touches_global_prompts = canon_paths.iter().any(|p| p.starts_with(&global_prompts_dir));
+        let touches_global_cfg = canon_paths.iter().any(|p| {
+            if !p.starts_with(&global_cfg_dir) {
+                return false;
+            }
+            if p.starts_with(&global_tools_dir) {
+                return p.extension().and_then(|x| x.to_str()) == Some("yaml");
+            }
+            matches!(
+                p.file_name().and_then(|n| n.to_str()),
+                Some("models.yaml" | "tools.yaml")
+            )
+        });
+        if touches_global_cfg || touches_global_prompts {
+            if touches_global_prompts {
+                let mut cache = self.workflow_dir_cache.write().await;
+                cache.clear();
+            }
+            for ws in &workspaces {
+                if touches_global_cfg {
+                    let _ = self.reload_workspace(&ws.id).await;
+                }
+                let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
+                    workspace_id: ws.id.clone(),
+                });
+            }
+        }
+
         let mut reloaded = HashSet::new();
         for ws in workspaces {
-            let ws_path = PathBuf::from(&ws.path);
+            let ws_path = Self::canonical_or_self(Path::new(&ws.path));
+            Self::register_watched_workspace_dirs(watcher, &ws_path, watched_dirs);
             let panels_dir = ws_path.join("panels");
-            if panels_dir.exists()
-                && !watched_panel_dirs.contains(&panels_dir)
-                && watcher.watch(&panels_dir, RecursiveMode::Recursive).is_ok()
-            {
-                watched_panel_dirs.insert(panels_dir.clone());
-            }
+            let config_dir = ws_path.join("config");
+            let scripts_dir = ws_path.join("scripts");
+            let prompts_dir = ws_path.join("prompts");
 
-            let relevant_paths: Vec<&PathBuf> = paths
+            let relevant_paths: Vec<&PathBuf> = canon_paths
                 .iter()
                 .filter(|p| p.starts_with(&ws_path) && !Self::is_ignored_fs_change(&ws_path, p))
                 .collect();
             if !relevant_paths.is_empty() && reloaded.insert(ws.id.clone()) {
-                if relevant_paths
-                    .iter()
-                    .any(|p| p.extension().and_then(|x| x.to_str()) == Some("md"))
-                {
+                if relevant_paths.iter().any(|p| {
+                    p.starts_with(&prompts_dir)
+                        || p.extension().and_then(|x| x.to_str()) == Some("md")
+                }) {
                     let mut cache = self.workflow_dir_cache.write().await;
                     cache.remove(&ws_path.join("workflows"));
+                    cache.remove(&Path::new(&ws.path).join("workflows"));
                 }
-                let config_dir = ws_path.join("config");
-                let touches_config = relevant_paths
+                let touches_config_or_scripts = relevant_paths
                     .iter()
-                    .any(|p| p.starts_with(&config_dir));
-                let suppressed_config = if touches_config {
+                    .any(|p| p.starts_with(&config_dir) || p.starts_with(&scripts_dir));
+                let suppressed_config = if touches_config_or_scripts {
                     self.consume_self_config_write(&ws.id).await
                 } else {
                     false
                 };
-                if touches_config && !suppressed_config {
+                if touches_config_or_scripts && !suppressed_config {
                     let _ = self.reload_workspace(&ws.id).await;
                 }
                 let mut any_unsuppressed = false;
                 let mut saw_panel_dir = false;
                 for p in &relevant_paths {
-                    if p.starts_with(&config_dir) {
+                    if p.starts_with(&config_dir) || p.starts_with(&scripts_dir) {
                         if !suppressed_config {
                             any_unsuppressed = true;
                         }
@@ -488,7 +586,33 @@ impl DaemonState {
                         };
                         if !is_self {
                             any_unsuppressed = true;
-                            self.dispose_panel_by_path(&ws.id, p).await;
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                                && !stem.starts_with('_')
+                                && p.exists()
+                            {
+                                let was_paused = {
+                                    let guard = self.panel_sessions.read().await;
+                                    guard
+                                        .get(&(ws.id.clone(), stem.to_string()))
+                                        .map(|h| h.is_paused())
+                                };
+                                if let Some(paused) = was_paused {
+                                    let _ = self
+                                        .reload_workspace_panel(
+                                            &ws.id,
+                                            stem,
+                                            None,
+                                            None,
+                                            paused,
+                                            &[],
+                                        )
+                                        .await;
+                                } else {
+                                    self.dispose_panel_by_path(&ws.id, p).await;
+                                }
+                            } else {
+                                self.dispose_panel_by_path(&ws.id, p).await;
+                            }
                         }
                         continue;
                     }
@@ -504,7 +628,7 @@ impl DaemonState {
                 }
             }
         }
-        if paths
+        if canon_paths
             .iter()
             .any(|p| p.extension().and_then(|x| x.to_str()) == Some("md"))
         {
@@ -987,6 +1111,9 @@ impl DaemonState {
             .to_string();
 
         if let Some(existing) = self.store.get_workspace_by_path(&canonical).await? {
+            if let Some(tx) = self.watcher_reg_tx.read().await.as_ref() {
+                let _ = tx.send(PathBuf::from(&existing.path));
+            }
             let _ = self.reload_workspace(&existing.id).await;
             return Ok(existing);
         }
@@ -1021,6 +1148,9 @@ impl DaemonState {
         };
         self.store.upsert_workspace(&rec).await?;
         self.reload_workspace(&rec.id).await?;
+        if let Some(tx) = self.watcher_reg_tx.read().await.as_ref() {
+            let _ = tx.send(PathBuf::from(&rec.path));
+        }
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: rec.id.clone(),
         });
