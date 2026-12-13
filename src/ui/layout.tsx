@@ -1,4 +1,4 @@
-import { keymap, reduceMotion, signal, Text, View, type JSX, type ViewStyle } from "nsh";
+import { keymap, reduceMotion, Scroll, signal, Text, View, type JSX, type ViewStyle } from "nsh";
 import {
   Button as BaseButton,
   ResizablePanel,
@@ -216,9 +216,26 @@ export function PageBar(props: {
         </If>
       </View>
       <If when={props.children}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
+        <Scroll
+          testID={props.testID ? `${props.testID}-actions-scroll` : undefined}
+          horizontal
+          scrollbar={false}
+          bounces={false}
+          style={{
+            flexShrink: 1,
+            minWidth: 0,
+            maxWidth: "100%",
+            marginVertical: -2,
+          }}
+          contentStyle={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingVertical: 2,
+          }}
+        >
           {props.children}
-        </View>
+        </Scroll>
       </If>
       {() => {
         const slot = pageBarTrailingSlot();

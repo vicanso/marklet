@@ -1,5 +1,5 @@
 import type { JSX, ViewStyle } from "nsh";
-import { platform, Text } from "nsh";
+import { platform, Scroll, Text } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import { alpha, colors, finish, focusRing } from "./theme";
 import { corner, duration, fill } from "./tokens";
@@ -15,14 +15,18 @@ export function Segmented<T extends string>(props: {
   onChange: (value: T) => void;
   size?: "small" | "regular";
   fill?: boolean;
+  scrollable?: boolean;
+  scrollTestID?: string;
+  style?: ViewStyle;
   accessibilityLabel?: string;
 }) {
   const pointer = platform.idiom === "desktop" || platform.idiom === "mac";
   const spread = !pointer || !!props.fill;
+  const horizontalScroll = !!props.scrollable && !spread;
   const inset = 2;
   const height = pointer ? (props.size === "small" ? 26 : 30) : props.size === "small" ? 32 : 36;
 
-  return (
+  const tabsEl = (
     <Tabs
       orientation="horizontal"
       accessibilityLabel={props.accessibilityLabel}
@@ -40,6 +44,7 @@ export function Segmented<T extends string>(props: {
         flexDirection: "row",
         alignItems: "center",
         ...(spread ? { alignSelf: "stretch" as const } : {}),
+        ...(horizontalScroll ? { flexShrink: 0 } : props.style),
         padding: inset,
         gap: 2,
         borderRadius: pointer ? 9 : 10,
@@ -98,6 +103,33 @@ export function Segmented<T extends string>(props: {
       </Each>
     </Tabs>
   );
+
+  if (horizontalScroll) {
+    return (
+      <Scroll
+        testID={props.scrollTestID}
+        horizontal
+        scrollbar={false}
+        bounces={false}
+        style={{
+          flexShrink: 1,
+          minWidth: 0,
+          maxWidth: "100%",
+          margin: -2,
+          ...props.style,
+        }}
+        contentStyle={{
+          flexDirection: "row",
+          alignItems: "center",
+          padding: 2,
+        }}
+      >
+        {tabsEl}
+      </Scroll>
+    );
+  }
+
+  return tabsEl;
 }
 
 /** Compact horizontal tab bar wrapping `nsh/base`'s `Tabs` with native sliding pill indicator and arrow-key navigation. */

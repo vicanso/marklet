@@ -498,6 +498,7 @@ export function SessionsPage() {
         else={
           <>
             <PageBar
+              testID="sessions-page-bar"
               title={L("Runs", "运行记录")}
               sidebarOpen={isSidebarOpen()}
               onOpenSidebar={() => setSidebarOpen(true)}
@@ -582,92 +583,94 @@ export function SessionsPage() {
                   <View
                     testID="sessions-secondary-filters"
                     style={{
+                      width: "100%",
+                      minWidth: 0,
                       flexDirection: "row",
                       alignItems: "center",
-                      justifyContent: "space-between",
                       flexWrap: "wrap",
-                      gap: 12,
+                      gap: 10,
                     }}
                   >
+                    <SelectField
+                      testID="sessions-workflow-select"
+                      size="sm"
+                      searchable
+                      searchPlaceholder={L("Search workflows…", "搜索工作流…")}
+                      value={getSessionWorkflowFilter()}
+                      items={workflowFilterOptions()}
+                      accessibilityLabel={L("Filter by workflow", "按工作流筛选")}
+                      onChange={(val) => void setSessionFilters({ workflow: val ?? "all" })}
+                      style={{ minWidth: 160, maxWidth: 260, flexShrink: 1 }}
+                    />
+                    <Segmented
+                      size="small"
+                      scrollable
+                      scrollTestID="sessions-origin-scroll"
+                      value={originFilterValue()}
+                      options={[
+                        { value: "all", label: L("All", "全部来源"), testID: "sessions-origin-all" },
+                        { value: "manual", label: L("Manual", "手动"), testID: "sessions-origin-manual" },
+                        { value: "schedule", label: L("Schedule", "定时"), testID: "sessions-origin-schedule" },
+                        { value: "webhook", label: L("Webhook", "Webhook"), testID: "sessions-origin-webhook" },
+                        { value: "file_watch", label: L("File watch", "文件监听"), testID: "sessions-origin-file_watch" },
+                        { value: "api,cli", label: L("API/CLI", "API/CLI"), testID: "sessions-origin-api" },
+                        { value: "debug", label: L("Debug", "调试"), testID: "sessions-origin-debug" },
+                      ]}
+                      onChange={(orig) =>
+                        void setSessionFilters({
+                          origin: orig,
+                          includeDebug: orig === "debug",
+                          source: orig === "manual" || orig === "schedule" ? orig : "all",
+                        })
+                      }
+                    />
+                    <If
+                      when={Boolean(getSessionSinceFilter())}
+                      else={
+                        <If when={Boolean(getLastOverviewVisitAt())}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            icon="clock"
+                            label={L("Since last visit", "自上次查看以来")}
+                            testID="sessions-filter-since-enable"
+                            onPress={() =>
+                              void setSessionFilters({ since: getLastOverviewVisitAt() })
+                            }
+                          />
+                        </If>
+                      }
+                    >
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon="close"
+                        label={L("Since last visit", "自上次查看以来")}
+                        testID="sessions-filter-since"
+                        accessibilityLabel={L("Clear Since last visit filter", "清除「自上次查看以来」筛选")}
+                        onPress={() => void setSessionFilters({ since: null })}
+                      />
+                    </If>
+                    <If when={getSessionCatchUpFilter()}>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon="close"
+                        label={L("Catch-ups", "补跑")}
+                        testID="sessions-filter-catch-up"
+                        accessibilityLabel={L("Clear Catch-ups filter", "清除「补跑」筛选")}
+                        onPress={() => void setSessionFilters({ catchUp: false })}
+                      />
+                    </If>
                     <View
                       style={{
                         flexDirection: "row",
                         alignItems: "center",
-                        flexWrap: "wrap",
-                        gap: 10,
+                        gap: 8,
+                        marginLeft: "auto",
+                        flexShrink: 0,
                       }}
                     >
-                      <SelectField
-                        testID="sessions-workflow-select"
-                        size="sm"
-                        searchable
-                        searchPlaceholder={L("Search workflows…", "搜索工作流…")}
-                        value={getSessionWorkflowFilter()}
-                        items={workflowFilterOptions()}
-                        accessibilityLabel={L("Filter by workflow", "按工作流筛选")}
-                        onChange={(val) => void setSessionFilters({ workflow: val ?? "all" })}
-                        style={{ minWidth: 180, maxWidth: 260 }}
-                      />
-                      <Segmented
-                        size="small"
-                        value={originFilterValue()}
-                        options={[
-                          { value: "all", label: L("All", "全部来源"), testID: "sessions-origin-all" },
-                          { value: "manual", label: L("Manual", "手动"), testID: "sessions-origin-manual" },
-                          { value: "schedule", label: L("Schedule", "定时"), testID: "sessions-origin-schedule" },
-                          { value: "webhook", label: L("Webhook", "Webhook"), testID: "sessions-origin-webhook" },
-                          { value: "file_watch", label: L("File watch", "文件监听"), testID: "sessions-origin-file_watch" },
-                          { value: "api,cli", label: L("API/CLI", "API/CLI"), testID: "sessions-origin-api" },
-                          { value: "debug", label: L("Debug", "调试"), testID: "sessions-origin-debug" },
-                        ]}
-                        onChange={(orig) =>
-                          void setSessionFilters({
-                            origin: orig,
-                            includeDebug: orig === "debug",
-                            source: orig === "manual" || orig === "schedule" ? orig : "all",
-                          })
-                        }
-                      />
-                      <If
-                        when={Boolean(getSessionSinceFilter())}
-                        else={
-                          <If when={Boolean(getLastOverviewVisitAt())}>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              icon="clock"
-                              label={L("Since last visit", "自上次查看以来")}
-                              testID="sessions-filter-since-enable"
-                              onPress={() =>
-                                void setSessionFilters({ since: getLastOverviewVisitAt() })
-                              }
-                            />
-                          </If>
-                        }
-                      >
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          icon="close"
-                          label={L("Since last visit", "自上次查看以来")}
-                          testID="sessions-filter-since"
-                          accessibilityLabel={L("Clear Since last visit filter", "清除「自上次查看以来」筛选")}
-                          onPress={() => void setSessionFilters({ since: null })}
-                        />
-                      </If>
-                      <If when={getSessionCatchUpFilter()}>
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          icon="close"
-                          label={L("Catch-ups", "补跑")}
-                          testID="sessions-filter-catch-up"
-                          accessibilityLabel={L("Clear Catch-ups filter", "清除「补跑」筛选")}
-                          onPress={() => void setSessionFilters({ catchUp: false })}
-                        />
-                      </If>
-                    </View>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                       <If when={isSessionsLoading() && runEntries().length > 0}>
                         <View
                           testID="sessions-loading-indicator"

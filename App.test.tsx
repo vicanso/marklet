@@ -9826,6 +9826,63 @@ test(
   45_000,
 );
 
+test(
+  "wraps secondary Runs filters and scrolls origin Segmented and PageBar actions horizontally when narrow",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+    try {
+      await app.waitFor("id:nav-sessions", { timeout: 15_000 });
+      await app.press("id:nav-sessions");
+      await app.waitFor("id:sessions-origin-all", { timeout: 10_000 });
+      await app.waitFor("id:sessions-origin-scroll", { timeout: 10_000 });
+      await app.waitFor("id:sessions-page-bar-actions-scroll", { timeout: 10_000 });
+      await app.waitFor("id:toggle-workspace-panels-btn", { timeout: 10_000 });
+
+      const collapsedInitialPanel = app.shows("id:panel-collapse-btn");
+      if (collapsedInitialPanel) {
+        await app.press("id:panel-collapse-btn");
+        await app.waitUntil(() => !app.shows("id:panel-collapse-btn"), { timeout: 5_000 });
+      }
+
+      const wideAll = app.layout("id:sessions-origin-all")!;
+      const wideDebug = app.layout("id:sessions-origin-debug")!;
+      const wideNewRun = app.layout("id:sessions-new-run-btn")!;
+      const widePanelToggle = app.layout("id:toggle-workspace-panels-btn")!;
+      expect(wideAll.width).toBeGreaterThan(0);
+      expect(wideAll.clipped).toBe(false);
+      expect(wideDebug.width).toBeGreaterThan(0);
+      expect(wideDebug.clipped).toBe(false);
+      expect(wideNewRun.width).toBeGreaterThan(0);
+      expect(wideNewRun.clipped).toBe(false);
+      expect(widePanelToggle.width).toBeGreaterThan(0);
+      expect(widePanelToggle.clipped).toBe(false);
+
+      await app.setViewport(560, 720);
+      await app.wait(60);
+
+      const barBox = app.layout("id:sessions-secondary-filters")!;
+      const scrollBox = app.layout("id:sessions-origin-scroll")!;
+      expect(scrollBox.width).toBeGreaterThan(0);
+      expect(scrollBox.x + scrollBox.width).toBeLessThanOrEqual(barBox.x + barBox.width + 1);
+
+      await app.scroll("id:sessions-origin-scroll", 300);
+      expect(app.layout("id:sessions-origin-debug")?.clipped).toBe(false);
+      await app.press("id:sessions-origin-debug");
+
+      expect(app.layout("id:toggle-workspace-panels-btn")?.clipped).toBe(false);
+      await app.scroll("id:sessions-page-bar-actions-scroll", 600);
+      expect(app.layout("id:sessions-new-run-btn")?.clipped).toBe(false);
+    } finally {
+      app.dispose();
+    }
+  },
+  45_000,
+);
+
 
 
 
