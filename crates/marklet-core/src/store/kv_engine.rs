@@ -148,25 +148,62 @@ async fn acquire_redis_conn(
     is_cluster: bool,
     urls: &[String],
     timeout_ms: u64,
-) -> Result<(PoolKey, PooledRedisConn), String> {
+) -> Result<(PoolKey, PooledRedisConn, bool), String> {
     let key: PoolKey = (is_cluster, urls.to_vec(), timeout_ms);
     if let Some(existing) = redis_pool().read().await.get(&key).cloned() {
-        return Ok((key, existing));
+        return Ok((key, existing, true));
     }
     let fresh = connect_redis_fresh(is_cluster, urls, timeout_ms).await?;
     let mut guard = redis_pool().write().await;
     if let Some(existing) = guard.get(&key).cloned() {
-        return Ok((key, existing));
+        return Ok((key, existing, true));
     }
     if guard.len() >= MAX_POOLED_REDIS_CLIENTS {
         guard.clear();
     }
     guard.insert(key.clone(), fresh.clone());
-    Ok((key, fresh))
+    Ok((key, fresh, false))
 }
 
 async fn evict_redis_conn(key: &PoolKey) {
     redis_pool().write().await.remove(key);
+}
+
+fn is_retryable_redis_disconnect(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.starts_with("kv_redis_timeout:") {
+        return false;
+    }
+    if [
+        "wrongpass",
+        "noauth",
+        "wrongtype",
+        "syntax error",
+        "noperm",
+        "invalid username-password",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return false;
+    }
+    [
+        "broken pipe",
+        "connection reset",
+        "unexpected eof",
+        "end of file",
+        "eof",
+        "connection closed",
+        "channel closed",
+        "stream closed",
+        "broken connection",
+        "io error",
+        "os error 32",
+        "os error 54",
+        "os error 104",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 async fn exec_redis_cmd<T: redis::FromRedisValue>(
@@ -235,12 +272,25 @@ async fn run_redis_cmd_with_policy<T: redis::FromRedisValue>(
 ) -> Result<T, String> {
     let (is_cluster, urls) =
         resolve_redis_targets(cfg.backend, &cfg.redis_url, resolver, redactor)?;
-    let (pool_key, mut conn) =
+    let (pool_key, mut conn, from_pool) =
         acquire_redis_conn(is_cluster, &urls, cfg.timeout_ms).await?;
     match exec_redis_cmd(&mut conn, &cmd, cfg.timeout_ms).await {
         Ok(v) => Ok(v),
         Err(err) => {
             evict_redis_conn(&pool_key).await;
+            if from_pool && is_retryable_redis_disconnect(&err) {
+                let (retry_key, mut fresh_conn, _) =
+                    acquire_redis_conn(is_cluster, &urls, cfg.timeout_ms)
+                        .await
+                        .map_err(|e| redactor.redact_str(&e))?;
+                return match exec_redis_cmd(&mut fresh_conn, &cmd, cfg.timeout_ms).await {
+                    Ok(v) => Ok(v),
+                    Err(err2) => {
+                        evict_redis_conn(&retry_key).await;
+                        Err(redactor.redact_str(&err2))
+                    }
+                };
+            }
             Err(redactor.redact_str(&err))
         }
     }
@@ -812,6 +862,143 @@ mod tests {
             .await
             .unwrap(),
             Some(json!("degraded"))
+        );
+    }
+
+    #[test]
+    fn retryable_redis_disconnect_classification() {
+        assert!(is_retryable_redis_disconnect("kv_redis_error: broken pipe"));
+        assert!(is_retryable_redis_disconnect(
+            "kv_redis_error: Connection reset by peer (os error 54)"
+        ));
+        assert!(is_retryable_redis_disconnect(
+            "kv_redis_error: unexpected EOF"
+        ));
+
+        assert!(!is_retryable_redis_disconnect(
+            "kv_redis_connect_error: WRONGPASS invalid username-password"
+        ));
+        assert!(!is_retryable_redis_disconnect(
+            "kv_redis_timeout: command timed out after 500ms"
+        ));
+        assert!(!is_retryable_redis_disconnect(
+            "kv_redis_error: WRONGTYPE Operation against a key holding the wrong kind of value"
+        ));
+    }
+
+    #[tokio::test]
+    async fn redis_kv_transparently_reconnects_after_server_closes_idle_pooled_socket() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let store_map: Arc<TokioMutex<HashMap<String, String>>> =
+            Arc::new(TokioMutex::new(HashMap::new()));
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_srv = conn_count.clone();
+        let store_srv = store_map.clone();
+
+        let _srv = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_idx = conn_count_srv.fetch_add(1, Ordering::SeqCst);
+                let store_map = store_srv.clone();
+                tokio::spawn(async move {
+                    let (rx, mut tx) = socket.into_split();
+                    let mut reader = BufReader::new(rx);
+                    while let Some(args) = read_resp_command(&mut reader).await {
+                        if args.is_empty() {
+                            continue;
+                        }
+                        let cmd = args[0].to_ascii_uppercase();
+                        let mut close_after_reply = false;
+                        let reply: Vec<u8> = match cmd.as_str() {
+                            "HELLO" => b"-ERR unknown command 'HELLO'\r\n".to_vec(),
+                            "CLIENT" | "SELECT" | "PING" => b"+OK\r\n".to_vec(),
+                            "SET" => {
+                                store_map
+                                    .lock()
+                                    .await
+                                    .insert(args[1].clone(), args[2].clone());
+                                if conn_idx == 0 {
+                                    close_after_reply = true;
+                                }
+                                b"+OK\r\n".to_vec()
+                            }
+                            "GET" => {
+                                if let Some(val) = store_map.lock().await.get(&args[1]) {
+                                    format!("${}\r\n{}\r\n", val.len(), val).into_bytes()
+                                } else {
+                                    b"$-1\r\n".to_vec()
+                                }
+                            }
+                            _ => b"+OK\r\n".to_vec(),
+                        };
+                        if tx.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                        let _ = tx.flush().await;
+                        if close_after_reply {
+                            drop(tx);
+                            drop(reader);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let resolver = SecretResolver::new(dir.path().to_path_buf(), None);
+        let redactor = SecretRedactor::new();
+        let cfg = EffectiveKvCacheConfig {
+            backend: EffectiveKvBackend::Redis,
+            redis_url: format!("redis://127.0.0.1:{port}/0"),
+            key_prefix: "reconn_test".to_string(),
+            timeout_ms: 1_500,
+            fallback: EffectiveKvFallback::Error,
+            inherited: false,
+        };
+
+        assert!(kv_engine_set(
+            &cfg,
+            None,
+            "ws_reconn",
+            "tool_reconn",
+            "k_idle",
+            &json!({"ok": true}),
+            KvSetOptions {
+                ttl_ms: 10_000,
+                scope: KvScope::Workspace,
+                nx: false,
+                memory_only: false,
+            },
+            &resolver,
+            &redactor,
+        )
+        .await
+        .unwrap());
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let got = kv_engine_get(
+            &cfg,
+            None,
+            "ws_reconn",
+            "tool_reconn",
+            KvScope::Workspace,
+            "k_idle",
+            &resolver,
+            &redactor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Some(json!({"ok": true})));
+        assert!(
+            conn_count.load(Ordering::SeqCst) >= 2,
+            "expected server to accept a fresh connection after dropping the first socket"
         );
     }
 }
