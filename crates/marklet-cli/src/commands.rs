@@ -33,6 +33,7 @@ use marklet_core::registry::ts_modules::{resolve_sandbox_bundle, TsEntry};
 use marklet_core::registry::connections::knowledge::{reindex_connection, IndexStatus};
 use marklet_core::registry::ts_types::write_marklet_env_dts;
 use marklet_core::registry::ToolRegistry;
+use marklet_core::store::pack::{export_workspace_pack, import_workspace_pack, load_workspace_pack};
 use marklet_core::store::starter::default_marklet_home;
 use marklet_core::store::turso::{preview_run_input, RunListFilter, TursoStore, WorkspaceRecord};
 use marklet_core::testing::{
@@ -897,6 +898,126 @@ pub(super) fn cmd_schema(target: Option<String>, out: Option<PathBuf>) -> Result
             "{}",
             serde_json::to_string_pretty(&serde_json::Value::Object(bundle))
                 .map_err(|e| e.to_string())?
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn cmd_export(workspace: Option<PathBuf>, out: PathBuf) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let ws_dir = resolve_cli_workspace_dir(&marklet_home, workspace, true)?;
+    let pack = export_workspace_pack(&ws_dir, &out)?;
+    println!(
+        "Exported `{}` ({} files, sha256={}) -> {}",
+        pack.name,
+        pack.files.len(),
+        pack.sha256,
+        out.display()
+    );
+    if !pack.required_secrets.is_empty() {
+        println!("Required secrets: {}", pack.required_secrets.join(", "));
+    }
+    if !pack.required_bins.is_empty() {
+        println!("Required binaries: {}", pack.required_bins.join(", "));
+    }
+    Ok(())
+}
+
+pub(super) async fn cmd_import(
+    pack_path: PathBuf,
+    into: Option<PathBuf>,
+    name: Option<String>,
+    force: bool,
+    no_register: bool,
+) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let preview = load_workspace_pack(&pack_path)?;
+    let display_name = name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&preview.name)
+        .to_string();
+    let target_dir = match into {
+        Some(p) => p,
+        None => {
+            let slug: String = display_name
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+                .trim_matches('-')
+                .to_string();
+            let folder = if slug.is_empty() { "imported" } else { slug.as_str() };
+            marklet_home.join("workspaces").join(folder)
+        }
+    };
+
+    let report = import_workspace_pack(&pack_path, &target_dir, &marklet_home, force)?;
+    let canon = report
+        .target_dir
+        .canonicalize()
+        .unwrap_or_else(|_| report.target_dir.clone())
+        .to_string_lossy()
+        .to_string();
+
+    if !no_register {
+        if let Some(daemon) = discover_healthy_daemon(&marklet_home).await {
+            let client = reqwest::Client::new();
+            let resp = client
+                .post(format!("{}/api/v1/workspaces", daemon.url))
+                .json(&json!({
+                    "name": display_name,
+                    "path": canon,
+                    "seed_if_empty": false
+                }))
+                .send()
+                .await
+                .map_err(|e| format!("failed to register workspace with daemon: {e}"))?;
+            if !resp.status().is_success() {
+                let txt = resp.text().await.unwrap_or_default();
+                return Err(format!("daemon failed to register workspace: {txt}"));
+            }
+        } else {
+            std::fs::create_dir_all(&marklet_home).map_err(|e| e.to_string())?;
+            let store = TursoStore::open(&marklet_home.join("state.db")).await?;
+            if store.get_workspace_by_path(&canon).await?.is_none() {
+                let slug: String = display_name
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect::<String>()
+                    .trim_matches('-')
+                    .to_string();
+                let prefix = if slug.is_empty() { "ws" } else { slug.as_str() };
+                let id = format!("{prefix}-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+                let rec = WorkspaceRecord {
+                    id,
+                    name: display_name.clone(),
+                    path: canon.clone(),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                };
+                store.upsert_workspace(&rec).await?;
+            }
+        }
+    }
+
+    println!(
+        "Imported `{}` ({} files) into {}",
+        display_name,
+        report.pack.files.len(),
+        report.target_dir.display()
+    );
+    if !report.missing_secrets.is_empty() {
+        println!(
+            "Missing secrets (configure in workspace .env or Settings): {}",
+            report.missing_secrets.join(", ")
+        );
+    }
+    if !report.missing_bins.is_empty() {
+        println!(
+            "Missing CLI binaries (install on PATH): {}",
+            report.missing_bins.join(", ")
         );
     }
     Ok(())

@@ -1547,3 +1547,114 @@ steps:
         "first step must not re-run when resuming from second"
     );
 }
+
+#[tokio::test]
+async fn cli_workspace_export_and_import_roundtrip_registers_and_validates() {
+    let bin = env!("CARGO_BIN_EXE_marklet");
+    let src_home = TempDirGuard::new("marklet_export_src_home");
+    let src_ws = TempDirGuard::new("marklet_export_src_ws");
+    std::fs::create_dir_all(src_ws.path().join("config")).unwrap();
+    std::fs::create_dir_all(src_ws.path().join("workflows")).unwrap();
+    std::fs::create_dir_all(src_ws.path().join("scripts")).unwrap();
+
+    std::fs::write(src_ws.path().join(".env"), "GH_API_KEY=secret-must-not-export\n").unwrap();
+    std::fs::write(
+        src_ws.path().join("config/tools.yaml"),
+        r#"tools:
+  - name: check_env
+    type: bash
+    requires_bins: [sh]
+    description: Print tag
+    command: sh
+    env:
+      TOKEN: "${GH_API_KEY}"
+    args: ["-c", "echo ok"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        src_ws.path().join("workflows/daily.md"),
+        r#"---
+name: daily
+steps:
+  - id: check
+    type: tool
+    tool: check_env
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let pack_dir = TempDirGuard::new("marklet_exported_dir_pack");
+    let exp_out = Command::new(bin)
+        .env("MARKLET_HOME", src_home.path())
+        .args(["export", "--workspace"])
+        .arg(src_ws.path())
+        .arg("--out")
+        .arg(pack_dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        exp_out.status.success(),
+        "export stderr={}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    let exp_stdout = String::from_utf8_lossy(&exp_out.stdout);
+    assert!(exp_stdout.contains("Required secrets: GH_API_KEY"), "{exp_stdout}");
+    assert!(exp_stdout.contains("Required binaries: sh"), "{exp_stdout}");
+    assert!(pack_dir.path().join("marklet-pack.json").is_file());
+    assert!(!pack_dir.path().join(".env").exists());
+
+    let dst_home = TempDirGuard::new("marklet_import_dst_home");
+    let dst_ws = TempDirGuard::new("marklet_import_dst_ws");
+    let imp_out = Command::new(bin)
+        .env("MARKLET_HOME", dst_home.path())
+        .args(["import"])
+        .arg(pack_dir.path())
+        .arg("--into")
+        .arg(dst_ws.path())
+        .args(["--name", "Imported GitHub"])
+        .output()
+        .unwrap();
+    assert!(
+        imp_out.status.success(),
+        "import stderr={}",
+        String::from_utf8_lossy(&imp_out.stderr)
+    );
+    let imp_stdout = String::from_utf8_lossy(&imp_out.stdout);
+    assert!(imp_stdout.contains("Missing secrets"), "{imp_stdout}");
+    assert!(imp_stdout.contains("GH_API_KEY"), "{imp_stdout}");
+    assert!(dst_ws.path().join("scripts/marklet-env.d.ts").is_file());
+
+    // Workspace registered in destination state.db
+    let store = marklet_core::store::turso::TursoStore::open(&dst_home.path().join("state.db"))
+        .await
+        .unwrap();
+    let canon_dst = dst_ws
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let rec = store
+        .get_workspace_by_path(&canon_dst)
+        .await
+        .unwrap()
+        .expect("workspace registered in state.db");
+    assert_eq!(rec.name, "Imported GitHub");
+
+    // Imported workspace passes `marklet check`
+    let chk_out = Command::new(bin)
+        .env("MARKLET_HOME", dst_home.path())
+        .args(["check", "--workspace"])
+        .arg(dst_ws.path())
+        .output()
+        .unwrap();
+    assert!(
+        chk_out.status.success(),
+        "check stdout={}\nstderr={}",
+        String::from_utf8_lossy(&chk_out.stdout),
+        String::from_utf8_lossy(&chk_out.stderr)
+    );
+}

@@ -16,8 +16,8 @@ use marklet_core::registry::mcp::run_demo_mcp_stdio_server;
 use marklet_daemon::default_daemon_port;
 
 use commands::{
-    cmd_approve, cmd_check, cmd_human_input, cmd_index, cmd_migrate_jobs, cmd_runs, cmd_schema,
-    cmd_serve, cmd_sessions, cmd_test, cmd_trace, cmd_types,
+    cmd_approve, cmd_check, cmd_export, cmd_human_input, cmd_import, cmd_index, cmd_migrate_jobs,
+    cmd_runs, cmd_schema, cmd_serve, cmd_sessions, cmd_test, cmd_trace, cmd_types,
 };
 use eval_cmd::cmd_eval;
 use run_cmd::cmd_run;
@@ -80,6 +80,31 @@ enum Commands {
         /// Output directory to write `*.schema.json` files (prints JSON to stdout when omitted)
         #[arg(short, long)]
         out: Option<PathBuf>,
+    },
+    /// Export a portable workspace blueprint (configs, workflows, scripts, panels, prompts)
+    Export {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Destination `.json` bundle file or directory
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Import a workspace blueprint into a local directory and optionally register it
+    Import {
+        /// Path to exported `.json` pack file or directory
+        pack: PathBuf,
+        /// Target workspace directory (defaults to `<marklet_home>/workspaces/<slug>`)
+        #[arg(long)]
+        into: Option<PathBuf>,
+        /// Display name used when registering the workspace
+        #[arg(long)]
+        name: Option<String>,
+        /// Allow unpacking into a non-empty target directory
+        #[arg(long)]
+        force: bool,
+        /// Skip registering the imported workspace with daemon/state.db
+        #[arg(long)]
+        no_register: bool,
     },
     /// Execute sealed workflow test cases
     Test {
@@ -208,6 +233,14 @@ async fn main() {
         Commands::Check { workspace } => cmd_check(workspace).await,
         Commands::Types { workspace } => cmd_types(workspace),
         Commands::Schema { target, out } => cmd_schema(target, out),
+        Commands::Export { workspace, out } => cmd_export(workspace, out),
+        Commands::Import {
+            pack,
+            into,
+            name,
+            force,
+            no_register,
+        } => cmd_import(pack, into, name, force, no_register).await,
         Commands::Test {
             workflow,
             workspace,
