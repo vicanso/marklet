@@ -15,13 +15,15 @@ use crate::config::workspace::{resolve_zoned_now, WorkspaceConfig};
 use crate::engine::runner::{current_eval_sandbox, current_test_sandbox};
 use crate::notify::{NativeSystemNotifier, NotifyDispatchOutcome, SystemNotification, SystemNotifier};
 use crate::registry::bash::{validate_tool_args, ToolExecOutcome};
+use crate::registry::builtins_search::exec_builtin_web_search;
 use crate::registry::builtins_table::exec_builtin_render_table;
 use crate::registry::builtins_time::compute_time_range;
 use crate::registry::connections::{
-    current_run_state, current_run_store, current_run_time, emit_source, SourceRecord,
+    current_run_state, current_run_store, current_run_time, emit_source,
+    is_run_search_url_allowed, SourceRecord,
 };
 use crate::registry::ts_http::{
-    execute_sandbox_http_request, SandboxHttpError, SandboxHttpRequest,
+    execute_sandbox_http_request_with_url_bypass, SandboxHttpError, SandboxHttpRequest,
 };
 use crate::store::kv_engine::{kv_engine_delete, kv_engine_get, kv_engine_set};
 use crate::store::starter::default_marklet_home;
@@ -29,6 +31,8 @@ use crate::store::turso::tool_kv::{
     serialize_kv_value, validate_kv_key, KvScope, KvSetOptions,
 };
 use crate::store::turso::TursoStore;
+
+pub use crate::registry::builtins_search::BUILTIN_WEB_SEARCH;
 
 pub const BUILTIN_NOW: &str = "builtin.now";
 pub const BUILTIN_CALC: &str = "builtin.calc";
@@ -101,6 +105,41 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
             }),
             timeout_ms: WEB_FETCH_TIMEOUT_MS,
             max_output_chars: 131_072,
+        },
+        BuiltinToolDef {
+            name: BUILTIN_WEB_SEARCH,
+            description: "Search the web using the configured provider (Tavily, Brave, Serper, or SearXNG), emitting [S<n>] citations and allowing returned URLs in builtin.web_fetch for the same run",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Search query string"
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "description": "Maximum number of results to return (1-10)"
+                    },
+                    "recency_days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 365,
+                        "description": "Optional recency filter in days"
+                    },
+                    "domains": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional domain allowlist filter"
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            timeout_ms: 20_000,
+            max_output_chars: 65_536,
         },
         BuiltinToolDef {
             name: BUILTIN_RENDER_TABLE,
@@ -305,6 +344,7 @@ pub async fn execute_builtin_tool_with_context(
         BUILTIN_WEB_FETCH => {
             exec_builtin_web_fetch(args, ctx.workspace_allowed_hosts, ctx.redactor).await
         }
+        BUILTIN_WEB_SEARCH => exec_builtin_web_search(args, ctx).await,
         BUILTIN_RENDER_TABLE => exec_builtin_render_table(args),
         BUILTIN_FEEDBACK => {
             Box::pin(exec_builtin_feedback(
@@ -530,7 +570,14 @@ async fn exec_builtin_web_fetch(
         )],
         body: None,
     };
-    let resp = match execute_sandbox_http_request(req, workspace_allowed_hosts, &[], deadline).await
+    let resp = match execute_sandbox_http_request_with_url_bypass(
+        req,
+        workspace_allowed_hosts,
+        &[],
+        |u| is_run_search_url_allowed(u.as_str()),
+        deadline,
+    )
+    .await
     {
         Ok(r) => r,
         Err(SandboxHttpError::AccessDenied(msg)) => {

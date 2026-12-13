@@ -39,6 +39,15 @@ export interface GlobalKvCachePrefs {
   fallback: KvFallbackPolicyPref;
 }
 
+export type WebSearchProviderPref = "" | "tavily" | "brave" | "serper" | "searxng";
+
+export interface GlobalWebSearchPrefs {
+  provider: WebSearchProviderPref;
+  apiKey: string;
+  baseUrl: string;
+  maxResults: number;
+}
+
 export type NotificationModePref = "enabled" | "silent" | "muted";
 
 export interface NotificationPrefs {
@@ -121,6 +130,12 @@ export interface PreferencesFilePayload {
     timeout_ms: number;
     fallback: string;
   };
+  web_search?: {
+    provider?: string | null;
+    api_key?: string | null;
+    base_url?: string | null;
+    max_results?: number;
+  };
   notifications?: {
     mode: NotificationModePref;
     on_failure: boolean;
@@ -201,6 +216,7 @@ interface PersistedPrefs {
   lastOverviewVisitAt: string | null;
   retention: RetentionPolicyPrefs;
   kvCache: GlobalKvCachePrefs;
+  webSearch: GlobalWebSearchPrefs;
   notifications: NotificationPrefs;
   quickRunShortcut: string;
   detachedPanels: DetachedPanelPref[];
@@ -219,6 +235,13 @@ const DEFAULT_KV_CACHE_PREFS: GlobalKvCachePrefs = {
   keyPrefix: "marklet",
   timeoutMs: 1500,
   fallback: "error",
+};
+
+const DEFAULT_WEB_SEARCH_PREFS: GlobalWebSearchPrefs = {
+  provider: "",
+  apiKey: "",
+  baseUrl: "",
+  maxResults: 5,
 };
 
 const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
@@ -260,6 +283,7 @@ const DEFAULT_PREFS: PersistedPrefs = {
   lastOverviewVisitAt: null,
   retention: { ...DEFAULT_RETENTION_POLICY },
   kvCache: { ...DEFAULT_KV_CACHE_PREFS },
+  webSearch: { ...DEFAULT_WEB_SEARCH_PREFS },
   notifications: { ...DEFAULT_NOTIFICATION_PREFS },
   quickRunShortcut: "",
   detachedPanels: [],
@@ -295,6 +319,7 @@ const toolsSourceFilter = signal<ToolsSourceFilter>(DEFAULT_PREFS.toolsSourceFil
 const lastOverviewVisitAtPref = signal<string | null>(DEFAULT_PREFS.lastOverviewVisitAt);
 const retentionPolicy = signal<RetentionPolicyPrefs>({ ...DEFAULT_RETENTION_POLICY });
 const kvCachePrefs = signal<GlobalKvCachePrefs>({ ...DEFAULT_KV_CACHE_PREFS });
+const webSearchPrefs = signal<GlobalWebSearchPrefs>({ ...DEFAULT_WEB_SEARCH_PREFS });
 const notificationPrefs = signal<NotificationPrefs>({ ...DEFAULT_NOTIFICATION_PREFS });
 const quickRunShortcutPref = signal<string>(DEFAULT_PREFS.quickRunShortcut);
 const detachedPanelsPref = signal<DetachedPanelPref[]>([]);
@@ -348,6 +373,7 @@ function snapshotPrefs(): PersistedPrefs {
     lastOverviewVisitAt: lastOverviewVisitAtPref(),
     retention: { ...retentionPolicy() },
     kvCache: { ...kvCachePrefs() },
+    webSearch: { ...webSearchPrefs() },
     notifications: { ...notificationPrefs() },
     quickRunShortcut: quickRunShortcutPref(),
     detachedPanels: detachedPanelsPref().map((d) => ({ ...d })),
@@ -358,6 +384,7 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
   const sec = sidebarSections();
   const ret = retentionPolicy();
   const kv = kvCachePrefs();
+  const ws = webSearchPrefs();
   const notif = notificationPrefs();
   return {
     language: getLangPref(),
@@ -402,6 +429,12 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
       key_prefix: kv.keyPrefix,
       timeout_ms: kv.timeoutMs,
       fallback: kv.fallback,
+    },
+    web_search: {
+      ...(ws.provider ? { provider: ws.provider } : {}),
+      ...(ws.apiKey ? { api_key: ws.apiKey } : {}),
+      ...(ws.baseUrl ? { base_url: ws.baseUrl } : {}),
+      max_results: ws.maxResults,
     },
     notifications: {
       mode: notif.mode,
@@ -569,6 +602,31 @@ function sanitizeKvCachePrefs(raw?: Partial<GlobalKvCachePrefs> | null): GlobalK
   };
 }
 
+function normalizeWebSearchProviderPref(v: unknown): WebSearchProviderPref {
+  const s = typeof v === "string" ? v.trim().toLowerCase() : "";
+  if (s === "tavily" || s === "brave" || s === "serper" || s === "searxng") {
+    return s;
+  }
+  return "";
+}
+
+function sanitizeWebSearchPrefs(raw?: Partial<GlobalWebSearchPrefs> | null): GlobalWebSearchPrefs {
+  const provider = normalizeWebSearchProviderPref(raw?.provider);
+  const apiKey = typeof raw?.apiKey === "string" ? raw.apiKey.trim() : "";
+  const baseUrl = typeof raw?.baseUrl === "string" ? raw.baseUrl.trim().replace(/\/+$/, "") : "";
+  const maxRaw =
+    typeof raw?.maxResults === "number" && Number.isFinite(raw.maxResults)
+      ? Math.round(raw.maxResults)
+      : DEFAULT_WEB_SEARCH_PREFS.maxResults;
+  const maxResults = maxRaw <= 0 ? DEFAULT_WEB_SEARCH_PREFS.maxResults : Math.min(10, Math.max(1, maxRaw));
+  return {
+    provider,
+    apiKey,
+    baseUrl,
+    maxResults,
+  };
+}
+
 function normalizeNotificationMode(v: unknown): NotificationModePref {
   const s = typeof v === "string" ? v.trim().toLowerCase() : "";
   if (s === "silent") return "silent";
@@ -706,6 +764,9 @@ export async function initUserPreferences(): Promise<void> {
         }
         if (parsed.kvCache && typeof parsed.kvCache === "object") {
           kvCachePrefs.set(sanitizeKvCachePrefs(parsed.kvCache));
+        }
+        if (parsed.webSearch && typeof parsed.webSearch === "object") {
+          webSearchPrefs.set(sanitizeWebSearchPrefs(parsed.webSearch));
         }
         if (parsed.notifications && typeof parsed.notifications === "object") {
           notificationPrefs.set(sanitizeNotificationPrefs(parsed.notifications));
@@ -878,6 +939,16 @@ export function hydratePreferencesFromFile(
             keyPrefix: filePrefs.kv_cache.key_prefix,
             timeoutMs: filePrefs.kv_cache.timeout_ms,
             fallback: filePrefs.kv_cache.fallback === "local" ? "local" : "error",
+          }),
+        );
+      }
+      if (filePrefs.web_search && typeof filePrefs.web_search === "object") {
+        webSearchPrefs.set(
+          sanitizeWebSearchPrefs({
+            provider: normalizeWebSearchProviderPref(filePrefs.web_search.provider),
+            apiKey: filePrefs.web_search.api_key ?? "",
+            baseUrl: filePrefs.web_search.base_url ?? "",
+            maxResults: filePrefs.web_search.max_results,
           }),
         );
       }
@@ -1100,6 +1171,18 @@ export async function updateKvCachePrefs(patch: Partial<GlobalKvCachePrefs>): Pr
   }
 }
 
+export function getGlobalWebSearchPrefs(): GlobalWebSearchPrefs {
+  return webSearchPrefs();
+}
+
+export async function updateWebSearchPrefs(patch: Partial<GlobalWebSearchPrefs>): Promise<void> {
+  webSearchPrefs.set(sanitizeWebSearchPrefs({ ...webSearchPrefs(), ...patch }));
+  persistPrefs();
+  if (filePersistenceReady) {
+    await writeChain;
+  }
+}
+
 export function getNotificationPrefs(): NotificationPrefs {
   return notificationPrefs();
 }
@@ -1281,6 +1364,7 @@ export function resetPreferences(): void {
     lastOverviewVisitAtPref.set(DEFAULT_PREFS.lastOverviewVisitAt);
     retentionPolicy.set({ ...DEFAULT_RETENTION_POLICY });
     kvCachePrefs.set({ ...DEFAULT_KV_CACHE_PREFS });
+    webSearchPrefs.set({ ...DEFAULT_WEB_SEARCH_PREFS });
     notificationPrefs.set({ ...DEFAULT_NOTIFICATION_PREFS });
     quickRunShortcutPref.set(DEFAULT_PREFS.quickRunShortcut);
     detachedPanelsPref.set([]);

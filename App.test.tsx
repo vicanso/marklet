@@ -10113,6 +10113,50 @@ Inspect screenshot.
   60_000,
 );
 
+test(
+  "Web Search: configures global builtin.web_search provider in Settings -> Networks and persists preferences",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+    try {
+      await app.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app.press("id:nav-settings");
+      await app.waitFor("id:settings-tab-networks", { timeout: 10_000 });
+      await app.press("id:settings-tab-networks");
+
+      await app.waitFor("id:web-search-settings-group", { timeout: 10_000 });
+      await app.press("id:web-search-provider-select");
+      await app.waitFor("id:web-search-provider-select-opt-tavily", { timeout: 5_000 });
+      await app.press("id:web-search-provider-select-opt-tavily");
+
+      await app.waitFor("id:web-search-api-key-input", { timeout: 5_000 });
+      await app.type("id:web-search-api-key-input", "${TAVILY_API_KEY}");
+      await app.press("id:save-web-search-btn");
+      await app.waitUntil(
+        () =>
+          app.texts().some((t) => t.includes("Web search settings saved") || t.includes("已保存网页搜索配置")),
+        { timeout: 10_000 },
+      );
+
+      const rawPrefs = await MarkletNative.request("GET", "/api/v1/preferences", null);
+      const parsed = JSON.parse(rawPrefs) as {
+        preferences?: {
+          web_search?: { provider?: string; api_key?: string; max_results?: number };
+        };
+      };
+      expect(parsed.preferences?.web_search?.provider).toBe("tavily");
+      expect(parsed.preferences?.web_search?.api_key).toBe("${TAVILY_API_KEY}");
+      expect(parsed.preferences?.web_search?.max_results).toBe(5);
+    } finally {
+      app.dispose();
+    }
+  },
+  45_000,
+);
+
 
 
 

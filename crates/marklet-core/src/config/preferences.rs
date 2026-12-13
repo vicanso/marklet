@@ -55,6 +55,7 @@ fn stat_prefs_file(path: &Path) -> Option<PrefsFileStamp> {
 use serde::{Deserialize, Serialize};
 
 use super::kv_cache::GlobalKvCacheConfig;
+use super::web_search::GlobalWebSearchConfig;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -253,6 +254,8 @@ pub struct UserPreferencesFile {
     #[serde(default)]
     pub kv_cache: GlobalKvCacheConfig,
     #[serde(default)]
+    pub web_search: GlobalWebSearchConfig,
+    #[serde(default)]
     pub notifications: NotificationPrefsConfig,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub quick_run_shortcut: String,
@@ -296,6 +299,7 @@ impl Default for UserPreferencesFile {
             last_overview_visit_at: None,
             retention: RetentionPolicyConfig::default(),
             kv_cache: GlobalKvCacheConfig::default(),
+            web_search: GlobalWebSearchConfig::default(),
             notifications: NotificationPrefsConfig::default(),
             quick_run_shortcut: String::new(),
             quick_run_presets: Vec::new(),
@@ -380,6 +384,7 @@ impl UserPreferencesFile {
             .map(str::to_string);
         self.retention.sanitize();
         self.kv_cache.sanitize();
+        self.web_search.sanitize();
         self.notifications.sanitize();
         self.quick_run_shortcut = self
             .quick_run_shortcut

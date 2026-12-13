@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -419,6 +419,143 @@ fn check_parsed_url_allowed(
     Ok(())
 }
 
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+    let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
+    let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    let is_reserved = o[0] >= 240;
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_cgnat
+        || is_ietf_protocol
+        || is_benchmark
+        || is_reserved)
+}
+
+/// Returns `true` iff `ip` is a publicly routable unicast address (blocks loopback, private, link-local, ULA, CGNAT, etc.).
+pub fn is_public_unicast_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            if octets[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] {
+                let mapped = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
+                return is_public_ipv4(mapped);
+            }
+            let seg = v6.segments();
+            let is_ula = (seg[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+                || is_doc)
+        }
+    }
+}
+
+/// Enforces SSRF protection (no credentials, no internal hostnames, public unicast IP/DNS only) on dynamically allowlisted search URLs.
+pub async fn validate_public_search_fetch_target(url: &Url) -> Result<(), SandboxHttpError> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(SandboxHttpError::AccessDenied(format!(
+            "{ERR_ACCESS_DENIED_PREFIX}: sandbox fetch only allows http/https URLs"
+        )));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(SandboxHttpError::AccessDenied(format!(
+            "{ERR_ACCESS_DENIED_PREFIX}: URLs with embedded credentials are not allowed"
+        )));
+    }
+    let Some(raw_host) = url.host_str() else {
+        return Err(SandboxHttpError::InvalidRequest(
+            "URL does not include a host".to_string(),
+        ));
+    };
+    let Some(port) = url.port_or_known_default() else {
+        return Err(SandboxHttpError::InvalidRequest(
+            "URL port could not be determined".to_string(),
+        ));
+    };
+    let host_clean = normalize_target_host(raw_host);
+    if host_clean.is_empty()
+        || host_clean == "localhost"
+        || host_clean.ends_with(".localhost")
+        || host_clean.ends_with(".local")
+        || host_clean.ends_with(".internal")
+    {
+        return Err(SandboxHttpError::AccessDenied(format!(
+            "{ERR_ACCESS_DENIED_PREFIX}: SSRF blocked internal host `{host_clean}`"
+        )));
+    }
+
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        if !is_public_unicast_ip(ip) {
+            return Err(SandboxHttpError::AccessDenied(format!(
+                "{ERR_ACCESS_DENIED_PREFIX}: SSRF blocked non-public IP `{ip}`"
+            )));
+        }
+        return Ok(());
+    }
+
+    let addrs: Vec<_> = tokio::net::lookup_host((host_clean.as_str(), port))
+        .await
+        .map_err(|e| {
+            SandboxHttpError::Network(format!("DNS resolution failed for `{host_clean}`: {e}"))
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(SandboxHttpError::Network(format!(
+            "DNS resolution returned no addresses for `{host_clean}`"
+        )));
+    }
+    for addr in addrs {
+        if !is_public_unicast_ip(addr.ip()) {
+            return Err(SandboxHttpError::AccessDenied(format!(
+                "{ERR_ACCESS_DENIED_PREFIX}: SSRF blocked non-public resolved IP `{}` for `{host_clean}`",
+                addr.ip()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a target URL against sandbox allowlists or an exact same-run search URL bypass (with SSRF protection).
+pub async fn check_url_allowed_with_exact_bypass<F>(
+    url_str: &str,
+    workspace_allowed_hosts: &[String],
+    tool_allowed_hosts: &[String],
+    is_exact_url_bypassed: F,
+) -> Result<Url, SandboxHttpError>
+where
+    F: Fn(&Url) -> bool,
+{
+    let url = Url::parse(url_str)
+        .map_err(|err| SandboxHttpError::InvalidRequest(format!("invalid URL `{url_str}`: {err}")))?;
+    let ws_patterns = compile_patterns(workspace_allowed_hosts, "workspace")?;
+    let tool_patterns = compile_patterns(tool_allowed_hosts, "tool")?;
+    match check_parsed_url_allowed(&url, &ws_patterns, &tool_patterns) {
+        Ok(()) => Ok(url),
+        Err(err) => {
+            if matches!(url.scheme(), "http" | "https")
+                && tool_patterns.is_empty()
+                && is_exact_url_bypassed(&url)
+            {
+                validate_public_search_fetch_target(&url).await?;
+                return Ok(url);
+            }
+            Err(err)
+        }
+    }
+}
+
 pub fn check_sandbox_url_allowed(
     url_str: &str,
     workspace_allowed_hosts: &[String],
@@ -438,8 +575,34 @@ pub async fn execute_sandbox_http_request(
     tool_allowed_hosts: &[String],
     deadline: Instant,
 ) -> Result<SandboxHttpResponse, SandboxHttpError> {
-    let initial_url =
-        check_sandbox_url_allowed(&req.url, workspace_allowed_hosts, tool_allowed_hosts)?;
+    execute_sandbox_http_request_with_url_bypass(
+        req,
+        workspace_allowed_hosts,
+        tool_allowed_hosts,
+        |_| false,
+        deadline,
+    )
+    .await
+}
+
+/// Executes a sandboxed HTTP request, permitting exact-URL bypasses that also satisfy SSRF validation.
+pub async fn execute_sandbox_http_request_with_url_bypass<F>(
+    req: SandboxHttpRequest,
+    workspace_allowed_hosts: &[String],
+    tool_allowed_hosts: &[String],
+    is_exact_url_bypassed: F,
+    deadline: Instant,
+) -> Result<SandboxHttpResponse, SandboxHttpError>
+where
+    F: Fn(&Url) -> bool,
+{
+    let initial_url = check_url_allowed_with_exact_bypass(
+        &req.url,
+        workspace_allowed_hosts,
+        tool_allowed_hosts,
+        &is_exact_url_bypassed,
+    )
+    .await?;
 
     let ws_patterns = compile_patterns(workspace_allowed_hosts, "workspace")?;
     let tool_patterns = compile_patterns(tool_allowed_hosts, "tool")?;
@@ -494,7 +657,16 @@ pub async fn execute_sandbox_http_request(
             let next_url = current_url.join(loc_str).map_err(|err| {
                 SandboxHttpError::Network(format!("invalid redirect URL `{loc_str}`: {err}"))
             })?;
-            check_parsed_url_allowed(&next_url, &ws_patterns, &tool_patterns)?;
+            if let Err(err) = check_parsed_url_allowed(&next_url, &ws_patterns, &tool_patterns) {
+                if matches!(next_url.scheme(), "http" | "https")
+                    && tool_patterns.is_empty()
+                    && is_exact_url_bypassed(&next_url)
+                {
+                    validate_public_search_fetch_target(&next_url).await?;
+                } else {
+                    return Err(err);
+                }
+            }
             if !same_http_origin(&current_url, &next_url) {
                 current_headers.retain(|(name, _)| {
                     !matches!(

@@ -534,11 +534,19 @@ pub async fn execute_workflow_run_with_options(
         crate::registry::connections::RunTaskState {
             source_scope: crate::registry::connections::SourceScope::new_root(),
             run_sources: Some(Arc::new(std::sync::Mutex::new(Vec::new()))),
+            allowed_search_urls: Some(Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            ))),
             ..Default::default()
         }
     });
     if state.run_sources.is_none() {
         state.run_sources = Some(Arc::new(std::sync::Mutex::new(Vec::new())));
+    }
+    if state.allowed_search_urls.is_none() {
+        state.allowed_search_urls = Some(Arc::new(std::sync::Mutex::new(
+            std::collections::HashSet::new(),
+        )));
     }
     if state.run_timezone.is_empty() {
         state.run_timezone = run_timezone;

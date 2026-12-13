@@ -83,6 +83,8 @@ pub struct WorkspaceConfigFile {
     pub default_token_budget: Option<WorkflowTokenBudgetInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_cache: Option<WorkspaceKvCacheConfigFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<crate::config::web_search::WorkspaceWebSearchConfigFile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,6 +95,8 @@ pub struct WorkspaceConfig {
     pub default_token_budget: NormalizedTokenBudget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_cache: Option<WorkspaceKvCacheConfigFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<crate::config::web_search::WorkspaceWebSearchConfigFile>,
 }
 
 impl Default for WorkspaceConfig {
@@ -102,6 +106,7 @@ impl Default for WorkspaceConfig {
             week_start: WeekStart::Monday,
             default_token_budget: default_workspace_token_budget(),
             kv_cache: None,
+            web_search: None,
         }
     }
 }
@@ -177,6 +182,11 @@ pub fn validate_workspace_config(file: &WorkspaceConfigFile) -> Vec<WorkspaceCon
     if let Some(kv_cfg) = &file.kv_cache {
         diags.extend(validate_workspace_kv_cache(kv_cfg));
     }
+    if let Some(ws_cfg) = &file.web_search {
+        diags.extend(crate::config::web_search::validate_workspace_web_search(
+            ws_cfg,
+        ));
+    }
     diags
 }
 
@@ -209,11 +219,16 @@ pub fn resolve_workspace_config(
         None => default_workspace_token_budget(),
     };
     let kv_cache = file.kv_cache.as_ref().map(WorkspaceKvCacheConfigFile::sanitized);
+    let web_search = file
+        .web_search
+        .as_ref()
+        .map(crate::config::web_search::WorkspaceWebSearchConfigFile::sanitized);
     Ok(WorkspaceConfig {
         timezone,
         week_start,
         default_token_budget,
         kv_cache,
+        web_search,
     })
 }
 

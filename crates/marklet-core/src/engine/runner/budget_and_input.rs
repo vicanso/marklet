@@ -368,6 +368,16 @@ pub(super) fn classify_retrieval_empty(
         return Some(empty);
     }
 
+    if trimmed == "builtin.web_search" {
+        let parsed = serde_json::from_str::<Value>(content).ok()?;
+        let empty = parsed.get("count").and_then(|v| v.as_u64()) == Some(0)
+            || parsed
+                .get("results")
+                .and_then(|v| v.as_array())
+                .is_some_and(Vec::is_empty);
+        return Some(empty);
+    }
+
     if is_conn && trimmed.ends_with(".search") {
         let parsed = serde_json::from_str::<Value>(content).ok()?;
         let empty = parsed.get("count").and_then(|v| v.as_u64()) == Some(0)

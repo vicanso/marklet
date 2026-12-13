@@ -365,6 +365,7 @@ impl DaemonState {
             "configured_default_token_budget": file.default_token_budget,
             "kv_cache": effective_kv,
             "configured_kv_cache": file.kv_cache,
+            "configured_web_search": file.web_search,
             "diagnostics": diags,
         }))
     }
@@ -381,6 +382,10 @@ impl DaemonState {
             None => existing_file.kv_cache,
             Some(k) if k.mode.as_deref() == Some("inherit") => None,
             Some(k) => Some(k),
+        };
+        body.web_search = match body.web_search.map(|w| w.sanitized()) {
+            None => existing_file.web_search,
+            Some(w) => Some(w),
         };
         let resolved = save_workspace_config_file(ws_dir, &body)?;
         self.mark_self_config_write(workspace_id).await;
@@ -399,6 +404,7 @@ impl DaemonState {
             "configured_default_token_budget": body.default_token_budget,
             "kv_cache": effective_kv,
             "configured_kv_cache": body.kv_cache,
+            "configured_web_search": body.web_search,
             "diagnostics": [],
         }))
     }

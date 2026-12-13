@@ -1,5 +1,6 @@
 pub mod bash;
 pub mod builtins;
+mod builtins_search;
 mod builtins_table;
 mod builtins_time;
 mod catalog;

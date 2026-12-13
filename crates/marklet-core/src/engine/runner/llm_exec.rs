@@ -10,7 +10,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::attachments::{
-    decode_data_uri_image, is_spooled_attachment_path, validate_image_bytes, MAX_IMAGE_BYTES,
+    decode_data_uri_image, has_data_image_prefix, is_spooled_attachment_path,
+    validate_image_bytes, MAX_IMAGE_BYTES,
 };
 use crate::config::connections::{
     expand_tilde_path, load_connections_yaml, ConnectionConfig, ConnectionKind,
@@ -651,9 +652,7 @@ fn resolve_step_images(
         }
 
         // Case 1: Inline base64 data:image/... URI
-        if spec.len() >= "data:image/".len()
-            && spec[.."data:image/".len()].eq_ignore_ascii_case("data:image/")
-        {
+        if has_data_image_prefix(spec) {
             let bytes = decode_data_uri_image(spec)?;
             let (mime, _) = validate_image_bytes(&bytes)?;
             attachments.push(ImageAttachment {

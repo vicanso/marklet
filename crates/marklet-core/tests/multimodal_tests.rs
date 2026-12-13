@@ -204,14 +204,16 @@ fn attachments_magic_bytes_spooling_normalization_and_pruning() {
     assert_eq!(std::fs::read(&resolved).unwrap(), png);
     assert!(resolve_attachment_file(home.path(), "../state.db").is_err());
 
-    // Normalize nested data:image/* inside run input JSON
+    // Normalize nested data:image/* inside run input JSON (including multi-byte UTF-8 fields)
     let data_uri = format!("data:image/png;base64,{TINY_PNG_B64}");
     let mut input = json!({
         "screenshot": data_uri,
         "text": "hello",
+        "cjk": "订单商品按键异响，请协助退款",
         "nested": [format!("data:image/png;base64,{TINY_PNG_B64}")]
     });
     normalize_input_data_images(home.path(), &mut input).unwrap();
+    assert_eq!(input["cjk"], "订单商品按键异响，请协助退款");
     assert_eq!(
         input["screenshot"].as_str().unwrap(),
         spooled.path.to_string_lossy()

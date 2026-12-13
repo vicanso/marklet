@@ -274,6 +274,7 @@ fn workspace_config_validation_and_defaults() {
             max_run_tokens: None,
         }),
         kv_cache: None,
+        web_search: None,
     };
     let diags = validate_workspace_config(&bad);
     let codes: Vec<_> = diags.iter().map(|d| d.code.as_str()).collect();

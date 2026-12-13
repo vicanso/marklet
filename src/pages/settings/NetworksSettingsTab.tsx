@@ -1,7 +1,13 @@
-import { signal, Text, View } from "nsh";
+import { effect, signal, Text, untracked, View } from "nsh";
 import { formatNetworkReasonLabel } from "../../components/NetworkEditorDialog";
+import { SecretRefInput } from "../../components/SecretRefInput";
 import { L } from "../../lib/i18n";
-import { getEditorFontSize } from "../../lib/preferences";
+import {
+  getEditorFontSize,
+  getGlobalWebSearchPrefs,
+  updateWebSearchPrefs,
+  type WebSearchProviderPref,
+} from "../../lib/preferences";
 import {
   deleteNetworkProfile,
   getNetworksOverview,
@@ -18,11 +24,15 @@ import {
   CodeEditor,
   colors,
   confirmDestructiveAction,
+  Field,
   IconButton,
   Indicator,
+  Input,
   mono,
+  NumberField,
   pushToast,
   Segmented,
+  SelectField,
   SettingsGroup,
   SettingsItem,
 } from "../../ui";
@@ -35,6 +45,100 @@ export function NetworksSettingsTab(props: {
   const savingYaml = signal(false);
   const refreshing = signal(false);
   const testingName = signal<string | null>(null);
+  const wsProvider = signal<string>(getGlobalWebSearchPrefs().provider || "disabled");
+  const wsApiKey = signal(getGlobalWebSearchPrefs().apiKey);
+  const wsBaseUrl = signal(getGlobalWebSearchPrefs().baseUrl);
+  const wsMaxResults = signal(getGlobalWebSearchPrefs().maxResults || 5);
+  const savingWebSearch = signal(false);
+
+  let lastHydratedWsKey = JSON.stringify(getGlobalWebSearchPrefs());
+  effect(() => {
+    const g = getGlobalWebSearchPrefs();
+    const key = JSON.stringify(g);
+    if (key === lastHydratedWsKey) return;
+    lastHydratedWsKey = key;
+    untracked(() => {
+      wsProvider.set(g.provider || "disabled");
+      wsApiKey.set(g.apiKey);
+      wsBaseUrl.set(g.baseUrl);
+      wsMaxResults.set(g.maxResults || 5);
+    });
+  });
+
+  const isSecretRef = (raw: string): boolean => {
+    const t = raw.trim();
+    return t.startsWith("env:") || (t.includes("${") && t.includes("}"));
+  };
+
+  const handleSaveWebSearch = async () => {
+    const rawProv = wsProvider();
+    const provider: WebSearchProviderPref =
+      rawProv === "tavily" || rawProv === "brave" || rawProv === "serper" || rawProv === "searxng"
+        ? rawProv
+        : "";
+    const apiKey = wsApiKey().trim();
+    const baseUrl = wsBaseUrl().trim().replace(/\/+$/, "");
+    const maxResults = Math.min(10, Math.max(1, Math.round(wsMaxResults() || 5)));
+
+    if (apiKey && !isSecretRef(apiKey)) {
+      pushToast({
+        title: L("Use a secret reference", "请使用凭据引用语法"),
+        description: L(
+          "API Key must reference a Secret such as ${TAVILY_API_KEY}, not plaintext.",
+          "API Key 必须使用凭据引用（例如 ${TAVILY_API_KEY}），不可填写明文密钥。",
+        ),
+        tone: "danger",
+      });
+      return;
+    }
+    if ((provider === "tavily" || provider === "brave" || provider === "serper") && !apiKey) {
+      pushToast({
+        title: L("API Key required", "需要配置 API Key 凭据"),
+        description: L(
+          `Provider "${provider}" requires an API key reference such as \${TAVILY_API_KEY}.`,
+          `搜索后端「${provider}」需要配置 API Key 凭据引用（如 \${TAVILY_API_KEY}）。`,
+        ),
+        tone: "danger",
+      });
+      return;
+    }
+    if (provider === "searxng" && !/^https?:\/\//i.test(baseUrl)) {
+      pushToast({
+        title: L("Base URL required", "需要配置 SearXNG 地址"),
+        description: L(
+          "SearXNG requires an http:// or https:// base URL (e.g. http://127.0.0.1:8080).",
+          "SearXNG 需要以 http:// 或 https:// 开头的基础地址（如 http://127.0.0.1:8080）。",
+        ),
+        tone: "danger",
+      });
+      return;
+    }
+    if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
+      pushToast({
+        title: L("Invalid Base URL", "Base URL 格式无效"),
+        description: L("Base URL must start with http:// or https://.", "Base URL 必须以 http:// 或 https:// 开头。"),
+        tone: "danger",
+      });
+      return;
+    }
+
+    savingWebSearch.set(true);
+    try {
+      await updateWebSearchPrefs({
+        provider,
+        apiKey,
+        baseUrl,
+        maxResults,
+      });
+      lastHydratedWsKey = JSON.stringify(getGlobalWebSearchPrefs());
+      pushToast({
+        title: L("Web search settings saved", "已保存网页搜索配置"),
+        tone: "success",
+      });
+    } finally {
+      savingWebSearch.set(false);
+    }
+  };
 
   const profiles = () => getNetworksOverview()?.networks ?? [];
   const interfaces = () => getNetworksOverview()?.interfaces ?? [];
@@ -308,6 +412,113 @@ export function NetworksSettingsTab(props: {
                 )}
               </Each>
             </>
+          </SettingsGroup>
+
+          <SettingsGroup
+            testID="web-search-settings-group"
+            title={L("Web search (builtin.web_search)", "网页搜索 (builtin.web_search)")}
+            hint={L(
+              "Default backend and credentials for builtin.web_search; per-workspace overrides can be set in config/workspace.yaml.",
+              "配置 builtin.web_search 的全局默认搜索服务与凭据；单个工作区可在 config/workspace.yaml 中覆盖。",
+            )}
+          >
+            <SettingsItem first>
+              <View style={{ gap: 12 }}>
+                <View style={{ flexDirection: "row", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+                  <View style={{ flex: 1, minWidth: 180 }}>
+                    <Field label={L("Search provider", "搜索提供商")}>
+                      <SelectField
+                        testID="web-search-provider-select"
+                        value={wsProvider()}
+                        items={[
+                          { value: "disabled", title: L("Disabled", "未启用") },
+                          { value: "tavily", title: "Tavily" },
+                          { value: "brave", title: "Brave Search" },
+                          { value: "serper", title: "Serper (Google)" },
+                          { value: "searxng", title: "SearXNG (Self-hosted)" },
+                        ]}
+                        onChange={(val) => wsProvider.set(val || "disabled")}
+                      />
+                    </Field>
+                  </View>
+                  <View style={{ width: 136 }}>
+                    <Field label={L("Max results", "默认返回条数")}>
+                      <NumberField
+                        testID="web-search-max-results-input"
+                        value={wsMaxResults()}
+                        min={1}
+                        max={10}
+                        step={1}
+                        width={136}
+                        onChange={(val) => wsMaxResults.set(val)}
+                      />
+                    </Field>
+                  </View>
+                </View>
+
+                <If when={wsProvider() !== "disabled"}>
+                  <View style={{ gap: 10 }}>
+                    <Field
+                      label={
+                        wsProvider() === "searxng"
+                          ? L("Bearer token secret (optional)", "Bearer 凭据引用（可选）")
+                          : L("API Key secret reference", "API Key 凭据引用")
+                      }
+                      required={wsProvider() !== "searxng"}
+                      description={L(
+                        "Store keys in Secrets and reference them as ${SECRET_NAME}.",
+                        "请先在「凭据」页保存密钥，再使用 ${SECRET_NAME} 引用。",
+                      )}
+                    >
+                      <SecretRefInput
+                        testID="web-search-api-key-input"
+                        value={wsApiKey()}
+                        placeholder={
+                          wsProvider() === "brave"
+                            ? "${BRAVE_API_KEY}"
+                            : wsProvider() === "serper"
+                              ? "${SERPER_API_KEY}"
+                              : "${TAVILY_API_KEY}"
+                        }
+                        onChange={(val) => wsApiKey.set(val)}
+                      />
+                    </Field>
+
+                    <Field
+                      label={
+                        wsProvider() === "searxng"
+                          ? L("SearXNG Base URL", "SearXNG 服务地址")
+                          : L("Custom endpoint URL (optional)", "自定义端点地址（可选）")
+                      }
+                      required={wsProvider() === "searxng"}
+                    >
+                      <Input
+                        testID="web-search-base-url-input"
+                        value={wsBaseUrl()}
+                        placeholder={
+                          wsProvider() === "searxng"
+                            ? "http://127.0.0.1:8080"
+                            : "https://..."
+                        }
+                        onChange={(val) => wsBaseUrl.set(val)}
+                      />
+                    </Field>
+                  </View>
+                </If>
+
+                <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    icon="save"
+                    label={L("Save web search", "保存搜索配置")}
+                    loading={savingWebSearch()}
+                    testID="save-web-search-btn"
+                    onPress={() => void handleSaveWebSearch()}
+                  />
+                </View>
+              </View>
+            </SettingsItem>
           </SettingsGroup>
 
           <SettingsGroup

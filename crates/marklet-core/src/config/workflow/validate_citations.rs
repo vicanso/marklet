@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::config::connections::{ConnectionConfig, ConnectionKind};
-use crate::registry::builtins::BUILTIN_WEB_FETCH;
+use crate::registry::builtins::{BUILTIN_WEB_FETCH, BUILTIN_WEB_SEARCH};
 
 use super::types::{ParsedWorkflow, StepDefinition, StepType, END_TARGET_ID};
 use super::validate_core::WorkflowValidationOptions;
@@ -167,7 +167,7 @@ pub(super) fn is_source_producing_tool_ref(
 }
 
 fn is_exact_source_tool(tool_name: &str, connections: Option<&[ConnectionConfig]>) -> bool {
-    if tool_name == BUILTIN_WEB_FETCH {
+    if tool_name == BUILTIN_WEB_FETCH || tool_name == BUILTIN_WEB_SEARCH {
         return true;
     }
     if tool_name.starts_with("builtin.") {

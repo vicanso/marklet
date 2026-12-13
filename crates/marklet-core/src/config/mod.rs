@@ -13,5 +13,6 @@ pub mod secrets;
 pub mod sql_check;
 pub mod template;
 pub mod tools;
+pub mod web_search;
 pub mod workflow;
 pub mod workspace;

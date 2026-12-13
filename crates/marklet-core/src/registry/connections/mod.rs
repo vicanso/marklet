@@ -12,6 +12,7 @@ mod sql_introspect;
 mod sql_decode;
 mod sql_drivers;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -146,6 +147,7 @@ impl SourceScope {
 pub struct RunTaskState {
     pub source_scope: SourceScope,
     pub run_sources: Option<Arc<Mutex<Vec<SourceRecord>>>>,
+    pub allowed_search_urls: Option<Arc<Mutex<HashSet<String>>>>,
     pub run_timezone: String,
     pub run_now: String,
     pub run_id: String,
@@ -190,6 +192,46 @@ pub fn current_run_time() -> Option<(String, String)> {
 
 pub fn current_run_state() -> Option<RunTaskState> {
     ACTIVE_RUN_STATE.try_with(Clone::clone).ok()
+}
+
+/// Normalizes an http/https URL (stripping any `#fragment`) for same-run `web_fetch` allowlisting.
+pub fn normalize_search_allowlist_url(raw: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
+/// Records a `builtin.web_search` result URL into the active run's exact-URL allowlist.
+pub fn record_run_search_url(raw: &str) {
+    let Some(norm) = normalize_search_allowlist_url(raw) else {
+        return;
+    };
+    let _ = ACTIVE_RUN_STATE.try_with(|state| {
+        if let Some(urls) = &state.allowed_search_urls
+            && let Ok(mut guard) = urls.lock()
+        {
+            guard.insert(norm);
+        }
+    });
+}
+
+/// Returns `true` iff `raw` matches an exact URL returned earlier by `builtin.web_search` in this run.
+pub fn is_run_search_url_allowed(raw: &str) -> bool {
+    let Some(norm) = normalize_search_allowlist_url(raw) else {
+        return false;
+    };
+    ACTIVE_RUN_STATE
+        .try_with(|state| {
+            state
+                .allowed_search_urls
+                .as_ref()
+                .and_then(|urls| urls.lock().ok())
+                .is_some_and(|guard| guard.contains(&norm))
+        })
+        .unwrap_or(false)
 }
 
 pub fn current_call_sources_handle() -> Option<Arc<Mutex<Vec<SourceRecord>>>> {

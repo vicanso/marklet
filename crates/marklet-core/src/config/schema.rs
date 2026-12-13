@@ -74,6 +74,16 @@ fn workspace_schema() -> Value {
                     "redis_url": { "type": "string" },
                     "key_prefix": { "type": "string" }
                 }
+            },
+            "web_search": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "provider": { "type": "string", "enum": ["tavily", "brave", "serper", "searxng"] },
+                    "api_key": { "type": "string" },
+                    "base_url": { "type": "string" },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 10 }
+                }
             }
         }
     })

@@ -195,15 +195,21 @@ pub fn encode_data_uri_image(bytes: &[u8]) -> Result<(String, &'static str), Str
     Ok((format!("data:{mime};base64,{b64}"), mime))
 }
 
+/// Returns `true` when `raw` (trimmed) starts with `data:image/` (ASCII case-insensitive, byte-safe for multi-byte UTF-8).
+pub fn has_data_image_prefix(raw: &str) -> bool {
+    const PREFIX: &[u8] = b"data:image/";
+    raw.trim()
+        .as_bytes()
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+}
+
 /// Recursively replaces any `data:image/...` strings in run input JSON with spooled cache paths.
 pub fn normalize_input_data_images(marklet_home: &Path, value: &mut Value) -> Result<(), String> {
     match value {
         Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.len() >= "data:image/".len()
-                && trimmed[.."data:image/".len()].eq_ignore_ascii_case("data:image/")
-            {
-                let spooled = spool_data_uri_image(marklet_home, trimmed)?;
+            if has_data_image_prefix(s) {
+                let spooled = spool_data_uri_image(marklet_home, s.trim())?;
                 *s = spooled.path.to_string_lossy().into_owned();
             }
         }
