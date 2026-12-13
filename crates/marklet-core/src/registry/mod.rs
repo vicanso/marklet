@@ -44,7 +44,7 @@ use crate::config::tools::{ToolConfig, ToolsYamlFile, TsRuntime};
 use crate::config::workspace::{load_workspace_config, WorkspaceConfig};
 
 use self::bash::{execute_bash_tool, validate_tool_args, ToolExecOutcome};
-use self::builtins::execute_builtin_tool_with_store;
+use self::builtins::{execute_builtin_tool_with_context, BuiltinExecContext};
 use self::catalog::{build_registered_map, RegisteredTool, ToolHandler};
 use self::connections::{
     current_run_state, current_step_exec_meta, test_connection_with_models, ConnectionCallRecord,
@@ -813,17 +813,17 @@ impl ToolRegistry {
                             let ws_allowed = self.sandbox_allowed_hosts.read().await.clone();
                             let store = self.store.read().await.clone();
                             let ws_id = self.effective_workspace_id(&ws).await;
-                            execute_builtin_tool_with_store(
-                                bname,
-                                &parameters,
-                                args,
-                                &ws_cfg,
-                                &ws_allowed,
+                            let marklet_home = self.effective_marklet_home().await;
+                            let ctx = BuiltinExecContext {
+                                ws_config: &ws_cfg,
+                                workspace_allowed_hosts: &ws_allowed,
+                                marklet_home: &marklet_home,
+                                resolver,
                                 redactor,
                                 store,
-                                &ws_id,
-                            )
-                            .await
+                                fallback_workspace_id: &ws_id,
+                            };
+                            execute_builtin_tool_with_context(bname, &parameters, args, &ctx).await
                         }
                         ToolHandler::Ts(cfg) => {
                             let ws_allowed_hosts = self.sandbox_allowed_hosts.read().await.clone();

@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -6,8 +7,13 @@ use rquickjs::{Context, Runtime};
 use serde_json::{json, Value};
 
 use crate::config::actors::Actor;
-use crate::config::secrets::SecretRedactor;
+use crate::config::kv_cache::resolve_effective_kv_cache;
+use crate::config::preferences::load_preferences_with_status;
+use crate::config::secrets::{SecretRedactor, SecretResolver};
+use crate::config::workflow::parse_kv_ttl_ms;
 use crate::config::workspace::{resolve_zoned_now, WorkspaceConfig};
+use crate::engine::runner::{current_eval_sandbox, current_test_sandbox};
+use crate::notify::{NativeSystemNotifier, NotifyDispatchOutcome, SystemNotification, SystemNotifier};
 use crate::registry::bash::{validate_tool_args, ToolExecOutcome};
 use crate::registry::builtins_table::exec_builtin_render_table;
 use crate::registry::builtins_time::compute_time_range;
@@ -17,6 +23,11 @@ use crate::registry::connections::{
 use crate::registry::ts_http::{
     execute_sandbox_http_request, SandboxHttpError, SandboxHttpRequest,
 };
+use crate::store::kv_engine::{kv_engine_delete, kv_engine_get, kv_engine_set};
+use crate::store::starter::default_marklet_home;
+use crate::store::turso::tool_kv::{
+    serialize_kv_value, validate_kv_key, KvScope, KvSetOptions,
+};
 use crate::store::turso::TursoStore;
 
 pub const BUILTIN_NOW: &str = "builtin.now";
@@ -24,6 +35,8 @@ pub const BUILTIN_CALC: &str = "builtin.calc";
 pub const BUILTIN_WEB_FETCH: &str = "builtin.web_fetch";
 pub const BUILTIN_RENDER_TABLE: &str = "builtin.render_table";
 pub const BUILTIN_FEEDBACK: &str = "builtin.feedback";
+pub const BUILTIN_KV: &str = "builtin.kv";
+pub const BUILTIN_NOTIFY: &str = "builtin.notify";
 
 const CALC_TIMEOUT_MS: u64 = 1_000;
 const CALC_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -142,7 +155,93 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
             timeout_ms: 5_000,
             max_output_chars: 16_384,
         },
+        BuiltinToolDef {
+            name: BUILTIN_KV,
+            description: "Read, write, delete, or atomically deduplicate entries in the workspace or tool KV cache without writing TypeScript",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": ["get", "set", "delete", "dedup"],
+                        "description": "KV operation (`get`, `set`, `delete`, or atomic `dedup` using NX + TTL)"
+                    },
+                    "key": {
+                        "type": "string",
+                        "description": "Cache key (1-256 characters)"
+                    },
+                    "value": {
+                        "description": "JSON value to store for `set` (optional for `dedup`, defaults to true)"
+                    },
+                    "ttl": {
+                        "type": "string",
+                        "description": "Duration string such as `1h` or `7d` (required for `set` and `dedup`)"
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["workspace", "tool"],
+                        "description": "KV isolation scope (defaults to `workspace`)"
+                    },
+                    "nx": {
+                        "type": "boolean",
+                        "description": "Optional NX flag for `set` (only store when key does not exist)"
+                    }
+                },
+                "required": ["op", "key"],
+                "additionalProperties": false
+            }),
+            timeout_ms: 5_000,
+            max_output_chars: 65_536,
+        },
+        BuiltinToolDef {
+            name: BUILTIN_NOTIFY,
+            description: "Send a native desktop system notification banner (automatically dry-run in tests and evals)",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Optional episode/topic identifier used to replace earlier banners on supporting platforms"
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Notification title (defaults to `Marklet`)"
+                    },
+                    "subtitle": {
+                        "type": "string",
+                        "description": "Optional notification subtitle"
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Notification body message"
+                    },
+                    "silent": {
+                        "type": "boolean",
+                        "description": "Suppress notification sound when true"
+                    },
+                    "sound": {
+                        "type": "string",
+                        "description": "Optional macOS fallback sound name (empty string disables sound)"
+                    }
+                },
+                "required": ["message"],
+                "additionalProperties": false
+            }),
+            timeout_ms: 5_000,
+            max_output_chars: 16_384,
+        },
     ]
+}
+
+/// Execution dependencies passed to built-in tools from `ToolRegistry` or tests.
+pub struct BuiltinExecContext<'a> {
+    pub ws_config: &'a WorkspaceConfig,
+    pub workspace_allowed_hosts: &'a [String],
+    pub marklet_home: &'a Path,
+    pub resolver: &'a SecretResolver,
+    pub redactor: &'a SecretRedactor,
+    pub store: Option<Arc<TursoStore>>,
+    pub fallback_workspace_id: &'a str,
 }
 
 pub async fn execute_builtin_tool(
@@ -177,24 +276,54 @@ pub async fn execute_builtin_tool_with_store(
     store: Option<Arc<TursoStore>>,
     fallback_workspace_id: &str,
 ) -> ToolExecOutcome {
+    let home = default_marklet_home();
+    let resolver = SecretResolver::new(home.clone(), None);
+    let ctx = BuiltinExecContext {
+        ws_config,
+        workspace_allowed_hosts,
+        marklet_home: &home,
+        resolver: &resolver,
+        redactor,
+        store,
+        fallback_workspace_id,
+    };
+    execute_builtin_tool_with_context(name, parameters_schema, args, &ctx).await
+}
+
+pub async fn execute_builtin_tool_with_context(
+    name: &str,
+    parameters_schema: &Value,
+    args: &Value,
+    ctx: &BuiltinExecContext<'_>,
+) -> ToolExecOutcome {
     if let Err(err) = validate_tool_args(parameters_schema, args) {
         return ToolExecOutcome::ValidationError(err);
     }
     match name {
-        BUILTIN_NOW => exec_builtin_now(args, ws_config),
+        BUILTIN_NOW => exec_builtin_now(args, ctx.ws_config),
         BUILTIN_CALC => exec_builtin_calc(args).await,
         BUILTIN_WEB_FETCH => {
-            exec_builtin_web_fetch(args, workspace_allowed_hosts, redactor).await
+            exec_builtin_web_fetch(args, ctx.workspace_allowed_hosts, ctx.redactor).await
         }
         BUILTIN_RENDER_TABLE => exec_builtin_render_table(args),
         BUILTIN_FEEDBACK => {
             Box::pin(exec_builtin_feedback(
                 args,
-                store,
-                fallback_workspace_id,
-                redactor,
+                ctx.store.clone(),
+                ctx.fallback_workspace_id,
+                ctx.redactor,
             ))
             .await
+        }
+        BUILTIN_KV => {
+            let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecOutcome> + Send + '_>> =
+                Box::pin(exec_builtin_kv(args, ctx));
+            fut.await
+        }
+        BUILTIN_NOTIFY => {
+            let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecOutcome> + Send + '_>> =
+                Box::pin(exec_builtin_notify(args, ctx));
+            fut.await
         }
         _ => ToolExecOutcome::Error(format!("unknown builtin tool `{name}`")),
     }
@@ -576,4 +705,385 @@ async fn exec_builtin_feedback(
         ),
         Err(e) => ToolExecOutcome::Error(format!("feedback_save_failed: {e}")),
     }
+}
+
+async fn exec_builtin_kv(args: &Value, ctx: &BuiltinExecContext<'_>) -> ToolExecOutcome {
+    let op = args
+        .get("op")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let key = args
+        .get("key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if let Err(e) = validate_kv_key(key) {
+        return ToolExecOutcome::ValidationError(e);
+    }
+
+    let scope_raw = args
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace");
+    let scope = match KvScope::parse_str(scope_raw) {
+        Ok(s) => s,
+        Err(e) => return ToolExecOutcome::ValidationError(e),
+    };
+    let scope_str = match scope {
+        KvScope::Workspace => "workspace",
+        KvScope::Tool => "tool",
+    };
+
+    let (prefs, _) = load_preferences_with_status(ctx.marklet_home);
+    let effective_cfg =
+        resolve_effective_kv_cache(&prefs.kv_cache, ctx.ws_config.kv_cache.as_ref());
+    let store = current_run_store().or_else(|| ctx.store.clone());
+    let workspace_id = current_run_state()
+        .map(|s| s.workspace_id)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let fb = ctx.fallback_workspace_id.trim();
+            (!fb.is_empty()).then(|| fb.to_string())
+        })
+        .unwrap_or_else(|| "default".to_string());
+
+    match op {
+        "get" => {
+            let res = if let Some(sb) = current_test_sandbox() {
+                sb.kv_get_scoped(BUILTIN_KV, scope, key)
+            } else if let Some(eb) = current_eval_sandbox() {
+                eb.kv_get_scoped(BUILTIN_KV, scope, key)
+            } else {
+                kv_engine_get(
+                    &effective_cfg,
+                    store.as_ref(),
+                    &workspace_id,
+                    BUILTIN_KV,
+                    scope,
+                    key,
+                    ctx.resolver,
+                    ctx.redactor,
+                )
+                .await
+            };
+            match res {
+                Ok(val) => ToolExecOutcome::Success(
+                    json!({
+                        "found": val.is_some(),
+                        "key": key,
+                        "scope": scope_str,
+                        "value": val,
+                    })
+                    .to_string(),
+                ),
+                Err(e) => ToolExecOutcome::Error(ctx.redactor.redact_str(&e)),
+            }
+        }
+        "set" | "dedup" => {
+            let value = if op == "set" {
+                match args.get("value") {
+                    Some(v) => v.clone(),
+                    None => {
+                        return ToolExecOutcome::ValidationError(
+                            "kv_value_required: `builtin.kv` `set` requires `value`".to_string(),
+                        );
+                    }
+                }
+            } else {
+                args.get("value").cloned().unwrap_or(Value::Bool(true))
+            };
+            let ttl_raw = args
+                .get("ttl")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(ttl_raw) = ttl_raw else {
+                return ToolExecOutcome::ValidationError(format!(
+                    "kv_ttl_required: `builtin.kv` `{op}` requires `ttl` duration string"
+                ));
+            };
+            let ttl_ms = match parse_kv_ttl_ms(ttl_raw) {
+                Ok(ms) => ms,
+                Err(e) => return ToolExecOutcome::ValidationError(e),
+            };
+            if let Err(e) = serialize_kv_value(&value) {
+                return ToolExecOutcome::ValidationError(e);
+            }
+            let nx = if op == "dedup" {
+                true
+            } else {
+                args.get("nx").and_then(|v| v.as_bool()).unwrap_or(false)
+            };
+            let opts = KvSetOptions {
+                ttl_ms,
+                scope,
+                nx,
+                memory_only: false,
+            };
+            let res = if let Some(sb) = current_test_sandbox() {
+                sb.kv_set_scoped(BUILTIN_KV, key, &value, opts)
+            } else if let Some(eb) = current_eval_sandbox() {
+                eb.kv_set_scoped(BUILTIN_KV, key, &value, opts)
+            } else {
+                kv_engine_set(
+                    &effective_cfg,
+                    store.as_ref(),
+                    &workspace_id,
+                    BUILTIN_KV,
+                    key,
+                    &value,
+                    opts,
+                    ctx.resolver,
+                    ctx.redactor,
+                )
+                .await
+            };
+            match res {
+                Ok(stored) => {
+                    let payload = if op == "dedup" {
+                        json!({
+                            "is_new": stored,
+                            "duplicate": !stored,
+                            "key": key,
+                            "scope": scope_str,
+                        })
+                    } else {
+                        json!({
+                            "stored": stored,
+                            "key": key,
+                            "scope": scope_str,
+                        })
+                    };
+                    ToolExecOutcome::Success(payload.to_string())
+                }
+                Err(e) => ToolExecOutcome::Error(ctx.redactor.redact_str(&e)),
+            }
+        }
+        "delete" => {
+            let res = if let Some(sb) = current_test_sandbox() {
+                sb.kv_delete_scoped(BUILTIN_KV, scope, key)
+            } else if let Some(eb) = current_eval_sandbox() {
+                eb.kv_delete_scoped(BUILTIN_KV, scope, key)
+            } else {
+                kv_engine_delete(
+                    &effective_cfg,
+                    store.as_ref(),
+                    &workspace_id,
+                    BUILTIN_KV,
+                    scope,
+                    key,
+                    ctx.resolver,
+                    ctx.redactor,
+                )
+                .await
+            };
+            match res {
+                Ok(()) => ToolExecOutcome::Success(
+                    json!({
+                        "deleted": true,
+                        "key": key,
+                        "scope": scope_str,
+                    })
+                    .to_string(),
+                ),
+                Err(e) => ToolExecOutcome::Error(ctx.redactor.redact_str(&e)),
+            }
+        }
+        other => ToolExecOutcome::ValidationError(format!("unknown builtin.kv op `{other}`")),
+    }
+}
+
+async fn exec_builtin_notify(args: &Value, ctx: &BuiltinExecContext<'_>) -> ToolExecOutcome {
+    let raw_message = args
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let message = ctx.redactor.redact_str(raw_message);
+    if message.trim().is_empty() {
+        return ToolExecOutcome::ValidationError("notify message cannot be empty".to_string());
+    }
+
+    let raw_title = args
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Marklet");
+    let title = ctx.redactor.redact_str(raw_title);
+
+    let raw_subtitle = args
+        .get("subtitle")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let subtitle = ctx.redactor.redact_str(raw_subtitle);
+
+    let run_state = current_run_state();
+    let default_id = run_state
+        .as_ref()
+        .map(|s| format!("notify:{}", s.workflow_name))
+        .unwrap_or_else(|| "marklet:notify".to_string());
+    let raw_id = args
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_id);
+    let id = ctx.redactor.redact_str(raw_id);
+
+    let sound = args.get("sound").and_then(|v| v.as_str()).map(str::trim);
+    let is_silent = args.get("silent").and_then(|v| v.as_bool()).unwrap_or(false)
+        || sound.is_some_and(str::is_empty);
+
+    if current_test_sandbox().is_some()
+        || current_eval_sandbox().is_some()
+        || std::env::var("MARKLET_NOTIFY_DRY_RUN").ok().as_deref() == Some("1")
+    {
+        return ToolExecOutcome::Success(
+            json!({
+                "sent": true,
+                "dry_run": true,
+                "transport": "dry_run",
+                "id": id,
+                "title": title,
+                "subtitle": subtitle,
+                "message": message,
+            })
+            .to_string(),
+        );
+    }
+
+    let notification = SystemNotification::new(&id, &title, &message)
+        .with_subtitle(&subtitle)
+        .with_silent(is_silent);
+    match NativeSystemNotifier::default().notify(notification) {
+        NotifyDispatchOutcome::Dispatched => ToolExecOutcome::Success(
+            json!({
+                "sent": true,
+                "dry_run": false,
+                "transport": "native",
+                "id": id,
+                "title": title,
+                "subtitle": subtitle,
+                "message": message,
+            })
+            .to_string(),
+        ),
+        NotifyDispatchOutcome::Suppressed => ToolExecOutcome::Success(
+            json!({
+                "sent": false,
+                "dry_run": false,
+                "transport": "suppressed",
+                "id": id,
+                "title": title,
+                "subtitle": subtitle,
+                "message": message,
+            })
+            .to_string(),
+        ),
+        NotifyDispatchOutcome::DroppedQueueFull => ToolExecOutcome::Error(
+            "notify_queue_full: notification delivery queue is full".to_string(),
+        ),
+        NotifyDispatchOutcome::Unavailable => {
+            dispatch_fallback_os_notification(&id, &title, &subtitle, &message, is_silent, sound)
+                .await
+        }
+    }
+}
+
+async fn dispatch_fallback_os_notification(
+    id: &str,
+    title: &str,
+    subtitle: &str,
+    message: &str,
+    is_silent: bool,
+    sound: Option<&str>,
+) -> ToolExecOutcome {
+    #[cfg(target_os = "macos")]
+    {
+        const APPLESCRIPT: &str = "on run argv\n  set nTitle to item 1 of argv\n  set nSubtitle to item 2 of argv\n  set nMessage to item 3 of argv\n  set nSound to item 4 of argv\n  if nSound is not \"\" then\n    display notification nMessage with title nTitle subtitle nSubtitle sound name nSound\n  else\n    display notification nMessage with title nTitle subtitle nSubtitle\n  end if\nend run";
+        let sound_arg = if is_silent {
+            ""
+        } else {
+            sound.filter(|s| !s.is_empty()).unwrap_or("Glass")
+        };
+        let mut cmd = tokio::process::Command::new("/usr/bin/osascript");
+        cmd.args(["-e", APPLESCRIPT, "--", title, subtitle, message, sound_arg]);
+        return run_notify_cmd(cmd, "osascript", id, title, subtitle, message).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (is_silent, sound);
+        let body = if subtitle.is_empty() {
+            message.to_string()
+        } else {
+            format!("{subtitle}\n{message}")
+        };
+        let mut cmd = tokio::process::Command::new("notify-send");
+        cmd.args([title, &body]);
+        return run_notify_cmd(cmd, "notify-send", id, title, subtitle, message).await;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (is_silent, sound);
+        let ps_script = "$t=$env:MARKLET_NOTIFY_TITLE; $s=$env:MARKLET_NOTIFY_SUBTITLE; $m=$env:MARKLET_NOTIFY_MESSAGE; if($s){$m=\"$s`n$m\"}; [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; $xml=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $nodes=$xml.GetElementsByTagName('text'); $nodes[0].AppendChild($xml.CreateTextNode($t)) | Out-Null; $nodes[1].AppendChild($xml.CreateTextNode($m)) | Out-Null; $toast=[Windows.UI.Notifications.ToastNotification]::new($xml); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Marklet').Show($toast)";
+        let mut cmd = tokio::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("MARKLET_NOTIFY_TITLE", title)
+            .env("MARKLET_NOTIFY_SUBTITLE", subtitle)
+            .env("MARKLET_NOTIFY_MESSAGE", message);
+        return run_notify_cmd(cmd, "powershell", id, title, subtitle, message).await;
+    }
+
+    #[allow(unreachable_code)]
+    {
+        let _ = (id, title, subtitle, message, is_silent, sound);
+        ToolExecOutcome::Error(
+            "notify_unavailable: native system notifications are unavailable".to_string(),
+        )
+    }
+}
+
+async fn run_notify_cmd(
+    mut cmd: tokio::process::Command,
+    transport: &str,
+    id: &str,
+    title: &str,
+    subtitle: &str,
+    message: &str,
+) -> ToolExecOutcome {
+    let output = match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            return ToolExecOutcome::Error(format!("notify_exec_failed ({transport}): {e}"));
+        }
+        Err(_) => {
+            return ToolExecOutcome::Error(format!("notify_timeout: {transport} timed out"));
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return ToolExecOutcome::Error(format!(
+            "notify_failed ({transport}): {}",
+            stderr.trim()
+        ));
+    }
+    ToolExecOutcome::Success(
+        json!({
+            "sent": true,
+            "dry_run": false,
+            "transport": transport,
+            "id": id,
+            "title": title,
+            "subtitle": subtitle,
+            "message": message,
+        })
+        .to_string(),
+    )
 }

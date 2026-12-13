@@ -1590,3 +1590,225 @@ s1={{steps.branch_slow.meta.sources}} s2={{steps.branch_fast.meta.sources}}
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn builtin_kv_and_notify_work_in_workflows_and_sandboxes() {
+    let (home, ws_dir, store, ws) = setup_ws().await;
+    let resolver = Arc::new(SecretResolver::new(home.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register("top_secret_token");
+
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry.attach_store(ws.id.clone(), store.clone()).await;
+    registry.attach_marklet_home(home.path().to_path_buf()).await;
+    registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
+
+    // 1. Direct builtin.kv set / get / dedup / delete / validation
+    let set_missing_ttl = registry
+        .execute(
+            "builtin.kv",
+            &json!({ "op": "set", "key": "k1", "value": 1 }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(
+        matches!(set_missing_ttl, ToolExecOutcome::ValidationError(_)),
+        "{set_missing_ttl:?}"
+    );
+
+    let set_ok = registry
+        .execute(
+            "builtin.kv",
+            &json!({ "op": "set", "key": "issues_snap", "value": { "count": 42 }, "ttl": "1h" }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(set_ok.is_ok(), "{set_ok:?}");
+    let set_val: Value = serde_json::from_str(&set_ok.into_tool_content()).unwrap();
+    assert_eq!(set_val["stored"], json!(true));
+
+    let get_ok = registry
+        .execute(
+            "builtin.kv",
+            &json!({ "op": "get", "key": "issues_snap" }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(get_ok.is_ok(), "{get_ok:?}");
+    let get_val: Value = serde_json::from_str(&get_ok.into_tool_content()).unwrap();
+    assert_eq!(get_val["found"], json!(true));
+    assert_eq!(get_val["value"], json!({ "count": 42 }));
+
+    let dedup_1 = registry
+        .execute(
+            "builtin.kv",
+            &json!({ "op": "dedup", "key": "issue:99", "ttl": "24h" }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    let d1: Value = serde_json::from_str(&dedup_1.into_tool_content()).unwrap();
+    assert_eq!(d1["is_new"], json!(true));
+    assert_eq!(d1["duplicate"], json!(false));
+
+    let dedup_2 = registry
+        .execute(
+            "builtin.kv",
+            &json!({ "op": "dedup", "key": "issue:99", "ttl": "24h" }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    let d2: Value = serde_json::from_str(&dedup_2.into_tool_content()).unwrap();
+    assert_eq!(d2["is_new"], json!(false));
+    assert_eq!(d2["duplicate"], json!(true));
+
+    let del_ok = registry
+        .execute(
+            "builtin.kv",
+            &json!({ "op": "delete", "key": "issues_snap" }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    let del_val: Value = serde_json::from_str(&del_ok.into_tool_content()).unwrap();
+    assert_eq!(del_val["deleted"], json!(true));
+
+    let get_after = registry
+        .execute(
+            "builtin.kv",
+            &json!({ "op": "get", "key": "issues_snap" }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    let get_after_val: Value = serde_json::from_str(&get_after.into_tool_content()).unwrap();
+    assert_eq!(get_after_val["found"], json!(false));
+    assert_eq!(get_after_val["value"], Value::Null);
+
+    // 2. builtin.notify dry-run, secret redaction & empty validation
+    let empty_notify = registry
+        .execute(
+            "builtin.notify",
+            &json!({ "message": "   " }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(
+        matches!(empty_notify, ToolExecOutcome::ValidationError(_)),
+        "{empty_notify:?}"
+    );
+
+    unsafe { std::env::set_var("MARKLET_NOTIFY_DRY_RUN", "1") };
+    let notify_out = registry
+        .execute(
+            "builtin.notify",
+            &json!({
+                "title": "Alert top_secret_token",
+                "subtitle": "zedis#311",
+                "message": "Token leaked: top_secret_token"
+            }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    unsafe { std::env::remove_var("MARKLET_NOTIFY_DRY_RUN") };
+    assert!(notify_out.is_ok(), "{notify_out:?}");
+    let nv: Value = serde_json::from_str(&notify_out.into_tool_content()).unwrap();
+    assert_eq!(nv["sent"], json!(true));
+    assert_eq!(nv["dry_run"], json!(true));
+    assert_eq!(nv["transport"], json!("dry_run"));
+    assert!(!nv["title"].as_str().unwrap().contains("top_secret_token"));
+    assert!(!nv["message"].as_str().unwrap().contains("top_secret_token"));
+
+    // 3. TestSandbox isolation with fixtures.kv + scriptless workflow using builtin.kv + builtin.notify
+    let wf_md = r#"---
+name: scriptless_notify
+model: mock-fast
+steps:
+  - id: read_seed
+    type: tool
+    tool: builtin.kv
+    args:
+      op: get
+      key: seeded_flag
+  - id: dedup_evt
+    type: tool
+    tool: builtin.kv
+    args:
+      op: dedup
+      key: sandbox_only_key
+      ttl: 1h
+  - id: send_alert
+    type: tool
+    tool: builtin.notify
+    args:
+      title: "New Issue"
+      message: "seed={{steps.read_seed.output.value}} new={{steps.dedup_evt.output.is_new}}"
+  - id: done
+    type: end
+---
+## done
+{{steps.send_alert.output.message}}
+"#;
+    let wf = parse_workflow_markdown(wf_md).unwrap();
+    let models = load_models_for_workspace(home.path(), Some(&ws_dir)).unwrap();
+    registry.attach_models(models.clone()).await;
+
+    let test_yaml = r#"
+name: scriptless_notify_case
+allow_real: ["builtin.*"]
+fixtures:
+  kv:
+    "workspace:seeded_flag": "ready"
+"#;
+    let case: WorkflowTestCase = serde_yaml::from_str(test_yaml).unwrap();
+    assert_eq!(case.fixtures.kv.get("workspace:seeded_flag"), Some(&json!("ready")));
+    let sandbox = Arc::new(TestSandbox::new(&case, store.clone()));
+
+    let (tx, _rx) = broadcast::channel(64);
+    let params = ExecuteRunParams {
+        trace_id: "trc_builtin_kv_notify".to_string(),
+        session_id: "sess_builtin_kv_notify".to_string(),
+        workspace: ws.clone(),
+        workflow: wf,
+        input: json!({}),
+        source: "test".to_string(),
+        models,
+        default_model: Some("mock-fast".to_string()),
+        registry: registry.clone(),
+        resolver,
+        redactor,
+        store: store.clone(),
+        approval_broker: Arc::new(ApprovalBroker::new(tx.clone(), store.clone())),
+        events_tx: tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    };
+    let run = execute_workflow_run_in_sandbox(params, None, sandbox)
+        .await
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Completed, "{:?}", run.error);
+    assert_eq!(run.final_output.as_deref(), Some("seed=ready new=true"));
+
+    // Confirm TestSandbox writes did NOT leak into persistent store
+    let persisted = store
+        .kv_get_scoped(
+            &ws.id,
+            "builtin.kv",
+            marklet_core::store::turso::tool_kv::KvScope::Workspace,
+            "sandbox_only_key",
+        )
+        .await
+        .unwrap();
+    assert_eq!(persisted, None);
+}
