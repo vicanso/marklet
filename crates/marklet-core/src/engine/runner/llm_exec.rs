@@ -7,7 +7,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::template::{expand_prompt_partials, render_string_with_scope, TemplateScope};
+use crate::config::template::{expand_prompt_partials_with_home, render_string_with_scope, TemplateScope};
 use crate::config::workflow::StepDefinition;
 use crate::config::workspace::resolve_effective_token_budget;
 use crate::llm::{
@@ -52,7 +52,11 @@ pub(super) async fn execute_llm_attempt(
         .get(&step_def.id)
         .map(|p| p.template.as_str())
         .unwrap_or("");
-    let rendered_prompt_res = expand_prompt_partials(prompt_tpl, Path::new(&params.workspace.path))
+    let rendered_prompt_res = expand_prompt_partials_with_home(
+        prompt_tpl,
+        Path::new(&params.workspace.path),
+        Some(params.resolver.marklet_home()),
+    )
         .map_err(|e| e.to_string())
         .and_then(|expanded| render_string_with_scope(&expanded, scope).map_err(|e| e.to_string()));
 

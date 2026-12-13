@@ -14,7 +14,7 @@ use marklet_core::config::schedules::{
     load_schedules_file, migrate_scheduled_jobs, SchedulesYamlFile,
 };
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-use marklet_core::config::tools::{load_tools_file, ToolsYamlFile};
+use marklet_core::config::tools::{load_tools_for_workspace, ToolsYamlFile};
 use marklet_core::config::workflow::ParsedWorkflow;
 use marklet_core::config::workspace::{load_workspace_config, WorkspaceConfig};
 use marklet_core::engine::approval::ApprovalBroker;
@@ -649,7 +649,8 @@ impl DaemonState {
         migrate_scheduled_jobs(&ws_dir)?;
         let resolver = Arc::new(SecretResolver::new(self.marklet_home.clone(), Some(&ws_dir)));
         let redactor = Arc::new(SecretRedactor::new());
-        let tools_file = load_tools_file(&ws_dir).map_err(|e| e.to_string())?;
+        let tools_file =
+            load_tools_for_workspace(Some(&self.marklet_home), &ws_dir).map_err(|e| e.to_string())?;
         let connections_file = load_connections_yaml(&ws_dir).unwrap_or_default();
         let actors_file = load_actors_yaml(&ws_dir).unwrap_or_default();
         let workspace_config = load_workspace_config(&ws_dir).unwrap_or_default();

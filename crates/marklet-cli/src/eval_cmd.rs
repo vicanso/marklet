@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use marklet_core::config::models::{load_default_model_for_workspace, load_models_for_workspace};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-use marklet_core::config::tools::load_tools_file;
+use marklet_core::config::tools::load_tools_for_workspace;
 use marklet_core::config::workflow::DiagnosticSeverity;
 use marklet_core::evals::{run_workspace_evals, RunWorkspaceEvalsOptions};
 use marklet_core::registry::ToolRegistry;
@@ -45,7 +45,8 @@ pub(super) async fn cmd_eval(
         },
     };
 
-    let tools_file = load_tools_file(&ws_path).map_err(|e| e.to_string())?;
+    let tools_file =
+        load_tools_for_workspace(Some(&marklet_home), &ws_path).map_err(|e| e.to_string())?;
     let models =
         load_models_for_workspace(&marklet_home, Some(&ws_path)).map_err(|e| e.to_string())?;
     let default_model = load_default_model_for_workspace(&marklet_home, Some(&ws_path))

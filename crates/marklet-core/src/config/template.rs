@@ -187,7 +187,11 @@ pub fn has_partial_syntax(text: &str) -> bool {
     re.is_match(text)
 }
 
-fn resolve_partial_file(workspace_dir: &Path, raw_name: &str) -> Result<std::path::PathBuf, PartialExpandError> {
+fn resolve_partial_file(
+    workspace_dir: &Path,
+    marklet_home: Option<&Path>,
+    raw_name: &str,
+) -> Result<std::path::PathBuf, PartialExpandError> {
     let name = raw_name.trim();
     if name.is_empty()
         || name.starts_with('/')
@@ -200,7 +204,7 @@ fn resolve_partial_file(workspace_dir: &Path, raw_name: &str) -> Result<std::pat
         });
     }
     let rel_clean = name.strip_suffix(".md").unwrap_or(name);
-    let mut path = workspace_dir.join("prompts");
+    let mut rel = std::path::PathBuf::from("prompts");
     let mut parts = rel_clean.split('/').peekable();
     while let Some(seg) = parts.next() {
         if seg.is_empty() || seg == "." || seg == ".." {
@@ -209,30 +213,47 @@ fn resolve_partial_file(workspace_dir: &Path, raw_name: &str) -> Result<std::pat
             });
         }
         if parts.peek().is_none() {
-            path.push(format!("{seg}.md"));
+            rel.push(format!("{seg}.md"));
         } else {
-            path.push(seg);
+            rel.push(seg);
         }
     }
-    if !path.is_file() {
-        return Err(PartialExpandError::UnknownPartial {
-            name: name.to_string(),
-        });
+    let ws_candidate = workspace_dir.join(&rel);
+    if ws_candidate.is_file() {
+        return Ok(ws_candidate);
     }
-    Ok(path)
+    if let Some(home) = marklet_home {
+        let global_candidate = home.join(&rel);
+        if global_candidate.is_file() {
+            return Ok(global_candidate);
+        }
+    }
+    Err(PartialExpandError::UnknownPartial {
+        name: name.to_string(),
+    })
 }
 
 pub fn expand_prompt_partials(
     template: &str,
     workspace_dir: &Path,
 ) -> Result<String, PartialExpandError> {
+    let env_home = std::env::var_os("MARKLET_HOME").map(std::path::PathBuf::from);
+    expand_prompt_partials_with_home(template, workspace_dir, env_home.as_deref())
+}
+
+pub fn expand_prompt_partials_with_home(
+    template: &str,
+    workspace_dir: &Path,
+    marklet_home: Option<&Path>,
+) -> Result<String, PartialExpandError> {
     let mut stack = Vec::new();
-    expand_prompt_partials_inner(template, workspace_dir, &mut stack)
+    expand_prompt_partials_inner(template, workspace_dir, marklet_home, &mut stack)
 }
 
 fn expand_prompt_partials_inner(
     template: &str,
     workspace_dir: &Path,
+    marklet_home: Option<&Path>,
     stack: &mut Vec<String>,
 ) -> Result<String, PartialExpandError> {
     if !template.contains("{{") {
@@ -265,7 +286,7 @@ fn expand_prompt_partials_inner(
             });
         }
 
-        let partial_path = resolve_partial_file(workspace_dir, raw_name)?;
+        let partial_path = resolve_partial_file(workspace_dir, marklet_home, raw_name)?;
         let content = std::fs::read_to_string(&partial_path).map_err(|_| {
             PartialExpandError::UnknownPartial {
                 name: raw_name.to_string(),
@@ -277,7 +298,8 @@ fn expand_prompt_partials_inner(
             .unwrap_or(&content);
 
         stack.push(norm_name);
-        let expanded = expand_prompt_partials_inner(trimmed_content, workspace_dir, stack);
+        let expanded =
+            expand_prompt_partials_inner(trimmed_content, workspace_dir, marklet_home, stack);
         stack.pop();
         out.push_str(&expanded?);
     }
@@ -852,4 +874,30 @@ pub fn extract_input_fields_from_str(text: &str) -> Vec<String> {
         seen.insert(caps[1].to_string());
     }
     seen.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_partials_inherit_from_marklet_home_and_allow_workspace_override() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let ws = home.join("workspaces/demo");
+        std::fs::create_dir_all(home.join("prompts")).unwrap();
+        std::fs::create_dir_all(ws.join("prompts")).unwrap();
+
+        std::fs::write(home.join("prompts/global_only.md"), "Global line").unwrap();
+        std::fs::write(home.join("prompts/header.md"), "Global header").unwrap();
+        std::fs::write(ws.join("prompts/header.md"), "Workspace header").unwrap();
+
+        let out = expand_prompt_partials_with_home(
+            "{{> header}}\n{{> global_only}}",
+            &ws,
+            Some(&home),
+        )
+        .unwrap();
+        assert_eq!(out, "Workspace header\nGlobal line");
+    }
 }

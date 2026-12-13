@@ -295,6 +295,7 @@ impl DaemonState {
                         workflow_contracts: Some(&cached_wfs.contracts),
                         tool_output_schemas: Some(tool_output_schemas),
                         workspace_dir: Some(Path::new(&ws.path)),
+                        marklet_home: Some(&self.marklet_home),
                         connections: Some(&rt.connections_file.connections),
                         actors: Some(&rt.actors_file),
                         configured_networks: Some(configured_networks),

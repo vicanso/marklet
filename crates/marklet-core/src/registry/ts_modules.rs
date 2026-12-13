@@ -263,6 +263,7 @@ pub fn resolve_sandbox_bundle(
         TsEntry::Script { rel_path } => {
             let canon_ws = fs::canonicalize(workspace_dir)
                 .map_err(|_| not_found_issue(tool_name, rel_path))?;
+            let ws_norm = normalize_lexical(workspace_dir);
             let p = Path::new(rel_path);
             let joined = if p.is_absolute() {
                 p.to_path_buf()
@@ -270,7 +271,7 @@ pub fn resolve_sandbox_bundle(
                 canon_ws.join(p)
             };
             let normalized = normalize_lexical(&joined);
-            if !normalized.starts_with(&canon_ws) {
+            if !normalized.starts_with(&canon_ws) && !normalized.starts_with(&ws_norm) {
                 return Err(outside_workspace_issue(tool_name, rel_path));
             }
             let canon_entry = fs::canonicalize(&joined)
@@ -305,6 +306,15 @@ pub fn resolve_sandbox_bundle(
 
 /// Resolve a `ToolConfig`'s sandbox bundle and return static diagnostics if invalid.
 pub fn validate_ts_tool_imports(tool: &ToolConfig, workspace_dir: &Path) -> Vec<ToolConfigDiagnostic> {
+    validate_ts_tool_imports_with_home(tool, workspace_dir, None)
+}
+
+/// Resolve a `ToolConfig`'s sandbox bundle against `workspace_dir` (or `marklet_home` for inherited global tools).
+pub fn validate_ts_tool_imports_with_home(
+    tool: &ToolConfig,
+    workspace_dir: &Path,
+    marklet_home: Option<&Path>,
+) -> Vec<ToolConfigDiagnostic> {
     if tool.tool_type != ToolType::Ts || tool.runtime.unwrap_or_default() != TsRuntime::Sandbox {
         return Vec::new();
     }
@@ -315,7 +325,16 @@ pub fn validate_ts_tool_imports(tool: &ToolConfig, workspace_dir: &Path) -> Vec<
         (None, Some(rel_path)) => TsEntry::Script { rel_path },
         (None, None) => return Vec::new(),
     };
-    match resolve_sandbox_bundle(&tool.name, workspace_dir, entry) {
+    let root_dir = if tool
+        .source_file
+        .as_deref()
+        .is_some_and(|s| s.starts_with("global:"))
+    {
+        marklet_home.unwrap_or(workspace_dir)
+    } else {
+        workspace_dir
+    };
+    match resolve_sandbox_bundle(&tool.name, root_dir, entry) {
         Ok(_) => Vec::new(),
         Err(issue) => vec![ToolConfigDiagnostic {
             tool_name: tool.name.clone(),

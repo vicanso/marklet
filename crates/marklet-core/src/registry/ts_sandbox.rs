@@ -466,7 +466,16 @@ pub(super) async fn execute_ts_sandbox(
                 config.name
             ));
         }
-        match resolve_sandbox_bundle(&config.name, workspace_dir, TsEntry::Script { rel_path: rel })
+        let script_root = if config
+            .source_file
+            .as_deref()
+            .is_some_and(|s| s.starts_with("global:"))
+        {
+            exec_ctx.marklet_home.as_deref().unwrap_or(workspace_dir)
+        } else {
+            workspace_dir
+        };
+        match resolve_sandbox_bundle(&config.name, script_root, TsEntry::Script { rel_path: rel })
         {
             Ok(b) => ResolvedSandboxBundle {
                 bundle: Arc::new(b),

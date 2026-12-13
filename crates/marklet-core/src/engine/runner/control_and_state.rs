@@ -6,7 +6,7 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::config::template::{
-    expand_prompt_partials, render_json_value_with_scope, render_string, render_string_with_scope,
+    expand_prompt_partials_with_home, render_json_value_with_scope, render_string, render_string_with_scope,
     EvidenceEntry, RunContext, StepOutputValue, TemplateScope,
 };
 use crate::config::workflow::{resolve_case_map, StepDefinition, StepType, END_TARGET_ID};
@@ -201,7 +201,11 @@ pub(super) fn execute_control_step(
                         *should_terminate = true;
                     }
                 }
-                Some(tpl) => match expand_prompt_partials(tpl, Path::new(&params.workspace.path))
+                Some(tpl) => match expand_prompt_partials_with_home(
+                    tpl,
+                    Path::new(&params.workspace.path),
+                    Some(params.resolver.marklet_home()),
+                )
                     .map_err(|e| e.to_string())
                     .and_then(|expanded| render_string(&expanded, ctx).map_err(|e| e.to_string()))
                 {

@@ -937,6 +937,78 @@ pub fn load_tools_file(workspace_dir: &Path) -> Result<ToolsYamlFile, ToolsConfi
     Ok(merged)
 }
 
+/// Loads tools and MCP servers for `workspace_dir`, inheriting from `<marklet_home>/config/tools.yaml`
+/// and `<marklet_home>/config/tools/*.yaml` when `marklet_home` is provided.
+///
+/// Relative `script` and `cwd` entries on global tools/servers are resolved against `marklet_home`,
+/// and workspace definitions override global entries with the same name.
+pub fn load_tools_for_workspace(
+    marklet_home: Option<&Path>,
+    workspace_dir: &Path,
+) -> Result<ToolsYamlFile, ToolsConfigError> {
+    let local = load_tools_file(workspace_dir)?;
+    let Some(home) = marklet_home else {
+        return Ok(local);
+    };
+    let same_dir = match (home.canonicalize(), workspace_dir.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => home == workspace_dir,
+    };
+    if same_dir
+        || (!home.join("config").join("tools.yaml").exists()
+            && !home.join("config").join("tools").is_dir())
+    {
+        return Ok(local);
+    }
+
+    let mut global = load_tools_file(home)?;
+    for tool in &mut global.tools {
+        if let Some(script) = tool.script.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !Path::new(script).is_absolute()
+        {
+            tool.script = Some(home.join(script).to_string_lossy().to_string());
+        }
+        if let Some(cwd) = tool.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !Path::new(cwd).is_absolute()
+        {
+            tool.cwd = Some(home.join(cwd).to_string_lossy().to_string());
+        }
+        let src = tool.source_file.as_deref().unwrap_or("config/tools.yaml");
+        tool.source_file = Some(format!("global:{src}"));
+    }
+    for srv in &mut global.mcp_servers {
+        if let Some(cwd) = srv.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !Path::new(cwd).is_absolute()
+        {
+            srv.cwd = Some(home.join(cwd).to_string_lossy().to_string());
+        }
+        let src = srv.source_file.as_deref().unwrap_or("config/tools.yaml");
+        srv.source_file = Some(format!("global:{src}"));
+    }
+
+    let mut merged = global;
+    for tool in local.tools {
+        if let Some(pos) = merged.tools.iter().position(|t| t.name == tool.name) {
+            merged.tools[pos] = tool;
+        } else {
+            merged.tools.push(tool);
+        }
+    }
+    for srv in local.mcp_servers {
+        if let Some(pos) = merged.mcp_servers.iter().position(|s| s.name == srv.name) {
+            merged.mcp_servers[pos] = srv;
+        } else {
+            merged.mcp_servers.push(srv);
+        }
+    }
+    for host in local.sandbox_network.allowed_hosts {
+        if !merged.sandbox_network.allowed_hosts.contains(&host) {
+            merged.sandbox_network.allowed_hosts.push(host);
+        }
+    }
+    Ok(merged)
+}
+
 pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError> {
     for pattern in &file.sandbox_network.allowed_hosts {
         parse_host_pattern(pattern).map_err(|err| {
@@ -1128,6 +1200,94 @@ tools:
         assert!(
             err.to_string().contains("requires `command` or `code`"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn global_tools_inherit_rewrite_paths_and_allow_workspace_override() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let ws = home.join("workspaces/demo");
+        std::fs::create_dir_all(home.join("config/tools")).unwrap();
+        std::fs::create_dir_all(home.join("scripts")).unwrap();
+        std::fs::create_dir_all(ws.join("config")).unwrap();
+        std::fs::create_dir_all(ws.join("scripts")).unwrap();
+
+        std::fs::write(
+            home.join("config/tools.yaml"),
+            r#"sandbox_network:
+  allowed_hosts: ["api.global.example"]
+tools:
+  - name: shared_helper
+    type: ts
+    runtime: sandbox
+    description: Global helper
+    script: ./scripts/shared.ts
+  - name: overridable
+    type: bash
+    description: Global bash
+    command: echo
+    args: ["global"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("config/tools/extra.yaml"),
+            r#"tools:
+  - name: split_global
+    type: bash
+    description: Global split tool
+    command: echo
+    args: ["split"]
+    cwd: ./scripts
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("config/tools.yaml"),
+            r#"sandbox_network:
+  allowed_hosts: ["api.local.example", "api.global.example"]
+tools:
+  - name: overridable
+    type: bash
+    description: Workspace override
+    command: echo
+    args: ["local"]
+"#,
+        )
+        .unwrap();
+
+        let loaded = load_tools_for_workspace(Some(&home), &ws).unwrap();
+        validate_tools_file(&loaded).expect("merged tools should validate without duplicates");
+
+        let names: Vec<&str> = loaded.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["shared_helper", "overridable", "split_global"]);
+
+        let shared = loaded.tools.iter().find(|t| t.name == "shared_helper").unwrap();
+        assert_eq!(
+            shared.script.as_deref(),
+            Some(home.join("./scripts/shared.ts").to_string_lossy().as_ref())
+        );
+        assert_eq!(shared.source_file.as_deref(), Some("global:config/tools.yaml"));
+
+        let split = loaded.tools.iter().find(|t| t.name == "split_global").unwrap();
+        assert_eq!(
+            split.cwd.as_deref(),
+            Some(home.join("./scripts").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            split.source_file.as_deref(),
+            Some("global:config/tools/extra.yaml")
+        );
+
+        let over = loaded.tools.iter().find(|t| t.name == "overridable").unwrap();
+        assert_eq!(over.description, "Workspace override");
+        assert_eq!(over.args, vec!["local"]);
+        assert_eq!(over.source_file.as_deref(), Some("config/tools.yaml"));
+
+        assert_eq!(
+            loaded.sandbox_network.allowed_hosts,
+            vec!["api.global.example", "api.local.example"]
         );
     }
 }

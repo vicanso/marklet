@@ -29,6 +29,7 @@ pub struct WorkflowValidationOptions<'a> {
     pub workflow_contracts: Option<&'a HashMap<String, ParsedWorkflow>>,
     pub tool_output_schemas: Option<&'a HashMap<String, Value>>,
     pub workspace_dir: Option<&'a Path>,
+    pub marklet_home: Option<&'a Path>,
     pub connections: Option<&'a [ConnectionConfig]>,
     pub actors: Option<&'a ActorsYamlFile>,
     pub configured_networks: Option<&'a HashSet<String>>,
@@ -152,6 +153,7 @@ pub fn validate_workflow_with_context(
             workflow_contracts: None,
             tool_output_schemas: None,
             workspace_dir: None,
+            marklet_home: None,
             connections: None,
             actors: None,
             configured_networks: None,
@@ -195,8 +197,10 @@ pub fn validate_workflow_with_options(
         .connections
         .or_else(|| loaded_connections.as_ref().map(|cf| cf.connections.as_slice()));
     let loaded_models = if opts.model_configs.is_none() {
-        opts.workspace_dir
-            .and_then(|ws| load_models_for_workspace(ws, Some(ws)).ok())
+        opts.workspace_dir.and_then(|ws| {
+            let home = opts.marklet_home.unwrap_or(ws);
+            load_models_for_workspace(home, Some(ws)).ok()
+        })
     } else {
         None
     };

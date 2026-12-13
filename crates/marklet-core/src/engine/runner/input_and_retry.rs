@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::config::template::{expand_prompt_partials, render_string_with_scope, TemplateScope};
+use crate::config::template::{expand_prompt_partials_with_home, render_string_with_scope, TemplateScope};
 use crate::config::workflow::{
     parse_input_step_timeout, parse_step_timeout, StepDefinition, StepType,
 };
@@ -125,7 +125,11 @@ async fn execute_input_step(
         .filter(|t| !t.is_empty())
     {
         None => None,
-        Some(tpl) => match expand_prompt_partials(tpl, Path::new(&params.workspace.path))
+        Some(tpl) => match expand_prompt_partials_with_home(
+            tpl,
+            Path::new(&params.workspace.path),
+            Some(params.resolver.marklet_home()),
+        )
             .map_err(|e| e.to_string())
             .and_then(|expanded| render_string_with_scope(&expanded, scope).map_err(|e| e.to_string()))
         {

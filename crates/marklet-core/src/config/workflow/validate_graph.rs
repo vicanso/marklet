@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::config::template::{expand_prompt_partials, has_partial_syntax};
+use crate::config::template::{expand_prompt_partials_with_home, has_partial_syntax};
 
 use super::inference::{collect_tool_step_targets, collect_workflow_step_targets};
 use super::types::{DiagnosticSeverity, ParsedWorkflow, StepType, WorkflowDiagnostic, END_TARGET_ID};
@@ -262,7 +262,7 @@ fn validate_parallel_groups(
             }
             if let Some(section) = wf.prompts.get(&member.id) {
                 let expanded = if let Some(ws_dir) = opts.workspace_dir {
-                    expand_prompt_partials(&section.template, ws_dir)
+                    expand_prompt_partials_with_home(&section.template, ws_dir, opts.marklet_home)
                         .unwrap_or_else(|_| section.template.clone())
                 } else {
                     section.template.clone()
@@ -384,7 +384,7 @@ fn validate_partials_and_field_refs(
     }
     for section in wf.prompts.values() {
         if let Some(ws_dir) = opts.workspace_dir {
-            match expand_prompt_partials(&section.template, ws_dir) {
+            match expand_prompt_partials_with_home(&section.template, ws_dir, opts.marklet_home) {
                 Ok(expanded) => scan_texts.push((section.line, expanded)),
                 Err(err) => {
                     diags.push(diag(

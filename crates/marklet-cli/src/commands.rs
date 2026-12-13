@@ -16,7 +16,7 @@ use marklet_core::config::networks::{load_networks_file, GLOBAL_NETWORKS_REL_PAT
 use marklet_core::config::schedules::{check_deprecated_scheduled_jobs, migrate_scheduled_jobs};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::tools::{
-    load_tools_file, validate_tools_diagnostics_with_connections, ToolType, TsRuntime,
+    load_tools_for_workspace, validate_tools_diagnostics_with_connections, ToolType, TsRuntime,
 };
 use marklet_core::config::workflow::{
     collect_workspace_workflow_names_and_contracts, parse_workflow_markdown,
@@ -106,7 +106,7 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
     let marklet_home = default_marklet_home();
     let ws_dir = resolve_cli_workspace_dir(&marklet_home, workspace, false)?;
 
-    let tools_file = load_tools_file(&ws_dir).map_err(|e| e.to_string())?;
+    let tools_file = load_tools_for_workspace(Some(&marklet_home), &ws_dir).map_err(|e| e.to_string())?;
     let models = load_models_for_workspace(&marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
     let default_model = load_default_model_for_workspace(&marklet_home, Some(&ws_dir))
         .map_err(|e| e.to_string())?;
@@ -254,7 +254,16 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
                         rel_path: tool.script.as_deref().unwrap_or(""),
                     }
                 };
-                match resolve_sandbox_bundle(&tool.name, &ws_dir, entry) {
+                let script_root = if tool
+                    .source_file
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("global:"))
+                {
+                    &marklet_home
+                } else {
+                    &ws_dir
+                };
+                match resolve_sandbox_bundle(&tool.name, script_root, entry) {
                     Err(issue) => {
                         total_errors += 1;
                         println!("ERR tools.yaml [{}] {}", issue.code, issue.message);
@@ -307,6 +316,7 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
                         workflow_contracts: Some(&wf_contracts),
                         tool_output_schemas: Some(&tool_output_schemas),
                         workspace_dir: Some(&ws_dir),
+                        marklet_home: Some(&marklet_home),
                         connections: Some(&connections_file.connections),
                         actors: Some(&actors_file),
                         configured_networks: Some(&configured_networks),
@@ -439,7 +449,8 @@ pub(super) async fn cmd_test(
         },
     };
 
-    let tools_file = load_tools_file(&ws_path).map_err(|e| e.to_string())?;
+    let tools_file =
+        load_tools_for_workspace(Some(&marklet_home), &ws_path).map_err(|e| e.to_string())?;
     let models =
         load_models_for_workspace(&marklet_home, Some(&ws_path)).map_err(|e| e.to_string())?;
     let default_model = load_default_model_for_workspace(&marklet_home, Some(&ws_path))

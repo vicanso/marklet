@@ -119,12 +119,14 @@ impl DaemonState {
         // Validate combined workspace tools across all split files before writing.
         let mut merged = ToolsYamlFile::default();
         for t in &rt.tools_file.tools {
-            if t.source_file.as_deref().unwrap_or("config/tools.yaml") != target_rel {
+            let sf = t.source_file.as_deref().unwrap_or("config/tools.yaml");
+            if !sf.starts_with("global:") && sf != target_rel {
                 merged.tools.push(t.clone());
             }
         }
         for s in &rt.tools_file.mcp_servers {
-            if s.source_file.as_deref().unwrap_or("config/tools.yaml") != target_rel {
+            let sf = s.source_file.as_deref().unwrap_or("config/tools.yaml");
+            if !sf.starts_with("global:") && sf != target_rel {
                 merged.mcp_servers.push(s.clone());
             }
         }
@@ -215,14 +217,25 @@ impl DaemonState {
                     .as_deref()
                     .unwrap_or("config/tools.yaml")
                     .to_string();
-                let req = config
-                    .source_file
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&existing_file);
-                let target_rel = validate_rel_tool_config_path(req).map_err(|e| e.to_string())?;
-                (Some((orig.to_string(), existing_file)), target_rel)
+                if existing_file.starts_with("global:") {
+                    let req = config
+                        .source_file
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with("global:"))
+                        .unwrap_or("config/tools.yaml");
+                    let target_rel = validate_rel_tool_config_path(req).map_err(|e| e.to_string())?;
+                    (None, target_rel)
+                } else {
+                    let req = config
+                        .source_file
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&existing_file);
+                    let target_rel = validate_rel_tool_config_path(req).map_err(|e| e.to_string())?;
+                    (Some((orig.to_string(), existing_file)), target_rel)
+                }
             }
             None => {
                 let req = config
@@ -301,6 +314,11 @@ impl DaemonState {
             .as_deref()
             .unwrap_or("config/tools.yaml")
             .to_string();
+        if target_file.starts_with("global:") {
+            return Err(format!(
+                "tool `{tool_name}` is inherited from global config and cannot be deleted from workspace"
+            ));
+        }
         let mut doc = load_single_tools_file(ws_dir, &target_file).map_err(|e| e.to_string())?;
         let before = doc.tools.len();
         doc.tools.retain(|t| t.name != tool_name);
@@ -341,13 +359,23 @@ impl DaemonState {
                     .as_deref()
                     .unwrap_or("config/tools.yaml")
                     .to_string();
-                let req = config
-                    .source_file
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&existing_file);
-                validate_rel_tool_config_path(req).map_err(|e| e.to_string())?
+                if existing_file.starts_with("global:") {
+                    let req = config
+                        .source_file
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with("global:"))
+                        .unwrap_or("config/tools.yaml");
+                    validate_rel_tool_config_path(req).map_err(|e| e.to_string())?
+                } else {
+                    let req = config
+                        .source_file
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&existing_file);
+                    validate_rel_tool_config_path(req).map_err(|e| e.to_string())?
+                }
             }
             None => {
                 let req = config
@@ -364,13 +392,21 @@ impl DaemonState {
         let mut target_doc =
             load_single_tools_file(ws_dir, &target_file).map_err(|e| e.to_string())?;
         match orig_opt {
-            Some(orig) => {
+            Some(orig)
+                if !rt
+                    .tools_file
+                    .mcp_servers
+                    .iter()
+                    .find(|s| s.name == orig)
+                    .and_then(|s| s.source_file.as_deref())
+                    .is_some_and(|sf| sf.starts_with("global:")) =>
+            {
                 let Some(idx) = target_doc.mcp_servers.iter().position(|s| s.name == orig) else {
                     return Err(format!("mcp server `{orig}` not found"));
                 };
                 target_doc.mcp_servers[idx] = config;
             }
-            None => target_doc.mcp_servers.push(config),
+            _ => target_doc.mcp_servers.push(config),
         }
         let yaml = serialize_tools_yaml(&target_doc).map_err(|e| e.to_string())?;
         self.save_tools_yaml_for_file(workspace_id, Some(&target_file), &yaml)
@@ -396,6 +432,11 @@ impl DaemonState {
             .as_deref()
             .unwrap_or("config/tools.yaml")
             .to_string();
+        if target_file.starts_with("global:") {
+            return Err(format!(
+                "mcp server `{server_name}` is inherited from global config and cannot be deleted from workspace"
+            ));
+        }
         let mut doc = load_single_tools_file(ws_dir, &target_file).map_err(|e| e.to_string())?;
         let before = doc.mcp_servers.len();
         doc.mcp_servers.retain(|s| s.name != server_name);

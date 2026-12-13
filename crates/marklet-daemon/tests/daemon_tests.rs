@@ -10722,3 +10722,140 @@ export default function LivePanel() {
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn global_tools_and_prompt_partials_inherit_and_override_per_workspace() {
+    let home = TempDir::new().unwrap();
+    std::fs::create_dir_all(home.path().join("config")).unwrap();
+    std::fs::create_dir_all(home.path().join("scripts")).unwrap();
+    std::fs::create_dir_all(home.path().join("prompts")).unwrap();
+
+    std::fs::write(
+        home.path().join("scripts/global_format.ts"),
+        r#"export default async function (input: { name?: string }) {
+  return { greeting: `hello:${input.name || "world"}` };
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("config/tools.yaml"),
+        r#"tools:
+  - name: global_greet
+    type: ts
+    runtime: sandbox
+    description: Global greeting sandbox tool
+    script: ./scripts/global_format.ts
+    parameters:
+      type: object
+      properties:
+        name:
+          type: string
+"#,
+    )
+    .unwrap();
+    std::fs::write(home.path().join("prompts/global_banner.md"), "BANNER:GLOBAL").unwrap();
+    std::fs::write(home.path().join("prompts/overridable.md"), "FROM_GLOBAL").unwrap();
+
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .expect("daemon init");
+
+    let ws = state
+        .create_workspace(Some("GlobalInheritWs".to_string()), None, false, true)
+        .await
+        .expect("create workspace");
+    let ws_dir = std::path::PathBuf::from(&ws.path);
+    std::fs::create_dir_all(ws_dir.join("prompts")).unwrap();
+    std::fs::write(ws_dir.join("prompts/overridable.md"), "FROM_WORKSPACE").unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/use_global.md"),
+        r#"---
+name: use_global
+model: mock-smart
+steps:
+  - id: g
+    type: tool
+    tool: global_greet
+    args:
+      name: "marklet"
+  - id: done
+    type: end
+---
+
+## done
+{{> global_banner}} | {{> overridable}} | {{steps.g.output.greeting}}
+"#,
+    )
+    .unwrap();
+
+    // Workflow validates cleanly with 0 errors
+    let (st_wf, raw_wf) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/{}/workflows", ws.id),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_wf, 200, "{raw_wf}");
+    let wfs: Value = serde_json::from_str(&raw_wf).unwrap();
+    let wf_entry = wfs["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "use_global")
+        .expect("use_global workflow");
+    assert_eq!(wf_entry["error_count"], 0, "{wf_entry}");
+
+    // Run workflow -> global sandbox script & global/overridden partials both apply
+    let (st_run, raw_run) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": ws.id,
+                    "workflow_name": "use_global",
+                    "input": {}
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(
+        st_run == 200 || st_run == 202,
+        "unexpected status {st_run}: {raw_run}"
+    );
+    let run_v: Value = serde_json::from_str(&raw_run).unwrap();
+    let trace_id = run_v["run"]["trace_id"].as_str().unwrap().to_string();
+
+    let mut final_out = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let (_st_d, raw_d) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+            .await
+            .unwrap();
+        let dv: Value = serde_json::from_str(&raw_d).unwrap();
+        let status = dv["detail"]["run"]["status"].as_str().unwrap_or("");
+        if status == "completed" {
+            final_out = dv["detail"]["run"]["final_output"].as_str().map(str::to_string);
+            break;
+        }
+        assert_ne!(status, "failed", "{dv}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        final_out.as_deref(),
+        Some("BANNER:GLOBAL | FROM_WORKSPACE | hello:marklet")
+    );
+
+    state.shutdown().await;
+}
+

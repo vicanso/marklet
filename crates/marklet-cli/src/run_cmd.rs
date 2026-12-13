@@ -7,7 +7,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use marklet_core::config::models::{load_default_model_for_workspace, load_models_for_workspace};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-use marklet_core::config::tools::load_tools_file;
+use marklet_core::config::tools::load_tools_for_workspace;
 use marklet_core::config::workflow::parse_workflow_markdown;
 use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
 use marklet_core::engine::events::{RunEvent, RunStatus};
@@ -369,7 +369,7 @@ async fn run_offline_direct(
     let ws_dir = PathBuf::from(&ws.path);
     let resolver = Arc::new(SecretResolver::new(marklet_home.to_path_buf(), Some(&ws_dir)));
     let redactor = Arc::new(SecretRedactor::new());
-    let tools_file = load_tools_file(&ws_dir).map_err(|e| e.to_string())?;
+    let tools_file = load_tools_for_workspace(Some(marklet_home), &ws_dir).map_err(|e| e.to_string())?;
     let models = load_models_for_workspace(marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
     let default_model =
         load_default_model_for_workspace(marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
