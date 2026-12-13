@@ -1307,6 +1307,7 @@ async fn execute_single_subworkflow(
         lease_ttl_ms: lease_meta.lease_ttl_ms,
         recovery: child_recovery_opt,
         already_inserted: false,
+        rerun_seed: None,
     };
     let mut ancestors = current_ancestor_timers();
     ancestors.push(journal.workflow_timer.clone());

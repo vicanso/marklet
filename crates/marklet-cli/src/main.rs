@@ -16,8 +16,8 @@ use marklet_core::registry::mcp::run_demo_mcp_stdio_server;
 use marklet_daemon::default_daemon_port;
 
 use commands::{
-    cmd_approve, cmd_check, cmd_human_input, cmd_index, cmd_migrate_jobs, cmd_runs, cmd_serve,
-    cmd_sessions, cmd_test, cmd_trace, cmd_types,
+    cmd_approve, cmd_check, cmd_human_input, cmd_index, cmd_migrate_jobs, cmd_runs, cmd_schema,
+    cmd_serve, cmd_sessions, cmd_test, cmd_trace, cmd_types,
 };
 use eval_cmd::cmd_eval;
 use run_cmd::cmd_run;
@@ -51,6 +51,12 @@ enum Commands {
         workspace: Option<String>,
         #[arg(long)]
         conversation_key: Option<String>,
+        /// Seed upstream outputs from an existing trace ID (requires `--from-step`)
+        #[arg(long)]
+        from_run: Option<String>,
+        /// Resume debug execution starting at this step ID (requires `--from-run`)
+        #[arg(long)]
+        from_step: Option<String>,
         #[arg(long)]
         no_interactive: bool,
         #[arg(long)]
@@ -65,6 +71,15 @@ enum Commands {
     Types {
         #[arg(long)]
         workspace: Option<PathBuf>,
+    },
+    /// Export built-in JSON Schemas for Marklet YAML configs and workflow frontmatter
+    Schema {
+        /// Optional target (`workspace`, `models`, `connections`, `tools`, `workflow`)
+        #[arg(long)]
+        target: Option<String>,
+        /// Output directory to write `*.schema.json` files (prints JSON to stdout when omitted)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
     },
     /// Execute sealed workflow test cases
     Test {
@@ -172,11 +187,27 @@ async fn main() {
             session,
             workspace,
             conversation_key,
+            from_run,
+            from_step,
             no_interactive,
             json,
-        } => cmd_run(workflow, input, session, workspace, conversation_key, no_interactive, json).await,
+        } => {
+            cmd_run(
+                workflow,
+                input,
+                session,
+                workspace,
+                conversation_key,
+                from_run,
+                from_step,
+                no_interactive,
+                json,
+            )
+            .await
+        }
         Commands::Check { workspace } => cmd_check(workspace).await,
         Commands::Types { workspace } => cmd_types(workspace),
+        Commands::Schema { target, out } => cmd_schema(target, out),
         Commands::Test {
             workflow,
             workspace,

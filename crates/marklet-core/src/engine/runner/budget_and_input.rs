@@ -1,22 +1,26 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use chrono::Utc;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::actors::Actor;
 use crate::config::models::ModelConfig;
 use crate::config::secrets::{extract_env_var_names, SecretRedactor, SecretResolver};
-use crate::config::workflow::{NormalizedTokenBudget, ParsedWorkflow, StepDefinition, TokenBudgetStatus};
+use crate::config::template::{RunContext, StepOutputValue, TemplateScope};
+use crate::config::workflow::{
+    NormalizedTokenBudget, ParsedWorkflow, StepDefinition, StepType, TokenBudgetStatus,
+};
 use crate::engine::recovery::PausableActiveTimer;
 use crate::evals::EvalSandbox;
 use crate::registry::{ToolRegistry, UnifiedToolInfo, UnifiedToolSource};
 use crate::store::turso::{TursoStore, WorkspaceRecord};
 use crate::testing::TestSandbox;
 
-use super::super::events::{RunEvent, RunOrigin, RunRecord};
+use super::super::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
+use super::control_and_state::eval_set_state_entries;
 use super::orchestrator::execute_workflow_run_with_origin;
 
 tokio::task_local! {
@@ -53,6 +57,24 @@ pub struct RecoveryLaunchContext {
     pub started_at: String,
 }
 
+/// Debug rerun seed specifying a prior recorded run trace and target step ID to resume from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugRerunSeed {
+    pub from_trace_id: String,
+    pub from_step_id: String,
+}
+
+/// Seeded upstream outputs and execution cursor reconstructed by `load_debug_rerun_seed`.
+#[derive(Debug, Clone)]
+pub struct LoadedRerunSeed {
+    pub merged_input: Value,
+    pub start_cursor: usize,
+    pub steps: BTreeMap<String, StepOutputValue>,
+    pub step_meta: BTreeMap<String, Value>,
+    pub state: serde_json::Map<String, Value>,
+    pub last_output: Option<String>,
+}
+
 /// Optional lease and recovery configuration for `execute_workflow_run_with_options`.
 #[derive(Debug, Clone, Default)]
 pub struct RunExecutionOptions {
@@ -60,6 +82,140 @@ pub struct RunExecutionOptions {
     pub lease_ttl_ms: Option<u64>,
     pub recovery: Option<RecoveryLaunchContext>,
     pub already_inserted: bool,
+    pub rerun_seed: Option<DebugRerunSeed>,
+}
+
+/// Loads recorded upstream step outputs from `seed.from_trace_id` up to `seed.from_step_id`
+/// for debug partial replay without re-running prior steps.
+pub async fn load_debug_rerun_seed(
+    store: &TursoStore,
+    workspace_id: &str,
+    workflow: &ParsedWorkflow,
+    seed: &DebugRerunSeed,
+    override_input: &Value,
+) -> Result<LoadedRerunSeed, String> {
+    let trace_id = seed.from_trace_id.trim();
+    let step_id = seed.from_step_id.trim();
+    if trace_id.is_empty() || step_id.is_empty() {
+        return Err("rerun_invalid_args: `from_trace_id` and `from_step_id` are required".to_string());
+    }
+
+    let step_index_map: HashMap<&str, usize> = workflow
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i))
+        .collect();
+    let Some(&start_cursor) = step_index_map.get(step_id) else {
+        return Err(format!(
+            "rerun_step_not_found: workflow `{}` has no step `{step_id}`",
+            workflow.name
+        ));
+    };
+
+    let target_step = &workflow.steps[start_cursor];
+    if !matches!(target_step.step_type, StepType::Branch | StepType::End)
+        && let Some(grp) = target_step.parallel.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && start_cursor > 0
+        && workflow.steps[start_cursor - 1]
+            .parallel
+            .as_deref()
+            .map(str::trim)
+            == Some(grp)
+    {
+        return Err(format!(
+            "rerun_parallel_middle: step `{step_id}` is not the first member of parallel group `{grp}`"
+        ));
+    }
+
+    let detail = store
+        .get_run_detail(trace_id)
+        .await?
+        .ok_or_else(|| format!("rerun_trace_not_found: run `{trace_id}` not found"))?;
+    if detail.run.workspace_id != workspace_id || detail.run.workflow_name != workflow.name {
+        return Err(format!(
+            "rerun_scope_mismatch: run `{trace_id}` belongs to `{}/{}` (expected `{}/{}`)",
+            detail.run.workspace_id, detail.run.workflow_name, workspace_id, workflow.name
+        ));
+    }
+
+    let mut merged_input = if detail.run.input_json.is_object() {
+        detail.run.input_json.clone()
+    } else {
+        Value::Object(serde_json::Map::new())
+    };
+    if let (Value::Object(base_map), Value::Object(ov_map)) = (&mut merged_input, override_input) {
+        for (k, v) in ov_map {
+            base_map.insert(k.clone(), v.clone());
+        }
+    }
+
+    let cutoff_pos = detail.steps.iter().position(|rec| rec.step_id == step_id);
+    let mut seed_ctx = RunContext {
+        input: merged_input.clone(),
+        ..RunContext::default()
+    };
+    let mut last_output: Option<String> = None;
+
+    for (idx, rec) in detail.steps.iter().enumerate() {
+        if let Some(cut) = cutoff_pos {
+            if idx >= cut {
+                break;
+            }
+        } else if step_index_map
+            .get(rec.step_id.as_str())
+            .is_none_or(|&wi| wi >= start_cursor)
+        {
+            continue;
+        }
+        if rec.status != RunStatus::Completed {
+            continue;
+        }
+        let parsed = rec
+            .output_json
+            .clone()
+            .or_else(|| serde_json::from_str::<Value>(&rec.output_text).ok());
+        seed_ctx.record_step_output(
+            rec.step_id.clone(),
+            StepOutputValue {
+                raw: rec.output_text.clone(),
+                parsed,
+            },
+        );
+        seed_ctx.record_step_meta(
+            rec.step_id.clone(),
+            json!({
+                "status": rec.status.as_str(),
+                "attempts": rec.attempts,
+                "duration_ms": rec.latency_ms,
+                "sources": Vec::<Value>::new(),
+                "citations": rec.citations,
+            }),
+        );
+        if !rec.output_text.is_empty() {
+            last_output = Some(rec.output_text.clone());
+        }
+        if let Some(step_def) = step_index_map
+            .get(rec.step_id.as_str())
+            .and_then(|&wi| workflow.steps.get(wi))
+            && !step_def.set_state.is_empty()
+            && let Ok(entries) =
+                eval_set_state_entries(&step_def.set_state, &TemplateScope::new(&seed_ctx))
+        {
+            for (k, v) in entries {
+                seed_ctx.state.insert(k, v);
+            }
+        }
+    }
+
+    Ok(LoadedRerunSeed {
+        merged_input,
+        start_cursor,
+        steps: seed_ctx.steps,
+        step_meta: seed_ctx.step_meta,
+        state: seed_ctx.state,
+        last_output,
+    })
 }
 
 /// Returns the active workflow test sandbox for the current async task, if any.

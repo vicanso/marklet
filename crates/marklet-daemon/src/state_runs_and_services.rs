@@ -22,7 +22,8 @@ use marklet_core::engine::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
 use marklet_core::engine::recovery::compute_workflow_definition_hash;
 use marklet_core::engine::runner::{
     apply_input_defaults, check_workflow_token_budget, execute_workflow_run_with_options,
-    validate_run_input, ExecuteRunParams, RunExecutionOptions,
+    load_debug_rerun_seed, validate_run_input, DebugRerunSeed, ExecuteRunParams,
+    RunExecutionOptions,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -41,6 +42,15 @@ use crate::DaemonState;
 impl DaemonState {
     /// Starts an asynchronous workflow execution after validation, budget checks, and input normalization.
     pub async fn start_run(self: &Arc<Self>, req: StartRunRequest) -> Result<RunRecord, String> {
+        self.start_run_with_rerun_seed(req, None).await
+    }
+
+    /// Starts an asynchronous workflow execution with optional debug rerun-from-step seed.
+    pub async fn start_run_with_rerun_seed(
+        self: &Arc<Self>,
+        req: StartRunRequest,
+        rerun_seed: Option<DebugRerunSeed>,
+    ) -> Result<RunRecord, String> {
         let rt = self.ensure_runtime(&req.workspace_id).await?;
         let mut detail = self
             .get_workflow_detail(&req.workspace_id, &req.workflow_name)
@@ -84,11 +94,22 @@ impl DaemonState {
             ));
         }
 
-        let raw_input = if req.input.is_null() {
+        let mut raw_input = if req.input.is_null() {
             Value::Object(serde_json::Map::new())
         } else {
             req.input
         };
+        if let Some(ref seed) = rerun_seed {
+            let loaded = load_debug_rerun_seed(
+                &self.store,
+                &rt.workspace.id,
+                &workflow,
+                seed,
+                &raw_input,
+            )
+            .await?;
+            raw_input = loaded.merged_input;
+        }
         let input = apply_input_defaults(&workflow, &raw_input);
         validate_run_input(&workflow, &input)?;
 
@@ -131,10 +152,13 @@ impl DaemonState {
                 format!("sess_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
             });
 
-        let run_origin = req
-            .origin
-            .clone()
-            .unwrap_or_else(|| RunOrigin::from_source(&req.source));
+        let run_origin = req.origin.clone().unwrap_or_else(|| {
+            if rerun_seed.is_some() {
+                RunOrigin::new("debug", None)
+            } else {
+                RunOrigin::from_source(&req.source)
+            }
+        });
 
         let requested_actor = match req.actor {
             None => None,
@@ -268,6 +292,7 @@ impl DaemonState {
             lease_ttl_ms: Some(state_c.lease_ttl_ms),
             recovery: None,
             already_inserted: true,
+            rerun_seed,
         };
         tokio::spawn(async move {
             if let Ok(finished) = execute_workflow_run_with_options(

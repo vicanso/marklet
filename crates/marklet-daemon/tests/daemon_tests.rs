@@ -10859,3 +10859,188 @@ steps:
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn daemon_debug_rerun_from_step_seeds_upstream_outputs_and_marks_debug_origin() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+
+    let count_file = dir.path().join("step1_hits.txt");
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        format!(
+            r#"tools:
+  - name: step1_probe
+    type: bash
+    description: Count invocations and return prefix
+    command: sh
+    args: ["-c", "echo hit >> '{}' && printf '{{\"val\":\"seed-from-step1\"}}'"]
+  - name: step2_use
+    type: bash
+    description: Consume upstream step output and state
+    command: sh
+    args: ["-c", "printf 'got={{{{s1}}}}|state={{{{st}}}}|tag={{{{tag}}}}'"]
+"#,
+            count_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/three_steps.md"),
+        r#"---
+name: three_steps
+input_schema:
+  type: object
+  required: [tag]
+  properties:
+    tag:
+      type: string
+steps:
+  - id: s1
+    type: tool
+    tool: step1_probe
+    set_state:
+      flag: "seeded_ok"
+  - id: s2
+    type: tool
+    tool: step2_use
+    args:
+      s1: "{{steps.s1.output.val}}"
+      st: "{{state.flag}}"
+      tag: "{{input.tag}}"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home,
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .unwrap();
+    let ws = state
+        .register_workspace(Some("rerun_ws".to_string()), ws_dir.to_str().unwrap(), false)
+        .await
+        .unwrap();
+
+    // 1. Run full workflow normally
+    let (st1, raw1) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": ws.id,
+                    "workflow_name": "three_steps",
+                    "input": { "tag": "v1" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(st1 == 200 || st1 == 202, "{st1}: {raw1}");
+    let trc1 = serde_json::from_str::<Value>(&raw1).unwrap()["run"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut st1_done = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let (_, rd) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{trc1}"), None)
+            .await
+            .unwrap();
+        let dv: Value = serde_json::from_str(&rd).unwrap();
+        if dv["detail"]["run"]["status"] == "completed" {
+            assert_eq!(dv["detail"]["run"]["final_output"], "got=seed-from-step1|state=seeded_ok|tag=v1");
+            st1_done = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(st1_done);
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+    // 2. Partial rerun starting at `s2` with input override -> `s1` MUST NOT re-execute!
+    let (st2, raw2) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": ws.id,
+                    "workflow_name": "three_steps",
+                    "input": { "tag": "v2_override" },
+                    "from_trace_id": trc1,
+                    "from_step_id": "s2"
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(st2 == 200 || st2 == 202, "{st2}: {raw2}");
+    let trc2_val: Value = serde_json::from_str(&raw2).unwrap();
+    assert_eq!(trc2_val["run"]["origin"]["kind"], "debug", "{trc2_val}");
+    let trc2 = trc2_val["run"]["trace_id"].as_str().unwrap().to_string();
+
+    let mut trc2_detail: Option<Value> = None;
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline2 {
+        let (_, rd) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{trc2}"), None)
+            .await
+            .unwrap();
+        let dv: Value = serde_json::from_str(&rd).unwrap();
+        if dv["detail"]["run"]["status"] == "completed" {
+            trc2_detail = Some(dv["detail"].clone());
+            break;
+        }
+        assert_ne!(dv["detail"]["run"]["status"], "failed", "{dv}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let detail2 = trc2_detail.expect("rerun completed");
+    assert_eq!(
+        detail2["run"]["final_output"],
+        "got=seed-from-step1|state=seeded_ok|tag=v2_override"
+    );
+    let executed_ids: Vec<&str> = detail2["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["step_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(executed_ids, vec!["s2"], "{executed_ids:?}");
+    // step1_probe still only hit once!
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+    // 3. Invalid half-specified rerun returns HTTP 400
+    let (st_bad, _) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": ws.id,
+                    "workflow_name": "three_steps",
+                    "from_trace_id": trc1
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_bad, 400);
+
+    state.shutdown().await;
+}
+

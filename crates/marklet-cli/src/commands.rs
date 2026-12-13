@@ -15,6 +15,7 @@ use marklet_core::config::models::{
 use marklet_core::config::networks::{load_networks_file, GLOBAL_NETWORKS_REL_PATH};
 use marklet_core::config::schedules::{check_deprecated_scheduled_jobs, migrate_scheduled_jobs};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+use marklet_core::config::schema::{builtin_config_schemas, get_config_schema};
 use marklet_core::config::tools::{
     load_tools_for_workspace, validate_tools_diagnostics_with_connections, ToolType, TsRuntime,
 };
@@ -857,4 +858,46 @@ fn print_index_summary(conn_name: &str, status: &IndexStatus) {
     for failure in &status.failures {
         eprintln!("  failure [{}]: {}", failure.path, failure.error);
     }
+}
+
+pub(super) fn cmd_schema(target: Option<String>, out: Option<PathBuf>) -> Result<(), String> {
+    let entries: Vec<(&'static str, serde_json::Value)> = match target.as_deref() {
+        Some(t) => {
+            let (fname, schema) = get_config_schema(t).ok_or_else(|| {
+                format!(
+                    "unknown schema target `{t}`; expected one of: workspace, models, connections, tools, workflow"
+                )
+            })?;
+            vec![(fname, schema)]
+        }
+        None => builtin_config_schemas().into_iter().collect(),
+    };
+
+    if let Some(out_dir) = out {
+        std::fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
+        for (fname, schema) in entries {
+            let dest = out_dir.join(fname);
+            let pretty = serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())?;
+            std::fs::write(&dest, format!("{pretty}\n"))
+                .map_err(|e| format!("failed to write `{}`: {e}", dest.display()))?;
+            println!("Wrote {}", dest.display());
+        }
+        return Ok(());
+    }
+
+    if entries.len() == 1 {
+        println!("{}", serde_json::to_string_pretty(&entries[0].1).map_err(|e| e.to_string())?);
+    } else {
+        let mut bundle = serde_json::Map::new();
+        for (fname, schema) in entries {
+            bundle.insert(fname.to_string(), schema);
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::Value::Object(bundle))
+                .map_err(|e| e.to_string())?
+        );
+    }
+    Ok(())
 }

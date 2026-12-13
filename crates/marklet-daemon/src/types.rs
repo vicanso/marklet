@@ -313,6 +313,76 @@ pub struct StartRunRequest {
     pub conversation: Option<RunConversationInput>,
 }
 
+/// HTTP payload for `POST /api/v1/runs`, adding optional debug rerun-from-step fields.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StartRunHttpRequest {
+    pub workspace_id: String,
+    pub workflow_name: String,
+    #[serde(default)]
+    pub input: Value,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default = "default_source")]
+    pub source: String,
+    #[serde(default, deserialize_with = "deserialize_optional_run_origin")]
+    pub origin: Option<RunOrigin>,
+    #[serde(default)]
+    pub actor: Option<Actor>,
+    #[serde(default)]
+    pub conversation: Option<RunConversationInput>,
+    #[serde(default)]
+    pub from_trace_id: Option<String>,
+    #[serde(default)]
+    pub from_step_id: Option<String>,
+}
+
+impl StartRunHttpRequest {
+    pub fn into_parts(
+        self,
+    ) -> Result<(StartRunRequest, Option<marklet_core::engine::runner::DebugRerunSeed>), String> {
+        let trace = self
+            .from_trace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let step = self
+            .from_step_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let seed = match (trace, step) {
+            (None, None) => None,
+            (Some(from_trace_id), Some(from_step_id)) => Some(
+                marklet_core::engine::runner::DebugRerunSeed {
+                    from_trace_id,
+                    from_step_id,
+                },
+            ),
+            _ => {
+                return Err(
+                    "rerun_invalid_args: `from_trace_id` and `from_step_id` must be provided together"
+                        .to_string(),
+                )
+            }
+        };
+        Ok((
+            StartRunRequest {
+                workspace_id: self.workspace_id,
+                workflow_name: self.workflow_name,
+                input: self.input,
+                session_id: self.session_id,
+                source: self.source,
+                origin: self.origin,
+                actor: self.actor,
+                conversation: self.conversation,
+            },
+            seed,
+        ))
+    }
+}
+
 fn deserialize_optional_run_origin<'de, D>(deserializer: D) -> Result<Option<RunOrigin>, D::Error>
 where
     D: serde::Deserializer<'de>,

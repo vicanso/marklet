@@ -40,9 +40,10 @@ pub use triggers_and_scheduler::{evaluate_schedule_rule_due, ScheduleRuleTickDec
 pub use types::{
     default_daemon_port, DaemonConfig, DaemonDiscovery, ManagedServicesOverview, ModelUsageStats,
     ModelsOverview, NetworkProfileOverviewItem, NetworksOverview, RunConversationInput,
-    ScheduleItemKind, ScheduleNetworkStatus, ScheduleStatusItem, ScheduleSummary, StartRunRequest,
-    StatsOverview, StorageCleanupResult, StorageStatsOverview, ToolsOverview, WorkflowDetail,
-    WorkflowSummary, DEFAULT_DAEMON_PORT, DEFAULT_DEV_DAEMON_PORT,
+    ScheduleItemKind, ScheduleNetworkStatus, ScheduleStatusItem, ScheduleSummary,
+    StartRunHttpRequest, StartRunRequest, StatsOverview, StorageCleanupResult,
+    StorageStatsOverview, ToolsOverview, WorkflowDetail, WorkflowSummary, DEFAULT_DAEMON_PORT,
+    DEFAULT_DEV_DAEMON_PORT,
 };
 pub use workspace_runtime::WorkspaceRuntime;
 

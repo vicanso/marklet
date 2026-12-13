@@ -27,8 +27,8 @@ use super::super::recovery::{
 use super::action_dispatch::execute_action_step_core;
 use super::budget_and_input::{
     apply_input_defaults, check_workflow_token_budget, current_eval_sandbox, current_test_sandbox,
-    is_cancelled, resolve_step_llm_model, validate_run_input, ExecuteRunParams,
-    RunExecutionOptions, RunLeaseMeta, ACTIVE_LEASE_META,
+    is_cancelled, load_debug_rerun_seed, resolve_step_llm_model, validate_run_input,
+    ExecuteRunParams, RunExecutionOptions, RunLeaseMeta, ACTIVE_LEASE_META,
 };
 use super::control_and_state::{
     apply_action_outcome_to_record, build_initial_step_record, execute_control_step,
@@ -75,7 +75,24 @@ pub async fn execute_workflow_run_with_options(
     queued_ticket: Option<QueuedRunTicket>,
     options: RunExecutionOptions,
 ) -> Result<RunRecord, String> {
-    let resolved_input = apply_input_defaults(&params.workflow, &params.input);
+    let loaded_rerun_seed = match options.rerun_seed.as_ref() {
+        Some(seed) => Some(
+            load_debug_rerun_seed(
+                &params.store,
+                &params.workspace.id,
+                &params.workflow,
+                seed,
+                &params.input,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let effective_raw_input = loaded_rerun_seed
+        .as_ref()
+        .map(|s| &s.merged_input)
+        .unwrap_or(&params.input);
+    let resolved_input = apply_input_defaults(&params.workflow, effective_raw_input);
     validate_run_input(&params.workflow, &resolved_input)?;
 
     let ws_path = Path::new(&params.workspace.path);
@@ -100,6 +117,7 @@ pub async fn execute_workflow_run_with_options(
                 }
             }
         }
+        None if loaded_rerun_seed.is_some() => RunOrigin::new("debug", None),
         None => RunOrigin::from_source(&params.source),
     };
     let actors_file = crate::config::actors::load_actors_yaml(ws_path)?;
@@ -465,8 +483,22 @@ pub async fn execute_workflow_run_with_options(
         pair
     };
 
+    let (initial_cursor, initial_last_output, seeded_steps, seeded_meta, seeded_state) =
+        match loaded_rerun_seed {
+            Some(s) => (
+                s.start_cursor,
+                s.last_output,
+                s.steps,
+                s.step_meta,
+                s.state,
+            ),
+            None => (0, None, Default::default(), Default::default(), Default::default()),
+        };
     let ctx = RunContext {
         input: resolved_input,
+        steps: seeded_steps,
+        step_meta: seeded_meta,
+        state: seeded_state,
         run_timezone: run_timezone.clone(),
         run_now: run_now.clone(),
         actor: Some(resolved_actor.clone()),
@@ -486,6 +518,8 @@ pub async fn execute_workflow_run_with_options(
         &params,
         run,
         ctx,
+        initial_cursor,
+        initial_last_output,
         &step_index_map,
         ws_path,
         run_start,
@@ -542,6 +576,8 @@ async fn execute_workflow_steps_loop(
     params: &ExecuteRunParams,
     mut run: RunRecord,
     mut ctx: RunContext,
+    initial_cursor: usize,
+    initial_last_output: Option<String>,
     step_index_map: &HashMap<String, usize>,
     ws_path: &Path,
     run_start: Instant,
@@ -551,9 +587,9 @@ async fn execute_workflow_steps_loop(
     in_sandbox: bool,
     journal: &Arc<RunJournalSession>,
 ) -> Result<RunRecord, String> {
-    let mut cursor: usize = 0;
+    let mut cursor: usize = initial_cursor;
     let mut executed_steps: usize = 0;
-    let mut last_output: Option<String> = None;
+    let mut last_output: Option<String> = initial_last_output;
     let mut run_error: Option<String> = None;
     let mut terminal_status = RunStatus::Completed;
 

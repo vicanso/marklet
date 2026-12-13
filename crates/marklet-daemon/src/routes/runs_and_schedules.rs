@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
-use crate::{DaemonState, ManagedServicesOverview, StartRunRequest};
+use crate::{DaemonState, ManagedServicesOverview, StartRunHttpRequest};
 
 use super::api_err;
 
@@ -476,8 +476,12 @@ pub(super) async fn webhook_trigger_route(
 pub(super) async fn start_run(
     State(state): State<Arc<DaemonState>>,
     Query(q): Query<RunQuery>,
-    Json(body): Json<StartRunRequest>,
+    Json(body): Json<StartRunHttpRequest>,
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    let (req, rerun_seed) = body
+        .into_parts()
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+
     // Subscribe BEFORE starting run so no events are missed in stream mode
     let rx = if q.stream {
         Some(state.events_tx.subscribe())
@@ -485,7 +489,10 @@ pub(super) async fn start_run(
         None
     };
 
-    let run = state.start_run(body).await.map_err(|e| {
+    let run = state
+        .start_run_with_rerun_seed(req, rerun_seed)
+        .await
+        .map_err(|e| {
         let status = if e.starts_with("conversation_queue_full:") {
             StatusCode::TOO_MANY_REQUESTS
         } else if e.starts_with("conversation_not_declared:")

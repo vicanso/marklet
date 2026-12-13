@@ -13,7 +13,7 @@ use marklet_core::engine::approval::{ApprovalBroker, ApprovalDecision};
 use marklet_core::engine::events::{RunEvent, RunStatus};
 use marklet_core::engine::recovery::{effective_lease_renew_interval_ms, effective_lease_ttl_ms};
 use marklet_core::engine::runner::{
-    execute_workflow_run_with_options, ExecuteRunParams, RunExecutionOptions,
+    execute_workflow_run_with_options, DebugRerunSeed, ExecuteRunParams, RunExecutionOptions,
 };
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::starter::{default_marklet_home, ensure_starter_workspace};
@@ -23,15 +23,31 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn cmd_run(
     workflow: String,
     input_raw: String,
     session: Option<String>,
     workspace: Option<String>,
     conversation_key: Option<String>,
+    from_run: Option<String>,
+    from_step: Option<String>,
     no_interactive: bool,
     json_output: bool,
 ) -> Result<(), String> {
+    let rerun_seed = match (
+        from_run.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        from_step.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (None, None) => None,
+        (Some(from_trace_id), Some(from_step_id)) => Some(DebugRerunSeed {
+            from_trace_id: from_trace_id.to_string(),
+            from_step_id: from_step_id.to_string(),
+        }),
+        _ => {
+            return Err("`--from-run` and `--from-step` must be specified together".to_string());
+        }
+    };
     let input: Value =
         serde_json::from_str(&input_raw).map_err(|e| format!("invalid --input JSON: {e}"))?;
     let marklet_home = default_marklet_home();
@@ -44,6 +60,7 @@ pub(super) async fn cmd_run(
             session,
             workspace,
             conversation_key,
+            rerun_seed,
             no_interactive,
             json_output,
         )
@@ -57,6 +74,7 @@ pub(super) async fn cmd_run(
         session,
         workspace,
         conversation_key,
+        rerun_seed,
         no_interactive,
         json_output,
     )
@@ -71,6 +89,7 @@ async fn run_via_daemon(
     session: Option<String>,
     workspace: Option<String>,
     conversation_key: Option<String>,
+    rerun_seed: Option<DebugRerunSeed>,
     no_interactive: bool,
     json_output: bool,
 ) -> Result<(), String> {
@@ -86,6 +105,10 @@ async fn run_via_daemon(
     });
     if let Some(key) = conversation_key {
         payload["conversation"] = json!({ "key": key });
+    }
+    if let Some(seed) = rerun_seed {
+        payload["from_trace_id"] = Value::String(seed.from_trace_id);
+        payload["from_step_id"] = Value::String(seed.from_step_id);
     }
 
     let resp = client
@@ -316,6 +339,7 @@ async fn run_offline_direct(
     session: Option<String>,
     workspace: Option<String>,
     conversation_key: Option<String>,
+    rerun_seed: Option<DebugRerunSeed>,
     no_interactive: bool,
     json_output: bool,
 ) -> Result<(), String> {
@@ -579,6 +603,7 @@ async fn run_offline_direct(
             lease_ttl_ms: Some(lease_ttl_ms),
             recovery: None,
             already_inserted: false,
+            rerun_seed,
         },
     )
     .await?;

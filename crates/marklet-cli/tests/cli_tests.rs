@@ -1419,3 +1419,131 @@ steps:
     );
     assert!(lease_exp.is_some(), "expected lease_expires_at to be set");
 }
+
+#[test]
+fn cli_schema_export_and_from_run_partial_replay_work_offline() {
+    let bin = env!("CARGO_BIN_EXE_marklet");
+    let schema_out = TempDirGuard::new("marklet_cli_schemas");
+
+    // 1. Export all JSON schemas to directory
+    let sc_out = Command::new(bin)
+        .args(["schema", "--out"])
+        .arg(schema_out.path())
+        .output()
+        .unwrap();
+    assert!(
+        sc_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&sc_out.stderr)
+    );
+    for fname in [
+        "workspace.schema.json",
+        "models.schema.json",
+        "connections.schema.json",
+        "tools.schema.json",
+        "workflow-frontmatter.schema.json",
+    ] {
+        let p = schema_out.path().join(fname);
+        assert!(p.is_file(), "missing schema `{fname}`");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(parsed["type"], "object", "{fname}");
+    }
+
+    // 2. Offline `marklet run --from-run <trace_id> --from-step <step_id>`
+    let home = TempDirGuard::new("marklet_cli_rerun_home");
+    let ws = TempDirGuard::new("marklet_cli_rerun_ws");
+    let hit_file = ws.path().join("s1_count.txt");
+    std::fs::create_dir_all(ws.path().join("config")).unwrap();
+    std::fs::create_dir_all(ws.path().join("workflows")).unwrap();
+    std::fs::write(
+        ws.path().join("config/tools.yaml"),
+        format!(
+            r#"tools:
+  - name: first_step
+    type: bash
+    description: First step
+    command: sh
+    args: ["-c", "echo run >> '{}' && printf '{{\"val\":\"alpha\"}}'"]
+  - name: second_step
+    type: bash
+    description: Second step
+    command: sh
+    args: ["-c", "printf 'res={{{{v}}}}'"]
+"#,
+            hit_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("workflows/pipe.md"),
+        r#"---
+name: pipe
+steps:
+  - id: first
+    type: tool
+    tool: first_step
+  - id: second
+    type: tool
+    tool: second_step
+    args:
+      v: "{{steps.first.output.val}}"
+    terminal: true
+---
+"#,
+    )
+    .unwrap();
+
+    let run1 = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args([
+            "run",
+            "pipe",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--no-interactive",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run1.status.success(),
+        "run1 stderr={}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    let r1_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&run1.stdout)).unwrap();
+    let trc1 = r1_json["trace_id"].as_str().unwrap();
+    assert_eq!(std::fs::read_to_string(&hit_file).unwrap().lines().count(), 1);
+
+    let run2 = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args([
+            "run",
+            "pipe",
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--from-run",
+            trc1,
+            "--from-step",
+            "second",
+            "--no-interactive",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run2.status.success(),
+        "run2 stderr={}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    let r2_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&run2.stdout)).unwrap();
+    assert_eq!(r2_json["origin"]["kind"], "debug", "{r2_json}");
+    assert_eq!(r2_json["final_output"], "res=alpha");
+    assert_eq!(
+        std::fs::read_to_string(&hit_file).unwrap().lines().count(),
+        1,
+        "first step must not re-run when resuming from second"
+    );
+}

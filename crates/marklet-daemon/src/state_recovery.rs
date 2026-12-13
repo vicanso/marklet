@@ -416,6 +416,7 @@ impl DaemonState {
             lease_ttl_ms: Some(self.lease_ttl_ms),
             recovery: Some(recovery),
             already_inserted: true,
+            rerun_seed: None,
         };
 
         state_c.active_runs.fetch_add(1, Ordering::Relaxed);
@@ -618,6 +619,7 @@ impl DaemonState {
             lease_ttl_ms: Some(self.lease_ttl_ms),
             recovery: fallback_recovery,
             already_inserted: true,
+            rerun_seed: None,
         };
 
         state_c.active_runs.fetch_add(1, Ordering::Relaxed);
