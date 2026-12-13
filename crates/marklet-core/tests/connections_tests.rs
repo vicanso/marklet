@@ -568,7 +568,7 @@ mcp_servers:
     assert!(has("explain_write", "SQL_WRITE_ON_READ_CONNECTION"), "{diags:?}");
     assert!(has("bad_kind", "CONNECTION_KIND_MISMATCH"), "{diags:?}");
     assert!(has("missing_conn", "UNKNOWN_CONNECTION"), "{diags:?}");
-    assert!(has("ts_host_conn", "CONNECTIONS_ON_HOST_RUNTIME"), "{diags:?}");
+    assert!(!has("ts_host_conn", "CONNECTIONS_ON_HOST_RUNTIME"), "{diags:?}");
     assert!(has("http_both", "INVALID_TOOL_CONFIG"), "{diags:?}");
     assert!(has("http_bad_method", "INVALID_TOOL_CONFIG"), "{diags:?}");
     assert!(has("http_default_get_blocked", "INVALID_TOOL_CONFIG"), "{diags:?}");

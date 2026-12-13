@@ -920,6 +920,7 @@ mod tests {
             description: "test inline ts tool".to_string(),
             command: None,
             args: Vec::new(),
+            requires_bins: Vec::new(),
             cwd: None,
             runtime: Some(TsRuntime::Sandbox),
             script: None,

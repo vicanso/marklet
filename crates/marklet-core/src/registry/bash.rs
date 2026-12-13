@@ -163,6 +163,15 @@ pub async fn execute_bash_tool(
     if let Err(err) = validate_tool_args(&effective_params, args) {
         return ToolExecOutcome::ValidationError(err);
     }
+    for bin in &config.requires_bins {
+        let trimmed = bin.trim();
+        if !trimmed.is_empty() && crate::registry::ts::find_in_effective_path(trimmed).is_none() {
+            return ToolExecOutcome::Error(format!(
+                "missing_required_binary: tool `{}` requires CLI binary `{trimmed}` in PATH",
+                config.name
+            ));
+        }
+    }
 
     let inline_code = config.code.as_deref().filter(|s| !s.trim().is_empty());
 
@@ -633,6 +642,7 @@ mod tests {
                 "-c".to_string(),
                 "for dir in */; do [ -e \"${dir}.git\" ] || echo \"skip:${dir%/}\"; done; echo \"tok=$API_TOKEN\"".to_string(),
             ],
+            requires_bins: Vec::new(),
             cwd: None,
             runtime: None,
             script: None,
@@ -691,6 +701,7 @@ mod tests {
             description: "inline code positional args".to_string(),
             command: None,
             args: vec!["{{dir}}".to_string()],
+            requires_bins: Vec::new(),
             cwd: None,
             runtime: None,
             script: None,

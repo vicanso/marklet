@@ -301,6 +301,7 @@ mod tests {
             description: "multi notify".to_string(),
             command: None,
             args: Vec::new(),
+            requires_bins: Vec::new(),
             cwd: None,
             runtime: None,
             script: None,

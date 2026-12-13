@@ -181,7 +181,7 @@ export default async function (input: { name: string }, ctx: MarkletCtxLike) {
     assert!(has_code("bare", "SANDBOX_IMPORT_NOT_ALLOWED", DiagnosticSeverity::Error));
     assert!(has_code("badstd", "SANDBOX_IMPORT_NOT_ALLOWED", DiagnosticSeverity::Error));
     assert!(has_code("inline_rel", "INLINE_CODE_RELATIVE_IMPORT", DiagnosticSeverity::Error));
-    assert!(has_code("host_conn", "CONNECTIONS_ON_HOST_RUNTIME", DiagnosticSeverity::Error));
+    assert!(!has_code("host_conn", "CONNECTIONS_ON_HOST_RUNTIME", DiagnosticSeverity::Error));
     assert!(has_code("unknown_conn", "UNKNOWN_CONNECTION", DiagnosticSeverity::Error));
     assert!(has_code(
         "rw_no_app",
@@ -936,8 +936,8 @@ export default async function (_input: unknown, ctx: any) {
         let hv: Value = serde_json::from_str(&host_res.into_tool_content()).unwrap();
         assert_eq!(hv["hasRun"], true);
         assert_eq!(hv["hasSignal"], true);
-        assert_eq!(hv["hasConn"], false);
-        assert_eq!(hv["hasKv"], false);
+        assert_eq!(hv["hasConn"], true);
+        assert_eq!(hv["hasKv"], true);
     }
 }
 
@@ -1125,4 +1125,248 @@ steps:
             .unwrap(),
         None
     );
+}
+
+#[tokio::test]
+async fn host_ts_tool_bridges_ctx_kv_and_ctx_conn_and_validates_requires_bins() {
+    use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+    use marklet_core::config::tools::{
+        parse_tools_yaml, validate_tools_diagnostics_with_workspace, ToolConfig, ToolType, TsRuntime,
+    };
+    use marklet_core::config::workflow::DiagnosticSeverity;
+    use marklet_core::registry::ts::detect_ts_host_runtime;
+    use marklet_core::registry::ToolRegistry;
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    if detect_ts_host_runtime().is_err() {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(ws.join("config")).unwrap();
+    fs::create_dir_all(ws.join("data")).unwrap();
+    fs::write(ws.join("data/readme.txt"), "hello-from-host-files").unwrap();
+    fs::write(ws.join(".env"), "HOST_API_KEY=host-bridge-secret-xyz\n").unwrap();
+
+    // Start local HTTP server to test host ctx.conn("api").request + SourceRecord
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"ok":true,"items":["issue-1","issue-2"]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    fs::write(
+        ws.join("config/connections.yaml"),
+        format!(
+            r#"connections:
+  - name: api
+    kind: http
+    access: read
+    base_url: "http://127.0.0.1:{port}"
+    headers:
+      Authorization: "Bearer ${{HOST_API_KEY}}"
+  - name: docs
+    kind: files
+    access: read
+    root: "./data"
+"#
+        ),
+    )
+    .unwrap();
+
+    let (store, ws_rec) = setup_store(&tmp).await;
+    fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: host_bridge_probe
+    type: ts
+    runtime: host
+    connections: [api, docs]
+    requires_bins: [sh]
+    description: Host TS bridge test
+    code: |
+      export default async function (input: { testUndeclared?: boolean }, ctx: any) {
+        if (input.testUndeclared) {
+          return await ctx.conn("not_declared").list();
+        }
+        const firstNx = await ctx.kv.set("k1", { n: 1 }, { ttl: "10m", nx: true, scope: "tool" });
+        const secondNx = await ctx.kv.set("k1", { n: 2 }, { ttl: "10m", nx: true, scope: "tool" });
+        const got = await ctx.kv.get("k1", { scope: "tool" });
+        await ctx.kv.delete("k1", { scope: "tool" });
+        const afterDel = await ctx.kv.get("k1", { scope: "tool" });
+
+        const fileRes = await ctx.conn("docs").read("readme.txt");
+        const httpRes = await ctx.conn("api").request({ method: "GET", path: "/issues" });
+        return {
+          runtime: ctx.runtime,
+          firstNx,
+          secondNx,
+          got,
+          afterDel,
+          fileContent: fileRes.content,
+          fileSource: fileRes.sourceId,
+          httpStatus: httpRes.status,
+          httpJson: httpRes.json,
+          httpSource: httpRes.sourceId,
+        };
+      }
+"#,
+    )
+    .unwrap();
+
+    let tools = marklet_core::config::tools::load_tools_file(&ws).unwrap();
+    let conns = marklet_core::config::connections::load_connections_yaml(&ws).unwrap();
+    let diags = validate_tools_diagnostics_with_workspace(&tools, &conns, &ws);
+    assert!(diags.is_empty(), "{diags:?}");
+
+    let resolver = SecretResolver::new(home.clone(), Some(&ws));
+    let redactor = SecretRedactor::new();
+    let registry = ToolRegistry::new(ws.clone());
+    registry.attach_store(ws_rec.id.clone(), store.clone()).await;
+    registry.attach_marklet_home(home.clone()).await;
+    registry
+        .reload_with_connections(&ws, &tools, conns.clone(), Default::default(), &resolver, &redactor)
+        .await;
+
+    let res = registry
+        .execute_tool_detailed("host_bridge_probe", &json!({}), &resolver, &redactor, None)
+        .await;
+    srv.abort();
+    assert!(res.outcome.is_ok(), "{res:?}");
+    let out_json: serde_json::Value = serde_json::from_str(&res.outcome.into_tool_content()).unwrap();
+    assert_eq!(out_json["runtime"], "host");
+    assert_eq!(out_json["firstNx"], true);
+    assert_eq!(out_json["secondNx"], false);
+    assert_eq!(out_json["got"], json!({ "n": 1 }));
+    assert_eq!(out_json["afterDel"], serde_json::Value::Null);
+    assert_eq!(out_json["fileContent"], "hello-from-host-files");
+    assert_eq!(out_json["httpStatus"], 200);
+    assert_eq!(out_json["httpJson"]["items"], json!(["issue-1", "issue-2"]));
+    assert_eq!(res.sources.len(), 2, "{:?}", res.sources);
+    assert_eq!(res.connection_calls.len(), 2, "{:?}", res.connection_calls);
+
+    let denied = registry
+        .execute_tool_detailed(
+            "host_bridge_probe",
+            &json!({ "testUndeclared": true }),
+            &resolver,
+            &redactor,
+            None,
+        )
+        .await;
+    assert!(!denied.outcome.is_ok(), "{denied:?}");
+    assert!(
+        denied
+            .outcome
+            .into_tool_content()
+            .contains("connection_not_declared")
+    );
+
+    // requires_bins diagnostic + runtime failure check
+    let missing_bin_yaml = r#"tools:
+  - name: needs_missing_cli
+    type: bash
+    requires_bins: [marklet_definitely_missing_bin_987654]
+    description: Requires missing CLI binary
+    command: echo
+    args: ["ok"]
+"#;
+    let missing_tools = parse_tools_yaml(missing_bin_yaml, "config/tools.yaml").unwrap();
+    let missing_diags = validate_tools_diagnostics_with_workspace(&missing_tools, &conns, &ws);
+    assert!(
+        missing_diags.iter().any(|d| {
+            d.tool_name == "needs_missing_cli"
+                && d.code == "MISSING_REQUIRED_BINARY"
+                && d.severity == DiagnosticSeverity::Warning
+        }),
+        "{missing_diags:?}"
+    );
+    let missing_outcome = marklet_core::registry::bash::execute_bash_tool(
+        &missing_tools.tools[0],
+        &json!({}),
+        &ws,
+        &resolver,
+        &redactor,
+    )
+    .await;
+    assert!(!missing_outcome.is_ok(), "{missing_outcome:?}");
+    assert!(
+        missing_outcome
+            .into_tool_content()
+            .contains("missing_required_binary")
+    );
+
+    let mut host_missing_cfg = ToolConfig {
+        name: "host_missing_bin".to_string(),
+        display_name: None,
+        tool_type: ToolType::Ts,
+        description: "missing bin on host".to_string(),
+        command: None,
+        args: Vec::new(),
+        requires_bins: vec!["marklet_definitely_missing_bin_987654".to_string()],
+        cwd: None,
+        runtime: Some(TsRuntime::Host),
+        script: None,
+        code: Some("export default async function () { return 1; }".to_string()),
+        env: BTreeMap::new(),
+        allowed_hosts: Vec::new(),
+        url: None,
+        method: None,
+        headers: BTreeMap::new(),
+        body: None,
+        connection: None,
+        connections: Vec::new(),
+        query: None,
+        timeout_ms: 5000,
+        max_output_chars: 4000,
+        require_approval: false,
+        approval_timeout: None,
+        parameters: None,
+        output_schema: None,
+        source_file: None,
+    };
+    let host_missing_res = marklet_core::registry::ts::execute_ts_tool(
+        &host_missing_cfg,
+        &json!({}),
+        &ws,
+        &resolver,
+        &redactor,
+    )
+    .await;
+    assert!(!host_missing_res.is_ok(), "{host_missing_res:?}");
+    assert!(
+        host_missing_res
+            .into_tool_content()
+            .contains("missing_required_binary")
+    );
+    host_missing_cfg.requires_bins = vec!["sh".to_string()];
+    let host_ok_res = marklet_core::registry::ts::execute_ts_tool(
+        &host_missing_cfg,
+        &json!({}),
+        &ws,
+        &resolver,
+        &redactor,
+    )
+    .await;
+    assert!(host_ok_res.is_ok(), "{host_ok_res:?}");
 }

@@ -198,11 +198,38 @@ fn resolve_explicit_runtime(spec: &str) -> Result<TsHostRuntime, String> {
     probe_node(&path)
 }
 
-fn find_in_path(exe: &str) -> Option<PathBuf> {
+pub(crate) fn find_in_effective_path(exe: &str) -> Option<PathBuf> {
+    let trimmed = exe.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
     let path_var = crate::shell_env::effective_path();
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(exe))
-        .find(|p| p.is_file())
+    #[cfg(windows)]
+    {
+        for dir in std::env::split_paths(&path_var) {
+            let direct = dir.join(trimmed);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            if Path::new(trimmed).extension().is_none() {
+                let with_exe = dir.join(format!("{trimmed}.exe"));
+                if with_exe.is_file() {
+                    return Some(with_exe);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::split_paths(&path_var)
+            .map(|dir| dir.join(trimmed))
+            .find(|p| p.is_file())
+    }
+}
+
+fn find_in_path(exe: &str) -> Option<PathBuf> {
+    find_in_effective_path(exe)
 }
 
 fn probe_bun(bin: &Path) -> Option<TsHostRuntime> {
@@ -359,9 +386,6 @@ pub async fn execute_ts_tool_with_context(
             .await
         }
         TsRuntime::Host => {
-            let cancel = exec_ctx
-                .cancel_token
-                .or_else(|| exec_ctx.step_meta.and_then(|m| m.cancel_token));
             execute_ts_host_detailed(
                 config,
                 args,
@@ -369,8 +393,8 @@ pub async fn execute_ts_tool_with_context(
                 resolver,
                 redactor,
                 host_runtime_override,
+                exec_ctx,
                 run_ctx_val,
-                cancel,
             )
             .await
         }

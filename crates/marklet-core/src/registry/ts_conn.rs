@@ -60,7 +60,7 @@ fn err_json(msg: &str) -> String {
     json!({ "ok": false, "error": msg }).to_string()
 }
 
-fn handle_conn_resolve(deps: &SandboxBridgeDeps, name: &str) -> String {
+pub(crate) fn handle_conn_resolve(deps: &SandboxBridgeDeps, name: &str) -> String {
     if !deps.declared_connections.contains(name) {
         return err_json(&format!(
             "connection_not_declared: connection `{name}` is not declared on tool `{}`",
@@ -75,7 +75,7 @@ fn handle_conn_resolve(deps: &SandboxBridgeDeps, name: &str) -> String {
     ok_json(json!({ "kind": conn.kind.as_str() }))
 }
 
-fn handle_conn_call(
+pub(crate) fn handle_conn_call(
     deps: &SandboxBridgeDeps,
     name: &str,
     op: &str,
@@ -398,7 +398,7 @@ struct KvSetBridgeOpts {
     memory_only: bool,
 }
 
-fn handle_kv_get(deps: &SandboxBridgeDeps, key: &str, scope_raw: &str) -> String {
+pub(crate) fn handle_kv_get(deps: &SandboxBridgeDeps, key: &str, scope_raw: &str) -> String {
     if let Err(e) = validate_kv_key(key) {
         return err_json(&e);
     }
@@ -430,7 +430,7 @@ fn handle_kv_get(deps: &SandboxBridgeDeps, key: &str, scope_raw: &str) -> String
     }
 }
 
-fn handle_kv_set(
+pub(crate) fn handle_kv_set(
     deps: &SandboxBridgeDeps,
     key: &str,
     value_json: &str,
@@ -489,7 +489,7 @@ fn handle_kv_set(
     }
 }
 
-fn handle_kv_delete(deps: &SandboxBridgeDeps, key: &str, scope_raw: &str) -> String {
+pub(crate) fn handle_kv_delete(deps: &SandboxBridgeDeps, key: &str, scope_raw: &str) -> String {
     if let Err(e) = validate_kv_key(key) {
         return err_json(&e);
     }

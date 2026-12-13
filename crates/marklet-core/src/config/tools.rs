@@ -50,6 +50,8 @@ pub struct ToolConfig {
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires_bins: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -505,6 +507,20 @@ pub fn validate_tools_diagnostics_with_connections(
         }
 
         validate_tool_connection_diagnostics(tool, &conn_map, &mut diags);
+        for bin in &tool.requires_bins {
+            let trimmed = bin.trim();
+            if !trimmed.is_empty() && crate::registry::ts::find_in_effective_path(trimmed).is_none() {
+                diags.push(ToolConfigDiagnostic {
+                    tool_name: tool.name.clone(),
+                    severity: DiagnosticSeverity::Warning,
+                    code: "MISSING_REQUIRED_BINARY".to_string(),
+                    message: format!(
+                        "Tool `{}` requires CLI binary `{trimmed}` which was not found in PATH",
+                        tool.name
+                    ),
+                });
+            }
+        }
     }
     for server in &file.mcp_servers {
         let cur_file = server
@@ -731,16 +747,6 @@ fn validate_tool_connection_diagnostics(
         ToolType::Ts => {
             if tool.connections.is_empty() {
                 return;
-            }
-            if tool.runtime.unwrap_or_default() == TsRuntime::Host {
-                push_err(
-                    diags,
-                    "CONNECTIONS_ON_HOST_RUNTIME",
-                    format!(
-                        "TypeScript tool `{}` binds `connections` on `runtime: host`, which is unsupported; use `runtime: sandbox`",
-                        tool.name
-                    ),
-                );
             }
             for conn_name in &tool.connections {
                 match conn_map.get(conn_name.as_str()).copied() {
@@ -1048,6 +1054,30 @@ pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError>
                         tool.name
                     ))
                 })?;
+            }
+        }
+        if !tool.requires_bins.is_empty() {
+            let supports_bins = tool.tool_type == ToolType::Bash
+                || (tool.tool_type == ToolType::Ts
+                    && tool.runtime.unwrap_or_default() == TsRuntime::Host);
+            if !supports_bins {
+                return Err(ToolsConfigError::Validation(format!(
+                    "tool `{}` can only configure `requires_bins` when `type: bash` or `type: ts` with `runtime: host`",
+                    tool.name
+                )));
+            }
+            for bin in &tool.requires_bins {
+                let trimmed = bin.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().any(|c| c.is_whitespace())
+                    || trimmed.contains('/')
+                    || trimmed.contains('\\')
+                {
+                    return Err(ToolsConfigError::Validation(format!(
+                        "tool `{}` has invalid `requires_bins` entry `{bin}` (expected bare binary name without path or whitespace)",
+                        tool.name
+                    )));
+                }
             }
         }
         match tool.tool_type {

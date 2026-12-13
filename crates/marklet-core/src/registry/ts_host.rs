@@ -1,9 +1,12 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -13,8 +16,12 @@ use crate::config::tools::ToolConfig;
 use super::bash::truncate_chars;
 use super::bash::ToolExecOutcome;
 use super::ts::{
-    detect_ts_host_runtime, format_output_value, load_ts_source, resolve_tool_env,
-    resolve_ts_host_runtime, TsExecResult,
+    detect_ts_host_runtime, find_in_effective_path, format_output_value, load_ts_source,
+    resolve_tool_env, resolve_ts_host_runtime, TsExecContext, TsExecResult,
+};
+use super::ts_conn::{
+    handle_conn_call, handle_conn_resolve, handle_kv_delete, handle_kv_get, handle_kv_set,
+    SandboxBridgeDeps,
 };
 
 const RESULT_MARKER: &str = "__MARKLET_TS_RESULT__:";
@@ -78,6 +85,196 @@ async fn read_pipe_all<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Vec<u8
     buf
 }
 
+const MAX_BRIDGE_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BRIDGE_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+struct BridgeServerGuard(CancellationToken);
+
+impl Drop for BridgeServerGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+async fn write_http_response(stream: &mut TcpStream, status: &str, body: &str) {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes()).await;
+    if !body.is_empty() {
+        let _ = stream.write_all(body.as_bytes()).await;
+    }
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
+async fn handle_bridge_connection(
+    mut stream: TcpStream,
+    deps: Arc<SandboxBridgeDeps>,
+    expected_token: Arc<str>,
+) {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        match stream.read(&mut tmp).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if buf.len() > MAX_BRIDGE_HEADER_BYTES {
+                    write_http_response(
+                        &mut stream,
+                        "431 Request Header Fields Too Large",
+                        r#"{"ok":false,"error":"bridge headers too large"}"#,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut auth_ok = false;
+    let mut content_len: usize = 0;
+    for line in head.lines().skip(1) {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("authorization") {
+            let trimmed = v.trim();
+            if let Some(tok) = trimmed.strip_prefix("Bearer ").map(str::trim) {
+                auth_ok = tok == expected_token.as_ref();
+            }
+        } else if k.eq_ignore_ascii_case("content-length") {
+            match v.trim().parse::<usize>() {
+                Ok(n) if n <= MAX_BRIDGE_BODY_BYTES => content_len = n,
+                _ => {
+                    write_http_response(
+                        &mut stream,
+                        "413 Payload Too Large",
+                        r#"{"ok":false,"error":"bridge payload too large"}"#,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+    }
+
+    if !auth_ok {
+        write_http_response(
+            &mut stream,
+            "401 Unauthorized",
+            r#"{"ok":false,"error":"unauthorized host bridge call"}"#,
+        )
+        .await;
+        return;
+    }
+
+    while buf.len() < header_end + content_len {
+        match stream.read(&mut tmp).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+
+    let body_slice = &buf[header_end..header_end + content_len];
+    let req: Value = match serde_json::from_slice(body_slice) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = json!({ "ok": false, "error": format!("invalid bridge JSON: {e}") }).to_string();
+            write_http_response(&mut stream, "400 Bad Request", &msg).await;
+            return;
+        }
+    };
+
+    let resp_json = match tokio::task::spawn_blocking(move || {
+        let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        match op {
+            "conn_resolve" => {
+                let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                handle_conn_resolve(&deps, name)
+            }
+            "conn_call" => {
+                let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let conn_op = req.get("connOp").and_then(|v| v.as_str()).unwrap_or("");
+                let req_json = req.get("reqJson").and_then(|v| v.as_str()).unwrap_or("{}");
+                handle_conn_call(&deps, name, conn_op, req_json)
+            }
+            "kv_get" => {
+                let key = req.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let scope = req.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+                handle_kv_get(&deps, key, scope)
+            }
+            "kv_set" => {
+                let key = req.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let value_json = req
+                    .get("valueJson")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("null");
+                let opts_json = req
+                    .get("optsJson")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("{}");
+                handle_kv_set(&deps, key, value_json, opts_json)
+            }
+            "kv_delete" => {
+                let key = req.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let scope = req.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+                handle_kv_delete(&deps, key, scope)
+            }
+            other => json!({ "ok": false, "error": format!("unknown bridge op `{other}`") }).to_string(),
+        }
+    })
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => json!({ "ok": false, "error": format!("bridge worker panicked: {e}") }).to_string(),
+    };
+
+    write_http_response(&mut stream, "200 OK", &resp_json).await;
+}
+
+async fn start_host_bridge_server(
+    deps: Arc<SandboxBridgeDeps>,
+) -> Result<(u16, String, BridgeServerGuard), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("failed to bind ts host bridge listener: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to inspect ts host bridge port: {e}"))?
+        .port();
+    let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let token_arc: Arc<str> = Arc::from(token.as_str());
+    let shutdown = CancellationToken::new();
+    let shutdown_task = shutdown.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_task.cancelled() => break,
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let deps_c = deps.clone();
+                            let tok_c = token_arc.clone();
+                            tokio::spawn(async move {
+                                handle_bridge_connection(stream, deps_c, tok_c).await;
+                            });
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+    Ok((port, token, BridgeServerGuard(shutdown)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_ts_host_detailed(
     config: &ToolConfig,
@@ -86,16 +283,39 @@ pub(super) async fn execute_ts_host_detailed(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
     host_runtime_override: Option<&str>,
+    exec_ctx: TsExecContext,
     run_ctx_val: Value,
-    cancel_token: Option<CancellationToken>,
 ) -> TsExecResult {
     let t0 = std::time::Instant::now();
+    let conn_calls_handle = exec_ctx
+        .connection_calls
+        .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
     let finish = |outcome: ToolExecOutcome, logs: Vec<String>| TsExecResult {
         outcome,
         logs,
-        connection_calls: Vec::new(),
+        connection_calls: conn_calls_handle
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default(),
         duration_ms: t0.elapsed().as_millis() as u64,
     };
+
+    for bin in &config.requires_bins {
+        let trimmed = bin.trim();
+        if !trimmed.is_empty() && find_in_effective_path(trimmed).is_none() {
+            return finish(
+                ToolExecOutcome::Error(format!(
+                    "missing_required_binary: tool `{}` requires CLI binary `{trimmed}` in PATH",
+                    config.name
+                )),
+                Vec::new(),
+            );
+        }
+    }
+
+    let cancel_token = exec_ctx
+        .cancel_token
+        .or_else(|| exec_ctx.step_meta.and_then(|m| m.cancel_token));
 
     let runtime = if host_runtime_override.is_some() {
         resolve_ts_host_runtime(host_runtime_override)
@@ -142,6 +362,44 @@ pub(super) async fn execute_ts_host_detailed(
         Err(e) => return finish(ToolExecOutcome::Error(e), Vec::new()),
     };
 
+    crate::ensure_tls_provider();
+    let bridge_deps = Arc::new(SandboxBridgeDeps {
+        tool_name: config.name.clone(),
+        declared_connections: config.connections.iter().cloned().collect::<HashSet<_>>(),
+        force_read_only: false,
+        connections: exec_ctx.connections,
+        workspace_dir: workspace_dir.to_path_buf(),
+        workspace_id: exec_ctx.workspace_id,
+        workspace_config: exec_ctx.workspace_config,
+        marklet_home: exec_ctx
+            .marklet_home
+            .unwrap_or_else(crate::store::starter::default_marklet_home),
+        models: exec_ctx.models,
+        http_client: super::ts_http::shared_http_client(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: exec_ctx.store,
+        test_sandbox: exec_ctx.test_sandbox,
+        eval_sandbox: exec_ctx.eval_sandbox,
+        run_state: exec_ctx.run_state,
+        call_sources: exec_ctx.call_sources,
+        connection_calls: Some(conn_calls_handle.clone()),
+        rt_handle: tokio::runtime::Handle::current(),
+    });
+    let mut conn_kinds_map = Map::new();
+    for conn_name in &config.connections {
+        if let Some(conn) = bridge_deps.connections.get(conn_name) {
+            conn_kinds_map.insert(
+                conn_name.clone(),
+                Value::String(conn.kind.as_str().to_string()),
+            );
+        }
+    }
+    let (bridge_port, bridge_token, _bridge_guard) = match start_host_bridge_server(bridge_deps).await {
+        Ok(v) => v,
+        Err(e) => return finish(ToolExecOutcome::Error(e), Vec::new()),
+    };
+
     let cwd = match &config.cwd {
         Some(c) if !c.trim().is_empty() => {
             let p = Path::new(c);
@@ -176,6 +434,12 @@ pub(super) async fn execute_ts_host_detailed(
 
     let payload = json!({
         "input": args,
+        "bridge": {
+            "url": format!("http://127.0.0.1:{bridge_port}/bridge"),
+            "token": bridge_token,
+            "declared": config.connections,
+            "kinds": Value::Object(conn_kinds_map),
+        },
         "ctx": {
             "toolName": config.name,
             "runtime": "host",
@@ -332,6 +596,7 @@ pub(super) async fn execute_ts_host_detailed(
 }
 
 const HOST_BOOTSTRAP_MJS: &str = r#"import { createHash } from "node:crypto";
+import http from "node:http";
 import { pathToFileURL } from "node:url";
 
 const RESULT_MARKER = "__MARKLET_TS_RESULT__:";
@@ -349,6 +614,159 @@ for await (const chunk of process.stdin) {
 }
 const raw = Buffer.concat(chunks).toString("utf8").trim();
 const payload = raw ? JSON.parse(raw) : { input: {}, ctx: {} };
+const __bridge = payload.bridge ?? null;
+delete payload.bridge;
+const __bridgeUrl = __bridge && __bridge.url ? new URL(__bridge.url) : null;
+const __bridgeToken = __bridge && __bridge.token ? String(__bridge.token) : "";
+const __declaredSet = new Set(Array.isArray(__bridge?.declared) ? __bridge.declared : []);
+const __connKinds = __bridge?.kinds && typeof __bridge.kinds === "object" ? __bridge.kinds : {};
+const __toolName = String(payload.ctx?.toolName ?? "");
+
+function callBridge(reqObj) {
+  if (!__bridgeUrl) {
+    return Promise.reject(new Error("host bridge is unavailable"));
+  }
+  const body = JSON.stringify(reqObj);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: __bridgeUrl.hostname,
+        port: Number(__bridgeUrl.port),
+        path: __bridgeUrl.pathname,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+          Authorization: `Bearer ${__bridgeToken}`,
+          Connection: "close",
+        },
+      },
+      (res) => {
+        const respChunks = [];
+        res.on("data", (c) => respChunks.push(c));
+        res.on("end", () => {
+          try {
+            const text = Buffer.concat(respChunks).toString("utf8");
+            const parsed = JSON.parse(text || "{}");
+            if (!parsed || !parsed.ok) {
+              reject(new Error((parsed && parsed.error) || "bridge call failed"));
+              return;
+            }
+            resolve(parsed.data);
+          } catch (err) {
+            reject(err);
+          }
+        });
+      },
+    );
+    req.on("error", reject);
+    req.write(body);
+    req.end();
+  });
+}
+
+function makeConn(rawName) {
+  const name = String(rawName ?? "");
+  if (!__declaredSet.has(name)) {
+    throw new Error(`connection_not_declared: connection \`${name}\` is not declared on tool \`${__toolName}\``);
+  }
+  if (!Object.prototype.hasOwnProperty.call(__connKinds, name)) {
+    throw new Error(`unknown_connection: connection \`${name}\` does not exist`);
+  }
+  const kind = __connKinds[name];
+  if (kind === "http") {
+    return Object.freeze({
+      async request(req) {
+        return callBridge({ op: "conn_call", name, connOp: "request", reqJson: JSON.stringify(req || {}) });
+      },
+    });
+  }
+  if (kind === "sql") {
+    return Object.freeze({
+      async query(sql, params) {
+        return callBridge({
+          op: "conn_call",
+          name,
+          connOp: "query",
+          reqJson: JSON.stringify({ sql: String(sql ?? ""), params: params ?? null }),
+        });
+      },
+    });
+  }
+  if (kind === "files") {
+    return Object.freeze({
+      async list(glob) {
+        return callBridge({ op: "conn_call", name, connOp: "list", reqJson: JSON.stringify({ glob: glob ?? null }) });
+      },
+      async read(path, opts) {
+        const o = opts && typeof opts === "object" ? opts : {};
+        return callBridge({
+          op: "conn_call",
+          name,
+          connOp: "read",
+          reqJson: JSON.stringify({ path: String(path ?? ""), sheet: o.sheet ?? null, maxRows: o.maxRows ?? null }),
+        });
+      },
+      async write(path, content) {
+        return callBridge({
+          op: "conn_call",
+          name,
+          connOp: "write",
+          reqJson: JSON.stringify({ path: String(path ?? ""), content }),
+        });
+      },
+    });
+  }
+  if (kind === "knowledge") {
+    return Object.freeze({
+      async search(query, opts) {
+        const o = opts && typeof opts === "object" ? opts : {};
+        return callBridge({
+          op: "conn_call",
+          name,
+          connOp: "search",
+          reqJson: JSON.stringify({ query: String(query ?? ""), topK: o.topK ?? null, pathPrefix: o.pathPrefix ?? null }),
+        });
+      },
+      async upsert(doc) {
+        return callBridge({ op: "conn_call", name, connOp: "upsert", reqJson: JSON.stringify(doc ?? {}) });
+      },
+      async delete(docId) {
+        return callBridge({
+          op: "conn_call",
+          name,
+          connOp: "delete",
+          reqJson: JSON.stringify({ docId: String(docId ?? "") }),
+        });
+      },
+    });
+  }
+  throw new Error("Unsupported connection kind: " + kind);
+}
+
+const __kv = Object.freeze({
+  async get(key, opts) {
+    const scope = opts && typeof opts === "object" && opts.scope !== undefined ? String(opts.scope) : "";
+    return callBridge({ op: "kv_get", key: String(key ?? ""), scope });
+  },
+  async set(key, value, opts) {
+    if (!opts || typeof opts !== "object" || typeof opts.ttl !== "string" || !opts.ttl.trim()) {
+      throw new Error("kv_ttl_required: ctx.kv.set requires { ttl } duration string");
+    }
+    const serialized = JSON.stringify(value) ?? "null";
+    const optsJson = JSON.stringify({
+      ttl: opts.ttl,
+      scope: opts.scope !== undefined ? String(opts.scope) : "tool",
+      nx: Boolean(opts.nx),
+      memoryOnly: Boolean(opts.memoryOnly),
+    });
+    return Boolean(await callBridge({ op: "kv_set", key: String(key ?? ""), valueJson: serialized, optsJson }));
+  },
+  async delete(key, opts) {
+    const scope = opts && typeof opts === "object" && opts.scope !== undefined ? String(opts.scope) : "";
+    await callBridge({ op: "kv_delete", key: String(key ?? ""), scope });
+  },
+});
 
 const ac = new AbortController();
 process.on("SIGTERM", () => {
@@ -378,13 +796,17 @@ try {
   }
   const runInfo = Object.freeze({ ...rawRun });
   const ctx = Object.freeze({
-    toolName: payload.ctx?.toolName ?? "",
+    toolName: __toolName,
     runtime: "host",
     hostKind: payload.ctx?.hostKind ?? "node",
     workspaceDir: payload.ctx?.workspaceDir ?? process.cwd(),
     env: Object.freeze({ ...(payload.ctx?.env ?? {}) }),
     run: runInfo,
     signal: ac.signal,
+    conn(name) {
+      return makeConn(name);
+    },
+    kv: __kv,
     fetch: (...args) => globalThis.fetch(...args),
     hash(algo, text) {
       const kind = String(algo || "").toLowerCase();
