@@ -344,7 +344,6 @@ export function ToolSchemaBuilderSection(props: {
                     />
                     <View style={{ width: 112 }}>
                       <SelectField
-                        size="sm"
                         testID={`tool-param-type-${idx()}`}
                         value={row().type}
                         items={PARAM_TYPES}
@@ -393,7 +392,6 @@ export function ToolSchemaBuilderSection(props: {
                       </Text>
                       <View style={{ width: 112 }}>
                         <SelectField
-                          size="sm"
                           testID={`tool-param-item-type-${idx()}`}
                           value={row().itemType}
                           items={ARRAY_ITEM_TYPES}

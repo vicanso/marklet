@@ -12,6 +12,7 @@ const SINGLE_SECRET_REF_RE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
 export function SecretRefInput(props: {
   value: string;
   placeholder?: string;
+  size?: "sm" | "md";
   testID?: string;
   onChange: (value: string) => void;
 }) {
@@ -53,6 +54,7 @@ export function SecretRefInput(props: {
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
       <Input
         testID={props.testID}
+        size={props.size}
         value={props.value}
         placeholder={props.placeholder}
         onChange={props.onChange}
@@ -60,14 +62,17 @@ export function SecretRefInput(props: {
       />
       <SelectField
         testID={pickerTestId()}
-        size="sm"
+        size={props.size}
+        align="end"
+        popupMinWidth={280}
+        popupMaxWidth={440}
         value={selectedKey()}
         items={secretItems()}
         searchable={secretItems().length >= 6}
         placeholder={L("Secret…", "凭据…")}
         disabled={secretItems().length === 0}
         onChange={handlePickSecret}
-        style={{ width: 148 }}
+        style={{ width: 156 }}
       />
     </View>
   );

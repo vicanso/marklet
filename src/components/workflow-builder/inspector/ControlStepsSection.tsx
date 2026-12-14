@@ -440,7 +440,6 @@ export function ControlStepsSection(props: ControlStepsSectionProps) {
                       <Text style={{ fontSize: 13, color: colors.faint }}>→</Text>
                       <View style={{ flex: 1, minWidth: 112 }}>
                         <SelectField
-                          size="sm"
                           value={row().target || null}
                           items={branchTargetOptions()}
                           searchable={branchTargetOptions().length > 5}
@@ -460,7 +459,6 @@ export function ControlStepsSection(props: ControlStepsSectionProps) {
                       </Text>
                       <View style={{ flex: 1, minWidth: 126 }}>
                         <SelectField
-                          size="sm"
                           testID={`wf-branch-then-${rowIdx()}`}
                           value={tail().value === "__fallthrough__" ? null : tail().value}
                           items={branchThenOptions()}

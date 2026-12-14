@@ -115,7 +115,6 @@ export function WorkflowInputSchemaCard(props: WorkflowInputSchemaCardProps) {
                     </View>
                     <View style={{ width: 112 }}>
                       <SelectField
-                        size="sm"
                         value={row().type}
                         items={INPUT_TYPE_OPTIONS}
                         onChange={(val) => {

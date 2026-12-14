@@ -262,6 +262,31 @@ export function Textarea(props: {
   );
 }
 
+/** Estimate desktop popup min-width from option titles so shared-prefix keys remain legible. */
+function estimateSelectPopupMinWidth(
+  items: SelectItem[],
+  minFloor: number,
+  maxCap: number,
+): number {
+  let widest = minFloor;
+  for (const item of items) {
+    let textW = 0;
+    for (const ch of item.title) {
+      const cp = ch.codePointAt(0) ?? 0;
+      if (cp > 0x7f) {
+        textW += 14.5;
+      } else if (/[A-Z@#%&WM]/.test(ch)) {
+        textW += 10;
+      } else {
+        textW += 8;
+      }
+    }
+    const rowW = Math.ceil(textW) + 58;
+    if (rowW > widest) widest = rowW;
+  }
+  return Math.min(maxCap, Math.max(minFloor, widest));
+}
+
 /** Single-value selector styled as a field with a popover menu list. */
 export function SelectField(props: {
   value: string | null;
@@ -274,6 +299,9 @@ export function SelectField(props: {
   onQueryChange?: (query: string) => void;
   disabled?: boolean;
   size?: "sm" | "md";
+  align?: "start" | "center" | "end";
+  popupMinWidth?: number;
+  popupMaxWidth?: number;
   accessibilityLabel?: string;
   accessibilityDescribedBy?: ViewRef | null;
   testID?: string;
@@ -283,6 +311,15 @@ export function SelectField(props: {
   const selectedTitle = () => {
     const found = props.items.find((item) => item.value === props.value);
     return found?.title ?? null;
+  };
+  const popupMinWidth = () => {
+    const floor = props.popupMinWidth ?? 180;
+    const cap = Math.max(floor, props.popupMaxWidth ?? 420);
+    return estimateSelectPopupMinWidth(props.items, floor, cap);
+  };
+  const popupMaxWidth = () => {
+    const floor = props.popupMinWidth ?? 180;
+    return Math.max(floor, props.popupMaxWidth ?? 420);
   };
 
   return (
@@ -297,10 +334,18 @@ export function SelectField(props: {
       query={props.query}
       onQueryChange={props.onQueryChange ? ({ query }) => props.onQueryChange?.(query) : undefined}
       disabled={props.disabled}
+      align={props.align}
       accessibilityLabel={props.accessibilityLabel ?? props.placeholder ?? "Select option"}
       accessibilityDescribedBy={props.accessibilityDescribedBy}
       onChange={({ value }) => props.onChange(value)}
-      popupStyle={menuBox({ ...popupSurface(), minWidth: 180 }, "bottom")}
+      popupStyle={
+        touch
+          ? menuBox(popupSurface(), "bottom")
+          : menuBox(
+              { ...popupSurface(), minWidth: popupMinWidth(), maxWidth: popupMaxWidth() },
+              "bottom",
+            )
+      }
       popupStartingStyle={menuEnter("bottom")}
       popupEndingStyle={menuEnter("bottom")}
       searchStyle={{
@@ -336,7 +381,7 @@ export function SelectField(props: {
             backgroundColor: entry.value === props.value ? alpha(colors.text, fill.rest) : "transparent",
           }}
         >
-          <Text style={{ flex: 1, fontSize: 13.5, color: colors.text, numberOfLines: 1 }}>{entry.title}</Text>
+          <Text style={{ flexGrow: 1, flexShrink: 1, fontSize: 13.5, color: colors.text, numberOfLines: 1 }}>{entry.title}</Text>
           <If when={entry.value === props.value}>
             <Icon name="check" size={14} tint={colors.info} />
           </If>
@@ -347,13 +392,14 @@ export function SelectField(props: {
           hoverStyle={props.disabled ? undefined : { borderColor: alpha(colors.text, 0.28) }}
           focusStyle={focusRing()}
           style={{
+            height: sm() ? size.controlSm : size.field,
             minHeight: sm() ? size.controlSm : size.field,
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "space-between",
             gap: space.md,
             paddingHorizontal: sm() ? space.md : space.lg,
-            borderRadius: corner.field,
+            borderRadius: sm() ? corner.control : corner.field,
             borderCurve: "continuous",
             borderWidth: 1,
             borderColor: colors.fieldBorder,
@@ -566,12 +612,13 @@ export function TimeField(props: {
         color: colors.faint,
       }}
       style={{
+        height: sm() ? size.controlSm : size.field,
         minHeight: sm() ? size.controlSm : size.field,
         flexDirection: "row",
         alignItems: "center",
         paddingHorizontal: sm() ? space.sm : space.md,
         gap: 2,
-        borderRadius: corner.field,
+        borderRadius: sm() ? corner.control : corner.field,
         borderCurve: "continuous",
         borderWidth: 1,
         borderColor: colors.fieldBorder,

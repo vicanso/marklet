@@ -541,6 +541,7 @@ export function Input(props: {
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
+  size?: "sm" | "md";
   /** Hides what is typed (a password, a code). */
   masked?: boolean;
   readonly?: boolean;
@@ -554,6 +555,7 @@ export function Input(props: {
   /** Layout only (`flex`, a width): the look is the field's. */
   style?: ViewStyle;
 }): JSX.Element {
+  const sm = () => props.size === "sm";
   return (
     <BaseInput
       testID={props.testID}
@@ -572,15 +574,16 @@ export function Input(props: {
       hoverStyle={{ borderColor: alpha(colors.text, 0.28) }}
       focusStyle={focusRing()}
       style={{
-        minHeight: size.field,
-        paddingHorizontal: space.lg,
-        borderRadius: corner.field,
+        height: sm() ? size.controlSm : size.field,
+        minHeight: sm() ? size.controlSm : size.field,
+        paddingHorizontal: sm() ? space.md : space.lg,
+        borderRadius: sm() ? corner.control : corner.field,
         borderCurve: "continuous",
         borderWidth: 1,
         borderColor: colors.fieldBorder,
         backgroundColor: colors.field,
         color: colors.text,
-        fontSize: font.md,
+        fontSize: sm() ? font.xs : font.md,
         transitionProperty: "border-color",
         transitionDuration: duration.quick,
         ...props.style,

@@ -9720,10 +9720,19 @@ test(
 
       await app.press(`id:tool-row-${toolName}`);
       await app.waitFor("id:tool-test-field-webhook_url-secret-picker", { timeout: 10_000 });
+      const toolInputBox = app.layout("id:tool-test-field-webhook_url");
+      const toolPickerBox = app.layout("id:tool-test-field-webhook_url-secret-picker");
+      expect(toolInputBox).not.toBeNull();
+      expect(toolPickerBox).not.toBeNull();
+      expect(toolPickerBox!.height).toBe(toolInputBox!.height);
+      expect(toolPickerBox!.y).toBe(toolInputBox!.y);
       await app.press("id:tool-test-field-webhook_url-secret-picker");
       await app.waitFor("id:tool-test-field-webhook_url-secret-picker-opt-OPENAI_API_KEY", {
         timeout: 10_000,
       });
+      const optBox = app.layout("id:tool-test-field-webhook_url-secret-picker-opt-OPENAI_API_KEY");
+      expect(optBox).not.toBeNull();
+      expect(optBox!.width).toBeGreaterThanOrEqual(250);
       await app.press("id:tool-test-field-webhook_url-secret-picker-opt-OPENAI_API_KEY");
       expect(app.value("id:tool-test-field-webhook_url")).toBe("${OPENAI_API_KEY}");
 
@@ -9743,6 +9752,12 @@ test(
       await app.waitFor(`text:${wfName} — Secret Picker Test Workflow`, { timeout: 10_000 });
       await app.press(`text:${wfName} — Secret Picker Test Workflow`);
       await app.waitFor("id:new-run-field-webhook_url-secret-picker", { timeout: 10_000 });
+      const newRunInputBox = app.layout("id:new-run-field-webhook_url");
+      const newRunPickerBox = app.layout("id:new-run-field-webhook_url-secret-picker");
+      expect(newRunInputBox).not.toBeNull();
+      expect(newRunPickerBox).not.toBeNull();
+      expect(newRunPickerBox!.height).toBe(newRunInputBox!.height);
+      expect(newRunPickerBox!.y).toBe(newRunInputBox!.y);
       expect(app.value("id:new-run-field-webhook_url")).toBe("${OPENAI_API_KEY}");
 
       await app.press("id:new-run-field-webhook_url-secret-picker");
