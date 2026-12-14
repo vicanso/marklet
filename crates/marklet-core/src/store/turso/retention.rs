@@ -9,7 +9,7 @@ use crate::config::preferences::RetentionPolicyConfig;
 use crate::engine::events::RunStatus;
 
 use super::rows::{query_all, row_i64, row_opt_str, row_str};
-use turso::Value;
+use crate::store::db::{self, Value};
 use super::TursoStore;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -83,6 +83,23 @@ impl TursoStore {
 
     /// Prunes old empty scheduled patrols and expired non-active run trees according to `policy`.
     pub async fn prune_history(
+        &self,
+        policy: &RetentionPolicyConfig,
+    ) -> Result<StorePruneResult, String> {
+        self.prune_history_boxed(policy).await
+    }
+
+    #[inline(never)]
+    fn prune_history_boxed<'a>(
+        &'a self,
+        policy: &'a RetentionPolicyConfig,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<StorePruneResult, String>> + Send + 'a>,
+    > {
+        Box::pin(self.prune_history_inner(policy))
+    }
+
+    async fn prune_history_inner(
         &self,
         policy: &RetentionPolicyConfig,
     ) -> Result<StorePruneResult, String> {
@@ -358,7 +375,7 @@ impl TursoStore {
         let now_kv = crate::store::turso::tool_kv::format_kv_timestamp(Utc::now());
         conn.execute(
             "DELETE FROM tool_kv WHERE expires_at <= ?1",
-            turso::params![now_kv],
+            db::params![now_kv],
         )
         .await
         .map_err(|e| e.to_string())?;

@@ -5,6 +5,7 @@ mod builtins_table;
 mod builtins_time;
 mod catalog;
 pub mod connections;
+mod html_to_md;
 pub mod http;
 pub mod mcp;
 pub mod mcp_demo;
@@ -628,6 +629,47 @@ impl ToolRegistry {
     }
 
     pub async fn execute_tool_detailed_with_secret_scope(
+        &self,
+        name: &str,
+        args: &Value,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        allowed_secret_keys: Option<&BTreeSet<String>>,
+    ) -> ToolDetailedResult {
+        self.execute_tool_detailed_with_secret_scope_boxed(
+            name,
+            args,
+            resolver,
+            redactor,
+            cancel_token,
+            allowed_secret_keys,
+        )
+        .await
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_tool_detailed_with_secret_scope_boxed<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a Value,
+        resolver: &'a SecretResolver,
+        redactor: &'a SecretRedactor,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        allowed_secret_keys: Option<&'a BTreeSet<String>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolDetailedResult> + Send + 'a>> {
+        Box::pin(self.execute_tool_detailed_with_secret_scope_inner(
+            name,
+            args,
+            resolver,
+            redactor,
+            cancel_token,
+            allowed_secret_keys,
+        ))
+    }
+
+    async fn execute_tool_detailed_with_secret_scope_inner(
         &self,
         name: &str,
         args: &Value,

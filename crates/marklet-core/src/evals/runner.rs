@@ -191,6 +191,19 @@ async fn run_single_eval_case(
 }
 
 pub async fn run_workspace_evals(opts: RunWorkspaceEvalsOptions) -> Result<RunEvalsSummary, String> {
+    run_workspace_evals_boxed(opts).await
+}
+
+#[inline(never)]
+fn run_workspace_evals_boxed(
+    opts: RunWorkspaceEvalsOptions,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RunEvalsSummary, String>> + Send>> {
+    Box::pin(run_workspace_evals_inner(opts))
+}
+
+async fn run_workspace_evals_inner(
+    opts: RunWorkspaceEvalsOptions,
+) -> Result<RunEvalsSummary, String> {
     let ws_dir = Path::new(&opts.workspace.path);
     let wf_dir = ws_dir.join("workflows");
     let wf_entries = crate::testing::load_unique_workspace_workflows(&wf_dir);

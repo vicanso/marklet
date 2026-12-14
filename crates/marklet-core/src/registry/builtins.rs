@@ -525,13 +525,7 @@ fn extract_html_title(html: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    let decoded = raw
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ");
+    let decoded = super::html_to_md::decode_html_entities(raw);
     let collapsed = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         None
@@ -616,10 +610,7 @@ async fn exec_builtin_web_fetch(
     };
 
     let text = if is_html {
-        let converter = htmd::HtmlToMarkdown::builder()
-            .skip_tags(vec!["script", "style", "noscript", "svg", "template"])
-            .build();
-        converter.convert(&raw_body).unwrap_or(raw_body)
+        super::html_to_md::html_to_markdown(&raw_body)
     } else {
         raw_body
     };

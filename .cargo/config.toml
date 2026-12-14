@@ -5,7 +5,7 @@
 # `cargo build --release` all get the same size optimizations across
 # macOS, Linux, and Windows.
 [profile.release]
-opt-level = "z"
+opt-level = "s"
 codegen-units = 1
 lto = true
 strip = true

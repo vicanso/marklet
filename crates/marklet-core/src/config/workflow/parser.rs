@@ -12,31 +12,23 @@ use super::types::{
 };
 
 fn frontmatter_schedule_has_conversation(yaml_str: &str) -> bool {
-    let Ok(serde_yaml::Value::Mapping(root)) = serde_yaml::from_str::<serde_yaml::Value>(yaml_str)
+    let Ok(serde_json::Value::Object(root)) = crate::config::yaml_util::parse_yaml_to_json(yaml_str)
     else {
         return false;
     };
-    let Some(sched) = root.get(serde_yaml::Value::String("schedule".to_string())) else {
+    let Some(serde_json::Value::Object(sched_map)) = root.get("schedule") else {
         return false;
     };
-    let serde_yaml::Value::Mapping(sched_map) = sched else {
-        return false;
-    };
-    let conv_key = serde_yaml::Value::String("conversation".to_string());
     if sched_map
-        .get(&conv_key)
-        .is_some_and(|v| !matches!(v, serde_yaml::Value::Null))
+        .get("conversation")
+        .is_some_and(|v| !v.is_null())
     {
         return true;
     }
-    if let Some(serde_yaml::Value::Sequence(rules)) =
-        sched_map.get(serde_yaml::Value::String("rules".to_string()))
-    {
+    if let Some(serde_json::Value::Array(rules)) = sched_map.get("rules") {
         for rule in rules {
-            if let serde_yaml::Value::Mapping(rule_map) = rule
-                && rule_map
-                    .get(&conv_key)
-                    .is_some_and(|v| !matches!(v, serde_yaml::Value::Null))
+            if let Some(rule_map) = rule.as_object()
+                && rule_map.get("conversation").is_some_and(|v| !v.is_null())
             {
                 return true;
             }
@@ -96,28 +88,22 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
     };
 
     let yaml_str = lines[1..fm_end_idx].join("\n");
-    let fm: WorkflowFrontmatter = match serde_yaml::from_str(&yaml_str) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            let err_line = err
-                .location()
-                .map(|loc| loc.line() as u32)
-                .unwrap_or(1);
-            let err_col = err
-                .location()
-                .map(|loc| loc.column().saturating_sub(1) as u32)
-                .unwrap_or(0);
-            return Err(vec![WorkflowDiagnostic {
-                line: err_line,
-                column: err_col,
-                end_line: err_line,
-                end_column: err_col + 12,
-                severity: DiagnosticSeverity::Error,
-                code: "INVALID_YAML_FRONTMATTER".to_string(),
-                message: format!("Invalid YAML frontmatter: {err}"),
-            }]);
-        }
-    };
+    let fm: WorkflowFrontmatter =
+        match crate::config::yaml_util::from_yaml_str_with_location(&yaml_str) {
+            Ok(parsed) => parsed,
+            Err((loc, err)) => {
+                let (err_line, err_col) = loc.unwrap_or((1, 0));
+                return Err(vec![WorkflowDiagnostic {
+                    line: err_line,
+                    column: err_col,
+                    end_line: err_line,
+                    end_column: err_col + 12,
+                    severity: DiagnosticSeverity::Error,
+                    code: "INVALID_YAML_FRONTMATTER".to_string(),
+                    message: format!("Invalid YAML frontmatter: {err}"),
+                }]);
+            }
+        };
 
     let mut step_lines = HashMap::new();
     let step_id_re = step_id_regex();

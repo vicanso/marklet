@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
 
     rt.block_on(async move {
-        let db = turso::Builder::new_local(":memory:").build().await?;
+        let db = marklet_core::store::db::Builder::new_local(":memory:").build().await?;
         let conn = db.connect()?;
         conn.execute_batch(&sql).await?;
         let escaped = db_path.replace('\'', "''");

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::Value;
-use turso::params;
+use crate::store::db::params;
 
 use super::rows::{query_all, query_optional, row_i64, row_str};
 use super::TursoStore;
@@ -232,6 +232,30 @@ impl TursoStore {
         scope: KvScope,
         key: &str,
     ) -> Result<Option<Value>, String> {
+        self.kv_get_scoped_boxed(workspace_id, tool_name, scope, key)
+            .await
+    }
+
+    #[inline(never)]
+    fn kv_get_scoped_boxed<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        tool_name: &'a str,
+        scope: KvScope,
+        key: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<Value>, String>> + Send + 'a>,
+    > {
+        Box::pin(self.kv_get_scoped_inner(workspace_id, tool_name, scope, key))
+    }
+
+    async fn kv_get_scoped_inner(
+        &self,
+        workspace_id: &str,
+        tool_name: &str,
+        scope: KvScope,
+        key: &str,
+    ) -> Result<Option<Value>, String> {
         validate_kv_key(key)?;
         let owner = scope.owner_id(tool_name);
         let now_dt = Utc::now();
@@ -286,6 +310,30 @@ impl TursoStore {
 
     /// Stores a `ctx.kv` entry in local L1+L2 (or L1-only), auto-evicting old entries on capacity.
     pub async fn kv_set_scoped(
+        &self,
+        workspace_id: &str,
+        tool_name: &str,
+        key: &str,
+        value: &Value,
+        opts: KvSetOptions,
+    ) -> Result<bool, String> {
+        self.kv_set_scoped_boxed(workspace_id, tool_name, key, value, opts)
+            .await
+    }
+
+    #[inline(never)]
+    fn kv_set_scoped_boxed<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        tool_name: &'a str,
+        key: &'a str,
+        value: &'a Value,
+        opts: KvSetOptions,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>> {
+        Box::pin(self.kv_set_scoped_inner(workspace_id, tool_name, key, value, opts))
+    }
+
+    async fn kv_set_scoped_inner(
         &self,
         workspace_id: &str,
         tool_name: &str,

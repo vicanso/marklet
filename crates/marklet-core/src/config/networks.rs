@@ -186,7 +186,7 @@ pub fn parse_networks_yaml(raw: &str, source_name: &str) -> Result<NetworksYamlF
     if raw.trim().is_empty() {
         return Ok(NetworksYamlFile::default());
     }
-    let parsed: NetworksYamlFile = serde_yaml::from_str(raw)
+    let parsed: NetworksYamlFile = crate::config::yaml_util::from_yaml_str(raw)
         .map_err(|e| format!("invalid YAML in `{source_name}`: {e}"))?;
     validate_networks_file(&parsed)
 }
@@ -212,7 +212,8 @@ pub fn validate_networks_file(file: &NetworksYamlFile) -> Result<NetworksYamlFil
 /// Validates and serializes `NetworksYamlFile` to canonical YAML.
 pub fn serialize_networks_yaml(file: &NetworksYamlFile) -> Result<String, String> {
     let clean = validate_networks_file(file)?;
-    serde_yaml::to_string(&clean).map_err(|e| format!("failed to serialize networks YAML: {e}"))
+    crate::config::yaml_util::to_yaml_string(&clean)
+        .map_err(|e| format!("failed to serialize networks YAML: {e}"))
 }
 
 /// Loads `<marklet_home>/config/networks.yaml`, returning `(default, false)` when missing.

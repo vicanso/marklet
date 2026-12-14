@@ -45,7 +45,7 @@ pub fn discover_workspace_eval_files(ws_dir: &Path) -> Vec<DiscoveredEvalFile> {
             .to_string();
         let stem = eval_file_stem(&file_name).unwrap_or(&file_name).to_string();
         let parsed = match std::fs::read_to_string(&path) {
-            Ok(raw) => serde_yaml::from_str::<EvalSuiteFile>(&raw).map_err(|e| e.to_string()),
+            Ok(raw) => crate::config::yaml_util::from_yaml_str::<EvalSuiteFile>(&raw),
             Err(e) => Err(e.to_string()),
         };
         let target_workflow = match &parsed {

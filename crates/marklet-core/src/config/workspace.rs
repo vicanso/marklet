@@ -242,7 +242,7 @@ pub fn load_workspace_config_file(workspace_dir: &Path) -> Result<WorkspaceConfi
     if raw.trim().is_empty() {
         return Ok(WorkspaceConfigFile::default());
     }
-    serde_yaml::from_str::<WorkspaceConfigFile>(&raw)
+    crate::config::yaml_util::from_yaml_str::<WorkspaceConfigFile>(&raw)
         .map_err(|e| format!("invalid {}: {e}", path.display()))
 }
 
@@ -273,7 +273,7 @@ pub fn save_workspace_config_file(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    let yaml = serde_yaml::to_string(file)
+    let yaml = crate::config::yaml_util::to_yaml_string(file)
         .map_err(|e| format!("failed to serialize workspace config: {e}"))?;
     std::fs::write(&path, yaml).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     Ok(resolved)

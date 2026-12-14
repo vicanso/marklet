@@ -10,7 +10,7 @@ use super::rows::{
     row_to_run, row_to_step, row_to_workspace, summarize_trace_steps, APPROVAL_SELECT_COLS,
     RUN_SELECT_COLS, STEP_SELECT_COLS,
 };
-use turso::{params, Value};
+use crate::store::db::{self as db, params, Value};
 use super::{TursoStore, WorkspaceRecord};
 
 #[derive(Debug, Clone)]
@@ -466,7 +466,7 @@ impl TursoStore {
 
     /// Finds the global latest top-level eligible run in scope (before status/sub-origin/hide_empty/search filters).
     pub(super) async fn find_latest_scoped_trace_id(
-        conn: &turso::Connection,
+        conn: &db::Connection,
         filter: &RunListFilter<'_>,
         origin_kinds: Option<&std::collections::HashSet<String>>,
     ) -> Result<Option<String>, String> {
@@ -542,6 +542,23 @@ impl TursoStore {
     }
 
     pub async fn list_runs_page_with_filter(
+        &self,
+        filter: &RunListFilter<'_>,
+    ) -> Result<(Vec<RunRecord>, bool), String> {
+        self.list_runs_page_with_filter_boxed(filter).await
+    }
+
+    #[inline(never)]
+    fn list_runs_page_with_filter_boxed<'a>(
+        &'a self,
+        filter: &'a RunListFilter<'a>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(Vec<RunRecord>, bool), String>> + Send + 'a>,
+    > {
+        Box::pin(self.list_runs_page_with_filter_inner(filter))
+    }
+
+    async fn list_runs_page_with_filter_inner(
         &self,
         filter: &RunListFilter<'_>,
     ) -> Result<(Vec<RunRecord>, bool), String> {
@@ -1013,7 +1030,7 @@ impl TursoStore {
 
 /// Rolls up child `subworkflow:` token usage onto top-level runs without mutating SQLite rows.
 async fn rollup_descendant_tokens_for_top_level_runs(
-    conn: &turso::Connection,
+    conn: &db::Connection,
     runs: &mut [RunRecord],
 ) -> Result<(), String> {
     if runs.is_empty() {

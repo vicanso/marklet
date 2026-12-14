@@ -51,7 +51,7 @@ pub async fn save_run_as_eval_case(
     let eval_path = wf_dir.join(format!("{stem}.eval.yaml"));
     let mut suite = if eval_path.exists() {
         let raw = std::fs::read_to_string(&eval_path).map_err(|e| e.to_string())?;
-        serde_yaml::from_str::<EvalSuiteFile>(&raw)
+        crate::config::yaml_util::from_yaml_str::<EvalSuiteFile>(&raw)
             .map_err(|e| format!("Failed to parse {}: {e}", eval_path.display()))?
     } else {
         EvalSuiteFile {
@@ -168,7 +168,7 @@ pub async fn save_run_as_eval_case(
     };
     suite.cases.push(case.clone());
 
-    let yaml = serde_yaml::to_string(&suite).map_err(|e| e.to_string())?;
+    let yaml = crate::config::yaml_util::to_yaml_string(&suite)?;
     std::fs::write(&eval_path, yaml).map_err(|e| e.to_string())?;
 
     Ok(SaveEvalCaseResult {

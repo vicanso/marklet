@@ -117,8 +117,8 @@ pub fn parse_models_yaml(raw: &str, source_name: &str) -> Result<ModelsYamlFile,
     if raw.trim().is_empty() {
         return Ok(ModelsYamlFile::default());
     }
-    let mut parsed = serde_yaml::from_str::<ModelsYamlFile>(raw)
-        .map_err(|e| ModelConfigError::Yaml(source_name.to_string(), e.to_string()))?;
+    let mut parsed = crate::config::yaml_util::from_yaml_str::<ModelsYamlFile>(raw)
+        .map_err(|e| ModelConfigError::Yaml(source_name.to_string(), e))?;
     parsed.default = parsed.default.and_then(|s| {
         let trimmed = s.trim().to_string();
         if trimmed.is_empty() {
@@ -133,8 +133,8 @@ pub fn parse_models_yaml(raw: &str, source_name: &str) -> Result<ModelsYamlFile,
 
 pub fn serialize_models_yaml(file: &ModelsYamlFile) -> Result<String, ModelConfigError> {
     validate_models_file(file)?;
-    serde_yaml::to_string(file)
-        .map_err(|e| ModelConfigError::Yaml("config/models.yaml".to_string(), e.to_string()))
+    crate::config::yaml_util::to_yaml_string(file)
+        .map_err(|e| ModelConfigError::Yaml("config/models.yaml".to_string(), e))
 }
 
 pub fn load_workspace_models_file(workspace_dir: &Path) -> Result<ModelsYamlFile, ModelConfigError> {

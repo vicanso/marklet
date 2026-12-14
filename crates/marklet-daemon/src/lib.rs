@@ -4,6 +4,7 @@ pub mod routes;
 pub mod services;
 
 mod file_watch_matcher;
+mod json;
 mod knowledge_ops;
 mod state_connections;
 mod state_evals;
@@ -33,7 +34,8 @@ use tokio::sync::{broadcast, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::services::ServiceManager;
+pub use crate::services::ServiceManager;
+pub use json::Json;
 
 pub use state_panels::{DaemonPanelEntry, PanelSourceResponse};
 pub use triggers_and_scheduler::{evaluate_schedule_rule_due, ScheduleRuleTickDecision};

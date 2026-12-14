@@ -3,14 +3,13 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::Json;
 use marklet_core::config::connections::ConnectionConfig;
 use marklet_core::config::workspace::WorkspaceConfigFile;
 use marklet_core::registry::connections::knowledge::KnowledgeUpsertInput;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::DaemonState;
+use crate::{DaemonState, Json};
 
 use super::api_err;
 

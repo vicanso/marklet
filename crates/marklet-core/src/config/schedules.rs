@@ -151,16 +151,16 @@ pub fn parse_schedules_yaml(
     if raw.trim().is_empty() {
         return Ok(SchedulesYamlFile::default());
     }
-    let parsed: SchedulesYamlFile = serde_yaml::from_str(raw)
-        .map_err(|e| SchedulesConfigError::Yaml(source_name.to_string(), e.to_string()))?;
+    let parsed: SchedulesYamlFile = crate::config::yaml_util::from_yaml_str(raw)
+        .map_err(|e| SchedulesConfigError::Yaml(source_name.to_string(), e))?;
     validate_schedules_file(&parsed)?;
     Ok(parsed)
 }
 
 pub fn serialize_schedules_yaml(file: &SchedulesYamlFile) -> Result<String, SchedulesConfigError> {
     validate_schedules_file(file)?;
-    serde_yaml::to_string(file)
-        .map_err(|e| SchedulesConfigError::Yaml("config/schedules.yaml".to_string(), e.to_string()))
+    crate::config::yaml_util::to_yaml_string(file)
+        .map_err(|e| SchedulesConfigError::Yaml("config/schedules.yaml".to_string(), e))
 }
 
 pub fn load_schedules_file(workspace_dir: &Path) -> Result<SchedulesYamlFile, SchedulesConfigError> {
@@ -394,13 +394,12 @@ fn serialize_migrated_workflow_md(
         steps: Vec<StepItem<'a>>,
     }
 
-    let hdr = serde_yaml::to_string(&Header {
+    let hdr = crate::config::yaml_util::to_yaml_string(&Header {
         name: wf_name,
         description,
-    })
-    .map_err(|e| e.to_string())?;
-    let sched_yaml = serde_yaml::to_string(&SchedBlock { schedule }).map_err(|e| e.to_string())?;
-    let steps_yaml = serde_yaml::to_string(&StepsBlock {
+    })?;
+    let sched_yaml = crate::config::yaml_util::to_yaml_string(&SchedBlock { schedule })?;
+    let steps_yaml = crate::config::yaml_util::to_yaml_string(&StepsBlock {
         steps: vec![StepItem {
             id: "run",
             step_type: "tool",
@@ -408,8 +407,7 @@ fn serialize_migrated_workflow_md(
             args,
             terminal: true,
         }],
-    })
-    .map_err(|e| e.to_string())?;
+    })?;
 
     let mut out = String::from("---\n");
     out.push_str(hdr.trim_start_matches("---\n").trim_end());

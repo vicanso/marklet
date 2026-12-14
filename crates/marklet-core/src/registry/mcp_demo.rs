@@ -9,11 +9,26 @@ pub async fn run_demo_mcp_stdio_server() -> Result<(), String> {
 }
 
 /// Serves the built-in CRM & Ops demo MCP JSON-RPC protocol over arbitrary async streams.
-pub async fn serve_demo_mcp_io<R, W>(reader: R, mut writer: W) -> Result<(), String>
+pub async fn serve_demo_mcp_io<R, W>(reader: R, writer: W) -> Result<(), String>
 where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
 {
+    serve_demo_mcp_io_boxed(Box::new(reader), Box::new(writer)).await
+}
+
+#[inline(never)]
+fn serve_demo_mcp_io_boxed<'a>(
+    reader: Box<dyn AsyncRead + Unpin + Send + 'a>,
+    writer: Box<dyn AsyncWrite + Unpin + Send + 'a>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+    Box::pin(serve_demo_mcp_io_inner(reader, writer))
+}
+
+async fn serve_demo_mcp_io_inner<'a>(
+    reader: Box<dyn AsyncRead + Unpin + Send + 'a>,
+    mut writer: Box<dyn AsyncWrite + Unpin + Send + 'a>,
+) -> Result<(), String> {
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();

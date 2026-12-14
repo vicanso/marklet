@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post, put};
-use axum::{Json, Router};
+use axum::Router;
 use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
 
-use crate::DaemonState;
+use crate::{DaemonState, Json};
 
 use connections::{
     delete_connection_route, delete_knowledge_doc_route, get_actors_route, get_connections_route,

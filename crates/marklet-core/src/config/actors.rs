@@ -139,7 +139,7 @@ pub fn parse_actors_yaml(raw: &str) -> Result<ActorsYamlFile, String> {
     if raw.trim().is_empty() {
         return Ok(ActorsYamlFile::default());
     }
-    serde_yaml::from_str::<ActorsYamlFile>(raw)
+    crate::config::yaml_util::from_yaml_str::<ActorsYamlFile>(raw)
         .map_err(|e| format!("invalid {ACTORS_YAML_REL_PATH}: {e}"))
 }
 
@@ -149,7 +149,7 @@ pub fn save_actors_yaml(workspace_dir: &Path, file: &ActorsYamlFile) -> Result<(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    let yaml = serde_yaml::to_string(file)
+    let yaml = crate::config::yaml_util::to_yaml_string(file)
         .map_err(|e| format!("failed to serialize {ACTORS_YAML_REL_PATH}: {e}"))?;
     std::fs::write(&path, yaml).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }

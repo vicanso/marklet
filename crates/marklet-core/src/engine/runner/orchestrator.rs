@@ -70,6 +70,30 @@ pub async fn execute_workflow_run_with_ticket(
 
 /// Executes a workflow run with optional lease metadata and Run Recovery context.
 pub async fn execute_workflow_run_with_options(
+    params: ExecuteRunParams,
+    origin: Option<RunOrigin>,
+    queued_ticket: Option<QueuedRunTicket>,
+    options: RunExecutionOptions,
+) -> Result<RunRecord, String> {
+    execute_workflow_run_with_options_boxed(params, origin, queued_ticket, options).await
+}
+
+#[inline(never)]
+fn execute_workflow_run_with_options_boxed(
+    params: ExecuteRunParams,
+    origin: Option<RunOrigin>,
+    queued_ticket: Option<QueuedRunTicket>,
+    options: RunExecutionOptions,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RunRecord, String>> + Send>> {
+    Box::pin(execute_workflow_run_with_options_inner(
+        params,
+        origin,
+        queued_ticket,
+        options,
+    ))
+}
+
+async fn execute_workflow_run_with_options_inner(
     mut params: ExecuteRunParams,
     origin: Option<RunOrigin>,
     queued_ticket: Option<QueuedRunTicket>,

@@ -2,12 +2,11 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::Json;
 use marklet_core::config::actors::Actor;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::DaemonState;
+use crate::{DaemonState, Json};
 
 use super::api_err;
 

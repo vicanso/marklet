@@ -15,7 +15,7 @@ use super::rows::{
     row_i64, row_opt_str, row_str, row_to_approval, APPROVAL_SELECT_COLS,
 };
 use super::runs_and_steps::RunListFilter;
-use turso::{params, Connection, Value};
+use crate::store::db::{params, Connection, Value};
 use super::{
     ActiveRunSummary, DailyStatsPoint, RawModelStats, RawStatsAggregate, TursoStore,
     WorkflowUsageStats,
@@ -446,6 +446,25 @@ impl TursoStore {
         workspace_id: Option<&str>,
         since_iso: Option<&str>,
     ) -> Result<RawStatsAggregate, String> {
+        self.aggregate_stats_boxed(workspace_id, since_iso).await
+    }
+
+    #[inline(never)]
+    fn aggregate_stats_boxed<'a>(
+        &'a self,
+        workspace_id: Option<&'a str>,
+        since_iso: Option<&'a str>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<RawStatsAggregate, String>> + Send + 'a>,
+    > {
+        Box::pin(self.aggregate_stats_inner(workspace_id, since_iso))
+    }
+
+    async fn aggregate_stats_inner(
+        &self,
+        workspace_id: Option<&str>,
+        since_iso: Option<&str>,
+    ) -> Result<RawStatsAggregate, String> {
         let since_dt = since_iso
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&Utc));
@@ -819,6 +838,25 @@ impl TursoStore {
     /// Aggregates runs and notable unattended-operation events since `since_iso`
     /// (top-level non-`debug`/non-`eval` runs only).
     pub async fn overview_since(
+        &self,
+        since_iso: &str,
+        workspace_id: Option<&str>,
+    ) -> Result<OverviewSinceResponse, String> {
+        self.overview_since_boxed(since_iso, workspace_id).await
+    }
+
+    #[inline(never)]
+    fn overview_since_boxed<'a>(
+        &'a self,
+        since_iso: &'a str,
+        workspace_id: Option<&'a str>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<OverviewSinceResponse, String>> + Send + 'a>,
+    > {
+        Box::pin(self.overview_since_inner(since_iso, workspace_id))
+    }
+
+    async fn overview_since_inner(
         &self,
         since_iso: &str,
         workspace_id: Option<&str>,

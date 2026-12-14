@@ -1027,7 +1027,8 @@ async fn daemon_managed_services_lifecycle_logs_and_shutdown() {
 async fn daemon_auto_reconnects_mcp_after_managed_service_startup() {
     use axum::http::{header, HeaderValue, StatusCode};
     use axum::response::IntoResponse;
-    use axum::{routing::post, Json, Router};
+    use axum::{routing::post, Router};
+    use marklet_daemon::Json;
 
     // Reserve a free local port, then drop it so the initial MCP discovery fails.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1802,7 +1803,8 @@ Shorthand body untouched.
 async fn daemon_persistent_and_ondemand_mcp_reconnect_clears_workflow_warnings() {
     use axum::http::{header, HeaderValue, StatusCode};
     use axum::response::IntoResponse;
-    use axum::{routing::post, Json, Router};
+    use axum::{routing::post, Router};
+    use marklet_daemon::Json;
 
     fn build_mock_charts_router(server_name: &'static str) -> Router {
         Router::new().route(
@@ -3257,7 +3259,8 @@ async fn daemon_create_workflow_preserves_unicode_filename() {
 #[tokio::test]
 async fn daemon_sandbox_network_allowlist_roundtrip_and_tool_test() {
     use axum::routing::get;
-    use axum::{Json, Router};
+    use axum::Router;
+    use marklet_daemon::Json;
     use std::collections::BTreeMap;
 
     let app = Router::new().route(

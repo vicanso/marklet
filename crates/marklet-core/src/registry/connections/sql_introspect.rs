@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "sql-remote")]
 use sqlx::{AssertSqlSafe, Row};
-use turso::Builder;
+use crate::store::db::Builder;
 
 use crate::config::connections::{
     resolve_sqlite_target, ConnectionConfig, ConnectionKind, ResolvedSqliteTarget, SqlDriver,

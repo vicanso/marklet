@@ -343,6 +343,49 @@ pub async fn reindex_connection(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> Result<IndexStatus, String> {
+    reindex_connection_boxed(
+        marklet_home,
+        workspace_id,
+        workspace_dir,
+        conn,
+        models,
+        resolver,
+        redactor,
+    )
+    .await
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn reindex_connection_boxed<'a>(
+    marklet_home: &'a Path,
+    workspace_id: &'a str,
+    workspace_dir: &'a Path,
+    conn: &'a ConnectionConfig,
+    models: &'a BTreeMap<String, ModelConfig>,
+    resolver: &'a SecretResolver,
+    redactor: &'a SecretRedactor,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<IndexStatus, String>> + Send + 'a>> {
+    Box::pin(reindex_connection_inner(
+        marklet_home,
+        workspace_id,
+        workspace_dir,
+        conn,
+        models,
+        resolver,
+        redactor,
+    ))
+}
+
+async fn reindex_connection_inner(
+    marklet_home: &Path,
+    workspace_id: &str,
+    workspace_dir: &Path,
+    conn: &ConnectionConfig,
+    models: &BTreeMap<String, ModelConfig>,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<IndexStatus, String> {
     let idx_dir = index_dir_for(marklet_home, workspace_id, &conn.name);
     let lock = index_lock_for(&idx_dir);
     let _guard = lock.lock().await;
@@ -358,6 +401,36 @@ pub async fn reindex_connection(
 }
 
 pub async fn reindex_connection_locked(
+    idx_dir: &Path,
+    workspace_dir: &Path,
+    conn: &ConnectionConfig,
+    models: &BTreeMap<String, ModelConfig>,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<IndexStatus, String> {
+    reindex_connection_locked_boxed(idx_dir, workspace_dir, conn, models, resolver, redactor).await
+}
+
+#[inline(never)]
+fn reindex_connection_locked_boxed<'a>(
+    idx_dir: &'a Path,
+    workspace_dir: &'a Path,
+    conn: &'a ConnectionConfig,
+    models: &'a BTreeMap<String, ModelConfig>,
+    resolver: &'a SecretResolver,
+    redactor: &'a SecretRedactor,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<IndexStatus, String>> + Send + 'a>> {
+    Box::pin(reindex_connection_locked_inner(
+        idx_dir,
+        workspace_dir,
+        conn,
+        models,
+        resolver,
+        redactor,
+    ))
+}
+
+async fn reindex_connection_locked_inner(
     idx_dir: &Path,
     workspace_dir: &Path,
     conn: &ConnectionConfig,

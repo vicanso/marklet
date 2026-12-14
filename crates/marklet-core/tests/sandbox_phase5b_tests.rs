@@ -455,7 +455,7 @@ async fn ctx_conn_security_sources_and_kv_persistence_and_test_isolation() {
     // Seed a SQLite file inside workspace
     let db_path = ws.join("app.sqlite");
     {
-        let db = turso::Builder::new_local(db_path.to_str().unwrap())
+        let db = marklet_core::store::db::Builder::new_local(db_path.to_str().unwrap())
             .build()
             .await
             .unwrap();

@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use chrono::Utc;
-use turso::{params, Connection, Value};
+use crate::store::db::{self as db, params, Connection, Value};
 
 use crate::engine::events::{RunRecord, RunRecoveryEvent};
 
@@ -34,7 +34,7 @@ pub struct ExpiredRunRecord {
 
 const JOURNAL_SELECT_COLS: &str = "trace_id, position_key, kind, status, tool_name, side_effect, child_trace_id, payload_json, active_ms, created_at, updated_at";
 
-fn row_to_journal_entry(row: &turso::Row) -> Result<JournalEntryRecord, String> {
+fn row_to_journal_entry(row: &db::Row) -> Result<JournalEntryRecord, String> {
     Ok(JournalEntryRecord {
         trace_id: row_str(row, 0)?,
         position_key: row_str(row, 1)?,

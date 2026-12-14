@@ -186,7 +186,7 @@ async fn bench_sqlite_pool() {
     let ws = dir.path();
     let db_path = ws.join("bench.sqlite");
     {
-        let db = turso::Builder::new_local(db_path.to_str().expect("db path"))
+        let db = marklet_core::store::db::Builder::new_local(db_path.to_str().expect("db path"))
             .build()
             .await
             .expect("seed db");
@@ -200,7 +200,7 @@ async fn bench_sqlite_pool() {
         for i in 1..=100i64 {
             conn.execute(
                 "INSERT INTO orders (id, region, amount) VALUES (?1, ?2, ?3)",
-                turso::params![i, if i % 2 == 0 { "north" } else { "south" }, i * 10],
+                marklet_core::store::db::params![i, if i % 2 == 0 { "north" } else { "south" }, i * 10],
             )
             .await
             .expect("insert seed row");

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
-use turso::{Builder, Connection, Database};
+use crate::store::db::{self, Builder, Connection, Database};
 
 use crate::engine::conversation::ConversationCoordinator;
 use crate::engine::events::RunStatus;
@@ -424,6 +424,17 @@ impl TursoStore {
 
     /// Opens or creates the local Turso database at `db_path`, initializes tables, and applies migrations.
     pub async fn open(db_path: &Path) -> Result<Self, String> {
+        Self::open_boxed(db_path).await
+    }
+
+    #[inline(never)]
+    fn open_boxed(
+        db_path: &Path,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, String>> + Send + '_>> {
+        Box::pin(Self::open_inner(db_path))
+    }
+
+    async fn open_inner(db_path: &Path) -> Result<Self, String> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -525,7 +536,7 @@ impl TursoStore {
                     for id in matching_ids {
                         conn.execute(
                             "UPDATE run_steps SET has_retrieval_empty = 1 WHERE id = ?1",
-                            turso::params![id],
+                            db::params![id],
                         )
                         .await
                         .map_err(|e| e.to_string())?;

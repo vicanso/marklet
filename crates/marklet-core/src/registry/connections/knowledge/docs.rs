@@ -82,7 +82,7 @@ pub async fn upsert_knowledge_document(
 
     let target = ingest_dir.join(format!("{doc_id}.md"));
     let updated_at = Utc::now().to_rfc3339();
-    let fm = serde_yaml::to_string(&json!({
+    let fm = crate::config::yaml_util::to_yaml_string_from_json(&json!({
         "doc_id": doc_id,
         "title": input.title.trim(),
         "source_url": input.source_url.as_deref().map(str::trim).filter(|s| !s.is_empty()),

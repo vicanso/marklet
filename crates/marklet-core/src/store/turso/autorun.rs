@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use turso::{params, Value};
+use crate::store::db::{self as db, params, Value};
 
 use crate::engine::events::{
     AutorunStreakTransition, RunOrigin, RunRecord, RunStatus, WorkflowAutorunState,
@@ -34,7 +34,7 @@ pub struct AutorunTerminalOutcome {
     pub state_changed: Option<WorkflowAutorunState>,
 }
 
-fn decode_autorun_state_row(row: &turso::Row) -> Result<WorkflowAutorunState, String> {
+fn decode_autorun_state_row(row: &db::Row) -> Result<WorkflowAutorunState, String> {
     Ok(WorkflowAutorunState {
         workspace_id: row_str(row, 0)?,
         workflow_name: row_str(row, 1)?,
@@ -48,7 +48,7 @@ fn decode_autorun_state_row(row: &turso::Row) -> Result<WorkflowAutorunState, St
     })
 }
 
-fn decode_trigger_skip_row(row: &turso::Row) -> Result<TriggerSkipEvent, String> {
+fn decode_trigger_skip_row(row: &db::Row) -> Result<TriggerSkipEvent, String> {
     Ok(TriggerSkipEvent {
         id: row_i64(row, 0)?,
         workspace_id: row_str(row, 1)?,

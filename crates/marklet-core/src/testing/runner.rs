@@ -56,7 +56,7 @@ pub fn discover_workspace_test_files(ws_dir: &Path) -> Vec<DiscoveredTestFile> {
             .unwrap_or(&file_name)
             .to_string();
         let parsed = match std::fs::read_to_string(&path) {
-            Ok(raw) => serde_yaml::from_str::<WorkflowTestFile>(&raw).map_err(|e| e.to_string()),
+            Ok(raw) => crate::config::yaml_util::from_yaml_str::<WorkflowTestFile>(&raw),
             Err(e) => Err(e.to_string()),
         };
         let target_workflow = match &parsed {
@@ -321,6 +321,19 @@ async fn evaluate_and_run_case(
 }
 
 pub async fn run_workspace_tests(opts: RunWorkspaceTestsOptions) -> Result<RunTestsSummary, String> {
+    run_workspace_tests_boxed(opts).await
+}
+
+#[inline(never)]
+fn run_workspace_tests_boxed(
+    opts: RunWorkspaceTestsOptions,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RunTestsSummary, String>> + Send>> {
+    Box::pin(run_workspace_tests_inner(opts))
+}
+
+async fn run_workspace_tests_inner(
+    opts: RunWorkspaceTestsOptions,
+) -> Result<RunTestsSummary, String> {
     let ws_dir = Path::new(&opts.workspace.path);
     let wf_dir = ws_dir.join("workflows");
     let entries = load_unique_workspace_workflows(&wf_dir);
@@ -574,7 +587,7 @@ pub async fn save_run_as_test_case(
 
     let mut test_file = if test_file_path.exists() {
         let raw = std::fs::read_to_string(&test_file_path).map_err(|e| e.to_string())?;
-        serde_yaml::from_str::<WorkflowTestFile>(&raw)
+        crate::config::yaml_util::from_yaml_str::<WorkflowTestFile>(&raw)
             .map_err(|e| format!("Failed to parse {}: {e}", test_file_path.display()))?
     } else {
         WorkflowTestFile {
@@ -780,7 +793,7 @@ pub async fn save_run_as_test_case(
     };
     test_file.cases.push(case);
 
-    let serialized = serde_yaml::to_string(&test_file).map_err(|e| e.to_string())?;
+    let serialized = crate::config::yaml_util::to_yaml_string(&test_file)?;
     std::fs::write(&test_file_path, serialized).map_err(|e| e.to_string())?;
 
     Ok(SaveTestCaseResult {

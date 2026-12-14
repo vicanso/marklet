@@ -2,12 +2,11 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::Json;
 use marklet_core::config::networks::{NetworkProfileEntry, NetworkProfileTestResult};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{DaemonState, NetworksOverview};
+use crate::{DaemonState, Json, NetworksOverview};
 
 use super::api_err;
 

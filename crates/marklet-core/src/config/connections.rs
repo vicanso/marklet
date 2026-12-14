@@ -405,7 +405,8 @@ fn read_yaml_or_default<T: Default + DeserializeOwned>(path: &Path) -> Result<T,
     if raw.trim().is_empty() {
         return Ok(T::default());
     }
-    serde_yaml::from_str::<T>(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))
+    crate::config::yaml_util::from_yaml_str::<T>(&raw)
+        .map_err(|e| format!("invalid {}: {e}", path.display()))
 }
 
 fn write_yaml<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -413,7 +414,7 @@ fn write_yaml<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    let yaml = serde_yaml::to_string(value)
+    let yaml = crate::config::yaml_util::to_yaml_string(value)
         .map_err(|e| format!("failed to serialize {}: {e}", path.display()))?;
     std::fs::write(path, yaml).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
@@ -424,29 +425,26 @@ fn load_single_connection_file(path: &Path, rel: &str) -> Result<Vec<ConnectionC
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let val: serde_yaml::Value =
-        serde_yaml::from_str(&raw).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+    let mut val = crate::config::yaml_util::parse_yaml_to_json(&raw)
+        .map_err(|e| format!("invalid {}: {e}", path.display()))?;
     let map = val
-        .as_mapping()
+        .as_object_mut()
         .ok_or_else(|| format!("invalid {}: expected YAML mapping", path.display()))?;
-    if map.contains_key(serde_yaml::Value::String("connections".to_string())) {
-        let mut file: ConnectionsYamlFile = serde_yaml::from_value(val)
+    if map.contains_key("connections") {
+        let mut file: ConnectionsYamlFile = serde_json::from_value(val)
             .map_err(|e| format!("invalid {}: {e}", path.display()))?;
         file.connections
             .iter_mut()
             .for_each(|c| c.source_file = Some(rel.to_string()));
         return Ok(file.connections);
     }
-    let mut map_owned = map.clone();
-    let name_key = serde_yaml::Value::String("name".to_string());
-    if !map_owned.contains_key(&name_key)
+    if !map.contains_key("name")
         && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
     {
-        map_owned.insert(name_key, serde_yaml::Value::String(stem.to_string()));
+        map.insert("name".to_string(), serde_json::Value::String(stem.to_string()));
     }
     let mut single: ConnectionConfig =
-        serde_yaml::from_value(serde_yaml::Value::Mapping(map_owned))
-            .map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        serde_json::from_value(val).map_err(|e| format!("invalid {}: {e}", path.display()))?;
     single.source_file = Some(rel.to_string());
     Ok(vec![single])
 }
@@ -475,7 +473,7 @@ pub fn parse_connections_yaml(raw_yaml: &str) -> Result<ConnectionsYamlFile, Str
     if raw_yaml.trim().is_empty() {
         return Ok(ConnectionsYamlFile::default());
     }
-    serde_yaml::from_str::<ConnectionsYamlFile>(raw_yaml)
+    crate::config::yaml_util::from_yaml_str::<ConnectionsYamlFile>(raw_yaml)
         .map_err(|e| format!("INVALID_CONNECTION_YAML: {e}"))
 }
 

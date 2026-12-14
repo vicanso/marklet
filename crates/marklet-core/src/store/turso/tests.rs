@@ -1,4 +1,4 @@
-use turso::Builder;
+use crate::store::db::{self, Builder};
 
 use crate::engine::events::{RunOrigin, RunRecord, RunStatus, StepExecutionRecord};
 use crate::llm::TokenUsage;
@@ -850,7 +850,7 @@ async fn migrates_origin_kind_and_retrieval_empty_backfill_and_wal_reader_pool()
                ('trc_dbg', 'sess_d', 'ws1', 'WS 1', 'wf', 'studio', 'completed', '{\"question\":\"dbg q\"}', ?1, '{\"kind\":\"debug\"}'),
                ('trc_eval', 'sess_e', 'ws1', 'WS 1', 'wf', 'eval', 'completed', '{\"question\":\"eval q\"}', ?1, NULL),
                ('trc_manual', 'sess_m', 'ws1', 'WS 1', 'wf', 'studio', 'completed', '{\"question\":\"real gap q\"}', ?1, NULL)",
-            turso::params![now.as_str()],
+            db::params![now.as_str()],
         )
         .await
         .unwrap();
@@ -892,7 +892,7 @@ async fn migrates_origin_kind_and_retrieval_empty_backfill_and_wal_reader_pool()
                ('trc_manual', 0, 's_empty', 'tool', 'completed', 'q', '[]', ?1, ?3),
                ('trc_dbg', 0, 's_dbg_empty', 'tool', 'completed', 'q', '[]', ?1, ?3),
                ('trc_sched', 0, 's_mixed', 'llm', 'completed', 'q', 'ok', ?2, ?3)",
-            turso::params![empty_tc, mixed_tc, now.as_str()],
+            db::params![empty_tc, mixed_tc, now.as_str()],
         )
         .await
         .unwrap();
@@ -1353,7 +1353,7 @@ async fn bench_real_state_db_copy() {
             ),
         ] {
             let mut rows = if need_ws {
-                conn.query(sql, turso::params![ws.id.clone()]).await
+                conn.query(sql, db::params![ws.id.clone()]).await
             } else {
                 conn.query(sql, ()).await
             }
@@ -1790,7 +1790,7 @@ async fn workflow_autorun_state_transitions_and_trigger_skips_crud() {
         conn.execute(
             "INSERT INTO trigger_skip_events (workspace_id, workflow_name, origin_kind, trigger_id, reason, detail, created_at)
              VALUES ('ws1', 'wf_auto', 'webhook', 'hook1', 'autorun_suspended', 'old skip', ?1)",
-            turso::params![old_ts.as_str()],
+            db::params![old_ts.as_str()],
         )
         .await
         .unwrap();

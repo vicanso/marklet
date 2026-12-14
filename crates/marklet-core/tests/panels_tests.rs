@@ -255,7 +255,7 @@ async fn panel_session_reactivity_each_kv_sharing_and_read_only_guards() {
     fs::write(ws.join("files/note.txt"), "hello-file").unwrap();
 
     let db_path = ws.join("orders.sqlite");
-    let db = turso::Builder::new_local(db_path.to_str().unwrap())
+    let db = marklet_core::store::db::Builder::new_local(db_path.to_str().unwrap())
         .build()
         .await
         .unwrap();

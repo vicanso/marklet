@@ -585,7 +585,7 @@ async fn sql_sqlite_execution_truncation_readonly_and_timeout() {
     let ws = dir.path();
     std::fs::create_dir_all(ws.join("config")).unwrap();
     let db_path = ws.join("app.sqlite");
-    let db = turso::Builder::new_local(db_path.to_str().unwrap())
+    let db = marklet_core::store::db::Builder::new_local(db_path.to_str().unwrap())
         .build()
         .await
         .unwrap();
@@ -596,7 +596,7 @@ async fn sql_sqlite_execution_truncation_readonly_and_timeout() {
     for i in 1..=5i64 {
         conn.execute(
             "INSERT INTO orders (id, region, amount) VALUES (?, ?, ?)",
-            turso::params![i, "us", i * 10],
+            marklet_core::store::db::params![i, "us", i * 10],
         )
         .await
         .unwrap();

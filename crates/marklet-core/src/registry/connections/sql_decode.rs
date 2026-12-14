@@ -6,28 +6,28 @@ use sqlx::postgres::PgRow;
 #[cfg(feature = "sql-remote")]
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
-pub(super) fn json_to_turso_value(v: &Value) -> turso::Value {
+pub(super) fn json_to_turso_value(v: &Value) -> crate::store::db::Value {
     match v {
-        Value::Null => turso::Value::Null,
-        Value::Bool(b) => turso::Value::Integer(i64::from(*b)),
+        Value::Null => crate::store::db::Value::Null,
+        Value::Bool(b) => crate::store::db::Value::Integer(i64::from(*b)),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                turso::Value::Integer(i)
+                crate::store::db::Value::Integer(i)
             } else if let Some(f) = n.as_f64() {
-                turso::Value::Real(f)
+                crate::store::db::Value::Real(f)
             } else {
-                turso::Value::Text(n.to_string())
+                crate::store::db::Value::Text(n.to_string())
             }
         }
-        Value::String(s) => turso::Value::Text(s.clone()),
-        Value::Array(_) | Value::Object(_) => turso::Value::Text(v.to_string()),
+        Value::String(s) => crate::store::db::Value::Text(s.clone()),
+        Value::Array(_) | Value::Object(_) => crate::store::db::Value::Text(v.to_string()),
     }
 }
 
-pub(super) fn decode_turso_value(val: turso::Value, decl_type: Option<&str>) -> Value {
+pub(super) fn decode_turso_value(val: crate::store::db::Value, decl_type: Option<&str>) -> Value {
     match val {
-        turso::Value::Null => Value::Null,
-        turso::Value::Integer(n) => {
+        crate::store::db::Value::Null => Value::Null,
+        crate::store::db::Value::Integer(n) => {
             if decl_type.is_some_and(|t| {
                 t.eq_ignore_ascii_case("BOOLEAN") || t.eq_ignore_ascii_case("BOOL")
             }) {
@@ -36,9 +36,9 @@ pub(super) fn decode_turso_value(val: turso::Value, decl_type: Option<&str>) -> 
                 json!(n)
             }
         }
-        turso::Value::Real(f) => json_float(f),
-        turso::Value::Text(s) => Value::String(s),
-        turso::Value::Blob(b) => Value::String(hex_bytes(&b)),
+        crate::store::db::Value::Real(f) => json_float(f),
+        crate::store::db::Value::Text(s) => Value::String(s),
+        crate::store::db::Value::Blob(b) => Value::String(hex_bytes(&b)),
     }
 }
 

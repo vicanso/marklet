@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::Json;
 use marklet_core::config::kv_cache::{EffectiveKvBackend, DEFAULT_KV_TIMEOUT_MS};
 use marklet_core::config::models::ModelConfig;
 use marklet_core::config::preferences::{
@@ -17,7 +16,7 @@ use marklet_core::store::kv_engine::{test_kv_redis_connection, KvConnectionTestR
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{DaemonState, ModelsOverview, ToolsOverview};
+use crate::{DaemonState, Json, ModelsOverview, ToolsOverview};
 
 use super::api_err;
 

@@ -13,7 +13,7 @@ use super::rows::{
     collect_descendant_trace_ids_with, parse_run_actor, parse_run_origin, preview_input, query_all,
     row_i64, row_opt_str, row_str,
 };
-use turso::{params, Value};
+use crate::store::db::{params, Value};
 use super::TursoStore;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +161,29 @@ impl TursoStore {
     /// Aggregates non-eval Knowledge Gaps over the trailing `days` (default 30) in `workspace_id`,
     /// returning `(grouped_gaps, total_unresolved_down_feedback_count)`.
     pub async fn aggregate_knowledge_gaps(
+        &self,
+        workspace_id: &str,
+        days: i64,
+    ) -> Result<(Vec<KnowledgeGapGroup>, usize), String> {
+        self.aggregate_knowledge_gaps_boxed(workspace_id, days).await
+    }
+
+    #[inline(never)]
+    fn aggregate_knowledge_gaps_boxed<'a>(
+        &'a self,
+        workspace_id: &'a str,
+        days: i64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(Vec<KnowledgeGapGroup>, usize), String>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(self.aggregate_knowledge_gaps_inner(workspace_id, days))
+    }
+
+    async fn aggregate_knowledge_gaps_inner(
         &self,
         workspace_id: &str,
         days: i64,

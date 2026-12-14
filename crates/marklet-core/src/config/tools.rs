@@ -868,8 +868,8 @@ pub fn parse_tools_yaml(raw: &str, source_name: &str) -> Result<ToolsYamlFile, T
     if raw.trim().is_empty() {
         return Ok(ToolsYamlFile::default());
     }
-    let parsed: ToolsYamlFile = serde_yaml::from_str(raw)
-        .map_err(|e| ToolsConfigError::Yaml(source_name.to_string(), e.to_string()))?;
+    let parsed: ToolsYamlFile = crate::config::yaml_util::from_yaml_str(raw)
+        .map_err(|e| ToolsConfigError::Yaml(source_name.to_string(), e))?;
     validate_tools_file(&parsed)?;
     Ok(parsed)
 }
@@ -883,8 +883,8 @@ pub fn serialize_tools_yaml(file: &ToolsYamlFile) -> Result<String, ToolsConfigE
         s.source_file = None;
     }
     validate_tools_file(&clean)?;
-    serde_yaml::to_string(&clean)
-        .map_err(|e| ToolsConfigError::Yaml("config/tools.yaml".to_string(), e.to_string()))
+    crate::config::yaml_util::to_yaml_string(&clean)
+        .map_err(|e| ToolsConfigError::Yaml("config/tools.yaml".to_string(), e))
 }
 
 pub fn validate_rel_tool_config_path(rel_path: &str) -> Result<String, ToolsConfigError> {

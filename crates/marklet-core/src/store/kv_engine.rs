@@ -206,21 +206,21 @@ fn is_retryable_redis_disconnect(err: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
-async fn exec_redis_cmd<T: redis::FromRedisValue>(
+async fn exec_redis_cmd(
     conn: &mut PooledRedisConn,
     cmd: &redis::Cmd,
     timeout_ms: u64,
-) -> Result<T, String> {
+) -> Result<redis::Value, String> {
     let timeout = Duration::from_millis(timeout_ms.clamp(100, 30_000));
     match conn {
         PooledRedisConn::Standalone(mgr) => {
-            tokio::time::timeout(timeout, cmd.query_async::<T>(mgr))
+            tokio::time::timeout(timeout, cmd.query_async::<redis::Value>(mgr))
                 .await
                 .map_err(|_| format!("kv_redis_timeout: command timed out after {timeout_ms}ms"))?
                 .map_err(|e| format!("kv_redis_error: {e}"))
         }
         PooledRedisConn::Cluster(cluster) => {
-            tokio::time::timeout(timeout, cmd.query_async::<T>(cluster))
+            tokio::time::timeout(timeout, cmd.query_async::<redis::Value>(cluster))
                 .await
                 .map_err(|_| format!("kv_redis_timeout: cluster command timed out after {timeout_ms}ms"))?
                 .map_err(|e| format!("kv_redis_error: {e}"))
@@ -230,6 +230,35 @@ async fn exec_redis_cmd<T: redis::FromRedisValue>(
 
 /// Tests connectivity to a configured Redis or Redis Cluster endpoint with `PING`.
 pub async fn test_kv_redis_connection(
+    backend: EffectiveKvBackend,
+    raw_url: &str,
+    timeout_ms: u64,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<KvConnectionTestResult, String> {
+    test_kv_redis_connection_boxed(backend, raw_url, timeout_ms, resolver, redactor).await
+}
+
+#[inline(never)]
+fn test_kv_redis_connection_boxed<'a>(
+    backend: EffectiveKvBackend,
+    raw_url: &'a str,
+    timeout_ms: u64,
+    resolver: &'a SecretResolver,
+    redactor: &'a SecretRedactor,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<KvConnectionTestResult, String>> + Send + 'a>,
+> {
+    Box::pin(test_kv_redis_connection_inner(
+        backend,
+        raw_url,
+        timeout_ms,
+        resolver,
+        redactor,
+    ))
+}
+
+async fn test_kv_redis_connection_inner(
     backend: EffectiveKvBackend,
     raw_url: &str,
     timeout_ms: u64,
@@ -251,9 +280,13 @@ pub async fn test_kv_redis_connection(
         Ok(c) => c,
         Err(e) => return Err(redactor.redact_str(&e)),
     };
-    let pong: String = match exec_redis_cmd(&mut conn, &redis::cmd("PING"), timeout_ms).await {
+    let pong_val = match exec_redis_cmd(&mut conn, &redis::cmd("PING"), timeout_ms).await {
         Ok(p) => p,
         Err(e) => return Err(redactor.redact_str(&e)),
+    };
+    let pong: String = match redis::from_redis_value(pong_val) {
+        Ok(p) => p,
+        Err(e) => return Err(redactor.redact_str(&format!("kv_redis_error: {e}"))),
     };
     let latency_ms = t0.elapsed().as_millis() as u64;
     Ok(KvConnectionTestResult {
@@ -264,12 +297,12 @@ pub async fn test_kv_redis_connection(
     })
 }
 
-async fn run_redis_cmd_with_policy<T: redis::FromRedisValue>(
+async fn run_redis_cmd_with_policy(
     cfg: &EffectiveKvCacheConfig,
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
     cmd: redis::Cmd,
-) -> Result<T, String> {
+) -> Result<redis::Value, String> {
     let (is_cluster, urls) =
         resolve_redis_targets(cfg.backend, &cfg.redis_url, resolver, redactor)?;
     let (pool_key, mut conn, from_pool) =
@@ -313,6 +346,56 @@ pub async fn kv_engine_get(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> Result<Option<Value>, String> {
+    kv_engine_get_boxed(
+        cfg,
+        store,
+        workspace_id,
+        tool_name,
+        scope,
+        key,
+        resolver,
+        redactor,
+    )
+    .await
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn kv_engine_get_boxed<'a>(
+    cfg: &'a EffectiveKvCacheConfig,
+    store: Option<&'a Arc<TursoStore>>,
+    workspace_id: &'a str,
+    tool_name: &'a str,
+    scope: KvScope,
+    key: &'a str,
+    resolver: &'a SecretResolver,
+    redactor: &'a SecretRedactor,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<Value>, String>> + Send + 'a>,
+> {
+    Box::pin(kv_engine_get_inner(
+        cfg,
+        store,
+        workspace_id,
+        tool_name,
+        scope,
+        key,
+        resolver,
+        redactor,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn kv_engine_get_inner(
+    cfg: &EffectiveKvCacheConfig,
+    store: Option<&Arc<TursoStore>>,
+    workspace_id: &str,
+    tool_name: &str,
+    scope: KvScope,
+    key: &str,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<Option<Value>, String> {
     validate_kv_key(key)?;
     if cfg.backend == EffectiveKvBackend::Local {
         return require_local_store(store)?
@@ -323,7 +406,12 @@ pub async fn kv_engine_get(
     let full_key = build_redis_kv_key(&cfg.key_prefix, workspace_id, tool_name, scope, key);
     let mut cmd = redis::cmd("GET");
     cmd.arg(&full_key);
-    match run_redis_cmd_with_policy::<Option<String>>(cfg, resolver, redactor, cmd).await {
+    let decoded = match run_redis_cmd_with_policy(cfg, resolver, redactor, cmd).await {
+        Ok(val) => redis::from_redis_value::<Option<String>>(val)
+            .map_err(|e| format!("kv_redis_error: {e}")),
+        Err(err) => Err(err),
+    };
+    match decoded {
         Ok(Some(raw)) => serde_json::from_str(&raw)
             .map(Some)
             .map_err(|e| format!("kv_decode_error: failed to parse cached JSON: {e}")),
@@ -354,6 +442,58 @@ pub async fn kv_engine_set(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> Result<bool, String> {
+    kv_engine_set_boxed(
+        cfg,
+        store,
+        workspace_id,
+        tool_name,
+        key,
+        value,
+        opts,
+        resolver,
+        redactor,
+    )
+    .await
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn kv_engine_set_boxed<'a>(
+    cfg: &'a EffectiveKvCacheConfig,
+    store: Option<&'a Arc<TursoStore>>,
+    workspace_id: &'a str,
+    tool_name: &'a str,
+    key: &'a str,
+    value: &'a Value,
+    opts: KvSetOptions,
+    resolver: &'a SecretResolver,
+    redactor: &'a SecretRedactor,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>> {
+    Box::pin(kv_engine_set_inner(
+        cfg,
+        store,
+        workspace_id,
+        tool_name,
+        key,
+        value,
+        opts,
+        resolver,
+        redactor,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn kv_engine_set_inner(
+    cfg: &EffectiveKvCacheConfig,
+    store: Option<&Arc<TursoStore>>,
+    workspace_id: &str,
+    tool_name: &str,
+    key: &str,
+    value: &Value,
+    opts: KvSetOptions,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<bool, String> {
     validate_kv_key(key)?;
     let encoded = serialize_kv_value(value)?;
     if opts.ttl_ms < 1_000 {
@@ -371,7 +511,7 @@ pub async fn kv_engine_set(
     if opts.nx {
         cmd.arg("NX");
     }
-    match run_redis_cmd_with_policy::<redis::Value>(cfg, resolver, redactor, cmd).await {
+    match run_redis_cmd_with_policy(cfg, resolver, redactor, cmd).await {
         Ok(redis::Value::Okay) => Ok(true),
         Ok(redis::Value::SimpleString(s)) if s.eq_ignore_ascii_case("OK") => Ok(true),
         Ok(redis::Value::Nil) => Ok(false),
@@ -402,6 +542,54 @@ pub async fn kv_engine_delete(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
 ) -> Result<(), String> {
+    kv_engine_delete_boxed(
+        cfg,
+        store,
+        workspace_id,
+        tool_name,
+        scope,
+        key,
+        resolver,
+        redactor,
+    )
+    .await
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn kv_engine_delete_boxed<'a>(
+    cfg: &'a EffectiveKvCacheConfig,
+    store: Option<&'a Arc<TursoStore>>,
+    workspace_id: &'a str,
+    tool_name: &'a str,
+    scope: KvScope,
+    key: &'a str,
+    resolver: &'a SecretResolver,
+    redactor: &'a SecretRedactor,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+    Box::pin(kv_engine_delete_inner(
+        cfg,
+        store,
+        workspace_id,
+        tool_name,
+        scope,
+        key,
+        resolver,
+        redactor,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn kv_engine_delete_inner(
+    cfg: &EffectiveKvCacheConfig,
+    store: Option<&Arc<TursoStore>>,
+    workspace_id: &str,
+    tool_name: &str,
+    scope: KvScope,
+    key: &str,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Result<(), String> {
     validate_kv_key(key)?;
     if cfg.backend == EffectiveKvBackend::Local {
         return require_local_store(store)?
@@ -412,7 +600,7 @@ pub async fn kv_engine_delete(
     let full_key = build_redis_kv_key(&cfg.key_prefix, workspace_id, tool_name, scope, key);
     let mut cmd = redis::cmd("DEL");
     cmd.arg(&full_key);
-    match run_redis_cmd_with_policy::<i64>(cfg, resolver, redactor, cmd).await {
+    match run_redis_cmd_with_policy(cfg, resolver, redactor, cmd).await {
         Ok(_) => Ok(()),
         Err(err) => {
             let redacted = redactor.redact_str(&err);

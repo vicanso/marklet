@@ -9450,7 +9450,7 @@ export default async function (input: Record<string, unknown>, ctx: any) {
 }
 
 async fn seed_phase6a_orders_db(db_path: &std::path::Path, extra_rows: usize) {
-    let db = turso::Builder::new_local(db_path.to_str().unwrap())
+    let db = marklet_core::store::db::Builder::new_local(db_path.to_str().unwrap())
         .build()
         .await
         .unwrap();
@@ -9476,7 +9476,7 @@ async fn seed_phase6a_orders_db(db_path: &std::path::Path, extra_rows: usize) {
     for idx in 3..=(2 + extra_rows as i64) {
         conn.execute(
             "INSERT INTO orders (id, customer_email, total_cents, status) VALUES (?, ?, ?, ?);",
-            turso::params![idx, format!("u{idx}@acme.com"), idx * 100, "paid"],
+            marklet_core::store::db::params![idx, format!("u{idx}@acme.com"), idx * 100, "paid"],
         )
         .await
         .unwrap();
@@ -9636,7 +9636,7 @@ async fn phase6a_adhoc_sql_describe_and_all_9_rejection_rules() {
     }
 
     // Verify `DELETE FROM orders` never touched the DB rows
-    let db = turso::Builder::new_local(db_path.to_str().unwrap())
+    let db = marklet_core::store::db::Builder::new_local(db_path.to_str().unwrap())
         .read_only(true)
         .build()
         .await

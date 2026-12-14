@@ -445,7 +445,7 @@ pub fn load_preferences_with_status(marklet_home: &Path) -> (UserPreferencesFile
         if raw.trim().is_empty() {
             (UserPreferencesFile::default(), false)
         } else {
-            match serde_yaml::from_str::<UserPreferencesFile>(&raw) {
+            match crate::config::yaml_util::from_yaml_str::<UserPreferencesFile>(&raw) {
                 Ok(mut parsed) => {
                     parsed.sanitize();
                     (parsed, true)
@@ -490,7 +490,7 @@ pub fn save_preferences(
     fs::create_dir_all(config_dir)
         .map_err(|e| format!("failed to create config dir {}: {e}", config_dir.display()))?;
 
-    let yaml = serde_yaml::to_string(&clean)
+    let yaml = crate::config::yaml_util::to_yaml_string(&clean)
         .map_err(|e| format!("failed to serialize preferences YAML: {e}"))?;
 
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);

@@ -25,7 +25,7 @@ SIGN ?=
 ARCH ?=
 OFFLINE ?=
 CLI_FEATURES ?= --features sql-remote
-RUNNER_OPT_LEVEL ?= z
+RUNNER_OPT_LEVEL ?= s
 
 ifeq ($(OFFLINE),1)
   CARGO_OFFLINE_FLAG := --offline

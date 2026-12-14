@@ -136,7 +136,9 @@ fn parse_markdown_frontmatter(raw: &str) -> (MarkdownFrontmatter, &str) {
     if let Some(end_pos) = find_frontmatter_close(after_open) {
         let yaml_block = &after_open[..end_pos.0];
         let body = &after_open[end_pos.1..];
-        if let Ok(parsed) = serde_yaml::from_str::<MarkdownFrontmatter>(yaml_block) {
+        if let Ok(parsed) =
+            crate::config::yaml_util::from_yaml_str::<MarkdownFrontmatter>(yaml_block)
+        {
             return (parsed, body);
         }
     }

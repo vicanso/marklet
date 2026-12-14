@@ -1,3 +1,4 @@
+pub mod db;
 pub mod kv_engine;
 pub mod pack;
 pub mod turso;

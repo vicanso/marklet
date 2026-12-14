@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "sql-remote")]
 use std::str::FromStr;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(feature = "sql-remote")]
@@ -16,8 +16,9 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 #[cfg(feature = "sql-remote")]
 use sqlx::{AssertSqlSafe, Column, Executor, SqlSafeStr, Statement, TypeInfo};
-use turso_sdk_kit::rsapi::{
-    TursoConnection, TursoDatabase, TursoDatabaseConfig, TursoError, TursoStatusCode,
+use crate::store::db::{
+    Connection as TursoConnection, Database as TursoDatabase, DatabaseOpts, Error as TursoError,
+    OpenFlags,
 };
 
 use crate::config::connections::{
@@ -92,8 +93,8 @@ struct SqlitePoolEntry {
     read_only: bool,
     stamp: SqliteFileStamp,
     last_used: Instant,
-    db: Arc<TursoDatabase>,
-    conn: Arc<TursoConnection>,
+    db: TursoDatabase,
+    conn: TursoConnection,
 }
 
 fn sqlite_pool() -> &'static StdMutex<HashMap<PathBuf, SqlitePoolEntry>> {
@@ -124,6 +125,19 @@ fn pool_cache_key(prefix: &[u8], resolved_url: &str) -> [u8; 32] {
 
 #[cfg(feature = "sql-remote")]
 pub(super) async fn pg_pool_for(resolved_url: &str) -> Result<PgPool, String> {
+    pg_pool_for_boxed(resolved_url).await
+}
+
+#[cfg(feature = "sql-remote")]
+#[inline(never)]
+fn pg_pool_for_boxed(
+    resolved_url: &str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PgPool, String>> + Send + '_>> {
+    Box::pin(pg_pool_for_inner(resolved_url))
+}
+
+#[cfg(feature = "sql-remote")]
+async fn pg_pool_for_inner(resolved_url: &str) -> Result<PgPool, String> {
     static PG_POOLS: OnceLock<StdMutex<HashMap<[u8; 32], RemotePoolEntry<PgPool>>>> =
         OnceLock::new();
     let key = pool_cache_key(b"pg\0", resolved_url);
@@ -179,6 +193,19 @@ pub(super) async fn pg_pool_for(resolved_url: &str) -> Result<PgPool, String> {
 
 #[cfg(feature = "sql-remote")]
 pub(super) async fn mysql_pool_for(resolved_url: &str) -> Result<MySqlPool, String> {
+    mysql_pool_for_boxed(resolved_url).await
+}
+
+#[cfg(feature = "sql-remote")]
+#[inline(never)]
+fn mysql_pool_for_boxed(
+    resolved_url: &str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<MySqlPool, String>> + Send + '_>> {
+    Box::pin(mysql_pool_for_inner(resolved_url))
+}
+
+#[cfg(feature = "sql-remote")]
+async fn mysql_pool_for_inner(resolved_url: &str) -> Result<MySqlPool, String> {
     static MYSQL_POOLS: OnceLock<StdMutex<HashMap<[u8; 32], RemotePoolEntry<MySqlPool>>>> =
         OnceLock::new();
     let key = pool_cache_key(b"mysql\0", resolved_url);
@@ -240,6 +267,54 @@ pub(super) struct SqlQueryOutput {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_driver_query(
+    driver: SqlDriver,
+    workspace_dir: &Path,
+    resolved_url: &str,
+    sql: &str,
+    bind_values: &[Value],
+    max_rows: usize,
+    stmt_timeout_ms: u64,
+    access: ConnectionAccess,
+) -> Result<SqlQueryOutput, String> {
+    run_driver_query_boxed(
+        driver,
+        workspace_dir,
+        resolved_url,
+        sql,
+        bind_values,
+        max_rows,
+        stmt_timeout_ms,
+        access,
+    )
+    .await
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_driver_query_boxed<'a>(
+    driver: SqlDriver,
+    workspace_dir: &'a Path,
+    resolved_url: &'a str,
+    sql: &'a str,
+    bind_values: &'a [Value],
+    max_rows: usize,
+    stmt_timeout_ms: u64,
+    access: ConnectionAccess,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SqlQueryOutput, String>> + Send + 'a>> {
+    Box::pin(run_driver_query_inner(
+        driver,
+        workspace_dir,
+        resolved_url,
+        sql,
+        bind_values,
+        max_rows,
+        stmt_timeout_ms,
+        access,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_driver_query_inner(
     driver: SqlDriver,
     workspace_dir: &Path,
     resolved_url: &str,
@@ -312,10 +387,7 @@ pub(super) async fn run_driver_query(
 }
 
 fn exec_turso_sync(conn: &TursoConnection, sql: &str, err_prefix: &str) -> Result<(), String> {
-    let mut stmt = conn
-        .prepare_single(sql)
-        .map_err(|e| format!("{err_prefix}: {e}"))?;
-    stmt.execute(None)
+    conn.execute_sync(sql)
         .map_err(|e| format!("{err_prefix}: {e}"))?;
     Ok(())
 }
@@ -341,20 +413,8 @@ fn open_sqlite_conn(
     path_str: &str,
     read_only: bool,
     is_file: bool,
-) -> Result<(Arc<TursoDatabase>, Arc<TursoConnection>, bool), String> {
-    let make_db = |flags: turso::core::OpenFlags| {
-        TursoDatabase::new(TursoDatabaseConfig {
-            path: path_str.to_string(),
-            experimental_features: None,
-            async_io: false,
-            encryption: None,
-            vfs: turso::IoBackend::Default,
-            io: None,
-            db_file: None,
-            page_codec: None,
-            open_flags: flags,
-        })
-    };
+) -> Result<(TursoDatabase, TursoConnection, bool), String> {
+    let make_db = |flags: OpenFlags| TursoDatabase::open_local(path_str, flags, DatabaseOpts::new());
 
     // Never keep an `OpenFlags::ReadOnly` `Database` alive in the pool because Turso's
     // process-wide `DATABASE_MANAGER` keys by inode alone and would hand back the read-only
@@ -362,21 +422,15 @@ fn open_sqlite_conn(
     // `ConnectionAccess::Read` via `PRAGMA query_only = 1` + `BEGIN ... ROLLBACK`; only fall
     // back to unpooled `OpenFlags::ReadOnly` when the file/dir itself rejects writable open.
     let (db, poolable) = if !is_file {
-        let d = make_db(turso::core::OpenFlags::default());
-        let _ = d
-            .open()
+        let d = make_db(OpenFlags::default())
             .map_err(|e| format!("sqlite_connect_error: {e}"))?;
         (d, false)
     } else {
-        let d = make_db(turso::core::OpenFlags::default());
-        match d.open() {
-            Ok(_) => (d, true),
+        match make_db(OpenFlags::default()) {
+            Ok(d) => (d, true),
             Err(rw_err) => {
-                drop(d);
                 if read_only {
-                    let ro_db = make_db(turso::core::OpenFlags::ReadOnly);
-                    let _ = ro_db
-                        .open()
+                    let ro_db = make_db(OpenFlags::ReadOnly)
                         .map_err(|e| format!("sqlite_connect_error: {e}"))?;
                     (ro_db, false)
                 } else {
@@ -413,7 +467,7 @@ fn checkout_sqlite_conn(
     canon_path: &Path,
     path_str: &str,
     read_only: bool,
-) -> Result<(Arc<TursoDatabase>, Arc<TursoConnection>, bool, bool), String> {
+) -> Result<(TursoDatabase, TursoConnection, bool, bool), String> {
     let current_stamp = SqliteFileStamp::for_path(canon_path);
     let mut to_close = Vec::new();
     let cached = {
@@ -455,8 +509,8 @@ fn checkout_sqlite_conn(
 fn return_sqlite_conn(
     canon_path: PathBuf,
     read_only: bool,
-    db: Arc<TursoDatabase>,
-    conn: Arc<TursoConnection>,
+    db: TursoDatabase,
+    conn: TursoConnection,
 ) {
     let stamp = SqliteFileStamp::for_path(&canon_path);
     if !stamp.db.exists || !conn.get_auto_commit() {
@@ -516,14 +570,14 @@ fn execute_sqlite_query_on_conn(
     }
 
     let res = (|| -> Result<SqlQueryOutput, String> {
-        let mut stmt = conn.prepare_single(sql_owned).map_err(|e| match e {
+        let mut stmt = conn.prepare_sync(sql_owned).map_err(|e| match e {
             TursoError::Interrupt(m) => {
                 format!("sql_timeout: sqlite query exceeded {stmt_timeout_ms}ms: {m}")
             }
             other => format!("sql_execution_error: {other}"),
         })?;
         for (idx, v) in binds_owned.iter().enumerate() {
-            stmt.bind_positional(idx + 1, json_to_turso_value(v).into())
+            stmt.bind_positional(idx + 1, json_to_turso_value(v))
                 .map_err(|e| format!("sql_execution_error: {e}"))?;
         }
 
@@ -532,9 +586,7 @@ fn execute_sqlite_query_on_conn(
         let mut col_names = Vec::with_capacity(col_count);
         let mut col_decltypes = Vec::with_capacity(col_count);
         for idx in 0..col_count {
-            let name = stmt
-                .column_name(idx)
-                .unwrap_or_else(|_| format!("col_{idx}"));
+            let name = stmt.column_name(idx);
             let decl = stmt.column_decltype(idx);
             let type_label = decl
                 .as_deref()
@@ -550,29 +602,19 @@ fn execute_sqlite_query_on_conn(
         let mut rows_json = Vec::new();
         let mut truncated = false;
         loop {
-            match stmt.step(None) {
-                Ok(TursoStatusCode::Done) => break,
-                Ok(TursoStatusCode::Row) => {
+            match stmt.step_row() {
+                Ok(None) => break,
+                Ok(Some(row_values)) => {
                     if rows_json.len() >= max_rows {
                         truncated = true;
                         break;
                     }
                     let mut map = serde_json::Map::new();
-                    for idx in 0..col_count {
-                        let decoded = match stmt.row_value(idx) {
-                            Ok(raw) => decode_turso_value(
-                                turso::Value::from(raw),
-                                col_decltypes[idx].as_deref(),
-                            ),
-                            Err(_) => Value::Null,
-                        };
+                    for (idx, val) in row_values.into_iter().enumerate() {
+                        let decoded = decode_turso_value(val, col_decltypes[idx].as_deref());
                         map.insert(col_names[idx].clone(), decoded);
                     }
                     rows_json.push(Value::Object(map));
-                }
-                Ok(TursoStatusCode::Io) => {
-                    stmt.run_io()
-                        .map_err(|e| format!("sql_execution_error: {e}"))?;
                 }
                 Err(TursoError::Interrupt(m)) => {
                     return Err(format!(
@@ -824,6 +866,7 @@ async fn run_mysql_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::db::Builder;
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -832,7 +875,7 @@ mod tests {
         let ws = dir.path();
         let db_path = ws.join("orders.sqlite");
         {
-            let seed_db = turso::Builder::new_local(db_path.to_str().unwrap())
+            let seed_db = Builder::new_local(db_path.to_str().unwrap())
                 .build()
                 .await
                 .unwrap();
@@ -1029,7 +1072,7 @@ mod tests {
         // External write invalidates pooled stamp cleanly
         let db_path = ws.join("pooled.sqlite");
         {
-            let ext_db = turso::Builder::new_local(db_path.to_str().unwrap())
+            let ext_db = Builder::new_local(db_path.to_str().unwrap())
                 .build()
                 .await
                 .unwrap();
