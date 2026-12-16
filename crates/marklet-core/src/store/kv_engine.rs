@@ -110,6 +110,24 @@ fn resolve_redis_targets(
     Ok((is_cluster, urls))
 }
 
+fn build_redis_tcp_settings() -> redis::io::tcp::TcpSettings {
+    let settings = redis::io::tcp::TcpSettings::default().set_nodelay(true);
+    #[cfg(not(target_family = "wasm"))]
+    let settings = {
+        let keepalive = redis::io::tcp::socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10));
+        settings.set_keepalive(keepalive)
+    };
+    settings
+}
+
+fn cluster_overall_timeout(timeout_ms: u64) -> Duration {
+    Duration::from_millis(timeout_ms.clamp(100, 30_000))
+        .saturating_mul(2)
+        .clamp(Duration::from_millis(200), Duration::from_secs(60))
+}
+
 async fn connect_redis_fresh(
     is_cluster: bool,
     urls: &[String],
@@ -117,21 +135,33 @@ async fn connect_redis_fresh(
 ) -> Result<PooledRedisConn, String> {
     crate::ensure_tls_provider();
     let timeout = Duration::from_millis(timeout_ms.clamp(100, 30_000));
+    let tcp_settings = build_redis_tcp_settings();
     if is_cluster {
+        let overall_timeout = cluster_overall_timeout(timeout_ms);
         let client = redis::cluster::ClusterClient::builder(urls.iter().cloned())
             .connection_timeout(timeout)
             .response_timeout(timeout)
+            .overall_response_timeout(Some(overall_timeout))
+            .tcp_settings(tcp_settings)
             .retries(1)
             .build()
             .map_err(|e| format!("kv_redis_connect_error: {e}"))?;
-        let conn = tokio::time::timeout(timeout, client.get_async_connection())
+        let conn = tokio::time::timeout(overall_timeout, client.get_async_connection())
             .await
-            .map_err(|_| format!("kv_redis_timeout: cluster connect timed out after {timeout_ms}ms"))?
+            .map_err(|_| {
+                format!(
+                    "kv_redis_timeout: cluster connect timed out after {}ms",
+                    overall_timeout.as_millis()
+                )
+            })?
             .map_err(|e| format!("kv_redis_connect_error: {e}"))?;
         Ok(PooledRedisConn::Cluster(conn))
     } else {
-        let client = redis::Client::open(urls[0].as_str())
-            .map_err(|e| format!("kv_redis_connect_error: {e}"))?;
+        let conn_info = redis::IntoConnectionInfo::into_connection_info(urls[0].as_str())
+            .map_err(|e| format!("kv_redis_connect_error: {e}"))?
+            .set_tcp_settings(tcp_settings);
+        let client =
+            redis::Client::open(conn_info).map_err(|e| format!("kv_redis_connect_error: {e}"))?;
         let cfg = redis::aio::ConnectionManagerConfig::new()
             .set_number_of_retries(1)
             .set_connection_timeout(Some(timeout))
@@ -169,12 +199,8 @@ async fn evict_redis_conn(key: &PoolKey) {
     redis_pool().write().await.remove(key);
 }
 
-fn is_retryable_redis_disconnect(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    if lower.starts_with("kv_redis_timeout:") {
-        return false;
-    }
-    if [
+fn is_non_retryable_redis_error(lower: &str) -> bool {
+    [
         "wrongpass",
         "noauth",
         "wrongtype",
@@ -184,7 +210,11 @@ fn is_retryable_redis_disconnect(err: &str) -> bool {
     ]
     .iter()
     .any(|kw| lower.contains(kw))
-    {
+}
+
+fn is_retryable_redis_disconnect(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.starts_with("kv_redis_timeout:") || is_non_retryable_redis_error(&lower) {
         return false;
     }
     [
@@ -206,6 +236,22 @@ fn is_retryable_redis_disconnect(err: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+fn is_retryable_pooled_redis_error(err: &str, allow_timeout_retry: bool) -> bool {
+    if is_retryable_redis_disconnect(err) {
+        return true;
+    }
+    if !allow_timeout_retry {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    if is_non_retryable_redis_error(&lower) {
+        return false;
+    }
+    lower.starts_with("kv_redis_timeout:")
+        || lower.contains("timed out")
+        || lower.contains("operation timed out")
+}
+
 async fn exec_redis_cmd(
     conn: &mut PooledRedisConn,
     cmd: &redis::Cmd,
@@ -220,9 +266,15 @@ async fn exec_redis_cmd(
                 .map_err(|e| format!("kv_redis_error: {e}"))
         }
         PooledRedisConn::Cluster(cluster) => {
-            tokio::time::timeout(timeout, cmd.query_async::<redis::Value>(cluster))
+            let cluster_timeout = cluster_overall_timeout(timeout_ms);
+            tokio::time::timeout(cluster_timeout, cmd.query_async::<redis::Value>(cluster))
                 .await
-                .map_err(|_| format!("kv_redis_timeout: cluster command timed out after {timeout_ms}ms"))?
+                .map_err(|_| {
+                    format!(
+                        "kv_redis_timeout: cluster command timed out after {}ms",
+                        cluster_timeout.as_millis()
+                    )
+                })?
                 .map_err(|e| format!("kv_redis_error: {e}"))
         }
     }
@@ -302,6 +354,7 @@ async fn run_redis_cmd_with_policy(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
     cmd: redis::Cmd,
+    allow_timeout_retry: bool,
 ) -> Result<redis::Value, String> {
     let (is_cluster, urls) =
         resolve_redis_targets(cfg.backend, &cfg.redis_url, resolver, redactor)?;
@@ -311,7 +364,7 @@ async fn run_redis_cmd_with_policy(
         Ok(v) => Ok(v),
         Err(err) => {
             evict_redis_conn(&pool_key).await;
-            if from_pool && is_retryable_redis_disconnect(&err) {
+            if from_pool && is_retryable_pooled_redis_error(&err, allow_timeout_retry) {
                 let (retry_key, mut fresh_conn, _) =
                     acquire_redis_conn(is_cluster, &urls, cfg.timeout_ms)
                         .await
@@ -406,7 +459,7 @@ async fn kv_engine_get_inner(
     let full_key = build_redis_kv_key(&cfg.key_prefix, workspace_id, tool_name, scope, key);
     let mut cmd = redis::cmd("GET");
     cmd.arg(&full_key);
-    let decoded = match run_redis_cmd_with_policy(cfg, resolver, redactor, cmd).await {
+    let decoded = match run_redis_cmd_with_policy(cfg, resolver, redactor, cmd, true).await {
         Ok(val) => redis::from_redis_value::<Option<String>>(val)
             .map_err(|e| format!("kv_redis_error: {e}")),
         Err(err) => Err(err),
@@ -511,7 +564,7 @@ async fn kv_engine_set_inner(
     if opts.nx {
         cmd.arg("NX");
     }
-    match run_redis_cmd_with_policy(cfg, resolver, redactor, cmd).await {
+    match run_redis_cmd_with_policy(cfg, resolver, redactor, cmd, !opts.nx).await {
         Ok(redis::Value::Okay) => Ok(true),
         Ok(redis::Value::SimpleString(s)) if s.eq_ignore_ascii_case("OK") => Ok(true),
         Ok(redis::Value::Nil) => Ok(false),
@@ -600,7 +653,7 @@ async fn kv_engine_delete_inner(
     let full_key = build_redis_kv_key(&cfg.key_prefix, workspace_id, tool_name, scope, key);
     let mut cmd = redis::cmd("DEL");
     cmd.arg(&full_key);
-    match run_redis_cmd_with_policy(cfg, resolver, redactor, cmd).await {
+    match run_redis_cmd_with_policy(cfg, resolver, redactor, cmd, true).await {
         Ok(_) => Ok(()),
         Err(err) => {
             let redacted = redactor.redact_str(&err);
@@ -1072,6 +1125,166 @@ mod tests {
         assert!(!is_retryable_redis_disconnect(
             "kv_redis_error: WRONGTYPE Operation against a key holding the wrong kind of value"
         ));
+
+        assert!(is_retryable_pooled_redis_error(
+            "kv_redis_error: timed out",
+            true
+        ));
+        assert!(is_retryable_pooled_redis_error(
+            "kv_redis_timeout: command timed out after 500ms",
+            true
+        ));
+        assert!(!is_retryable_pooled_redis_error(
+            "kv_redis_error: timed out",
+            false
+        ));
+        assert!(!is_retryable_pooled_redis_error(
+            "kv_redis_timeout: command timed out after 500ms",
+            false
+        ));
+        assert!(!is_retryable_pooled_redis_error(
+            "kv_redis_connect_error: WRONGPASS timed out",
+            true
+        ));
+    }
+
+    #[tokio::test]
+    async fn redis_kv_transparently_reconnects_after_pooled_socket_stalls_with_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let store_map: Arc<TokioMutex<HashMap<String, String>>> =
+            Arc::new(TokioMutex::new(HashMap::new()));
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_srv = conn_count.clone();
+        let store_srv = store_map.clone();
+
+        let _srv = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_idx = conn_count_srv.fetch_add(1, Ordering::SeqCst);
+                let store_map = store_srv.clone();
+                tokio::spawn(async move {
+                    let (rx, mut tx) = socket.into_split();
+                    let mut reader = BufReader::new(rx);
+                    while let Some(args) = read_resp_command(&mut reader).await {
+                        if args.is_empty() {
+                            continue;
+                        }
+                        let cmd = args[0].to_ascii_uppercase();
+                        let has_nx = args.iter().any(|a| a.eq_ignore_ascii_case("NX"));
+                        if (conn_idx == 0 && cmd == "GET") || (cmd == "SET" && has_nx) {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            break;
+                        }
+                        let reply: Vec<u8> = match cmd.as_str() {
+                            "HELLO" => b"-ERR unknown command 'HELLO'\r\n".to_vec(),
+                            "CLIENT" | "SELECT" | "PING" => b"+OK\r\n".to_vec(),
+                            "SET" => {
+                                store_map
+                                    .lock()
+                                    .await
+                                    .insert(args[1].clone(), args[2].clone());
+                                b"+OK\r\n".to_vec()
+                            }
+                            "GET" => {
+                                if let Some(val) = store_map.lock().await.get(&args[1]) {
+                                    format!("${}\r\n{}\r\n", val.len(), val).into_bytes()
+                                } else {
+                                    b"$-1\r\n".to_vec()
+                                }
+                            }
+                            _ => b"+OK\r\n".to_vec(),
+                        };
+                        if tx.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                        let _ = tx.flush().await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let resolver = SecretResolver::new(dir.path().to_path_buf(), None);
+        let redactor = SecretRedactor::new();
+        let cfg = EffectiveKvCacheConfig {
+            backend: EffectiveKvBackend::Redis,
+            redis_url: format!("redis://127.0.0.1:{port}/0"),
+            key_prefix: "stall_test".to_string(),
+            timeout_ms: 200,
+            fallback: EffectiveKvFallback::Error,
+            inherited: false,
+        };
+
+        assert!(kv_engine_set(
+            &cfg,
+            None,
+            "ws_stall",
+            "tool_stall",
+            "k_stall",
+            &json!({"ok": true}),
+            KvSetOptions {
+                ttl_ms: 10_000,
+                scope: KvScope::Workspace,
+                nx: false,
+                memory_only: false,
+            },
+            &resolver,
+            &redactor,
+        )
+        .await
+        .unwrap());
+
+        let got = kv_engine_get(
+            &cfg,
+            None,
+            "ws_stall",
+            "tool_stall",
+            KvScope::Workspace,
+            "k_stall",
+            &resolver,
+            &redactor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, Some(json!({"ok": true})));
+        assert!(
+            conn_count.load(Ordering::SeqCst) >= 2,
+            "expected fresh connection after pooled GET timed out"
+        );
+
+        let conns_before_nx = conn_count.load(Ordering::SeqCst);
+        let nx_err = kv_engine_set(
+            &cfg,
+            None,
+            "ws_stall",
+            "tool_stall",
+            "k_nx",
+            &json!({"nx": true}),
+            KvSetOptions {
+                ttl_ms: 10_000,
+                scope: KvScope::Workspace,
+                nx: true,
+                memory_only: false,
+            },
+            &resolver,
+            &redactor,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            nx_err.to_ascii_lowercase().contains("timed out"),
+            "expected NX timeout error, got: {nx_err}"
+        );
+        assert_eq!(
+            conn_count.load(Ordering::SeqCst),
+            conns_before_nx,
+            "SET NX must not reconnect/retry after timeout"
+        );
     }
 
     #[tokio::test]
