@@ -1,4 +1,4 @@
-import { effect, signal, Text, View } from "nsh";
+import { computed, linkedSignal, Text, untracked, View } from "nsh";
 import { L } from "../../lib/i18n";
 import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
 import { getWorkspaceConfig } from "../../store/appStore";
@@ -36,26 +36,22 @@ export interface WorkflowOutputSchemaSectionProps {
 }
 
 export function WorkflowOutputSchemaSection(props: WorkflowOutputSchemaSectionProps) {
-  const wfOutputSchemaOpen = signal(Boolean(props.defaultOpen || props.doc.output_schema));
-  const wfOutputSchemaDraft = signal(
-    props.doc.output_schema && typeof props.doc.output_schema === "object"
-      ? JSON.stringify(props.doc.output_schema, null, 2)
-      : "",
-  );
-  const wfOutputSchemaError = signal<string | null>(null);
-  let lastWfName: string | null = props.doc.name;
-
-  effect(() => {
-    const name = props.doc.name;
-    const schema = props.doc.output_schema;
-    if (name !== lastWfName) {
-      lastWfName = name;
-      wfOutputSchemaDraft.set(
-        schema && typeof schema === "object" ? JSON.stringify(schema, null, 2) : "",
-      );
-      wfOutputSchemaOpen.set(Boolean(props.defaultOpen || schema));
-      wfOutputSchemaError.set(null);
-    }
+  const wfNameKey = computed(() => props.doc.name);
+  const wfOutputSchemaOpen = linkedSignal(() => {
+    void wfNameKey();
+    return untracked(() => Boolean(props.defaultOpen || props.doc.output_schema));
+  });
+  const wfOutputSchemaDraft = linkedSignal(() => {
+    void wfNameKey();
+    return untracked(() =>
+      props.doc.output_schema && typeof props.doc.output_schema === "object"
+        ? JSON.stringify(props.doc.output_schema, null, 2)
+        : "",
+    );
+  });
+  const wfOutputSchemaError = linkedSignal<string | null>(() => {
+    void wfNameKey();
+    return null;
   });
 
   return (

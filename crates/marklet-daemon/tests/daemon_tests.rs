@@ -2080,6 +2080,278 @@ steps:
 }
 
 #[tokio::test]
+async fn daemon_periodic_mcp_refresh_discovers_new_tools_and_clears_workflow_errors() {
+    use axum::http::{header, HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::{routing::post, Router};
+    use marklet_daemon::Json;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let team_has_wiki = Arc::new(AtomicBool::new(false));
+    let team_list_calls = Arc::new(AtomicUsize::new(0));
+    let static_list_calls = Arc::new(AtomicUsize::new(0));
+
+    let team_has_wiki_srv = team_has_wiki.clone();
+    let team_list_calls_srv = team_list_calls.clone();
+    let team_router = Router::new().route(
+        "/mcp",
+        post(move |Json(body): Json<Value>| {
+            let has_wiki = team_has_wiki_srv.clone();
+            let calls = team_list_calls_srv.clone();
+            async move {
+                let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = body.get("id").cloned().unwrap_or(Value::Null);
+                let payload = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "team", "version": "1.0.0" }
+                        }
+                    }),
+                    "tools/list" => {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let mut tools = vec![json!({
+                            "name": "search_items",
+                            "description": "Search Team items",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "iql": { "type": "string" } }
+                            }
+                        })];
+                        if has_wiki.load(Ordering::SeqCst) {
+                            tools.push(json!({
+                                "name": "link_item_wiki",
+                                "description": "Link wiki page to Team item",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "item": { "type": "string" },
+                                        "wiki_url": { "type": "string" }
+                                    },
+                                    "required": ["item", "wiki_url"]
+                                }
+                            }));
+                        }
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "tools": tools }
+                        })
+                    }
+                    _ => return (StatusCode::ACCEPTED, "").into_response(),
+                };
+                let sse_body = format!("event: message\ndata: {}\n\n", payload);
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    sse_body,
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let static_list_calls_srv = static_list_calls.clone();
+    let static_router = Router::new().route(
+        "/mcp",
+        post(move |Json(body): Json<Value>| {
+            let calls = static_list_calls_srv.clone();
+            async move {
+                let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = body.get("id").cloned().unwrap_or(Value::Null);
+                let payload = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "static_srv", "version": "1.0.0" }
+                        }
+                    }),
+                    "tools/list" => {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "ping",
+                                    "description": "Ping static server",
+                                    "inputSchema": { "type": "object", "properties": {} }
+                                }]
+                            }
+                        })
+                    }
+                    _ => return (StatusCode::ACCEPTED, "").into_response(),
+                };
+                let sse_body = format!("event: message\ndata: {}\n\n", payload);
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    sse_body,
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let team_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let team_port = team_listener.local_addr().unwrap().port();
+    let team_srv = tokio::spawn(async move {
+        let _ = axum::serve(team_listener, team_router).await;
+    });
+
+    let static_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let static_port = static_listener.local_addr().unwrap().port();
+    let static_srv = tokio::spawn(async move {
+        let _ = axum::serve(static_listener, static_router).await;
+    });
+
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon init");
+    state
+        .set_mcp_refresh_interval(Some(std::time::Duration::from_millis(80)))
+        .await;
+
+    let ws = home.path().join("workspaces/starter");
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        format!(
+            r#"tools: []
+mcp_servers:
+  - name: team
+    transport: streamable_http
+    url: http://127.0.0.1:{team_port}/mcp
+    require_approval_tools:
+      - link_item_wiki
+    timeout_ms: 1000
+  - name: static_srv
+    transport: streamable_http
+    url: http://127.0.0.1:{static_port}/mcp
+    refresh_interval_secs: 0
+    timeout_ms: 1000
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("workflows/team_wiki.md"),
+        r#"---
+name: team_wiki
+model: mock-smart
+steps:
+  - id: act
+    type: llm
+    tools:
+      - "team.link_item_wiki"
+    terminal: true
+---
+
+## act
+link wiki
+"#,
+    )
+    .unwrap();
+
+    state.reload_workspace("starter").await.unwrap();
+
+    let (st_wf0, raw_wf0) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/workflows/team_wiki", None)
+        .await
+        .unwrap();
+    assert_eq!(st_wf0, 200);
+    let wf0: Value = serde_json::from_str(&raw_wf0).unwrap();
+    assert!(
+        wf0["workflow"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "UNKNOWN_ALLOWED_TOOL"),
+        "expected UNKNOWN_ALLOWED_TOOL before remote MCP upgrade: {raw_wf0}"
+    );
+
+    let (st_tools0, raw_tools0) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/tools", None)
+        .await
+        .unwrap();
+    assert_eq!(st_tools0, 200);
+    let tools0: Value = serde_json::from_str(&raw_tools0).unwrap();
+    let names0: Vec<&str> = tools0["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names0.contains(&"team.search_items"), "{names0:?}");
+    assert!(!names0.contains(&"team.link_item_wiki"), "{names0:?}");
+
+    // Remote `team` MCP upgrades without restarting listener or calling /reconnect
+    team_has_wiki.store(true, Ordering::SeqCst);
+
+    let mut discovered_and_cleared = false;
+    for _ in 0..40 {
+        let (_, raw_tools) = state
+            .in_process_request("GET", "/api/v1/workspaces/starter/tools", None)
+            .await
+            .unwrap();
+        let tools_val: Value = serde_json::from_str(&raw_tools).unwrap();
+        let wiki_tool = tools_val["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "team.link_item_wiki")
+            .cloned();
+        if let Some(tool_entry) = wiki_tool {
+            assert_eq!(tool_entry["require_approval"], true, "{tool_entry}");
+            let (_, raw_wf) = state
+                .in_process_request("GET", "/api/v1/workspaces/starter/workflows/team_wiki", None)
+                .await
+                .unwrap();
+            let wf_val: Value = serde_json::from_str(&raw_wf).unwrap();
+            let diags = wf_val["workflow"]["diagnostics"].as_array().unwrap();
+            if diags.is_empty() {
+                discovered_and_cleared = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    assert!(
+        discovered_and_cleared,
+        "periodic MCP refresh should discover `team.link_item_wiki` and clear workflow diagnostics (team tools/list calls={})",
+        team_list_calls.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        static_list_calls.load(Ordering::SeqCst),
+        1,
+        "refresh_interval_secs: 0 server must not be polled periodically"
+    );
+
+    team_srv.abort();
+    static_srv.abort();
+    state.shutdown().await;
+}
+
+#[tokio::test]
 async fn daemon_multi_rule_schedule_preview_toggle_jobs_and_shared_clock() {
     use chrono::{Local, NaiveDate, TimeZone, Utc};
     use marklet_core::config::schedule::{

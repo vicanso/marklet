@@ -16,7 +16,7 @@ import {
 } from "nsh/base";
 import { Icon, type IconName } from "./icons";
 import { alpha, colors, focusRing, motion, spring, springTiming, tints } from "./theme";
-import { controlMetrics, corner, duration, edge, fill, font, leading, press as give, size, space, touch, tracking } from "./tokens";
+import { actionShortcutLabel, controlMetrics, corner, duration, edge, fill, font, leading, press as give, size, space, touch, tracking } from "./tokens";
 import { follow, Spinner } from "./index";
 import { Tooltip } from "./tooltip";
 
@@ -446,8 +446,15 @@ export function Indicator(props: { status: IndicatorStatus }) {
   return <View accessibilityLabel={props.status} style={{ width: 8, height: 8, borderRadius: 4, flexShrink: 0, backgroundColor: statusColor(props.status) }} />;
 }
 
-/** A key, or keys: `1`, `Enter`, `⌘K`. `inverted` sits on a filled (primary) surface. */
-export function Kbd(props: { keys: string; inverted?: boolean }) {
+/** A key, or keys: `1`, `Enter`, `⌘K`, or a keymap action name resolved via `keymap.keystrokesFor`. */
+export function Kbd(props: { keys?: string; action?: string; fallbackKeystroke?: string; inverted?: boolean }) {
+  const label = () => {
+    if (props.action) {
+      const resolved = actionShortcutLabel(props.action, props.fallbackKeystroke);
+      if (resolved) return resolved;
+    }
+    return props.keys ?? "";
+  };
   return (
     <View
       style={{
@@ -461,7 +468,7 @@ export function Kbd(props: { keys: string; inverted?: boolean }) {
         backgroundColor: props.inverted ? alpha(colors.onAccent, 0.18) : alpha(colors.text, fill.rest),
       }}
     >
-      <Text style={{ fontSize: font.key, lineHeight: leading.key, letterSpacing: tracking.caption, fontWeight: "500", color: props.inverted ? colors.onAccent : colors.muted, fontVariant: ["tabular-nums"] }}>{props.keys}</Text>
+      <Text style={{ fontSize: font.key, lineHeight: leading.key, letterSpacing: tracking.caption, fontWeight: "500", color: props.inverted ? colors.onAccent : colors.muted, fontVariant: ["tabular-nums"] }}>{label()}</Text>
     </View>
   );
 }
@@ -609,6 +616,8 @@ export function SearchField(props: {
   loading?: boolean;
   /** Show the Return hint (the query differs from what was searched). */
   hint?: boolean;
+  /** Focus the search input automatically on mount. */
+  autoFocus?: boolean;
   testID?: string;
   /** Layout only. */
   style?: ViewStyle;
@@ -641,6 +650,7 @@ export function SearchField(props: {
         value={props.value}
         placeholder={props.placeholder}
         accessibilityLabel={props.placeholder}
+        autoFocus={props.autoFocus}
         returnKeyType="search"
         submitBehavior="submit"
         autoCapitalize="none"

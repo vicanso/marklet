@@ -2,9 +2,13 @@ import { effect, reduceMotion, signal, Text, untracked, View, type JSX, type Vie
 import {
   Button as BaseButton,
   Collapsible as BaseCollapsible,
+  Combobox as BaseCombobox,
+  type ComboboxRef,
   type HourCycle,
   Input as BaseInput,
+  type MenuPresentation,
   Select as BaseSelect,
+  type SelectEntry,
   type SelectItem,
   TimeField as BaseTimeField,
   type TimePrecision,
@@ -20,6 +24,7 @@ import { alpha, colors, focusRing, mono, motion, spring, springTiming, tints } f
 import { corner, duration, edge, fill, font, press, size, space, touch } from "./tokens";
 
 export type SelectOption = SelectItem;
+export type { ComboboxRef };
 
 /** Animated disclosure region backed by `nsh/base`'s `Collapsible`. */
 export function Collapsible(props: {
@@ -195,7 +200,14 @@ export function Field(props: {
   error?: string;
   children: JSX.Element | ((describedBy: () => ViewRef | null) => JSX.Element);
 }) {
-  const descRef = signal<ViewRef | null>(null);
+  const needsDescRef = typeof props.children === "function";
+  const descRef = needsDescRef ? signal<ViewRef | null>(null) : null;
+  const setDescRef = (r: ViewRef) => {
+    if (!descRef) return;
+    queueMicrotask(() => {
+      if (descRef() !== r) descRef.set(r);
+    });
+  };
   return (
     <View style={{ gap: 6 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
@@ -204,13 +216,13 @@ export function Field(props: {
           <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "500", color: colors.danger }}>*</Text>
         </If>
       </View>
-      {typeof props.children === "function" ? props.children(descRef) : props.children}
+      {typeof props.children === "function" ? props.children(descRef!) : props.children}
       <If when={props.error} else={
         <If when={props.description}>
-          <Text ref={(r) => descRef.set(r)} style={{ fontSize: 12.5, lineHeight: 17, color: colors.faint }}>{props.description}</Text>
+          <Text ref={needsDescRef ? setDescRef : undefined} style={{ fontSize: 12.5, lineHeight: 17, color: colors.faint }}>{props.description}</Text>
         </If>
       }>
-        <Text ref={(r) => descRef.set(r)} style={{ fontSize: 12.5, lineHeight: 17, color: colors.danger }}>{props.error}</Text>
+        <Text ref={needsDescRef ? setDescRef : undefined} style={{ fontSize: 12.5, lineHeight: 17, color: colors.danger }}>{props.error}</Text>
       </If>
     </View>
   );
@@ -300,6 +312,7 @@ export function SelectField(props: {
   disabled?: boolean;
   size?: "sm" | "md";
   align?: "start" | "center" | "end";
+  presentation?: MenuPresentation;
   popupMinWidth?: number;
   popupMaxWidth?: number;
   accessibilityLabel?: string;
@@ -335,6 +348,7 @@ export function SelectField(props: {
       onQueryChange={props.onQueryChange ? ({ query }) => props.onQueryChange?.(query) : undefined}
       disabled={props.disabled}
       align={props.align}
+      presentation={props.presentation}
       accessibilityLabel={props.accessibilityLabel ?? props.placeholder ?? "Select option"}
       accessibilityDescribedBy={props.accessibilityDescribedBy}
       onChange={({ value }) => props.onChange(value)}
@@ -424,6 +438,225 @@ export function SelectField(props: {
           <Icon name="chevron-down" size={14} tint={colors.faint} />
         </View>
       }
+    />
+  );
+}
+
+interface ComboboxFieldCommonProps {
+  ref?: ComboboxRef | ((ref: ComboboxRef) => void);
+  items: SelectItem[];
+  placeholder?: string;
+  query?: string;
+  onQueryChange?: (query: string) => void;
+  filterable?: boolean;
+  loading?: boolean;
+  cleanable?: boolean;
+  autoFocus?: boolean;
+  disabled?: boolean;
+  monospace?: boolean;
+  size?: "sm" | "md";
+  align?: "start" | "center" | "end";
+  presentation?: MenuPresentation;
+  popupMinWidth?: number;
+  popupMaxWidth?: number;
+  subtitles?: Record<string, string>;
+  accessibilityLabel?: string;
+  accessibilityDescribedBy?: ViewRef | null;
+  testID?: string;
+  inputTestID?: string;
+  style?: ViewStyle;
+}
+
+/**
+ * Searchable field-styled combobox wrapping `nsh/base`'s `Combobox`.
+ * Supports standard item selection and `freeText` mode (preset suggestions + arbitrary custom input).
+ */
+export function ComboboxField(
+  props: ComboboxFieldCommonProps & {
+    freeText?: false;
+    value: string | null;
+    onChange: (value: string | null) => void;
+  },
+): JSX.Element;
+export function ComboboxField(
+  props: ComboboxFieldCommonProps & {
+    freeText: true;
+    value: string;
+    onChange: (value: string) => void;
+  },
+): JSX.Element;
+export function ComboboxField(
+  props: ComboboxFieldCommonProps & {
+    freeText?: boolean;
+    value: string | null;
+    onChange: ((value: string | null) => void) | ((value: string) => void);
+  },
+): JSX.Element {
+  const sm = () => props.size === "sm";
+  const effectiveItems = (): SelectItem[] => {
+    const val = (props.value ?? "").trim();
+    if (!props.freeText || !val) return props.items;
+    if (props.items.some((item) => item.value === val)) return props.items;
+    return [...props.items, { value: val, title: val }];
+  };
+  const popupMinWidth = () => {
+    const floor = props.popupMinWidth ?? 200;
+    const cap = Math.max(floor, props.popupMaxWidth ?? 440);
+    return estimateSelectPopupMinWidth(effectiveItems(), floor, cap);
+  };
+  const popupMaxWidth = () => {
+    const floor = props.popupMinWidth ?? 200;
+    return Math.max(floor, props.popupMaxWidth ?? 440);
+  };
+
+  return (
+    <BaseCombobox
+      ref={props.ref}
+      testID={props.testID}
+      inputTestID={props.inputTestID}
+      items={effectiveItems()}
+      value={props.value ? [props.value] : []}
+      query={props.query}
+      filterable={props.filterable}
+      loading={props.loading}
+      cleanable={props.cleanable}
+      autoFocus={props.autoFocus}
+      disabled={props.disabled}
+      placeholder={props.placeholder}
+      align={props.align}
+      presentation={props.presentation}
+      accessibilityLabel={props.accessibilityLabel ?? props.placeholder ?? L("Combo box", "组合选择框")}
+      accessibilityDescribedBy={props.accessibilityDescribedBy}
+      onChange={({ value }) => {
+        const next = value[0] ?? null;
+        if (props.freeText) {
+          (props.onChange as (v: string) => void)(next ?? "");
+        } else {
+          (props.onChange as (v: string | null) => void)(next);
+        }
+      }}
+      onQueryChange={({ query }) => {
+        props.onQueryChange?.(query);
+        if (props.freeText) {
+          (props.onChange as (v: string) => void)(query);
+        }
+      }}
+      hoverStyle={props.disabled ? undefined : { borderColor: alpha(colors.text, 0.28) }}
+      focusWithinStyle={focusRing()}
+      inputClass="placeholder:text-faint"
+      inputStyle={{
+        flex: 1,
+        minWidth: 0,
+        alignSelf: "stretch",
+        color: colors.text,
+        fontFamily: props.monospace ? mono : undefined,
+        fontSize: props.monospace ? 13 : sm() ? font.xs : font.md,
+        backgroundColor: "transparent",
+        borderWidth: 0,
+      }}
+      clearButtonAccessibilityLabel={L("Clear", "清空")}
+      clearButton={
+        <View
+          hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
+          style={{
+            width: 22,
+            height: 22,
+            borderRadius: 11,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Icon name="close" size={12} tint={colors.muted} />
+        </View>
+      }
+      triggerButton={
+        <View
+          style={{
+            width: 24,
+            height: 24,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Icon name="chevron-down" size={14} tint={colors.faint} />
+        </View>
+      }
+      popupStyle={
+        touch
+          ? menuBox(popupSurface(), "bottom")
+          : menuBox(
+              { ...popupSurface(), minWidth: popupMinWidth(), maxWidth: popupMaxWidth() },
+              "bottom",
+            )
+      }
+      popupStartingStyle={menuEnter("bottom")}
+      popupEndingStyle={menuEnter("bottom")}
+      empty={
+        <View style={{ padding: 14, alignItems: "center" }}>
+          <Text style={{ fontSize: 12.5, color: colors.faint }}>
+            {props.freeText
+              ? L("Using custom value", "将使用自定义输入值")
+              : L("No matching options", "无匹配选项")}
+          </Text>
+        </View>
+      }
+      itemStyle={{ paddingVertical: 1 }}
+      renderItem={(entry: SelectEntry) => (
+        <View
+          testID={props.testID ? `${props.testID}-opt-${entry.value}` : undefined}
+          hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
+          style={{
+            minHeight: touch ? 40 : 30,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: space.md,
+            paddingHorizontal: space.md,
+            borderRadius: corner.icon,
+            borderCurve: "continuous",
+            backgroundColor: entry.value === props.value ? alpha(colors.text, fill.rest) : "transparent",
+          }}
+        >
+          <Text
+            style={{
+              flexGrow: 1,
+              flexShrink: 1,
+              fontFamily: props.monospace ? mono : undefined,
+              fontSize: props.monospace ? 13 : 13.5,
+              color: colors.text,
+              numberOfLines: 1,
+            }}
+          >
+            {entry.title}
+          </Text>
+          <If when={Boolean(props.subtitles?.[entry.value])}>
+            <Text style={{ fontSize: 11.5, color: colors.faint, flexShrink: 0, numberOfLines: 1 }}>
+              {props.subtitles![entry.value]}
+            </Text>
+          </If>
+          <If when={entry.value === props.value}>
+            <Icon name="check" size={14} tint={colors.info} />
+          </If>
+        </View>
+      )}
+      style={{
+        height: sm() ? size.controlSm : size.field,
+        minHeight: sm() ? size.controlSm : size.field,
+        flexDirection: "row",
+        alignItems: "center",
+        paddingLeft: sm() ? space.md : space.lg,
+        paddingRight: space.xs,
+        gap: space.xs,
+        borderRadius: sm() ? corner.control : corner.field,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: colors.fieldBorder,
+        backgroundColor: colors.field,
+        opacity: props.disabled ? 0.45 : 1,
+        transitionProperty: "border-color, opacity",
+        transitionDuration: duration.quick,
+        ...props.style,
+      }}
     />
   );
 }

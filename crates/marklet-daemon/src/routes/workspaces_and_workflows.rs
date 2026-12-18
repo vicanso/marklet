@@ -184,6 +184,9 @@ pub(super) async fn delete_workspace(
         let mut guard = state.runtimes.write().await;
         guard.remove(&id)
     };
+    if let Some(ref rt) = removed_rt {
+        rt.bg_cancel.cancel();
+    }
     if ws_path.is_none() {
         ws_path = removed_rt.map(|rt| std::path::PathBuf::from(&rt.workspace.path));
     }

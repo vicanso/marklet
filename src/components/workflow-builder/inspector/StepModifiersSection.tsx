@@ -1,4 +1,4 @@
-import { effect, signal, Text, untracked, View } from "nsh";
+import { computed, linkedSignal, Text, View } from "nsh";
 import { L } from "../../../lib/i18n";
 import type { EditableWorkflowDoc } from "../../../lib/workflowSerializer";
 import type { StepDefinition } from "../../../store/types";
@@ -26,19 +26,10 @@ export interface StepModifiersSectionProps {
 }
 
 export function StepModifiersSection(props: StepModifiersSectionProps) {
-  const newSetStateKey = signal("");
-  let lastSyncedStepId: string | null = null;
-  let lastSyncedVersion = -1;
-
-  effect(() => {
-    const sid = props.step.id;
-    const ver = props.hydrateVersion;
-    if (sid === lastSyncedStepId && ver === lastSyncedVersion) return;
-    lastSyncedStepId = sid;
-    lastSyncedVersion = ver;
-    untracked(() => {
-      newSetStateKey.set("");
-    });
+  const syncKey = computed(() => `${props.step.id}:${props.hydrateVersion}`);
+  const newSetStateKey = linkedSignal(() => {
+    void syncKey();
+    return "";
   });
 
   const nextStepOptions = () => buildNextStepOptions(props.doc, props.step.id);

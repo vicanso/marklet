@@ -63,7 +63,7 @@ import {
 } from "../store/appStore";
 import { storeSignals } from "../store/state";
 import type { WorkflowDetail } from "../store/types";
-import { pushToast } from "../ui";
+import { APP_ACTIONS, pushToast } from "../ui";
 import {
   type DataGoalMode,
   NewWorkflowChooserView,
@@ -814,13 +814,11 @@ export function WorkflowsPage() {
     void validateWorkflowDraft(nextMarkdown, getSelectedWorkflowName() ?? undefined);
   };
 
-  keymap.bind({
-    "mod+s": () => {
-      if (isWorkflowEditorOpen()) void handleSave();
-    },
-    "mod+enter": () => {
-      if (isWorkflowEditorOpen()) void handleRun();
-    },
+  keymap.onAction(APP_ACTIONS.saveWorkflow, () => {
+    if (isWorkflowEditorOpen()) void handleSave();
+  });
+  keymap.onAction(APP_ACTIONS.runWorkflow, () => {
+    if (isWorkflowEditorOpen()) void handleRun();
   });
 
   const liveDetail = () => {

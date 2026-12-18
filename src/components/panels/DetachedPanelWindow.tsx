@@ -7,6 +7,7 @@ import {
   dispatchPanelUiEvent,
   dockPanel,
   getActiveWorkspaceId,
+  getDetachedPanelSpawnPoint,
   getPanelEntry,
   getPanelSnapshot,
   getWorkspaces,
@@ -251,6 +252,7 @@ export function DetachedPanelWindow(props: {
       : title;
   };
   const initialWidth = Math.max(340, Math.min(720, meta()?.default_width ?? 420));
+  const spawnPoint = () => getDetachedPanelSpawnPoint(props.workspaceId, props.panelName);
 
   return (
     <Window
@@ -258,8 +260,9 @@ export function DetachedPanelWindow(props: {
       title={windowTitle()}
       titleBar={{ style: "hidden", height: size.bar }}
       defaultSize={{ width: initialWidth, height: 640 }}
+      defaultPosition={spawnPoint() ?? undefined}
       minSize={{ width: 300, height: 320 }}
-      restoreBounds
+      restoreBounds={!spawnPoint()}
       level={props.alwaysOnTop ? "floating" : "normal"}
       workspaces="current"
       closeOnPress={false}

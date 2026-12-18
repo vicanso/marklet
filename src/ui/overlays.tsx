@@ -169,6 +169,7 @@ export function AppToastStack() {
                 <Toast
                   transitionStatus={entry().status}
                   swipeDirection="right"
+                  role={data().tone === "danger" || data().tone === "warning" ? "alert" : "status"}
                   accessibilityLabel={data().title}
                   onDismissRequest={() => dismissToast(entry().id)}
                   style={{

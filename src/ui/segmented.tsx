@@ -111,6 +111,7 @@ export function Segmented<T extends string>(props: {
         horizontal
         scrollbar={false}
         bounces={false}
+        fadingEdgeLength={14}
         style={{
           flexShrink: 1,
           minWidth: 0,

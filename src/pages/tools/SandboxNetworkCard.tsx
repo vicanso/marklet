@@ -1,4 +1,4 @@
-import { effect, signal, Text, View } from "nsh";
+import { computed, linkedSignal, Text, View } from "nsh";
 import { parseAllowedHostsText } from "../../components/tool-editor/ToolTsFields";
 import { L } from "../../lib/i18n";
 import { Badge, Button, colors, SettingsGroup, SettingsItem, Textarea } from "../../ui";
@@ -9,11 +9,8 @@ export function SandboxNetworkCard(props: {
   onSave: (hosts: string[]) => void;
   testID?: string;
 }) {
-  const draft = signal(props.allowedHosts.join("\n"));
-
-  effect(() => {
-    draft.set(props.allowedHosts.join("\n"));
-  });
+  const savedHostsText = computed(() => props.allowedHosts.join("\n"));
+  const draft = linkedSignal(() => savedHostsText());
 
   const parsedDraft = () => parseAllowedHostsText(draft());
   const isDirty = () => parsedDraft().join("\n") !== props.allowedHosts.join("\n");

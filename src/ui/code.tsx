@@ -1,14 +1,16 @@
 import { type JSX, Text, token, View, type ViewStyle } from "nsh";
 import {
   DiffView,
+  type DiffStats,
   Editor as BaseEditor,
   type EditorDiagnostic,
   type EditorRef,
   TextView as BaseTextView,
 } from "nsh/base";
+import { L } from "../lib/i18n";
 import { cardEdge } from "./settings";
 import { alpha, colors, mono, tints } from "./theme";
-import { corner } from "./tokens";
+import { corner, tracking } from "./tokens";
 import { resolveTsCompletions } from "./tsCompletions";
 
 export { parseMarkletEnvDts, resolveTsCompletions } from "./tsCompletions";
@@ -179,6 +181,11 @@ export function CodeBlock(props: { text: string; style?: ViewStyle }) {
   );
 }
 
+/** Computes line-level diff counts without mounting a `DiffView` (`DiffView.stats`). */
+export function computeDiffStats(oldValue: string, newValue: string): DiffStats {
+  return DiffView.stats(oldValue, newValue);
+}
+
 /** Inline structured text/JSON diff viewer backed by `nsh/base`'s `DiffView`. */
 export function JsonDiffBlock(props: {
   oldValue: string;
@@ -186,8 +193,11 @@ export function JsonDiffBlock(props: {
   language?: string;
   layout?: "unified" | "split";
   maxHeight?: number;
+  showStats?: boolean;
   testID?: string;
 }) {
+  const stats = () => computeDiffStats(props.oldValue, props.newValue);
+  const showHeader = () => (props.showStats ?? true) && (stats().added > 0 || stats().deleted > 0);
   return (
     <View
       testID={props.testID}
@@ -201,6 +211,35 @@ export function JsonDiffBlock(props: {
         overflow: "hidden",
       }}
     >
+      {() =>
+        showHeader() ? (
+          <View
+            testID={props.testID ? `${props.testID}-stats` : undefined}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderBottomWidth: 0.5,
+              borderBottomColor: cardEdge(),
+              backgroundColor: alpha(colors.text, 0.02),
+            }}
+          >
+            <Text style={{ fontSize: 11.5, letterSpacing: tracking.meta, color: colors.faint }}>
+              {L(`${stats().hunks} change${stats().hunks === 1 ? "" : "s"}`, `${stats().hunks} 处变更`)}
+            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Text style={{ fontFamily: mono, fontSize: 11.5, fontWeight: "600", color: colors.up, fontVariant: ["tabular-nums"] }}>
+                {`+${stats().added}`}
+              </Text>
+              <Text style={{ fontFamily: mono, fontSize: 11.5, fontWeight: "600", color: colors.danger, fontVariant: ["tabular-nums"] }}>
+                {`-${stats().deleted}`}
+              </Text>
+            </View>
+          </View>
+        ) : null
+      }
       <DiffView
         oldValue={props.oldValue}
         newValue={props.newValue}
@@ -230,4 +269,4 @@ export function JsonDiffBlock(props: {
   );
 }
 
-export type { EditorDiagnostic };
+export type { DiffStats, EditorDiagnostic };

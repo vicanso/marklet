@@ -1,4 +1,4 @@
-import { batch, effect, signal, Text, untracked, View } from "nsh";
+import { batch, computed, linkedSignal, Text, untracked, View } from "nsh";
 import { L } from "../../../lib/i18n";
 import type { EditableWorkflowDoc } from "../../../lib/workflowSerializer";
 import type {
@@ -52,25 +52,18 @@ export interface ToolBasicSectionProps {
 }
 
 export function ToolBasicSection(props: ToolBasicSectionProps) {
-  const newArgKey = signal("");
-  const toolArgDrafts = signal<Record<string, string>>({});
-  const toolArgErrors = signal<Record<string, string | null>>({});
-
-  let lastSyncedStepId: string | null = null;
-  let lastSyncedVersion = -1;
-
-  effect(() => {
-    const sid = props.step.id;
-    const ver = props.hydrateVersion;
-    if (sid === lastSyncedStepId && ver === lastSyncedVersion) return;
-    lastSyncedStepId = sid;
-    lastSyncedVersion = ver;
-    const step = untracked(() => props.step);
-    batch(() => {
-      toolArgDrafts.set(draftsFromArgs(step.args));
-      toolArgErrors.set({});
-      newArgKey.set("");
-    });
+  const syncKey = computed(() => `${props.step.id}:${props.hydrateVersion}`);
+  const newArgKey = linkedSignal(() => {
+    void syncKey();
+    return "";
+  });
+  const toolArgDrafts = linkedSignal<Record<string, string>>(() => {
+    void syncKey();
+    return untracked(() => draftsFromArgs(props.step.args));
+  });
+  const toolArgErrors = linkedSignal<Record<string, string | null>>(() => {
+    void syncKey();
+    return {};
   });
 
   const toolOptions = () => buildToolOptions(props.tools, props.step.tool);
@@ -379,17 +372,10 @@ export interface SubworkflowBasicSectionProps {
 }
 
 export function SubworkflowBasicSection(props: SubworkflowBasicSectionProps) {
-  const newArgKey = signal("");
-  let lastSyncedStepId: string | null = null;
-  let lastSyncedVersion = -1;
-
-  effect(() => {
-    const sid = props.step.id;
-    const ver = props.hydrateVersion;
-    if (sid === lastSyncedStepId && ver === lastSyncedVersion) return;
-    lastSyncedStepId = sid;
-    lastSyncedVersion = ver;
-    newArgKey.set("");
+  const syncKey = computed(() => `${props.step.id}:${props.hydrateVersion}`);
+  const newArgKey = linkedSignal(() => {
+    void syncKey();
+    return "";
   });
 
   const workspaceWorkflowOptions = () =>
@@ -543,17 +529,10 @@ export interface CaseMapDispatchSectionProps {
 }
 
 export function CaseMapDispatchSection(props: CaseMapDispatchSectionProps) {
-  const caseRows = signal<CaseRow[]>([]);
-  let lastSyncedStepId: string | null = null;
-  let lastSyncedVersion = -1;
-
-  effect(() => {
-    const sid = props.step.id;
-    const ver = props.hydrateVersion;
-    if (sid === lastSyncedStepId && ver === lastSyncedVersion) return;
-    lastSyncedStepId = sid;
-    lastSyncedVersion = ver;
-    caseRows.set(casesToRows(untracked(() => props.step.cases)));
+  const syncKey = computed(() => `${props.step.id}:${props.hydrateVersion}`);
+  const caseRows = linkedSignal<CaseRow[]>(() => {
+    void syncKey();
+    return untracked(() => casesToRows(props.step.cases));
   });
 
   const toolOptions = () => buildToolOptions(props.tools, props.step.tool);

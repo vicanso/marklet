@@ -39,6 +39,7 @@ import {
   CodeBlock,
   Collapsible,
   colors,
+  computeDiffStats,
   confirmDestructiveAction,
   corner,
   DisclosureButton,
@@ -366,6 +367,21 @@ function ResolvedApprovalSummary(props: { approval: ApprovalRequestRecord }) {
             <Icon name="shield" size={14} tint={colors.muted} />
             <Badge size="sm" label={props.approval.tool_name} variant="neutral" />
             <Badge size="sm" label={badgeLabel()} variant={badgeVariant()} />
+            {() => {
+              if (!hasEditedArgsDiff(props.approval.arguments, props.approval.edited_args)) return null;
+              const stats = computeDiffStats(
+                formatJsonPretty(props.approval.arguments),
+                formatJsonPretty(props.approval.edited_args),
+              );
+              if (stats.added === 0 && stats.deleted === 0) return null;
+              return (
+                <Badge
+                  size="sm"
+                  variant="info"
+                  label={`+${stats.added} / -${stats.deleted}`}
+                />
+              );
+            }}
             <Text style={{ flex: 1, fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>
               {props.approval.status === "expired"
                 ? L(

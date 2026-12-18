@@ -142,9 +142,10 @@ function isIsolatedOrigin(source?: string | null, originKind?: string | null): b
 }
 
 /** Build native menu bar Tray title, tooltip, and click-to-open MenuItem tree from reactive store state. */
-export function buildTrayDescriptor(
+function buildMenuDescriptor(
   state: TrayMenuState,
   actions: TrayMenuCallbacks,
+  opts: { includeMute: boolean; includeQuit: boolean },
 ): TrayDescriptor {
   const wfTitleByName = new Map<string, string>();
   for (const wf of state.workflows) {
@@ -500,7 +501,7 @@ export function buildTrayDescriptor(
     });
   }
 
-  if (actions.onSetNotificationMode) {
+  if (opts.includeMute && actions.onSetNotificationMode) {
     menu.push({ type: "separator" });
     const muted = state.notificationMode === "muted";
     menu.push({
@@ -510,11 +511,13 @@ export function buildTrayDescriptor(
     });
   }
 
-  menu.push({ type: "separator" });
-  menu.push({
-    label: L("Quit Marklet", "退出 Marklet"),
-    onSelect: actions.onQuit,
-  });
+  if (opts.includeQuit) {
+    menu.push({ type: "separator" });
+    menu.push({
+      label: L("Quit Marklet", "退出 Marklet"),
+      onSelect: actions.onQuit,
+    });
+  }
 
   return {
     tooltip: L("Marklet Workflow Engine", "Marklet 工作流引擎"),
@@ -522,4 +525,20 @@ export function buildTrayDescriptor(
     menu,
     nextExpiryAtMs,
   };
+}
+
+/** Build native menu bar Tray title, tooltip, and click-to-open MenuItem tree from reactive store state. */
+export function buildTrayDescriptor(
+  state: TrayMenuState,
+  actions: TrayMenuCallbacks,
+): TrayDescriptor {
+  return buildMenuDescriptor(state, actions, { includeMute: true, includeQuit: true });
+}
+
+/** Build macOS Dock icon menu items from reactive store state (omitting Quit/Mute owned by OS & Tray). */
+export function buildDockMenuItems(
+  state: TrayMenuState,
+  actions: TrayMenuCallbacks,
+): MenuItem[] {
+  return buildMenuDescriptor(state, actions, { includeMute: false, includeQuit: false }).menu;
 }

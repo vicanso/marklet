@@ -133,8 +133,14 @@ export function McpEditorDialog(props: {
       url: transport() === "streamable_http" ? normalizedHttpUrl : undefined,
       headers: transport() === "streamable_http" ? parseKeyValueLines(headersText(), ":") : undefined,
       require_approval_tools: approvalList,
+      ...(props.initial?.tool_output_schemas
+        ? { tool_output_schemas: props.initial.tool_output_schemas }
+        : {}),
       timeout_ms: Number.isFinite(parsedTimeout) && parsedTimeout >= 100 ? parsedTimeout : 15000,
       max_output_chars: Number.isFinite(parsedMaxChars) && parsedMaxChars >= 200 ? parsedMaxChars : 32000,
+      ...(props.initial?.refresh_interval_secs !== undefined
+        ? { refresh_interval_secs: props.initial.refresh_interval_secs }
+        : {}),
     };
 
     if (payload.transport === "stdio" && !payload.command) {

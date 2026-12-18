@@ -1,4 +1,4 @@
-import { effect, signal, Text, View } from "nsh";
+import { computed, linkedSignal, signal, Text, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { getKvCachePrefs, updateKvCachePrefs } from "../lib/preferences";
 import {
@@ -211,24 +211,30 @@ function RedisConnectionFields(props: {
 
 /** Global Engine KV Cache defaults card stored in `<marklet_home>/config/preferences.yaml`. */
 export function GlobalKvCacheCard() {
-  const initial = getKvCachePrefs();
-  const backendDraft = signal<KvCacheBackend>(initial.backend);
-  const urlDraft = signal(initial.redisUrl);
-  const prefixDraft = signal(initial.keyPrefix);
-  const timeoutDraft = signal(initial.timeoutMs);
-  const fallbackDraft = signal<KvFallbackPolicy>(initial.fallback);
+  const prefsKey = computed(() => JSON.stringify(getKvCachePrefs()));
+  const backendDraft = linkedSignal<KvCacheBackend>(() => {
+    void prefsKey();
+    return untracked(() => getKvCachePrefs().backend);
+  });
+  const urlDraft = linkedSignal(() => {
+    void prefsKey();
+    return untracked(() => getKvCachePrefs().redisUrl);
+  });
+  const prefixDraft = linkedSignal(() => {
+    void prefsKey();
+    return untracked(() => getKvCachePrefs().keyPrefix);
+  });
+  const timeoutDraft = linkedSignal(() => {
+    void prefsKey();
+    return untracked(() => getKvCachePrefs().timeoutMs);
+  });
+  const fallbackDraft = linkedSignal<KvFallbackPolicy>(() => {
+    void prefsKey();
+    return untracked(() => getKvCachePrefs().fallback);
+  });
   const testing = signal(false);
   const saving = signal(false);
   const testResult = signal<KvConnectionTestResult | null>(null);
-
-  effect(() => {
-    const prefs = getKvCachePrefs();
-    backendDraft.set(prefs.backend);
-    urlDraft.set(prefs.redisUrl);
-    prefixDraft.set(prefs.keyPrefix);
-    timeoutDraft.set(prefs.timeoutMs);
-    fallbackDraft.set(prefs.fallback);
-  });
 
   const handleTest = async () => {
     if (testing()) return;
@@ -384,40 +390,55 @@ export function GlobalKvCacheCard() {
 
 /** Workspace-scoped KV Cache override card stored in `config/workspace.yaml`. */
 export function WorkspaceKvCacheCard() {
-  const modeDraft = signal<KvCacheMode>("inherit");
-  const urlDraft = signal("");
-  const prefixDraft = signal("");
-  const timeoutDraft = signal(1500);
-  const fallbackDraft = signal<KvFallbackPolicy>("error");
+  const cfgKey = computed(() => {
+    const cfg = getWorkspaceConfig();
+    if (!cfg) return "";
+    return JSON.stringify([cfg.configured_kv_cache ?? null, cfg.kv_cache ?? null]);
+  });
+  const modeDraft = linkedSignal<KvCacheMode>(() => {
+    void cfgKey();
+    return untracked(() => {
+      const rawMode = getWorkspaceConfig()?.configured_kv_cache?.mode;
+      if (
+        rawMode === "local" ||
+        rawMode === "redis" ||
+        rawMode === "redis_cluster" ||
+        rawMode === "inherit"
+      ) {
+        return rawMode;
+      }
+      return "inherit";
+    });
+  });
+  const urlDraft = linkedSignal(() => {
+    void cfgKey();
+    return untracked(() => getWorkspaceConfig()?.configured_kv_cache?.redis_url ?? "");
+  });
+  const prefixDraft = linkedSignal(() => {
+    void cfgKey();
+    return untracked(() => getWorkspaceConfig()?.configured_kv_cache?.key_prefix ?? "");
+  });
+  const timeoutDraft = linkedSignal(() => {
+    void cfgKey();
+    return untracked(() => {
+      const cfg = getWorkspaceConfig();
+      return cfg?.configured_kv_cache?.timeout_ms ?? cfg?.kv_cache?.timeout_ms ?? 1500;
+    });
+  });
+  const fallbackDraft = linkedSignal<KvFallbackPolicy>(() => {
+    void cfgKey();
+    return untracked(() => {
+      const cfg = getWorkspaceConfig();
+      const raw = cfg?.configured_kv_cache;
+      const eff = cfg?.kv_cache;
+      return raw?.fallback === "local" || raw?.fallback === "error"
+        ? raw.fallback
+        : eff?.fallback ?? "error";
+    });
+  });
   const testing = signal(false);
   const saving = signal(false);
   const testResult = signal<KvConnectionTestResult | null>(null);
-
-  effect(() => {
-    const cfg = getWorkspaceConfig();
-    if (!cfg) return;
-    const raw = cfg.configured_kv_cache;
-    const eff = cfg.kv_cache;
-    const rawMode = raw?.mode;
-    if (
-      rawMode === "local" ||
-      rawMode === "redis" ||
-      rawMode === "redis_cluster" ||
-      rawMode === "inherit"
-    ) {
-      modeDraft.set(rawMode);
-    } else {
-      modeDraft.set("inherit");
-    }
-    urlDraft.set(raw?.redis_url ?? "");
-    prefixDraft.set(raw?.key_prefix ?? "");
-    timeoutDraft.set(raw?.timeout_ms ?? eff?.timeout_ms ?? 1500);
-    fallbackDraft.set(
-      raw?.fallback === "local" || raw?.fallback === "error"
-        ? raw.fallback
-        : eff?.fallback ?? "error",
-    );
-  });
 
   const handleTest = async () => {
     if (testing()) return;

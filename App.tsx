@@ -25,7 +25,7 @@ import {
   setNotificationMode,
 } from "./src/lib/preferences";
 import { parseQuickTriggerUrl } from "./src/lib/quickTriggerUrl";
-import { buildTrayDescriptor } from "./src/lib/trayMenu";
+import { buildDockMenuItems, buildTrayDescriptor, type TrayMenuCallbacks, type TrayMenuState } from "./src/lib/trayMenu";
 import { OverviewPage } from "./src/pages/OverviewPage";
 import { SessionsPage } from "./src/pages/SessionsPage";
 import { SettingsPage } from "./src/pages/SettingsPage";
@@ -93,6 +93,8 @@ import {
   togglePanelColumn,
 } from "./src/store/appStore";
 import {
+  actionShortcutLabel,
+  APP_ACTIONS,
   AppToastStack,
   Button,
   colors,
@@ -100,30 +102,42 @@ import {
   CommandPalette,
   Empty,
   IconButton,
+  PageBarTrailingContext,
   pageShadow,
   pushToast,
-  setPageBarTrailing,
   size,
   Spinner,
   SplitPane,
   SplitPaneGroup,
 } from "./src/ui";
 
+let appKeymapLoaded = false;
+
+function ensureAppKeymapLoaded() {
+  if (appKeymapLoaded) return;
+  appKeymapLoaded = true;
+  keymap.load([
+    {
+      bindings: {
+        "mod+b": APP_ACTIONS.toggleSidebar,
+        "mod+\\": APP_ACTIONS.togglePanels,
+        "mod+k": APP_ACTIONS.commandPalette,
+        "mod+n": APP_ACTIONS.newRun,
+        "mod+s": APP_ACTIONS.saveWorkflow,
+        "mod+enter": APP_ACTIONS.runWorkflow,
+        "mod+1": APP_ACTIONS.navOverview,
+        "mod+2": APP_ACTIONS.navRuns,
+        "mod+3": APP_ACTIONS.navWorkflows,
+        "mod+4": APP_ACTIONS.navTools,
+        "mod+5": APP_ACTIONS.navSettings,
+        "mod+,": APP_ACTIONS.navSettings,
+      },
+    },
+  ]);
+}
+
 function WorkbenchShell() {
-  setPageBarTrailing(() =>
-    isPanelCapableSection(activeSection()) ? (
-      <IconButton
-        testID="toggle-workspace-panels-btn"
-        icon="panel-right"
-        size="sm"
-        selected={isRightPanelVisible()}
-        shortcut={keymap.label("mod+\\")}
-        label={L("Toggle Workspace Panel", "切换工作区面板")}
-        onPress={togglePanelColumn}
-      />
-    ) : null,
-  );
-  cleanup(() => setPageBarTrailing(null));
+  ensureAppKeymapLoaded();
 
   effect(() => {
     if (!isBooted()) return;
@@ -148,30 +162,24 @@ function WorkbenchShell() {
     }
   });
 
-  keymap.bind({
-    "mod+b": () => setSidebarOpen(!isSidebarOpen()),
-    "mod+\\": () => togglePanelColumn(),
-    "mod+k": () => setCommandPaletteOpen(!isCommandPaletteOpen()),
-    "mod+1": () => selectSection("overview"),
-    "mod+2": () => {
-      selectSection("sessions");
-      closeRunDetail();
-    },
-    "mod+3": () => {
-      selectSection("workflows");
-      closeWorkflowEditor();
-    },
-    "mod+4": () => selectSection("tools"),
-    "mod+5": () => {
-      setCustomizeTabActive(false);
-      selectSection("settings");
-    },
-    "mod+,": () => {
-      setCustomizeTabActive(false);
-      selectSection("settings");
-    },
-    "mod+n": () => setNewRunModalOpen(true),
+  keymap.onAction(APP_ACTIONS.toggleSidebar, () => setSidebarOpen(!isSidebarOpen()));
+  keymap.onAction(APP_ACTIONS.togglePanels, () => togglePanelColumn());
+  keymap.onAction(APP_ACTIONS.commandPalette, () => setCommandPaletteOpen(!isCommandPaletteOpen()));
+  keymap.onAction(APP_ACTIONS.navOverview, () => selectSection("overview"));
+  keymap.onAction(APP_ACTIONS.navRuns, () => {
+    selectSection("sessions");
+    closeRunDetail();
   });
+  keymap.onAction(APP_ACTIONS.navWorkflows, () => {
+    selectSection("workflows");
+    closeWorkflowEditor();
+  });
+  keymap.onAction(APP_ACTIONS.navTools, () => selectSection("tools"));
+  keymap.onAction(APP_ACTIONS.navSettings, () => {
+    setCustomizeTabActive(false);
+    selectSection("settings");
+  });
+  keymap.onAction(APP_ACTIONS.newRun, () => setNewRunModalOpen(true));
 
   const commandItems = (): CommandItem[] => {
     const navGroup = L("Navigation", "导航");
@@ -390,7 +398,22 @@ function WorkbenchShell() {
   };
 
   return (
-    <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.sidebar, overflow: "hidden" }}>
+    <PageBarTrailingContext.Provider
+      value={() =>
+        isPanelCapableSection(activeSection()) ? (
+          <IconButton
+            testID="toggle-workspace-panels-btn"
+            icon="panel-right"
+            size="sm"
+            selected={isRightPanelVisible()}
+            shortcut={actionShortcutLabel(APP_ACTIONS.togglePanels, "mod+\\")}
+            label={L("Toggle Workspace Panel", "切换工作区面板")}
+            onPress={togglePanelColumn}
+          />
+        ) : null
+      }
+    >
+      <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.sidebar, overflow: "hidden" }}>
       <If when={isSidebarOpen()}>
         <View style={{ width: size.sidebar }}>
           <Sidebar />
@@ -490,7 +513,8 @@ function WorkbenchShell() {
         />
       </If>
       <AppToastStack />
-    </View>
+      </View>
+    </PageBarTrailingContext.Provider>
   );
 }
 
@@ -554,7 +578,14 @@ function App() {
         trayExpiryTimer = null;
       }
     };
-    cleanup(clearTrayExpiryTimer);
+    cleanup(() => {
+      clearTrayExpiryTimer();
+      try {
+        Menu.setDockMenu(null);
+      } catch {
+        // Ignore on hosts without a Dock menu
+      }
+    });
 
     const shutdownAndQuit = async () => {
       if (quitting) return;
@@ -774,83 +805,83 @@ function App() {
         workspaceName: wsNameById.get(d.workspaceId),
       }));
 
-      const tray = buildTrayDescriptor(
-        {
-          workspaceName: activeWs?.name,
-          daemonHealth,
-          bootError,
-          runningCount,
-          maturedRunningTraceIds,
-          liveRunRecords,
-          serviceStatuses,
-          pendingApprovals,
-          pendingHumanInputs,
-          problemWorkflowCount,
-          pinnedPresets,
-          sessions,
-          workflows,
-          nowMs,
-          notificationMode,
-          detachedPanels: trayDetachedPanels,
+      const trayState: TrayMenuState = {
+        workspaceName: activeWs?.name,
+        daemonHealth,
+        bootError,
+        runningCount,
+        maturedRunningTraceIds,
+        liveRunRecords,
+        serviceStatuses,
+        pendingApprovals,
+        pendingHumanInputs,
+        problemWorkflowCount,
+        pinnedPresets,
+        sessions,
+        workflows,
+        nowMs,
+        notificationMode,
+        detachedPanels: trayDetachedPanels,
+      };
+      const trayCallbacks: TrayMenuCallbacks = {
+        onShowWindow: revealMainWindow,
+        onOpenOverview: () => {
+          revealMainWindow();
+          selectSection("overview");
         },
-        {
-          onShowWindow: revealMainWindow,
-          onOpenOverview: () => {
-            revealMainWindow();
-            selectSection("overview");
-          },
-          onOpenOverviewProblems: () => {
-            revealMainWindow();
-            openOverviewProblems();
-          },
-          onOpenRunsList: () => {
-            revealMainWindow();
-            selectSection("sessions");
-            closeRunDetail();
-          },
-          onOpenRunDetail: (traceId) => {
-            revealMainWindow();
-            void openRunDetail(traceId);
-          },
-          onOpenEngineSettings: () => {
-            revealMainWindow();
-            setCustomizeTabActive(false);
-            setSettingsTab("engine");
-            selectSection("settings");
-          },
-          onOpenBackgroundServices: () => {
-            revealMainWindow();
-            setToolsTab("services");
-            selectSection("tools");
-          },
-          onNewRun: () => {
-            revealMainWindow();
-            setNewRunModalOpen(true);
-          },
-          onLaunchPreset: (preset) => {
-            revealMainWindow();
-            void startWorkflowRun({
-              workspaceId: getActiveWorkspaceId(),
-              workflowName: preset.workflow,
-              input: preset.input,
-              source: "studio",
-              origin: "manual",
-              switchToSessions: true,
-            }).catch((err) => {
-              pushToast({
-                title: L(`Failed to run "${preset.title}"`, `启动「${preset.title}」失败`),
-                description: err instanceof Error ? err.message : String(err),
-                tone: "danger",
-              });
+        onOpenOverviewProblems: () => {
+          revealMainWindow();
+          openOverviewProblems();
+        },
+        onOpenRunsList: () => {
+          revealMainWindow();
+          selectSection("sessions");
+          closeRunDetail();
+        },
+        onOpenRunDetail: (traceId) => {
+          revealMainWindow();
+          void openRunDetail(traceId);
+        },
+        onOpenEngineSettings: () => {
+          revealMainWindow();
+          setCustomizeTabActive(false);
+          setSettingsTab("engine");
+          selectSection("settings");
+        },
+        onOpenBackgroundServices: () => {
+          revealMainWindow();
+          setToolsTab("services");
+          selectSection("tools");
+        },
+        onNewRun: () => {
+          revealMainWindow();
+          setNewRunModalOpen(true);
+        },
+        onLaunchPreset: (preset) => {
+          revealMainWindow();
+          void startWorkflowRun({
+            workspaceId: getActiveWorkspaceId(),
+            workflowName: preset.workflow,
+            input: preset.input,
+            source: "studio",
+            origin: "manual",
+            switchToSessions: true,
+          }).catch((err) => {
+            pushToast({
+              title: L(`Failed to run "${preset.title}"`, `启动「${preset.title}」失败`),
+              description: err instanceof Error ? err.message : String(err),
+              tone: "danger",
             });
-          },
-          onSetNotificationMode: (mode) => setNotificationMode(mode),
-          onFocusDetachedPanel: (workspaceId, panelName) =>
-            focusDetachedPanel(panelName, workspaceId),
-          onDockAllDetachedPanels: () => void dockAllDetachedPanels({ focusMain: true }),
-          onQuit: () => void shutdownAndQuit(),
+          });
         },
-      );
+        onSetNotificationMode: (mode) => setNotificationMode(mode),
+        onFocusDetachedPanel: (workspaceId, panelName) =>
+          focusDetachedPanel(panelName, workspaceId),
+        onDockAllDetachedPanels: () => void dockAllDetachedPanels({ focusMain: true }),
+        onQuit: () => void shutdownAndQuit(),
+      };
+
+      const tray = buildTrayDescriptor(trayState, trayCallbacks);
 
       Tray.set({
         icon: trayIcon,
@@ -858,6 +889,12 @@ function App() {
         title: tray.title,
         menu: tray.menu,
       });
+
+      try {
+        Menu.setDockMenu(buildDockMenuItems(trayState, trayCallbacks));
+      } catch {
+        // Ignore on platforms/hosts without Dock menus
+      }
 
       clearTrayExpiryTimer();
       if (tray.nextExpiryAtMs !== null) {

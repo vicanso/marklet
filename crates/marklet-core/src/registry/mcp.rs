@@ -1,16 +1,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{oneshot, Mutex, RwLock};
+use tokio::sync::{oneshot, Mutex, Notify, RwLock};
 
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::{McpServerConfig, McpTransport};
@@ -35,7 +35,7 @@ fn default_discovered_max_output_chars() -> usize {
     32_000
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpDiscoveredTool {
     pub server_name: String,
     pub tool_name: String,
@@ -49,6 +49,14 @@ pub struct McpDiscoveredTool {
     pub timeout_ms: u64,
     #[serde(default = "default_discovered_max_output_chars")]
     pub max_output_chars: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpRefreshOutcome {
+    Skipped,
+    Unchanged,
+    ToolsChanged,
+    Disconnected,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +73,7 @@ struct StdioConnection {
     writer: Mutex<Box<dyn AsyncWrite + Unpin + Send>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     next_id: AtomicU64,
+    tools_dirty: Arc<AtomicBool>,
     _child: Mutex<Option<Child>>,
     _reader_task: tokio::task::JoinHandle<()>,
 }
@@ -88,12 +97,14 @@ struct ManagedServer {
     status: McpServerStatus,
     discovered: Vec<McpDiscoveredTool>,
     transport: Option<ClientTransport>,
+    last_refreshed_at: Option<Instant>,
 }
 
 pub struct McpPool {
     servers: RwLock<BTreeMap<String, ManagedServer>>,
     connect_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     http_client: reqwest::Client,
+    list_changed_notify: Arc<Notify>,
 }
 
 impl Default for McpPool {
@@ -112,7 +123,12 @@ impl McpPool {
                 .timeout(Duration::from_secs(30))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
+            list_changed_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn list_changed_notify(&self) -> Arc<Notify> {
+        self.list_changed_notify.clone()
     }
 
     async fn server_connect_lock(&self, server_name: &str) -> Arc<Mutex<()>> {
@@ -146,6 +162,7 @@ impl McpPool {
                     },
                     discovered: Vec::new(),
                     transport: None,
+                    last_refreshed_at: None,
                 },
             );
         }
@@ -220,6 +237,7 @@ impl McpPool {
                         },
                         discovered: Vec::new(),
                         transport: None,
+                        last_refreshed_at: None,
                     },
                 );
             }
@@ -294,9 +312,15 @@ impl McpPool {
             (entry.config.clone(), entry.workspace_dir.clone())
         };
 
-        let result =
-            connect_and_discover(&cfg, &workspace_dir, resolver, redactor, &self.http_client)
-                .await;
+        let result = connect_and_discover(
+            &cfg,
+            &workspace_dir,
+            resolver,
+            redactor,
+            &self.http_client,
+            &self.list_changed_notify,
+        )
+        .await;
 
         let mut guard = self.servers.write().await;
         let entry = guard
@@ -310,6 +334,7 @@ impl McpPool {
                 entry.status.connected_at = Some(Utc::now().to_rfc3339());
                 entry.discovered = tools;
                 entry.transport = Some(transport);
+                entry.last_refreshed_at = Some(Instant::now());
             }
             Err(err) => {
                 entry.status.state = McpServerState::Error;
@@ -318,6 +343,130 @@ impl McpPool {
             }
         }
         Ok(entry.status.clone())
+    }
+
+    pub async fn due_refresh_servers(
+        &self,
+        now: Instant,
+        interval_override: Option<Duration>,
+    ) -> (Vec<String>, Option<Duration>) {
+        let guard = self.servers.read().await;
+        let mut due = Vec::new();
+        let mut min_wait: Option<Duration> = None;
+        let mut configured_min_interval: Option<Duration> = None;
+
+        for entry in guard.values() {
+            let periodic_interval = if entry.config.refresh_interval_secs == 0 {
+                None
+            } else {
+                Some(
+                    interval_override
+                        .unwrap_or_else(|| Duration::from_secs(entry.config.refresh_interval_secs)),
+                )
+            };
+            if let Some(iv) = periodic_interval {
+                configured_min_interval =
+                    Some(configured_min_interval.map_or(iv, |cur| cur.min(iv)));
+            }
+            if entry.status.state != McpServerState::Connected || entry.transport.is_none() {
+                continue;
+            }
+            let dirty = matches!(
+                &entry.transport,
+                Some(ClientTransport::Stdio(conn)) if conn.tools_dirty.swap(false, Ordering::SeqCst)
+            );
+            let mut is_due = dirty;
+            if let Some(iv) = periodic_interval {
+                let last = entry.last_refreshed_at.unwrap_or(now);
+                let elapsed = now.saturating_duration_since(last);
+                if elapsed >= iv {
+                    is_due = true;
+                } else {
+                    let rem = iv - elapsed;
+                    min_wait = Some(min_wait.map_or(rem, |cur| cur.min(rem)));
+                }
+            }
+            if is_due {
+                due.push(entry.config.name.clone());
+            }
+        }
+
+        if min_wait.is_none() {
+            min_wait = configured_min_interval;
+        }
+        (due, min_wait)
+    }
+
+    pub async fn refresh_server_tools(
+        &self,
+        server_name: &str,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) -> McpRefreshOutcome {
+        let (cfg, transport, prev_discovered) = {
+            let guard = self.servers.read().await;
+            let Some(entry) = guard.get(server_name) else {
+                return McpRefreshOutcome::Skipped;
+            };
+            if entry.status.state != McpServerState::Connected {
+                return McpRefreshOutcome::Skipped;
+            }
+            let Some(ref t) = entry.transport else {
+                return McpRefreshOutcome::Skipped;
+            };
+            let cloned = match t {
+                ClientTransport::Stdio(c) => ClientTransport::Stdio(c.clone()),
+                ClientTransport::Http(c) => ClientTransport::Http(c.clone()),
+            };
+            (entry.config.clone(), cloned, entry.discovered.clone())
+        };
+
+        match rpc_request(&transport, "tools/list", json!({}), cfg.timeout_ms).await {
+            Ok(list_res) => {
+                let next_tools = parse_discovered_tools(&cfg, &list_res);
+                let mut guard = self.servers.write().await;
+                let Some(entry) = guard.get_mut(server_name) else {
+                    return McpRefreshOutcome::Skipped;
+                };
+                if entry.config != cfg || entry.status.state != McpServerState::Connected {
+                    return McpRefreshOutcome::Skipped;
+                }
+                entry.last_refreshed_at = Some(Instant::now());
+                if entry.discovered == next_tools {
+                    return McpRefreshOutcome::Unchanged;
+                }
+                entry.status.tools = next_tools.iter().map(|t| t.qualified_name.clone()).collect();
+                entry.status.last_error = None;
+                entry.discovered = next_tools;
+                McpRefreshOutcome::ToolsChanged
+            }
+            Err(err) => {
+                if should_reconnect_after_error(&transport, &err) {
+                    let _ = self.reconnect(server_name, resolver, redactor).await;
+                    let guard = self.servers.read().await;
+                    let Some(entry) = guard.get(server_name) else {
+                        return McpRefreshOutcome::Skipped;
+                    };
+                    if entry.status.state == McpServerState::Connected {
+                        if entry.discovered != prev_discovered {
+                            McpRefreshOutcome::ToolsChanged
+                        } else {
+                            McpRefreshOutcome::Unchanged
+                        }
+                    } else {
+                        McpRefreshOutcome::Disconnected
+                    }
+                } else {
+                    let mut guard = self.servers.write().await;
+                    if let Some(entry) = guard.get_mut(server_name) {
+                        if entry.config == cfg && entry.status.state == McpServerState::Connected {
+                            entry.last_refreshed_at = Some(Instant::now());
+                        }
+                    }
+                    McpRefreshOutcome::Skipped
+                }
+            }
+        }
     }
 
     pub async fn statuses(&self) -> Vec<McpServerStatus> {
@@ -494,11 +643,19 @@ async fn connect_and_discover(
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
     http_client: &reqwest::Client,
+    list_changed_notify: &Arc<Notify>,
 ) -> Result<(ClientTransport, Vec<McpDiscoveredTool>), String> {
     let mut http_ctx: Option<(String, BTreeMap<String, String>)> = None;
     let mut transport = match cfg.transport {
         McpTransport::Stdio => {
-            let conn = connect_stdio(cfg, workspace_dir, resolver, redactor).await?;
+            let conn = connect_stdio(
+                cfg,
+                workspace_dir,
+                resolver,
+                redactor,
+                list_changed_notify.clone(),
+            )
+            .await?;
             ClientTransport::Stdio(conn)
         }
         McpTransport::StreamableHttp => {
@@ -559,6 +716,11 @@ async fn connect_and_discover(
     let _ = rpc_notify(&transport, "notifications/initialized", json!({})).await;
 
     let list_res = rpc_request(&transport, "tools/list", json!({}), cfg.timeout_ms).await?;
+    let discovered = parse_discovered_tools(cfg, &list_res);
+    Ok((transport, discovered))
+}
+
+fn parse_discovered_tools(cfg: &McpServerConfig, list_res: &Value) -> Vec<McpDiscoveredTool> {
     let raw_tools = list_res
         .get("tools")
         .and_then(|v| v.as_array())
@@ -605,7 +767,7 @@ async fn connect_and_discover(
         });
     }
 
-    Ok((transport, discovered))
+    discovered
 }
 
 async fn connect_stdio(
@@ -613,6 +775,7 @@ async fn connect_stdio(
     workspace_dir: &Path,
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
+    list_changed_notify: Arc<Notify>,
 ) -> Result<Arc<StdioConnection>, String> {
     let raw_cmd = cfg
         .command
@@ -623,7 +786,7 @@ async fn connect_stdio(
         raw_cmd == "marklet" && cfg.args.len() == 1 && cfg.args[0] == "mcp-demo";
     if is_demo_command {
         // Built-in demo MCP runs strictly in-process so desktop `.app` bundles never spawn a second GUI instance.
-        return Ok(spawn_inprocess_demo_mcp());
+        return Ok(spawn_inprocess_demo_mcp(list_changed_notify));
     }
 
     if let Some(resolved_exe) = resolve_stdio_command(raw_cmd, workspace_dir) {
@@ -672,19 +835,24 @@ async fn connect_stdio(
                     .stdout
                     .take()
                     .ok_or_else(|| "failed to open MCP stdout".to_string())?;
-                return Ok(spawn_stdio_transport(stdin, stdout, Some(child)));
+                return Ok(spawn_stdio_transport(
+                    stdin,
+                    stdout,
+                    Some(child),
+                    list_changed_notify,
+                ));
             }
             Err(err) if is_demo_command => {
                 let _ = err;
                 // Fall back seamlessly to in-process demo MCP server duplex pipe
-                return Ok(spawn_inprocess_demo_mcp());
+                return Ok(spawn_inprocess_demo_mcp(list_changed_notify));
             }
             Err(err) => {
                 return Err(format!("failed to spawn MCP command `{raw_cmd}`: {err}"));
             }
         }
     } else if is_demo_command {
-        return Ok(spawn_inprocess_demo_mcp());
+        return Ok(spawn_inprocess_demo_mcp(list_changed_notify));
     } else {
         return Err(format!("MCP command `{raw_cmd}` not found in PATH"));
     }
@@ -741,19 +909,20 @@ fn resolve_stdio_command(raw_cmd: &str, workspace_dir: &Path) -> Option<PathBuf>
     None
 }
 
-fn spawn_inprocess_demo_mcp() -> Arc<StdioConnection> {
+fn spawn_inprocess_demo_mcp(list_changed_notify: Arc<Notify>) -> Arc<StdioConnection> {
     let (client_read, server_write) = tokio::io::duplex(64 * 1024);
     let (server_read, client_write) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let _ = serve_demo_mcp_io(server_read, server_write).await;
     });
-    spawn_stdio_transport(client_write, client_read, None)
+    spawn_stdio_transport(client_write, client_read, None, list_changed_notify)
 }
 
 fn spawn_stdio_transport<W, R>(
     writer: W,
     reader: R,
     child: Option<Child>,
+    list_changed_notify: Arc<Notify>,
 ) -> Arc<StdioConnection>
 where
     W: AsyncWrite + Unpin + Send + 'static,
@@ -762,6 +931,8 @@ where
     let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let pending_clone = pending.clone();
+    let tools_dirty = Arc::new(AtomicBool::new(false));
+    let tools_dirty_clone = tools_dirty.clone();
 
     let reader_task = tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
@@ -790,6 +961,11 @@ where
                         let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
                     }
                 }
+            } else if msg.get("method").and_then(|v| v.as_str())
+                == Some("notifications/tools/list_changed")
+            {
+                tools_dirty_clone.store(true, Ordering::SeqCst);
+                list_changed_notify.notify_waiters();
             }
         }
         // Fail any remaining waiters on EOF
@@ -803,6 +979,7 @@ where
         writer: Mutex::new(Box::new(writer)),
         pending,
         next_id: AtomicU64::new(1),
+        tools_dirty,
         _child: Mutex::new(child),
         _reader_task: reader_task,
     })
@@ -1015,10 +1192,19 @@ async fn invoke_mcp_tool(
 mod tests {
     use super::{
         bare_origin_mcp_fallback, exact_child_file, is_http_reconnect_error,
-        normalize_streamable_http_url, McpPool, McpServerState,
+        normalize_streamable_http_url, spawn_stdio_transport, ClientTransport, ManagedServer,
+        McpPool, McpRefreshOutcome, McpServerState, McpServerStatus,
     };
-    use crate::config::tools::{McpServerConfig, McpTransport};
+    use crate::config::secrets::{SecretRedactor, SecretResolver};
+    use crate::config::tools::{
+        McpServerConfig, McpTransport, ToolsYamlFile, DEFAULT_MCP_REFRESH_INTERVAL_SECS,
+    };
+    use serde_json::json;
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     #[test]
     fn exact_child_file_respects_filename_case() {
@@ -1072,6 +1258,7 @@ mod tests {
                 tool_output_schemas: BTreeMap::new(),
                 timeout_ms: 5000,
                 max_output_chars: 32_000,
+                refresh_interval_secs: DEFAULT_MCP_REFRESH_INTERVAL_SECS,
                 source_file: None,
             }],
             dir.path(),
@@ -1084,5 +1271,199 @@ mod tests {
         assert_eq!(statuses[0].state, McpServerState::Connecting);
         assert!(statuses[0].tools.is_empty());
         assert!(pool.all_discovered_tools().await.is_empty());
+    }
+
+    #[test]
+    fn default_refresh_interval_is_300_and_skips_serializing_when_default() {
+        let yaml_default = r#"
+tools: []
+mcp_servers:
+  - name: team
+    transport: streamable_http
+    url: http://127.0.0.1:18976/mcp
+"#;
+        let parsed: ToolsYamlFile = serde_yaml::from_str(yaml_default).unwrap();
+        assert_eq!(
+            parsed.mcp_servers[0].refresh_interval_secs,
+            DEFAULT_MCP_REFRESH_INTERVAL_SECS
+        );
+        assert_eq!(parsed.mcp_servers[0].refresh_interval_secs, 300);
+
+        let serialized_default = serde_yaml::to_string(&parsed).unwrap();
+        assert!(
+            !serialized_default.contains("refresh_interval_secs"),
+            "default 300 should be omitted on serialize:\n{serialized_default}"
+        );
+
+        let yaml_custom = r#"
+tools: []
+mcp_servers:
+  - name: team
+    transport: streamable_http
+    url: http://127.0.0.1:18976/mcp
+    refresh_interval_secs: 60
+  - name: static_srv
+    transport: stdio
+    command: marklet
+    refresh_interval_secs: 0
+"#;
+        let parsed_custom: ToolsYamlFile = serde_yaml::from_str(yaml_custom).unwrap();
+        assert_eq!(parsed_custom.mcp_servers[0].refresh_interval_secs, 60);
+        assert_eq!(parsed_custom.mcp_servers[1].refresh_interval_secs, 0);
+
+        let serialized_custom = serde_yaml::to_string(&parsed_custom).unwrap();
+        assert!(serialized_custom.contains("refresh_interval_secs: 60"));
+        assert!(serialized_custom.contains("refresh_interval_secs: 0"));
+    }
+
+    #[tokio::test]
+    async fn stdio_list_changed_notification_marks_server_dirty_and_wakes_notify() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = McpPool::new();
+        let notify = pool.list_changed_notify();
+
+        let (client_read, mut server_write) = tokio::io::duplex(16 * 1024);
+        let (server_read, client_write) = tokio::io::duplex(16 * 1024);
+        let add_second_tool = Arc::new(AtomicBool::new(false));
+        let add_second_tool_srv = add_second_tool.clone();
+
+        let (tx_trigger, mut rx_trigger) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_read).lines();
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(()) = rx_trigger.recv() => {
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/tools/list_changed"
+                        });
+                        let mut s = serde_json::to_string(&notif).unwrap();
+                        s.push('\n');
+                        let _ = server_write.write_all(s.as_bytes()).await;
+                        let _ = server_write.flush().await;
+                    }
+                    line_res = lines.next_line() => {
+                        let Ok(Some(line)) = line_res else { break; };
+                        let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else { continue; };
+                        let Some(id) = req.get("id").cloned() else { continue; };
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        if method == "tools/list" {
+                            let mut tools = vec![json!({
+                                "name": "ping",
+                                "description": "Ping",
+                                "inputSchema": {"type": "object", "properties": {}}
+                            })];
+                            if add_second_tool_srv.load(Ordering::SeqCst) {
+                                tools.push(json!({
+                                    "name": "pong",
+                                    "description": "Pong",
+                                    "inputSchema": {"type": "object", "properties": {}}
+                                }));
+                            }
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "tools": tools }
+                            });
+                            let mut s = serde_json::to_string(&resp).unwrap();
+                            s.push('\n');
+                            let _ = server_write.write_all(s.as_bytes()).await;
+                            let _ = server_write.flush().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let conn = spawn_stdio_transport(client_write, client_read, None, notify.clone());
+        let cfg = McpServerConfig {
+            name: "stdio_mock".to_string(),
+            transport: McpTransport::Stdio,
+            command: Some("mock".to_string()),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            require_approval_tools: Vec::new(),
+            tool_output_schemas: BTreeMap::new(),
+            timeout_ms: 2000,
+            max_output_chars: 32_000,
+            refresh_interval_secs: 0, // disable periodic polling to prove list_changed alone drives refresh
+            source_file: None,
+        };
+        {
+            let mut guard = pool.servers.write().await;
+            guard.insert(
+                "stdio_mock".to_string(),
+                ManagedServer {
+                    config: cfg,
+                    workspace_dir: dir.path().to_path_buf(),
+                    status: McpServerStatus {
+                        name: "stdio_mock".to_string(),
+                        transport: McpTransport::Stdio,
+                        state: McpServerState::Connected,
+                        tools: vec!["stdio_mock.ping".to_string()],
+                        last_error: None,
+                        connected_at: Some("2026-01-01T00:00:00Z".to_string()),
+                    },
+                    discovered: Vec::new(),
+                    transport: Some(ClientTransport::Stdio(conn)),
+                    last_refreshed_at: Some(Instant::now()),
+                },
+            );
+        }
+
+        let resolver = SecretResolver::new(dir.path().to_path_buf(), Some(dir.path()));
+        let redactor = SecretRedactor::default();
+        assert_eq!(
+            pool.refresh_server_tools("stdio_mock", &resolver, &redactor)
+                .await,
+            McpRefreshOutcome::ToolsChanged
+        );
+        assert_eq!(pool.all_discovered_tools().await.len(), 1);
+        assert_eq!(
+            pool.refresh_server_tools("stdio_mock", &resolver, &redactor)
+                .await,
+            McpRefreshOutcome::Unchanged
+        );
+
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        add_second_tool.store(true, Ordering::SeqCst);
+        tx_trigger.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("notify should wake on list_changed");
+
+        let (due, next_wait) = pool.due_refresh_servers(Instant::now(), None).await;
+        assert_eq!(due, vec!["stdio_mock".to_string()]);
+        assert!(next_wait.is_none());
+
+        assert_eq!(
+            pool.refresh_server_tools("stdio_mock", &resolver, &redactor)
+                .await,
+            McpRefreshOutcome::ToolsChanged
+        );
+        let tools = pool.all_discovered_tools().await;
+        assert_eq!(tools.len(), 2);
+        assert!(tools.iter().any(|t| t.qualified_name == "stdio_mock.pong"));
+
+        let statuses = pool.statuses().await;
+        assert_eq!(
+            statuses[0].connected_at.as_deref(),
+            Some("2026-01-01T00:00:00Z"),
+            "in-place refresh should preserve connected_at"
+        );
+        assert_eq!(
+            pool.refresh_server_tools("stdio_mock", &resolver, &redactor)
+                .await,
+            McpRefreshOutcome::Unchanged
+        );
+
+        server_task.abort();
     }
 }

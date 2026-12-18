@@ -265,7 +265,8 @@ fn mcp_server_item_schema() -> Value {
             "require_approval_tools": { "type": "array", "items": { "type": "string" } },
             "tool_output_schemas": { "type": "object", "additionalProperties": { "type": "object" } },
             "timeout_ms": { "type": "integer", "minimum": 100 },
-            "max_output_chars": { "type": "integer", "minimum": 1 }
+            "max_output_chars": { "type": "integer", "minimum": 1 },
+            "refresh_interval_secs": { "type": "integer", "minimum": 0 }
         }
     })
 }

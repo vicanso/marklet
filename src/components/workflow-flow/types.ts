@@ -23,6 +23,22 @@ export interface CreatedStepsPayload {
   selectId: string;
 }
 
+export interface WorkflowStepDragPayload {
+  kind: "marklet-workflow-step";
+  stepId: string;
+  stepType: StepDefinition["type"];
+  sourceIndex: number;
+}
+
+export function isWorkflowStepDragPayload(value: unknown): value is WorkflowStepDragPayload {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { kind?: unknown }).kind === "marklet-workflow-step" &&
+    typeof (value as { stepId?: unknown }).stepId === "string"
+  );
+}
+
 export interface WorkflowFlowCanvasProps {
   doc: EditableWorkflowDoc;
   selectedTarget?: FlowSelectionTarget | null;

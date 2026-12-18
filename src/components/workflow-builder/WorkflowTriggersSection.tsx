@@ -1,4 +1,4 @@
-import { Clipboard, effect, signal, Text, View } from "nsh";
+import { Clipboard, computed, linkedSignal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { formatScheduleBadgeLabel } from "../../lib/workflowI18n";
 import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
@@ -37,21 +37,22 @@ export interface WorkflowTriggersSectionProps {
 const FILE_WATCH_EVENTS = ["create", "modify", "delete"] as const;
 
 export function WorkflowTriggersSection(props: WorkflowTriggersSectionProps) {
-  const copiedTriggerIdx = signal<number | null>(null);
-  const triggerPathsDraft = signal<Record<number, string>>({});
-  const triggerInputDraft = signal<Record<number, string>>({});
-  const triggerInputErrors = signal<Record<number, string | null>>({});
-  let lastWfName: string | null = props.doc.name;
-
-  effect(() => {
-    const name = props.doc.name;
-    if (name !== lastWfName) {
-      lastWfName = name;
-      triggerPathsDraft.set({});
-      triggerInputDraft.set({});
-      triggerInputErrors.set({});
-      copiedTriggerIdx.set(null);
-    }
+  const wfNameKey = computed(() => props.doc.name);
+  const copiedTriggerIdx = linkedSignal<number | null>(() => {
+    void wfNameKey();
+    return null;
+  });
+  const triggerPathsDraft = linkedSignal<Record<number, string>>(() => {
+    void wfNameKey();
+    return {};
+  });
+  const triggerInputDraft = linkedSignal<Record<number, string>>(() => {
+    void wfNameKey();
+    return {};
+  });
+  const triggerInputErrors = linkedSignal<Record<number, string | null>>(() => {
+    void wfNameKey();
+    return {};
   });
 
   const triggersList = (): TriggerConfig[] => props.doc.triggers ?? [];

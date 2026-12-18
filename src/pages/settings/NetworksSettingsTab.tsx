@@ -1,4 +1,4 @@
-import { effect, signal, Text, untracked, View } from "nsh";
+import { computed, linkedSignal, signal, Text, untracked, View } from "nsh";
 import { formatNetworkReasonLabel } from "../../components/NetworkEditorDialog";
 import { SecretRefInput } from "../../components/SecretRefInput";
 import { L } from "../../lib/i18n";
@@ -45,25 +45,24 @@ export function NetworksSettingsTab(props: {
   const savingYaml = signal(false);
   const refreshing = signal(false);
   const testingName = signal<string | null>(null);
-  const wsProvider = signal<string>(getGlobalWebSearchPrefs().provider || "disabled");
-  const wsApiKey = signal(getGlobalWebSearchPrefs().apiKey);
-  const wsBaseUrl = signal(getGlobalWebSearchPrefs().baseUrl);
-  const wsMaxResults = signal(getGlobalWebSearchPrefs().maxResults || 5);
-  const savingWebSearch = signal(false);
-
-  let lastHydratedWsKey = JSON.stringify(getGlobalWebSearchPrefs());
-  effect(() => {
-    const g = getGlobalWebSearchPrefs();
-    const key = JSON.stringify(g);
-    if (key === lastHydratedWsKey) return;
-    lastHydratedWsKey = key;
-    untracked(() => {
-      wsProvider.set(g.provider || "disabled");
-      wsApiKey.set(g.apiKey);
-      wsBaseUrl.set(g.baseUrl);
-      wsMaxResults.set(g.maxResults || 5);
-    });
+  const wsPrefsKey = computed(() => JSON.stringify(getGlobalWebSearchPrefs()));
+  const wsProvider = linkedSignal<string>(() => {
+    void wsPrefsKey();
+    return untracked(() => getGlobalWebSearchPrefs().provider || "disabled");
   });
+  const wsApiKey = linkedSignal(() => {
+    void wsPrefsKey();
+    return untracked(() => getGlobalWebSearchPrefs().apiKey);
+  });
+  const wsBaseUrl = linkedSignal(() => {
+    void wsPrefsKey();
+    return untracked(() => getGlobalWebSearchPrefs().baseUrl);
+  });
+  const wsMaxResults = linkedSignal(() => {
+    void wsPrefsKey();
+    return untracked(() => getGlobalWebSearchPrefs().maxResults || 5);
+  });
+  const savingWebSearch = signal(false);
 
   const isSecretRef = (raw: string): boolean => {
     const t = raw.trim();
@@ -130,7 +129,6 @@ export function NetworksSettingsTab(props: {
         baseUrl,
         maxResults,
       });
-      lastHydratedWsKey = JSON.stringify(getGlobalWebSearchPrefs());
       pushToast({
         title: L("Web search settings saved", "已保存网页搜索配置"),
         tone: "success",

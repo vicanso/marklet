@@ -43,7 +43,20 @@ const inFlightReloads = new Map<string, Promise<PanelStateSnapshot | null>>();
 const panelEventQueues = new Map<string, Promise<void>>();
 const panelViewports = new Map<string, PanelViewportState>();
 const panelViewportTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const detachedSpawnPoints = new Map<string, { x: number; y: number }>();
+let visibleDockedNames: string[] = [];
 let panelWidthSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function setVisibleDockedPanelNames(names: readonly string[]): void {
+  visibleDockedNames = [...names];
+}
+
+export function getDetachedPanelSpawnPoint(
+  workspaceId: string,
+  panelName: string,
+): { x: number; y: number } | null {
+  return detachedSpawnPoints.get(panelKey(workspaceId, panelName)) ?? null;
+}
 
 function buildViewportPayload(
   workspaceId: string,
@@ -228,6 +241,9 @@ export function buildKeepPanelsPayload(
     const activeName = untracked(storeSignals.activePanelName);
     const activeWs = untracked(getActiveWorkspaceId);
     if (activeName) push(activeWs, activeName);
+    for (const visName of visibleDockedNames) {
+      push(activeWs, visName);
+    }
   }
   for (const item of extra) {
     push(item.workspaceId, item.panelName);
@@ -808,7 +824,11 @@ export async function disposeSinglePanel(
 export async function detachPanel(
   panelName: string,
   workspaceId: string = untracked(getActiveWorkspaceId),
-  opts?: { alwaysOnTop?: boolean; persist?: boolean },
+  opts?: {
+    alwaysOnTop?: boolean;
+    persist?: boolean;
+    screenPoint?: { x: number; y: number } | null;
+  },
 ): Promise<void> {
   const ws = workspaceId.trim();
   const name = panelName.trim();
@@ -819,6 +839,20 @@ export async function detachPanel(
       Window.get(detachedPanelWindowId(ws, name))?.focus();
     }
     return;
+  }
+
+  const key = panelKey(ws, name);
+  if (
+    opts?.screenPoint &&
+    Number.isFinite(opts.screenPoint.x) &&
+    Number.isFinite(opts.screenPoint.y)
+  ) {
+    detachedSpawnPoints.set(key, {
+      x: Math.round(opts.screenPoint.x),
+      y: Math.round(opts.screenPoint.y),
+    });
+  } else {
+    detachedSpawnPoints.delete(key);
   }
 
   const nextList: DetachedPanelPref[] = [
@@ -885,6 +919,7 @@ export async function dockPanel(
   if (!current.some((d) => d.workspaceId === workspaceId && d.panelName === panelName)) {
     return;
   }
+  detachedSpawnPoints.delete(panelKey(workspaceId, panelName));
   const next = current.filter(
     (d) => !(d.workspaceId === workspaceId && d.panelName === panelName),
   );
@@ -967,6 +1002,9 @@ export async function dockAllDetachedPanels(opts?: { focusMain?: boolean }): Pro
   const prev = untracked(storeSignals.detachedPanels);
   if (prev.length === 0) return;
 
+  for (const d of prev) {
+    detachedSpawnPoints.delete(panelKey(d.workspaceId, d.panelName));
+  }
   storeSignals.detachedPanels.set([]);
   savePersistedDetachedPanels([]);
 

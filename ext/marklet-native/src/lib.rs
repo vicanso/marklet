@@ -190,15 +190,62 @@ impl MarkletNative {
         }))
     }
 
-    /// Opens the OS directory picker dialog on macOS and returns the chosen path,
-    /// or `null` if cancelled or unavailable.
+    /// Opens the native cross-platform folder picker dialog and returns the selected
+    /// directory path, or `null` if cancelled or unavailable.
     pub async fn pick_directory() -> Result<Option<String>, String> {
+        let picked = nsh_core::prelude::pick_paths(
+            nsh_core::file_dialog::OpenDialog::folders().title("Select Marklet Workspace Directory"),
+        )
+        .await?;
+        Ok(picked
+            .and_then(|mut paths| paths.drain(..).next())
+            .map(|p| p.to_string_lossy().into_owned()))
+    }
+
+    /// Reveals an existing local file or directory in the OS file manager (Finder / Explorer / etc.).
+    pub async fn reveal_path(path: String) -> Result<(), String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("revealPath requires a non-empty path".to_string());
+        }
+        nsh_core::prelude::reveal_path(std::path::PathBuf::from(trimmed)).await
+    }
+
+    /// Opens a local file or directory using the system default application.
+    pub async fn open_path(path: String) -> Result<(), String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("openPath requires a non-empty path".to_string());
+        }
+        nsh_core::prelude::open_path(std::path::PathBuf::from(trimmed)).await
+    }
+
+    /// Moves a local file or directory to the system Trash / Recycle Bin, returning the
+    /// resulting trash path where provided by the platform.
+    pub async fn move_to_trash(path: String) -> Result<Option<String>, String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("moveToTrash requires a non-empty path".to_string());
+        }
+        let moved = nsh_core::prelude::move_to_trash(std::path::PathBuf::from(trimmed)).await?;
+        Ok(moved.map(|p| p.to_string_lossy().into_owned()))
+    }
+
+    /// Writes exported UTF-8 text content to a user-selected absolute destination file path.
+    pub async fn write_export_file(path: String, content: String) -> Result<(), String> {
+        let trimmed = path.trim().to_string();
+        if trimmed.is_empty() || !std::path::Path::new(&trimmed).is_absolute() {
+            return Err("writeExportFile requires an absolute destination path".to_string());
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio_rt().spawn(async move {
-            let res = pick_directory_inner().await;
+            let res = tokio::fs::write(&trimmed, content.as_bytes())
+                .await
+                .map_err(|e| format!("failed to write export file '{trimmed}': {e}"));
             let _ = tx.send(res);
         });
-        rx.await.map_err(|e| format!("pickDirectory cancelled: {e}"))?
+        rx.await
+            .map_err(|e| format!("writeExportFile cancelled: {e}"))?
     }
 
     /// Gracefully shuts down the in-process daemon (stopping managed services and background tasks).
@@ -676,36 +723,6 @@ async fn run_event_forwarder(
                 }
             }
         }
-    }
-}
-
-async fn pick_directory_inner() -> Result<Option<String>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let output = tokio::process::Command::new("osascript")
-            .args([
-                "-e",
-                "POSIX path of (choose folder with prompt \"Select Marklet Workspace Directory\")",
-            ])
-            .output()
-            .await
-            .map_err(|e| format!("failed to launch folder picker: {e}"))?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        let path = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        if path.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(path))
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(None)
     }
 }
 

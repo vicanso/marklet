@@ -1,4 +1,5 @@
-import { computed, keymap, Scroll, signal, Text, View } from "nsh";
+import { computed, Scroll, signal, Text, View } from "nsh";
+import { isAvailable as desktopAvailable } from "nsh/desktop";
 import { TokenBudgetBadge } from "../../components/TokenBudgetView";
 import {
   cleanDisallowedFieldsInDoc,
@@ -11,6 +12,13 @@ import {
 import type { ConfigureTarget } from "../../components/workflow-builder/inspector/WorkflowConfigurePanel";
 import { WorkflowTestsWorkbench } from "../../components/workflow-builder/inspector/WorkflowTestsWorkbench";
 import { WorkflowVisualBuilder } from "../../components/WorkflowVisualBuilder";
+import {
+  exportTextWithSaveDialog,
+  joinLocalPath,
+  openLocalPath,
+  revealLocalPath,
+  trashLocalPath,
+} from "../../lib/desktopFiles";
 import { L } from "../../lib/i18n";
 import { getEditorFontSize } from "../../lib/preferences";
 import { parsedToEditableDoc, serializeWorkflowMarkdown } from "../../lib/workflowSerializer";
@@ -32,11 +40,13 @@ import {
   getWorkflowDetail,
   getWorkflowDraft,
   getWorkflows,
+  getWorkspaces,
   getWorkspaceEvalSuites,
   getWorkspaceTestSuites,
   isSidebarOpen,
   openWorkflowRunHistory,
   reconnectMcpServer,
+  refreshWorkflows,
   selectSection,
   setSettingsTab,
   setSidebarOpen,
@@ -45,11 +55,14 @@ import {
 import type { RunDetail, StepDefinition } from "../../store/types";
 import {
   ActionSurface,
+  actionShortcutLabel,
   alpha,
+  APP_ACTIONS,
   Badge,
   Button,
   CodeEditor,
   colors,
+  confirmDestructiveAction,
   corner,
   DropdownMenu,
   type EditorDiagnostic,
@@ -152,6 +165,34 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
 
   const currentFileStem = () =>
     getWorkflowDetail()?.file_name?.replace(/\.md$/, "");
+
+  const activeWorkflowFilePath = (): string | null => {
+    const detail = getWorkflowDetail();
+    const fileName = detail?.file_name?.trim();
+    if (!fileName) return null;
+    const ws = getWorkspaces().find((w) => w.id === getActiveWorkspaceId());
+    if (!ws?.path) return null;
+    return joinLocalPath(ws.path, `workflows/${fileName}`);
+  };
+
+  const handleTrashWorkflowFile = async () => {
+    const filePath = activeWorkflowFilePath();
+    if (!filePath) return;
+    const label = getWorkflowDetail()?.file_name ?? filePath;
+    const confirmed = await confirmDestructiveAction({
+      title: L("Move workflow to Trash?", "将工作流移到废纸篓？"),
+      description: L(
+        `Moves "${label}" to the system Trash so you can restore it later if needed.`,
+        `将「${label}」移到系统废纸篓，稍后如有需要可从废纸篓恢复。`,
+      ),
+      confirmLabel: L("Move to Trash", "移到废纸篓"),
+    });
+    if (!confirmed) return;
+    const trashed = await trashLocalPath(filePath);
+    if (!trashed) return;
+    await refreshWorkflows();
+    closeWorkflowEditor();
+  };
 
   const testCaseCount = computed(() => {
     const selected = getSelectedWorkflowName();
@@ -619,12 +660,75 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
               })
             }
           />
+          <If when={desktopAvailable && Boolean(getWorkflowDetail())}>
+            <DropdownMenu
+              placement="bottom"
+              align="end"
+              trigger={
+                <IconButton
+                  icon="more"
+                  size="sm"
+                  hasPopup
+                  testID="wf-editor-file-menu-btn"
+                  label={L("Workflow file actions", "工作流文件操作")}
+                />
+              }
+            >
+              <>
+                <If when={Boolean(activeWorkflowFilePath())}>
+                  <MenuRow
+                    icon="folder"
+                    testID="wf-reveal-file-item"
+                    label={L("Reveal in File Manager", "在文件管理器中显示")}
+                    onSelect={() => {
+                      const p = activeWorkflowFilePath();
+                      if (p) void revealLocalPath(p);
+                    }}
+                  />
+                  <MenuRow
+                    icon="popout"
+                    testID="wf-open-external-item"
+                    label={L("Open in External Editor", "使用外部编辑器打开")}
+                    onSelect={() => {
+                      const p = activeWorkflowFilePath();
+                      if (p) void openLocalPath(p);
+                    }}
+                  />
+                </If>
+                <MenuRow
+                  icon="download"
+                  testID="wf-export-md-item"
+                  label={L("Export Markdown Copy…", "导出 Markdown 副本…")}
+                  onSelect={() => {
+                    const name = getWorkflowDetail()?.file_name?.trim() ||
+                      `${currentWfCanonicalName() || "workflow"}.md`;
+                    const ws = getWorkspaces().find((w) => w.id === getActiveWorkspaceId());
+                    void exportTextWithSaveDialog({
+                      fileName: name.endsWith(".md") ? name : `${name}.md`,
+                      directory: ws?.path ? joinLocalPath(ws.path, "workflows") : undefined,
+                      content: getWorkflowDraft(),
+                    });
+                  }}
+                />
+                <If when={Boolean(activeWorkflowFilePath())}>
+                  <MenuSep />
+                  <MenuRow
+                    icon="trash"
+                    danger
+                    testID="wf-trash-file-item"
+                    label={L("Move Workflow to Trash…", "移到废纸篓…")}
+                    onSelect={() => void handleTrashWorkflowFile()}
+                  />
+                </If>
+              </>
+            </DropdownMenu>
+          </If>
           <Button
             size="sm"
             variant={props.isDirty ? "primary" : "outline"}
             icon="save"
             label={L("Save", "保存")}
-            kbd={keymap.label("mod+s") || "⌘S"}
+            kbd={actionShortcutLabel(APP_ACTIONS.saveWorkflow, "mod+s")}
             loading={props.saving}
             testID="save-workflow-btn"
             onPress={props.onSave}

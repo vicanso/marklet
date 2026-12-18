@@ -205,6 +205,11 @@ pub struct McpServerConfig {
         skip_serializing_if = "is_default_mcp_max_output_chars"
     )]
     pub max_output_chars: usize,
+    #[serde(
+        default = "default_mcp_refresh_interval_secs",
+        skip_serializing_if = "is_default_mcp_refresh_interval_secs"
+    )]
+    pub refresh_interval_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_file: Option<String>,
 }
@@ -279,6 +284,16 @@ fn default_mcp_max_output_chars() -> usize {
 
 fn is_default_mcp_max_output_chars(v: &usize) -> bool {
     *v == default_mcp_max_output_chars()
+}
+
+pub const DEFAULT_MCP_REFRESH_INTERVAL_SECS: u64 = 300;
+
+fn default_mcp_refresh_interval_secs() -> u64 {
+    DEFAULT_MCP_REFRESH_INTERVAL_SECS
+}
+
+fn is_default_mcp_refresh_interval_secs(v: &u64) -> bool {
+    *v == DEFAULT_MCP_REFRESH_INTERVAL_SECS
 }
 
 fn default_max_output_chars() -> usize {

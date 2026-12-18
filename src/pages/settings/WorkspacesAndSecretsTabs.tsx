@@ -1,4 +1,6 @@
-import { effect, signal, Text, View } from "nsh";
+import { computed, linkedSignal, signal, Text, untracked, View } from "nsh";
+import { isAvailable as desktopAvailable } from "nsh/desktop";
+import { revealLocalPath } from "../../lib/desktopFiles";
 import { L, localizeSecretSource } from "../../lib/i18n";
 import { TOKEN_WINDOW_PRESETS } from "../../components/workflow-builder/helpers";
 import {
@@ -30,12 +32,12 @@ import {
   NumberField,
   pushToast,
   Segmented,
-  SelectField,
   SettingsGroup,
   SettingsItem,
   Switch,
   ToggleChip,
   ToggleChipGroup,
+  ComboboxField,
 } from "../../ui";
 import { ActorGroupsCard } from "./ActorGroupsCard";
 import { WorkspaceKvCacheCard } from "../../components/KvCacheSettingsCard";
@@ -44,23 +46,79 @@ const COMMON_TIMEZONES = [
   "UTC",
   "America/New_York",
   "America/Chicago",
+  "America/Denver",
   "America/Los_Angeles",
+  "America/Sao_Paulo",
   "Europe/London",
+  "Europe/Paris",
   "Europe/Berlin",
-  "Asia/Shanghai",
-  "Asia/Tokyo",
+  "Asia/Dubai",
+  "Asia/Kolkata",
   "Asia/Singapore",
+  "Asia/Shanghai",
+  "Asia/Hong_Kong",
+  "Asia/Tokyo",
+  "Asia/Seoul",
   "Australia/Sydney",
+  "Pacific/Auckland",
 ];
 
 export function WorkspacesSettingsTab() {
   const manualPath = signal("");
-  const tzDraft = signal("UTC");
-  const weekStartDraft = signal<WeekStart>("monday");
-  const budgetEnabled = signal(true);
-  const budgetWindow = signal("1h");
-  const budgetMaxTokens = signal<number | null>(2000000);
-  const budgetMaxRunTokens = signal<number | null>(300000);
+  const wsCfgKey = computed(() => {
+    const cfg = getWorkspaceConfig();
+    if (!cfg) return "";
+    return JSON.stringify({
+      tz: cfg.configured_timezone ?? cfg.timezone ?? "UTC",
+      week_start: cfg.week_start ?? "monday",
+      budget: cfg.default_token_budget ?? null,
+    });
+  });
+  const tzDraft = linkedSignal(() => {
+    void wsCfgKey();
+    return untracked(() => {
+      const cfg = getWorkspaceConfig();
+      return cfg?.configured_timezone ?? cfg?.timezone ?? "UTC";
+    });
+  });
+  const weekStartDraft = linkedSignal<WeekStart>(() => {
+    void wsCfgKey();
+    return untracked(() => (getWorkspaceConfig()?.week_start === "sunday" ? "sunday" : "monday"));
+  });
+  const budgetEnabled = linkedSignal(() => {
+    void wsCfgKey();
+    return untracked(() => {
+      const defBudget = getWorkspaceConfig()?.default_token_budget;
+      return defBudget ? defBudget.enabled !== false : true;
+    });
+  });
+  const budgetWindow = linkedSignal(() => {
+    void wsCfgKey();
+    return untracked(() => {
+      const defBudget = getWorkspaceConfig()?.default_token_budget;
+      return defBudget ? (defBudget.window || "1h").trim() || "1h" : "1h";
+    });
+  });
+  const budgetMaxTokens = linkedSignal<number | null>(() => {
+    void wsCfgKey();
+    return untracked(() => {
+      const defBudget = getWorkspaceConfig()?.default_token_budget;
+      if (!defBudget) return 2000000;
+      return typeof defBudget.max_tokens === "number" && defBudget.max_tokens > 0
+        ? defBudget.max_tokens
+        : null;
+    });
+  });
+  const budgetMaxRunTokens = linkedSignal<number | null>(() => {
+    void wsCfgKey();
+    return untracked(() => {
+      const defBudget = getWorkspaceConfig()?.default_token_budget;
+      if (!defBudget) return 300000;
+      return typeof defBudget.max_run_tokens === "number" && defBudget.max_run_tokens > 0
+        ? defBudget.max_run_tokens
+        : null;
+    });
+  });
   const savingTimeConfig = signal(false);
   const timeConfigError = signal<string | null>(null);
   const savingBudgetConfig = signal(false);
@@ -69,28 +127,6 @@ export function WorkspacesSettingsTab() {
   const renameDraft = signal("");
   const renaming = signal(false);
   const renameError = signal<string | null>(null);
-
-  effect(() => {
-    const cfg = getWorkspaceConfig();
-    if (!cfg) return;
-    tzDraft.set(cfg.configured_timezone ?? cfg.timezone ?? "UTC");
-    weekStartDraft.set(cfg.week_start === "sunday" ? "sunday" : "monday");
-    const defBudget = cfg.default_token_budget;
-    if (defBudget) {
-      budgetEnabled.set(defBudget.enabled !== false);
-      budgetWindow.set((defBudget.window || "1h").trim() || "1h");
-      budgetMaxTokens.set(
-        typeof defBudget.max_tokens === "number" && defBudget.max_tokens > 0
-          ? defBudget.max_tokens
-          : null,
-      );
-      budgetMaxRunTokens.set(
-        typeof defBudget.max_run_tokens === "number" && defBudget.max_run_tokens > 0
-          ? defBudget.max_run_tokens
-          : null,
-      );
-    }
-  });
 
   const buildDefaultTokenBudgetPayload = (): WorkflowTokenBudget => ({
     enabled: budgetEnabled(),
@@ -105,12 +141,8 @@ export function WorkspacesSettingsTab() {
         : null,
   });
 
-  const timezoneSelectItems = () => {
-    const cur = tzDraft().trim();
-    const set = new Set(COMMON_TIMEZONES);
-    if (cur && !set.has(cur)) set.add(cur);
-    return Array.from(set).map((tz) => ({ value: tz, title: tz }));
-  };
+  const timezoneSelectItems = () =>
+    COMMON_TIMEZONES.map((tz) => ({ value: tz, title: tz }));
 
   const handleSaveTimeConfig = async () => {
     if (savingTimeConfig()) return;
@@ -266,6 +298,16 @@ export function WorkspacesSettingsTab() {
                       onPress={() => void selectWorkspace(ws().id)}
                     />
                   </If>
+                  <If when={desktopAvailable}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon="folder"
+                      label={L("Reveal", "打开目录")}
+                      testID={`ws-reveal-btn-${ws().id}`}
+                      onPress={() => void revealLocalPath(ws().path)}
+                    />
+                  </If>
                   <Button
                     size="sm"
                     variant="ghost"
@@ -299,52 +341,53 @@ export function WorkspacesSettingsTab() {
       >
         <SettingsItem first>
           <View style={{ gap: 12 }}>
-            <View style={{ flexDirection: "row", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
-              <View style={{ flex: 1, minWidth: 200 }}>
-                <Field label={L("Quick select IANA timezone", "常用时区")}>
-                  <SelectField
-                    testID="ws-timezone-preset-select"
-                    value={tzDraft().trim() || null}
-                    items={timezoneSelectItems()}
-                    onChange={(val) => {
-                      if (val) tzDraft.set(val);
-                    }}
-                  />
-                </Field>
-              </View>
-              <View style={{ flex: 1, minWidth: 200 }}>
-                <Field label={L("Custom IANA timezone", "时区标识符 (IANA)")}>
-                  <Input
-                    testID="ws-timezone-input"
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "flex-end",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <View style={{ flex: 1, minWidth: 220, maxWidth: 360 }}>
+                <Field label={L("IANA Timezone", "时区 (IANA)")}>
+                  <ComboboxField
+                    freeText
+                    cleanable
+                    monospace
+                    testID="ws-timezone-combobox"
+                    inputTestID="ws-timezone-input"
                     value={tzDraft()}
+                    items={timezoneSelectItems()}
                     placeholder="Asia/Shanghai"
                     onChange={(val) => tzDraft.set(val)}
                   />
                 </Field>
               </View>
-            </View>
 
-            <View style={{ flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-              <Field label={L("Week starts on", "每周第一天")}>
-                <Segmented
-                  size="small"
-                  value={weekStartDraft()}
-                  options={[
-                    { value: "monday", label: L("Monday", "周一"), testID: "ws-week-start-monday" },
-                    { value: "sunday", label: L("Sunday", "周日"), testID: "ws-week-start-sunday" },
-                  ]}
-                  onChange={(v) => weekStartDraft.set(v)}
+              <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 12, flexWrap: "wrap" }}>
+                <Field label={L("Week starts on", "每周第一天")}>
+                  <Segmented
+                    size="small"
+                    value={weekStartDraft()}
+                    options={[
+                      { value: "monday", label: L("Monday", "周一"), testID: "ws-week-start-monday" },
+                      { value: "sunday", label: L("Sunday", "周日"), testID: "ws-week-start-sunday" },
+                    ]}
+                    onChange={(v) => weekStartDraft.set(v)}
+                  />
+                </Field>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon="save"
+                  label={L("Save Time Settings", "保存时区设置")}
+                  loading={savingTimeConfig()}
+                  testID="ws-time-save-btn"
+                  onPress={() => void handleSaveTimeConfig()}
                 />
-              </Field>
-              <Button
-                size="sm"
-                variant="primary"
-                icon="save"
-                label={L("Save Time Settings", "保存时区设置")}
-                loading={savingTimeConfig()}
-                testID="ws-time-save-btn"
-                onPress={() => void handleSaveTimeConfig()}
-              />
+              </View>
             </View>
 
             <If when={Boolean(timeConfigError())}>

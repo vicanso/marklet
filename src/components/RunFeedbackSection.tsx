@@ -1,4 +1,4 @@
-import { effect, signal, Text, View } from "nsh";
+import { computed, effect, linkedSignal, signal, Text, View } from "nsh";
 import { L, localizeActor } from "../lib/i18n";
 import { formatLocalClock } from "../lib/time";
 import { getFeedbackForRun, refreshRunFeedback, submitRunFeedback } from "../store/appStore";
@@ -29,15 +29,20 @@ export interface RunFeedbackSectionProps {
 
 /** Terminal-run 👍/👎 feedback controls, correction composer, and submitted feedback log. */
 export function RunFeedbackSection(props: RunFeedbackSectionProps) {
-  const activeRating = signal<FeedbackRating | null>(null);
-  const correctionDraft = signal("");
+  const traceKey = computed(() => props.traceId);
+  const activeRating = linkedSignal<FeedbackRating | null>(() => {
+    void traceKey();
+    return null;
+  });
+  const correctionDraft = linkedSignal(() => {
+    void traceKey();
+    return "";
+  });
   const submitting = signal(false);
   let lastFetchedTrace = "";
 
   effect(() => {
     const tid = props.traceId;
-    activeRating.set(null);
-    correctionDraft.set("");
     if (props.entries !== undefined || !tid || !props.workspaceId || tid === lastFetchedTrace) {
       return;
     }

@@ -8,11 +8,13 @@ import {
   AccordionPanel,
   AccordionTrigger,
   alpha,
+  APP_ACTIONS,
   Badge,
   Button,
   Checkbox,
   chromeGlass,
   colors,
+  ComboboxField,
   corner,
   Count,
   DataTable,
@@ -80,6 +82,7 @@ export function UiGalleryPage() {
   const searchVal = signal("");
   const textareaVal = signal('{\n  "order_id": "ORD-2026001"\n}');
   const selectVal = signal<string | null>("after_sale_qa");
+  const comboVal = signal("Asia/Shanghai");
   const switchVal = signal(true);
   const segVal = signal<"all" | "waiting" | "running">("all");
   const checkPrimary = signal(true);
@@ -160,7 +163,7 @@ export function UiGalleryPage() {
             <Badge label="danger" variant="danger" />
             <Count value={3} />
             <Count value={128} variant="neutral" />
-            <Kbd keys="⌘K" />
+            <Kbd action={APP_ACTIONS.commandPalette} fallbackKeystroke="mod+k" />
           </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 14, alignItems: "center" }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -215,6 +218,23 @@ export function UiGalleryPage() {
             ]}
             onChange={(v) => selectVal.set(v)}
           />
+          <Field label={L("Combobox (Timezone)", "组合框（时区）")}>
+            <ComboboxField
+              freeText
+              cleanable
+              monospace
+              testID="gallery-combobox"
+              inputTestID="gallery-combobox-input"
+              value={comboVal()}
+              items={[
+                { value: "UTC", title: "UTC" },
+                { value: "Asia/Shanghai", title: "Asia/Shanghai" },
+                { value: "Asia/Tokyo", title: "Asia/Tokyo" },
+                { value: "America/Los_Angeles", title: "America/Los_Angeles" },
+              ]}
+              onChange={(v) => comboVal.set(v)}
+            />
+          </Field>
           <Textarea value={textareaVal()} monospace onChange={(val) => textareaVal.set(val)} />
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
             <Text style={{ fontSize: 13.5, color: colors.text }}>{L("Auto-expand last step", "自动展开最后一步")}</Text>

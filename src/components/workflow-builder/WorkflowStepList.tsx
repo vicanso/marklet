@@ -1,4 +1,4 @@
-import { computed, createAnimatedValue, signal, Text, View } from "nsh";
+import { computed, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { stepTypeLabel } from "../../lib/workflowI18n";
 import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../lib/workflowSerializer";
@@ -19,6 +19,7 @@ import {
   corner,
   duration,
   fill,
+  finish,
   focusRing,
   Icon,
   IconButton,
@@ -27,12 +28,14 @@ import {
   tints,
 } from "../../ui";
 import {
-  computeDropTargetIndex,
   computeFlowGeometry,
+  isWorkflowStepDragPayload,
   LoopBudgetBanner,
   RailGapGutter,
   RailStepGutter,
+  reorderStepFlat,
   stepDisplayLabel,
+  type WorkflowStepDragPayload,
 } from "../workflow-flow";
 import { FlowInsertionSlot } from "../workflow-flow/StepInsertPicker";
 import { buildStepSummary, resolveWorkflowDiagnostics } from "./helpers";
@@ -68,9 +71,6 @@ export interface WorkflowStepListProps {
  * in favor of unified per-slot `StepInsertPicker` triggers, flow rail tracks, and author-friendly badges.
  */
 export function WorkflowStepList(props: WorkflowStepListProps) {
-  const rowHeights = new Map<string, number>();
-  const draggingStepId = signal<string | null>(null);
-
   const geometry = computed(() => computeFlowGeometry(props.doc.steps));
 
   const stepDiagsMap = () => {
@@ -104,15 +104,10 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
     }
   };
 
-  const handleReorder = (fromIndex: number, toIndex: number) => {
-    if (fromIndex === toIndex || toIndex < 0 || toIndex >= props.doc.steps.length) return;
-    props.onUpdateDoc((prev) => {
-      const nextSteps = [...prev.steps];
-      const [moved] = nextSteps.splice(fromIndex, 1);
-      if (!moved) return prev;
-      nextSteps.splice(toIndex, 0, moved);
-      return { ...prev, steps: nextSteps };
-    });
+  const applyFlatReorderDrop = (draggedStepId: string, insertIndex: number) => {
+    const nextSteps = reorderStepFlat(props.doc.steps, draggedStepId, insertIndex);
+    if (!nextSteps) return;
+    props.onUpdateDoc((prev) => ({ ...prev, steps: nextSteps }));
   };
 
   return (
@@ -152,6 +147,7 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
           when={props.doc.steps.length > 0}
           else={
             <FlowInsertionSlot
+              slotTestID="wf-list-drop-slot-0"
               insertIndex={0}
               variant="empty"
               doc={props.doc}
@@ -163,28 +159,41 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
         >
           <>
             <FlowInsertionSlot
+              slotTestID="wf-list-drop-slot-0"
               insertIndex={0}
               variant="between"
               doc={props.doc}
               tools={props.tools}
               workflows={props.workflows}
               onInsert={handleInsertAt}
+              canDropStep={(p) => Boolean(reorderStepFlat(props.doc.steps, p.stepId, 0))}
+              onDropStep={(p) => applyFlatReorderDrop(p.stepId, 0)}
             />
             <Each of={geometry().nodes} key={(n) => n.step.id}>
               {(nodeAccessor, idx) => {
-                const mountedId = nodeAccessor().step.id;
-                const dragY = createAnimatedValue(0);
+                const dropEdge = signal<"before" | "after" | null>(null);
                 const st = () => nodeAccessor().step;
                 const node = () => nodeAccessor();
                 const isSelected = () => props.selectedStepId === st().id;
                 const isExpanded = () => isSelected() && props.inspectorExpanded;
-                const isDragging = () => draggingStepId() === st().id;
                 const stepSummary = () => buildStepSummary(st(), props.doc);
                 const stepDiags = () => stepDiagsMap().get(st().id) ?? [];
                 const errCount = () => stepDiags().filter((d) => d.severity === "error").length;
                 const warnCount = () => stepDiags().filter((d) => d.severity === "warning").length;
                 const setStateCount = () =>
                   st().set_state ? Object.keys(st().set_state!).length : 0;
+
+                const canAcceptCardDrop = (v: unknown, edge?: "before" | "after"): boolean => {
+                  if (!isWorkflowStepDragPayload(v) || v.stepId === st().id) return false;
+                  if (edge) {
+                    const insertAt = edge === "before" ? idx() : idx() + 1;
+                    return Boolean(reorderStepFlat(props.doc.steps, v.stepId, insertAt));
+                  }
+                  return (
+                    Boolean(reorderStepFlat(props.doc.steps, v.stepId, idx())) ||
+                    Boolean(reorderStepFlat(props.doc.steps, v.stepId, idx() + 1))
+                  );
+                };
 
                 return (
                   <>
@@ -198,35 +207,80 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
                       />
 
                       <View
-                        onLayout={({ bounds }) => {
-                          const sid = nodeAccessor()?.step?.id ?? mountedId;
-                          if (sid) rowHeights.set(sid, bounds.size.height);
+                        canDrop={(v) => canAcceptCardDrop(v)}
+                        onDragOver={(e) => {
+                          const edge: "before" | "after" = e.y < e.height / 2 ? "before" : "after";
+                          if (canAcceptCardDrop(e.value, edge)) {
+                            dropEdge.set(edge);
+                          } else {
+                            const alt: "before" | "after" = edge === "before" ? "after" : "before";
+                            dropEdge.set(canAcceptCardDrop(e.value, alt) ? alt : null);
+                          }
+                        }}
+                        onDragLeave={() => dropEdge.set(null)}
+                        onDrop={(e) => {
+                          const edge: "before" | "after" = e.y < e.height / 2 ? "before" : "after";
+                          dropEdge.set(null);
+                          if (!isWorkflowStepDragPayload(e.value)) return;
+                          if (canAcceptCardDrop(e.value, edge)) {
+                            applyFlatReorderDrop(e.value.stepId, edge === "before" ? idx() : idx() + 1);
+                          } else {
+                            const alt: "before" | "after" = edge === "before" ? "after" : "before";
+                            if (canAcceptCardDrop(e.value, alt)) {
+                              applyFlatReorderDrop(e.value.stepId, alt === "before" ? idx() : idx() + 1);
+                            }
+                          }
                         }}
                         style={{
+                          position: "relative",
                           flex: 1,
                           minWidth: 0,
                           borderRadius: corner.item,
                           borderCurve: "continuous",
                           borderWidth: 1,
-                          borderColor: isSelected()
-                            ? alpha(colors.info, 0.45)
-                            : errCount() > 0
-                              ? alpha(colors.danger, 0.45)
-                              : warnCount() > 0
-                                ? alpha(colors.warn, 0.4)
-                                : cardEdge(),
+                          borderColor: dropEdge()
+                            ? alpha(colors.info, 0.55)
+                            : isSelected()
+                              ? alpha(colors.info, 0.45)
+                              : errCount() > 0
+                                ? alpha(colors.danger, 0.45)
+                                : warnCount() > 0
+                                  ? alpha(colors.warn, 0.4)
+                                  : cardEdge(),
                           backgroundColor: isExpanded()
                             ? colors.surface
                             : isSelected()
                               ? tints.info
                               : colors.inset,
                           overflow: "hidden",
-                          opacity: isDragging() ? 0.92 : 1,
-                          transform: [{ translateY: dragY }],
                           transitionProperty: "background-color, border-color",
                           transitionDuration: duration.quick,
                         }}
                       >
+                        <If when={dropEdge() === "before"}>
+                          <View
+                            style={{
+                              position: "absolute",
+                              left: 0,
+                              right: 0,
+                              top: 0,
+                              height: 2.5,
+                              backgroundColor: colors.info,
+                            }}
+                          />
+                        </If>
+                        <If when={dropEdge() === "after"}>
+                          <View
+                            style={{
+                              position: "absolute",
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                              height: 2.5,
+                              backgroundColor: colors.info,
+                            }}
+                          />
+                        </If>
                         <View
                           style={{
                             flexDirection: "row",
@@ -242,21 +296,35 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
                           <View
                             testID={`wf-step-drag-${st().id}`}
                             accessibilityLabel={L("Drag to reorder step", "拖动调整步骤顺序")}
-                            pan={{ y: dragY }}
-                            panActivation={{ activeOffsetY: 3 }}
-                            onPanStart={() => draggingStepId.set(st().id)}
-                            onPanEnd={(e) => {
-                              const from = idx();
-                              draggingStepId.set(null);
-                              dragY.set(0);
-                              if (!e.cancelled) {
-                                const heights = props.doc.steps.map(
-                                  (s) => rowHeights.get(s.id) ?? 56,
-                                );
-                                const to = computeDropTargetIndex(from, e.translation.y, heights, 24);
-                                handleReorder(from, to);
-                              }
-                            }}
+                            dragValue={{
+                              kind: "marklet-workflow-step",
+                              stepId: st().id,
+                              stepType: st().type,
+                              sourceIndex: idx(),
+                            } satisfies WorkflowStepDragPayload}
+                            dragPreview={
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  gap: 8,
+                                  paddingHorizontal: 12,
+                                  paddingVertical: 8,
+                                  borderRadius: corner.control,
+                                  borderCurve: "continuous",
+                                  borderWidth: 1,
+                                  borderColor: alpha(colors.info, 0.45),
+                                  backgroundColor: colors.popover,
+                                  boxShadow: finish.menu.boxShadow,
+                                }}
+                              >
+                                <Icon name="grip" size={13} tint={colors.info} />
+                                <Badge size="sm" label={stepTypeLabel(st().type)} variant="info" />
+                                <Text style={{ fontFamily: mono, fontSize: 12.5, fontWeight: "600", color: colors.text }}>
+                                  {st().id}
+                                </Text>
+                              </View>
+                            }
                             hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
                             style={{
                               width: 18,
@@ -264,11 +332,11 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
                               alignItems: "center",
                               justifyContent: "center",
                               borderRadius: corner.icon,
-                              cursor: isDragging() ? "grabbing" : "grab",
+                              cursor: "grab",
                               flexShrink: 0,
                             }}
                           >
-                            <Icon name="sliders" size={11} tint={colors.faint} />
+                            <Icon name="grip" size={13} tint={colors.faint} />
                           </View>
 
                           {/* Selectable body — sibling to IconButtons (never nested!) */}
@@ -516,12 +584,17 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
                       </View>
                     </View>
                     <FlowInsertionSlot
+                      slotTestID={`wf-list-drop-slot-${idx() + 1}`}
                       insertIndex={idx() + 1}
                       variant={idx() === props.doc.steps.length - 1 ? "end" : "between"}
                       doc={props.doc}
                       tools={props.tools}
                       workflows={props.workflows}
                       onInsert={handleInsertAt}
+                      canDropStep={(p) =>
+                        Boolean(reorderStepFlat(props.doc.steps, p.stepId, idx() + 1))
+                      }
+                      onDropStep={(p) => applyFlatReorderDrop(p.stepId, idx() + 1)}
                     />
                   </>
                 );

@@ -3,7 +3,7 @@
  * Colors live in `theme.ts` (from `theme.json`); components in `controls.tsx` read only these.
  */
 import type { ViewStyle } from "nsh";
-import { platform } from "nsh";
+import { keymap, platform } from "nsh";
 import { alpha, colors, isDark } from "./theme";
 
 /** A touch screen: 44-point targets. */
@@ -227,3 +227,29 @@ export const composerGlass = (active = false): ViewStyle => ({
   transitionProperty: "border-color",
   transitionDuration: duration.quick,
 });
+
+/** Canonical Marklet action IDs bound via `keymap.load` so shortcut hints stay live via `keymap.keystrokesFor`. */
+export const APP_ACTIONS = {
+  toggleSidebar: "marklet::ToggleSidebar",
+  togglePanels: "marklet::TogglePanels",
+  commandPalette: "marklet::CommandPalette",
+  newRun: "marklet::NewRun",
+  saveWorkflow: "marklet::SaveWorkflow",
+  runWorkflow: "marklet::RunWorkflow",
+  navOverview: "marklet::NavOverview",
+  navRuns: "marklet::NavRuns",
+  navWorkflows: "marklet::NavWorkflows",
+  navTools: "marklet::NavTools",
+  navSettings: "marklet::NavSettings",
+} as const;
+
+/** Resolves a platform-formatted shortcut badge from `keymap.keystrokesFor(action)` with an optional fallback chord. */
+export function actionShortcutLabel(action: string, fallbackKeystroke?: string): string {
+  const stroke = keymap.keystrokesFor(action)[0] ?? fallbackKeystroke;
+  if (!stroke) return "";
+  try {
+    return keymap.label(stroke);
+  } catch {
+    return stroke;
+  }
+}

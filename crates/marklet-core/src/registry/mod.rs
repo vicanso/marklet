@@ -60,6 +60,7 @@ use crate::store::starter::default_marklet_home;
 use crate::store::turso::TursoStore;
 
 pub use self::catalog::register_connection_secrets;
+pub use self::mcp::McpRefreshOutcome;
 pub use self::ts_sandbox::{evict_all_sandbox_runtimes, evict_idle_sandbox_runtimes};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,6 +516,36 @@ impl ToolRegistry {
 
     pub async fn mcp_statuses(&self) -> Vec<McpServerStatus> {
         self.mcp_pool.statuses().await
+    }
+
+    pub fn mcp_list_changed_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.mcp_pool.list_changed_notify()
+    }
+
+    pub async fn due_mcp_refresh_servers(
+        &self,
+        now: std::time::Instant,
+        interval_override: Option<std::time::Duration>,
+    ) -> (Vec<String>, Option<std::time::Duration>) {
+        self.mcp_pool
+            .due_refresh_servers(now, interval_override)
+            .await
+    }
+
+    pub async fn refresh_mcp_server_tools(
+        &self,
+        server_name: &str,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) -> mcp::McpRefreshOutcome {
+        let outcome = self
+            .mcp_pool
+            .refresh_server_tools(server_name, resolver, redactor)
+            .await;
+        if outcome == mcp::McpRefreshOutcome::ToolsChanged {
+            self.rebuild_registered_from_cached().await;
+        }
+        outcome
     }
 
     pub async fn reconnect_mcp(

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -14,12 +14,12 @@ use marklet_core::config::schedules::{
     load_schedules_file, migrate_scheduled_jobs, SchedulesYamlFile,
 };
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-use marklet_core::config::tools::{load_tools_for_workspace, ToolsYamlFile};
+use marklet_core::config::tools::{load_tools_for_workspace, McpTransport, ToolsYamlFile};
 use marklet_core::config::workflow::ParsedWorkflow;
 use marklet_core::config::workspace::{load_workspace_config, WorkspaceConfig};
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::RunEvent;
-use marklet_core::registry::mcp::McpServerState;
+use marklet_core::registry::mcp::{McpRefreshOutcome, McpServerState};
 use marklet_core::registry::{register_connection_secrets, ToolRegistry};
 use marklet_core::store::starter::{
     ensure_starter_workspace, init_blank_workspace_dir, seed_workspace_files,
@@ -27,6 +27,7 @@ use marklet_core::store::starter::{
 use marklet_core::store::turso::{TursoStore, WorkspaceRecord};
 use notify::{EventKind, RecursiveMode, Watcher};
 use tokio::sync::{broadcast, RwLock};
+use tokio_util::sync::CancellationToken;
 
 use crate::services::ServiceManager;
 use crate::types::{DaemonConfig, DaemonDiscovery};
@@ -46,6 +47,8 @@ pub struct WorkspaceRuntime {
     pub resolver: Arc<SecretResolver>,
     pub redactor: Arc<SecretRedactor>,
     pub mcp_reconnect_active: AtomicBool,
+    pub mcp_refresh_active: AtomicBool,
+    pub bg_cancel: CancellationToken,
 }
 
 struct LoadedWorkspaceConfigs {
@@ -70,6 +73,16 @@ impl Drop for RuntimeReconnectGuard {
     }
 }
 
+struct RuntimeRefreshGuard(Weak<WorkspaceRuntime>);
+
+impl Drop for RuntimeRefreshGuard {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.upgrade() {
+            rt.mcp_refresh_active.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 pub(crate) fn default_mcp_reconnect_interval() -> Duration {
     if let Ok(raw) = std::env::var("MARKLET_MCP_RECONNECT_SECS") {
         if let Ok(secs) = raw.trim().parse::<f64>() {
@@ -79,6 +92,109 @@ pub(crate) fn default_mcp_reconnect_interval() -> Duration {
         }
     }
     Duration::from_secs(30)
+}
+
+pub(crate) fn default_mcp_refresh_interval_override() -> Option<Duration> {
+    if let Ok(raw) = std::env::var("MARKLET_MCP_REFRESH_SECS") {
+        if let Ok(secs) = raw.trim().parse::<f64>() {
+            if secs.is_finite() && secs > 0.0 {
+                return Some(Duration::from_secs_f64(secs.clamp(0.05, 86_400.0)));
+            }
+        }
+    }
+    None
+}
+
+fn spawn_mcp_reconnect_parts(
+    runtimes: Arc<RwLock<HashMap<String, Arc<WorkspaceRuntime>>>>,
+    events_tx: broadcast::Sender<RunEvent>,
+    shutdown_done: Arc<AtomicBool>,
+    reconnect_interval: Arc<RwLock<Duration>>,
+    workspace_id: String,
+    rt: Arc<WorkspaceRuntime>,
+) {
+    if shutdown_done.load(Ordering::SeqCst) {
+        return;
+    }
+    if rt.mcp_reconnect_active.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = RuntimeReconnectGuard(rt.clone());
+        let initial_delays = [
+            Duration::from_millis(500),
+            Duration::from_millis(1500),
+            Duration::from_millis(3000),
+            Duration::from_millis(5000),
+            Duration::from_millis(5000),
+        ];
+        let mut attempt: usize = 0;
+
+        loop {
+            let steady = *reconnect_interval.read().await;
+            let delay = if attempt < initial_delays.len() {
+                initial_delays[attempt].min(steady)
+            } else {
+                steady
+            };
+            attempt = attempt.saturating_add(1);
+
+            tokio::time::sleep(delay).await;
+            if shutdown_done.load(Ordering::SeqCst) {
+                return;
+            }
+            let still_current = {
+                let guard = runtimes.read().await;
+                guard
+                    .get(&workspace_id)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+            };
+            if !still_current {
+                return;
+            }
+
+            let failed_servers: Vec<String> = rt
+                .registry
+                .mcp_statuses()
+                .await
+                .into_iter()
+                .filter(|s| s.state != McpServerState::Connected)
+                .map(|s| s.name)
+                .collect();
+            if failed_servers.is_empty() {
+                return;
+            }
+
+            let ws_path = Path::new(&rt.workspace.path);
+            let mut reconnected_any = false;
+            for name in failed_servers {
+                if shutdown_done.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Ok(status) = rt
+                    .registry
+                    .reconnect_mcp(&name, &rt.tools_file, ws_path, &rt.resolver, &rt.redactor)
+                    .await
+                {
+                    if status.state == McpServerState::Connected {
+                        reconnected_any = true;
+                    }
+                }
+            }
+
+            if reconnected_any {
+                let servers = rt.registry.mcp_statuses().await;
+                let all_connected = servers.iter().all(|s| s.state == McpServerState::Connected);
+                let _ = events_tx.send(RunEvent::McpStatusChanged {
+                    workspace_id: workspace_id.clone(),
+                    servers,
+                });
+                if all_connected {
+                    return;
+                }
+            }
+        }
+    });
 }
 
 impl WorkspaceRuntime {
@@ -132,6 +248,7 @@ impl DaemonState {
             approval_timeout_ms: config.approval_timeout_ms,
             listen_url: RwLock::new(None),
             mcp_reconnect_interval: Arc::new(RwLock::new(default_mcp_reconnect_interval())),
+            mcp_refresh_interval: Arc::new(RwLock::new(default_mcp_refresh_interval_override())),
             in_process_router: std::sync::Mutex::new(None),
             workflow_dir_cache: RwLock::new(HashMap::new()),
             self_config_write_until: RwLock::new(HashMap::new()),
@@ -267,6 +384,12 @@ impl DaemonState {
             }
         }
         self.dispose_panels(None).await;
+        {
+            let rts: Vec<Arc<WorkspaceRuntime>> = self.runtimes.read().await.values().cloned().collect();
+            for rt in rts {
+                rt.bg_cancel.cancel();
+            }
+        }
         self.services.shutdown_all().await;
         if let Ok(mut guard) = self.in_process_router.lock() {
             *guard = None;
@@ -727,6 +850,8 @@ impl DaemonState {
             resolver: cfg.resolver,
             redactor: cfg.redactor,
             mcp_reconnect_active: AtomicBool::new(false),
+            mcp_refresh_active: AtomicBool::new(false),
+            bg_cancel: CancellationToken::new(),
         });
 
         let servers = rt.registry.mcp_statuses().await;
@@ -794,7 +919,8 @@ impl DaemonState {
             if !state.shutdown_done.load(Ordering::SeqCst)
                 && state.is_current_runtime(&ws_id, &rt_bg).await
             {
-                state.maybe_spawn_mcp_reconnect(&ws_id, rt_bg).await;
+                state.maybe_spawn_mcp_reconnect(&ws_id, rt_bg.clone()).await;
+                state.spawn_mcp_refresh_if_needed(ws_id, rt_bg);
             }
         });
 
@@ -891,13 +1017,18 @@ impl DaemonState {
             resolver: cfg.resolver,
             redactor: cfg.redactor,
             mcp_reconnect_active: AtomicBool::new(false),
+            mcp_refresh_active: AtomicBool::new(false),
+            bg_cancel: CancellationToken::new(),
         });
 
         let servers = rt.registry.mcp_statuses().await;
         let has_disconnected_mcp = servers.iter().any(|s| s.state != McpServerState::Connected);
-        {
+        let prev_replaced = {
             let mut guard = self.runtimes.write().await;
-            guard.insert(workspace_id.to_string(), rt.clone());
+            guard.insert(workspace_id.to_string(), rt.clone())
+        };
+        if let Some(old_rt) = prev_replaced {
+            old_rt.bg_cancel.cancel();
         }
         let _ = self.events_tx.send(RunEvent::McpStatusChanged {
             workspace_id: workspace_id.to_string(),
@@ -907,6 +1038,7 @@ impl DaemonState {
         if has_disconnected_mcp {
             self.spawn_mcp_reconnect_if_needed(workspace_id.to_string(), rt.clone());
         }
+        self.spawn_mcp_refresh_if_needed(workspace_id.to_string(), rt.clone());
 
         if connections_changed {
             self.spawn_workspace_knowledge_indexing(workspace_id.to_string(), rt.clone());
@@ -924,94 +1056,155 @@ impl DaemonState {
         *guard = interval.max(Duration::from_millis(50));
     }
 
+    /// Overrides the periodic `tools/list` refresh interval for connected MCP servers (`None` uses per-server config, default 300s).
+    pub async fn set_mcp_refresh_interval(&self, interval: Option<Duration>) {
+        let mut guard = self.mcp_refresh_interval.write().await;
+        *guard = interval.map(|d| d.max(Duration::from_millis(25)));
+    }
+
     pub(crate) fn spawn_mcp_reconnect_if_needed(
         &self,
         workspace_id: String,
         rt: Arc<WorkspaceRuntime>,
     ) {
-        if self.shutdown_done.load(Ordering::SeqCst) {
+        spawn_mcp_reconnect_parts(
+            self.runtimes.clone(),
+            self.events_tx.clone(),
+            self.shutdown_done.clone(),
+            self.mcp_reconnect_interval.clone(),
+            workspace_id,
+            rt,
+        );
+    }
+
+    pub(crate) fn spawn_mcp_refresh_if_needed(
+        &self,
+        workspace_id: String,
+        rt: Arc<WorkspaceRuntime>,
+    ) {
+        if self.shutdown_done.load(Ordering::SeqCst) || rt.tools_file.mcp_servers.is_empty() {
             return;
         }
-        if rt.mcp_reconnect_active.swap(true, Ordering::SeqCst) {
+        let any_refreshable = rt.tools_file.mcp_servers.iter().any(|s| {
+            s.refresh_interval_secs > 0 || s.transport == McpTransport::Stdio
+        });
+        if !any_refreshable || rt.mcp_refresh_active.swap(true, Ordering::SeqCst) {
             return;
         }
+
         let runtimes = self.runtimes.clone();
         let events_tx = self.events_tx.clone();
         let shutdown_done = self.shutdown_done.clone();
-        let reconnect_interval = self.mcp_reconnect_interval.clone();
+        let mcp_refresh_interval = self.mcp_refresh_interval.clone();
+        let mcp_reconnect_interval = self.mcp_reconnect_interval.clone();
+        let rt_weak = Arc::downgrade(&rt);
+        let cancel = rt.bg_cancel.clone();
+        let list_changed = rt.registry.mcp_list_changed_notify();
+        drop(rt);
+
         tokio::spawn(async move {
-            let _guard = RuntimeReconnectGuard(rt.clone());
-            let initial_delays = [
-                Duration::from_millis(500),
-                Duration::from_millis(1500),
-                Duration::from_millis(3000),
-                Duration::from_millis(5000),
-                Duration::from_millis(5000),
-            ];
-            let mut attempt: usize = 0;
+            let _guard = RuntimeRefreshGuard(rt_weak.clone());
 
             loop {
-                let steady = *reconnect_interval.read().await;
-                let delay = if attempt < initial_delays.len() {
-                    initial_delays[attempt].min(steady)
-                } else {
-                    steady
-                };
-                attempt = attempt.saturating_add(1);
+                let notified = list_changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
 
-                tokio::time::sleep(delay).await;
-                if shutdown_done.load(Ordering::SeqCst) {
+                let Some(rt) = rt_weak.upgrade() else {
+                    return;
+                };
+                if shutdown_done.load(Ordering::SeqCst) || cancel.is_cancelled() {
                     return;
                 }
-                let still_current = {
+                let is_current = {
                     let guard = runtimes.read().await;
                     guard
                         .get(&workspace_id)
                         .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
                 };
-                if !still_current {
+                if !is_current {
                     return;
                 }
 
-                let failed_servers: Vec<String> = rt
+                let interval_override = *mcp_refresh_interval.read().await;
+                let (due_servers, _) = rt
                     .registry
-                    .mcp_statuses()
-                    .await
-                    .into_iter()
-                    .filter(|s| s.state != McpServerState::Connected)
-                    .map(|s| s.name)
-                    .collect();
-                if failed_servers.is_empty() {
-                    return;
-                }
+                    .due_mcp_refresh_servers(Instant::now(), interval_override)
+                    .await;
 
-                let ws_path = Path::new(&rt.workspace.path);
-                let mut reconnected_any = false;
-                for name in failed_servers {
-                    if shutdown_done.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    if let Ok(status) = rt
-                        .registry
-                        .reconnect_mcp(&name, &rt.tools_file, ws_path, &rt.resolver, &rt.redactor)
-                        .await
-                    {
-                        if status.state == McpServerState::Connected {
-                            reconnected_any = true;
+                if !due_servers.is_empty() {
+                    let mut any_changed = false;
+                    let mut any_disconnected = false;
+                    for server_name in due_servers {
+                        if shutdown_done.load(Ordering::SeqCst) || cancel.is_cancelled() {
+                            return;
+                        }
+                        match rt
+                            .registry
+                            .refresh_mcp_server_tools(&server_name, &rt.resolver, &rt.redactor)
+                            .await
+                        {
+                            McpRefreshOutcome::ToolsChanged => any_changed = true,
+                            McpRefreshOutcome::Disconnected => any_disconnected = true,
+                            McpRefreshOutcome::Unchanged | McpRefreshOutcome::Skipped => {}
                         }
                     }
-                }
 
-                if reconnected_any {
-                    let servers = rt.registry.mcp_statuses().await;
-                    let all_connected = servers.iter().all(|s| s.state == McpServerState::Connected);
-                    let _ = events_tx.send(RunEvent::McpStatusChanged {
-                        workspace_id: workspace_id.clone(),
-                        servers,
-                    });
-                    if all_connected {
+                    if shutdown_done.load(Ordering::SeqCst) || cancel.is_cancelled() {
                         return;
                     }
+                    let still_current = {
+                        let guard = runtimes.read().await;
+                        guard
+                            .get(&workspace_id)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &rt))
+                    };
+                    if !still_current {
+                        return;
+                    }
+
+                    if any_changed || any_disconnected {
+                        let servers = rt.registry.mcp_statuses().await;
+                        let _ = events_tx.send(RunEvent::McpStatusChanged {
+                            workspace_id: workspace_id.clone(),
+                            servers,
+                        });
+                    }
+                    if any_changed {
+                        let _ = events_tx.send(RunEvent::WorkspaceChanged {
+                            workspace_id: workspace_id.clone(),
+                        });
+                    }
+                    if any_disconnected {
+                        spawn_mcp_reconnect_parts(
+                            runtimes.clone(),
+                            events_tx.clone(),
+                            shutdown_done.clone(),
+                            mcp_reconnect_interval.clone(),
+                            workspace_id.clone(),
+                            rt.clone(),
+                        );
+                    }
+                }
+
+                let (_, next_wait) = rt
+                    .registry
+                    .due_mcp_refresh_servers(Instant::now(), interval_override)
+                    .await;
+                drop(rt);
+
+                let sleep_fut = async {
+                    match next_wait {
+                        Some(d) => tokio::time::sleep(d.max(Duration::from_millis(25))).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = &mut notified => continue,
+                    _ = sleep_fut => continue,
                 }
             }
         });
@@ -1207,11 +1400,22 @@ impl DaemonState {
                     default_model: existing_rt.default_model.clone(),
                     resolver: existing_rt.resolver.clone(),
                     redactor: existing_rt.redactor.clone(),
-                    mcp_reconnect_active: AtomicBool::new(
-                        existing_rt.mcp_reconnect_active.load(Ordering::SeqCst),
-                    ),
+                    mcp_reconnect_active: AtomicBool::new(false),
+                    mcp_refresh_active: AtomicBool::new(false),
+                    bg_cancel: CancellationToken::new(),
                 });
-                guard.insert(id.to_string(), updated_rt);
+                existing_rt.bg_cancel.cancel();
+                guard.insert(id.to_string(), updated_rt.clone());
+                self.spawn_mcp_refresh_if_needed(id.to_string(), updated_rt.clone());
+                if updated_rt
+                    .registry
+                    .mcp_statuses()
+                    .await
+                    .iter()
+                    .any(|s| s.state != McpServerState::Connected)
+                {
+                    self.spawn_mcp_reconnect_if_needed(id.to_string(), updated_rt);
+                }
             }
         }
         self.services.update_workspace_name(id, &updated.name).await;

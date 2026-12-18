@@ -1,4 +1,4 @@
-import { keymap, reduceMotion, Scroll, signal, Text, View, type JSX, type Signal } from "nsh";
+import { reduceMotion, Scroll, signal, Text, View, type JSX, type Signal } from "nsh";
 import { L } from "../lib/i18n";
 import {
   getQuickRunPresets,
@@ -39,7 +39,9 @@ import {
 } from "../store/appStore";
 import {
   ActionSurface,
+  actionShortcutLabel,
   alpha,
+  APP_ACTIONS,
   Badge,
   Button,
   chromeGlass,
@@ -257,7 +259,7 @@ export function Sidebar() {
         <IconButton
           icon="sidebar"
           label={L("Hide sidebar", "收起侧栏")}
-          shortcut={keymap.label("mod+b")}
+          shortcut={actionShortcutLabel(APP_ACTIONS.toggleSidebar, "mod+b")}
           onPress={() => setSidebarOpen(false)}
         />
       </WindowTitleBar>
@@ -343,7 +345,7 @@ export function Sidebar() {
               <>
                 <Icon name="plus" size={17} tint={colors.muted} />
                 <Text style={rowText()}>{L("New run", "新建运行")}</Text>
-                <Kbd keys={keymap.label("mod+n") || "⌘N"} />
+                <Kbd action={APP_ACTIONS.newRun} fallbackKeystroke="mod+n" />
               </>
             </SidebarRow>
 
@@ -355,7 +357,7 @@ export function Sidebar() {
               <>
                 <Icon name="search" size={17} tint={colors.muted} />
                 <Text style={rowText(true)}>{L("Search…", "搜索…")}</Text>
-                <Kbd keys={keymap.label("mod+k") || "⌘K"} />
+                <Kbd action={APP_ACTIONS.commandPalette} fallbackKeystroke="mod+k" />
               </>
             </SidebarRow>
           </View>

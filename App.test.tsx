@@ -25,6 +25,7 @@ import { workflowUsesAdhocSqlQuery } from "./src/components/workflow-builder/Wor
 import { isSqlToolTrace, parseSqlRejectedError } from "./src/components/SqlExecutionCard";
 import {
   buildStructuredFlowTree,
+  canDropStepIntoContext,
   collectSubtreeStepIds,
   deleteStepInContext,
   type FlowTreeLoopNode,
@@ -32,7 +33,13 @@ import {
   type FlowTreeStepNode,
   insertStepsInContext,
   moveStepInContext,
+  moveStepToContext,
+  reorderStepFlat,
 } from "./src/components/workflow-flow";
+import {
+  collectActiveDockPanels,
+  reconcilePanelDockLayout,
+} from "./src/components/panels/WorkspacePanelColumn";
 import {
   cloneSqlAdhocConfig,
   countConnectionAdvancedConfig,
@@ -104,12 +111,19 @@ import {
 } from "./src/lib/systemNotifications";
 import { resolveInitialToolDraft } from "./src/components/tool-editor/ToolApprovalAndLimits";
 import { buildValidatedToolPayload } from "./src/components/tool-editor/toolPayloadHelpers";
+import { joinLocalPath } from "./src/lib/desktopFiles";
 import {
+  buildDockMenuItems,
   buildTrayDescriptor,
   TRAY_CRASHED_SERVICE_TTL_MS,
   TRAY_RECENT_RUN_MAX_AGE_MS,
   type TrayMenuCallbacks,
 } from "./src/lib/trayMenu";
+import {
+  actionShortcutLabel,
+  APP_ACTIONS,
+  computeDiffStats,
+} from "./src/ui";
 import { resolveTsCompletions } from "./src/ui/tsCompletions";
 import {
   convertToMultiStep,
@@ -5231,6 +5245,7 @@ test(
       await app.press("id:new-workflow-btn");
       await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
       await app.type("id:wf-chooser-title-input", name);
+      await dismissVisibleToasts(app);
       await app.press("id:wf-chooser-create-btn");
       await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
       await app.waitFor("id:wf-view-source", { timeout: 10_000 });
@@ -10166,6 +10181,468 @@ test(
       expect(parsed.preferences?.web_search?.api_key).toBe("${TAVILY_API_KEY}");
       expect(parsed.preferences?.web_search?.max_results).toBe(5);
     } finally {
+      app.dispose();
+    }
+  },
+  45_000,
+);
+
+function findAccessibilityNodes(
+  root: ReturnType<Awaited<ReturnType<typeof open>>["accessibility"]>,
+  pred: (node: NonNullable<typeof root>) => boolean,
+): NonNullable<typeof root>[] {
+  const out: NonNullable<typeof root>[] = [];
+  const visit = (node: typeof root) => {
+    if (!node) return;
+    if (pred(node)) out.push(node);
+    for (const child of node.children ?? []) {
+      visit(child);
+    }
+  };
+  visit(root);
+  return out;
+}
+
+test("NSH 0.10.0: unit helpers — WorkspaceDock layout, Dock menu, DiffView.stats, paths, shortcuts & flow DnD", () => {
+  // 1. WorkspaceDock layout reconciliation & active-panel collection
+  const initialDock = reconcilePanelDockLayout(null, ["alpha", "beta"], "beta");
+  expect(initialDock.center.type).toBe("split");
+  expect(collectActiveDockPanels(initialDock)).toEqual(["beta"]);
+
+  const multiSplitLayout = {
+    center: {
+      type: "split" as const,
+      axis: "vertical" as const,
+      children: [
+        { type: "tabs" as const, panels: ["alpha", "beta"], activeIndex: 0 },
+        { type: "tabs" as const, panels: ["gamma"], activeIndex: 0 },
+      ],
+    },
+  };
+  expect(collectActiveDockPanels(multiSplitLayout)).toEqual(["alpha", "gamma"]);
+  const reconciled = reconcilePanelDockLayout(multiSplitLayout, ["alpha", "gamma", "delta"]);
+  expect(reconciled.center.type).toBe("split");
+  expect(collectActiveDockPanels(reconciled)).toEqual(["alpha", "gamma"]);
+  if (reconciled.center.type === "split") {
+    expect(reconciled.center.children.length).toBe(2);
+    const first = reconciled.center.children[0];
+    expect(first.type).toBe("tabs");
+    if (first.type === "tabs") {
+      expect(first.panels).toEqual(["alpha", "delta"]);
+    }
+  }
+  const emptyDock = reconcilePanelDockLayout(multiSplitLayout, []);
+  expect(emptyDock).toEqual({
+    center: { type: "split", axis: "vertical", children: [] },
+  });
+
+  // 2. macOS Dock menu builder reuses tray items without duplicate Quit / Mute items
+  const noopCallbacks: TrayMenuCallbacks = {
+    onShowWindow: () => {},
+    onOpenOverview: () => {},
+    onOpenRunsList: () => {},
+    onOpenRunDetail: () => {},
+    onOpenEngineSettings: () => {},
+    onOpenBackgroundServices: () => {},
+    onNewRun: () => {},
+    onLaunchPreset: () => {},
+    onSetNotificationMode: () => {},
+    onFocusDetachedPanel: () => {},
+    onDockAllDetachedPanels: () => {},
+    onQuit: () => {},
+  };
+  const dockMenu = buildDockMenuItems(
+    {
+      workspaceName: "Starter",
+      daemonHealth: {
+        status: "ok",
+        version: "0.1.0",
+        pid: 1234,
+        uptime_secs: 10,
+        workspaces_count: 1,
+        active_runs: 0,
+        pending_approvals: 1,
+        mcp_connected: 0,
+        mcp_total: 0,
+      },
+      runningCount: 0,
+      serviceStatuses: [],
+      pendingApprovals: [
+        {
+          approval_id: "apr_1",
+          trace_id: "trc_1",
+          session_id: "sess_1",
+          workspace_id: "starter",
+          workflow_name: "after_sale_qa",
+          step_id: "refund",
+          tool_name: "crm.issue_refund",
+          arguments: {},
+          status: "pending",
+          created_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
+        },
+      ],
+      pendingHumanInputs: [],
+      pinnedPresets: [
+        {
+          id: "preset_1",
+          title: "Daily QA",
+          workflow: "after_sale_qa",
+          input: {},
+          pinned: true,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      sessions: [],
+      workflows: [],
+      detachedPanels: [
+        { workspaceId: "starter", panelName: "companion", title: "Companion" },
+      ],
+    },
+    noopCallbacks,
+  );
+  const labels = dockMenu.map((item) => ("label" in item ? (item.label ?? "") : ""));
+  expect(labels.some((l) => l.includes("New Workflow Run") || l.includes("新建工作流运行"))).toBe(true);
+  expect(labels.some((l) => l.includes("Quick Runs") || l.includes("快捷运行"))).toBe(true);
+  expect(labels.some((l) => l.includes("Detached Panels") || l.includes("独立面板窗口"))).toBe(true);
+  expect(labels.some((l) => l.includes("Quit Marklet") || l.includes("退出 Marklet"))).toBe(false);
+  expect(
+    labels.some((l) => l.includes("Mute System Notifications") || l.includes("静默系统通知")),
+  ).toBe(false);
+
+  // 3. Pre-mount DiffView.stats + path joining + shortcut formatting
+  const diff = computeDiffStats(
+    JSON.stringify({ a: 1, b: "old" }, null, 2),
+    JSON.stringify({ a: 1, b: "new", c: true }, null, 2),
+  );
+  expect(diff.added).toBeGreaterThanOrEqual(1);
+  expect(diff.deleted).toBeGreaterThanOrEqual(1);
+  expect(diff.hunks).toBeGreaterThanOrEqual(1);
+  const noDiff = computeDiffStats('{\n  "ok": true\n}', '{\n  "ok": true\n}');
+  expect(noDiff).toEqual({ added: 0, deleted: 0, hunks: 0 });
+
+  expect(joinLocalPath("/Users/demo/ws/", "/workflows/qa.md")).toBe(
+    "/Users/demo/ws/workflows/qa.md",
+  );
+  expect(joinLocalPath("C:\\ws\\", "workflows/qa.md")).toBe("C:\\ws\\workflows\\qa.md");
+  expect(actionShortcutLabel(APP_ACTIONS.commandPalette, "mod+k").length).toBeGreaterThan(0);
+
+  // 4. Native workflow DnD tree helpers (canDropStepIntoContext, moveStepToContext, reorderStepFlat)
+  const sampleDoc: EditableWorkflowDoc = {
+    name: "dnd_unit",
+    description: "DnD test workflow",
+    model: "mock-smart",
+    max_tool_steps: 4,
+    max_workflow_steps: 8,
+    schedule: null,
+    token_budget: null,
+    input_schema: null,
+    is_single_prompt: false,
+    prompts: { step_a: "Prompt A", step_c: "Prompt C" },
+    steps: [
+      { id: "step_a", type: "llm", title: "Step A" },
+      {
+        id: "step_b",
+        type: "branch",
+        title: "Branch B",
+        on: "{{steps.step_a.output}}",
+        cases: { yes: "step_c", default: "__end__" },
+      },
+      { id: "step_c", type: "llm", title: "Step C", terminal: true },
+    ],
+  };
+  expect(
+    canDropStepIntoContext(sampleDoc, "step_b", {
+      kind: "branch_empty_arm",
+      branchStepId: "step_b",
+      caseKeys: ["yes"],
+      targetId: "step_c",
+      insertIndex: 2,
+    }),
+  ).toBe(false);
+  expect(
+    canDropStepIntoContext(sampleDoc, "step_a", {
+      kind: "arm_sequence",
+      armKind: "branch",
+      ownerStepId: "step_b",
+      caseKeys: ["yes"],
+      insertIndex: 2,
+      prevStepId: null,
+      nextStepId: "step_c",
+      joinTargetId: null,
+    }),
+  ).toBe(true);
+  const movedIntoBranch = moveStepToContext(sampleDoc, "step_a", {
+    kind: "arm_sequence",
+    armKind: "branch",
+    ownerStepId: "step_b",
+    caseKeys: ["yes"],
+    insertIndex: 2,
+    prevStepId: null,
+    nextStepId: "step_c",
+    joinTargetId: null,
+  });
+  expect(movedIntoBranch).toBeTruthy();
+  expect(movedIntoBranch!.nextDoc.prompts.step_a).toBe("Prompt A");
+  expect(movedIntoBranch!.nextDoc.steps[0]?.cases?.yes).toBe("step_a");
+
+  expect(reorderStepFlat(sampleDoc.steps, "step_a", 1)).toBeNull();
+  const reordered = reorderStepFlat(sampleDoc.steps, "step_c", 0);
+  expect(reordered?.map((s) => s.id)).toEqual(["step_c", "step_a", "step_b"]);
+});
+
+test(
+  "NSH 0.10.0: ComboboxField unifies workspace timezone selection and custom IANA input",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+      reducedMotion: true,
+    });
+    try {
+      await app.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app.press("id:nav-settings");
+      await app.waitFor("id:settings-tab-workspaces", { timeout: 10_000 });
+      await app.press("id:settings-tab-workspaces");
+
+      await app.waitFor("id:ws-timezone-combobox", { timeout: 10_000 });
+      await app.waitFor("id:ws-timezone-input", { timeout: 10_000 });
+      expect(app.shows("id:ws-timezone-preset-select")).toBe(false);
+      expect(app.shows("id:ws-reveal-btn-starter")).toBe(true);
+
+      await app.clear("id:ws-timezone-input");
+      await app.type("id:ws-timezone-input", "Europe/Paris");
+      await app.press("id:ws-time-save-btn");
+      await app.waitUntil(
+        () =>
+          app.texts().some(
+            (t) => t.includes("Saved workspace timezone") || t.includes("已保存工作区时区"),
+          ),
+        { timeout: 10_000 },
+      );
+      expect(app.value("id:ws-timezone-input")).toBe("Europe/Paris");
+    } finally {
+      try {
+        await app.clear("id:ws-timezone-input");
+        await app.type("id:ws-timezone-input", "UTC");
+        await app.press("id:ws-time-save-btn");
+      } catch {
+        // ignore cleanup errors
+      }
+      app.dispose();
+    }
+  },
+  45_000,
+);
+
+test(
+  "NSH 0.10.0: native cross-view step drag and drop reorders workflow steps in WorkflowFlowCanvas",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+      reducedMotion: true,
+    });
+    try {
+      await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+      await MarkletNative.request(
+        "PUT",
+        "/api/v1/workspaces/starter/workflows/dnd_flow_reorder_e2e",
+        JSON.stringify({
+          content: `---
+name: dnd_flow_reorder_e2e
+title: DnD Flow E2E
+model: mock-smart
+steps:
+  - id: first_step
+    type: llm
+    title: First Step
+  - id: second_step
+    type: llm
+    title: Second Step
+    terminal: true
+---
+## first_step
+First prompt.
+
+## second_step
+Second prompt.
+`,
+        }),
+      );
+
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:workflow-item-dnd_flow_reorder_e2e", { timeout: 15_000 });
+      await app.press("id:workflow-item-dnd_flow_reorder_e2e");
+
+      await app.waitFor("id:wf-step-drag-second_step", { timeout: 10_000 });
+      await app.waitFor("id:wf-drop-slot-root-0", { timeout: 10_000 });
+      expect(app.shows("id:wf-editor-file-menu-btn")).toBe(true);
+
+      const firstBefore = app.layout("id:wf-step-node-first_step");
+      const secondBefore = app.layout("id:wf-step-node-second_step");
+      expect(firstBefore).toBeTruthy();
+      expect(secondBefore).toBeTruthy();
+      expect(firstBefore!.y).toBeLessThan(secondBefore!.y);
+
+      await app.drag("id:wf-step-drag-second_step", "id:wf-drop-slot-root-0");
+
+      await app.waitUntil(() => {
+        const a = app.layout("id:wf-step-node-first_step");
+        const b = app.layout("id:wf-step-node-second_step");
+        return Boolean(a && b && b.y < a.y);
+      }, { timeout: 10_000 });
+
+      await app.press("id:save-workflow-btn");
+      await app.waitUntil(
+        () =>
+          app.texts().some(
+            (t) => t.includes("Saved dnd_flow_reorder_e2e.md") || t.includes("已保存"),
+          ),
+        { timeout: 10_000 },
+      );
+
+      const wfJson = await MarkletNative.request(
+        "GET",
+        "/api/v1/workspaces/starter/workflows/dnd_flow_reorder_e2e",
+        null,
+      );
+      const body = JSON.parse(wfJson) as { workflow?: { parsed?: { steps?: { id: string }[] } } };
+      expect(body.workflow?.parsed?.steps?.map((s) => s.id)).toEqual([
+        "second_step",
+        "first_step",
+      ]);
+    } finally {
+      try {
+        await MarkletNative.request(
+          "DELETE",
+          "/api/v1/workspaces/starter/workflows/dnd_flow_reorder_e2e",
+          undefined,
+        );
+      } catch {
+        // ignore cleanup errors
+      }
+      app.dispose();
+    }
+  },
+  60_000,
+);
+
+test(
+  "NSH 0.10.0: Toast accessibility role grades info/success as status and danger as alert",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+      reducedMotion: true,
+    });
+    try {
+      await app.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app.press("id:nav-settings");
+      await app.waitFor("id:settings-tab-networks", { timeout: 10_000 });
+      await app.press("id:settings-tab-networks");
+
+      // 1. Trigger a danger toast (missing API key for Tavily) -> role="alert"
+      await app.waitFor("id:web-search-provider-select", { timeout: 10_000 });
+      await app.press("id:web-search-provider-select");
+      await app.waitFor("id:web-search-provider-select-opt-tavily", { timeout: 5_000 });
+      await app.press("id:web-search-provider-select-opt-tavily");
+      await app.clear("id:web-search-api-key-input");
+      await app.press("id:save-web-search-btn");
+      await app.waitFor("id:app-toast-stack", { timeout: 10_000 });
+
+      await app.waitUntil(() => {
+        const tree = app.accessibility();
+        const alerts = findAccessibilityNodes(tree, (n) => n.role === "alert");
+        return alerts.some((n) => n.name.includes("API Key") || n.name.includes("凭据"));
+      }, { timeout: 5_000 });
+
+      await dismissVisibleToasts(app);
+
+      // 2. Trigger a success toast (resetting web search to disabled) -> role="status"
+      await app.press("id:web-search-provider-select");
+      await app.waitFor("id:web-search-provider-select-opt-disabled", { timeout: 5_000 });
+      await app.press("id:web-search-provider-select-opt-disabled");
+      await app.press("id:save-web-search-btn");
+      await app.waitFor("id:app-toast-stack", { timeout: 10_000 });
+
+      await app.waitUntil(() => {
+        const tree = app.accessibility();
+        const statuses = findAccessibilityNodes(tree, (n) => n.role === "status");
+        return statuses.some(
+          (n) => n.name.includes("Web search settings saved") || n.name.includes("已保存网页搜索配置"),
+        );
+      }, { timeout: 5_000 });
+    } finally {
+      app.dispose();
+    }
+  },
+  45_000,
+);
+
+test(
+  "NSH 0.10.0: WorkspaceDock hosts multiple workspace panels with tab switching and toolbar controls",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+      reducedMotion: true,
+    });
+    try {
+      await app.waitFor("id:toggle-workspace-panels-btn", { timeout: 15_000 });
+      if (!app.shows("id:panel-collapse-btn")) {
+        await app.press("id:toggle-workspace-panels-btn");
+      }
+      await app.waitUntil(
+        () =>
+          app.shows("id:panel-create-starter-btn") || app.shows("id:panel-new-btn"),
+        { timeout: 10_000 },
+      );
+
+      if (app.shows("id:panel-create-starter-btn")) {
+        await app.press("id:panel-create-starter-btn");
+        await app.waitFor("id:workspace-panel-dock", { timeout: 12_000 });
+      }
+      await app.waitFor("id:panel-new-btn", { timeout: 10_000 });
+      await app.press("id:panel-new-btn");
+      await app.waitFor("id:panel-tab-companion-2", { timeout: 12_000 });
+
+      expect(app.shows("id:panel-tab-companion")).toBe(true);
+      expect(app.shows("id:panel-edit-source-btn")).toBe(true);
+      expect(app.shows("id:panel-reload-btn")).toBe(true);
+
+      await app.press("id:panel-tab-companion");
+      await app.waitUntil(() => {
+        const dockTree = app.accessibility("id:workspace-panel-dock");
+        const tabs = findAccessibilityNodes(dockTree, (n) => n.role === "tab");
+        return tabs.length >= 2 && tabs[0].selected === true && tabs[1].selected === false;
+      }, { timeout: 5_000 });
+
+      await app.press("id:panel-tab-companion-2");
+      await app.waitUntil(() => {
+        const dockTree = app.accessibility("id:workspace-panel-dock");
+        const tabs = findAccessibilityNodes(dockTree, (n) => n.role === "tab");
+        return tabs.length >= 2 && tabs[0].selected === false && tabs[1].selected === true;
+      }, { timeout: 5_000 });
+
+      await app.press("id:panel-collapse-btn");
+      await app.waitUntil(() => !app.shows("id:workspace-panel-dock"), { timeout: 5_000 });
+    } finally {
+      for (const name of ["companion", "companion-2"]) {
+        try {
+          await MarkletNative.request(
+            "DELETE",
+            `/api/v1/workspaces/starter/panels/${name}`,
+            undefined,
+          );
+        } catch {
+          // ignore cleanup errors
+        }
+      }
       app.dispose();
     }
   },

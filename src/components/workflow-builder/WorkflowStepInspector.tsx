@@ -1,4 +1,4 @@
-import { effect, signal, Text, untracked, View } from "nsh";
+import { computed, linkedSignal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { stepTypeLabel } from "../../lib/workflowI18n";
 import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../lib/workflowSerializer";
@@ -74,19 +74,11 @@ const STEP_ADVANCED_DIAG_KEYS = [
 ] as const;
 
 export function WorkflowStepInspector(props: WorkflowStepInspectorProps) {
-  const stepIdDraft = signal("");
-  const stepIdError = signal<string | null>(null);
-
-  let lastSyncedStepId: string | null = null;
-
-  effect(() => {
-    const sid = props.step.id;
-    if (sid === lastSyncedStepId) return;
-    lastSyncedStepId = sid;
-    untracked(() => {
-      stepIdDraft.set(props.step.id);
-      stepIdError.set(null);
-    });
+  const stepIdKey = computed(() => props.step.id);
+  const stepIdDraft = linkedSignal(() => stepIdKey());
+  const stepIdError = linkedSignal<string | null>(() => {
+    void stepIdKey();
+    return null;
   });
 
   const handleRenameStep = () => {

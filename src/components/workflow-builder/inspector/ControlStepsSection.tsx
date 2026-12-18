@@ -1,4 +1,4 @@
-import { effect, signal, Text, untracked, View } from "nsh";
+import { computed, linkedSignal, Text, untracked, View } from "nsh";
 import { L } from "../../../lib/i18n";
 import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../../lib/workflowSerializer";
 import type { StepDefinition } from "../../../store/types";
@@ -49,27 +49,23 @@ export interface ControlStepsSectionProps {
 const BRANCH_QUICK_MATCHES = ["__empty__", "__non_empty__", "true", "false"] as const;
 
 export function ControlStepsSection(props: ControlStepsSectionProps) {
-  const formSchemaDraft = signal("");
-  const formSchemaError = signal<string | null>(null);
-  const caseRows = signal<CaseRow[]>([]);
-
-  let lastSyncedStepId: string | null = null;
-  let lastSyncedVersion = -1;
-
-  effect(() => {
-    const sid = props.step.id;
-    const ver = props.hydrateVersion;
-    if (sid === lastSyncedStepId && ver === lastSyncedVersion) return;
-    lastSyncedStepId = sid;
-    lastSyncedVersion = ver;
-    const step = untracked(() => props.step);
-    formSchemaDraft.set(
-      step.form_schema && typeof step.form_schema === "object"
+  const syncKey = computed(() => `${props.step.id}:${props.hydrateVersion}`);
+  const formSchemaDraft = linkedSignal(() => {
+    void syncKey();
+    return untracked(() => {
+      const step = props.step;
+      return step.form_schema && typeof step.form_schema === "object"
         ? JSON.stringify(step.form_schema, null, 2)
-        : "",
-    );
-    formSchemaError.set(null);
-    caseRows.set(casesToRows(step.cases));
+        : "";
+    });
+  });
+  const formSchemaError = linkedSignal<string | null>(() => {
+    void syncKey();
+    return null;
+  });
+  const caseRows = linkedSignal<CaseRow[]>(() => {
+    void syncKey();
+    return untracked(() => casesToRows(props.step.cases));
   });
 
   const branchTargetOptions = () => buildBranchTargetOptions(props.doc, props.step.id);

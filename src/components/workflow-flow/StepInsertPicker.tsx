@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { effect, keymap, platform, Scroll, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { stepTypeLabel } from "../../lib/workflowI18n";
 import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
@@ -29,7 +29,11 @@ import {
   mcpServerOfTool,
 } from "../workflow-builder/helpers";
 import { createLoopEvaluatePattern } from "./flowGeometry";
-import type { CreatedStepsPayload } from "./types";
+import {
+  type CreatedStepsPayload,
+  isWorkflowStepDragPayload,
+  type WorkflowStepDragPayload,
+} from "./types";
 
 export interface StepInsertPickerProps {
   insertIndex: number;
@@ -86,6 +90,8 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
   const open = signal(false);
   const hovered = signal(false);
   const query = signal("");
+  const highlightedIdx = signal(0);
+  const isTouchDevice = platform.os === "ios" || platform.os === "android";
 
   const workflowNames = () =>
     (props.workflows ?? [])
@@ -249,20 +255,50 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
     filteredPatterns().length +
     filteredTools().length;
 
-  const pickFirstMatch = () => {
-    const first =
-      filteredActions()[0] ??
-      filteredControls()[0] ??
-      filteredPatterns()[0];
-    if (first) {
-      first.onPick();
-      return;
-    }
-    const firstTool = filteredTools()[0];
-    if (firstTool) {
-      pickSpecificTool(firstTool);
-    }
+  const selectableEntries = (): { id: string; onPick: () => void }[] => [
+    ...filteredActions().map((it) => ({ id: it.id, onPick: it.onPick })),
+    ...filteredTools().map((t) => ({ id: `tool:${t.name}`, onPick: () => pickSpecificTool(t) })),
+    ...filteredControls().map((it) => ({ id: it.id, onPick: it.onPick })),
+    ...filteredPatterns().map((it) => ({ id: it.id, onPick: it.onPick })),
+  ];
+
+  const safeHighlightIdx = () => {
+    const count = selectableEntries().length;
+    if (count === 0) return -1;
+    return Math.max(0, Math.min(highlightedIdx(), count - 1));
   };
+
+  const activeEntryId = () => {
+    const idx = safeHighlightIdx();
+    const list = selectableEntries();
+    return idx >= 0 ? list[idx]?.id ?? null : null;
+  };
+
+  const pickHighlightedMatch = () => {
+    const idx = safeHighlightIdx();
+    const list = selectableEntries();
+    const target = idx >= 0 ? list[idx] : list[0];
+    target?.onPick();
+  };
+
+  effect(() => {
+    if (!open()) return;
+    return keymap.bind(
+      {
+        down: () => {
+          const count = selectableEntries().length;
+          if (count === 0) return;
+          highlightedIdx.set((safeHighlightIdx() + 1) % count);
+        },
+        up: () => {
+          const count = selectableEntries().length;
+          if (count === 0) return;
+          highlightedIdx.set((safeHighlightIdx() - 1 + count) % count);
+        },
+      },
+      { when: "always", repeat: true },
+    );
+  });
 
   const isTerminalSlot = () =>
     props.variant === "end" || props.variant === "empty";
@@ -286,27 +322,31 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
       ? `${props.testIDOverride}-search`
       : `wf-insert-search-${props.insertIndex}`;
 
-  const renderGroupRow = (item: () => PickerItem) => (
-    <View
-      role="button"
-      testID={item().testID}
-      accessibilityLabel={item().title}
-      onPress={() => item().onPick()}
-      hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-      activeStyle={{ backgroundColor: alpha(colors.text, fill.ghostPress), transform: [{ scale: press.row }] }}
-      focusStyle={focusRing()}
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 10,
-        paddingHorizontal: 8,
-        paddingVertical: 7,
-        borderRadius: corner.icon,
-        borderCurve: "continuous",
-        transitionProperty: "background-color, transform",
-        transitionDuration: duration.quick,
-      }}
-    >
+  const renderGroupRow = (item: () => PickerItem) => {
+    const highlighted = () => activeEntryId() === item().id;
+    return (
+      <View
+        role="button"
+        testID={item().testID}
+        accessibilityLabel={item().title}
+        accessibilityState={{ selected: highlighted() }}
+        onPress={() => item().onPick()}
+        hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
+        activeStyle={{ backgroundColor: alpha(colors.text, fill.ghostPress), transform: [{ scale: press.row }] }}
+        focusStyle={focusRing()}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+          paddingHorizontal: 8,
+          paddingVertical: 7,
+          borderRadius: corner.icon,
+          borderCurve: "continuous",
+          backgroundColor: highlighted() ? alpha(colors.text, fill.ghostHover) : "transparent",
+          transitionProperty: "background-color, transform",
+          transitionDuration: duration.quick,
+        }}
+      >
       <View
         style={{
           width: 26,
@@ -335,13 +375,15 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
         </Text>
       </View>
     </View>
-  );
+    );
+  };
 
   return (
     <Popover
       open={open()}
       onOpenChange={(next) => {
         open.set(next);
+        highlightedIdx.set(0);
         if (!next) query.set("");
       }}
       placement="bottom"
@@ -421,10 +463,17 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
       <View style={{ gap: 8 }}>
         <SearchField
           testID={searchTestID()}
+          autoFocus={!isTouchDevice}
           value={query()}
-          onChange={(v) => query.set(v)}
-          onSubmit={pickFirstMatch}
-          onClear={() => query.set("")}
+          onChange={(v) => {
+            query.set(v);
+            highlightedIdx.set(0);
+          }}
+          onSubmit={pickHighlightedMatch}
+          onClear={() => {
+            query.set("");
+            highlightedIdx.set(0);
+          }}
           placeholder={L("Search steps, tools, patterns…", "搜索步骤、工具或模式…")}
           clearLabel={L("Clear search", "清空搜索")}
         />
@@ -486,11 +535,14 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
                     </If>
                   </View>
                   <Each of={filteredTools()} key={(t) => t.name}>
-                    {(t) => (
+                    {(t) => {
+                      const highlighted = () => activeEntryId() === `tool:${t().name}`;
+                      return (
                       <View
                         role="button"
                         testID={`wf-insert-pick-tool-${t().name}`}
                         accessibilityLabel={t().display_name?.trim() || t().name}
+                        accessibilityState={{ selected: highlighted() }}
                         onPress={() => pickSpecificTool(t())}
                         hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
                         activeStyle={{
@@ -506,6 +558,7 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
                           paddingVertical: 6,
                           borderRadius: corner.icon,
                           borderCurve: "continuous",
+                          backgroundColor: highlighted() ? alpha(colors.text, fill.ghostHover) : "transparent",
                           transitionProperty: "background-color, transform",
                           transitionDuration: duration.quick,
                         }}
@@ -550,7 +603,8 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
                           <Badge size="sm" variant="neutral" label={toolSourceTag(t())} />
                         </View>
                       </View>
-                    )}
+                      );
+                    }}
                   </Each>
                 </View>
               </If>
@@ -612,19 +666,39 @@ export interface FlowInsertionSlotProps {
   taken?: boolean;
   anchorStepId?: string;
   testIDOverride?: string;
+  slotTestID?: string;
   doc: EditableWorkflowDoc;
   tools?: UnifiedToolInfo[];
   workflows?: WorkflowSummary[];
   onInsert: (insertIndex: number, created: CreatedStepsPayload) => void;
+  canDropStep?: (payload: WorkflowStepDragPayload) => boolean;
+  onDropStep?: (payload: WorkflowStepDragPayload) => void;
 }
 
 /**
  * Reactive spine insertion slot rendering a quiet connector line in read-only replay
- * and an expandable `"+"` trigger button between / after workflow items in authoring mode.
+ * and an expandable `"+"` trigger button + native drag-drop target in authoring mode.
  */
 export function FlowInsertionSlot(props: FlowInsertionSlotProps) {
+  const dragOver = signal(false);
+  const acceptsDrop = (value: unknown): boolean => {
+    if (props.readOnly || !props.onDropStep) return false;
+    if (!isWorkflowStepDragPayload(value)) return false;
+    return props.canDropStep ? props.canDropStep(value) : true;
+  };
+
   return (
     <View
+      testID={props.slotTestID}
+      canDrop={props.onDropStep && !props.readOnly ? acceptsDrop : undefined}
+      onDragEnter={() => dragOver.set(true)}
+      onDragLeave={() => dragOver.set(false)}
+      onDrop={({ value }) => {
+        dragOver.set(false);
+        if (isWorkflowStepDragPayload(value)) {
+          props.onDropStep?.(value);
+        }
+      }}
       style={{
         alignItems: "center",
         justifyContent: "center",
@@ -635,6 +709,11 @@ export function FlowInsertionSlot(props: FlowInsertionSlotProps) {
           : props.variant === "between"
             ? 24
             : 34,
+        borderRadius: corner.icon,
+        borderCurve: "continuous",
+        backgroundColor: dragOver() ? alpha(colors.info, 0.14) : "transparent",
+        transitionProperty: "background-color",
+        transitionDuration: duration.quick,
       }}
     >
       <If
@@ -656,11 +735,19 @@ export function FlowInsertionSlot(props: FlowInsertionSlotProps) {
             alignItems: "center",
             justifyContent: "center",
             gap: 8,
-            paddingVertical: 2,
+            paddingVertical: dragOver() ? 4 : 2,
+            paddingHorizontal: dragOver() ? 4 : 0,
           }}
         >
-          <If when={props.variant === "between"}>
-            <View style={{ flex: 1, height: 1, backgroundColor: alpha(colors.text, 0.06) }} />
+          <If when={props.variant === "between" || dragOver()}>
+            <View
+              style={{
+                flex: 1,
+                height: dragOver() ? 2 : 1,
+                borderRadius: 1,
+                backgroundColor: dragOver() ? colors.info : alpha(colors.text, 0.06),
+              }}
+            />
           </If>
           <StepInsertPicker
             insertIndex={props.insertIndex}
@@ -672,8 +759,15 @@ export function FlowInsertionSlot(props: FlowInsertionSlotProps) {
             testIDOverride={props.testIDOverride}
             onInsert={(idx, created) => props.onInsert(idx, created)}
           />
-          <If when={props.variant === "between"}>
-            <View style={{ flex: 1, height: 1, backgroundColor: alpha(colors.text, 0.06) }} />
+          <If when={props.variant === "between" || dragOver()}>
+            <View
+              style={{
+                flex: 1,
+                height: dragOver() ? 2 : 1,
+                borderRadius: 1,
+                backgroundColor: dragOver() ? colors.info : alpha(colors.text, 0.06),
+              }}
+            />
           </If>
         </View>
       </If>

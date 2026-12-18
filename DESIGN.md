@@ -1,7 +1,7 @@
 # Marklet Design Standards
 
 > [!NOTE]
-> Marklet's design system is anchored in Apple's *Designing Fluid Interfaces* (WWDC 2018), *The Details of UI Typography* (WWDC 2020), and *Principles of Great Design* (WWDC 2026), mapped onto **NSH 0.9.0** native capabilities (`spring(stiffness, damping)` transitions, `glassEffect`, `backdropFilter`, `transformOrigin`, `letterSpacing`, `borderCurve: "continuous"`, and `reduceMotion`).
+> Marklet's design system is anchored in Apple's *Designing Fluid Interfaces* (WWDC 2018), *The Details of UI Typography* (WWDC 2020), and *Principles of Great Design* (WWDC 2026), mapped onto **NSH 0.10.0** native capabilities (`spring(stiffness, damping)` transitions, `glassEffect`, `backdropFilter`, `transformOrigin`, `letterSpacing`, `borderCurve: "continuous"`, and `reduceMotion`).
 >
 > Sections **§§6–8** document the **Phase 10–11 shipped UI** ([Phase 10 Spec](./docs/specs/phase-10-ux-overhaul.md), [Phase 11 Spec](./docs/specs/phase-11-unattended-operations.md), [ADR-0015](./docs/adr/0015-run-recovery-via-journal-replay.md), [ADR-0016](./docs/adr/0016-auto-run-suspension.md), [ADR-0017](./docs/adr/0017-wall-clock-schedule-catch-up.md)). Sections **§§1–5** define the **normative Apple-aligned visual, material, typographic, and spring-physics specification** whose token and primitive rollout is tracked in **§9**.
 
@@ -36,9 +36,9 @@ Every design decision serves four human needs: **safety / predictability**, **un
 
 ## 2. Materials, Depth & Surface Hierarchy
 
-Marklet uses **tiered translucent materials** grounded in NSH 0.9.0 (`glassEffect` for native Apple Liquid Glass on macOS 26+ / iOS 26+, paired with `backdropFilter` blur + saturate fallbacks on earlier macOS/desktop platforms, and opaque surface fallbacks where backdrop filtering is unavailable).
+Marklet uses **tiered translucent materials** grounded in NSH 0.10.0 (`glassEffect` for native Apple Liquid Glass on macOS 26+ / iOS 26+, paired with `backdropFilter` blur + saturate fallbacks on earlier macOS/desktop platforms, and opaque surface fallbacks where backdrop filtering is unavailable).
 
-| Surface Tier | Role & Components | Material Treatment (NSH 0.9.0) | Separation & Scrim |
+| Surface Tier | Role & Components | Material Treatment (NSH 0.10.0) | Separation & Scrim |
 | --- | --- | --- | --- |
 | **Canvas (Opaque)** | Root workspace page (`background`), cards (`surface`), recessed wells (`inset`), inputs (`field`) | Paper `#fafafa` (light) / Graphite `#171719` (dark); active floating page adopts `16pt` top-left/bottom-left continuous corners + `pageShadow` when sidebar is open | Card hairlines (`line`), soft recessed shadows, no blur |
 | **Heavy Translucent Chrome (Structural)** | `Sidebar` (`264pt`, [`src/components/Sidebar.tsx`](./src/components/Sidebar.tsx)) and `PageBar` (`52pt` via `WindowTitleBar` in [`src/ui/layout.tsx`](./src/ui/layout.tsx)) | Thick translucent `sidebar` / `background` tint + `backdropFilter: "blur(24px) saturate(180%)"` (and native `glassEffect: "regular"` on macOS 26+ / iOS 26+) with content scrolling underneath | Soft scroll-edge transition instead of hard structural dividers where floating chrome covers scrolling content |
@@ -301,3 +301,17 @@ Code changes implementing **§§2–5** proceed only after specification sign-of
 4. **[`src/ui/popup.tsx`](./src/ui/popup.tsx), [`src/ui/menu.tsx`](./src/ui/menu.tsx), [`src/ui/popover.tsx`](./src/ui/popover.tsx), [`src/ui/overlays.tsx`](./src/ui/overlays.tsx)**: Switch anchored menus, popovers, and centered dialogs to critically damped `spring.control` with trigger-edge `transformOrigin`, glass materialization (`blur` + `scale`), symmetric `Sheet` exit paths, and `150–180ms` opacity cross-fades under `reduceMotion()`.
 5. **[`src/ui/layout.tsx`](./src/ui/layout.tsx) & [`src/components/Sidebar.tsx`](./src/components/Sidebar.tsx)**: Apply `chromeGlass()` to `Sidebar` and `PageBar` with soft scroll-edge separation where content scrolls beneath chrome, strictly preserving `WindowTitleBar`'s child-`<View>` padding split so host `BaseTitleBar` macOS traffic-light insets are never overwritten.
 6. **[`src/pages/UiGalleryPage.tsx`](./src/pages/UiGalleryPage.tsx)**: Add interactive **Material Tiers**, **Optical Typography**, and **Interruptible Spring** specimens in `UI Gallery` for live frame-by-frame validation before updating visual snapshots or UI tests.
+
+---
+
+## 10. NSH 0.10.0 Motion & Component Inventory
+
+New NSH 0.10.0 surfaces and interactions added across `src/ui/` and Marklet's workspace views:
+
+| Surface / Interaction | Component & Mechanism | Motion & Tokens | Reduced Motion & Platform Behavior |
+| --- | --- | --- | --- |
+| **Combobox popups** (`ComboboxField` in `src/ui/fields.tsx`) | `nsh/base` `Combobox` (`filterable`, `autoFocus`, `presentation`) | `menuEnter("bottom")` (`popIn("bottom")` via `spring.control`, `scale: [0.96, 1]`, `translateY: [-4, 0]`) | `160ms` opacity cross-fade (`duration.fade`, `Easing.out(Easing.cubic)`) |
+| **Workspace Panel Dock** (`WorkspaceDock` in `src/ui/layout.tsx`) | `nsh/base` `DockArea` + `onPanelDropOutside` | Native drag-reorder & split preview (`tints.info` / `colors.info` drop indicator) + `handleThumb` `150ms` ease-out scale | Desktop multi-split tab bar (`compact={false}`); tear-off opens `Window` at cursor `screenPoint` |
+| **Workflow Step Drag & Drop** (`WorkflowFlowCanvas`, `WorkflowStepList`) | Native `dragValue` / `dragPreview` + `canDrop` / `onDrop` on step rows and `FlowInsertionSlot` | Floating `menuGlass` drag preview pill; `colors.info` `2pt` insertion bar & `tints.info` slot highlight | Instant highlight swap (`Escape` cancels drag cleanly) |
+| **Horizontal Action & Filter Bars** (`PageBar`, `Segmented`) | `Scroll` `fadingEdgeLength` (`16pt` on `PageBar`, `14pt` on `Segmented`) | Native edge fade tracking scroll offset automatically | Same native edge fade; hides cleanly at scroll boundaries |
+| **Toast Notifications & Diff Stats** (`AppToastStack`, `JsonDiffBlock`) | `Toast` `role="status"` vs `role="alert"`; `DiffView.stats()` pre-mount line counts | Existing `ToastStack` spring + `+N / -M` (`colors.up` / `colors.danger`) tabular badges | Screen readers only interrupt on `warning`/`danger` alerts |

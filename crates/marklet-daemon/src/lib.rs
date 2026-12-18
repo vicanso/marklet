@@ -75,6 +75,7 @@ pub struct DaemonState {
     pub approval_timeout_ms: u64,
     pub listen_url: RwLock<Option<String>>,
     pub mcp_reconnect_interval: Arc<RwLock<Duration>>,
+    pub mcp_refresh_interval: Arc<RwLock<Option<Duration>>>,
     pub(crate) in_process_router: std::sync::Mutex<Option<axum::Router>>,
     pub(crate) workflow_dir_cache: RwLock<HashMap<PathBuf, Arc<CachedWorkflowDir>>>,
     pub(crate) self_config_write_until: RwLock<HashMap<String, Instant>>,

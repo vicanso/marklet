@@ -1,6 +1,5 @@
 import {
   computed,
-  createAnimatedValue,
   effect,
   reduceMotion,
   Scroll,
@@ -48,7 +47,6 @@ import {
 } from "../../ui";
 import { buildStepSummary, resolveWorkflowDiagnostics } from "../workflow-builder/helpers";
 import {
-  computeDropTargetIndex,
   computeFlowGeometry,
   computeLiveFlowOverlay,
   stepDisplayLabel,
@@ -56,6 +54,7 @@ import {
 import { LoopBudgetBanner } from "./FlowRail";
 import {
   buildStructuredFlowTree,
+  canDropStepIntoContext,
   canMoveStepInContext,
   collectSubtreeStepIds,
   deleteStepInContext,
@@ -69,12 +68,20 @@ import {
   type FlowTreeStepNode,
   insertStepsInContext,
   moveStepInContext,
+  moveStepToContext,
+  reorderStepFlat,
   resolveStepDisplayLabelById,
   type StructuredFlowTree,
 } from "./flowTree";
 import { OutputNode, SinglePromptCard, StartNode } from "./StartEndNodes";
 import { FlowInsertionSlot, StepInsertPicker } from "./StepInsertPicker";
-import type { CreatedStepsPayload, LiveFlowOverlay, WorkflowFlowCanvasProps } from "./types";
+import {
+  type CreatedStepsPayload,
+  isWorkflowStepDragPayload,
+  type LiveFlowOverlay,
+  type WorkflowFlowCanvasProps,
+  type WorkflowStepDragPayload,
+} from "./types";
 
 function orderUniqueStepDiagnostics(
   diags: readonly WorkflowDiagnostic[],
@@ -172,26 +179,6 @@ function collectStepDiagnosticsMap(
     map.set(targetId, list);
   }
   return map;
-}
-
-/** Quiet 6-dot vertical grip drawn natively with tokens for drag handles. */
-function GripDots(props: { tint: string }) {
-  return (
-    <View style={{ width: 10, height: 14, justifyContent: "space-between", paddingVertical: 1 }}>
-      <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-        <View style={{ width: 3, height: 3, borderRadius: 1.5, backgroundColor: props.tint }} />
-        <View style={{ width: 3, height: 3, borderRadius: 1.5, backgroundColor: props.tint }} />
-      </View>
-      <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-        <View style={{ width: 3, height: 3, borderRadius: 1.5, backgroundColor: props.tint }} />
-        <View style={{ width: 3, height: 3, borderRadius: 1.5, backgroundColor: props.tint }} />
-      </View>
-      <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-        <View style={{ width: 3, height: 3, borderRadius: 1.5, backgroundColor: props.tint }} />
-        <View style={{ width: 3, height: 3, borderRadius: 1.5, backgroundColor: props.tint }} />
-      </View>
-    </View>
-  );
 }
 
 /** Built-in fallback detail view when a read-only step is expanded without `renderExpandedStepDetail`. */
@@ -298,8 +285,6 @@ const EMPTY_WORKFLOW_DIAGNOSTICS: WorkflowDiagnostic[] = [];
  */
 export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
   const rowRefs = new Map<string, ViewRef>();
-  const rowHeights = new Map<string, number>();
-  const draggingStepId = signal<string | null>(null);
   const manualArmToggles = signal<Record<string, boolean>>({});
 
   let prevTreeIsSingle: boolean | undefined;
@@ -480,19 +465,33 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
     }
   };
 
-  const handleDragReorder = (stepId: string, fromIdx: number, deltaY: number) => {
-    const heights = props.doc.steps.map((s) => rowHeights.get(s.id) ?? 58);
-    const toIdx = computeDropTargetIndex(fromIdx, deltaY, heights, props.compact ? 20 : 22);
-    if (toIdx === fromIdx) return;
+  const canDropToContext = (payload: WorkflowStepDragPayload, ctx: FlowInsertContext): boolean => {
+    if (props.readOnly) return false;
     if (props.onApplyDocMutation) {
-      const delta: -1 | 1 = toIdx < fromIdx ? -1 : 1;
-      const moved = moveStepInContext(props.doc, stepId, delta);
-      if (moved) {
-        props.onApplyDocMutation(moved, stepId);
-        return;
-      }
+      return canDropStepIntoContext(props.doc, payload.stepId, ctx);
     }
-    props.onReorder?.(fromIdx, toIdx);
+    return (
+      ctx.kind === "spine" &&
+      ctx.insertIndex !== payload.sourceIndex &&
+      ctx.insertIndex !== payload.sourceIndex + 1
+    );
+  };
+
+  const handleDropToContext = (payload: WorkflowStepDragPayload, ctx: FlowInsertContext) => {
+    if (props.readOnly) return;
+    if (props.onApplyDocMutation) {
+      const res = moveStepToContext(props.doc, payload.stepId, ctx);
+      if (res) {
+        props.onApplyDocMutation(res.nextDoc, res.selectId);
+      }
+      return;
+    }
+    if (ctx.kind === "spine" && props.onReorder) {
+      const next = reorderStepFlat(props.doc.steps, payload.stepId, ctx.insertIndex);
+      if (!next) return;
+      const toIdx = ctx.insertIndex > payload.sourceIndex ? ctx.insertIndex - 1 : ctx.insertIndex;
+      props.onReorder(payload.sourceIndex, toIdx);
+    }
   };
 
   const doesItemHaveExecution = (it: FlowTreeItem): boolean => {
@@ -657,60 +656,131 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
     testIDAccessor: () => string,
     isTailAccessor: () => boolean,
     tailTextAccessor: () => string,
-  ) => (
-    <If when={!props.readOnly}>
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          paddingTop: isTailAccessor() ? 2 : 0,
-        }}
-      >
-        <If when={!isTailAccessor()}>
-          <View style={{ flex: 1, height: 1, backgroundColor: alpha(colors.text, 0.05) }} />
-        </If>
-        <StepInsertPicker
-          compactTrigger
-          insertIndex={insertIndexAccessor()}
-          doc={props.doc}
-          tools={props.tools}
-          workflows={props.workflows}
-          anchorStepId={anchorStepIdAccessor()}
-          testIDOverride={testIDAccessor()}
-          triggerText={isTailAccessor() ? tailTextAccessor() : undefined}
-          triggerLabel={L("Insert step into branch", "在此路径中添加步骤")}
-          onInsert={(_idx, created) => handleContextInsert(ctxAccessor(), created)}
-        />
-        <If when={!isTailAccessor()}>
-          <View style={{ flex: 1, height: 1, backgroundColor: alpha(colors.text, 0.05) }} />
-        </If>
-      </View>
-    </If>
-  );
+  ) => {
+    const dragOver = signal(false);
+    return (
+      <If when={!props.readOnly}>
+        <View
+          canDrop={(v) => isWorkflowStepDragPayload(v) && canDropToContext(v, ctxAccessor())}
+          onDragEnter={() => dragOver.set(true)}
+          onDragLeave={() => dragOver.set(false)}
+          onDrop={({ value }) => {
+            dragOver.set(false);
+            if (isWorkflowStepDragPayload(value)) {
+              handleDropToContext(value, ctxAccessor());
+            }
+          }}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            paddingTop: isTailAccessor() ? 2 : 0,
+            paddingHorizontal: dragOver() ? 4 : 0,
+            borderRadius: corner.icon,
+            borderCurve: "continuous",
+            backgroundColor: dragOver() ? alpha(colors.info, 0.14) : "transparent",
+          }}
+        >
+          <If when={!isTailAccessor() || dragOver()}>
+            <View
+              style={{
+                flex: 1,
+                height: dragOver() ? 2 : 1,
+                backgroundColor: dragOver() ? colors.info : alpha(colors.text, 0.05),
+              }}
+            />
+          </If>
+          <StepInsertPicker
+            compactTrigger
+            insertIndex={insertIndexAccessor()}
+            doc={props.doc}
+            tools={props.tools}
+            workflows={props.workflows}
+            anchorStepId={anchorStepIdAccessor()}
+            testIDOverride={testIDAccessor()}
+            triggerText={isTailAccessor() ? tailTextAccessor() : undefined}
+            triggerLabel={L("Insert step into branch", "在此路径中添加步骤")}
+            onInsert={(_idx, created) => handleContextInsert(ctxAccessor(), created)}
+          />
+          <If when={!isTailAccessor() || dragOver()}>
+            <View
+              style={{
+                flex: 1,
+                height: dragOver() ? 2 : 1,
+                backgroundColor: dragOver() ? colors.info : alpha(colors.text, 0.05),
+              }}
+            />
+          </If>
+        </View>
+      </If>
+    );
+  };
 
   const renderStepNode = (
     nodeAccessor: () => FlowTreeStepNode,
     options?: {
       insideParallel?: boolean;
       insideLoop?: boolean;
-      parentSequenceCtx?: () => {
-        armKind: "branch" | "error";
-        ownerStepId: string;
-        caseKeys?: string[];
-        joinTargetId: string | null;
-      } | null;
     },
   ) => {
     const mountedId = nodeAccessor().step.id;
-    const dragY = createAnimatedValue(0);
+    const dropEdge = signal<"before" | "after" | null>(null);
     const node = () => nodeAccessor();
     const st = () => node().step;
     const idx = () => node().stepIndex;
-    const isDragging = () => draggingStepId() === st().id;
     const isSelected = () => !props.readOnly && isTargetSelected("step", st().id);
     const isExpanded = () =>
       Boolean(props.readOnly && props.expandedStepIds?.includes(st().id));
+
+    const buildCardDropContext = (edge: "before" | "after"): FlowInsertContext => {
+      const tree = flowTree();
+      const loc = tree.siblingLocationByStepId.get(st().id);
+      const stepIdx = idx();
+      if (loc && loc.sequenceKind === "parallel") {
+        return {
+          kind: "parallel_group",
+          groupName: st().parallel?.trim() || "parallel",
+          insertIndex: edge === "before" ? stepIdx : stepIdx + 1,
+        };
+      }
+      if (loc && (loc.sequenceKind === "branch" || loc.sequenceKind === "error") && loc.ownerStepId) {
+        const pos = loc.indexInSiblings;
+        const prevId =
+          edge === "before"
+            ? pos > 0
+              ? (loc.siblingStepIds[pos - 1] ?? null)
+              : null
+            : st().id;
+        const nextId =
+          edge === "before"
+            ? st().id
+            : pos + 1 < loc.siblingStepIds.length
+              ? (loc.siblingStepIds[pos + 1] ?? null)
+              : null;
+        return {
+          kind: "arm_sequence",
+          armKind: loc.sequenceKind,
+          ownerStepId: loc.ownerStepId,
+          caseKeys: loc.caseKeys,
+          insertIndex: edge === "before" ? stepIdx : stepIdx + 1,
+          prevStepId: prevId,
+          nextStepId: nextId,
+          joinTargetId: loc.joinTargetId,
+        };
+      }
+      const siblings = loc?.siblingStepIds ?? [];
+      const pos = loc?.indexInSiblings ?? stepIdx;
+      const prevId = edge === "before" ? (pos > 0 ? siblings[pos - 1] : null) : st().id;
+      const nextId =
+        edge === "before" ? st().id : pos + 1 < siblings.length ? siblings[pos + 1] : null;
+      const prevNode = prevId ? tree.stepNodeById.get(prevId) : undefined;
+      return {
+        kind: "spine",
+        insertIndex: edge === "before" ? node().subtreeMinIndex : node().subtreeMaxIndex + 1,
+        prevSubtreeStepIds: prevNode ? collectSubtreeStepIds(prevNode) : undefined,
+        nextSpineStepId: nextId ?? null,
+      };
+    };
     const diags = () => stepDiagsMap().get(st().id) ?? [];
     const errCount = () => diags().filter((d) => d.severity === "error").length;
     const warnCount = () => diags().filter((d) => d.severity === "warning").length;
@@ -785,24 +855,85 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
           if (r) rowRefs.set(`step:${sid}`, r);
           else rowRefs.delete(`step:${mountedId}`);
         }}
-        onLayout={({ bounds }) => {
-          const sid = nodeAccessor()?.step?.id ?? mountedId;
-          if (sid) rowHeights.set(sid, bounds.size.height);
+        canDrop={
+          !props.readOnly
+            ? (v) =>
+                isWorkflowStepDragPayload(v) &&
+                v.stepId !== st().id &&
+                (canDropToContext(v, buildCardDropContext("before")) ||
+                  canDropToContext(v, buildCardDropContext("after")))
+            : undefined
+        }
+        onDragOver={(e) => {
+          const edge: "before" | "after" = e.y < e.height / 2 ? "before" : "after";
+          if (
+            isWorkflowStepDragPayload(e.value) &&
+            canDropToContext(e.value, buildCardDropContext(edge))
+          ) {
+            dropEdge.set(edge);
+          } else {
+            dropEdge.set(
+              isWorkflowStepDragPayload(e.value) &&
+                canDropToContext(e.value, buildCardDropContext(edge === "before" ? "after" : "before"))
+                ? edge === "before"
+                  ? "after"
+                  : "before"
+                : null,
+            );
+          }
+        }}
+        onDragLeave={() => dropEdge.set(null)}
+        onDrop={(e) => {
+          const edge: "before" | "after" = e.y < e.height / 2 ? "before" : "after";
+          dropEdge.set(null);
+          if (!isWorkflowStepDragPayload(e.value)) return;
+          const primaryCtx = buildCardDropContext(edge);
+          if (canDropToContext(e.value, primaryCtx)) {
+            handleDropToContext(e.value, primaryCtx);
+          } else {
+            const altCtx = buildCardDropContext(edge === "before" ? "after" : "before");
+            if (canDropToContext(e.value, altCtx)) {
+              handleDropToContext(e.value, altCtx);
+            }
+          }
         }}
         style={{
+          position: "relative",
           borderRadius: corner.item,
           borderCurve: "continuous",
           borderWidth: 1,
-          borderColor: cardBorderColor(),
+          borderColor: dropEdge() ? alpha(colors.info, 0.55) : cardBorderColor(),
           backgroundColor: cardBgColor(),
           overflow: "hidden",
-          opacity: isDragging() ? 0.92 : isUnvisitedLive() ? 0.65 : 1,
-          boxShadow: isDragging() ? finish.menu.boxShadow : undefined,
-          transform: [{ translateY: dragY }],
+          opacity: isUnvisitedLive() ? 0.65 : 1,
           transitionProperty: "background-color, border-color, opacity",
           transitionDuration: duration.quick,
         }}
       >
+        <If when={dropEdge() === "before"}>
+          <View
+            style={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              top: 0,
+              height: 2.5,
+              backgroundColor: colors.info,
+            }}
+          />
+        </If>
+        <If when={dropEdge() === "after"}>
+          <View
+            style={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 2.5,
+              backgroundColor: colors.info,
+            }}
+          />
+        </If>
         <View
           style={{
             flexDirection: "row",
@@ -812,23 +943,40 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
             paddingVertical: props.compact ? 6 : 8,
           }}
         >
-          {/* Drag Handle */}
+          {/* Native Drag Handle */}
           <If when={!props.readOnly}>
             <View
               testID={`wf-step-drag-${st().id}`}
               accessibilityLabel={L("Drag to reorder step", "拖动调整步骤顺序")}
-              pan={{ y: dragY }}
-              panActivation={{ activeOffsetY: 3 }}
-              onPanStart={() => draggingStepId.set(st().id)}
-              onPanEnd={(e) => {
-                const sid = st().id;
-                const from = idx();
-                draggingStepId.set(null);
-                dragY.set(0);
-                if (!e.cancelled) {
-                  handleDragReorder(sid, from, e.translation.y);
-                }
-              }}
+              dragValue={{
+                kind: "marklet-workflow-step",
+                stepId: st().id,
+                stepType: st().type,
+                sourceIndex: idx(),
+              } satisfies WorkflowStepDragPayload}
+              dragPreview={
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 8,
+                    paddingHorizontal: 12,
+                    paddingVertical: 8,
+                    borderRadius: corner.control,
+                    borderCurve: "continuous",
+                    borderWidth: 1,
+                    borderColor: alpha(colors.info, 0.45),
+                    backgroundColor: colors.popover,
+                    boxShadow: finish.menu.boxShadow,
+                  }}
+                >
+                  <Icon name="grip" size={13} tint={colors.info} />
+                  <Badge size="sm" label={stepTypeLabel(st().type)} variant="info" />
+                  <Text style={{ fontFamily: mono, fontSize: 12.5, fontWeight: "600", color: colors.text }}>
+                    {st().id}
+                  </Text>
+                </View>
+              }
               hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
               style={{
                 width: 22,
@@ -837,12 +985,12 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                 justifyContent: "center",
                 borderRadius: corner.icon,
                 borderCurve: "continuous",
-                cursor: isDragging() ? "grabbing" : "grab",
+                cursor: "grab",
                 flexShrink: 0,
                 marginTop: 1,
               }}
             >
-              <GripDots tint={isDragging() ? colors.text : colors.faint} />
+              <Icon name="grip" size={14} tint={colors.faint} />
             </View>
           </If>
 
@@ -2011,40 +2159,47 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
 
             {/* Main Spine Insertion Slots */}
             <If when={Boolean(ctxOpts?.isRootSpine)}>
-              <FlowInsertionSlot
-                insertIndex={
-                  posAccessor() === itemsAccessor().length - 1
-                    ? props.doc.steps.length
-                    : itemAccessor().subtreeMaxIndex + 1
-                }
-                variant={posAccessor() === itemsAccessor().length - 1 ? "end" : "between"}
-                readOnly={props.readOnly}
-                compact={props.compact}
-                taken={Boolean(
-                  overlay() &&
-                    (posAccessor() === itemsAccessor().length - 1
-                      ? overlay()!.takenToOutput && doesItemHaveExecution(itemAccessor())
-                      : doesItemHaveExecution(itemAccessor())),
-                )}
-                doc={props.doc}
-                tools={props.tools}
-                workflows={props.workflows}
-                anchorStepId={tailAnchorIdOf(itemAccessor())}
-                onInsert={(idx, created) => {
+              {(() => {
+                const slotCtx = (): FlowInsertContext => {
                   const list = itemsAccessor();
                   const isLast = posAccessor() === list.length - 1;
                   const nextItem = !isLast ? list[posAccessor() + 1] : undefined;
-                  handleContextInsert(
-                    {
-                      kind: "spine",
-                      insertIndex: idx,
-                      prevSubtreeStepIds: collectSubtreeStepIds(itemAccessor()),
-                      nextSpineStepId: nextItem ? firstStepIdOf(nextItem) : null,
-                    },
-                    created,
-                  );
-                }}
-              />
+                  return {
+                    kind: "spine",
+                    insertIndex: isLast
+                      ? props.doc.steps.length
+                      : itemAccessor().subtreeMaxIndex + 1,
+                    prevSubtreeStepIds: collectSubtreeStepIds(itemAccessor()),
+                    nextSpineStepId: nextItem ? firstStepIdOf(nextItem) : null,
+                  };
+                };
+                return (
+                  <FlowInsertionSlot
+                    slotTestID={`wf-drop-slot-root-${posAccessor() + 1}`}
+                    insertIndex={
+                      posAccessor() === itemsAccessor().length - 1
+                        ? props.doc.steps.length
+                        : itemAccessor().subtreeMaxIndex + 1
+                    }
+                    variant={posAccessor() === itemsAccessor().length - 1 ? "end" : "between"}
+                    readOnly={props.readOnly}
+                    compact={props.compact}
+                    taken={Boolean(
+                      overlay() &&
+                        (posAccessor() === itemsAccessor().length - 1
+                          ? overlay()!.takenToOutput && doesItemHaveExecution(itemAccessor())
+                          : doesItemHaveExecution(itemAccessor())),
+                    )}
+                    doc={props.doc}
+                    tools={props.tools}
+                    workflows={props.workflows}
+                    anchorStepId={tailAnchorIdOf(itemAccessor())}
+                    onInsert={(_idx, created) => handleContextInsert(slotCtx(), created)}
+                    canDropStep={(payload) => canDropToContext(payload, slotCtx())}
+                    onDropStep={(payload) => handleDropToContext(payload, slotCtx())}
+                  />
+                );
+              })()}
             </If>
 
             {/* Arm Sequence Insertion Slots (inside branch / on_error sub-blocks) */}
@@ -2205,6 +2360,7 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
             when={props.doc.steps.length > 0}
             else={
               <FlowInsertionSlot
+                slotTestID="wf-drop-slot-root-0"
                 insertIndex={0}
                 variant="empty"
                 readOnly={props.readOnly}
@@ -2221,6 +2377,7 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
             <>
               {renderRecoveryMarkers(unmatchedRecoveryEvents())}
               <FlowInsertionSlot
+                slotTestID="wf-drop-slot-root-0"
                 insertIndex={0}
                 variant="between"
                 readOnly={props.readOnly}
@@ -2242,6 +2399,20 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                     },
                     created,
                   )
+                }
+                canDropStep={(payload) =>
+                  canDropToContext(payload, {
+                    kind: "spine",
+                    insertIndex: 0,
+                    nextSpineStepId: props.doc.steps[0]?.id ?? null,
+                  })
+                }
+                onDropStep={(payload) =>
+                  handleDropToContext(payload, {
+                    kind: "spine",
+                    insertIndex: 0,
+                    nextSpineStepId: props.doc.steps[0]?.id ?? null,
+                  })
                 }
               />
               {renderItemList(() => flowTree().items, { isRootSpine: true })}

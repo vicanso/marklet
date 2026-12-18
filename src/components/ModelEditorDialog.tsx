@@ -17,6 +17,7 @@ import {
   cardEdge,
   Collapsible,
   colors,
+  ComboboxField,
   corner,
   Field,
   Icon,
@@ -161,6 +162,42 @@ const STRUCTURED_OUTPUT_OPTIONS = [
   { value: "prompt", title: "prompt" },
 ];
 
+const MODEL_ID_SUGGESTIONS: Record<string, { value: string; subtitle?: string }[]> = {
+  embedding: [
+    { value: "text-embedding-3-small", subtitle: "OpenAI 1536d" },
+    { value: "text-embedding-3-large", subtitle: "OpenAI 3072d" },
+    { value: "gemini-embedding-001", subtitle: "Google Gemini" },
+    { value: "nomic-embed-text", subtitle: "Ollama local" },
+    { value: "bge-m3", subtitle: "Multilingual" },
+  ],
+  anthropic: [
+    { value: "claude-sonnet-4-5", subtitle: "Balanced" },
+    { value: "claude-opus-4-5", subtitle: "Flagship" },
+    { value: "claude-haiku-4-5", subtitle: "Fast" },
+    { value: "claude-3-7-sonnet-latest", subtitle: "Reasoning" },
+  ],
+  gemini: [
+    { value: "gemini-2.5-pro", subtitle: "Flagship" },
+    { value: "gemini-2.5-flash", subtitle: "Fast" },
+    { value: "gemini-2.5-flash-lite", subtitle: "Lite" },
+  ],
+  openai: [
+    { value: "gpt-4.1", subtitle: "OpenAI Flagship" },
+    { value: "gpt-4.1-mini", subtitle: "OpenAI Fast" },
+    { value: "gpt-4o-mini", subtitle: "Compact" },
+    { value: "o4-mini", subtitle: "Reasoning" },
+    { value: "deepseek-chat", subtitle: "DeepSeek V3" },
+    { value: "deepseek-reasoner", subtitle: "DeepSeek R1" },
+    { value: "qwen-plus", subtitle: "Qwen" },
+    { value: "qwen-max", subtitle: "Qwen Flagship" },
+    { value: "llama3.2", subtitle: "Ollama local" },
+  ],
+  mock: [
+    { value: "mock-smart", subtitle: "Deterministic mock" },
+    { value: "mock-custom", subtitle: "Custom mock" },
+  ],
+};
+
 function pickAvailableModelName(baseName: string, existingNames: Set<string>): string {
   if (!baseName) return "";
   if (!existingNames.has(baseName)) return baseName;
@@ -260,6 +297,22 @@ export function ModelEditorDialog(props: {
 
   const isBuiltinMock = () => props.initial?.name === "mock-smart";
   const isRemoteProvider = () => provider() !== "mock";
+  const suggestedModels = () => {
+    if (kind() === "embedding") return MODEL_ID_SUGGESTIONS.embedding;
+    if (provider() === "anthropic") return MODEL_ID_SUGGESTIONS.anthropic;
+    if (provider() === "gemini") return MODEL_ID_SUGGESTIONS.gemini;
+    if (provider() === "mock") return MODEL_ID_SUGGESTIONS.mock;
+    return MODEL_ID_SUGGESTIONS.openai;
+  };
+  const suggestedModelItems = () =>
+    suggestedModels().map((item) => ({ value: item.value, title: item.value }));
+  const suggestedModelSubtitles = () => {
+    const map: Record<string, string> = {};
+    for (const item of suggestedModels()) {
+      if (item.subtitle) map[item.value] = item.subtitle;
+    }
+    return map;
+  };
 
   const referencedSecretKey = (): string | null => extractSecretVarName(apiKeyRef());
 
@@ -583,12 +636,30 @@ export function ModelEditorDialog(props: {
                   required
                   description={mL("Sent as `model` in API requests", "请求接口时传入的 model 参数")}
                 >
-                  <Input
-                    testID="model-id-input"
-                    value={modelId()}
-                    placeholder="gpt-4o-mini"
-                    onChange={(val) => modelId.set(val)}
-                  />
+                  <If
+                    when={!isBuiltinMock()}
+                    else={
+                      <Input
+                        testID="model-id-input"
+                        value={modelId()}
+                        readonly
+                        placeholder="gpt-4o-mini"
+                        onChange={(val) => modelId.set(val)}
+                      />
+                    }
+                  >
+                    <ComboboxField
+                      freeText
+                      monospace
+                      testID="model-id-combobox"
+                      inputTestID="model-id-input"
+                      value={modelId()}
+                      items={suggestedModelItems()}
+                      subtitles={suggestedModelSubtitles()}
+                      placeholder="gpt-4o-mini"
+                      onChange={(val) => modelId.set(val)}
+                    />
+                  </If>
                 </Field>
               </View>
             </View>

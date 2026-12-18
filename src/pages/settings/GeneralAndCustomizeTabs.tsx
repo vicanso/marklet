@@ -1,4 +1,4 @@
-import { effect, signal, Text, View } from "nsh";
+import { computed, linkedSignal, signal, Text, View } from "nsh";
 import { getLangPref, getThemePref, L, type LangPref, setLangPref, setThemePref, type ThemePref } from "../../lib/i18n";
 import {
   type DefaultEditorMode,
@@ -66,12 +66,11 @@ export function isValidShortcutChord(raw: string): boolean {
 
 export function GeneralSettingsTab() {
   const notif = () => getNotificationPrefs();
-  const shortcutDraft = signal(getQuickRunShortcut());
-  const shortcutError = signal<string | null>(null);
-
-  effect(() => {
-    shortcutDraft.set(getQuickRunShortcut());
-    shortcutError.set(null);
+  const savedShortcut = computed(() => getQuickRunShortcut());
+  const shortcutDraft = linkedSignal(() => savedShortcut());
+  const shortcutError = linkedSignal<string | null>(() => {
+    void savedShortcut();
+    return null;
   });
 
   const applyShortcut = (raw: string) => {

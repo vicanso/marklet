@@ -1376,3 +1376,174 @@ export function resolveStepDisplayLabelById(
   const step = steps.find((s) => s.id === stepId);
   return step ? stepDisplayLabel(step) : stepId;
 }
+
+/** Check whether `draggedStepId` can be dropped into `targetCtx` without creating cycles or no-op adjacencies. */
+export function canDropStepIntoContext(
+  doc: EditableWorkflowDoc,
+  draggedStepId: string,
+  targetCtx: FlowInsertContext,
+): boolean {
+  if (!draggedStepId || doc.is_single_prompt || doc.steps.length <= 1) return false;
+  const tree = buildStructuredFlowTree(doc.steps);
+  const draggedNode = tree.stepNodeById.get(draggedStepId);
+  const draggedLoc = tree.siblingLocationByStepId.get(draggedStepId);
+  if (!draggedNode || !draggedLoc) return false;
+
+  const ownedIds = new Set(collectSubtreeStepIds(draggedNode));
+  const isContainer = draggedNode.subtreeMaxIndex > draggedNode.subtreeMinIndex;
+
+  if (targetCtx.kind === "branch_empty_arm") {
+    if (isContainer) return false;
+    if (ownedIds.has(targetCtx.branchStepId) || targetCtx.targetId === draggedStepId) {
+      return false;
+    }
+    return true;
+  }
+
+  if (targetCtx.kind === "arm_sequence") {
+    if (isContainer) return false;
+    if (
+      ownedIds.has(targetCtx.ownerStepId) ||
+      (targetCtx.prevStepId && ownedIds.has(targetCtx.prevStepId)) ||
+      (targetCtx.nextStepId && ownedIds.has(targetCtx.nextStepId))
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  if (targetCtx.kind === "parallel_group") {
+    if (isContainer) return false;
+    if (draggedNode.step.type === "branch" || draggedNode.step.type === "end") return false;
+    if (draggedNode.step.parallel?.trim() === targetCtx.groupName.trim()) {
+      const idx = draggedNode.stepIndex;
+      if (targetCtx.insertIndex === idx || targetCtx.insertIndex === idx + 1) return false;
+    }
+    return true;
+  }
+
+  // Spine drop target
+  if (isContainer && draggedLoc.sequenceKind !== "root") {
+    return false;
+  }
+  if (
+    draggedLoc.sequenceKind === "root" &&
+    targetCtx.insertIndex >= draggedNode.subtreeMinIndex &&
+    targetCtx.insertIndex <= draggedNode.subtreeMaxIndex + 1
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Move `draggedStepId` to `targetCtx` (reordering within the root spine or moving between
+ * branch/error/parallel containers while preserving step prompts and control-flow links).
+ */
+export function moveStepToContext(
+  doc: EditableWorkflowDoc,
+  draggedStepId: string,
+  targetCtx: FlowInsertContext,
+): { nextDoc: EditableWorkflowDoc; selectId: string } | null {
+  if (!canDropStepIntoContext(doc, draggedStepId, targetCtx)) return null;
+
+  const tree = buildStructuredFlowTree(doc.steps);
+  const draggedNode = tree.stepNodeById.get(draggedStepId);
+  const draggedLoc = tree.siblingLocationByStepId.get(draggedStepId);
+  const draggedIdx = doc.steps.findIndex((s) => s.id === draggedStepId);
+  if (!draggedNode || !draggedLoc || draggedIdx < 0) return null;
+
+  // Container subtrees (`branch` owning nested arm steps, loop headers) move as intact root siblings.
+  const isContainer = draggedNode.subtreeMaxIndex > draggedNode.subtreeMinIndex;
+  if (isContainer) {
+    if (targetCtx.kind !== "spine" || draggedLoc.sequenceKind !== "root") return null;
+    const siblingOffsets = draggedLoc.siblingStepIds.map((sid) => {
+      const n = tree.stepNodeById.get(sid);
+      return {
+        id: sid,
+        min: n?.subtreeMinIndex ?? 0,
+        max: n?.subtreeMaxIndex ?? 0,
+      };
+    });
+    const curPos = draggedLoc.indexInSiblings;
+    let targetPos = siblingOffsets.findIndex((s) => targetCtx.insertIndex <= s.min);
+    if (targetPos < 0) targetPos = siblingOffsets.length;
+    const finalPos = targetPos > curPos ? targetPos - 1 : targetPos;
+    const stepsNeeded = finalPos - curPos;
+    if (stepsNeeded === 0) return null;
+
+    let currentDoc: EditableWorkflowDoc = doc;
+    const delta: -1 | 1 = stepsNeeded > 0 ? 1 : -1;
+    for (let i = 0; i < Math.abs(stepsNeeded); i += 1) {
+      const moved = moveStepInContext(currentDoc, draggedStepId, delta);
+      if (!moved) break;
+      currentDoc = moved;
+    }
+    return currentDoc === doc ? null : { nextDoc: currentDoc, selectId: draggedStepId };
+  }
+
+  // Leaf step: detach from current context, adjust target index, and re-insert into targetCtx.
+  const origStep = doc.steps[draggedIdx];
+  const savedPrompt = doc.prompts[draggedStepId];
+  const del = deleteStepInContext(doc, draggedStepId);
+  if (!del) return null;
+
+  const adjIndex =
+    targetCtx.insertIndex > draggedIdx
+      ? Math.max(0, targetCtx.insertIndex - 1)
+      : Math.max(0, targetCtx.insertIndex);
+
+  const sanitizedStep: StepDefinition =
+    targetCtx.kind === "spine"
+      ? draggedLoc.sequenceKind !== "root" && origStep.type !== "branch" && origStep.type !== "end"
+        ? { ...origStep, parallel: undefined, next: undefined, terminal: undefined }
+        : { ...origStep, parallel: undefined }
+      : { ...origStep, parallel: undefined };
+
+  let adjustedCtx: FlowInsertContext;
+  if (targetCtx.kind === "spine") {
+    adjustedCtx = {
+      kind: "spine",
+      insertIndex: adjIndex,
+      prevSubtreeStepIds: targetCtx.prevSubtreeStepIds?.filter((id) => id !== draggedStepId),
+      nextSpineStepId:
+        targetCtx.nextSpineStepId === draggedStepId ? null : targetCtx.nextSpineStepId,
+    };
+  } else if (targetCtx.kind === "branch_empty_arm") {
+    adjustedCtx = { ...targetCtx, insertIndex: adjIndex };
+  } else if (targetCtx.kind === "arm_sequence") {
+    adjustedCtx = {
+      ...targetCtx,
+      insertIndex: adjIndex,
+      prevStepId: targetCtx.prevStepId === draggedStepId ? null : targetCtx.prevStepId,
+      nextStepId: targetCtx.nextStepId === draggedStepId ? null : targetCtx.nextStepId,
+    };
+  } else {
+    adjustedCtx = { ...targetCtx, insertIndex: adjIndex };
+  }
+
+  const created: CreatedStepsPayload = {
+    steps: [sanitizedStep],
+    prompts: savedPrompt !== undefined ? { [draggedStepId]: savedPrompt } : {},
+    selectId: draggedStepId,
+  };
+  return insertStepsInContext(del.nextDoc, adjustedCtx, created);
+}
+
+/** Flat reorder helper used by `WorkflowStepList` when dropping step `draggedStepId` before `insertIndex`. */
+export function reorderStepFlat(
+  steps: readonly StepDefinition[],
+  draggedStepId: string,
+  insertIndex: number,
+): StepDefinition[] | null {
+  const fromIdx = steps.findIndex((s) => s.id === draggedStepId);
+  if (fromIdx < 0) return null;
+  const bounded = Math.max(0, Math.min(insertIndex, steps.length));
+  if (bounded === fromIdx || bounded === fromIdx + 1) return null;
+  const toIdx = bounded > fromIdx ? bounded - 1 : bounded;
+  const next = [...steps];
+  const [moved] = next.splice(fromIdx, 1);
+  if (!moved) return null;
+  next.splice(toIdx, 0, moved);
+  return next;
+}

@@ -1,4 +1,4 @@
-import { effect, signal, Text, untracked, View } from "nsh";
+import { computed, linkedSignal, Text, untracked, View } from "nsh";
 import { L } from "../../../lib/i18n";
 import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../../lib/workflowSerializer";
 import type {
@@ -108,30 +108,26 @@ export interface LlmBasicSectionProps {
 }
 
 export function LlmBasicSection(props: LlmBasicSectionProps) {
-  const outputSchemaOpen = signal(false);
-  const outputSchemaDraft = signal("");
-  const outputSchemaError = signal<string | null>(null);
-  const imagesOpen = signal(false);
-
-  let lastSyncedStepId: string | null = null;
-  let lastSyncedVersion = -1;
-
-  effect(() => {
-    const sid = props.step.id;
-    const ver = props.hydrateVersion;
-    if (sid === lastSyncedStepId && ver === lastSyncedVersion) return;
-    lastSyncedStepId = sid;
-    lastSyncedVersion = ver;
-    const step = untracked(() => props.step);
-    imagesOpen.set(Array.isArray(step.images) && step.images.length > 0);
-    if (step.output_schema && typeof step.output_schema === "object") {
-      outputSchemaDraft.set(JSON.stringify(step.output_schema, null, 2));
-      outputSchemaOpen.set(true);
-    } else {
-      outputSchemaDraft.set("");
-      outputSchemaOpen.set(false);
-    }
-    outputSchemaError.set(null);
+  const syncKey = computed(() => `${props.step.id}:${props.hydrateVersion}`);
+  const outputSchemaOpen = linkedSignal(() => {
+    void syncKey();
+    return untracked(() => Boolean(props.step.output_schema && typeof props.step.output_schema === "object"));
+  });
+  const outputSchemaDraft = linkedSignal(() => {
+    void syncKey();
+    return untracked(() =>
+      props.step.output_schema && typeof props.step.output_schema === "object"
+        ? JSON.stringify(props.step.output_schema, null, 2)
+        : "",
+    );
+  });
+  const outputSchemaError = linkedSignal<string | null>(() => {
+    void syncKey();
+    return null;
+  });
+  const imagesOpen = linkedSignal(() => {
+    void syncKey();
+    return untracked(() => Array.isArray(props.step.images) && props.step.images.length > 0);
   });
 
   const imageVariableChips = () =>

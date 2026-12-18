@@ -1,6 +1,12 @@
-import { keymap, reduceMotion, Scroll, signal, Text, View, type JSX, type ViewStyle } from "nsh";
+import { context, reduceMotion, Scroll, signal, Text, View, type JSX, type ViewStyle } from "nsh";
 import {
   Button as BaseButton,
+  DockArea as BaseDockArea,
+  type DockAreaLayout,
+  type DockNode,
+  type DockPanel,
+  type DockPanelOptions,
+  type DockTab,
   ResizablePanel,
   ResizablePanelGroup,
   TitleBar as BaseTitleBar,
@@ -11,9 +17,10 @@ import {
 import { L } from "../lib/i18n";
 import { IconButton } from "./controls";
 import { Icon, type IconName } from "./icons";
-import { colors, focusRing, hovered, spring, springTiming } from "./theme";
-import { chromeGlass, corner, duration, press, scrollEdgeSep, size, touch, tracking } from "./tokens";
+import { alpha, colors, focusRing, hovered, spring, springTiming } from "./theme";
+import { APP_ACTIONS, actionShortcutLabel, chromeGlass, corner, duration, press, scrollEdgeSep, size, touch, tracking } from "./tokens";
 
+export const PageBarTrailingContext = context<(() => JSX.Element | null) | null>(null);
 const pageBarTrailingSlot = signal<{ render: () => JSX.Element | null } | null>(null);
 
 /** Registers an app-shell trailing accessory (such as the Workspace Panel toggle) on every `PageBar`. */
@@ -157,6 +164,7 @@ export function PageBar(props: {
   children?: JSX.Element;
 }) {
   const open = () => props.sidebarOpen !== false;
+  const trailingCtx = PageBarTrailingContext();
   return (
     <WindowTitleBar
       testID={props.testID}
@@ -172,7 +180,7 @@ export function PageBar(props: {
         <IconButton
           icon="sidebar"
           label={L("Show sidebar", "显示侧栏")}
-          shortcut={keymap.label("mod+b")}
+          shortcut={actionShortcutLabel(APP_ACTIONS.toggleSidebar, "mod+b")}
           onPress={() => props.onOpenSidebar?.()}
         />
       </If>
@@ -221,6 +229,7 @@ export function PageBar(props: {
           horizontal
           scrollbar={false}
           bounces={false}
+          fadingEdgeLength={16}
           style={{
             flexShrink: 1,
             minWidth: 0,
@@ -238,9 +247,7 @@ export function PageBar(props: {
         </Scroll>
       </If>
       {() => {
-        const slot = pageBarTrailingSlot();
-        if (!slot) return null;
-        const content = slot.render();
+        const content = trailingCtx ? trailingCtx() : pageBarTrailingSlot()?.render() ?? null;
         if (!content) return null;
         return (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
@@ -330,6 +337,7 @@ export function Empty(props: {
 /** Resizable split pane group with a 1pt hairline divider and subtle hover grip. */
 export function SplitPaneGroup(props: {
   axis?: "horizontal" | "vertical";
+  handleAccessibilityLabel?: string;
   style?: ViewStyle;
   children: JSX.Element;
 }) {
@@ -337,6 +345,7 @@ export function SplitPaneGroup(props: {
   return (
     <ResizablePanelGroup
       axis={axis()}
+      handleAccessibilityLabel={props.handleAccessibilityLabel ?? L("Resize panels", "调整分栏大小")}
       handleStyle={
         axis() === "horizontal"
           ? { width: 1, backgroundColor: colors.line }
@@ -372,5 +381,65 @@ export function SplitPane(props: {
     >
       {props.children}
     </ResizablePanel>
+  );
+}
+
+export type { DockAreaLayout, DockNode, DockPanel, DockPanelOptions, DockTab };
+
+/** Dockable workspace panel container wrapping `nsh/base`'s `DockArea` with Marklet chrome tokens. */
+export function WorkspaceDock(props: {
+  layout: DockAreaLayout | null;
+  panels: DockPanelOptions[];
+  renderPanel: (panel: DockPanel) => JSX.Element;
+  renderTab: (tab: DockTab) => JSX.Element;
+  renderToolbar?: (tab: DockTab) => JSX.Element;
+  renderDragPreview?: (tab: DockTab) => JSX.Element;
+  onLayoutChange?: (event: { layout: DockAreaLayout }) => void;
+  onPanelActiveChange?: (event: { panel: string; active: boolean }) => void;
+  onPanelRemove?: (event: { panel: string }) => void;
+  onPanelDropOutside?: (event: {
+    panel: string;
+    screenPoint: { x: number; y: number } | null;
+  }) => void;
+  testID?: string;
+  style?: ViewStyle;
+}) {
+  return (
+    <BaseDockArea
+      testID={props.testID}
+      compact={false}
+      layout={props.layout}
+      panels={props.panels}
+      renderPanel={props.renderPanel}
+      renderTab={props.renderTab}
+      renderToolbar={props.renderToolbar}
+      renderDragPreview={props.renderDragPreview}
+      onLayoutChange={props.onLayoutChange}
+      onPanelActiveChange={props.onPanelActiveChange}
+      onPanelRemove={props.onPanelRemove}
+      onPanelDropOutside={props.onPanelDropOutside}
+      groupStyle={{ backgroundColor: colors.inset }}
+      tabBarStyle={{
+        height: size.bar,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        paddingHorizontal: 10,
+        borderBottomWidth: 0.5,
+        borderBottomColor: colors.line,
+        backgroundColor: colors.background,
+      }}
+      contentStyle={{ backgroundColor: colors.inset }}
+      dropIndicatorStyle={{
+        backgroundColor: alpha(colors.info, 0.14),
+        borderWidth: 1.5,
+        borderColor: colors.info,
+        borderRadius: corner.control,
+      }}
+      handleStyle={{ backgroundColor: colors.line }}
+      handleThumbClass={handleThumb}
+      handleAccessibilityLabel={L("Resize docked panels", "调整停靠面板大小")}
+      style={{ flex: 1, minHeight: 0, minWidth: 0, ...props.style }}
+    />
   );
 }

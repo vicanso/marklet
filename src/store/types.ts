@@ -850,6 +850,7 @@ export interface McpServerConfig {
   tool_output_schemas?: Record<string, Record<string, unknown>>;
   timeout_ms: number;
   max_output_chars?: number;
+  refresh_interval_secs?: number;
   source_file?: string | null;
 }
 
