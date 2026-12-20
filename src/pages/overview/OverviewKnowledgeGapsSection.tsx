@@ -1,4 +1,4 @@
-import { signal, Text, View } from "nsh";
+import { cleanup, computed, reduceMotion, signal, Text, View } from "nsh";
 import { L, localizeActor } from "../../lib/i18n";
 import { since } from "../../lib/time";
 import {
@@ -16,11 +16,15 @@ import {
   Badge,
   Button,
   cardEdge,
+  Collapsible,
   colors,
   corner,
+  duration,
   Empty,
   Icon,
   IconButton,
+  pushToast,
+  spring,
   tints,
 } from "../../ui";
 import { OverviewKnowledgeGapWriteModal } from "./OverviewKnowledgeGapWriteModal";
@@ -41,6 +45,84 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
 
   const gaps = () => gapsData()?.gaps ?? [];
   const unresolvedDown = () => gapsData()?.total_unresolved_down ?? 0;
+
+  const exitRevision = signal(0);
+  const activeExits = new Map<
+    string,
+    { gap: KnowledgeGapGroup; orderIndex: number; timer: ReturnType<typeof setTimeout> }
+  >();
+  let prevLiveByKey = new Map<string, { gap: KnowledgeGapGroup; orderIndex: number }>();
+  let lastWorkspaceId = props.gapsOverride !== undefined ? "__override__" : getActiveWorkspaceId();
+
+  const clearExitTimers = () => {
+    for (const active of activeExits.values()) clearTimeout(active.timer);
+    activeExits.clear();
+  };
+
+  cleanup(clearExitTimers);
+
+  const renderedGaps = computed<
+    Array<{ gap: KnowledgeGapGroup; exiting: boolean; liveIndex: number }>
+  >(() => {
+    void exitRevision();
+    const wsKey = props.gapsOverride !== undefined ? "__override__" : getActiveWorkspaceId();
+    const live = gaps();
+    const liveKeys = new Set(live.map((g) => g.group_key));
+
+    if (wsKey !== lastWorkspaceId) {
+      lastWorkspaceId = wsKey;
+      clearExitTimers();
+      prevLiveByKey = new Map(
+        live.map((gap, idx) => [gap.group_key, { gap, orderIndex: idx }]),
+      );
+      return live.map((gap, liveIndex) => ({ gap, exiting: false, liveIndex }));
+    }
+
+    for (const key of liveKeys) {
+      const reviving = activeExits.get(key);
+      if (reviving) {
+        clearTimeout(reviving.timer);
+        activeExits.delete(key);
+      }
+    }
+
+    const exitDurationMs = reduceMotion() ? duration.fade : 360;
+    for (const [prevKey, prevEntry] of prevLiveByKey.entries()) {
+      if (liveKeys.has(prevKey) || activeExits.has(prevKey)) continue;
+      const timer = setTimeout(() => {
+        if (activeExits.delete(prevKey)) {
+          exitRevision.update((n) => n + 1);
+        }
+      }, exitDurationMs);
+      activeExits.set(prevKey, {
+        gap: prevEntry.gap,
+        orderIndex: prevEntry.orderIndex,
+        timer,
+      });
+    }
+
+    const rows: Array<{ gap: KnowledgeGapGroup; exiting: boolean; liveIndex: number }> = live.map(
+      (gap, liveIndex) => ({ gap, exiting: false, liveIndex }),
+    );
+    const pendingExits = Array.from(activeExits.entries())
+      .filter(([key]) => !liveKeys.has(key))
+      .map(([, active]) => active)
+      .sort((a, b) => a.orderIndex - b.orderIndex);
+    for (const ex of pendingExits) {
+      const insertAt = Math.min(Math.max(0, ex.orderIndex), rows.length);
+      rows.splice(insertAt, 0, { gap: ex.gap, exiting: true, liveIndex: -1 });
+    }
+
+    const nextLiveMap = new Map<string, { gap: KnowledgeGapGroup; orderIndex: number }>();
+    rows.forEach((r, idx) => {
+      if (!r.exiting) {
+        nextLiveMap.set(r.gap.group_key, { gap: r.gap, orderIndex: idx });
+      }
+    });
+    prevLiveByKey = nextLiveMap;
+
+    return rows;
+  });
 
   const handleAddToEval = async (gap: KnowledgeGapGroup) => {
     const latestRun = gap.latest_runs[0];
@@ -64,6 +146,11 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
     dismissingKey.set(gap.group_key);
     try {
       await dismissKnowledgeGap(gap.group_key, getActiveWorkspaceId());
+      pushToast({
+        title: L("Dismissed knowledge gap", "已忽略该知识缺口"),
+        tone: "info",
+        timeoutMs: 2500,
+      });
     } finally {
       dismissingKey.set(null);
     }
@@ -111,7 +198,7 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
         />
       </View>
 
-      <If when={gaps().length === 0}>
+      <If when={renderedGaps().length === 0}>
         <View
           testID="overview-knowledge-gaps-empty"
           style={{
@@ -134,24 +221,42 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
         </View>
       </If>
 
-      <If when={gaps().length > 0}>
-        <View style={{ gap: 10 }}>
-          <Each of={gaps()} key={(g) => g.group_key}>
-            {(gap, idx) => {
+      <If when={renderedGaps().length > 0}>
+        <View>
+          <Each of={renderedGaps()} key={(entry) => entry.gap.group_key}>
+            {(entry, idx) => {
+              const gap = () => entry().gap;
+              const exiting = () => entry().exiting;
+              const liveIdx = () => entry().liveIndex;
               const latestRun = () => gap().latest_runs[0];
               return (
-                <View
-                  testID={`overview-gap-card-${idx()}`}
-                  style={{
-                    borderRadius: corner.field,
-                    borderCurve: "continuous",
-                    borderWidth: 1,
-                    borderColor: cardEdge(),
-                    backgroundColor: colors.surface,
-                    padding: 14,
-                    gap: 10,
-                  }}
-                >
+                <Collapsible
+                  open={reduceMotion() ? true : !exiting()}
+                  reveal={!reduceMotion()}
+                  revealSpring={spring.surface}
+                  content={
+                    <View
+                      style={{
+                        paddingBottom: idx() < renderedGaps().length - 1 ? 10 : 0,
+                        pointerEvents: exiting() ? "none" : "auto",
+                        opacity: exiting() ? 0 : 1,
+                        transitionProperty: "opacity",
+                        transitionDuration: reduceMotion() ? duration.fade : duration.settle,
+                        transitionTimingFunction: "ease-out",
+                      }}
+                    >
+                      <View
+                        testID={exiting() ? undefined : `overview-gap-card-${liveIdx()}`}
+                        style={{
+                          borderRadius: corner.field,
+                          borderCurve: "continuous",
+                          borderWidth: 1,
+                          borderColor: cardEdge(),
+                          backgroundColor: colors.surface,
+                          padding: 14,
+                          gap: 10,
+                        }}
+                      >
                   <View
                     style={{
                       flexDirection: "row",
@@ -253,7 +358,7 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
                         loading={addingEvalKey() === gap().group_key}
                         disabled={!latestRun() || addingEvalKey() === gap().group_key}
                         label={L("Add to Eval Suite", "加入评测集")}
-                        testID={`overview-gap-add-eval-${idx()}`}
+                        testID={exiting() ? undefined : `overview-gap-add-eval-${liveIdx()}`}
                         onPress={() => void handleAddToEval(gap())}
                       />
                       <Button
@@ -261,7 +366,7 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
                         variant="primary"
                         icon="book-check"
                         label={L("Write correction to knowledge base", "写入纠正说明到知识库")}
-                        testID={`overview-gap-write-kb-${idx()}`}
+                        testID={exiting() ? undefined : `overview-gap-write-kb-${liveIdx()}`}
                         onPress={() => modalGap.set(gap())}
                       />
                       <If when={Boolean(latestRun())}>
@@ -270,7 +375,7 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
                           variant="ghost"
                           icon="activity"
                           label={L("Trace", "查看详情")}
-                          testID={`overview-gap-trace-${idx()}`}
+                          testID={exiting() ? undefined : `overview-gap-trace-${liveIdx()}`}
                           onPress={() => void openRunDetail(latestRun()!.trace_id)}
                         />
                       </If>
@@ -283,11 +388,14 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
                       loading={dismissingKey() === gap().group_key}
                       disabled={dismissingKey() === gap().group_key}
                       label={L("Dismiss", "忽略")}
-                      testID={`overview-gap-dismiss-${idx()}`}
+                      testID={exiting() ? undefined : `overview-gap-dismiss-${liveIdx()}`}
                       onPress={() => void handleDismiss(gap())}
                     />
                   </View>
-                </View>
+                      </View>
+                    </View>
+                  }
+                />
               );
             }}
           </Each>

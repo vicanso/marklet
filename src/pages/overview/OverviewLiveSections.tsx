@@ -1,10 +1,10 @@
-import { cleanup, computed, effect, reduceMotion, signal, Text, View, type ViewRef } from "nsh";
+import { cleanup, computed, reduceMotion, signal, Text, View, type ViewRef } from "nsh";
 import { ApprovalCard } from "../../components/ApprovalCard";
 import { HumanInputCard } from "../../components/HumanInputCard";
 import { L } from "../../lib/i18n";
 import { serviceBadgeVariant, serviceStateLabel } from "../../lib/statusFormat";
 import { formatDeadlineCountdown } from "../../lib/time";
-import { getWorkflows, openRunDetail } from "../../store/appStore";
+import { getActiveWorkspaceId, getWorkflows, openRunDetail } from "../../store/appStore";
 import type {
   ApprovalRequestRecord,
   HumanInputRequestRecord,
@@ -28,6 +28,7 @@ import {
   Icon,
   Indicator,
   SettingsItem,
+  spring,
   tints,
 } from "../../ui";
 
@@ -216,19 +217,27 @@ export function OverviewNeedsMeSection(props: {
 }) {
   const openKeys = signal<string[]>([]);
   const nowMs = signal(Date.now());
-  const exitingEntries = signal<Record<string, NeedsMeEntry>>({});
+  const exitRevision = signal(0);
   const triggerRefs = new Map<string, ViewRef>();
-  const exitTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const activeExits = new Map<
+    string,
+    { entry: NeedsMeEntry; timer: ReturnType<typeof setTimeout> }
+  >();
   let headingRef: ViewRef | null = null;
   let lastEntriesByKey = new Map<string, NeedsMeEntry>();
+  let lastWorkspaceId = getActiveWorkspaceId();
+
+  const clearExitTimers = () => {
+    for (const active of activeExits.values()) clearTimeout(active.timer);
+    activeExits.clear();
+  };
 
   const tick = setInterval(() => {
     nowMs.set(Date.now());
   }, 60_000);
   cleanup(() => {
     clearInterval(tick);
-    for (const timer of exitTimers.values()) clearTimeout(timer);
-    exitTimers.clear();
+    clearExitTimers();
   });
 
   const workflowTitleByName = computed(() => {
@@ -271,47 +280,53 @@ export function OverviewNeedsMeSection(props: {
     return items;
   });
 
-  effect(() => {
-    const live = sortedLiveEntries();
-    const liveKeys = new Set(live.map((e) => e.key));
-
-    // Prune closed/removed keys from open Accordion values.
-    const currentOpen = openKeys();
-    const filteredOpen = currentOpen.filter((k) => liveKeys.has(k));
-    if (filteredOpen.length !== currentOpen.length) {
-      openKeys.set(filteredOpen);
-    }
-
-    // Animate departing items out smoothly unless reduced motion is enabled.
-    for (const [prevKey, prevEntry] of lastEntriesByKey.entries()) {
-      if (liveKeys.has(prevKey) || exitTimers.has(prevKey)) continue;
-      if (reduceMotion()) continue;
-      exitingEntries.update((map) => ({ ...map, [prevKey]: prevEntry }));
-      const timer = setTimeout(() => {
-        exitTimers.delete(prevKey);
-        exitingEntries.update((map) => {
-          if (!(prevKey in map)) return map;
-          const next = { ...map };
-          delete next[prevKey];
-          return next;
-        });
-      }, duration.settle);
-      exitTimers.set(prevKey, timer);
-    }
-
-    lastEntriesByKey = new Map(live.map((e) => [e.key, e]));
+  const liveKeySet = computed(() => new Set(sortedLiveEntries().map((e) => e.key)));
+  const activeOpenKeys = computed(() => {
+    const keys = liveKeySet();
+    return openKeys().filter((k) => keys.has(k));
   });
 
   const renderedEntries = computed<Array<{ entry: NeedsMeEntry; exiting: boolean }>>(() => {
+    void exitRevision();
+    const wsId = getActiveWorkspaceId();
     const live = sortedLiveEntries();
-    const liveKeySet = new Set(live.map((e) => e.key));
+    const liveKeys = new Set(live.map((e) => e.key));
+
+    if (wsId !== lastWorkspaceId) {
+      lastWorkspaceId = wsId;
+      clearExitTimers();
+      lastEntriesByKey = new Map(live.map((e) => [e.key, e]));
+      return live.map((entry) => ({ entry, exiting: false }));
+    }
+
+    for (const key of liveKeys) {
+      const reviving = activeExits.get(key);
+      if (reviving) {
+        clearTimeout(reviving.timer);
+        activeExits.delete(key);
+      }
+    }
+
+    const exitDurationMs = reduceMotion() ? duration.fade : 360;
+    for (const [prevKey, prevEntry] of lastEntriesByKey.entries()) {
+      if (liveKeys.has(prevKey) || activeExits.has(prevKey)) continue;
+      const timer = setTimeout(() => {
+        if (activeExits.delete(prevKey)) {
+          exitRevision.update((n) => n + 1);
+        }
+      }, exitDurationMs);
+      activeExits.set(prevKey, { entry: prevEntry, timer });
+    }
+
+    lastEntriesByKey = new Map(live.map((e) => [e.key, e]));
+
     const combined: Array<{ entry: NeedsMeEntry; exiting: boolean }> = live.map((entry) => ({
       entry,
       exiting: false,
     }));
-    for (const [key, entry] of Object.entries(exitingEntries())) {
-      if (!liveKeySet.has(key)) {
-        combined.push({ entry, exiting: true });
+    for (const [key, active] of activeExits.entries()) {
+      if (!liveKeys.has(key)) {
+        combined.push({ entry: active.entry, exiting: true });
       }
     }
     combined.sort(
@@ -408,7 +423,7 @@ export function OverviewNeedsMeSection(props: {
       >
         <Accordion
           multiple
-          value={openKeys()}
+          value={activeOpenKeys()}
           onValueChange={(next) => openKeys.set(next)}
           testID="overview-needs-me-accordion"
           accessibilityLabel={L("Needs me", "待我处理")}
@@ -438,14 +453,17 @@ export function OverviewNeedsMeSection(props: {
 
               return (
                 <Collapsible
-                  open={!exiting()}
+                  open={reduceMotion() ? true : !exiting()}
                   reveal={!reduceMotion()}
+                  revealSpring={spring.surface}
                   content={
                     <View
                       style={{
+                        pointerEvents: exiting() ? "none" : "auto",
                         opacity: exiting() ? 0 : 1,
-                        transitionProperty: reduceMotion() ? "none" : "opacity",
-                        transitionDuration: reduceMotion() ? 0 : duration.settle,
+                        transitionProperty: "opacity",
+                        transitionDuration: reduceMotion() ? duration.fade : duration.settle,
+                        transitionTimingFunction: "ease-out",
                       }}
                     >
                       <AccordionItem

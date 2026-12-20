@@ -20,7 +20,7 @@ import { Icon, type IconName } from "./icons";
 import { menuBox, menuEnter } from "./menu";
 import { popupSurface } from "./popup";
 import { cardEdge } from "./settings";
-import { alpha, colors, focusRing, mono, motion, spring, springTiming, tints } from "./theme";
+import { alpha, colors, focusRing, mono, motion, spring, type SpringParams, springTiming, tints } from "./theme";
 import { corner, duration, edge, fill, font, press, size, space, touch } from "./tokens";
 
 export type SelectOption = SelectItem;
@@ -30,6 +30,7 @@ export type { ComboboxRef };
 export function Collapsible(props: {
   open: boolean;
   reveal?: boolean;
+  revealSpring?: SpringParams | null;
   content: JSX.Element;
   style?: ViewStyle;
   children?: JSX.Element;
@@ -38,7 +39,7 @@ export function Collapsible(props: {
     <BaseCollapsible
       open={props.open}
       reveal={props.reveal ?? !reduceMotion()}
-      revealSpring={motion.control}
+      revealSpring={props.revealSpring === undefined ? motion.control : props.revealSpring}
       content={props.content}
       style={props.style}
     >

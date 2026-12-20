@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, reduceMotion, signal, Text, View, type ViewRef } from "nsh";
+import { cleanup, computed, reduceMotion, signal, Text, View, type ViewRef } from "nsh";
 import { L } from "../../lib/i18n";
 import { cleanSingleLinePreview, formatCompactTokens } from "../../lib/statusFormat";
 import { since } from "../../lib/time";
@@ -29,6 +29,7 @@ import {
   pushToast,
   SettingsGroup,
   SettingsItem,
+  spring,
 } from "../../ui";
 
 function problemKey(item: ProblemWorkflowItem): string {
@@ -89,48 +90,80 @@ export function OverviewProblemWorkflowsSection(props: {
   sectionRef?: (ref: ViewRef) => void;
 }) {
   const busyKey = signal<string | null>(null);
-  const exitingMap = signal<Record<string, ProblemWorkflowItem>>({});
-  const exitTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  let prevLiveByKey = new Map<string, ProblemWorkflowItem>();
+  const exitRevision = signal(0);
+  const activeExits = new Map<
+    string,
+    { item: ProblemWorkflowItem; orderIndex: number; timer: ReturnType<typeof setTimeout> }
+  >();
+  let prevLiveByKey = new Map<string, { item: ProblemWorkflowItem; orderIndex: number }>();
+  let lastWorkspaceId = getActiveWorkspaceId();
 
-  cleanup(() => {
-    for (const timer of exitTimers.values()) clearTimeout(timer);
-    exitTimers.clear();
-  });
+  const clearExitTimers = () => {
+    for (const active of activeExits.values()) clearTimeout(active.timer);
+    activeExits.clear();
+  };
 
-  effect(() => {
+  cleanup(clearExitTimers);
+
+  const renderedRows = computed<Array<{ item: ProblemWorkflowItem; exiting: boolean }>>(() => {
+    void exitRevision();
+    const wsId = getActiveWorkspaceId();
     const live = props.problems;
     const liveKeys = new Set(live.map(problemKey));
 
-    for (const [prevKey, prevItem] of prevLiveByKey.entries()) {
-      if (liveKeys.has(prevKey) || exitTimers.has(prevKey)) continue;
-      if (reduceMotion()) continue;
-      exitingMap.update((map) => ({ ...map, [prevKey]: prevItem }));
-      const timer = setTimeout(() => {
-        exitTimers.delete(prevKey);
-        exitingMap.update((map) => {
-          if (!(prevKey in map)) return map;
-          const next = { ...map };
-          delete next[prevKey];
-          return next;
-        });
-      }, duration.settle);
-      exitTimers.set(prevKey, timer);
+    if (wsId !== lastWorkspaceId) {
+      lastWorkspaceId = wsId;
+      clearExitTimers();
+      prevLiveByKey = new Map(
+        live.map((item, idx) => [problemKey(item), { item, orderIndex: idx }]),
+      );
+      return live.map((item) => ({ item, exiting: false }));
     }
 
-    prevLiveByKey = new Map(live.map((item) => [problemKey(item), item]));
-  });
-
-  const renderedRows = computed<Array<{ item: ProblemWorkflowItem; exiting: boolean }>>(() => {
-    const liveKeys = new Set(props.problems.map(problemKey));
-    const rows: Array<{ item: ProblemWorkflowItem; exiting: boolean }> = props.problems.map(
-      (item) => ({ item, exiting: false }),
-    );
-    for (const [key, item] of Object.entries(exitingMap())) {
-      if (!liveKeys.has(key)) {
-        rows.push({ item, exiting: true });
+    for (const key of liveKeys) {
+      const reviving = activeExits.get(key);
+      if (reviving) {
+        clearTimeout(reviving.timer);
+        activeExits.delete(key);
       }
     }
+
+    const exitDurationMs = reduceMotion() ? duration.fade : 360;
+    for (const [prevKey, prevEntry] of prevLiveByKey.entries()) {
+      if (liveKeys.has(prevKey) || activeExits.has(prevKey)) continue;
+      const timer = setTimeout(() => {
+        if (activeExits.delete(prevKey)) {
+          exitRevision.update((n) => n + 1);
+        }
+      }, exitDurationMs);
+      activeExits.set(prevKey, {
+        item: prevEntry.item,
+        orderIndex: prevEntry.orderIndex,
+        timer,
+      });
+    }
+
+    const rows: Array<{ item: ProblemWorkflowItem; exiting: boolean }> = live.map((item) => ({
+      item,
+      exiting: false,
+    }));
+    const pendingExits = Array.from(activeExits.entries())
+      .filter(([key]) => !liveKeys.has(key))
+      .map(([, active]) => active)
+      .sort((a, b) => a.orderIndex - b.orderIndex);
+    for (const ex of pendingExits) {
+      const insertAt = Math.min(Math.max(0, ex.orderIndex), rows.length);
+      rows.splice(insertAt, 0, { item: ex.item, exiting: true });
+    }
+
+    const nextLiveMap = new Map<string, { item: ProblemWorkflowItem; orderIndex: number }>();
+    rows.forEach((r, idx) => {
+      if (!r.exiting) {
+        nextLiveMap.set(problemKey(r.item), { item: r.item, orderIndex: idx });
+      }
+    });
+    prevLiveByKey = nextLiveMap;
+
     return rows;
   });
 
@@ -273,14 +306,17 @@ export function OverviewProblemWorkflowsSection(props: {
 
                 return (
                   <Collapsible
-                    open={!exiting()}
+                    open={reduceMotion() ? true : !exiting()}
                     reveal={!reduceMotion()}
+                    revealSpring={spring.surface}
                     content={
                       <View
                         style={{
+                          pointerEvents: exiting() ? "none" : "auto",
                           opacity: exiting() ? 0 : 1,
-                          transitionProperty: reduceMotion() ? "none" : "opacity",
-                          transitionDuration: reduceMotion() ? 0 : duration.settle,
+                          transitionProperty: "opacity",
+                          transitionDuration: reduceMotion() ? duration.fade : duration.settle,
+                          transitionTimingFunction: "ease-out",
                         }}
                       >
                         <SettingsItem
@@ -378,20 +414,32 @@ export function OverviewProblemWorkflowsSection(props: {
                                 <MenuRow
                                   icon="edit"
                                   label={L("Open editor", "在编辑器中打开")}
-                                  testID={`overview-problem-menu-editor-${item().workflow_name}`}
+                                  testID={
+                                    exiting()
+                                      ? undefined
+                                      : `overview-problem-menu-editor-${item().workflow_name}`
+                                  }
                                   onSelect={() => void handleOpenEditor(item())}
                                 />
                                 <MenuRow
                                   icon="refresh"
                                   label={L("Re-run with same input", "用相同输入重新运行")}
-                                  testID={`overview-problem-menu-rerun-${item().workflow_name}`}
+                                  testID={
+                                    exiting()
+                                      ? undefined
+                                      : `overview-problem-menu-rerun-${item().workflow_name}`
+                                  }
                                   onSelect={() => void handleRerunSameInput(item())}
                                 />
                                 <MenuSep />
                                 <MenuRow
                                   icon="activity"
                                   label={L("View all runs", "查看全部运行")}
-                                  testID={`overview-problem-menu-runs-${item().workflow_name}`}
+                                  testID={
+                                    exiting()
+                                      ? undefined
+                                      : `overview-problem-menu-runs-${item().workflow_name}`
+                                  }
                                   onSelect={() => void handleViewAllRuns(item())}
                                 />
                               </>

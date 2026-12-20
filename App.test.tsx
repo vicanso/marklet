@@ -4387,9 +4387,19 @@ test(
     await app.waitFor("id:overview-gap-dismiss-0", { timeout: 10_000 });
     await app.press("id:overview-gap-dismiss-0");
     await app.waitUntil(
-      () => !app.shows("id:overview-gap-dismiss-0") && !app.shows("id:overview-quality-unresolved-badge"),
+      () =>
+        !app.shows("id:overview-gap-dismiss-0") &&
+        !app.shows("id:overview-gap-card-0") &&
+        !app.shows("id:overview-quality-unresolved-badge") &&
+        app
+          .texts()
+          .some(
+            (t) =>
+              t.includes("Dismissed knowledge gap") || t.includes("已忽略该知识缺口"),
+          ),
       { timeout: 15_000 },
     );
+    await app.waitFor("id:overview-knowledge-gaps-empty", { timeout: 5_000 });
   },
   90_000,
 );
@@ -10972,6 +10982,128 @@ test(
         { timeout: 5_000 },
       );
     } finally {
+      app.dispose();
+    }
+  },
+  45_000,
+);
+
+test(
+  "Overview knowledge gap dismiss clears exiting testIDs, fades gently under reducedMotion, and shows completion toast",
+  async () => {
+    const wfName = "item6_gap_fade_e2e";
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+      reducedMotion: true,
+    });
+    try {
+      await app.waitFor("id:overview-page", { timeout: 15_000 });
+
+      const wfMd = [
+        "---",
+        `name: ${wfName}`,
+        "title: Item 6 Gap Fade",
+        "inputs:",
+        "  question:",
+        "    type: string",
+        "    default: How does reduced motion dismiss work?",
+        "steps:",
+        "  - id: done_step",
+        "    type: end",
+        "    output: Static answer",
+        "---",
+        "",
+      ].join("\n");
+      const createRes = JSON.parse(
+        await MarkletNative.request(
+          "POST",
+          "/api/v1/workspaces/starter/workflows",
+          JSON.stringify({ name: wfName, content: wfMd }),
+        ),
+      );
+      expect(createRes.error).toBeUndefined();
+
+      const runRes = JSON.parse(
+        await MarkletNative.request(
+          "POST",
+          "/api/v1/runs",
+          JSON.stringify({
+            workspace_id: "starter",
+            workflow_name: wfName,
+            input: { question: "How does reduced motion dismiss work?" },
+            origin: { kind: "manual" },
+          }),
+        ),
+      ) as { run?: { trace_id?: string } };
+      const traceId = runRes?.run?.trace_id;
+      expect(traceId).toBeTruthy();
+
+      let runCompleted = false;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const res = JSON.parse(
+          await MarkletNative.request("GET", `/api/v1/runs/${traceId}`, undefined),
+        ) as { detail?: { run?: { status?: string } }; run?: { status?: string } };
+        const st = res.detail?.run?.status ?? res.run?.status;
+        if (st === "completed") {
+          runCompleted = true;
+          break;
+        }
+        await app.wait(40);
+      }
+      expect(runCompleted).toBe(true);
+
+      const fbRes = JSON.parse(
+        await MarkletNative.request(
+          "POST",
+          `/api/v1/runs/${traceId}/feedback`,
+          JSON.stringify({
+            rating: "down",
+            correction: "Clarify reduced-motion cross-fade timing.",
+            source: "studio",
+          }),
+        ),
+      );
+      expect(fbRes.error).toBeUndefined();
+
+      await app.press("id:overview-gaps-refresh-btn");
+      await app.waitFor("id:overview-gap-card-0", { timeout: 10_000 });
+      expect(app.shows("id:overview-gap-add-eval-0")).toBe(true);
+      expect(app.shows("id:overview-gap-write-kb-0")).toBe(true);
+      expect(app.shows("id:overview-gap-trace-0")).toBe(true);
+      expect(app.shows("id:overview-gap-dismiss-0")).toBe(true);
+
+      await dismissVisibleToasts(app);
+      await app.press("id:overview-gap-dismiss-0");
+
+      await app.waitUntil(
+        () =>
+          !app.shows("id:overview-gap-card-0") &&
+          !app.shows("id:overview-gap-add-eval-0") &&
+          !app.shows("id:overview-gap-write-kb-0") &&
+          !app.shows("id:overview-gap-trace-0") &&
+          !app.shows("id:overview-gap-dismiss-0") &&
+          app
+            .texts()
+            .some(
+              (t) =>
+                t.includes("Dismissed knowledge gap") || t.includes("已忽略该知识缺口"),
+            ),
+        { timeout: 10_000 },
+      );
+
+      await app.waitFor("id:overview-knowledge-gaps-empty", { timeout: 5_000 });
+    } finally {
+      try {
+        await MarkletNative.request(
+          "DELETE",
+          `/api/v1/workspaces/starter/workflows/${wfName}`,
+          undefined,
+        );
+      } catch {
+        // ignore cleanup errors
+      }
       app.dispose();
     }
   },
