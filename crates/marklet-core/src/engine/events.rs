@@ -273,6 +273,10 @@ impl RunOrigin {
             "webhook"
         } else if s == "file_watch" {
             "file_watch"
+        } else if s == "mcp" {
+            "mcp"
+        } else if s == "a2a" {
+            "a2a"
         } else if s == "api" || s == "http" || s == "cli" || s == "cli-direct" {
             "api"
         } else if s == "debug" {

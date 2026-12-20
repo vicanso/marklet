@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+pub mod gateway;
 pub mod routes;
 pub mod services;
 
@@ -35,6 +36,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use crate::services::ServiceManager;
+pub use gateway::{router as gateway_router, start_gateway_server};
 pub use json::Json;
 
 pub use state_panels::{DaemonPanelEntry, PanelSourceResponse};
@@ -74,9 +76,11 @@ pub struct DaemonState {
     pub started_at: Instant,
     pub approval_timeout_ms: u64,
     pub listen_url: RwLock<Option<String>>,
+    pub gateway_listen_url: RwLock<Option<String>>,
     pub mcp_reconnect_interval: Arc<RwLock<Duration>>,
     pub mcp_refresh_interval: Arc<RwLock<Option<Duration>>>,
     pub(crate) in_process_router: std::sync::Mutex<Option<axum::Router>>,
+    pub(crate) gateway_in_process_router: std::sync::Mutex<Option<axum::Router>>,
     pub(crate) workflow_dir_cache: RwLock<HashMap<PathBuf, Arc<CachedWorkflowDir>>>,
     pub(crate) self_config_write_until: RwLock<HashMap<String, Instant>>,
     pub(crate) self_panel_write_until: RwLock<HashMap<(String, String), Instant>>,

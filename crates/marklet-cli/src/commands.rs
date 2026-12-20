@@ -63,8 +63,11 @@ pub(super) async fn cmd_serve(
     host: String,
     port: u16,
     workspace: Option<PathBuf>,
+    gateway_host: Option<String>,
+    gateway_port: Option<u16>,
 ) -> Result<(), String> {
     let marklet_home = default_marklet_home();
+    let (gw_cfg, _) = marklet_core::config::gateway::load_gateway_config(&marklet_home)?;
     let state = DaemonState::initialize(DaemonConfig {
         marklet_home: marklet_home.clone(),
         host: host.clone(),
@@ -81,6 +84,23 @@ pub(super) async fn cmd_serve(
 
     let (addr, _handle) = start_http_server(state.clone(), &host, port, false).await?;
     println!("Marklet daemon listening at http://{addr}");
+
+    let cli_gw_requested = gateway_host.is_some() || gateway_port.is_some();
+    let cfg_gw_enabled = gw_cfg
+        .enabled
+        .unwrap_or_else(|| gw_cfg.port.is_some() || gw_cfg.host.is_some());
+    if cli_gw_requested || cfg_gw_enabled {
+        let eff_gw_host = gateway_host
+            .or(gw_cfg.host)
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        let eff_gw_port = gateway_port
+            .or(gw_cfg.port)
+            .unwrap_or(marklet_core::config::gateway::DEFAULT_GATEWAY_PORT);
+        let (gw_addr, _gw_handle) =
+            marklet_daemon::start_gateway_server(state.clone(), &eff_gw_host, eff_gw_port).await?;
+        println!("Marklet external gateway listening at http://{gw_addr}");
+    }
+
     println!("State DB: {}", marklet_home.join("state.db").display());
 
     tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;

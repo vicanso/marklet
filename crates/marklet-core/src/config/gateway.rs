@@ -1,0 +1,290 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::actors::{Actor, ActorKind};
+use super::secrets::{SecretRedactor, SecretResolver};
+
+pub const GLOBAL_GATEWAY_REL_PATH: &str = "config/gateway.yaml";
+pub const DEFAULT_GATEWAY_PORT: u16 = 17892;
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayTokenEntry {
+    /// Actor specifier (`<user_id>`, `user:<id>`, or `system:<id>`). Optional when `id` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// Alternative explicit actor ID (paired with optional `kind`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Optional actor kind (`user` or `system`) when using bare `actor` or `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ActorKind>,
+    /// Optional display name attached to the authenticated `Actor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Bearer token value or secret reference (`${ENV_VAR}` or `env:ENV_VAR`).
+    pub token: String,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayConfigFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    #[serde(default, alias = "actors")]
+    pub tokens: Vec<GatewayTokenEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGatewayToken {
+    pub actor: Actor,
+    pub secret: String,
+}
+
+/// Returns `<marklet_home>/config/gateway.yaml`.
+pub fn gateway_file_path(marklet_home: &Path) -> PathBuf {
+    marklet_home.join("config").join("gateway.yaml")
+}
+
+/// Parses an external gateway actor specification, strictly rejecting `local` / `user:local`.
+pub fn parse_gateway_actor(entry: &GatewayTokenEntry) -> Result<Actor, String> {
+    let raw_spec = entry
+        .actor
+        .as_deref()
+        .or(entry.id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "gateway token entry must specify `actor` or `id`".to_string())?;
+
+    if raw_spec == "*" || raw_spec.starts_with("group:") {
+        return Err(format!(
+            "gateway token actor `{raw_spec}` must name a concrete actor, not a wildcard or group"
+        ));
+    }
+
+    let (kind, id) = if let Some(rest) = raw_spec.strip_prefix("user:") {
+        (ActorKind::User, rest.trim().to_string())
+    } else if let Some(rest) = raw_spec.strip_prefix("system:") {
+        (ActorKind::System, rest.trim().to_string())
+    } else if raw_spec.contains(':') {
+        return Err(format!(
+            "invalid gateway actor `{raw_spec}`: expected `<id>`, `user:<id>`, or `system:<id>`"
+        ));
+    } else {
+        (entry.kind.unwrap_or(ActorKind::User), raw_spec.to_string())
+    };
+
+    if id.is_empty() {
+        return Err(format!(
+            "gateway token actor `{raw_spec}` is missing an actor id"
+        ));
+    }
+
+    if id.eq_ignore_ascii_case("local") {
+        return Err(format!(
+            "gateway token actor `{raw_spec}` is forbidden: external gateway strictly rejects `local` / `user:local` actors"
+        ));
+    }
+
+    Ok(Actor {
+        kind,
+        id,
+        display_name: entry
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        groups: Vec::new(),
+    })
+}
+
+/// Validates a parsed `GatewayConfigFile` strictly (rejecting `local` actors and empty tokens).
+pub fn validate_gateway_config(cfg: &GatewayConfigFile) -> Result<(), String> {
+    if let Some(host) = cfg.host.as_deref() {
+        if host.trim().is_empty() {
+            return Err("gateway `host` cannot be empty".to_string());
+        }
+    }
+    for (idx, entry) in cfg.tokens.iter().enumerate() {
+        parse_gateway_actor(entry)
+            .map_err(|e| format!("gateway.tokens[{idx}]: {e}"))?;
+        if entry.token.trim().is_empty() {
+            return Err(format!(
+                "gateway.tokens[{idx}]: `token` cannot be empty"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parses and validates `gateway.yaml` contents strictly.
+pub fn parse_gateway_yaml(raw: &str, source_name: &str) -> Result<GatewayConfigFile, String> {
+    if raw.trim().is_empty() {
+        return Ok(GatewayConfigFile::default());
+    }
+    let parsed: GatewayConfigFile = super::yaml_util::from_yaml_str(raw)
+        .map_err(|e| format!("invalid YAML in `{source_name}`: {e}"))?;
+    validate_gateway_config(&parsed)?;
+    Ok(parsed)
+}
+
+/// Loads and validates `<marklet_home>/config/gateway.yaml`, returning `(default, false)` when missing.
+pub fn load_gateway_config(marklet_home: &Path) -> Result<(GatewayConfigFile, bool), String> {
+    let path = gateway_file_path(marklet_home);
+    match fs::read_to_string(&path) {
+        Ok(raw) => Ok((parse_gateway_yaml(&raw, &path.display().to_string())?, true)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok((GatewayConfigFile::default(), false))
+        }
+        Err(err) => Err(format!(
+            "failed to read gateway config `{}`: {err}",
+            path.display()
+        )),
+    }
+}
+
+/// Resolves enabled external gateway tokens via `SecretResolver`, strictly dropping any
+/// `local` / `user:local` actors and empty/unresolved secrets (fail-closed).
+pub fn resolve_gateway_tokens_runtime(
+    cfg: &GatewayConfigFile,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> Vec<ResolvedGatewayToken> {
+    let mut resolved = Vec::new();
+    for entry in &cfg.tokens {
+        if !entry.enabled {
+            continue;
+        }
+        let Ok(actor) = parse_gateway_actor(entry) else {
+            continue;
+        };
+        if actor.is_local() || actor.id.eq_ignore_ascii_case("local") {
+            continue;
+        }
+        let Ok(secret) = resolver.resolve_secret_ref(&entry.token, redactor) else {
+            continue;
+        };
+        let secret = secret.trim().to_string();
+        if secret.is_empty() {
+            continue;
+        }
+        redactor.register(&secret);
+        resolved.push(ResolvedGatewayToken { actor, secret });
+    }
+    resolved
+}
+
+/// Best-effort runtime loader for `<marklet_home>/config/gateway.yaml` and resolved non-`local` tokens.
+pub fn load_gateway_runtime(
+    marklet_home: &Path,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+) -> (GatewayConfigFile, Vec<ResolvedGatewayToken>) {
+    let path = gateway_file_path(marklet_home);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return (GatewayConfigFile::default(), Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return (GatewayConfigFile::default(), Vec::new());
+    }
+    let Ok(cfg) = super::yaml_util::from_yaml_str::<GatewayConfigFile>(&raw) else {
+        return (GatewayConfigFile::default(), Vec::new());
+    };
+    let tokens = resolve_gateway_tokens_runtime(&cfg, resolver, redactor);
+    (cfg, tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn gateway_yaml_strictly_rejects_local_actor_and_resolves_secrets() {
+        let reject_bare = parse_gateway_yaml(
+            r#"
+tokens:
+  - actor: local
+    token: secret-123
+"#,
+            "gateway.yaml",
+        );
+        assert!(reject_bare.is_err(), "bare `local` must be rejected");
+
+        let reject_qualified = parse_gateway_yaml(
+            r#"
+tokens:
+  - actor: user:local
+    token: secret-123
+"#,
+            "gateway.yaml",
+        );
+        assert!(
+            reject_qualified.is_err(),
+            "`user:local` must be rejected"
+        );
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        std::fs::create_dir_all(home.join("config")).unwrap();
+        let resolver = SecretResolver::new(home.to_path_buf(), None);
+        resolver
+            .store()
+            .set("ALICE_GW_SECRET", "tok-alice-super-secret")
+            .unwrap();
+
+        std::fs::write(
+            gateway_file_path(home),
+            r#"
+default_workspace: starter
+tokens:
+  - actor: user:local
+    token: forbidden-local-tok
+  - actor: user:alice
+    display_name: Alice
+    token: ${ALICE_GW_SECRET}
+  - actor: system:ci_bot
+    token: env:MISSING_SECRET
+"#,
+        )
+        .unwrap();
+
+        // Strict parse rejects because of `user:local`
+        assert!(load_gateway_config(home).is_err());
+
+        // Permissive runtime loader drops `user:local` and missing secret, keeping only valid `alice`
+        let redactor = SecretRedactor::new();
+        let (cfg, tokens) = load_gateway_runtime(home, &resolver, &redactor);
+        assert_eq!(cfg.default_workspace.as_deref(), Some("starter"));
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].actor.kind, ActorKind::User);
+        assert_eq!(tokens[0].actor.id, "alice");
+        assert_eq!(tokens[0].actor.display_name.as_deref(), Some("Alice"));
+        assert_eq!(tokens[0].secret, "tok-alice-super-secret");
+    }
+}

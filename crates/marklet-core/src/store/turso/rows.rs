@@ -317,6 +317,8 @@ pub(super) const EFFECTIVE_ORIGIN_KIND_SQL: &str = "LOWER(TRIM(COALESCE(
         WHEN LOWER(TRIM(source)) = 'schedule' OR LOWER(TRIM(source)) LIKE 'schedule%' THEN 'schedule'
         WHEN LOWER(TRIM(source)) = 'webhook' THEN 'webhook'
         WHEN LOWER(TRIM(source)) = 'file_watch' THEN 'file_watch'
+        WHEN LOWER(TRIM(source)) = 'mcp' THEN 'mcp'
+        WHEN LOWER(TRIM(source)) = 'a2a' THEN 'a2a'
         WHEN LOWER(TRIM(source)) IN ('api', 'http', 'cli', 'cli-direct') THEN 'api'
         WHEN LOWER(TRIM(source)) = 'debug' THEN 'debug'
         WHEN LOWER(TRIM(source)) = 'eval' THEN 'eval'

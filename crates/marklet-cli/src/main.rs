@@ -39,6 +39,12 @@ enum Commands {
         host: String,
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Optional external gateway bind host (overrides `<marklet_home>/config/gateway.yaml`)
+        #[arg(long)]
+        gateway_host: Option<String>,
+        /// Optional external gateway bind port (overrides `<marklet_home>/config/gateway.yaml`)
+        #[arg(long)]
+        gateway_port: Option<u16>,
     },
     /// Execute a Markdown workflow (delegates to local daemon when online, else runs directly)
     Run {
@@ -211,7 +217,9 @@ async fn main() {
             port,
             host,
             workspace,
-        } => cmd_serve(host, port, workspace).await,
+            gateway_host,
+            gateway_port,
+        } => cmd_serve(host, port, workspace, gateway_host, gateway_port).await,
         Commands::Run {
             workflow,
             input,
