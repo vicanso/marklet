@@ -3,10 +3,13 @@ use crate::store::db::{params, Row};
 
 use crate::engine::events::HumanInputRequestRecord;
 
-use super::rows::{query_all, query_optional, row_opt_str, row_str};
+use super::rows::{
+    parse_run_actor, parse_run_origin, query_all, query_optional, row_opt_str, row_str,
+};
 use super::TursoStore;
 
 pub(super) const HUMAN_INPUT_SELECT_COLS: &str = "request_id, trace_id, session_id, workspace_id, workflow_name, step_id, call_position, form_schema_json, prompt, status, response_json, created_at, resolved_at, expires_at";
+const HUMAN_INPUT_QUALIFIED_COLS: &str = "h.request_id, h.trace_id, h.session_id, h.workspace_id, h.workflow_name, h.step_id, h.call_position, h.form_schema_json, h.prompt, h.status, h.response_json, h.created_at, h.resolved_at, h.expires_at";
 
 #[derive(Debug, Clone)]
 pub struct StoredHumanInputRow {
@@ -33,6 +36,10 @@ pub(super) fn row_to_stored_human_input(row: &Row) -> Result<StoredHumanInputRow
             created_at: row_str(row, 11)?,
             expires_at: row_str(row, 13)?,
             definition_changed: false,
+            workspace_name: None,
+            workflow_title: None,
+            actor: None,
+            origin: None,
         },
         call_position: row_str(row, 6)?,
         status: row_str(row, 9)?,
@@ -103,10 +110,29 @@ impl TursoStore {
     ) -> Result<Vec<HumanInputRequestRecord>, String> {
         let conn = self.read_conn().await;
         let sql = format!(
-            "SELECT {HUMAN_INPUT_SELECT_COLS} FROM human_inputs WHERE status = 'pending' ORDER BY created_at DESC"
+            "SELECT {HUMAN_INPUT_QUALIFIED_COLS}, COALESCE(NULLIF(TRIM(r.workspace_name), ''), w.name), r.source, r.origin_json, r.actor_json
+             FROM human_inputs h
+             LEFT JOIN runs r ON r.trace_id = h.trace_id
+             LEFT JOIN workspaces w ON w.id = h.workspace_id
+             WHERE h.status = 'pending'
+             ORDER BY h.created_at DESC"
         );
-        let rows = query_all(&conn, &sql, (), row_to_stored_human_input).await?;
-        Ok(rows.into_iter().map(|r| r.record).collect())
+        let rows = query_all(&conn, &sql, (), |row| {
+            let mut stored = row_to_stored_human_input(row)?;
+            stored.record.workspace_name =
+                row_opt_str(row, 14)?.filter(|s| !s.trim().is_empty());
+            if let Some(src) = row_opt_str(row, 15)? {
+                let origin_json = row_opt_str(row, 16)?;
+                let actor_json = row_opt_str(row, 17)?;
+                let origin = parse_run_origin(origin_json.as_deref(), &src);
+                let actor = parse_run_actor(actor_json.as_deref(), &origin, &src);
+                stored.record.origin = Some(origin);
+                stored.record.actor = Some(actor);
+            }
+            Ok(stored.record)
+        })
+        .await?;
+        Ok(rows)
     }
 
     pub async fn list_pending_human_inputs_for_trace(

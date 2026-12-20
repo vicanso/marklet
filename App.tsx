@@ -874,7 +874,9 @@ function App() {
       }));
 
       const trayState: TrayMenuState = {
+        activeWorkspaceId: activeWsId,
         workspaceName: activeWs?.name,
+        workspaces,
         daemonHealth,
         bootError,
         runningCount,

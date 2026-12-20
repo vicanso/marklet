@@ -1,9 +1,13 @@
 import { reduceMotion, signal, Text, View } from "nsh";
+import { WorkspaceBadge } from "../../components/SqlExecutionCard";
 import { L } from "../../lib/i18n";
+import { resolveWorkspaceName } from "../../lib/statusFormat";
 import { formatUpcoming, since } from "../../lib/time";
 import { formatScheduleExpression } from "../../lib/workflowI18n";
 import {
   getActiveWorkspaceId,
+  getStatsScope,
+  getWorkspaces,
   openWorkflowEditor,
   selectWorkspace,
 } from "../../store/appStore";
@@ -107,6 +111,15 @@ export function OverviewHealthyAutorunsSection(props: {
               >
                 {(item, idx) => {
                   const title = () => item().workflow_title?.trim() || item().workflow_name;
+                  const wsName = () =>
+                    resolveWorkspaceName(
+                      item().workspace_id,
+                      item().workspace_name,
+                      getWorkspaces(),
+                    );
+                  const showWsBadge = () =>
+                    (getStatsScope() === "all" || getWorkspaces().length > 1) &&
+                    Boolean(wsName());
                   const statusText = () => healthyStatusLabel(item());
                   return (
                     <SettingsItem
@@ -137,6 +150,12 @@ export function OverviewHealthyAutorunsSection(props: {
                             >
                               {title()}
                             </Text>
+                            <If when={showWsBadge()}>
+                              <WorkspaceBadge
+                                name={wsName()}
+                                testID={`overview-healthy-ws-${item().workflow_name}`}
+                              />
+                            </If>
                             <If when={item().has_schedule && Boolean(item().schedule_expression)}>
                               <Badge
                                 size="sm"

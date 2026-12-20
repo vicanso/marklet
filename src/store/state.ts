@@ -154,7 +154,7 @@ export const storeSignals = {
 
   statsOverview: signal<StatsOverview | null>(null),
   statsRange: signal<StatsRange>("7d"),
-  statsScope: signal<StatsScope>("workspace"),
+  statsScope: signal<StatsScope>("all"),
   overviewProblems: signal<ProblemWorkflowItem[]>([]),
   overviewHealthyAutoruns: signal<HealthyAutorunItem[]>([]),
   sidebarProblemWorkflows: signal<ProblemWorkflowItem[]>([]),

@@ -293,7 +293,7 @@ impl Default for UserPreferencesFile {
             sessions_status_filter: "all".to_string(),
             sessions_workspace_filter: "all".to_string(),
             stats_range: "7d".to_string(),
-            stats_scope: "workspace".to_string(),
+            stats_scope: "all".to_string(),
             schedules_filter: "all".to_string(),
             tools_source_filter: "used".to_string(),
             last_overview_visit_at: None,
@@ -365,7 +365,7 @@ impl UserPreferencesFile {
             &["today", "7d", "30d", "all"],
             "7d",
         );
-        normalize_enum(&mut self.stats_scope, &["workspace", "all"], "workspace");
+        normalize_enum(&mut self.stats_scope, &["workspace", "all"], "all");
         normalize_enum(
             &mut self.schedules_filter,
             &["all", "services", "workflows"],
@@ -564,6 +564,7 @@ mod tests {
         assert_eq!(prefs.sessions_source_filter, "schedule");
         assert_eq!(prefs.density, "comfortable");
         assert_eq!(prefs.stats_range, "7d");
+        assert_eq!(prefs.stats_scope, "all");
         assert!(prefs.sidebar_open);
 
         let mut modified = prefs.clone();
@@ -594,7 +595,7 @@ mod tests {
         fs::create_dir_all(&cfg_dir).unwrap();
         fs::write(
             cfg_dir.join("preferences.yaml"),
-            "language: fr\ntheme: neon\neditor_font_size: 99\nrecent_runs_limit: 500\nsessions_source_filter: bogus\nstats_range: 1y\ncustom_unknown_key: keep_me\n",
+            "language: fr\ntheme: neon\neditor_font_size: 99\nrecent_runs_limit: 500\nsessions_source_filter: bogus\nstats_range: 1y\nstats_scope: bogus\ncustom_unknown_key: keep_me\n",
         )
         .unwrap();
 
@@ -606,6 +607,7 @@ mod tests {
         assert_eq!(prefs.recent_runs_limit, 50);
         assert_eq!(prefs.sessions_source_filter, "all");
         assert_eq!(prefs.stats_range, "7d");
+        assert_eq!(prefs.stats_scope, "all");
         assert_eq!(
             prefs.extra.get("custom_unknown_key"),
             Some(&serde_json::json!("keep_me"))

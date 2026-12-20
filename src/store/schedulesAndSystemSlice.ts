@@ -121,12 +121,8 @@ export async function refreshOverviewProblems(workspaceId?: string) {
     );
     storeSignals.overviewProblems.set(res.problems ?? []);
     storeSignals.overviewHealthyAutoruns.set(res.healthy_autoruns ?? []);
-    if (overviewTargetWs === activeWs) {
+    if (overviewTargetWs === activeWs || overviewTargetWs === "all") {
       storeSignals.sidebarProblemWorkflows.set(res.problems ?? []);
-    } else if (overviewTargetWs === "all") {
-      storeSignals.sidebarProblemWorkflows.set(
-        (res.problems ?? []).filter((p) => p.workspace_id === activeWs),
-      );
     }
   } catch {
     // ignore transient poll failure

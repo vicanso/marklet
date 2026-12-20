@@ -114,6 +114,10 @@ export interface ApprovalRequestRecord {
   decided_at?: string | null;
   expires_at: string;
   definition_changed?: boolean;
+  workspace_name?: string | null;
+  workflow_title?: string | null;
+  actor?: Actor | null;
+  origin?: RunOrigin | null;
 }
 
 export interface HumanInputRequestRecord {
@@ -128,6 +132,10 @@ export interface HumanInputRequestRecord {
   expires_at: string;
   created_at: string;
   definition_changed?: boolean;
+  workspace_name?: string | null;
+  workflow_title?: string | null;
+  actor?: Actor | null;
+  origin?: RunOrigin | null;
 }
 
 export type CitationMode = "required" | "optional";
@@ -1312,6 +1320,8 @@ export interface ProblemWorkflowItem {
   latest_trace_id?: string | null;
   latest_run_at?: string | null;
   latest_run_input?: unknown;
+  latest_actor?: Actor | null;
+  latest_origin_kind?: string | null;
   token_budget_status?: TokenBudgetStatus | null;
   unconfigured_networks?: string[];
   has_schedule: boolean;
@@ -1344,7 +1354,9 @@ export type NotableRunEventKind =
   | "approval_expired"
   | "recovered"
   | "replay_diverged"
-  | "interrupted_side_effect_unknown";
+  | "interrupted_side_effect_unknown"
+  | "external_delegation"
+  | "autorun_suspended";
 
 export interface NotableRunEvent {
   kind: NotableRunEventKind;
@@ -1357,6 +1369,9 @@ export interface NotableRunEvent {
   tool_name?: string | null;
   step_id?: string | null;
   detail?: string | null;
+  actor?: Actor | null;
+  origin_kind?: string | null;
+  run_status?: RunStatus | null;
 }
 
 export interface OverviewSinceResponse {

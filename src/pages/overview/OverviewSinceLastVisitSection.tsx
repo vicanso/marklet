@@ -1,11 +1,20 @@
 import { Text, View } from "nsh";
+import { ExternalActorBadge, WorkspaceBadge } from "../../components/SqlExecutionCard";
 import { L } from "../../lib/i18n";
+import {
+  cleanSingleLinePreview,
+  formatExternalActorLabel,
+  isExternalActor,
+  resolveWorkspaceName,
+} from "../../lib/statusFormat";
 import { formatLocalClock, formatVisitBaselineLabel, since } from "../../lib/time";
 import {
   getActiveWorkspaceId,
   getStatsScope,
+  getWorkspaces,
   openRunDetail,
   openRunsSinceLastVisit,
+  openWorkflowEditor,
 } from "../../store/appStore";
 import type { NotableRunEvent, OverviewSinceResponse } from "../../store/types";
 import {
@@ -55,6 +64,66 @@ function notableEventBadge(ev: NotableRunEvent): {
         icon: "shield",
         tint: colors.danger,
       };
+    case "external_delegation":
+      switch (ev.run_status) {
+        case "waiting_approval":
+          return {
+            label: L("Waiting approval", "等待审批"),
+            variant: "warn",
+            icon: "clock",
+            tint: colors.warn,
+          };
+        case "waiting_input":
+          return {
+            label: L("Waiting input", "等待输入"),
+            variant: "warn",
+            icon: "edit",
+            tint: colors.warn,
+          };
+        case "failed":
+        case "rejected":
+          return {
+            label:
+              ev.run_status === "rejected"
+                ? L("Delegation rejected", "外部委派已拒绝")
+                : L("Delegation failed", "外部委派失败"),
+            variant: "danger",
+            icon: "alert",
+            tint: colors.danger,
+          };
+        case "cancelled":
+          return {
+            label: L("Delegation cancelled", "外部委派已取消"),
+            variant: "neutral",
+            icon: "alert",
+            tint: colors.muted,
+          };
+        case "running":
+        case "queued":
+          return {
+            label:
+              ev.run_status === "queued"
+                ? L("Delegation queued", "外部委派排队中")
+                : L("Delegation running", "外部委派运行中"),
+            variant: "info",
+            icon: "activity",
+            tint: colors.info,
+          };
+        default:
+          return {
+            label: L("Delegation completed", "外部委派已完成"),
+            variant: "neutral",
+            icon: "check",
+            tint: colors.up,
+          };
+      }
+    case "autorun_suspended":
+      return {
+        label: L("Auto-run suspended", "已挂起自动运行"),
+        variant: "danger",
+        icon: "alert",
+        tint: colors.danger,
+      };
   }
 }
 
@@ -85,6 +154,36 @@ function notableEventSubtitle(ev: NotableRunEvent): string {
       return ev.tool_name
         ? L(`${ev.tool_name} was running when the engine stopped`, `引擎中断时 ${ev.tool_name} 正在执行`)
         : L("A side-effecting tool was running when the engine stopped", "引擎中断时副作用工具正在执行");
+    case "external_delegation": {
+      const actorText = formatExternalActorLabel(ev.actor, ev.origin_kind);
+      const preview = cleanSingleLinePreview(ev.detail);
+      if (ev.run_status === "waiting_approval" || ev.run_status === "waiting_input") {
+        return L(
+          `Delegated by ${actorText} · waiting for your decision`,
+          `由 ${actorText} 委派 · 等待你处理`,
+        );
+      }
+      if (ev.run_status === "failed" || ev.run_status === "rejected") {
+        return preview
+          ? L(`Delegated by ${actorText} · ${preview}`, `由 ${actorText} 委派 · ${preview}`)
+          : L(`External delegation from ${actorText} failed`, `来自 ${actorText} 的外部委派失败`);
+      }
+      return preview
+        ? L(`Delegated by ${actorText} · ${preview}`, `由 ${actorText} 委派 · ${preview}`)
+        : L(`External delegation from ${actorText}`, `来自 ${actorText} 的外部委派`);
+    }
+    case "autorun_suspended": {
+      const preview = cleanSingleLinePreview(ev.detail);
+      return preview
+        ? L(
+            `Auto-run paused after repeated failures · ${preview}`,
+            `连续失败后已挂起自动运行 · ${preview}`,
+          )
+        : L(
+            "Auto-run suspended after consecutive failures",
+            "连续失败达到阈值，已挂起自动运行",
+          );
+    }
   }
 }
 
@@ -199,15 +298,37 @@ export function OverviewSinceLastVisitSection(props: {
 
         {/* Notable events below the summary line (omitted completely when empty) */}
         <If when={notableEvents().length > 0}>
-          <Each of={notableEvents()} key={(ev, i) => `${ev.kind}:${ev.trace_id}:${i}`}>
+          <Each
+            of={notableEvents()}
+            key={(ev, i) => `${ev.kind}:${ev.workspace_id}:${ev.workflow_name}:${ev.trace_id}:${i}`}
+          >
             {(ev) => {
               const meta = () => notableEventBadge(ev());
               const wfLabel = () => ev().workflow_title?.trim() || ev().workflow_name;
+              const wsName = () =>
+                resolveWorkspaceName(
+                  ev().workspace_id,
+                  ev().workspace_name,
+                  getWorkspaces(),
+                );
+              const showWsBadge = () =>
+                (getStatsScope() === "all" || getWorkspaces().length > 1) &&
+                Boolean(wsName());
+              const showActorBadge = () =>
+                isExternalActor(ev().actor, ev().origin_kind);
+              const rowKeySuffix = () =>
+                ev().trace_id ? `${ev().kind}-${ev().trace_id}` : `${ev().kind}-${ev().workflow_name}`;
               return (
                 <SettingsItem
                   compact
-                  testID={`overview-since-event-${ev().kind}-${ev().trace_id}`}
-                  onPress={() => void openRunDetail(ev().trace_id)}
+                  testID={`overview-since-event-${rowKeySuffix()}`}
+                  onPress={() => {
+                    if (ev().trace_id) {
+                      void openRunDetail(ev().trace_id);
+                    } else {
+                      void openWorkflowEditor(ev().workflow_name, ev().workspace_id);
+                    }
+                  }}
                   style={{ flexDirection: "row", alignItems: "center" }}
                 >
                   <>
@@ -232,6 +353,19 @@ export function OverviewSinceLastVisitSection(props: {
                           {wfLabel()}
                         </Text>
                         <Badge size="sm" variant={meta().variant} label={meta().label} />
+                        <If when={showWsBadge()}>
+                          <WorkspaceBadge
+                            name={wsName()}
+                            testID={`overview-since-event-ws-${rowKeySuffix()}`}
+                          />
+                        </If>
+                        <If when={showActorBadge()}>
+                          <ExternalActorBadge
+                            actor={ev().actor}
+                            originKind={ev().origin_kind}
+                            testID={`overview-since-event-actor-${rowKeySuffix()}`}
+                          />
+                        </If>
                       </View>
                       <Text style={{ fontSize: 12, color: colors.muted, numberOfLines: 1 }}>
                         {notableEventSubtitle(ev())}

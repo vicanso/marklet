@@ -1,15 +1,35 @@
 import { cleanup, computed, reduceMotion, signal, Text, View, type ViewRef } from "nsh";
 import { ApprovalCard } from "../../components/ApprovalCard";
 import { HumanInputCard } from "../../components/HumanInputCard";
+import { ExternalActorBadge, WorkspaceBadge } from "../../components/SqlExecutionCard";
 import { L } from "../../lib/i18n";
-import { serviceBadgeVariant, serviceStateLabel } from "../../lib/statusFormat";
+import {
+  formatExternalActorLabel,
+  isExternalActor,
+  resolveWorkspaceName,
+  serviceBadgeVariant,
+  serviceStateLabel,
+} from "../../lib/statusFormat";
 import { formatDeadlineCountdown } from "../../lib/time";
-import { getActiveWorkspaceId, getWorkflows, openRunDetail } from "../../store/appStore";
+import {
+  getActiveWorkspaceId,
+  getLiveRunRecords,
+  getRuns,
+  getStatsScope,
+  getWorkflows,
+  getWorkspaces,
+  openRunDetail,
+} from "../../store/appStore";
 import type {
+  Actor,
   ApprovalRequestRecord,
   HumanInputRequestRecord,
   ManagedServiceStatus,
+  RunOrigin,
+  RunRecord,
+  StatsScope,
   WorkflowSummary,
+  WorkspaceRecord,
 } from "../../store/types";
 import {
   Accordion,
@@ -189,7 +209,12 @@ type NeedsMeEntry =
       kind: "approval";
       expiresAtMs: number;
       expiresAt: string;
+      workspaceId: string;
+      workspaceName?: string | null;
       workflowName: string;
+      workflowTitle?: string | null;
+      actor?: Actor | null;
+      origin?: RunOrigin | null;
       traceId: string;
       approval: ApprovalRequestRecord;
     }
@@ -198,7 +223,12 @@ type NeedsMeEntry =
       kind: "input";
       expiresAtMs: number;
       expiresAt: string;
+      workspaceId: string;
+      workspaceName?: string | null;
       workflowName: string;
+      workflowTitle?: string | null;
+      actor?: Actor | null;
+      origin?: RunOrigin | null;
       traceId: string;
       request: HumanInputRequestRecord;
     };
@@ -217,6 +247,10 @@ export function OverviewNeedsMeSection(props: {
   pendingApprovals: ApprovalRequestRecord[];
   pendingHumanInputs: HumanInputRequestRecord[];
   workflows?: WorkflowSummary[];
+  workspaces?: WorkspaceRecord[];
+  statsScope?: StatsScope;
+  liveRunRecords?: Record<string, RunRecord>;
+  runs?: RunRecord[];
 }) {
   const openKeys = signal<string[]>([]);
   const nowMs = signal(Date.now());
@@ -228,7 +262,9 @@ export function OverviewNeedsMeSection(props: {
   >();
   let headingRef: ViewRef | null = null;
   let lastEntriesByKey = new Map<string, NeedsMeEntry>();
-  let lastWorkspaceId = getActiveWorkspaceId();
+  const scopeKey = () =>
+    `${getActiveWorkspaceId()}:${props.statsScope ?? getStatsScope()}`;
+  let lastScopeKey = scopeKey();
 
   const clearExitTimers = () => {
     for (const active of activeExits.values()) clearTimeout(active.timer);
@@ -252,8 +288,19 @@ export function OverviewNeedsMeSection(props: {
     return map;
   });
 
-  const resolveWorkflowTitle = (workflowName: string): string =>
-    workflowTitleByName().get(workflowName) ?? workflowName;
+  const resolveWorkflowTitle = (entry: NeedsMeEntry): string => {
+    const inline = entry.workflowTitle?.trim();
+    if (inline) return inline;
+    if (props.workflows || entry.workspaceId === getActiveWorkspaceId()) {
+      return workflowTitleByName().get(entry.workflowName) ?? entry.workflowName;
+    }
+    return entry.workflowName;
+  };
+
+  const workspacesList = () => props.workspaces ?? getWorkspaces();
+  const effectiveScope = () => props.statsScope ?? getStatsScope();
+  const liveRunMap = () => props.liveRunRecords ?? getLiveRunRecords();
+  const runsList = () => props.runs ?? getRuns();
 
   const sortedLiveEntries = computed<NeedsMeEntry[]>(() => {
     const items: NeedsMeEntry[] = [];
@@ -263,7 +310,12 @@ export function OverviewNeedsMeSection(props: {
         kind: "approval",
         expiresAtMs: parseDeadlineMs(apr.expires_at),
         expiresAt: apr.expires_at,
+        workspaceId: apr.workspace_id,
+        workspaceName: apr.workspace_name,
         workflowName: apr.workflow_name,
+        workflowTitle: apr.workflow_title,
+        actor: apr.actor,
+        origin: apr.origin,
         traceId: apr.trace_id,
         approval: apr,
       });
@@ -274,7 +326,12 @@ export function OverviewNeedsMeSection(props: {
         kind: "input",
         expiresAtMs: parseDeadlineMs(req.expires_at),
         expiresAt: req.expires_at,
+        workspaceId: req.workspace_id,
+        workspaceName: req.workspace_name,
         workflowName: req.workflow_name,
+        workflowTitle: req.workflow_title,
+        actor: req.actor,
+        origin: req.origin,
         traceId: req.trace_id,
         request: req,
       });
@@ -291,12 +348,12 @@ export function OverviewNeedsMeSection(props: {
 
   const renderedEntries = computed<Array<{ entry: NeedsMeEntry; exiting: boolean }>>(() => {
     void exitRevision();
-    const wsId = getActiveWorkspaceId();
+    const currentScopeKey = scopeKey();
     const live = sortedLiveEntries();
     const liveKeys = new Set(live.map((e) => e.key));
 
-    if (wsId !== lastWorkspaceId) {
-      lastWorkspaceId = wsId;
+    if (currentScopeKey !== lastScopeKey) {
+      lastScopeKey = currentScopeKey;
       clearExitTimers();
       lastEntriesByKey = new Map(live.map((e) => [e.key, e]));
       return live.map((entry) => ({ entry, exiting: false }));
@@ -435,12 +492,44 @@ export function OverviewNeedsMeSection(props: {
             {(item, idx) => {
               const entry = () => item().entry;
               const exiting = () => item().exiting;
-              const wfTitle = () => resolveWorkflowTitle(entry().workflowName);
+              const wfTitle = () => resolveWorkflowTitle(entry());
+              const wsName = () =>
+                resolveWorkspaceName(
+                  entry().workspaceId,
+                  entry().workspaceName,
+                  workspacesList(),
+                );
+              const showWsBadge = () =>
+                (effectiveScope() === "all" || workspacesList().length > 1) &&
+                Boolean(wsName());
+              const matchedRun = () =>
+                liveRunMap()[entry().traceId] ??
+                runsList().find((r) => r.trace_id === entry().traceId);
+              const entryActor = () => entry().actor ?? matchedRun()?.actor ?? null;
+              const entryOriginKind = () =>
+                entry().origin?.kind ?? matchedRun()?.origin?.kind ?? null;
+              const entrySource = () => matchedRun()?.source ?? null;
+              const showActorBadge = () =>
+                isExternalActor(entryActor(), entryOriginKind(), entrySource());
               const detailLabel = () =>
                 entry().kind === "approval"
                   ? (entry() as Extract<NeedsMeEntry, { kind: "approval" }>).approval.tool_name
                   : (entry() as Extract<NeedsMeEntry, { kind: "input" }>).request.step_id;
               const deadline = () => formatDeadlineCountdown(entry().expiresAt, nowMs());
+              const triggerA11yLabel = () => {
+                const parts = [wfTitle(), detailLabel()];
+                if (showWsBadge()) parts.push(wsName());
+                if (showActorBadge()) {
+                  parts.push(
+                    formatExternalActorLabel(
+                      entryActor(),
+                      entryOriginKind(),
+                      entrySource(),
+                    ),
+                  );
+                }
+                return parts.join(" · ");
+              };
               const itemTestID = () => {
                 if (exiting()) return undefined;
                 return entry().kind === "approval"
@@ -484,7 +573,42 @@ export function OverviewNeedsMeSection(props: {
                           icon={entry().kind === "approval" ? "shield" : "edit"}
                           title={wfTitle()}
                           subtitle={detailLabel()}
-                          accessibilityLabel={`${wfTitle()} · ${detailLabel()}`}
+                          accessibilityLabel={triggerA11yLabel()}
+                          badge={
+                            <If when={showWsBadge() || showActorBadge()}>
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <If when={showWsBadge()}>
+                                  <WorkspaceBadge
+                                    name={wsName()}
+                                    testID={
+                                      exiting()
+                                        ? undefined
+                                        : `overview-needs-me-ws-${entry().key}`
+                                    }
+                                  />
+                                </If>
+                                <If when={showActorBadge()}>
+                                  <ExternalActorBadge
+                                    actor={entryActor()}
+                                    originKind={entryOriginKind()}
+                                    source={entrySource()}
+                                    testID={
+                                      exiting()
+                                        ? undefined
+                                        : `overview-needs-me-actor-${entry().key}`
+                                    }
+                                  />
+                                </If>
+                              </View>
+                            </If>
+                          }
                           trailing={
                             <If when={Boolean(deadline())}>
                               <Text

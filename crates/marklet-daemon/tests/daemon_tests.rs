@@ -10105,6 +10105,10 @@ Say ok.
             decided_at: Some(after_5.clone()),
             expires_at: after_5.clone(),
             definition_changed: false,
+            workspace_name: None,
+            workflow_title: None,
+            actor: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -11911,5 +11915,512 @@ steps:
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn cross_workspace_pending_hydration_and_overview_since_external_delegations() {
+    use marklet_core::config::actors::{Actor, ActorKind};
+    use marklet_core::engine::events::{
+        ApprovalRequestRecord, ApprovalStatus, HumanInputRequestRecord, RunOrigin, RunRecord,
+    };
+    use marklet_core::llm::TokenUsage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let ws_a_dir = dir.path().join("ws_a");
+    let ws_b_dir = dir.path().join("ws_b");
+    std::fs::create_dir_all(ws_a_dir.join("workflows")).unwrap();
+    std::fs::create_dir_all(ws_b_dir.join("workflows")).unwrap();
+    std::fs::create_dir_all(home.join("config")).unwrap();
+
+    std::fs::write(
+        ws_a_dir.join("workflows/wf_alpha_intake.md"),
+        r#"---
+name: wf_alpha_intake
+title: Alpha Intake
+---
+Say ok.
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_a_dir.join("workflows/wf_alpha_sched.md"),
+        r#"---
+name: wf_alpha_sched
+title: Alpha Scheduled
+schedule:
+  enabled: true
+  cron: "0 9 * * *"
+---
+Say ok.
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_b_dir.join("workflows/wf_beta_escalation.md"),
+        r#"---
+name: wf_beta_escalation
+title: Beta Escalation
+---
+Say ok.
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_b_dir.join("workflows/wf_beta_webhook.md"),
+        r#"---
+name: wf_beta_webhook
+title: Beta Webhook
+triggers:
+  - type: webhook
+    path: /hooks/beta
+---
+Say ok.
+"#,
+    )
+    .unwrap();
+
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.clone(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 5_000,
+    })
+    .await
+    .unwrap();
+
+    // 1. Default preferences must set stats_scope = "all"
+    let (st_pref, raw_pref) = state
+        .in_process_request("GET", "/api/v1/preferences", None)
+        .await
+        .unwrap();
+    assert_eq!(st_pref, 200, "{raw_pref}");
+    let pref_val: Value = serde_json::from_str(&raw_pref).unwrap();
+    assert_eq!(pref_val["preferences"]["stats_scope"], "all");
+
+    let (st_wa, raw_wa) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces",
+            Some(
+                json!({
+                    "path": ws_a_dir.to_string_lossy().to_string(),
+                    "name": "Workspace Alpha",
+                    "seed_if_empty": false
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_wa, 200, "{raw_wa}");
+    let ws_a = serde_json::from_str::<Value>(&raw_wa).unwrap()["workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st_wb, raw_wb) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/workspaces",
+            Some(
+                json!({
+                    "path": ws_b_dir.to_string_lossy().to_string(),
+                    "name": "Workspace Beta",
+                    "seed_if_empty": false
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_wb, 200, "{raw_wb}");
+    let ws_b = serde_json::from_str::<Value>(&raw_wb).unwrap()["workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let now = chrono::Utc::now();
+    let baseline = (now - chrono::Duration::minutes(30)).to_rfc3339();
+    let t1 = (now - chrono::Duration::minutes(20)).to_rfc3339();
+    let t2 = (now - chrono::Duration::minutes(15)).to_rfc3339();
+    let t3 = (now - chrono::Duration::minutes(10)).to_rfc3339();
+    let t4 = (now - chrono::Duration::minutes(5)).to_rfc3339();
+    let expires_future = (now + chrono::Duration::minutes(30)).to_rfc3339();
+
+    let mcp_actor = Actor {
+        kind: ActorKind::User,
+        id: "claude_mcp".into(),
+        display_name: Some("Claude Desktop".into()),
+        groups: vec!["eng".into()],
+    };
+    let a2a_actor = Actor {
+        kind: ActorKind::User,
+        id: "partner_agent".into(),
+        display_name: Some("Partner Agent".into()),
+        groups: Vec::new(),
+    };
+    let webhook_actor = Actor {
+        kind: ActorKind::User,
+        id: "wh_ops".into(),
+        display_name: Some("PagerDuty Relay".into()),
+        groups: Vec::new(),
+    };
+    let sched_sys_actor = Actor {
+        kind: ActorKind::System,
+        id: "schedule".into(),
+        display_name: Some("Schedule".into()),
+        groups: Vec::new(),
+    };
+
+    let make_run = |tid: &str,
+                    ws_id: &str,
+                    ws_name: &str,
+                    wf: &str,
+                    source: &str,
+                    origin: RunOrigin,
+                    actor: Actor,
+                    status: RunStatus,
+                    ts: &str,
+                    err: Option<&str>| RunRecord {
+        trace_id: tid.into(),
+        session_id: format!("sess_{tid}"),
+        workspace_id: ws_id.into(),
+        workspace_name: ws_name.into(),
+        workflow_name: wf.into(),
+        source: source.into(),
+        origin,
+        actor,
+        parent_trace_id: None,
+        conversation_key: None,
+        conversation_owner: None,
+        status,
+        input_json: json!({}),
+        final_output: None,
+        error: err.map(str::to_string),
+        total_tokens: TokenUsage::default(),
+        latency_ms: 50,
+        started_at: ts.into(),
+        finished_at: if matches!(status, RunStatus::Completed | RunStatus::Failed) {
+            Some(ts.into())
+        } else {
+            None
+        },
+        recovery_events: Vec::new(),
+    };
+
+    // Pending human input (MCP external actor in ws_a)
+    let r_inp = make_run(
+        "trc_inp_mcp",
+        &ws_a,
+        "Workspace Alpha",
+        "wf_alpha_intake",
+        "mcp",
+        RunOrigin::new("mcp", Some("claude".into())),
+        mcp_actor.clone(),
+        RunStatus::WaitingInput,
+        &t1,
+        None,
+    );
+    state.store.insert_run(&r_inp).await.unwrap();
+    state
+        .store
+        .insert_human_input(
+            &HumanInputRequestRecord {
+                request_id: "inp_cross_1".into(),
+                trace_id: "trc_inp_mcp".into(),
+                session_id: "sess_trc_inp_mcp".into(),
+                workspace_id: ws_a.clone(),
+                workflow_name: "wf_alpha_intake".into(),
+                step_id: "ask_user".into(),
+                form_schema: json!({"type": "object"}),
+                prompt: Some("Provide case details".into()),
+                expires_at: expires_future.clone(),
+                created_at: t1.clone(),
+                definition_changed: false,
+                workspace_name: None,
+                workflow_title: None,
+                actor: None,
+                origin: None,
+            },
+            "0",
+        )
+        .await
+        .unwrap();
+
+    // Pending approval + failing external runs in ws_b
+    let r_apr_wait = make_run(
+        "trc_ext_a2a_wait",
+        &ws_b,
+        "Workspace Beta",
+        "wf_beta_escalation",
+        "a2a",
+        RunOrigin::new("a2a", Some("partner".into())),
+        a2a_actor.clone(),
+        RunStatus::WaitingApproval,
+        &t2,
+        None,
+    );
+    state.store.insert_run(&r_apr_wait).await.unwrap();
+    state
+        .store
+        .insert_approval(&ApprovalRequestRecord {
+            approval_id: "apr_cross_1".into(),
+            trace_id: "trc_ext_a2a_wait".into(),
+            session_id: "sess_trc_ext_a2a_wait".into(),
+            workspace_id: ws_b.clone(),
+            workflow_name: "wf_beta_escalation".into(),
+            step_id: "refund_gate".into(),
+            tool_name: "billing.refund".into(),
+            arguments: json!({"amount": 42}),
+            edited_args: None,
+            status: ApprovalStatus::Pending,
+            reason: None,
+            decided_by: None,
+            created_at: t2.clone(),
+            decided_at: None,
+            expires_at: expires_future,
+            definition_changed: false,
+            workspace_name: None,
+            workflow_title: None,
+            actor: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+
+    let r_mcp_ok = make_run(
+        "trc_ext_mcp_ok",
+        &ws_a,
+        "Workspace Alpha",
+        "wf_alpha_intake",
+        "mcp",
+        RunOrigin::new("mcp", Some("claude".into())),
+        mcp_actor.clone(),
+        RunStatus::Completed,
+        &t2,
+        None,
+    );
+    state.store.insert_run(&r_mcp_ok).await.unwrap();
+
+    let r_a2a_fail = make_run(
+        "trc_ext_a2a_fail",
+        &ws_b,
+        "Workspace Beta",
+        "wf_beta_escalation",
+        "a2a",
+        RunOrigin::new("a2a", Some("partner".into())),
+        a2a_actor.clone(),
+        RunStatus::Failed,
+        &t3,
+        Some("downstream timeout"),
+    );
+    state.store.insert_run(&r_a2a_fail).await.unwrap();
+
+    // Local + system schedule completed runs (must NOT become external_delegation)
+    let r_local_ok = make_run(
+        "trc_local_ok",
+        &ws_a,
+        "Workspace Alpha",
+        "wf_alpha_intake",
+        "manual",
+        RunOrigin::new("studio", None),
+        Actor::local(),
+        RunStatus::Completed,
+        &t3,
+        None,
+    );
+    state.store.insert_run(&r_local_ok).await.unwrap();
+
+    let r_sched_ok = make_run(
+        "trc_sched_ok",
+        &ws_a,
+        "Workspace Alpha",
+        "wf_alpha_sched",
+        "schedule",
+        RunOrigin::new("schedule", Some("0 9 * * *".into())),
+        sched_sys_actor.clone(),
+        RunStatus::Completed,
+        &t1,
+        None,
+    );
+    state.store.insert_run(&r_sched_ok).await.unwrap();
+
+    // 3 consecutive schedule failures in ws_a -> trips autorun_suspended after baseline
+    for i in 1..=3 {
+        let r_s = make_run(
+            &format!("trc_alpha_sched_{i}"),
+            &ws_a,
+            "Workspace Alpha",
+            "wf_alpha_sched",
+            "schedule",
+            RunOrigin::new("schedule", Some("0 9 * * *".into())),
+            Actor::local(),
+            RunStatus::Failed,
+            &t4,
+            Some("cron boom"),
+        );
+        state.store.insert_run(&r_s).await.unwrap();
+        state
+            .store
+            .apply_run_terminal_autorun_transition(&r_s)
+            .await
+            .unwrap();
+    }
+
+    // 2 consecutive webhook failures from wh_ops in ws_b -> failing_streak with latest_actor/origin
+    for i in 1..=2 {
+        let r_w = make_run(
+            &format!("trc_beta_wh_{i}"),
+            &ws_b,
+            "Workspace Beta",
+            "wf_beta_webhook",
+            "webhook",
+            RunOrigin::new("webhook", Some("/hooks/beta".into())),
+            webhook_actor.clone(),
+            RunStatus::Failed,
+            &t4,
+            Some("webhook 502"),
+        );
+        state.store.insert_run(&r_w).await.unwrap();
+        state
+            .store
+            .apply_run_terminal_autorun_transition(&r_w)
+            .await
+            .unwrap();
+    }
+
+    // 2. GET /api/v1/approvals hydrates workspace_name, workflow_title, actor, origin
+    let (st_apr, raw_apr) = state
+        .in_process_request("GET", "/api/v1/approvals", None)
+        .await
+        .unwrap();
+    assert_eq!(st_apr, 200, "{raw_apr}");
+    let apr_val: Value = serde_json::from_str(&raw_apr).unwrap();
+    let apr = apr_val["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["approval_id"] == "apr_cross_1")
+        .unwrap_or_else(|| panic!("missing apr_cross_1: {raw_apr}"));
+    assert_eq!(apr["workspace_name"], "Workspace Beta");
+    assert_eq!(apr["workflow_title"], "Beta Escalation");
+    assert_eq!(apr["actor"]["id"], "partner_agent");
+    assert_eq!(apr["actor"]["display_name"], "Partner Agent");
+    assert_eq!(apr["origin"]["kind"], "a2a");
+
+    // 3. GET /api/v1/human-inputs hydrates workspace_name, workflow_title, actor, origin
+    let (st_inp, raw_inp) = state
+        .in_process_request("GET", "/api/v1/human-inputs", None)
+        .await
+        .unwrap();
+    assert_eq!(st_inp, 200, "{raw_inp}");
+    let inp_val: Value = serde_json::from_str(&raw_inp).unwrap();
+    let inp = inp_val["human_inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["request_id"] == "inp_cross_1")
+        .unwrap_or_else(|| panic!("missing inp_cross_1: {raw_inp}"));
+    assert_eq!(inp["workspace_name"], "Workspace Alpha");
+    assert_eq!(inp["workflow_title"], "Alpha Intake");
+    assert_eq!(inp["actor"]["id"], "claude_mcp");
+    assert_eq!(inp["actor"]["display_name"], "Claude Desktop");
+    assert_eq!(inp["origin"]["kind"], "mcp");
+
+    // 4. GET /api/v1/overview/problems?workspace_id=all includes ws_b actor & origin attribution
+    let (st_prob, raw_prob) = state
+        .in_process_request("GET", "/api/v1/overview/problems?workspace_id=all", None)
+        .await
+        .unwrap();
+    assert_eq!(st_prob, 200, "{raw_prob}");
+    let prob_val: Value = serde_json::from_str(&raw_prob).unwrap();
+    let problems = prob_val["problems"].as_array().unwrap();
+    let wh_prob = problems
+        .iter()
+        .find(|p| p["workflow_name"] == "wf_beta_webhook")
+        .unwrap_or_else(|| panic!("missing wf_beta_webhook problem: {raw_prob}"));
+    assert_eq!(wh_prob["workspace_name"], "Workspace Beta");
+    assert_eq!(wh_prob["latest_actor"]["id"], "wh_ops");
+    assert_eq!(wh_prob["latest_actor"]["display_name"], "PagerDuty Relay");
+    assert_eq!(wh_prob["latest_origin_kind"], "webhook");
+
+    // 5. GET /api/v1/overview/since?workspace_id=all&since=... includes external_delegation & autorun_suspended
+    let encoded_since = baseline.replace('+', "%2B").replace(':', "%3A");
+    let (st_since_all, raw_since_all) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/overview/since?workspace_id=all&since={encoded_since}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_since_all, 200, "{raw_since_all}");
+    let since_all: Value = serde_json::from_str(&raw_since_all).unwrap();
+    let events_all = since_all["notable_events"].as_array().unwrap();
+
+    let find_ev = |kind: &str, tid: &str| {
+        events_all
+            .iter()
+            .find(|e| e["kind"] == kind && e["trace_id"] == tid)
+            .unwrap_or_else(|| panic!("missing {kind}/{tid}: {raw_since_all}"))
+    };
+
+    let mcp_ev = find_ev("external_delegation", "trc_ext_mcp_ok");
+    assert_eq!(mcp_ev["workspace_name"], "Workspace Alpha");
+    assert_eq!(mcp_ev["workflow_title"], "Alpha Intake");
+    assert_eq!(mcp_ev["origin_kind"], "mcp");
+    assert_eq!(mcp_ev["actor"]["id"], "claude_mcp");
+    assert_eq!(mcp_ev["run_status"], "completed");
+
+    let a2a_fail_ev = find_ev("external_delegation", "trc_ext_a2a_fail");
+    assert_eq!(a2a_fail_ev["workspace_name"], "Workspace Beta");
+    assert_eq!(a2a_fail_ev["workflow_title"], "Beta Escalation");
+    assert_eq!(a2a_fail_ev["origin_kind"], "a2a");
+    assert_eq!(a2a_fail_ev["actor"]["id"], "partner_agent");
+    assert_eq!(a2a_fail_ev["run_status"], "failed");
+
+    let a2a_wait_ev = find_ev("external_delegation", "trc_ext_a2a_wait");
+    assert_eq!(a2a_wait_ev["run_status"], "waiting_approval");
+    assert_eq!(a2a_wait_ev["workspace_name"], "Workspace Beta");
+
+    let susp_ev = events_all
+        .iter()
+        .find(|e| e["kind"] == "autorun_suspended" && e["workflow_name"] == "wf_alpha_sched")
+        .unwrap_or_else(|| panic!("missing autorun_suspended: {raw_since_all}"));
+    assert_eq!(susp_ev["workspace_name"], "Workspace Alpha");
+    assert_eq!(susp_ev["workflow_title"], "Alpha Scheduled");
+    assert_eq!(susp_ev["trace_id"], "trc_alpha_sched_3");
+
+    assert!(
+        !events_all
+            .iter()
+            .any(|e| e["trace_id"] == "trc_local_ok" || e["trace_id"] == "trc_sched_ok"),
+        "local studio and default system:schedule runs must not emit external_delegation: {raw_since_all}"
+    );
+
+    // 6. Workspace-scoped /overview/since?workspace_id=<ws_a> isolates ws_a from ws_b
+    let (st_since_a, raw_since_a) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/overview/since?workspace_id={ws_a}&since={encoded_since}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_since_a, 200, "{raw_since_a}");
+    let since_a: Value = serde_json::from_str(&raw_since_a).unwrap();
+    let events_a = since_a["notable_events"].as_array().unwrap();
+    assert!(events_a.iter().any(|e| e["trace_id"] == "trc_ext_mcp_ok"));
+    assert!(events_a
+        .iter()
+        .any(|e| e["kind"] == "autorun_suspended" && e["workflow_name"] == "wf_alpha_sched"));
+    assert!(
+        !events_a.iter().any(|e| e["workspace_id"] == ws_b),
+        "workspace_id={ws_a} must exclude ws_b events: {raw_since_a}"
+    );
+
+    state.shutdown().await;
+}
+
 
 

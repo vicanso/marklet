@@ -7,10 +7,11 @@ import type {
   RunRecord,
   SessionSummary,
   WorkflowSummary,
+  WorkspaceRecord,
 } from "../store/types";
 import { L } from "./i18n";
 import type { NotificationModePref, QuickRunPreset } from "./preferences";
-import { runStatusLabel } from "./statusFormat";
+import { resolveWorkspaceName, runStatusLabel } from "./statusFormat";
 import { formatDuration } from "./time";
 
 export interface TrayMenuDetachedPanel {
@@ -21,7 +22,9 @@ export interface TrayMenuDetachedPanel {
 }
 
 export interface TrayMenuState {
+  activeWorkspaceId?: string | null;
   workspaceName?: string | null;
+  workspaces?: readonly Pick<WorkspaceRecord, "id" | "name">[];
   daemonHealth?: DaemonHealth | null;
   bootError?: string | null;
   runningCount: number;
@@ -357,27 +360,88 @@ function buildMenuDescriptor(
       disabled: true,
     });
 
+    const knownWorkspaces: Array<Pick<WorkspaceRecord, "id" | "name">> = [
+      ...(state.workspaces ?? []),
+    ];
+    const seenKnownWs = new Set(knownWorkspaces.map((w) => w.id));
+    const registerKnownWs = (id?: string | null, name?: string | null) => {
+      const cleanId = id?.trim();
+      const cleanName = name?.trim();
+      if (cleanId && cleanName && !seenKnownWs.has(cleanId)) {
+        seenKnownWs.add(cleanId);
+        knownWorkspaces.push({ id: cleanId, name: cleanName });
+      }
+    };
+    registerKnownWs(state.activeWorkspaceId, state.workspaceName);
+    for (const s of state.sessions) registerKnownWs(s.workspace_id, s.workspace_name);
+    for (const svc of state.serviceStatuses) registerKnownWs(svc.workspace_id, svc.workspace_name);
+    for (const apr of activePendingApprovals) registerKnownWs(apr.workspace_id, apr.workspace_name);
+    for (const req of activePendingHumanInputs) registerKnownWs(req.workspace_id, req.workspace_name);
+
+    const distinctWsIds = new Set<string>();
+    if (state.activeWorkspaceId?.trim()) distinctWsIds.add(state.activeWorkspaceId.trim());
+    for (const apr of activePendingApprovals) {
+      if (apr.workspace_id?.trim()) distinctWsIds.add(apr.workspace_id.trim());
+    }
+    for (const req of activePendingHumanInputs) {
+      if (req.workspace_id?.trim()) distinctWsIds.add(req.workspace_id.trim());
+    }
+    const hasMultipleWorkspaces =
+      (state.workspaces?.length ?? 0) > 1 ||
+      (state.daemonHealth?.workspaces_count ?? 0) > 1 ||
+      distinctWsIds.size > 1;
+
+    const needsWsAttribution = (workspaceId: string) =>
+      hasMultipleWorkspaces ||
+      Boolean(
+        state.activeWorkspaceId &&
+          workspaceId &&
+          workspaceId !== state.activeWorkspaceId,
+      );
+
     const combinedPending: Array<{ createdAt: string; item: MenuItem }> = [
-      ...activePendingApprovals.map((apr) => ({
-        createdAt: apr.created_at,
-        item: {
-          label: L(
-            `Approve: ${apr.tool_name} (${resolveWfTitle(apr.workflow_name)})`,
-            `待审批：${apr.tool_name}（${resolveWfTitle(apr.workflow_name)}）`,
-          ),
-          onSelect: () => actions.onOpenRunDetail(apr.trace_id),
-        } satisfies MenuItem,
-      })),
-      ...activePendingHumanInputs.map((req) => ({
-        createdAt: req.created_at,
-        item: {
-          label: L(
-            `Input needed: ${resolveWfTitle(req.workflow_name)} · ${req.step_id}`,
-            `待填写：${resolveWfTitle(req.workflow_name)} · ${req.step_id}`,
-          ),
-          onSelect: () => actions.onOpenRunDetail(req.trace_id),
-        } satisfies MenuItem,
-      })),
+      ...activePendingApprovals.map((apr) => {
+        const wfTitle = apr.workflow_title?.trim() || resolveWfTitle(apr.workflow_name);
+        const wsLabel = needsWsAttribution(apr.workspace_id)
+          ? resolveWorkspaceName(apr.workspace_id, apr.workspace_name, knownWorkspaces)
+          : "";
+        return {
+          createdAt: apr.created_at,
+          item: {
+            label: wsLabel
+              ? L(
+                  `Approve: ${apr.tool_name} (${wfTitle} · ${wsLabel})`,
+                  `待审批：${apr.tool_name}（${wfTitle} · ${wsLabel}）`,
+                )
+              : L(
+                  `Approve: ${apr.tool_name} (${wfTitle})`,
+                  `待审批：${apr.tool_name}（${wfTitle}）`,
+                ),
+            onSelect: () => actions.onOpenRunDetail(apr.trace_id),
+          } satisfies MenuItem,
+        };
+      }),
+      ...activePendingHumanInputs.map((req) => {
+        const wfTitle = req.workflow_title?.trim() || resolveWfTitle(req.workflow_name);
+        const wsLabel = needsWsAttribution(req.workspace_id)
+          ? resolveWorkspaceName(req.workspace_id, req.workspace_name, knownWorkspaces)
+          : "";
+        return {
+          createdAt: req.created_at,
+          item: {
+            label: wsLabel
+              ? L(
+                  `Input needed: ${wfTitle} · ${req.step_id} (${wsLabel})`,
+                  `待填写：${wfTitle} · ${req.step_id}（${wsLabel}）`,
+                )
+              : L(
+                  `Input needed: ${wfTitle} · ${req.step_id}`,
+                  `待填写：${wfTitle} · ${req.step_id}`,
+                ),
+            onSelect: () => actions.onOpenRunDetail(req.trace_id),
+          } satisfies MenuItem,
+        };
+      }),
     ].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
     for (const entry of combinedPending.slice(0, MAX_TRAY_PENDING_ITEMS)) {

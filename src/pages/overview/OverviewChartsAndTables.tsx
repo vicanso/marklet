@@ -1,11 +1,18 @@
 import { signal, Text, View } from "nsh";
 import { Bar, Grid, Plot, PlotAxis } from "nsh/base/plot";
 import { TokenBudgetBadge } from "../../components/TokenBudgetView";
+import { WorkspaceBadge } from "../../components/SqlExecutionCard";
 import { L } from "../../lib/i18n";
 import { formatProviderLabel } from "../../lib/modelI18n";
-import { formatCompactTokens, formatMoney } from "../../lib/statusFormat";
+import { formatCompactTokens, formatMoney, resolveWorkspaceName } from "../../lib/statusFormat";
 import { formatDuration } from "../../lib/time";
-import { openWorkflowEditor, selectSection, setSettingsTab } from "../../store/appStore";
+import {
+  getStatsScope,
+  getWorkspaces,
+  openWorkflowEditor,
+  selectSection,
+  setSettingsTab,
+} from "../../store/appStore";
 import type {
   DailyStatsPoint,
   ModelUsageStats,
@@ -215,6 +222,15 @@ export function OverviewTopWorkflowsSection(props: {
           <Each of={props.workflowRows} key={(w) => `${w.workspace_id}:${w.workflow_name}`}>
             {(wf, idx) => {
               const wfBudget = () => props.budgetByWorkflowName[wf().workflow_name] ?? null;
+              const wsName = () =>
+                resolveWorkspaceName(
+                  wf().workspace_id,
+                  wf().workspace_name,
+                  getWorkspaces(),
+                );
+              const showWsBadge = () =>
+                (getStatsScope() === "all" || getWorkspaces().length > 1) &&
+                Boolean(wsName());
               return (
                 <SettingsItem
                   compact
@@ -223,7 +239,7 @@ export function OverviewTopWorkflowsSection(props: {
                     if (wf().workflow_name.startsWith("job:")) {
                       selectSection("workflows");
                     } else {
-                      void openWorkflowEditor(wf().workflow_name);
+                      void openWorkflowEditor(wf().workflow_name, wf().workspace_id);
                     }
                   }}
                   style={{ flexDirection: "row", alignItems: "center" }}
@@ -234,6 +250,9 @@ export function OverviewTopWorkflowsSection(props: {
                         <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
                           {wf().workflow_name}
                         </Text>
+                        <If when={showWsBadge()}>
+                          <WorkspaceBadge name={wsName()} />
+                        </If>
                         <TokenBudgetBadge status={wfBudget()} size="sm" />
                       </View>
                       <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>

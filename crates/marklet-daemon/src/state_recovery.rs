@@ -756,14 +756,74 @@ impl DaemonState {
         }
     }
 
-    /// Hydrates `definition_changed` on a list of pending approvals.
+    async fn collect_workspace_titles_and_names(
+        &self,
+        ws_ids: &std::collections::HashSet<String>,
+    ) -> (HashMap<String, String>, HashMap<(String, String), String>) {
+        let mut ws_names: HashMap<String, String> = HashMap::new();
+        let mut wf_titles: HashMap<(String, String), String> = HashMap::new();
+        let mut ws_paths: HashMap<String, std::path::PathBuf> = HashMap::new();
+
+        if let Ok(workspaces) = self.store.list_workspaces().await {
+            for ws in workspaces {
+                if ws_ids.contains(&ws.id) {
+                    ws_names.insert(ws.id.clone(), ws.name.clone());
+                    ws_paths.insert(ws.id, Path::new(&ws.path).join("workflows"));
+                }
+            }
+        }
+        {
+            let runtimes = self.runtimes.read().await;
+            for (id, rt) in runtimes.iter() {
+                if ws_ids.contains(id) {
+                    ws_names
+                        .entry(id.clone())
+                        .or_insert_with(|| rt.workspace.name.clone());
+                    ws_paths
+                        .entry(id.clone())
+                        .or_insert_with(|| Path::new(&rt.workspace.path).join("workflows"));
+                }
+            }
+        }
+
+        for (ws_id, wf_dir) in ws_paths {
+            let cached = self.get_cached_workspace_workflows(&wf_dir).await;
+            for parsed in &cached.workflows {
+                if let Some(title) = parsed
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    wf_titles.insert((ws_id.clone(), parsed.name.clone()), title.to_string());
+                }
+            }
+        }
+        (ws_names, wf_titles)
+    }
+
+    /// Hydrates `definition_changed`, `workspace_name`, and `workflow_title` on pending approvals.
     pub async fn hydrate_approvals_definition_changed(
         &self,
         approvals: &mut [ApprovalRequestRecord],
     ) {
+        if approvals.is_empty() {
+            return;
+        }
+        let ws_ids: std::collections::HashSet<String> =
+            approvals.iter().map(|a| a.workspace_id.clone()).collect();
+        let (ws_names, wf_titles) = self.collect_workspace_titles_and_names(&ws_ids).await;
         let mut current_hashes = HashMap::new();
         let mut stored_hashes = HashMap::new();
         for apr in approvals {
+            if apr.workspace_name.is_none() {
+                apr.workspace_name = ws_names.get(&apr.workspace_id).cloned();
+            }
+            if apr.workflow_title.is_none() {
+                apr.workflow_title = wf_titles
+                    .get(&(apr.workspace_id.clone(), apr.workflow_name.clone()))
+                    .cloned();
+            }
             if apr.status == ApprovalStatus::Pending {
                 apr.definition_changed = self
                     .definition_changed_with_cache(
@@ -778,14 +838,28 @@ impl DaemonState {
         }
     }
 
-    /// Hydrates `definition_changed` on a list of pending human inputs.
+    /// Hydrates `definition_changed`, `workspace_name`, and `workflow_title` on pending human inputs.
     pub async fn hydrate_human_inputs_definition_changed(
         &self,
         inputs: &mut [HumanInputRequestRecord],
     ) {
+        if inputs.is_empty() {
+            return;
+        }
+        let ws_ids: std::collections::HashSet<String> =
+            inputs.iter().map(|i| i.workspace_id.clone()).collect();
+        let (ws_names, wf_titles) = self.collect_workspace_titles_and_names(&ws_ids).await;
         let mut current_hashes = HashMap::new();
         let mut stored_hashes = HashMap::new();
         for inp in inputs {
+            if inp.workspace_name.is_none() {
+                inp.workspace_name = ws_names.get(&inp.workspace_id).cloned();
+            }
+            if inp.workflow_title.is_none() {
+                inp.workflow_title = wf_titles
+                    .get(&(inp.workspace_id.clone(), inp.workflow_name.clone()))
+                    .cloned();
+            }
             inp.definition_changed = self
                 .definition_changed_with_cache(
                     &inp.trace_id,

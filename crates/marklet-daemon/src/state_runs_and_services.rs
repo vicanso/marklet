@@ -983,6 +983,15 @@ impl DaemonState {
                     } else {
                         None
                     };
+                    let (latest_origin_kind, latest_actor) = if let Some(ref tid) = latest_trace_id
+                    {
+                        match self.store.get_run_origin_and_actor(tid).await.ok().flatten() {
+                            Some((origin, actor)) => (Some(origin.kind), Some(actor)),
+                            None => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    };
                     problems.push(ProblemWorkflowItem {
                         workspace_id: ws.id.clone(),
                         workspace_name: ws.name.clone(),
@@ -999,6 +1008,8 @@ impl DaemonState {
                         latest_trace_id,
                         latest_run_at,
                         latest_run_input,
+                        latest_actor,
+                        latest_origin_kind,
                         token_budget_status,
                         unconfigured_networks,
                         has_schedule,
@@ -1128,20 +1139,25 @@ impl DaemonState {
                 .iter()
                 .map(|e| e.workspace_id.clone())
                 .collect();
-            let ws_paths: Vec<(String, std::path::PathBuf)> = {
+            let mut ws_paths_map: HashMap<String, std::path::PathBuf> = HashMap::new();
+            if let Ok(workspaces) = self.store.list_workspaces().await {
+                for ws in workspaces {
+                    if ws_ids.contains(&ws.id) {
+                        ws_paths_map.insert(ws.id, Path::new(&ws.path).join("workflows"));
+                    }
+                }
+            }
+            {
                 let runtimes = self.runtimes.read().await;
-                runtimes
-                    .iter()
-                    .filter(|(id, _)| ws_ids.contains(*id))
-                    .map(|(id, rt)| {
-                        (
-                            id.clone(),
-                            Path::new(&rt.workspace.path).join("workflows"),
-                        )
-                    })
-                    .collect()
-            };
-            for (ws_id, wf_dir) in ws_paths {
+                for (id, rt) in runtimes.iter() {
+                    if ws_ids.contains(id) {
+                        ws_paths_map
+                            .entry(id.clone())
+                            .or_insert_with(|| Path::new(&rt.workspace.path).join("workflows"));
+                    }
+                }
+            }
+            for (ws_id, wf_dir) in ws_paths_map {
                 let cached = self.get_cached_workspace_workflows(&wf_dir).await;
                 for parsed in &cached.workflows {
                     if let Some(title) = parsed

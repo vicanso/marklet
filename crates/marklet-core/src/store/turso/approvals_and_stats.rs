@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
+use crate::config::actors::{Actor, ActorKind};
 use crate::engine::events::{
     ApprovalRequestRecord, ApprovalStatus, RunOrigin, RunRecord, RunRecoveryEvent, RunStatus,
     SessionSummary,
@@ -11,8 +12,9 @@ use crate::engine::events::{
 use crate::llm::TokenUsage;
 
 use super::rows::{
-    collect_descendant_trace_ids_with, parse_run_origin, preview_input, query_all, query_optional,
-    row_i64, row_opt_str, row_str, row_to_approval, APPROVAL_SELECT_COLS,
+    collect_descendant_trace_ids_with, parse_run_actor, parse_run_origin, preview_input, query_all,
+    query_optional, row_i64, row_opt_str, row_str, row_to_approval, row_to_approval_with_context,
+    APPROVAL_SELECT_COLS,
 };
 use super::runs_and_steps::RunListFilter;
 use crate::store::db::{params, Connection, Value};
@@ -192,10 +194,38 @@ impl TursoStore {
 
     pub async fn list_pending_approvals(&self) -> Result<Vec<ApprovalRequestRecord>, String> {
         let conn = self.read_conn().await;
-        let sql = format!(
-            "SELECT {APPROVAL_SELECT_COLS} FROM approvals WHERE status = 'pending' ORDER BY created_at DESC"
-        );
-        query_all(&conn, &sql, (), row_to_approval).await
+        let sql = "SELECT a.approval_id, a.trace_id, a.session_id, a.workspace_id, a.workflow_name,
+                          a.step_id, a.tool_name, a.arguments_json, a.status, a.reason,
+                          a.decided_by, a.created_at, a.decided_at, a.expires_at, a.edited_args_json,
+                          COALESCE(NULLIF(TRIM(r.workspace_name), ''), w.name),
+                          r.source, r.origin_json, r.actor_json
+                   FROM approvals a
+                   LEFT JOIN runs r ON r.trace_id = a.trace_id
+                   LEFT JOIN workspaces w ON w.id = a.workspace_id
+                   WHERE a.status = 'pending'
+                   ORDER BY a.created_at DESC";
+        query_all(&conn, sql, (), row_to_approval_with_context).await
+    }
+
+    pub async fn get_run_origin_and_actor(
+        &self,
+        trace_id: &str,
+    ) -> Result<Option<(RunOrigin, Actor)>, String> {
+        let conn = self.read_conn().await;
+        query_optional(
+            &conn,
+            "SELECT source, origin_json, actor_json FROM runs WHERE trace_id = ?1",
+            params![trace_id],
+            |row| {
+                let source = row_str(row, 0)?;
+                let origin_json = row_opt_str(row, 1)?;
+                let actor_json = row_opt_str(row, 2)?;
+                let origin = parse_run_origin(origin_json.as_deref(), &source);
+                let actor = parse_run_actor(actor_json.as_deref(), &origin, &source);
+                Ok((origin, actor))
+            },
+        )
+        .await
     }
 
     pub async fn count_pending_approvals(&self) -> Result<usize, String> {
@@ -861,28 +891,34 @@ impl TursoStore {
         since_iso: &str,
         workspace_id: Option<&str>,
     ) -> Result<OverviewSinceResponse, String> {
-        let normalized_since = DateTime::parse_from_rfc3339(since_iso.trim())
-            .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
-            .unwrap_or_else(|_| since_iso.trim().to_string());
+        let since_dt = DateTime::parse_from_rfc3339(since_iso.trim())
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc));
+        let normalized_since = since_dt
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_else(|| since_iso.trim().to_string());
+        let sql_date_floor = since_dt
+            .map(|dt| (dt - chrono::Duration::hours(30)).format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| normalized_since.clone());
         let ws_filter = workspace_id
             .map(str::trim)
             .filter(|w| !w.is_empty() && *w != "all");
         let conn = self.read_conn().await;
 
-        let mut runs_sql = "SELECT status, is_catch_up
+        let mut runs_sql = "SELECT status, is_catch_up, started_at
              FROM runs
              WHERE parent_trace_id IS NULL
                AND origin_kind NOT IN ('debug', 'eval')
                AND started_at >= ?1"
             .to_string();
-        let mut runs_bind = vec![Value::from(normalized_since.as_str())];
+        let mut runs_bind = vec![Value::from(sql_date_floor.as_str())];
         if let Some(ws) = ws_filter {
             runs_bind.push(Value::from(ws));
             runs_sql.push_str(&format!(" AND workspace_id = ?{}", runs_bind.len()));
         }
 
         let run_rows = query_all(&conn, &runs_sql, runs_bind, |row| {
-            Ok((row_str(row, 0)?, row_i64(row, 1)? != 0))
+            Ok((row_str(row, 0)?, row_i64(row, 1)? != 0, row_str(row, 2)?))
         })
         .await?;
 
@@ -890,7 +926,10 @@ impl TursoStore {
         let mut completed_runs = 0usize;
         let mut failed_runs = 0usize;
         let mut catch_up_runs = 0usize;
-        for (status_str, is_catch_up) in run_rows {
+        for (status_str, is_catch_up, started_at) in run_rows {
+            if !is_at_or_after_since(&started_at, since_dt, &normalized_since) {
+                continue;
+            }
             total_runs += 1;
             match RunStatus::from_str(&status_str) {
                 RunStatus::Completed => completed_runs += 1,
@@ -903,10 +942,12 @@ impl TursoStore {
         }
 
         let mut notable_events: Vec<NotableRunEvent> = Vec::new();
+        let mut specific_failure_traces: HashSet<String> = HashSet::new();
 
         // 1. Approval expired (timeout) events since baseline.
         let mut apr_sql = "SELECT a.trace_id, r.workspace_id, r.workspace_name, r.workflow_name,
-                    COALESCE(a.decided_at, a.expires_at), a.tool_name, a.step_id, a.reason
+                    COALESCE(a.decided_at, a.expires_at), a.tool_name, a.step_id, a.reason,
+                    r.source, r.origin_json, r.actor_json, r.status
              FROM approvals a
              INNER JOIN runs r ON r.trace_id = a.trace_id
              WHERE a.status = 'expired'
@@ -915,13 +956,19 @@ impl TursoStore {
                AND r.origin_kind NOT IN ('debug', 'eval')
                AND COALESCE(a.decided_at, a.expires_at) >= ?1"
             .to_string();
-        let mut apr_bind = vec![Value::from(normalized_since.as_str())];
+        let mut apr_bind = vec![Value::from(sql_date_floor.as_str())];
         if let Some(ws) = ws_filter {
             apr_bind.push(Value::from(ws));
             apr_sql.push_str(&format!(" AND r.workspace_id = ?{}", apr_bind.len()));
         }
-        apr_sql.push_str(" ORDER BY COALESCE(a.decided_at, a.expires_at) DESC LIMIT 50");
+        apr_sql.push_str(" ORDER BY COALESCE(a.decided_at, a.expires_at) DESC LIMIT 100");
         let expired_aprs = query_all(&conn, &apr_sql, apr_bind, |row| {
+            let source = row_str(row, 8)?;
+            let origin_json = row_opt_str(row, 9)?;
+            let actor_json = row_opt_str(row, 10)?;
+            let status_str = row_str(row, 11)?;
+            let origin = parse_run_origin(origin_json.as_deref(), &source);
+            let actor = parse_run_actor(actor_json.as_deref(), &origin, &source);
             Ok(NotableRunEvent {
                 kind: NotableRunEventKind::ApprovalExpired,
                 trace_id: row_str(row, 0)?,
@@ -933,13 +980,25 @@ impl TursoStore {
                 tool_name: row_opt_str(row, 5)?,
                 step_id: row_opt_str(row, 6)?,
                 detail: row_opt_str(row, 7)?,
+                actor: Some(actor),
+                origin_kind: Some(origin.kind),
+                run_status: Some(RunStatus::from_str(&status_str)),
             })
         })
         .await?;
-        notable_events.extend(expired_aprs);
+        for ev in expired_aprs {
+            if is_at_or_after_since(&ev.occurred_at, since_dt, &normalized_since) {
+                specific_failure_traces.insert(ev.trace_id.clone());
+                notable_events.push(ev);
+                if notable_events.len() >= 50 {
+                    break;
+                }
+            }
+        }
 
         // 2. Runs recovered after restart since baseline.
-        let mut rec_sql = "SELECT trace_id, workspace_id, workspace_name, workflow_name, recovery_events_json
+        let mut rec_sql = "SELECT trace_id, workspace_id, workspace_name, workflow_name,
+                    recovery_events_json, source, origin_json, actor_json, status
              FROM runs
              WHERE parent_trace_id IS NULL
                AND origin_kind NOT IN ('debug', 'eval')
@@ -960,23 +1019,26 @@ impl TursoStore {
                 row_str(row, 2)?,
                 row_str(row, 3)?,
                 row_str(row, 4)?,
+                row_str(row, 5)?,
+                row_opt_str(row, 6)?,
+                row_opt_str(row, 7)?,
+                row_str(row, 8)?,
             ))
         })
         .await?;
-        for (trace_id, ws_id, ws_name, wf_name, json_str) in recovered_runs {
+        for (trace_id, ws_id, ws_name, wf_name, json_str, source, origin_json, actor_json, status_str) in
+            recovered_runs
+        {
             let Ok(events) = serde_json::from_str::<Vec<RunRecoveryEvent>>(&json_str) else {
                 continue;
             };
             let latest_matching = events
                 .into_iter()
-                .filter(|ev| {
-                    let norm = DateTime::parse_from_rfc3339(&ev.recovered_at)
-                        .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
-                        .unwrap_or_else(|_| ev.recovered_at.clone());
-                    norm >= normalized_since
-                })
-                .max_by(|a, b| a.recovered_at.cmp(&b.recovered_at));
+                .filter(|ev| is_at_or_after_since(&ev.recovered_at, since_dt, &normalized_since))
+                .max_by(|a, b| compare_timestamps_asc(&a.recovered_at, &b.recovered_at));
             if let Some(ev) = latest_matching {
+                let origin = parse_run_origin(origin_json.as_deref(), &source);
+                let actor = parse_run_actor(actor_json.as_deref(), &origin, &source);
                 notable_events.push(NotableRunEvent {
                     kind: NotableRunEventKind::Recovered,
                     trace_id,
@@ -996,13 +1058,16 @@ impl TursoStore {
                     } else {
                         Some(ev.reason)
                     },
+                    actor: Some(actor),
+                    origin_kind: Some(origin.kind),
+                    run_status: Some(RunStatus::from_str(&status_str)),
                 });
             }
         }
 
         // 3. Replay diverged & interrupted side-effect unknown failures since baseline.
         let mut fail_sql = "SELECT trace_id, workspace_id, workspace_name, workflow_name,
-                    COALESCE(finished_at, started_at), error
+                    COALESCE(finished_at, started_at), error, source, origin_json, actor_json
              FROM runs
              WHERE parent_trace_id IS NULL
                AND origin_kind NOT IN ('debug', 'eval')
@@ -1010,12 +1075,12 @@ impl TursoStore {
                AND (error LIKE 'replay_diverged:%' OR error LIKE 'interrupted_side_effect_unknown:%')
                AND COALESCE(finished_at, started_at) >= ?1"
             .to_string();
-        let mut fail_bind = vec![Value::from(normalized_since.as_str())];
+        let mut fail_bind = vec![Value::from(sql_date_floor.as_str())];
         if let Some(ws) = ws_filter {
             fail_bind.push(Value::from(ws));
             fail_sql.push_str(&format!(" AND workspace_id = ?{}", fail_bind.len()));
         }
-        fail_sql.push_str(" ORDER BY COALESCE(finished_at, started_at) DESC LIMIT 50");
+        fail_sql.push_str(" ORDER BY COALESCE(finished_at, started_at) DESC LIMIT 100");
         let recovery_failures = query_all(&conn, &fail_sql, fail_bind, |row| {
             Ok((
                 row_str(row, 0)?,
@@ -1024,12 +1089,23 @@ impl TursoStore {
                 row_str(row, 3)?,
                 row_str(row, 4)?,
                 row_opt_str(row, 5)?.unwrap_or_default(),
+                row_str(row, 6)?,
+                row_opt_str(row, 7)?,
+                row_opt_str(row, 8)?,
             ))
         })
         .await?;
-        for (trace_id, ws_id, ws_name, wf_name, occurred_at, error) in recovery_failures {
+        for (trace_id, ws_id, ws_name, wf_name, occurred_at, error, source, origin_json, actor_json) in
+            recovery_failures
+        {
+            if !is_at_or_after_since(&occurred_at, since_dt, &normalized_since) {
+                continue;
+            }
+            let origin = parse_run_origin(origin_json.as_deref(), &source);
+            let actor = parse_run_actor(actor_json.as_deref(), &origin, &source);
             if let Some(rest) = error.strip_prefix("replay_diverged:") {
                 let step_id = extract_diverged_step_id(rest);
+                specific_failure_traces.insert(trace_id.clone());
                 notable_events.push(NotableRunEvent {
                     kind: NotableRunEventKind::ReplayDiverged,
                     trace_id,
@@ -1041,9 +1117,13 @@ impl TursoStore {
                     tool_name: None,
                     step_id,
                     detail: Some(error),
+                    actor: Some(actor),
+                    origin_kind: Some(origin.kind),
+                    run_status: Some(RunStatus::Failed),
                 });
             } else if let Some(rest) = error.strip_prefix("interrupted_side_effect_unknown:") {
                 let tool_name = extract_side_effect_tool_name(rest);
+                specific_failure_traces.insert(trace_id.clone());
                 notable_events.push(NotableRunEvent {
                     kind: NotableRunEventKind::InterruptedSideEffectUnknown,
                     trace_id,
@@ -1055,11 +1135,183 @@ impl TursoStore {
                     tool_name,
                     step_id: None,
                     detail: Some(error),
+                    actor: Some(actor),
+                    origin_kind: Some(origin.kind),
+                    run_status: Some(RunStatus::Failed),
                 });
             }
         }
 
-        notable_events.sort_by(|a, b| b.occurred_at.cmp(&a.occurred_at));
+        // 4. Notable external Actor delegations (`mcp` / `a2a` or external non-local Actor) since baseline.
+        let mut ext_sql = "SELECT trace_id, workspace_id, workspace_name, workflow_name,
+                    COALESCE(finished_at, started_at), status, final_output, error,
+                    source, origin_json, actor_json
+             FROM runs
+             WHERE parent_trace_id IS NULL
+               AND origin_kind NOT IN ('debug', 'eval')
+               AND COALESCE(finished_at, started_at) >= ?1"
+            .to_string();
+        let mut ext_bind = vec![Value::from(sql_date_floor.as_str())];
+        if let Some(ws) = ws_filter {
+            ext_bind.push(Value::from(ws));
+            ext_sql.push_str(&format!(" AND workspace_id = ?{}", ext_bind.len()));
+        }
+        ext_sql.push_str(" ORDER BY COALESCE(finished_at, started_at) DESC LIMIT 200");
+        let ext_candidates = query_all(&conn, &ext_sql, ext_bind, |row| {
+            Ok((
+                row_str(row, 0)?,
+                row_str(row, 1)?,
+                row_str(row, 2)?,
+                row_str(row, 3)?,
+                row_str(row, 4)?,
+                row_str(row, 5)?,
+                row_opt_str(row, 6)?,
+                row_opt_str(row, 7)?,
+                row_str(row, 8)?,
+                row_opt_str(row, 9)?,
+                row_opt_str(row, 10)?,
+            ))
+        })
+        .await?;
+        let mut ext_added = 0usize;
+        for (
+            trace_id,
+            ws_id,
+            ws_name,
+            wf_name,
+            occurred_at,
+            status_str,
+            final_output,
+            error,
+            source,
+            origin_json,
+            actor_json,
+        ) in ext_candidates
+        {
+            if specific_failure_traces.contains(&trace_id) {
+                continue;
+            }
+            if !is_at_or_after_since(&occurred_at, since_dt, &normalized_since) {
+                continue;
+            }
+            let origin = parse_run_origin(origin_json.as_deref(), &source);
+            let actor = parse_run_actor(actor_json.as_deref(), &origin, &source);
+            if !is_external_delegation(&origin.kind, &actor) {
+                continue;
+            }
+            let status = RunStatus::from_str(&status_str);
+            let detail = match status {
+                RunStatus::Failed | RunStatus::Rejected | RunStatus::Cancelled => error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(160).collect()),
+                RunStatus::Completed => final_output
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(160).collect()),
+                _ => None,
+            };
+            notable_events.push(NotableRunEvent {
+                kind: NotableRunEventKind::ExternalDelegation,
+                trace_id,
+                workspace_id: ws_id,
+                workspace_name: ws_name,
+                workflow_name: wf_name,
+                workflow_title: None,
+                occurred_at,
+                tool_name: None,
+                step_id: None,
+                detail,
+                actor: Some(actor),
+                origin_kind: Some(origin.kind),
+                run_status: Some(status),
+            });
+            ext_added += 1;
+            if ext_added >= 50 {
+                break;
+            }
+        }
+
+        // 5. Auto-run Suspension events triggered since baseline.
+        let mut susp_sql = "SELECT a.workspace_id,
+                    COALESCE(NULLIF(TRIM(r.workspace_name), ''), w.name, a.workspace_id),
+                    a.workflow_name,
+                    a.suspended_at,
+                    a.last_failure_trace_id,
+                    a.last_failure_error,
+                    r.source,
+                    r.origin_json,
+                    r.actor_json
+             FROM workflow_autorun_state a
+             LEFT JOIN runs r ON r.trace_id = a.last_failure_trace_id
+             LEFT JOIN workspaces w ON w.id = a.workspace_id
+             WHERE a.suspended = 1
+               AND a.suspended_at IS NOT NULL
+               AND a.suspended_at >= ?1"
+            .to_string();
+        let mut susp_bind = vec![Value::from(sql_date_floor.as_str())];
+        if let Some(ws) = ws_filter {
+            susp_bind.push(Value::from(ws));
+            susp_sql.push_str(&format!(" AND a.workspace_id = ?{}", susp_bind.len()));
+        }
+        susp_sql.push_str(" ORDER BY a.suspended_at DESC LIMIT 50");
+        let suspended_rows = query_all(&conn, &susp_sql, susp_bind, |row| {
+            Ok((
+                row_str(row, 0)?,
+                row_str(row, 1)?,
+                row_str(row, 2)?,
+                row_str(row, 3)?,
+                row_opt_str(row, 4)?,
+                row_opt_str(row, 5)?,
+                row_opt_str(row, 6)?,
+                row_opt_str(row, 7)?,
+                row_opt_str(row, 8)?,
+            ))
+        })
+        .await?;
+        for (
+            ws_id,
+            ws_name,
+            wf_name,
+            suspended_at,
+            trace_id_opt,
+            last_error,
+            source_opt,
+            origin_json,
+            actor_json,
+        ) in suspended_rows
+        {
+            if !is_at_or_after_since(&suspended_at, since_dt, &normalized_since) {
+                continue;
+            }
+            let (actor, origin_kind) = match source_opt {
+                Some(ref src) => {
+                    let origin = parse_run_origin(origin_json.as_deref(), src);
+                    let actor = parse_run_actor(actor_json.as_deref(), &origin, src);
+                    (Some(actor), Some(origin.kind))
+                }
+                None => (None, None),
+            };
+            notable_events.push(NotableRunEvent {
+                kind: NotableRunEventKind::AutorunSuspended,
+                trace_id: trace_id_opt.unwrap_or_default(),
+                workspace_id: ws_id,
+                workspace_name: ws_name,
+                workflow_name: wf_name,
+                workflow_title: None,
+                occurred_at: suspended_at,
+                tool_name: None,
+                step_id: None,
+                detail: last_error,
+                actor,
+                origin_kind,
+                run_status: Some(RunStatus::Failed),
+            });
+        }
+
+        notable_events.sort_by(|a, b| compare_timestamps_asc(&b.occurred_at, &a.occurred_at));
         notable_events.truncate(50);
 
         Ok(OverviewSinceResponse {
@@ -1396,6 +1648,8 @@ pub enum NotableRunEventKind {
     Recovered,
     ReplayDiverged,
     InterruptedSideEffectUnknown,
+    ExternalDelegation,
+    AutorunSuspended,
 }
 
 /// One notable run event shown beneath the Overview "Since last visit" summary line.
@@ -1415,6 +1669,50 @@ pub struct NotableRunEvent {
     pub step_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<Actor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_status: Option<RunStatus>,
+}
+
+fn is_at_or_after_since(ts: &str, since_dt: Option<DateTime<Utc>>, normalized_since: &str) -> bool {
+    match (since_dt, DateTime::parse_from_rfc3339(ts.trim())) {
+        (Some(min_dt), Ok(dt)) => dt.with_timezone(&Utc) >= min_dt,
+        _ => ts >= normalized_since,
+    }
+}
+
+fn compare_timestamps_asc(a: &str, b: &str) -> std::cmp::Ordering {
+    match (
+        DateTime::parse_from_rfc3339(a.trim()),
+        DateTime::parse_from_rfc3339(b.trim()),
+    ) {
+        (Ok(da), Ok(db)) => da.with_timezone(&Utc).cmp(&db.with_timezone(&Utc)),
+        _ => a.cmp(b),
+    }
+}
+
+fn is_external_delegation(origin_kind: &str, actor: &Actor) -> bool {
+    let kind = origin_kind.trim().to_ascii_lowercase();
+    if matches!(kind.as_str(), "debug" | "eval") {
+        return false;
+    }
+    if matches!(kind.as_str(), "mcp" | "a2a") {
+        return true;
+    }
+    if actor.is_local() {
+        return false;
+    }
+    if actor.kind == ActorKind::System
+        && (actor.id == "schedule"
+            || actor.id.starts_with("file_watch:")
+            || (kind == "webhook" && actor.id.starts_with("webhook:")))
+    {
+        return false;
+    }
+    true
 }
 
 /// Aggregated run counts and notable events since the operator's last Overview visit.

@@ -165,6 +165,10 @@ impl HumanInputBroker {
             expires_at: expires.to_rfc3339(),
             created_at: now.to_rfc3339(),
             definition_changed: false,
+            workspace_name: None,
+            workflow_title: None,
+            actor: None,
+            origin: None,
         };
         let _ = self.store.insert_human_input(&record, call_position).await;
         let (tx, rx) = oneshot::channel();
@@ -514,6 +518,10 @@ impl ApprovalBroker {
             decided_at: None,
             expires_at: expires.to_rfc3339(),
             definition_changed: false,
+            workspace_name: None,
+            workflow_title: None,
+            actor: None,
+            origin: None,
         };
 
         let _ = self

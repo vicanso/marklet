@@ -491,6 +491,10 @@ pub struct ProblemWorkflowItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_run_input: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_actor: Option<Actor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_origin_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget_status: Option<TokenBudgetStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconfigured_networks: Vec<String>,

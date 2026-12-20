@@ -1,4 +1,12 @@
-import type { PricingCurrency, RunOrigin, RunStatus, ServiceRunState, TokenUsage } from "../store/types";
+import type {
+  Actor,
+  PricingCurrency,
+  RunOrigin,
+  RunStatus,
+  ServiceRunState,
+  TokenUsage,
+  WorkspaceRecord,
+} from "../store/types";
 import type { BadgeVariant, IndicatorStatus } from "../ui";
 import { L } from "./i18n";
 
@@ -162,6 +170,10 @@ export function localizeOriginKind(source: string, origin?: RunOrigin | null): s
       return L("Schedule", "定时");
     case "webhook":
       return "Webhook";
+    case "mcp":
+      return "MCP";
+    case "a2a":
+      return "A2A";
     case "file_watch":
       return L("File watch", "文件监听");
     case "api":
@@ -253,4 +265,69 @@ export function hasEditedArgsDiff(
 ): boolean {
   if (edited == null) return false;
   return formatJsonPretty(original) !== formatJsonPretty(edited);
+}
+
+/** Resolve a workspace display name from an inline record name, workspace list, or fallback ID. */
+export function resolveWorkspaceName(
+  workspaceId: string | null | undefined,
+  inlineName: string | null | undefined,
+  workspaces: readonly Pick<WorkspaceRecord, "id" | "name">[] = [],
+): string {
+  const inline = inlineName?.trim();
+  if (inline) return inline;
+  const id = workspaceId?.trim() ?? "";
+  if (!id) return "";
+  const found = workspaces.find((w) => w.id === id);
+  return found?.name?.trim() || id;
+}
+
+/**
+ * Returns `true` when a run was triggered by an external or non-`local` Actor
+ * (`mcp`, `a2a`, `webhook`, or any non-`local` named Actor).
+ */
+export function isExternalActor(
+  actor?: Actor | null,
+  originKind?: string | null,
+  source?: string | null,
+): boolean {
+  const kind = (originKind || source || "").trim().toLowerCase();
+  if (kind === "debug" || kind === "eval") return false;
+  if (kind === "mcp" || kind === "a2a" || kind === "webhook") return true;
+  if (!actor) return false;
+  if (actor.kind === "user" && actor.id === "local") return false;
+  if (
+    actor.kind === "system" &&
+    (actor.id === "schedule" || actor.id.startsWith("file_watch:"))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Concise bilingual label for external Actor attribution badges. */
+export function formatExternalActorLabel(
+  actor?: Actor | null,
+  originKind?: string | null,
+  source?: string | null,
+): string {
+  const kind = (originKind || source || "").trim().toLowerCase();
+  const display = actor?.display_name?.trim() || actor?.id?.trim() || "";
+  if (kind === "mcp" || kind === "a2a") {
+    const tag = kind.toUpperCase();
+    return display && display !== "local" ? `${tag} · ${display}` : tag;
+  }
+  if (kind === "webhook") {
+    if (actor && actor.kind === "user" && actor.id !== "local") {
+      return `Webhook · ${display}`;
+    }
+    if (actor?.id?.startsWith("webhook:")) {
+      const suffix = actor.id.slice("webhook:".length).trim();
+      return suffix && suffix !== "default" ? `Webhook · ${suffix}` : "Webhook";
+    }
+    return display && display !== "local" ? `Webhook · ${display}` : "Webhook";
+  }
+  if (display) {
+    return L(`Actor: ${display}`, `主体: ${display}`);
+  }
+  return localizeOriginKind(source ?? "", originKind ? { kind: originKind } : null);
 }

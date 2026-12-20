@@ -95,10 +95,13 @@ import {
 import {
   cleanSingleLinePreview,
   formatCompactTokens,
+  formatExternalActorLabel,
   formatIntComma,
   formatTokenUsageParts,
+  isExternalActor,
   isTerminalRunStatus,
   localizeOriginKind,
+  resolveWorkspaceName,
   runStatusBadgeVariant,
   runStatusIndicator,
   runStatusLabel,
@@ -2436,6 +2439,13 @@ test(
 
     await app1.press("id:nav-overview");
     await app1.waitFor("id:overview-range-30d", { timeout: 10_000 });
+    await app1.waitFor("id:overview-scope-all", { timeout: 10_000 });
+    expect(app1.accessibility("id:overview-scope-all")?.selected).toBe(true);
+    await app1.press("id:overview-scope-workspace");
+    await app1.waitUntil(
+      () => app1.accessibility("id:overview-scope-workspace")?.selected === true,
+      { timeout: 5_000 },
+    );
     await app1.press("id:overview-range-30d");
 
     await app1.wait(250);
@@ -2477,6 +2487,15 @@ test(
       { timeout: 10_000 },
     );
 
+    await app2.press("id:nav-overview");
+    await app2.waitFor("id:overview-scope-workspace", { timeout: 10_000 });
+    await app2.waitUntil(
+      () =>
+        app2.accessibility("id:overview-scope-workspace")?.selected === true &&
+        app2.accessibility("id:overview-range-30d")?.selected === true,
+      { timeout: 10_000 },
+    );
+
     await app2.press("id:nav-settings");
     await app2.waitFor("id:settings-tab-customize", { timeout: 10_000 });
     await app2.press("id:settings-tab-customize");
@@ -2488,6 +2507,15 @@ test(
     await app2.waitFor("id:pref-reduce-transparency-switch", { timeout: 10_000 });
     expect(app2.accessibility("id:pref-reduce-transparency-switch")?.checked).toBe("false");
     expect(app2.accessibility("id:pref-high-contrast-switch")?.checked).toBe("false");
+
+    await app2.press("id:nav-overview");
+    await app2.waitFor("id:overview-scope-all", { timeout: 10_000 });
+    await app2.waitUntil(
+      () =>
+        app2.accessibility("id:overview-scope-all")?.selected === true &&
+        app2.accessibility("id:overview-range-7d")?.selected === true,
+      { timeout: 10_000 },
+    );
 
     await app2.press("id:nav-sessions");
     await app2.waitFor("id:sessions-new-run-btn", { timeout: 10_000 });
@@ -11929,6 +11957,614 @@ test("ADR-0018/0019 Published Workflow contract, serializer round-trip, UI toggl
     app.dispose();
   }
 }, 60_000);
+
+test("resolveWorkspaceName, isExternalActor, formatExternalActorLabel, and cross-workspace Tray Needs Attention formatting", () => {
+  const prevLang = getLangPref();
+  const nowMs = Date.parse("2026-12-20T10:00:00Z");
+  const futureExp = new Date(nowMs + 10 * 60_000).toISOString();
+  const noop = () => {};
+  const cb: TrayMenuCallbacks = {
+    onShowWindow: noop,
+    onOpenOverview: noop,
+    onOpenRunsList: noop,
+    onOpenRunDetail: noop,
+    onOpenEngineSettings: noop,
+    onOpenBackgroundServices: noop,
+    onNewRun: noop,
+    onLaunchPreset: noop,
+    onQuit: noop,
+  };
+  const mkHealth = (workspacesCount: number) => ({
+    status: "ok",
+    version: "0.1.0",
+    pid: 101,
+    uptime_secs: 600,
+    workspaces_count: workspacesCount,
+    active_runs: 0,
+    pending_approvals: 1,
+    mcp_connected: 0,
+    mcp_total: 0,
+  });
+
+  type ActionMenuItem = Extract<MenuItem, { label?: string }>;
+  const labelItems = (
+    items: readonly (false | MenuItem | null | undefined)[],
+  ): ActionMenuItem[] =>
+    items.filter(
+      (m): m is ActionMenuItem =>
+        m !== null &&
+        m !== undefined &&
+        typeof m === "object" &&
+        !("type" in m && m.type === "separator"),
+    );
+
+  try {
+    setLangPref("en");
+
+    expect(isExternalActor(null, "studio")).toBe(false);
+    expect(isExternalActor({ kind: "user", id: "local", groups: [] }, "studio")).toBe(false);
+    expect(
+      isExternalActor(
+        { kind: "system", id: "schedule", display_name: "Schedule", groups: [] },
+        "schedule",
+      ),
+    ).toBe(false);
+    expect(
+      isExternalActor(
+        { kind: "system", id: "file_watch:docs", display_name: "Watcher", groups: [] },
+        "file_watch",
+      ),
+    ).toBe(false);
+    expect(
+      isExternalActor(
+        { kind: "system", id: "webhook:pd", display_name: "Webhook", groups: [] },
+        "webhook",
+      ),
+    ).toBe(true);
+    expect(
+      formatExternalActorLabel(
+        { kind: "system", id: "webhook:pd", display_name: "Webhook", groups: [] },
+        "webhook",
+      ),
+    ).toBe("Webhook · pd");
+    expect(
+      isExternalActor(
+        { kind: "user", id: "partner_agent", display_name: "Partner Agent", groups: [] },
+        "a2a",
+      ),
+    ).toBe(true);
+    expect(isExternalActor(null, "mcp")).toBe(true);
+
+    expect(
+      formatExternalActorLabel(
+        { kind: "user", id: "partner_agent", display_name: "Partner Agent", groups: [] },
+        "a2a",
+      ),
+    ).toBe("A2A · Partner Agent");
+    expect(
+      formatExternalActorLabel(
+        { kind: "user", id: "claude_mcp", groups: [] },
+        "mcp",
+      ),
+    ).toBe("MCP · claude_mcp");
+
+    expect(
+      resolveWorkspaceName("ws_ops", undefined, [
+        { id: "starter", name: "Starter" },
+        { id: "ws_ops", name: "Ops Support" },
+      ]),
+    ).toBe("Ops Support");
+
+    const multiWsApr = {
+      approval_id: "apr_multi",
+      trace_id: "trc_apr_multi",
+      session_id: "sess_multi",
+      workspace_id: "ws_ops",
+      workspace_name: "Ops Support",
+      workflow_name: "wf_refund",
+      workflow_title: "Billing Refund",
+      step_id: "refund_gate",
+      tool_name: "billing.refund",
+      arguments: {},
+      status: "pending" as const,
+      created_at: new Date(nowMs - 5_000).toISOString(),
+      expires_at: futureExp,
+    };
+    const multiWsInp = {
+      request_id: "inp_multi",
+      trace_id: "trc_inp_multi",
+      session_id: "sess_inp_multi",
+      workspace_id: "starter",
+      workspace_name: "Starter",
+      workflow_name: "wf_order",
+      workflow_title: "Order Check",
+      step_id: "confirm_step",
+      form_schema: {},
+      created_at: new Date(nowMs - 4_000).toISOString(),
+      expires_at: futureExp,
+    };
+
+    const enDesc = buildTrayDescriptor(
+      {
+        activeWorkspaceId: "starter",
+        workspaceName: "Starter",
+        workspaces: [
+          { id: "starter", name: "Starter" },
+          { id: "ws_ops", name: "Ops Support" },
+        ],
+        daemonHealth: mkHealth(2),
+        runningCount: 0,
+        pendingApprovals: [multiWsApr],
+        pendingHumanInputs: [multiWsInp],
+        sessions: [],
+        liveRunRecords: {},
+        serviceStatuses: [],
+        pinnedPresets: [],
+        workflows: [],
+        nowMs,
+      },
+      cb,
+    );
+    const enRows = labelItems(enDesc.menu);
+    expect(
+      enRows.some((m) => m.label === "Approve: billing.refund (Billing Refund · Ops Support)"),
+    ).toBe(true);
+    expect(
+      enRows.some((m) => m.label === "Input needed: Order Check · confirm_step (Starter)"),
+    ).toBe(true);
+
+    // Non-active workspace item must also include workspace attribution even if `workspaces` is omitted
+    const nonActiveDesc = buildTrayDescriptor(
+      {
+        activeWorkspaceId: "starter",
+        workspaceName: "Starter",
+        daemonHealth: mkHealth(1),
+        runningCount: 0,
+        pendingApprovals: [multiWsApr],
+        pendingHumanInputs: [],
+        sessions: [],
+        liveRunRecords: {},
+        serviceStatuses: [],
+        pinnedPresets: [],
+        workflows: [],
+        nowMs,
+      },
+      cb,
+    );
+    expect(
+      labelItems(nonActiveDesc.menu).some(
+        (m) => m.label === "Approve: billing.refund (Billing Refund · Ops Support)",
+      ),
+    ).toBe(true);
+
+    // Single-workspace active item keeps concise format without redundant workspace suffix
+    const singleWsDesc = buildTrayDescriptor(
+      {
+        activeWorkspaceId: "starter",
+        workspaceName: "Starter",
+        workspaces: [{ id: "starter", name: "Starter" }],
+        daemonHealth: mkHealth(1),
+        runningCount: 0,
+        pendingApprovals: [],
+        pendingHumanInputs: [multiWsInp],
+        sessions: [],
+        liveRunRecords: {},
+        serviceStatuses: [],
+        pinnedPresets: [],
+        workflows: [],
+        nowMs,
+      },
+      cb,
+    );
+    expect(
+      labelItems(singleWsDesc.menu).some(
+        (m) => m.label === "Input needed: Order Check · confirm_step",
+      ),
+    ).toBe(true);
+
+    setLangPref("zh");
+    const zhDesc = buildTrayDescriptor(
+      {
+        activeWorkspaceId: "starter",
+        workspaceName: "Starter",
+        workspaces: [
+          { id: "starter", name: "Starter" },
+          { id: "ws_ops", name: "Ops Support" },
+        ],
+        daemonHealth: mkHealth(2),
+        runningCount: 0,
+        pendingApprovals: [multiWsApr],
+        pendingHumanInputs: [multiWsInp],
+        sessions: [],
+        liveRunRecords: {},
+        serviceStatuses: [],
+        pinnedPresets: [],
+        workflows: [],
+        nowMs,
+      },
+      cb,
+    );
+    const zhRows = labelItems(zhDesc.menu);
+    expect(
+      zhRows.some((m) => m.label === "待审批：billing.refund（Billing Refund · Ops Support）"),
+    ).toBe(true);
+    expect(
+      zhRows.some((m) => m.label === "待填写：Order Check · confirm_step（Starter）"),
+    ).toBe(true);
+  } finally {
+    setLangPref(prevLang);
+  }
+});
+
+test(
+  "aggregates cross-workspace Needs me, Problem workflows, Sidebar badges, and Since last visit external delegations with Workspace | All toggle",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+
+    let wsOpsId: string | null = null;
+    let aprOpsId: string | null = null;
+
+    try {
+      await app.waitFor("id:nav-overview", { timeout: 15_000 });
+      await app.press("id:nav-overview");
+      await app.waitFor("id:overview-scope-all", { timeout: 10_000 });
+      expect(app.accessibility("id:overview-scope-all")?.selected).toBe(true);
+
+      // Leave Overview so `markOverviewVisitedIfActive()` captures a fresh `last_overview_visit_at`
+      // timestamp strictly before we seed our cross-workspace external runs.
+      await app.press("id:nav-sessions");
+      await app.waitFor("id:sessions-new-run-btn", { timeout: 10_000 });
+      await app.wait(100);
+
+      // Create second workspace ("Ops Support") while keeping "starter" as active workspace
+      const wsResRaw = await MarkletNative.request(
+        "POST",
+        "/api/v1/workspaces",
+        JSON.stringify({
+          name: "Ops Support",
+          seed_if_empty: false,
+          create_if_missing: true,
+        }),
+      );
+      const wsRes = JSON.parse(wsResRaw) as { workspace: { id: string; name: string } };
+      wsOpsId = wsRes.workspace.id;
+
+      await MarkletNative.request(
+        "PUT",
+        "/api/v1/preferences",
+        JSON.stringify({ active_workspace_id: "starter" }),
+      );
+
+      // Add deterministic bash tools to Ops Support (gated, always_fail, fast ping)
+      for (const tool of [
+        {
+          name: "ops.gated",
+          type: "bash",
+          description: "Gated ops command",
+          command: "sh",
+          args: ["-c", "echo ok"],
+          require_approval: true,
+        },
+        {
+          name: "ops.always_fail",
+          type: "bash",
+          description: "Always exits 1",
+          command: "sh",
+          args: ["-c", "exit 1"],
+        },
+        {
+          name: "ops.ping",
+          type: "bash",
+          description: "Echoes pong",
+          command: "sh",
+          args: ["-c", "echo pong"],
+        },
+      ]) {
+        const tRaw = await MarkletNative.request(
+          "POST",
+          `/api/v1/workspaces/${encodeURIComponent(wsOpsId)}/tools/item`,
+          JSON.stringify({ tool }),
+        );
+        expect(JSON.parse(tRaw).error).toBeUndefined();
+      }
+
+      // Create deterministic workflows in Ops Support
+      for (const wf of [
+        {
+          name: "wf_ops_gate",
+          content: `---
+name: wf_ops_gate
+title: Ops Escalation
+model: mock-smart
+steps:
+  - id: approve_step
+    type: tool
+    tool: ops.gated
+---
+`,
+        },
+        {
+          name: "wf_ops_ping",
+          content: `---
+name: wf_ops_ping
+title: Ops Ping
+model: mock-smart
+steps:
+  - id: ping_step
+    type: tool
+    tool: ops.ping
+---
+`,
+        },
+        {
+          name: "wf_ops_webhook",
+          content: `---
+name: wf_ops_webhook
+title: Ops PagerDuty Hook
+model: mock-smart
+triggers:
+  - type: webhook
+    id: pd_hook
+    secret: test-wh-secret
+steps:
+  - id: fail_step
+    type: tool
+    tool: ops.always_fail
+---
+`,
+        },
+        {
+          name: "wf_ops_sched",
+          content: `---
+name: wf_ops_sched
+title: Ops Scheduled Job
+model: mock-smart
+schedule:
+  enabled: true
+  cron: "0 9 * * *"
+steps:
+  - id: fail_step
+    type: tool
+    tool: ops.always_fail
+---
+`,
+        },
+      ]) {
+        const wRaw = await MarkletNative.request(
+          "POST",
+          `/api/v1/workspaces/${encodeURIComponent(wsOpsId)}/workflows`,
+          JSON.stringify(wf),
+        );
+        expect(JSON.parse(wRaw).error).toBeUndefined();
+      }
+
+      const waitRunTerminal = async (traceId: string) => {
+        const deadline = Date.now() + 15_000;
+        while (Date.now() < deadline) {
+          const detRaw = await MarkletNative.request(
+            "GET",
+            `/api/v1/runs/${encodeURIComponent(traceId)}`,
+            undefined,
+          );
+          const det = JSON.parse(detRaw) as { detail?: { run?: { status?: string } } };
+          const status = det.detail?.run?.status;
+          if (status === "completed" || status === "failed" || status === "cancelled" || status === "rejected") {
+            return status;
+          }
+          await app.wait(80);
+        }
+        throw new Error(`Timed out waiting for run ${traceId} to complete`);
+      };
+
+      // 1. Trigger MCP completed delegation in Ops Support (wf_ops_ping)
+      const mcpStartRaw = await MarkletNative.request(
+        "POST",
+        "/api/v1/runs",
+        JSON.stringify({
+          workspace_id: wsOpsId,
+          workflow_name: "wf_ops_ping",
+          input: {},
+          source: "mcp",
+          origin: { kind: "mcp", ref: "claude" },
+          actor: {
+            kind: "user",
+            id: "claude_mcp",
+            display_name: "Claude Desktop",
+            groups: [],
+          },
+        }),
+      );
+      const trcMcpOk = (JSON.parse(mcpStartRaw) as { run: { trace_id: string } }).run.trace_id;
+      expect(await waitRunTerminal(trcMcpOk)).toBe("completed");
+
+      // 2. Trigger 2 consecutive webhook failures from PagerDuty -> failing_streak problem + actor badge
+      for (let i = 0; i < 2; i += 1) {
+        const whRaw = await MarkletNative.request(
+          "POST",
+          "/api/v1/runs",
+          JSON.stringify({
+            workspace_id: wsOpsId,
+            workflow_name: "wf_ops_webhook",
+            input: {},
+            source: "webhook",
+            origin: { kind: "webhook", ref: "/hooks/pd" },
+            actor: {
+              kind: "user",
+              id: "pd_relay",
+              display_name: "PagerDuty",
+              groups: [],
+            },
+          }),
+        );
+        const whTid = (JSON.parse(whRaw) as { run: { trace_id: string } }).run.trace_id;
+        expect(await waitRunTerminal(whTid)).toBe("failed");
+      }
+
+      // 3. Trigger 3 consecutive schedule failures -> autorun_suspended in Problem workflows & Since last visit
+      let trcSchedLast = "";
+      for (let i = 0; i < 3; i += 1) {
+        const schedRaw = await MarkletNative.request(
+          "POST",
+          "/api/v1/runs",
+          JSON.stringify({
+            workspace_id: wsOpsId,
+            workflow_name: "wf_ops_sched",
+            input: {},
+            source: "schedule",
+            origin: { kind: "schedule", ref: "0 9 * * *" },
+            actor: { kind: "system", id: "schedule", display_name: "Schedule", groups: [] },
+          }),
+        );
+        trcSchedLast = (JSON.parse(schedRaw) as { run: { trace_id: string } }).run.trace_id;
+        expect(await waitRunTerminal(trcSchedLast)).toBe("failed");
+      }
+
+      // 4. Trigger A2A approval-gated run in Ops Support -> pauses in Needs me & Sidebar
+      await MarkletNative.request(
+        "POST",
+        "/api/v1/runs",
+        JSON.stringify({
+          workspace_id: wsOpsId,
+          workflow_name: "wf_ops_gate",
+          input: {},
+          source: "a2a",
+          origin: { kind: "a2a", ref: "partner" },
+          actor: {
+            kind: "user",
+            id: "partner_agent",
+            display_name: "Partner Agent",
+            groups: [],
+          },
+        }),
+      );
+
+      const aprDeadline = Date.now() + 15_000;
+      while (Date.now() < aprDeadline && !aprOpsId) {
+        const aprsRaw = await MarkletNative.request("GET", "/api/v1/approvals", undefined);
+        const aprs = (JSON.parse(aprsRaw) as {
+          approvals: Array<{ approval_id: string; workspace_id: string }>;
+        }).approvals;
+        const match = aprs.find((a) => a.workspace_id === wsOpsId);
+        if (match) {
+          aprOpsId = match.approval_id;
+          break;
+        }
+        await app.wait(80);
+      }
+      expect(aprOpsId).toBeTruthy();
+
+      // Switch to Overview while "starter" remains the active workspace
+      await app.press("id:nav-overview");
+      await app.waitFor(`id:overview-pending-apr-${aprOpsId}`, { timeout: 15_000 });
+
+      // Cross-workspace Needs me shows workspace badge ("Ops Support") AND external Actor badge ("A2A · Partner Agent")
+      await app.waitFor(`id:overview-needs-me-ws-apr:${aprOpsId}`, { timeout: 10_000 });
+      await app.waitFor(`id:overview-needs-me-actor-apr:${aprOpsId}`, { timeout: 10_000 });
+      await app.waitUntil(
+        () =>
+          app.texts().some((t) => t === "Ops Support") &&
+          app.texts().some((t) => t === "A2A · Partner Agent"),
+        { timeout: 5_000 },
+      );
+
+      // Sidebar -> Needs attention shows workspace badge even while "starter" is active
+      await app.waitFor(`id:side-approval-${aprOpsId}`, { timeout: 10_000 });
+      await app.waitFor(`id:side-approval-ws-${aprOpsId}`, { timeout: 10_000 });
+      expect(app.shows("id:nav-overview-problems-badge")).toBe(true);
+
+      // Problem workflows shows Ops PagerDuty Hook with workspace + "Webhook · PagerDuty" badges, and suspended wf_ops_sched
+      await app.waitFor("id:overview-problem-row-wf_ops_webhook", { timeout: 10_000 });
+      await app.waitFor("id:overview-problem-ws-wf_ops_webhook", { timeout: 10_000 });
+      await app.waitFor("id:overview-problem-actor-wf_ops_webhook", { timeout: 10_000 });
+      await app.waitFor("id:overview-problem-row-wf_ops_sched", { timeout: 10_000 });
+      await app.waitFor("id:overview-problem-ws-wf_ops_sched", { timeout: 10_000 });
+      expect(app.texts().some((t) => t === "Webhook · PagerDuty")).toBe(true);
+
+      // Since last visit shows external_delegation (MCP · Claude Desktop) and autorun_suspended with workspace badges
+      await app.waitFor(`id:overview-since-event-external_delegation-${trcMcpOk}`, {
+        timeout: 10_000,
+      });
+      await app.waitFor(`id:overview-since-event-ws-external_delegation-${trcMcpOk}`, {
+        timeout: 10_000,
+      });
+      await app.waitFor(`id:overview-since-event-actor-external_delegation-${trcMcpOk}`, {
+        timeout: 10_000,
+      });
+      expect(app.texts().some((t) => t === "MCP · Claude Desktop")).toBe(true);
+      await app.waitFor(`id:overview-since-event-autorun_suspended-${trcSchedLast}`, {
+        timeout: 10_000,
+      });
+
+      // Switch Overview scope to "Workspace" -> cross-workspace Ops Support items hide in Overview,
+      // while Sidebar Needs attention stays global
+      await app.press("id:overview-scope-workspace");
+      await app.waitUntil(
+        () =>
+          app.accessibility("id:overview-scope-workspace")?.selected === true &&
+          !app.shows(`id:overview-pending-apr-${aprOpsId}`) &&
+          !app.shows("id:overview-problem-row-wf_ops_webhook") &&
+          !app.shows(`id:overview-since-event-external_delegation-${trcMcpOk}`),
+        { timeout: 10_000 },
+      );
+      expect(app.shows(`id:side-approval-${aprOpsId}`)).toBe(true);
+      expect(app.shows(`id:side-approval-ws-${aprOpsId}`)).toBe(true);
+
+      // Switch Overview scope back to "All" -> cross-workspace items reappear
+      await app.press("id:overview-scope-all");
+      await app.waitFor(`id:overview-pending-apr-${aprOpsId}`, { timeout: 10_000 });
+      await app.waitFor(`id:overview-since-event-external_delegation-${trcMcpOk}`, {
+        timeout: 10_000,
+      });
+
+      // Click external_delegation row in Since last visit -> opens Run detail with workspace & Actor badges
+      await app.press(`id:overview-since-event-external_delegation-${trcMcpOk}`);
+      await app.waitFor("id:run-detail-scroll", { timeout: 10_000 });
+      await app.waitFor("id:session-run-workspace-badge", { timeout: 10_000 });
+      await app.waitFor("id:session-run-actor-badge", { timeout: 10_000 });
+      expect(app.texts().some((t) => t === "Ops Support")).toBe(true);
+      expect(app.texts().some((t) => t.includes("Claude Desktop"))).toBe(true);
+    } finally {
+      if (aprOpsId) {
+        try {
+          await MarkletNative.request(
+            "POST",
+            `/api/v1/approvals/${encodeURIComponent(aprOpsId)}/decide`,
+            JSON.stringify({ approved: false, reason: "test cleanup" }),
+          );
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+      try {
+        await MarkletNative.request(
+          "PUT",
+          "/api/v1/preferences",
+          JSON.stringify({ active_workspace_id: "starter" }),
+        );
+      } catch {
+        // ignore
+      }
+      if (wsOpsId) {
+        try {
+          await MarkletNative.request(
+            "DELETE",
+            `/api/v1/workspaces/${encodeURIComponent(wsOpsId)}`,
+            undefined,
+          );
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+      app.dispose();
+    }
+  },
+  90_000,
+);
+
 
 
 

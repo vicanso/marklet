@@ -688,11 +688,14 @@ export function openOverviewProblems() {
   selectSection("overview");
 }
 
-export async function openWorkflowEditor(name: string) {
+export async function openWorkflowEditor(name: string, workspaceId?: string) {
   if (!storeSignals.booted()) {
     sectionSelectedBeforeBoot = true;
   }
   markOverviewVisitedIfActive();
+  if (workspaceId && workspaceId !== untracked(getActiveWorkspaceId)) {
+    await selectWorkspace(workspaceId);
+  }
   storeSignals.section.set("workflows");
   storeSignals.workflowChooserOpen.set(false);
   storeSignals.workflowEditorOpen.set(true);
@@ -829,11 +832,13 @@ setPreferencesResetListener(() => {
     storeSignals.workflowDirectoryFilter.set("all");
     storeSignals.toolsTab.set("tools");
     storeSignals.statsRange.set("7d");
-    storeSignals.statsScope.set("workspace");
+    storeSignals.statsScope.set("all");
   });
   void refreshSessions();
   void refreshStats();
   void refreshSchedules();
+  void refreshOverviewProblems();
+  void refreshOverviewSince();
   void syncPanelWorkbenchContext(activeWs);
 });
 

@@ -841,6 +841,10 @@ export async function decideApproval(
     decided_by: "studio-user",
     ...(editedArgs !== undefined ? { edited_args: editedArgs } : {}),
   });
+  storeSignals.pendingApprovals.update((list) =>
+    list.filter((item) => item.approval_id !== approvalId),
+  );
+  updateDockBadge(getPendingAttentionCount());
   await refreshApprovals();
   const tid = getSelectedTraceId();
   if (tid) await selectTrace(tid);
@@ -1353,7 +1357,23 @@ export function handleIncomingEvent(evt: RunEvent) {
       break;
     }
     case "approval_requested": {
-      const apr = evt.data.approval;
+      const rawApr = evt.data.approval;
+      const liveRun = untracked(storeSignals.liveRunRecords)[rawApr.trace_id];
+      const wsName =
+        rawApr.workspace_name?.trim() ||
+        liveRun?.workspace_name?.trim() ||
+        untracked(storeSignals.workspaces).find((w) => w.id === rawApr.workspace_id)?.name;
+      const apr: ApprovalRequestRecord = {
+        ...rawApr,
+        ...(wsName ? { workspace_name: wsName } : {}),
+        ...(rawApr.actor ?? liveRun?.actor ? { actor: rawApr.actor ?? liveRun?.actor } : {}),
+        ...(rawApr.origin ?? liveRun?.origin ? { origin: rawApr.origin ?? liveRun?.origin } : {}),
+      };
+      storeSignals.pendingApprovals.update((list) => {
+        const filtered = list.filter((item) => item.approval_id !== apr.approval_id);
+        return [apr, ...filtered];
+      });
+      updateDockBadge(untracked(getPendingAttentionCount));
       if (daemonReady) {
         void refreshApprovals();
         scheduleVisibleEventRefresh({ sessions: true, stats: true });
@@ -1368,6 +1388,10 @@ export function handleIncomingEvent(evt: RunEvent) {
       const apr = evt.data.approval;
       dismissToast(`apr_${apr.approval_id}`);
       closeTraceNotification(apr.trace_id);
+      storeSignals.pendingApprovals.update((list) =>
+        list.filter((item) => item.approval_id !== apr.approval_id),
+      );
+      updateDockBadge(untracked(getPendingAttentionCount));
       if (daemonReady) {
         void refreshApprovals();
         scheduleVisibleEventRefresh({ stats: true, overviewSince: true });
@@ -1378,9 +1402,21 @@ export function handleIncomingEvent(evt: RunEvent) {
     }
     case "human_input_requested": {
       const { rearmed, ...req } = evt.data;
+      const liveRun = untracked(storeSignals.liveRunRecords)[req.trace_id];
+      const wsName =
+        req.workspace_name?.trim() ||
+        liveRun?.workspace_name?.trim() ||
+        untracked(storeSignals.workspaces).find((w) => w.id === req.workspace_id)?.name;
+      const enrichedReq: HumanInputRequestRecord = {
+        ...req,
+        created_at: req.created_at || new Date().toISOString(),
+        ...(wsName ? { workspace_name: wsName } : {}),
+        ...(req.actor ?? liveRun?.actor ? { actor: req.actor ?? liveRun?.actor } : {}),
+        ...(req.origin ?? liveRun?.origin ? { origin: req.origin ?? liveRun?.origin } : {}),
+      };
       storeSignals.pendingHumanInputs.update((list) => {
-        const filtered = list.filter((item) => item.request_id !== req.request_id);
-        return [{ ...req, created_at: req.created_at || new Date().toISOString() }, ...filtered];
+        const filtered = list.filter((item) => item.request_id !== enrichedReq.request_id);
+        return [enrichedReq, ...filtered];
       });
       updateDockBadge(getPendingAttentionCount());
       if (daemonReady) {

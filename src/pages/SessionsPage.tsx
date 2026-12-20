@@ -6,7 +6,7 @@ import {
   parseRunRecoveryFailure,
   RunExecutionView,
 } from "../components/RunExecutionView";
-import { RunActorBadge } from "../components/SqlExecutionCard";
+import { RunActorBadge, WorkspaceBadge } from "../components/SqlExecutionCard";
 import { L } from "../lib/i18n";
 import {
   getLastOverviewVisitAt,
@@ -41,6 +41,7 @@ import {
   getSessionWorkflowFilter,
   getStreamingText,
   getWorkflows,
+  getWorkspaces,
   isRunDetailOpen,
   isSessionsLoading,
   isSidebarOpen,
@@ -997,6 +998,12 @@ export function SessionsPage() {
                         }
                       />
                       <RunActorBadge actor={detail()!.run.actor} testID="session-run-actor-badge" />
+                      <If when={getWorkspaces().length > 1 || detail()!.run.workspace_id !== getActiveWorkspaceId()}>
+                        <WorkspaceBadge
+                          name={detail()!.run.workspace_name || detail()!.run.workspace_id}
+                          testID="session-run-workspace-badge"
+                        />
+                      </If>
                       <If when={Boolean(detail()!.run.conversation_key)}>
                         <Badge
                           testID="session-run-conversation-badge"
@@ -1343,7 +1350,9 @@ export function SessionsPage() {
                   icon="edit"
                   label={L("Open in editor", "在编辑器中打开")}
                   testID="run-open-editor-btn"
-                  onPress={() => void openWorkflowEditor(detail()!.run.workflow_name)}
+                  onPress={() =>
+                    void openWorkflowEditor(detail()!.run.workflow_name, detail()!.run.workspace_id)
+                  }
                 />
               </If>
               <Button

@@ -951,6 +951,10 @@ fn sample_test_approval(workflow_name: &str) -> ApprovalRequestRecord {
         decided_at: None,
         expires_at: "2026-01-01T01:00:00Z".to_string(),
         definition_changed: false,
+        workspace_name: None,
+        workflow_title: None,
+        actor: None,
+        origin: None,
     }
 }
 

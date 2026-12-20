@@ -1,9 +1,17 @@
 import { cleanup, computed, reduceMotion, signal, Text, View, type ViewRef } from "nsh";
+import { ExternalActorBadge, WorkspaceBadge } from "../../components/SqlExecutionCard";
 import { L } from "../../lib/i18n";
-import { cleanSingleLinePreview, formatCompactTokens } from "../../lib/statusFormat";
+import {
+  cleanSingleLinePreview,
+  formatCompactTokens,
+  isExternalActor,
+  resolveWorkspaceName,
+} from "../../lib/statusFormat";
 import { since } from "../../lib/time";
 import {
   getActiveWorkspaceId,
+  getStatsScope,
+  getWorkspaces,
   openRunDetail,
   openWorkflowEditor,
   openWorkflowRunHistory,
@@ -96,7 +104,8 @@ export function OverviewProblemWorkflowsSection(props: {
     { item: ProblemWorkflowItem; orderIndex: number; timer: ReturnType<typeof setTimeout> }
   >();
   let prevLiveByKey = new Map<string, { item: ProblemWorkflowItem; orderIndex: number }>();
-  let lastWorkspaceId = getActiveWorkspaceId();
+  const scopeKey = () => `${getActiveWorkspaceId()}:${getStatsScope()}`;
+  let lastScopeKey = scopeKey();
 
   const clearExitTimers = () => {
     for (const active of activeExits.values()) clearTimeout(active.timer);
@@ -107,12 +116,12 @@ export function OverviewProblemWorkflowsSection(props: {
 
   const renderedRows = computed<Array<{ item: ProblemWorkflowItem; exiting: boolean }>>(() => {
     void exitRevision();
-    const wsId = getActiveWorkspaceId();
+    const currentScopeKey = scopeKey();
     const live = props.problems;
     const liveKeys = new Set(live.map(problemKey));
 
-    if (wsId !== lastWorkspaceId) {
-      lastWorkspaceId = wsId;
+    if (currentScopeKey !== lastScopeKey) {
+      lastScopeKey = currentScopeKey;
       clearExitTimers();
       prevLiveByKey = new Map(
         live.map((item, idx) => [problemKey(item), { item, orderIndex: idx }]),
@@ -299,6 +308,17 @@ export function OverviewProblemWorkflowsSection(props: {
                 const item = () => row().item;
                 const exiting = () => row().exiting;
                 const title = () => item().workflow_title?.trim() || item().workflow_name;
+                const wsName = () =>
+                  resolveWorkspaceName(
+                    item().workspace_id,
+                    item().workspace_name,
+                    getWorkspaces(),
+                  );
+                const showWsBadge = () =>
+                  (getStatsScope() === "all" || getWorkspaces().length > 1) &&
+                  Boolean(wsName());
+                const showActorBadge = () =>
+                  isExternalActor(item().latest_actor, item().latest_origin_kind);
                 const errorPreview = () => cleanSingleLinePreview(item().latest_error);
                 const timestamp = () => item().suspended_at || item().latest_run_at;
                 const isDanger = () =>
@@ -348,6 +368,27 @@ export function OverviewProblemWorkflowsSection(props: {
                                 >
                                   {title()}
                                 </Text>
+                                <If when={showWsBadge()}>
+                                  <WorkspaceBadge
+                                    name={wsName()}
+                                    testID={
+                                      exiting()
+                                        ? undefined
+                                        : `overview-problem-ws-${item().workflow_name}`
+                                    }
+                                  />
+                                </If>
+                                <If when={showActorBadge()}>
+                                  <ExternalActorBadge
+                                    actor={item().latest_actor}
+                                    originKind={item().latest_origin_kind}
+                                    testID={
+                                      exiting()
+                                        ? undefined
+                                        : `overview-problem-actor-${item().workflow_name}`
+                                    }
+                                  />
+                                </If>
                                 <Text
                                   style={{
                                     fontSize: 12.5,

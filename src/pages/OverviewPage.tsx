@@ -20,6 +20,7 @@ import {
   getStatsRange,
   getStatsScope,
   getWorkflows,
+  isBooted,
   isSidebarOpen,
   isStatsLoading,
   refreshApprovals,
@@ -114,16 +115,11 @@ export function OverviewPage() {
     getStatsScope() !== "workspace" || workspaceId === getActiveWorkspaceId();
 
   const pendingApprovals = (): ApprovalRequestRecord[] => {
-    const map = new Map<string, ApprovalRequestRecord>();
-    for (const apr of stats()?.pending_approvals ?? []) {
-      if (scopeMatches(apr.workspace_id)) map.set(apr.approval_id, apr);
+    const live = getPendingApprovals();
+    if (isBooted() || live.length > 0) {
+      return live.filter((apr) => scopeMatches(apr.workspace_id));
     }
-    for (const apr of getPendingApprovals()) {
-      if (scopeMatches(apr.workspace_id) && !map.has(apr.approval_id)) {
-        map.set(apr.approval_id, apr);
-      }
-    }
-    return Array.from(map.values());
+    return (stats()?.pending_approvals ?? []).filter((apr) => scopeMatches(apr.workspace_id));
   };
 
   const pendingHumanInputs = () =>

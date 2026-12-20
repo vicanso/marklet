@@ -274,7 +274,27 @@ pub(super) fn row_to_approval(row: &Row) -> Result<ApprovalRequestRecord, String
         decided_at: row_opt_str(row, 12)?,
         expires_at: row_str(row, 13)?,
         definition_changed: false,
+        workspace_name: None,
+        workflow_title: None,
+        actor: None,
+        origin: None,
     })
+}
+
+pub(super) fn row_to_approval_with_context(row: &Row) -> Result<ApprovalRequestRecord, String> {
+    let mut apr = row_to_approval(row)?;
+    let ws_name = row_opt_str(row, 15)?;
+    let source = row_opt_str(row, 16)?;
+    let origin_json = row_opt_str(row, 17)?;
+    let actor_json = row_opt_str(row, 18)?;
+    apr.workspace_name = ws_name.filter(|s| !s.trim().is_empty());
+    if let Some(src) = source {
+        let origin = parse_run_origin(origin_json.as_deref(), &src);
+        let actor = parse_run_actor(actor_json.as_deref(), &origin, &src);
+        apr.origin = Some(origin);
+        apr.actor = Some(actor);
+    }
+    Ok(apr)
 }
 
 pub fn preview_input(input: &JsonValue) -> String {

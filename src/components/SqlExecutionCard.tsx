@@ -1,5 +1,6 @@
 import { Text, View } from "nsh";
 import { L } from "../lib/i18n";
+import { formatExternalActorLabel } from "../lib/statusFormat";
 import { formatDuration } from "../lib/time";
 import type { Actor, ToolCallTrace } from "../store/types";
 import {
@@ -108,6 +109,56 @@ export function RunActorBadge(props: { actor?: Actor | null; testID?: string }) 
               )
             : L(`Actor: ${props.actor?.id ?? ""}`, `主体: ${props.actor?.id ?? ""}`)
         }
+      />
+    </If>
+  );
+}
+
+/** Neutral workspace attribution pill for cross-workspace triage views. */
+export function WorkspaceBadge(props: {
+  name?: string | null;
+  maxWidth?: number;
+  testID?: string;
+}) {
+  return (
+    <If when={Boolean(props.name?.trim())}>
+      <Badge
+        testID={props.testID}
+        size="sm"
+        variant="neutral"
+        maxWidth={props.maxWidth ?? 150}
+        label={props.name!.trim()}
+        tooltip={props.name!.trim()}
+      />
+    </If>
+  );
+}
+
+/** Informational external Actor attribution badge (`MCP · alice`, `A2A · partner`, `Webhook`, or `Actor: name`). */
+export function ExternalActorBadge(props: {
+  actor?: Actor | null;
+  originKind?: string | null;
+  source?: string | null;
+  maxWidth?: number;
+  testID?: string;
+}) {
+  const label = () => formatExternalActorLabel(props.actor, props.originKind, props.source);
+  const tip = () => {
+    const a = props.actor;
+    if (!a) return undefined;
+    const base = a.display_name?.trim() ? `${a.display_name.trim()} (${a.id})` : a.id;
+    const kind = props.originKind?.trim() || props.source?.trim();
+    return kind ? `${kind.toUpperCase()} · ${base}` : base;
+  };
+  return (
+    <If when={Boolean(label())}>
+      <Badge
+        testID={props.testID}
+        size="sm"
+        variant="info"
+        maxWidth={props.maxWidth ?? 180}
+        label={label()}
+        tooltip={tip()}
       />
     </If>
   );

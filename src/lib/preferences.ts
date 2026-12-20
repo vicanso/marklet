@@ -283,7 +283,7 @@ const DEFAULT_PREFS: PersistedPrefs = {
   sessionsStatusFilter: "all",
   sessionsWorkspaceFilter: "all",
   statsRange: "7d",
-  statsScope: "workspace",
+  statsScope: "all",
   schedulesFilter: "all",
   toolsSourceFilter: "used",
   lastOverviewVisitAt: null,

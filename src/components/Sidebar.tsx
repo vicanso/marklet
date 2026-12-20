@@ -7,7 +7,9 @@ import {
   setCustomizeTabActive,
   type QuickRunPreset,
 } from "../lib/preferences";
+import { resolveWorkspaceName } from "../lib/statusFormat";
 import { since } from "../lib/time";
+import { WorkspaceBadge } from "./SqlExecutionCard";
 import {
   activeSection,
   closeRunDetail,
@@ -559,48 +561,105 @@ export function Sidebar() {
                 testID="side-approvals"
               />
               <Each of={getPendingApprovals()} key={(a) => a.approval_id}>
-                {(apr) => (
-                  <SidebarRow
-                    onPress={() => void openRunDetail(apr().trace_id)}
-                    selected={
-                      activeSection() === "sessions" &&
-                      isRunDetailOpen() &&
-                      getSelectedTraceId() === apr().trace_id
-                    }
-                    testID={`side-approval-${apr().approval_id}`}
-                    title={apr().tool_name}
-                  >
-                    <>
-                      <Indicator status="waiting" />
-                      <Text style={rowText()}>{apr().tool_name}</Text>
-                      <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                        {since(apr().created_at)}
-                      </Text>
-                    </>
-                  </SidebarRow>
-                )}
+                {(apr) => {
+                  const wsName = () =>
+                    resolveWorkspaceName(
+                      apr().workspace_id,
+                      apr().workspace_name,
+                      getWorkspaces(),
+                    );
+                  const showWs = () =>
+                    getWorkspaces().length > 1 ||
+                    (Boolean(apr().workspace_id) && apr().workspace_id !== getActiveWorkspaceId());
+                  return (
+                    <SidebarRow
+                      onPress={() => void openRunDetail(apr().trace_id)}
+                      selected={
+                        activeSection() === "sessions" &&
+                        isRunDetailOpen() &&
+                        getSelectedTraceId() === apr().trace_id
+                      }
+                      testID={`side-approval-${apr().approval_id}`}
+                      title={
+                        showWs() && wsName() ? `${apr().tool_name} · ${wsName()}` : apr().tool_name
+                      }
+                    >
+                      <>
+                        <Indicator status="waiting" />
+                        <Text style={rowText()}>{apr().tool_name}</Text>
+                        <If when={showWs() && Boolean(wsName())}>
+                          <WorkspaceBadge
+                            name={wsName()}
+                            maxWidth={78}
+                            testID={`side-approval-ws-${apr().approval_id}`}
+                          />
+                        </If>
+                        <Text
+                          style={{
+                            fontSize: 12.5,
+                            color: colors.faint,
+                            fontVariant: ["tabular-nums"],
+                            flexShrink: 0,
+                          }}
+                        >
+                          {since(apr().created_at)}
+                        </Text>
+                      </>
+                    </SidebarRow>
+                  );
+                }}
               </Each>
               <Each of={getPendingHumanInputs()} key={(h) => h.request_id}>
-                {(req) => (
-                  <SidebarRow
-                    onPress={() => void openRunDetail(req().trace_id)}
-                    selected={
-                      activeSection() === "sessions" &&
-                      isRunDetailOpen() &&
-                      getSelectedTraceId() === req().trace_id
-                    }
-                    testID={`side-human-input-${req().request_id}`}
-                    title={req().step_id}
-                  >
-                    <>
-                      <Indicator status="waiting" />
-                      <Text style={rowText()}>{`${req().workflow_name} · ${req().step_id}`}</Text>
-                      <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>
-                        {since(req().created_at)}
-                      </Text>
-                    </>
-                  </SidebarRow>
-                )}
+                {(req) => {
+                  const wfDisplay = () => req().workflow_title?.trim() || req().workflow_name;
+                  const wsName = () =>
+                    resolveWorkspaceName(
+                      req().workspace_id,
+                      req().workspace_name,
+                      getWorkspaces(),
+                    );
+                  const showWs = () =>
+                    getWorkspaces().length > 1 ||
+                    (Boolean(req().workspace_id) && req().workspace_id !== getActiveWorkspaceId());
+                  return (
+                    <SidebarRow
+                      onPress={() => void openRunDetail(req().trace_id)}
+                      selected={
+                        activeSection() === "sessions" &&
+                        isRunDetailOpen() &&
+                        getSelectedTraceId() === req().trace_id
+                      }
+                      testID={`side-human-input-${req().request_id}`}
+                      title={
+                        showWs() && wsName()
+                          ? `${wfDisplay()} · ${req().step_id} · ${wsName()}`
+                          : `${wfDisplay()} · ${req().step_id}`
+                      }
+                    >
+                      <>
+                        <Indicator status="waiting" />
+                        <Text style={rowText()}>{`${wfDisplay()} · ${req().step_id}`}</Text>
+                        <If when={showWs() && Boolean(wsName())}>
+                          <WorkspaceBadge
+                            name={wsName()}
+                            maxWidth={78}
+                            testID={`side-human-input-ws-${req().request_id}`}
+                          />
+                        </If>
+                        <Text
+                          style={{
+                            fontSize: 12.5,
+                            color: colors.faint,
+                            fontVariant: ["tabular-nums"],
+                            flexShrink: 0,
+                          }}
+                        >
+                          {since(req().created_at)}
+                        </Text>
+                      </>
+                    </SidebarRow>
+                  );
+                }}
               </Each>
             </>
           </If>
