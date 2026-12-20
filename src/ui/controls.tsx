@@ -15,7 +15,7 @@ import {
   Switch as BaseSwitch,
 } from "nsh/base";
 import { Icon, type IconName } from "./icons";
-import { alpha, colors, focusRing, motion, spring, springTiming, tints } from "./theme";
+import { alpha, colors, focusRing, spring, springTiming, tints } from "./theme";
 import { actionShortcutLabel, controlMetrics, corner, duration, edge, fill, font, leading, press as give, size, space, touch, tracking } from "./tokens";
 import { follow, Spinner } from "./index";
 import { Tooltip } from "./tooltip";
@@ -495,8 +495,8 @@ export function Separator(props: { vertical?: boolean; top?: boolean; inset?: nu
 const SWITCH_SLOP = touch ? 9 : 8;
 
 /**
- * An on / off switch: a flat track whose color springs to green, and a round knob whose checked position comes from
- * layout (a leading margin), so it moves to the trailing end in place. 32 × 18 with a pointer, 44 × 26 on a touch screen.
+ * An on / off switch: a flat track whose color and round knob spring together via critically damped `spring.control`
+ * (`translateX` on the compositor, snapping immediately under `reduceMotion()`). 32 × 18 with a pointer, 44 × 26 on a touch screen.
  */
 export function Switch(props: {
   checked: boolean;
@@ -508,7 +508,8 @@ export function Switch(props: {
 }) {
   const [width, height, inset] = touch ? [44, 26, 2] : [32, 18, 2];
   const knob = height - 2 * inset;
-  const t = follow(() => (props.checked ? 1 : 0), motion.move);
+  const travel = width - 2 * inset - knob;
+  const t = follow(() => (props.checked ? 1 : 0), spring.control);
   return (
     <BaseSwitch
       testID={props.testID}
@@ -518,11 +519,24 @@ export function Switch(props: {
       accessibilityLabel={props.label}
       accessibilityDescribedBy={props.accessibilityDescribedBy}
       hitSlop={SWITCH_SLOP}
-      hoverStyle={{ opacity: 0.88 }}
-      activeStyle={{ opacity: 0.75 }}
+      hoverStyle={props.disabled ? undefined : { opacity: 0.88 }}
+      activeStyle={
+        props.disabled
+          ? undefined
+          : {
+              opacity: 0.82,
+              ...(reduceMotion() ? {} : { transform: [{ scale: 0.96 }] }),
+            }
+      }
       disabledStyle={{ opacity: DISABLED }}
       focusStyle={focusRing()}
-      style={{ borderRadius: height / 2, cursor: "default" }}
+      style={{
+        borderRadius: height / 2,
+        cursor: "default",
+        transitionProperty: reduceMotion() ? "opacity" : "opacity, transform",
+        transitionDuration: duration.press,
+        transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.press),
+      }}
       trackStyle={{
         width,
         height,
@@ -536,8 +550,7 @@ export function Switch(props: {
         borderRadius: knob / 2,
         backgroundColor: colors.knob,
         boxShadow: "0 1px 2px rgba(0,0,0,0.18)",
-        // The checked position comes from layout: a leading margin puts the knob at the trailing end.
-        marginLeft: props.checked ? width - 2 * inset - knob : 0,
+        transform: [{ translateX: t.interpolate({ inputRange: [0, 1], outputRange: [0, travel] }) }],
       }}
     />
   );
