@@ -143,11 +143,13 @@ export const chromeGlass = (tint: string, opts?: { opaque?: boolean }): ViewStyl
 };
 
 /** Soft scroll-edge hairline where floating chrome meets scrolling content (`DESIGN.md §2`). */
-export const scrollEdgeSep = (): ViewStyle => {
+export const scrollEdgeSep = (scrolled = true): ViewStyle => {
   const hc = getHighContrast();
   return {
     borderBottomWidth: hc ? 1 : 0.5,
-    borderBottomColor: alpha(colors.text, hc ? (isDark() ? 0.26 : 0.22) : isDark() ? 0.08 : 0.07),
+    borderBottomColor: scrolled
+      ? alpha(colors.text, hc ? (isDark() ? 0.26 : 0.22) : isDark() ? 0.08 : 0.07)
+      : "transparent",
   };
 };
 

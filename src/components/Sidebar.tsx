@@ -1,4 +1,4 @@
-import { reduceMotion, Scroll, signal, Text, View, type JSX, type Signal } from "nsh";
+import { computed, reduceMotion, Scroll, signal, Text, View, type JSX, type Signal } from "nsh";
 import { L } from "../lib/i18n";
 import {
   getQuickRunPresets,
@@ -165,6 +165,8 @@ export function Sidebar() {
   const presetDialogOpen = signal(false);
   const editingPreset = signal<QuickRunPreset | null>(null);
   const launchingPresetId = signal<string | null>(null);
+  const sidebarScrollY = signal(0);
+  const sidebarScrolled = computed(() => sidebarScrollY() > 2);
 
   const rowText = (muted = false) =>
     ({
@@ -245,29 +247,24 @@ export function Sidebar() {
     );
 
   return (
-    <View style={{ flex: 1, minWidth: 0, ...chromeGlass(colors.sidebar) }}>
-      {/* Title header row aligned level with macOS traffic lights */}
-      <WindowTitleBar
-        style={{
-          height: size.bar,
-          paddingLeft: 12,
-          paddingRight: 10,
-          gap: 10,
-        }}
+    <View style={{ flex: 1, minWidth: 0, position: "relative", ...chromeGlass(colors.sidebar) }}>
+      <Scroll
+        testID="sidebar-scroll"
+        scrollbarInset={{ top: size.bar }}
+        onScroll={(e) => sidebarScrollY.set(e.offset.y)}
+        style={{ flex: 1, minWidth: 0 }}
       >
-        <Text style={{ flex: 1, fontSize: 16, lineHeight: 22, letterSpacing: tracking.title, fontWeight: "600", color: colors.text }}>Marklet</Text>
-        <IconButton
-          icon="sidebar"
-          label={L("Hide sidebar", "收起侧栏")}
-          shortcut={actionShortcutLabel(APP_ACTIONS.toggleSidebar, "mod+b")}
-          onPress={() => setSidebarOpen(false)}
-        />
-      </WindowTitleBar>
-
-      <Scroll testID="sidebar-scroll" style={{ flex: 1, minWidth: 0 }}>
-        <View style={{ width: "100%", minWidth: 0, overflow: "hidden", paddingBottom: 16 }}>
+        <View
+          style={{
+            width: "100%",
+            minWidth: 0,
+            overflow: "hidden",
+            paddingTop: size.bar + 4,
+            paddingBottom: 16,
+          }}
+        >
           {/* Workspace switcher, New run (⌘N), and Search (⌘K) */}
-          <View style={{ paddingTop: 4, paddingBottom: 4 }}>
+          <View style={{ paddingBottom: 4 }}>
             <DropdownMenu
               placement="bottom"
               align="start"
@@ -589,6 +586,28 @@ export function Sidebar() {
           </If>
         </View>
       </Scroll>
+
+      {/* Title header row aligned level with macOS traffic lights, floating over sidebar-scroll */}
+      <WindowTitleBar
+        testID="sidebar-title-bar"
+        floating
+        scrolled={sidebarScrolled()}
+        style={{
+          height: size.bar,
+          paddingLeft: 12,
+          paddingRight: 10,
+          gap: 10,
+          ...chromeGlass(colors.sidebar),
+        }}
+      >
+        <Text style={{ flex: 1, fontSize: 16, lineHeight: 22, letterSpacing: tracking.title, fontWeight: "600", color: colors.text }}>Marklet</Text>
+        <IconButton
+          icon="sidebar"
+          label={L("Hide sidebar", "收起侧栏")}
+          shortcut={actionShortcutLabel(APP_ACTIONS.toggleSidebar, "mod+b")}
+          onPress={() => setSidebarOpen(false)}
+        />
+      </WindowTitleBar>
 
       {/* Single-row footer: engine health dot + Settings button */}
       <Separator />

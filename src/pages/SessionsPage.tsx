@@ -1,4 +1,4 @@
-import { batch, cleanup, Clipboard, computed, effect, Image, List, reduceMotion, Scroll, signal, Text, View } from "nsh";
+import { batch, cleanup, Clipboard, computed, effect, Image, linkedSignal, List, reduceMotion, Scroll, type ScrollRef, signal, Text, View } from "nsh";
 import { extractAttachmentFilename, fetchAttachmentPreview, isDataImageUri } from "../lib/attachments";
 import { OnboardingBanner } from "../components/OnboardingBanner";
 import {
@@ -31,6 +31,7 @@ import {
   getRunsIncludeDebug,
   getRunsOriginFilter,
   getSelectedDetail,
+  getSelectedTraceId,
   getSessionCatchUpFilter,
   getSessionHideEmpty,
   getSessionSearchQuery,
@@ -274,6 +275,20 @@ export function SessionsPage() {
   const loadingMore = signal(false);
   const savingTest = signal(false);
   const savingEval = signal(false);
+  const viewKey = computed(() => `${isRunDetailOpen()}:${getSelectedTraceId() ?? ""}`);
+  const listScrollY = linkedSignal(() => (void viewKey(), 0));
+  const detailScrollY = linkedSignal(() => (void viewKey(), 0));
+  const listScrolled = computed(() => listScrollY() > 2);
+  const detailScrolled = computed(() => detailScrollY() > 2);
+  let detailScrollRef: ScrollRef | null = null;
+  let lastViewKey = viewKey();
+  effect(() => {
+    const key = viewKey();
+    if (key !== lastViewKey) {
+      lastViewKey = key;
+      detailScrollRef?.scrollTo({ y: 0, animated: false });
+    }
+  });
   const savedTestNotice = signal<{ traceId: string; saved: SaveTestCaseResult } | null>(null);
   const savedEvalNotice = signal<{
     traceId: string;
@@ -547,83 +562,20 @@ export function SessionsPage() {
   };
 
   return (
-    <View style={{ flex: 1 }}>
+    <View style={{ flex: 1, position: "relative" }}>
       <If
         when={isRunDetailOpen()}
         else={
           <>
-            <PageBar
-              testID="sessions-page-bar"
-              title={L("Runs", "运行记录")}
-              sidebarOpen={isSidebarOpen()}
-              onOpenSidebar={() => setSidebarOpen(true)}
-            >
-              <>
-                <Segmented
-                  size="small"
-                  value={
-                    getSessionStatusFilter() as
-                      | "all"
-                      | "waiting_approval"
-                      | "running"
-                      | "completed"
-                      | "failed"
-                  }
-                  options={[
-                    { value: "all", label: L("All", "全部"), testID: "sessions-filter-all" },
-                    { value: "waiting_approval", label: L("Waiting", "待审批"), testID: "sessions-filter-waiting" },
-                    { value: "running", label: L("Running", "运行中"), testID: "sessions-filter-running" },
-                    { value: "completed", label: L("Completed", "已完成"), testID: "sessions-filter-completed" },
-                    { value: "failed", label: L("Failed", "失败"), testID: "sessions-filter-failed" },
-                  ]}
-                  onChange={(st) => void setSessionFilters({ status: st })}
-                />
-                <SearchField
-                  value={getSessionSearchQuery()}
-                  placeholder={L("Filter runs…", "筛选运行记录…")}
-                  onChange={(q) => {
-                    batch(() => {
-                      storeSignals.sessionSearchQuery.set(q);
-                      storeSignals.sessionsPageLimit.set(100);
-                    });
-                    if (sessionSearchTimer) clearTimeout(sessionSearchTimer);
-                    sessionSearchTimer = setTimeout(() => {
-                      sessionSearchTimer = null;
-                      void refreshSessions();
-                    }, 200);
-                  }}
-                  onSubmit={() => {
-                    if (sessionSearchTimer) {
-                      clearTimeout(sessionSearchTimer);
-                      sessionSearchTimer = null;
-                    }
-                    void refreshSessions();
-                  }}
-                  onClear={() => {
-                    if (sessionSearchTimer) {
-                      clearTimeout(sessionSearchTimer);
-                      sessionSearchTimer = null;
-                    }
-                    void setSessionFilters({ q: "" });
-                  }}
-                  style={{ width: 220 }}
-                />
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon="plus"
-                  label={L("New run", "新建运行")}
-                  testID="sessions-new-run-btn"
-                  onPress={() => setNewRunModalOpen(true)}
-                />
-              </>
-            </PageBar>
-
             <List
+              testID="sessions-list"
               each={runEntries()}
               keyExtractor={(entry) => entry.key}
               estimatedItemSize={compact() ? 56 : 74}
               style={{ flex: 1 }}
+              contentStyle={{ paddingTop: size.bar }}
+              scrollbarInset={{ top: size.bar }}
+              onScroll={(e) => listScrollY.set(e.offset.y)}
               header={
                 <View
                   style={{
@@ -918,99 +870,89 @@ export function SessionsPage() {
                 );
               }}
             </List>
+
+            <PageBar
+              testID="sessions-page-bar"
+              floating
+              scrolled={listScrolled()}
+              title={L("Runs", "运行记录")}
+              sidebarOpen={isSidebarOpen()}
+              onOpenSidebar={() => setSidebarOpen(true)}
+            >
+              <>
+                <Segmented
+                  size="small"
+                  value={
+                    getSessionStatusFilter() as
+                      | "all"
+                      | "waiting_approval"
+                      | "running"
+                      | "completed"
+                      | "failed"
+                  }
+                  options={[
+                    { value: "all", label: L("All", "全部"), testID: "sessions-filter-all" },
+                    { value: "waiting_approval", label: L("Waiting", "待审批"), testID: "sessions-filter-waiting" },
+                    { value: "running", label: L("Running", "运行中"), testID: "sessions-filter-running" },
+                    { value: "completed", label: L("Completed", "已完成"), testID: "sessions-filter-completed" },
+                    { value: "failed", label: L("Failed", "失败"), testID: "sessions-filter-failed" },
+                  ]}
+                  onChange={(st) => void setSessionFilters({ status: st })}
+                />
+                <SearchField
+                  value={getSessionSearchQuery()}
+                  placeholder={L("Filter runs…", "筛选运行记录…")}
+                  onChange={(q) => {
+                    batch(() => {
+                      storeSignals.sessionSearchQuery.set(q);
+                      storeSignals.sessionsPageLimit.set(100);
+                    });
+                    if (sessionSearchTimer) clearTimeout(sessionSearchTimer);
+                    sessionSearchTimer = setTimeout(() => {
+                      sessionSearchTimer = null;
+                      void refreshSessions();
+                    }, 200);
+                  }}
+                  onSubmit={() => {
+                    if (sessionSearchTimer) {
+                      clearTimeout(sessionSearchTimer);
+                      sessionSearchTimer = null;
+                    }
+                    void refreshSessions();
+                  }}
+                  onClear={() => {
+                    if (sessionSearchTimer) {
+                      clearTimeout(sessionSearchTimer);
+                      sessionSearchTimer = null;
+                    }
+                    void setSessionFilters({ q: "" });
+                  }}
+                  style={{ width: 220 }}
+                />
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon="plus"
+                  label={L("New run", "新建运行")}
+                  testID="sessions-new-run-btn"
+                  onPress={() => setNewRunModalOpen(true)}
+                />
+              </>
+            </PageBar>
           </>
         }
       >
-        <PageBar
-          back={{ label: L("Runs", "运行记录"), onPress: closeRunDetail }}
-          title={
-            detail()
-              ? wfTitleOrName(detail()!.run.workflow_name)
-              : L("Run detail", "运行详情")
-          }
-          sidebarOpen={isSidebarOpen()}
-          onOpenSidebar={() => setSidebarOpen(true)}
-        >
-          <>
-            <If
-              when={
-                detail()?.run.status === "queued" ||
-                detail()?.run.status === "running" ||
-                detail()?.run.status === "waiting_approval" ||
-                detail()?.run.status === "waiting_input"
-              }
-            >
-              <Button
-                variant="ghost"
-                tone="danger"
-                size="sm"
-                icon="stop"
-                label={L("Cancel run", "中止运行")}
-                loading={cancelling()}
-                testID="cancel-run-btn"
-                onPress={() => void handleCancelRun()}
-              />
-            </If>
-            <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
-              <Button
-                variant="ghost"
-                size="sm"
-                icon="edit"
-                label={L("Open in editor", "在编辑器中打开")}
-                testID="run-open-editor-btn"
-                onPress={() => void openWorkflowEditor(detail()!.run.workflow_name)}
-              />
-            </If>
-            <Button
-              variant="ghost"
-              size="sm"
-              icon="refresh"
-              label={L("Re-run with same input", "用相同输入重新运行")}
-              loading={rerunning()}
-              disabled={!detail()}
-              testID="run-rerun-btn"
-              onPress={() => void handleRerun()}
-            />
-            <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
-              <Button
-                variant="ghost"
-                size="sm"
-                icon="check"
-                label={L("Save as test", "存为测试")}
-                loading={savingTest()}
-                disabled={!detail() || !isTerminalRunStatus(detail()!.run.status)}
-                testID="run-save-test-btn"
-                onPress={() => void handleSaveAsTest()}
-              />
-            </If>
-            <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
-              <Button
-                variant="ghost"
-                size="sm"
-                icon="award"
-                label={L("Add to Eval Suite", "加入评测集")}
-                loading={savingEval()}
-                disabled={!detail() || !isTerminalRunStatus(detail()!.run.status)}
-                testID="run-add-eval-btn"
-                onPress={() => void handleAddToEvalSuite()}
-              />
-            </If>
-            <IconButton
-              icon="copy"
-              label={L("Copy Run ID", "复制运行 ID")}
-              testID="run-copy-id-btn"
-              onPress={() => {
-                const tid = detail()?.run.trace_id;
-                if (tid) {
-                  void Clipboard.write({ text: tid });
-                  pushToast({ title: L("Run ID copied", "已复制运行 ID"), tone: "info" });
-                }
-              }}
-            />
-          </>
-        </PageBar>
-
-        <Scroll style={{ flex: 1 }} contentStyle={pageContent}>
+        <>
+          <Scroll
+            ref={(r) => {
+              detailScrollRef = r;
+            }}
+            testID="run-detail-scroll"
+            style={{ flex: 1 }}
+            contentStyle={{ ...pageContent, paddingTop: size.bar }}
+            scrollbarInset={{ top: size.bar }}
+            onScroll={(e) => detailScrollY.set(e.offset.y)}
+          >
           <Column gap={compact() ? 20 : 28}>
             <If
               when={Boolean(detail())}
@@ -1346,7 +1288,100 @@ export function SessionsPage() {
               </View>
             </If>
           </Column>
-        </Scroll>
+          </Scroll>
+
+          <PageBar
+            testID="run-detail-page-bar"
+            floating
+            scrolled={detailScrolled()}
+            back={{ label: L("Runs", "运行记录"), onPress: closeRunDetail }}
+            title={
+              detail()
+                ? wfTitleOrName(detail()!.run.workflow_name)
+                : L("Run detail", "运行详情")
+            }
+            sidebarOpen={isSidebarOpen()}
+            onOpenSidebar={() => setSidebarOpen(true)}
+          >
+            <>
+              <If
+                when={
+                  detail()?.run.status === "queued" ||
+                  detail()?.run.status === "running" ||
+                  detail()?.run.status === "waiting_approval" ||
+                  detail()?.run.status === "waiting_input"
+                }
+              >
+                <Button
+                  variant="ghost"
+                  tone="danger"
+                  size="sm"
+                  icon="stop"
+                  label={L("Cancel run", "中止运行")}
+                  loading={cancelling()}
+                  testID="cancel-run-btn"
+                  onPress={() => void handleCancelRun()}
+                />
+              </If>
+              <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon="edit"
+                  label={L("Open in editor", "在编辑器中打开")}
+                  testID="run-open-editor-btn"
+                  onPress={() => void openWorkflowEditor(detail()!.run.workflow_name)}
+                />
+              </If>
+              <Button
+                variant="ghost"
+                size="sm"
+                icon="refresh"
+                label={L("Re-run with same input", "用相同输入重新运行")}
+                loading={rerunning()}
+                disabled={!detail()}
+                testID="run-rerun-btn"
+                onPress={() => void handleRerun()}
+              />
+              <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon="check"
+                  label={L("Save as test", "存为测试")}
+                  loading={savingTest()}
+                  disabled={!detail() || !isTerminalRunStatus(detail()!.run.status)}
+                  testID="run-save-test-btn"
+                  onPress={() => void handleSaveAsTest()}
+                />
+              </If>
+              <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon="award"
+                  label={L("Add to Eval Suite", "加入评测集")}
+                  loading={savingEval()}
+                  disabled={!detail() || !isTerminalRunStatus(detail()!.run.status)}
+                  testID="run-add-eval-btn"
+                  onPress={() => void handleAddToEvalSuite()}
+                />
+              </If>
+              <IconButton
+                icon="copy"
+                label={L("Copy Run ID", "复制运行 ID")}
+                testID="run-copy-id-btn"
+                onPress={() => {
+                  const tid = detail()?.run.trace_id;
+                  if (tid) {
+                    void Clipboard.write({ text: tid });
+                    pushToast({ title: L("Run ID copied", "已复制运行 ID"), tone: "info" });
+                  }
+                }}
+              />
+            </>
+          </PageBar>
+        </>
       </If>
     </View>
   );

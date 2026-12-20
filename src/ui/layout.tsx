@@ -71,6 +71,8 @@ function splitTitleBarStyle(style?: ViewStyle): { outer: ViewStyle; inner: ViewS
 /** Native window title bar wrapper (`nsh/base`'s `TitleBar`) handling drag, double-click zoom, and traffic-light insets. */
 export function WindowTitleBar(props: {
   testID?: string;
+  floating?: boolean;
+  scrolled?: boolean;
   style?: ViewStyle;
   children?: JSX.Element;
 }) {
@@ -82,6 +84,22 @@ export function WindowTitleBar(props: {
       style={{
         minHeight: size.bar,
         alignItems: "center",
+        ...(props.floating
+          ? {
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+              zIndex: 10,
+            }
+          : {}),
+        ...(props.scrolled !== undefined
+          ? {
+              ...scrollEdgeSep(props.scrolled),
+              transitionProperty: "border-color",
+              transitionDuration: duration.quick,
+            }
+          : {}),
         ...splitTitleBarStyle(props.style).outer,
       }}
     >
@@ -160,6 +178,8 @@ export function PageBar(props: {
   back?: { label: string; onPress: () => void };
   sidebarOpen?: boolean;
   onOpenSidebar?: () => void;
+  floating?: boolean;
+  scrolled?: boolean;
   testID?: string;
   children?: JSX.Element;
 }) {
@@ -168,11 +188,13 @@ export function PageBar(props: {
   return (
     <WindowTitleBar
       testID={props.testID}
+      floating={props.floating}
+      scrolled={props.floating ? Boolean(props.scrolled) : undefined}
       style={{
         height: size.bar,
         paddingLeft: 24,
         paddingRight: 16,
-        ...scrollEdgeSep(),
+        ...(!props.floating ? scrollEdgeSep() : {}),
         ...chromeGlass(colors.background),
       }}
     >

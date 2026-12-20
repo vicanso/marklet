@@ -1,4 +1,4 @@
-import { cleanup, effect, Scroll, signal, untracked, View } from "nsh";
+import { cleanup, computed, effect, linkedSignal, Scroll, signal, untracked, View } from "nsh";
 import { L } from "../lib/i18n";
 import { getEditorFontSize } from "../lib/preferences";
 import {
@@ -44,7 +44,7 @@ import type {
   ToolConfig,
   ToolTestResult,
 } from "../store/types";
-import { CodeEditor, pushToast } from "../ui";
+import { CodeEditor, pushToast, size } from "../ui";
 import { BackgroundServicesView } from "./tools/BackgroundServicesView";
 import { ConnectionsListView } from "./tools/ConnectionsListView";
 import {
@@ -72,6 +72,13 @@ export function ToolsMcpPage() {
   const showToolsYaml = signal(false);
   const showConnectionsYaml = signal(false);
   const showServicesYaml = signal(false);
+  const isShowingYaml = () =>
+    (tab() === "connections" && showConnectionsYaml()) ||
+    (tab() === "tools" && showToolsYaml()) ||
+    (tab() === "services" && showServicesYaml());
+  const viewKey = computed(() => `${tab()}:${isShowingYaml()}`);
+  const scrollY = linkedSignal(() => (void viewKey(), 0));
+  const isScrolled = computed(() => scrollY() > 2);
 
   const toolSearch = signal("");
   const selectedToolName = signal<string | null>(null);
@@ -413,35 +420,24 @@ export function ToolsMcpPage() {
 
   return (
     <View style={{ flex: 1 }}>
-      <ToolsPageHeader
-        tab={tab()}
-        showConnectionsYaml={showConnectionsYaml()}
-        showToolsYaml={showToolsYaml()}
-        showServicesYaml={showServicesYaml()}
-        savingConnYaml={savingConnYaml()}
-        savingToolsYaml={savingYaml()}
-        savingServicesYaml={savingServicesYaml()}
-        generatingTypes={generatingTypes()}
-        onSelectTab={(next) => setToolsTab(next)}
-        onToggleConnectionsYaml={() => showConnectionsYaml.set(!showConnectionsYaml())}
-        onNewConnection={openNewConn}
-        onSaveConnectionsYaml={() => void handleSaveConnectionsYaml()}
-        onGenerateTypes={() => void handleGenerateTypes()}
-        onToggleToolsYaml={() => showToolsYaml.set(!showToolsYaml())}
-        onNewTool={openNewTool}
-        onSaveToolsYaml={() => void handleSaveToolsYaml()}
-        onAddMcp={openNewMcp}
-        onToggleServicesYaml={() => showServicesYaml.set(!showServicesYaml())}
-        onNewService={openNewService}
-        onSaveServicesYaml={() => void handleSaveServicesYaml()}
-        onRefreshServices={() => void refreshServices()}
-      />
-
-      <If when={tab() === "connections"}>
-        <If
-          when={showConnectionsYaml()}
-          else={
-            <Scroll style={{ flex: 1 }}>
+      <View
+        style={{
+          flex: 1,
+          position: "relative",
+          flexDirection: isShowingYaml() ? "column-reverse" : "column",
+        }}
+      >
+        <If when={tab() === "connections"}>
+          <If
+            when={showConnectionsYaml()}
+            else={
+              <Scroll
+                testID="tools-connections-scroll"
+                style={{ flex: 1 }}
+                contentStyle={{ paddingTop: size.bar }}
+                scrollbarInset={{ top: size.bar }}
+                onScroll={(e) => scrollY.set(e.offset.y)}
+              >
               <ConnectionsListView
                 connections={getConnections()}
                 diagnostics={getConnectionDiagnostics()}
@@ -470,7 +466,13 @@ export function ToolsMcpPage() {
         <If
           when={showToolsYaml()}
           else={
-            <Scroll style={{ flex: 1 }}>
+            <Scroll
+              testID="tools-registry-scroll"
+              style={{ flex: 1 }}
+              contentStyle={{ paddingTop: size.bar }}
+              scrollbarInset={{ top: size.bar }}
+              onScroll={(e) => scrollY.set(e.offset.y)}
+            >
               <ToolsRegistryView
                 allTools={getTools()}
               builtinTools={toolViews().builtinTools}
@@ -536,7 +538,13 @@ export function ToolsMcpPage() {
         <If
           when={showServicesYaml()}
           else={
-            <Scroll style={{ flex: 1 }}>
+            <Scroll
+              testID="tools-services-scroll"
+              style={{ flex: 1 }}
+              contentStyle={{ paddingTop: size.bar }}
+              scrollbarInset={{ top: size.bar }}
+              onScroll={(e) => scrollY.set(e.offset.y)}
+            >
               <BackgroundServicesView
                 services={getManagedServices()}
                 serviceStatuses={getServiceStatuses()}
@@ -564,6 +572,34 @@ export function ToolsMcpPage() {
           />
         </If>
       </If>
+
+        <ToolsPageHeader
+          testID="tools-page-bar"
+          floating={!isShowingYaml()}
+          scrolled={!isShowingYaml() && isScrolled()}
+          tab={tab()}
+          showConnectionsYaml={showConnectionsYaml()}
+          showToolsYaml={showToolsYaml()}
+          showServicesYaml={showServicesYaml()}
+          savingConnYaml={savingConnYaml()}
+          savingToolsYaml={savingYaml()}
+          savingServicesYaml={savingServicesYaml()}
+          generatingTypes={generatingTypes()}
+          onSelectTab={(next) => setToolsTab(next)}
+          onToggleConnectionsYaml={() => showConnectionsYaml.set(!showConnectionsYaml())}
+          onNewConnection={openNewConn}
+          onSaveConnectionsYaml={() => void handleSaveConnectionsYaml()}
+          onGenerateTypes={() => void handleGenerateTypes()}
+          onToggleToolsYaml={() => showToolsYaml.set(!showToolsYaml())}
+          onNewTool={openNewTool}
+          onSaveToolsYaml={() => void handleSaveToolsYaml()}
+          onAddMcp={openNewMcp}
+          onToggleServicesYaml={() => showServicesYaml.set(!showServicesYaml())}
+          onNewService={openNewService}
+          onSaveServicesYaml={() => void handleSaveServicesYaml()}
+          onRefreshServices={() => void refreshServices()}
+        />
+      </View>
 
       <ToolsPageModals
         connDialogOpen={connDialogOpen()}

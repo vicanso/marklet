@@ -78,6 +78,8 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
   const togglingScheduleName = signal<string | null>(null);
   const resumingAutorunName = signal<string | null>(null);
   const fetchedTriggersByKey = signal<Record<string, TriggerConfig[]>>({});
+  const scrollY = signal(0);
+  const isScrolled = computed(() => scrollY() > 2);
   const requestedTriggerKeys = new Set<string>();
 
   const isCompact = () => getUiDensity() === "compact";
@@ -254,23 +256,14 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
   };
 
   return (
-    <>
-      <PageBar
-        title={L("Workflows", "工作流")}
-        sidebarOpen={isSidebarOpen()}
-        onOpenSidebar={() => setSidebarOpen(true)}
+    <View style={{ flex: 1, position: "relative" }}>
+      <Scroll
+        testID="workflows-directory-scroll"
+        style={{ flex: 1 }}
+        contentStyle={{ paddingTop: size.bar }}
+        scrollbarInset={{ top: size.bar }}
+        onScroll={(e) => scrollY.set(e.offset.y)}
       >
-        <Button
-          size="sm"
-          variant="primary"
-          icon="plus"
-          label={L("New workflow", "新建工作流")}
-          testID="new-workflow-btn"
-          onPress={props.onOpenNewWorkflow}
-        />
-      </PageBar>
-
-      <Scroll style={{ flex: 1 }}>
         <Column gap={14}>
           <If when={getWorkflows().length > 0}>
             <View
@@ -724,6 +717,24 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
           </If>
         </Column>
       </Scroll>
-    </>
+
+      <PageBar
+        testID="workflows-directory-page-bar"
+        floating
+        scrolled={isScrolled()}
+        title={L("Workflows", "工作流")}
+        sidebarOpen={isSidebarOpen()}
+        onOpenSidebar={() => setSidebarOpen(true)}
+      >
+        <Button
+          size="sm"
+          variant="primary"
+          icon="plus"
+          label={L("New workflow", "新建工作流")}
+          testID="new-workflow-btn"
+          onPress={props.onOpenNewWorkflow}
+        />
+      </PageBar>
+    </View>
   );
 }

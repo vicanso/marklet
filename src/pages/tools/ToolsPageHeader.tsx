@@ -120,6 +120,9 @@ export function ToolsPageModals(props: {
 }
 
 export function ToolsPageHeader(props: {
+  testID?: string;
+  floating?: boolean;
+  scrolled?: boolean;
   tab: ToolsPageTab;
   showConnectionsYaml: boolean;
   showToolsYaml: boolean;
@@ -144,6 +147,9 @@ export function ToolsPageHeader(props: {
 }) {
   return (
     <PageBar
+      testID={props.testID}
+      floating={props.floating}
+      scrolled={props.scrolled}
       title={L("Tools & Connections", "工具与连接")}
       sidebarOpen={isSidebarOpen()}
       onOpenSidebar={() => setSidebarOpen(true)}

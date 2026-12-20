@@ -10732,6 +10732,8 @@ test("reduced transparency and high contrast tokens adapt glass, edges, cardEdge
     expect(edge.rest).toBe(0.11);
     expect(edge.hover).toBe(0.18);
     expect(scrollEdgeSep().borderBottomWidth).toBe(0.5);
+    expect(scrollEdgeSep(false).borderBottomWidth).toBe(0.5);
+    expect(scrollEdgeSep(false).borderBottomColor).toBe("transparent");
 
     const baseCardEdge = cardEdge();
     const baseFocus = focusRing();
@@ -10764,6 +10766,8 @@ test("reduced transparency and high contrast tokens adapt glass, edges, cardEdge
     expect(edge.rest).toBe(0.28);
     expect(edge.hover).toBe(0.42);
     expect(scrollEdgeSep().borderBottomWidth).toBe(1);
+    expect(scrollEdgeSep(false).borderBottomWidth).toBe(1);
+    expect(scrollEdgeSep(false).borderBottomColor).toBe("transparent");
     expect(cardEdge()).not.toBe(baseCardEdge);
     expect(cardEdge()).toContain("24%");
     expect(focusRing().outlineColor).not.toBe(baseFocus.outlineColor);
@@ -10792,6 +10796,94 @@ test("reduced transparency and high contrast tokens adapt glass, edges, cardEdge
     resetPreferences();
   }
 });
+
+test(
+  "floating translucent PageBar and Sidebar header show scroll-edge hairline on scroll, reset on tab switch, and step aside for YAML CodeEditor",
+  async () => {
+    const isTransparentBorder = (color?: string) => !color || color.toLowerCase().endsWith("00");
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 620,
+      reducedMotion: true,
+    });
+    try {
+      await app.waitFor("id:overview-page-bar", { timeout: 15_000 });
+      await app.waitFor("id:overview-scroll", { timeout: 10_000 });
+
+      // 1. Overview floating PageBar sits at y=0 over full-height Scroll with transparent bottom hairline at rest
+      const overviewBar = app.layout("id:overview-page-bar")!;
+      const overviewScroll = app.layout("id:overview-scroll")!;
+      expect(overviewBar.y).toBe(0);
+      expect(overviewBar.height).toBe(52);
+      expect(overviewScroll.y).toBe(0);
+      expect(isTransparentBorder(app.viewStyle("id:overview-page-bar")?.borderColors?.[2])).toBe(
+        true,
+      );
+
+      // 2. Settings floating PageBar reveals hairline on scroll, keeps pointer events above Scroll, and resets on tab switch
+      await app.press("id:nav-settings");
+      await app.waitFor("id:settings-page-bar", { timeout: 10_000 });
+      await app.waitFor("id:settings-scroll", { timeout: 10_000 });
+      expect(isTransparentBorder(app.viewStyle("id:settings-page-bar")?.borderColors?.[2])).toBe(
+        true,
+      );
+
+      await app.scroll("id:settings-scroll", 160);
+      await app.waitUntil(
+        () => !isTransparentBorder(app.viewStyle("id:settings-page-bar")?.borderColors?.[2]),
+        { timeout: 5_000 },
+      );
+
+      await app.press("id:settings-tab-models");
+      await app.waitUntil(
+        () => isTransparentBorder(app.viewStyle("id:settings-page-bar")?.borderColors?.[2]),
+        { timeout: 5_000 },
+      );
+
+      // 3. Tools & Connections floats over list Scroll, and switches to non-floating flow above full-bleed YAML CodeEditor
+      await app.press("id:nav-tools");
+      await app.waitFor("id:tools-page-bar", { timeout: 10_000 });
+      await app.press("id:tools-tab-connections");
+      await app.waitFor("id:tools-connections-scroll", { timeout: 10_000 });
+      expect(app.layout("id:tools-page-bar")?.y).toBe(0);
+      expect(app.layout("id:tools-connections-scroll")?.y).toBe(0);
+      expect(isTransparentBorder(app.viewStyle("id:tools-page-bar")?.borderColors?.[2])).toBe(true);
+
+      await app.press("id:tools-overflow-menu-btn");
+      await app.waitFor("id:connections-yaml-toggle", { timeout: 5_000 });
+      await app.press("id:connections-yaml-toggle");
+      await app.waitFor("id:connections-yaml-editor", { timeout: 10_000 });
+
+      const yamlBar = app.layout("id:tools-page-bar")!;
+      const yamlEditor = app.layout("id:connections-yaml-editor")!;
+      expect(yamlBar.y).toBe(0);
+      expect(yamlEditor.y).toBeGreaterThanOrEqual(yamlBar.height);
+      expect(isTransparentBorder(app.viewStyle("id:tools-page-bar")?.borderColors?.[2])).toBe(
+        false,
+      );
+
+      // 4. Sidebar floating WindowTitleBar glides over sidebar-scroll and triggers scroll-edge hairline
+      await app.setViewport(1320, 260);
+      await app.wait(60);
+      expect(app.layout("id:sidebar-title-bar")?.y).toBe(0);
+      expect(app.layout("id:sidebar-scroll")?.y).toBe(0);
+      expect(isTransparentBorder(app.viewStyle("id:sidebar-title-bar")?.borderColors?.[2])).toBe(
+        true,
+      );
+
+      await app.scroll("id:sidebar-scroll", 70);
+      await app.waitUntil(
+        () => !isTransparentBorder(app.viewStyle("id:sidebar-title-bar")?.borderColors?.[2]),
+        { timeout: 5_000 },
+      );
+      expect(app.layout("id:workspace-switcher")!.y).toBeLessThan(52);
+    } finally {
+      app.dispose();
+    }
+  },
+  45_000,
+);
 
 
 

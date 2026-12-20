@@ -1,4 +1,4 @@
-import { effect, reduceMotion, Scroll, signal, Text, View, type ViewRef } from "nsh";
+import { computed, effect, reduceMotion, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { OnboardingBanner } from "../components/OnboardingBanner";
 import { L } from "../lib/i18n";
 import { getOnboardingDismissed, getUiDensity } from "../lib/preferences";
@@ -61,9 +61,11 @@ import {
   Icon,
   IconButton,
   PageBar,
+  pageContent,
   PageHeader,
   pushToast,
   Segmented,
+  size,
 } from "../ui";
 import {
   OverviewDailyTrendSection,
@@ -83,6 +85,8 @@ import { OverviewSinceLastVisitSection } from "./overview/OverviewSinceLastVisit
 export function OverviewPage() {
   const serviceActionId = signal<string | null>(null);
   const usageCostOpen = signal(false);
+  const scrollY = signal(0);
+  const isScrolled = computed(() => scrollY() > 2);
   let problemsSectionRef: ViewRef | null = null;
 
   effect(() => {
@@ -278,51 +282,14 @@ export function OverviewPage() {
   };
 
   return (
-    <View testID="overview-page" style={{ flex: 1 }}>
-      <PageBar
-        title={L("Overview", "概览")}
-        sidebarOpen={isSidebarOpen()}
-        onOpenSidebar={() => setSidebarOpen(true)}
+    <View testID="overview-page" style={{ flex: 1, position: "relative" }}>
+      <Scroll
+        testID="overview-scroll"
+        style={{ flex: 1 }}
+        contentStyle={{ ...pageContent, paddingTop: size.bar }}
+        scrollbarInset={{ top: size.bar }}
+        onScroll={(e) => scrollY.set(e.offset.y)}
       >
-        <>
-          <Segmented
-            size="small"
-            value={getStatsRange()}
-            options={[
-              { value: "today", label: L("Today", "今天"), testID: "overview-range-today" },
-              { value: "7d", label: L("7d", "7天"), testID: "overview-range-7d" },
-              { value: "30d", label: L("30d", "30天"), testID: "overview-range-30d" },
-              { value: "all", label: L("All", "全部"), testID: "overview-range-all" },
-            ]}
-            onChange={(v) => void setStatsRange(v as StatsRange)}
-          />
-          <Segmented
-            size="small"
-            value={getStatsScope()}
-            options={[
-              { value: "workspace", label: L("Workspace", "当前工作区"), testID: "overview-scope-workspace" },
-              { value: "all", label: L("All", "全部工作区"), testID: "overview-scope-all" },
-            ]}
-            onChange={(v) => void setStatsScope(v as StatsScope)}
-          />
-          <IconButton
-            icon="refresh"
-            label={L("Refresh overview", "刷新概览")}
-            testID="overview-refresh-btn"
-            onPress={handleRefreshOverview}
-          />
-          <Button
-            variant="primary"
-            size="sm"
-            icon="plus"
-            label={L("New run", "新建运行")}
-            testID="overview-new-run-btn"
-            onPress={() => setNewRunModalOpen(true)}
-          />
-        </>
-      </PageBar>
-
-      <Scroll style={{ flex: 1 }}>
         <Column max={880} gap={compact() ? 18 : 24}>
           <PageHeader>
             <>
@@ -499,6 +466,52 @@ export function OverviewPage() {
           </View>
         </Column>
       </Scroll>
+
+      <PageBar
+        testID="overview-page-bar"
+        floating
+        scrolled={isScrolled()}
+        title={L("Overview", "概览")}
+        sidebarOpen={isSidebarOpen()}
+        onOpenSidebar={() => setSidebarOpen(true)}
+      >
+        <>
+          <Segmented
+            size="small"
+            value={getStatsRange()}
+            options={[
+              { value: "today", label: L("Today", "今天"), testID: "overview-range-today" },
+              { value: "7d", label: L("7d", "7天"), testID: "overview-range-7d" },
+              { value: "30d", label: L("30d", "30天"), testID: "overview-range-30d" },
+              { value: "all", label: L("All", "全部"), testID: "overview-range-all" },
+            ]}
+            onChange={(v) => void setStatsRange(v as StatsRange)}
+          />
+          <Segmented
+            size="small"
+            value={getStatsScope()}
+            options={[
+              { value: "workspace", label: L("Workspace", "当前工作区"), testID: "overview-scope-workspace" },
+              { value: "all", label: L("All", "全部工作区"), testID: "overview-scope-all" },
+            ]}
+            onChange={(v) => void setStatsScope(v as StatsScope)}
+          />
+          <IconButton
+            icon="refresh"
+            label={L("Refresh overview", "刷新概览")}
+            testID="overview-refresh-btn"
+            onPress={handleRefreshOverview}
+          />
+          <Button
+            variant="primary"
+            size="sm"
+            icon="plus"
+            label={L("New run", "新建运行")}
+            testID="overview-new-run-btn"
+            onPress={() => setNewRunModalOpen(true)}
+          />
+        </>
+      </PageBar>
     </View>
   );
 }

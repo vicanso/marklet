@@ -1,4 +1,4 @@
-import { effect, Scroll, signal, View } from "nsh";
+import { computed, effect, linkedSignal, Scroll, type ScrollRef, signal, View } from "nsh";
 import { ModelEditorDialog } from "../components/ModelEditorDialog";
 import { NetworkEditorDialog } from "../components/NetworkEditorDialog";
 import { QuickRunPresetDialog } from "../components/QuickRunPresetDialog";
@@ -27,6 +27,7 @@ import {
   PageBar,
   pushToast,
   Segmented,
+  size,
 } from "../ui";
 import { CustomizeSettingsTab, GeneralSettingsTab } from "./settings/GeneralAndCustomizeTabs";
 import { EngineSettingsTab, ModelsSettingsTab } from "./settings/ModelsAndEngineTabs";
@@ -48,6 +49,7 @@ export function SettingsPage() {
   const editingSecretVal = signal("");
   const editingSecretRemark = signal("");
   const editingSecretExists = signal(false);
+  let scrollRef: ScrollRef | null = null;
 
   // Sync external tab jumps (e.g., OnboardingBanner -> Models, Sidebar -> Workspaces)
   let lastStoreTab = getSettingsTab();
@@ -68,12 +70,23 @@ export function SettingsPage() {
     }
   });
 
-  const activeTab = (): SettingsViewTab => {
+  const activeTab = computed<SettingsViewTab>(() => {
     if (isCustomizeTabActive()) return "customize";
     const tab = getSettingsTab();
     if (tab === "gallery" && !getShowDevGallery()) return "general";
     return tab;
-  };
+  });
+  const scrollY = linkedSignal(() => (void activeTab(), 0));
+  const isScrolled = computed(() => scrollY() > 2);
+
+  let lastActiveTab: SettingsViewTab = activeTab();
+  effect(() => {
+    const cur = activeTab();
+    if (cur !== lastActiveTab) {
+      lastActiveTab = cur;
+      scrollRef?.scrollTo({ y: 0, animated: false });
+    }
+  });
 
   const handleSelectTab = (next: SettingsViewTab) => {
     if (next === "customize") {
@@ -126,21 +139,17 @@ export function SettingsPage() {
   };
 
   return (
-    <View style={{ flex: 1 }}>
-      <PageBar
-        title={L("Settings", "设置")}
-        sidebarOpen={isSidebarOpen()}
-        onOpenSidebar={() => setSidebarOpen(true)}
+    <View style={{ flex: 1, position: "relative" }}>
+      <Scroll
+        ref={(r) => {
+          scrollRef = r;
+        }}
+        testID="settings-scroll"
+        style={{ flex: 1 }}
+        contentStyle={{ paddingTop: size.bar }}
+        scrollbarInset={{ top: size.bar }}
+        onScroll={(e) => scrollY.set(e.offset.y)}
       >
-        <Segmented
-          size="small"
-          value={activeTab()}
-          options={tabOptions()}
-          onChange={(id) => handleSelectTab(id as SettingsViewTab)}
-        />
-      </PageBar>
-
-      <Scroll style={{ flex: 1 }}>
         <Column max={activeTab() === "gallery" ? 760 : 720}>
           <If when={activeTab() === "general"}>
             <GeneralSettingsTab />
@@ -202,6 +211,22 @@ export function SettingsPage() {
           </If>
         </Column>
       </Scroll>
+
+      <PageBar
+        testID="settings-page-bar"
+        floating
+        scrolled={isScrolled()}
+        title={L("Settings", "设置")}
+        sidebarOpen={isSidebarOpen()}
+        onOpenSidebar={() => setSidebarOpen(true)}
+      >
+        <Segmented
+          size="small"
+          value={activeTab()}
+          options={tabOptions()}
+          onChange={(id) => handleSelectTab(id as SettingsViewTab)}
+        />
+      </PageBar>
 
       <If when={modelDialogOpen()}>
         <ModelEditorDialog
