@@ -551,6 +551,7 @@ export interface UnifiedToolInfo {
   parameters: unknown;
   output_schema?: Record<string, unknown> | null;
   require_approval: boolean;
+  side_effect: boolean;
   approval_timeout_ms?: number | null;
   timeout_ms: number;
   max_output_chars: number;
@@ -588,6 +589,7 @@ export interface ToolConfig {
   timeout_ms: number;
   max_output_chars: number;
   require_approval: boolean;
+  side_effect?: boolean;
   approval_timeout?: string | null;
   parameters?: Record<string, unknown> | null;
   output_schema?: Record<string, unknown> | null;

@@ -152,12 +152,280 @@ pub fn is_inline_shell_script_arg(
     )
 }
 
+#[derive(Clone)]
+pub(crate) struct SubprocessStreamSink {
+    pub trace_id: String,
+    pub session_id: String,
+    pub step_id: String,
+    pub events_tx: tokio::sync::broadcast::Sender<crate::engine::events::RunEvent>,
+}
+
+impl SubprocessStreamSink {
+    pub(crate) fn from_step_meta(
+        meta: Option<&crate::registry::connections::StepExecMeta>,
+    ) -> Option<Self> {
+        let m = meta?;
+        let tx = m.events_tx.clone()?;
+        if m.trace_id.is_empty() || m.step_id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            trace_id: m.trace_id.clone(),
+            session_id: m.session_id.clone(),
+            step_id: m.step_id.clone(),
+            events_tx: tx,
+        })
+    }
+
+    pub(crate) fn emit(&self, delta: String) {
+        if delta.is_empty() {
+            return;
+        }
+        let _ = self
+            .events_tx
+            .send(crate::engine::events::RunEvent::StepStreamDelta {
+                trace_id: self.trace_id.clone(),
+                session_id: self.session_id.clone(),
+                step_id: self.step_id.clone(),
+                delta,
+            });
+    }
+}
+
+fn suffix_prefix_len(text: &str, marker: &str) -> usize {
+    let max_check = text.len().min(marker.len().saturating_sub(1));
+    for len in (1..=max_check).rev() {
+        let start = text.len() - len;
+        if text.is_char_boundary(start) && marker.starts_with(&text[start..]) {
+            return len;
+        }
+    }
+    0
+}
+
+fn flush_secret_buffered(
+    chunk: &str,
+    force_eof: bool,
+    redactor: Option<&SecretRedactor>,
+    sink: &SubprocessStreamSink,
+    secret_pending: &mut String,
+) {
+    if !chunk.is_empty() {
+        secret_pending.push_str(chunk);
+    }
+    if secret_pending.is_empty() {
+        return;
+    }
+    let redacted = match redactor {
+        Some(r) => r.redact_str(secret_pending),
+        None => std::mem::take(secret_pending),
+    };
+    if force_eof {
+        secret_pending.clear();
+        sink.emit(redacted);
+        return;
+    }
+    let hold = redactor
+        .map(|r| r.trailing_partial_secret_len(&redacted))
+        .unwrap_or(0);
+    let split_at = redacted.len().saturating_sub(hold);
+    if split_at > 0 {
+        sink.emit(redacted[..split_at].to_string());
+    }
+    *secret_pending = redacted[split_at..].to_string();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_filtered_text(
+    text: &str,
+    force_eof: bool,
+    suppress_marker: Option<&'static str>,
+    marker_pending: &mut String,
+    in_marker_line: &mut bool,
+    redactor: Option<&SecretRedactor>,
+    sink: &SubprocessStreamSink,
+    secret_pending: &mut String,
+) {
+    let Some(marker) = suppress_marker else {
+        flush_secret_buffered(text, force_eof, redactor, sink, secret_pending);
+        return;
+    };
+    if !text.is_empty() {
+        marker_pending.push_str(text);
+    }
+    loop {
+        if *in_marker_line {
+            if let Some(nl) = marker_pending.find('\n') {
+                marker_pending.drain(..=nl);
+                *in_marker_line = false;
+                continue;
+            }
+            marker_pending.clear();
+            break;
+        }
+        if let Some(pos) = marker_pending.find(marker) {
+            if pos > 0 {
+                flush_secret_buffered(&marker_pending[..pos], false, redactor, sink, secret_pending);
+            }
+            marker_pending.drain(..pos + marker.len());
+            *in_marker_line = true;
+            continue;
+        }
+        if !force_eof {
+            let hold = suffix_prefix_len(marker_pending, marker);
+            let split_at = marker_pending.len().saturating_sub(hold);
+            if split_at > 0 {
+                flush_secret_buffered(
+                    &marker_pending[..split_at],
+                    false,
+                    redactor,
+                    sink,
+                    secret_pending,
+                );
+                marker_pending.drain(..split_at);
+            }
+            break;
+        }
+        let rem = std::mem::take(marker_pending);
+        flush_secret_buffered(&rem, false, redactor, sink, secret_pending);
+        break;
+    }
+    if force_eof {
+        flush_secret_buffered("", true, redactor, sink, secret_pending);
+    }
+}
+
+pub(crate) async fn read_pipe_streaming<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    redactor: Option<SecretRedactor>,
+    sink: Option<SubprocessStreamSink>,
+    suppress_marker: Option<&'static str>,
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+
+    let mut raw_all = Vec::new();
+    let mut buf = [0u8; 4096];
+    let Some(sink) = sink else {
+        let _ = reader.read_to_end(&mut raw_all).await;
+        return raw_all;
+    };
+
+    let mut utf8_pending = Vec::new();
+    let mut marker_pending = String::new();
+    let mut in_marker_line = false;
+    let mut secret_pending = String::new();
+
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                raw_all.extend_from_slice(&buf[..n]);
+                utf8_pending.extend_from_slice(&buf[..n]);
+                loop {
+                    match std::str::from_utf8(&utf8_pending) {
+                        Ok(valid) => {
+                            if !valid.is_empty() {
+                                push_filtered_text(
+                                    valid,
+                                    false,
+                                    suppress_marker,
+                                    &mut marker_pending,
+                                    &mut in_marker_line,
+                                    redactor.as_ref(),
+                                    &sink,
+                                    &mut secret_pending,
+                                );
+                            }
+                            utf8_pending.clear();
+                            break;
+                        }
+                        Err(e) => {
+                            let valid_up_to = e.valid_up_to();
+                            if valid_up_to > 0 {
+                                let valid = std::str::from_utf8(&utf8_pending[..valid_up_to])
+                                    .expect("valid utf8 prefix");
+                                push_filtered_text(
+                                    valid,
+                                    false,
+                                    suppress_marker,
+                                    &mut marker_pending,
+                                    &mut in_marker_line,
+                                    redactor.as_ref(),
+                                    &sink,
+                                    &mut secret_pending,
+                                );
+                            }
+                            match e.error_len() {
+                                None => {
+                                    utf8_pending.drain(..valid_up_to);
+                                    break;
+                                }
+                                Some(bad_len) => {
+                                    push_filtered_text(
+                                        "\u{FFFD}",
+                                        false,
+                                        suppress_marker,
+                                        &mut marker_pending,
+                                        &mut in_marker_line,
+                                        redactor.as_ref(),
+                                        &sink,
+                                        &mut secret_pending,
+                                    );
+                                    utf8_pending.drain(..valid_up_to + bad_len);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !utf8_pending.is_empty() {
+        let lossy = String::from_utf8_lossy(&utf8_pending);
+        push_filtered_text(
+            &lossy,
+            true,
+            suppress_marker,
+            &mut marker_pending,
+            &mut in_marker_line,
+            redactor.as_ref(),
+            &sink,
+            &mut secret_pending,
+        );
+    } else {
+        push_filtered_text(
+            "",
+            true,
+            suppress_marker,
+            &mut marker_pending,
+            &mut in_marker_line,
+            redactor.as_ref(),
+            &sink,
+            &mut secret_pending,
+        );
+    }
+    raw_all
+}
+
 pub async fn execute_bash_tool(
     config: &ToolConfig,
     args: &Value,
     workspace_dir: &Path,
     resolver: &SecretResolver,
     redactor: &SecretRedactor,
+) -> ToolExecOutcome {
+    execute_bash_tool_with_stream(config, args, workspace_dir, resolver, redactor, None, None).await
+}
+
+pub(crate) async fn execute_bash_tool_with_stream(
+    config: &ToolConfig,
+    args: &Value,
+    workspace_dir: &Path,
+    resolver: &SecretResolver,
+    redactor: &SecretRedactor,
+    stream_sink: Option<SubprocessStreamSink>,
+    cancel_token: Option<CancellationToken>,
 ) -> ToolExecOutcome {
     let effective_params = config.effective_parameters();
     if let Err(err) = validate_tool_args(&effective_params, args) {
@@ -298,23 +566,92 @@ pub async fn execute_bash_tool(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let timeout_dur = Duration::from_millis(config.timeout_ms.max(100));
-    let output_res = tokio::time::timeout(timeout_dur, cmd.output()).await;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return ToolExecOutcome::Error(format!(
+                "failed to spawn `{}` ({}): {err}",
+                config.name,
+                resolved_cmd.display()
+            ));
+        }
+    };
 
-    match output_res {
-        Err(_) => ToolExecOutcome::Error(format!(
-            "command `{}` timed out after {}ms",
-            config.name, config.timeout_ms
-        )),
-        Ok(Err(err)) => ToolExecOutcome::Error(format!(
-            "failed to spawn `{}` ({}): {err}",
-            config.name,
-            resolved_cmd.display()
-        )),
-        Ok(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            if output.status.success() {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let redactor_out = redactor.clone();
+    let sink_out = stream_sink.clone();
+    let stdout_task = tokio::spawn(async move {
+        match stdout_pipe {
+            Some(p) => read_pipe_streaming(p, Some(redactor_out), sink_out, None).await,
+            None => Vec::new(),
+        }
+    });
+    let redactor_err = redactor.clone();
+    let sink_err = stream_sink;
+    let stderr_task = tokio::spawn(async move {
+        match stderr_pipe {
+            Some(p) => read_pipe_streaming(p, Some(redactor_err), sink_err, None).await,
+            None => Vec::new(),
+        }
+    });
+
+    let timeout_dur = Duration::from_millis(config.timeout_ms.max(100));
+    let timeout_sleep = tokio::time::sleep(timeout_dur);
+    tokio::pin!(timeout_sleep);
+    let cancel_fut = async {
+        match &cancel_token {
+            Some(tok) => tok.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(cancel_fut);
+
+    enum BashWaitReason {
+        Exited(Result<std::process::ExitStatus, std::io::Error>),
+        TimedOut,
+        Cancelled,
+    }
+
+    let wait_reason = tokio::select! {
+        res = child.wait() => BashWaitReason::Exited(res),
+        _ = &mut timeout_sleep => BashWaitReason::TimedOut,
+        _ = &mut cancel_fut => BashWaitReason::Cancelled,
+    };
+
+    match wait_reason {
+        BashWaitReason::TimedOut => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            ToolExecOutcome::Error(format!(
+                "command `{}` timed out after {}ms",
+                config.name, config.timeout_ms
+            ))
+        }
+        BashWaitReason::Cancelled => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            ToolExecOutcome::Error(format!("command `{}` was cancelled", config.name))
+        }
+        BashWaitReason::Exited(Err(err)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            ToolExecOutcome::Error(format!(
+                "failed to wait on `{}` ({}): {err}",
+                config.name,
+                resolved_cmd.display()
+            ))
+        }
+        BashWaitReason::Exited(Ok(status)) => {
+            let stdout_bytes = stdout_task.await.unwrap_or_default();
+            let stderr_bytes = stderr_task.await.unwrap_or_default();
+            let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+            let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+            if status.success() {
                 let text = if stdout.trim().is_empty() && !stderr.trim().is_empty() {
                     stderr
                 } else {
@@ -323,7 +660,7 @@ pub async fn execute_bash_tool(
                 let redacted = redactor.redact_str(text.trim());
                 ToolExecOutcome::Success(truncate_chars(&redacted, config.max_output_chars))
             } else {
-                let code = output.status.code().unwrap_or(-1);
+                let code = status.code().unwrap_or(-1);
                 let detail = if !stderr.trim().is_empty() {
                     stderr
                 } else {
@@ -661,6 +998,7 @@ mod tests {
             timeout_ms: 5_000,
             max_output_chars: 4_000,
             require_approval: false,
+            side_effect: false,
             approval_timeout: None,
             parameters: None,
             output_schema: None,
@@ -725,6 +1063,7 @@ mod tests {
             timeout_ms: 5_000,
             max_output_chars: 4_000,
             require_approval: false,
+            side_effect: false,
             approval_timeout: None,
             parameters: None,
             output_schema: None,
@@ -758,5 +1097,52 @@ mod tests {
             ToolExecOutcome::Success(out) => assert_eq!(out, "msg=hi"),
             other => panic!("expected template success, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn read_pipe_streaming_handles_split_utf8_secrets_and_ts_marker() {
+        use tokio::io::AsyncWriteExt;
+
+        let redactor = SecretRedactor::new();
+        redactor.register("sk-split-secret-12345");
+        let (tx, mut rx) = tokio::sync::broadcast::channel(32);
+        let sink = SubprocessStreamSink {
+            trace_id: "trc_pipe".to_string(),
+            session_id: "sess_pipe".to_string(),
+            step_id: "step_pipe".to_string(),
+            events_tx: tx,
+        };
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let task = tokio::spawn(async move {
+            read_pipe_streaming(reader, Some(redactor), Some(sink), Some("__MARKLET_TS_RESULT__:")).await
+        });
+
+        // Write UTF-8 "中文" split across two chunks + secret split across chunks + split RESULT_MARKER
+        let cjk = "中文".as_bytes();
+        writer.write_all(&cjk[..2]).await.unwrap();
+        tokio::task::yield_now().await;
+        writer.write_all(&cjk[2..]).await.unwrap();
+        writer.write_all(b" tok=sk-split-").await.unwrap();
+        tokio::task::yield_now().await;
+        writer.write_all(b"secret-12345! ").await.unwrap();
+        writer.write_all(b"__MARKLET_TS_").await.unwrap();
+        tokio::task::yield_now().await;
+        writer.write_all(b"RESULT__:{\"ok\":true,\"value\":7}\n").await.unwrap();
+        drop(writer);
+
+        let raw = task.await.unwrap();
+        assert!(String::from_utf8_lossy(&raw).contains("__MARKLET_TS_RESULT__:"));
+
+        let mut combined = String::new();
+        while let Ok(evt) = rx.try_recv() {
+            if let crate::engine::events::RunEvent::StepStreamDelta { delta, .. } = evt {
+                combined.push_str(&delta);
+            }
+        }
+        assert!(combined.contains("中文"), "expected intact CJK: {combined:?}");
+        assert!(combined.contains("tok=[REDACTED]! "), "expected redacted secret: {combined:?}");
+        assert!(!combined.contains("sk-split-secret-12345"), "secret leaked: {combined:?}");
+        assert!(!combined.contains("__MARKLET_TS_RESULT__"), "marker leaked: {combined:?}");
     }
 }

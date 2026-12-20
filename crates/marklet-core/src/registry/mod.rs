@@ -45,7 +45,9 @@ use crate::config::sql_check::{validate_sql_ast, SqlAstError};
 use crate::config::tools::{ToolConfig, ToolsYamlFile, TsRuntime};
 use crate::config::workspace::{load_workspace_config, WorkspaceConfig};
 
-use self::bash::{execute_bash_tool, validate_tool_args, ToolExecOutcome};
+use self::bash::{
+    execute_bash_tool_with_stream, validate_tool_args, SubprocessStreamSink, ToolExecOutcome,
+};
 use self::builtins::{execute_builtin_tool_with_context, BuiltinExecContext};
 use self::catalog::{build_registered_map, RegisteredTool, ToolHandler};
 use self::connections::{
@@ -87,6 +89,8 @@ pub struct UnifiedToolInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
     pub require_approval: bool,
+    #[serde(default)]
+    pub side_effect: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_timeout_ms: Option<u64>,
     pub timeout_ms: u64,
@@ -349,6 +353,26 @@ impl ToolRegistry {
             .collect()
     }
 
+    pub async fn side_effect_names(&self) -> HashSet<String> {
+        let guard = self.tools.read().await;
+        guard
+            .values()
+            .filter(|t| {
+                t.info.require_approval
+                    || t.info.side_effect
+                    || matches!(
+                        &t.handler,
+                        ToolHandler::Http(cfg)
+                            if cfg.connection.is_some()
+                                && !is_read_only_http_method(
+                                    cfg.method.as_deref().unwrap_or("GET"),
+                                )
+                    )
+            })
+            .map(|t| t.info.name.clone())
+            .collect()
+    }
+
     pub async fn is_side_effect_tool_call(&self, name: &str, args: &Value) -> bool {
         let reg = {
             let guard = self.tools.read().await;
@@ -357,7 +381,7 @@ impl ToolRegistry {
         let Some(tool) = reg else {
             return false;
         };
-        if tool.info.require_approval {
+        if tool.info.require_approval || tool.info.side_effect {
             return true;
         }
         match &tool.handler {
@@ -759,13 +783,26 @@ impl ToolRegistry {
         let sources_ref = call_sources.clone();
         let conns_ref = call_conns.clone();
 
+        let step_meta = current_step_exec_meta();
         let outcome = ACTIVE_CALL_SOURCES
             .scope(
                 sources_ref.clone(),
                 ACTIVE_CONNECTION_CALLS.scope(conns_ref.clone(), async move {
                     match tool.handler {
                         ToolHandler::Bash(cfg) => {
-                            execute_bash_tool(&cfg, args, &ws, resolver, redactor).await
+                            let stream_sink = SubprocessStreamSink::from_step_meta(step_meta.as_ref());
+                            let effective_cancel = cancel_token
+                                .or_else(|| step_meta.as_ref().and_then(|m| m.cancel_token.clone()));
+                            execute_bash_tool_with_stream(
+                                &cfg,
+                                args,
+                                &ws,
+                                resolver,
+                                redactor,
+                                stream_sink,
+                                effective_cancel,
+                            )
+                            .await
                         }
                         ToolHandler::Http(cfg) => {
                             if let Some(conn_name) = cfg.connection.as_deref() {
@@ -920,7 +957,6 @@ impl ToolRegistry {
                                 .iter()
                                 .map(|c| (c.name.clone(), c.clone()))
                                 .collect();
-                            let step_meta = current_step_exec_meta();
                             let effective_cancel = cancel_token
                                 .or_else(|| step_meta.as_ref().and_then(|m| m.cancel_token.clone()));
                             let res = execute_ts_tool_with_context(

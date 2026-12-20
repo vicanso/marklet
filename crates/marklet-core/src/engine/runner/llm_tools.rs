@@ -233,6 +233,7 @@ pub(super) async fn collect_llm_step_tools(
                     .unwrap_or_else(|| serde_json::json!({"type": "object"})),
                 output_schema: callee_wf.output_schema.clone(),
                 require_approval: false,
+                side_effect: false,
                 approval_timeout_ms: None,
                 timeout_ms: 60_000,
                 max_output_chars: 32_000,
@@ -877,7 +878,11 @@ async fn execute_llm_registered_tool(
                 None,
             );
         }
-        if req_approval {
+        if params
+            .registry
+            .is_side_effect_tool_call(&tc.function.name, &effective_args)
+            .await
+        {
             let err_msg = format!(
                 "unmocked_side_effect_tool: side-effecting tool `{}` is not mocked in case `{}`",
                 tc.function.name, sb.case_name
@@ -894,7 +899,7 @@ async fn execute_llm_registered_tool(
                     output_summary: truncate_chars(&err_msg, 500),
                     status: "error".to_string(),
                     latency_ms: t0.elapsed().as_millis() as u64,
-                    require_approval: true,
+                    require_approval: req_approval,
                     child_trace_id: None,
                     sources: Vec::new(),
                     ..Default::default()

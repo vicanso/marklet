@@ -1597,6 +1597,7 @@ steps:
     let test_ctx = TestValidationContext {
         registered_tools: &known_tools,
         approval_gated_tools: &approval_gated,
+        side_effect_tools: &approval_gated,
         configured_mcp_servers: &HashSet::new(),
         available_workflows: &HashSet::from(["ok".to_string()]),
         workflow_contracts: &wf_contracts,

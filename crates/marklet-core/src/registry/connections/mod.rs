@@ -174,9 +174,12 @@ pub fn current_run_store() -> Option<Arc<crate::store::turso::TursoStore>> {
 
 #[derive(Debug, Clone, Default)]
 pub struct StepExecMeta {
+    pub trace_id: String,
+    pub session_id: String,
     pub step_id: String,
     pub attempt: u32,
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
+    pub events_tx: Option<tokio::sync::broadcast::Sender<crate::engine::events::RunEvent>>,
 }
 
 pub fn current_step_exec_meta() -> Option<StepExecMeta> {
@@ -430,6 +433,7 @@ pub struct DerivedConnectionTool {
     pub description: String,
     pub parameters: Value,
     pub require_approval: bool,
+    pub side_effect: bool,
     pub timeout_ms: u64,
     pub max_output_chars: usize,
     pub connection: ConnectionConfig,
@@ -462,6 +466,7 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                         "additionalProperties": false
                     }),
                     require_approval: conn.effective_require_approval_writes(),
+                    side_effect: false,
                     timeout_ms,
                     max_output_chars: 65_536,
                     connection: conn.clone(),
@@ -481,6 +486,7 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                         "additionalProperties": false
                     }),
                     require_approval: false,
+                    side_effect: false,
                     timeout_ms,
                     max_output_chars: 65_536,
                     connection: conn.clone(),
@@ -504,6 +510,7 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                         "additionalProperties": false
                     }),
                     require_approval: false,
+                    side_effect: false,
                     timeout_ms,
                     max_output_chars: 131_072,
                     connection: conn.clone(),
@@ -523,6 +530,7 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                             "additionalProperties": false
                         }),
                         require_approval: conn.effective_require_approval_writes(),
+                        side_effect: true,
                         timeout_ms,
                         max_output_chars: 16_384,
                         connection: conn.clone(),
@@ -545,6 +553,7 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                             "additionalProperties": false
                         }),
                         require_approval: conn.effective_require_approval_writes(),
+                        side_effect: true,
                         timeout_ms,
                         max_output_chars: 16_384,
                         connection: conn.clone(),
@@ -567,6 +576,7 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                             "additionalProperties": false
                         }),
                         require_approval: conn.effective_require_approval_writes(),
+                        side_effect: true,
                         timeout_ms,
                         max_output_chars: 16_384,
                         connection: conn.clone(),
@@ -584,6 +594,7 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                             "additionalProperties": false
                         }),
                         require_approval: conn.effective_require_approval_delete(),
+                        side_effect: true,
                         timeout_ms,
                         max_output_chars: 16_384,
                         connection: conn.clone(),
@@ -601,6 +612,7 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                         ),
                         parameters: sql_adhoc::describe_input_schema(),
                         require_approval: false,
+                        side_effect: false,
                         timeout_ms,
                         max_output_chars: 65_536,
                         connection: conn.clone(),
@@ -614,6 +626,7 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                         ),
                         parameters: sql_adhoc::query_input_schema(),
                         require_approval: false,
+                        side_effect: false,
                         timeout_ms,
                         max_output_chars: 131_072,
                         connection: conn.clone(),
@@ -630,6 +643,7 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                     ),
                     parameters: knowledge::search_input_schema(),
                     require_approval: false,
+                    side_effect: false,
                     timeout_ms,
                     max_output_chars: 65_536,
                     connection: conn.clone(),
@@ -644,6 +658,7 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                         ),
                         parameters: knowledge::upsert_input_schema(),
                         require_approval: conn.effective_require_approval_writes(),
+                        side_effect: true,
                         timeout_ms,
                         max_output_chars: 16_384,
                         connection: conn.clone(),
@@ -657,6 +672,7 @@ pub fn derive_connection_tools(connections: &[ConnectionConfig]) -> Vec<DerivedC
                         ),
                         parameters: knowledge::delete_input_schema(),
                         require_approval: conn.effective_require_approval_writes(),
+                        side_effect: true,
                         timeout_ms,
                         max_output_chars: 16_384,
                         connection: conn.clone(),

@@ -586,6 +586,7 @@ pub struct TestValidationContext<'a> {
     pub workflow_contracts: &'a HashMap<String, ParsedWorkflow>,
     pub registered_tools: &'a HashSet<String>,
     pub approval_gated_tools: &'a HashSet<String>,
+    pub side_effect_tools: &'a HashSet<String>,
     pub configured_mcp_servers: &'a HashSet<String>,
 }
 

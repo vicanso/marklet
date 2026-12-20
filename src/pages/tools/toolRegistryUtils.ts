@@ -1,4 +1,4 @@
-import type { UnifiedToolSource } from "../../store/types";
+import type { ToolConfig, UnifiedToolInfo, UnifiedToolSource } from "../../store/types";
 
 export interface ToolSchemaField {
   name: string;
@@ -38,6 +38,16 @@ export function sourceLabel(src: UnifiedToolSource): string {
 
 export function isBuiltinToolSource(src: UnifiedToolSource): boolean {
   return src === "builtin";
+}
+
+export function supportsSideEffectToggle(toolType: ToolConfig["type"]): boolean {
+  return toolType === "bash" || toolType === "ts";
+}
+
+export function isSideEffectTool(
+  tool: Pick<UnifiedToolInfo, "require_approval" | "side_effect">,
+): boolean {
+  return Boolean(tool.require_approval || tool.side_effect);
 }
 
 export function isEditableToolSource(src: UnifiedToolSource): boolean {

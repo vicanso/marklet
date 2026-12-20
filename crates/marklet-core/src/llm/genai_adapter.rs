@@ -789,6 +789,7 @@ mod tests {
             parameters: json!({"type": "object", "properties": {}}),
             output_schema: None,
             require_approval: false,
+            side_effect: false,
             approval_timeout_ms: None,
             timeout_ms: 5_000,
             max_output_chars: 4_000,

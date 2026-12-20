@@ -315,6 +315,7 @@ pub fn validate_test_file_with_context(
             } else if ctx
                 .approval_gated_tools
                 .iter()
+                .chain(ctx.side_effect_tools.iter())
                 .any(|gated| crate::config::workflow::tool_pattern_matches(tool_name, gated))
             {
                 diags.push(TestFileDiagnostic {

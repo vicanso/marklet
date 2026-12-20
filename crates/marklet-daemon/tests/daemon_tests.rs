@@ -11454,3 +11454,170 @@ Examine the screenshot.
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn adr0019_recovery_unapproved_side_effect_tool_interrupted_unknown() {
+    use marklet_core::engine::events::{RunOrigin, RunRecord};
+    use marklet_core::llm::TokenUsage;
+    use marklet_core::store::turso::TursoStore;
+    use marklet_daemon::StartRunRequest;
+
+    async fn wait_for_run_status(
+        state: &std::sync::Arc<DaemonState>,
+        trace_id: &str,
+        want: &[RunStatus],
+        timeout_ms: u64,
+    ) -> marklet_core::engine::events::RunDetail {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            if let Ok(Some(detail)) = state.store.get_run_detail(trace_id).await {
+                if want.contains(&detail.run.status) {
+                    return detail;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for trace `{trace_id}` to reach one of {want:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    let cfg = || DaemonConfig {
+        marklet_home: home.clone(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 60_000,
+    };
+
+    let state_a = DaemonState::initialize(cfg()).await.unwrap();
+    let ws = state_a.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_dir = std::path::PathBuf::from(&ws.path);
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: unattended_coder
+    type: bash
+    description: Slow unattended coding subprocess with side_effect:true and require_approval:false
+    require_approval: false
+    side_effect: true
+    command: sh
+    args: ["-c", "sleep 2 && echo done"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("workflows/adr19_recovery_wf.md"),
+        r#"---
+name: adr19_recovery_wf
+steps:
+  - id: code
+    type: tool
+    tool: unattended_coder
+---
+"#,
+    )
+    .unwrap();
+    state_a.reload_workspace("starter").await.unwrap();
+
+    // Verify live run records side_effect=true in run_journal even when require_approval=false
+    let started = state_a
+        .start_run(StartRunRequest {
+            workspace_id: "starter".into(),
+            workflow_name: "adr19_recovery_wf".into(),
+            input: json!({}),
+            session_id: None,
+            source: "studio".into(),
+            origin: None,
+            actor: None,
+            conversation: None,
+        })
+        .await
+        .unwrap();
+    let trace_id = started.trace_id.clone();
+
+    let mut observed_side_effect_journal = false;
+    for _ in 0..80 {
+        let entries = state_a
+            .store
+            .list_journal_entries(&trace_id)
+            .await
+            .unwrap();
+        if entries
+            .iter()
+            .any(|e| e.tool_name.as_deref() == Some("unattended_coder") && e.status == "started" && e.side_effect)
+        {
+            observed_side_effect_journal = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        observed_side_effect_journal,
+        "expected live run_journal started entry with side_effect=true for require_approval:false, side_effect:true"
+    );
+
+    let _ = state_a.cancel_run(&trace_id).await;
+    let _ = wait_for_run_status(&state_a, &trace_id, &[RunStatus::Cancelled, RunStatus::Failed], 5_000).await;
+    state_a.shutdown().await;
+    drop(state_a);
+
+    // Simulate daemon crash mid-flight during unattended_coder and verify recovery fails safely
+    let past = (chrono::Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+    {
+        let store = TursoStore::open(&home.join("state.db")).await.unwrap();
+        let crashed_run = RunRecord {
+            trace_id: "trc_adr19_crash".into(),
+            session_id: "sess_adr19_crash".into(),
+            workspace_id: "starter".into(),
+            workspace_name: "Starter Workspace".into(),
+            workflow_name: "adr19_recovery_wf".into(),
+            source: "studio".into(),
+            origin: RunOrigin::from_source("studio"),
+            actor: marklet_core::config::actors::Actor::local(),
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Running,
+            input_json: json!({}),
+            final_output: None,
+            error: None,
+            total_tokens: TokenUsage::default(),
+            latency_ms: 0,
+            started_at: past.clone(),
+            finished_at: None,
+            recovery_events: Vec::new(),
+        };
+        store.insert_run(&crashed_run).await.unwrap();
+        store
+            .set_run_lease_and_meta("trc_adr19_crash", Some("daemon:crashed"), Some(&past), None)
+            .await
+            .unwrap();
+        store
+            .insert_journal_started(
+                "trc_adr19_crash",
+                "s:code#v1/a:1/tool",
+                "tool_call",
+                Some("unattended_coder"),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let state_b = DaemonState::initialize(cfg()).await.unwrap();
+    let recovered =
+        wait_for_run_status(&state_b, "trc_adr19_crash", &[RunStatus::Failed], 6_000).await;
+    assert!(
+        recovered
+            .run
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("interrupted_side_effect_unknown") && e.contains("unattended_coder")),
+        "expected interrupted_side_effect_unknown for unattended_coder: {:?}",
+        recovered.run.error
+    );
+    state_b.shutdown().await;
+}
+

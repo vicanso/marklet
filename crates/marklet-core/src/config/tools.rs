@@ -153,6 +153,8 @@ pub struct ToolConfig {
     pub max_output_chars: usize,
     #[serde(default)]
     pub require_approval: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub side_effect: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_timeout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,6 +270,10 @@ pub enum ToolsConfigError {
     Yaml(String, String),
     #[error("invalid tools config: {0}")]
     Validation(String),
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn default_timeout_ms() -> u64 {
@@ -1474,5 +1480,39 @@ tools:
             loaded.sandbox_network.allowed_hosts,
             vec!["api.global.example", "api.local.example"]
         );
+    }
+
+    #[test]
+    fn side_effect_yaml_round_trip_decoupled_from_approval() {
+        let yaml = r#"tools:
+  - name: unattended_coder
+    type: bash
+    description: Edits git worktree without pausing
+    command: echo
+    args: ["ok"]
+    require_approval: false
+    side_effect: true
+  - name: readonly_probe
+    type: ts
+    runtime: host
+    description: Read-only host check
+    code: "export default async () => 1;"
+"#;
+        let parsed = parse_tools_yaml(yaml, "config/tools.yaml").unwrap();
+        assert_eq!(parsed.tools.len(), 2);
+        assert!(!parsed.tools[0].require_approval);
+        assert!(parsed.tools[0].side_effect);
+        assert!(!parsed.tools[1].require_approval);
+        assert!(!parsed.tools[1].side_effect);
+
+        let dumped = serialize_tools_yaml(&parsed).unwrap();
+        assert!(dumped.contains("side_effect: true"), "{dumped}");
+        // Default false should be omitted by skip_serializing_if
+        assert_eq!(dumped.matches("side_effect:").count(), 1, "{dumped}");
+
+        let reparsed = parse_tools_yaml(&dumped, "config/tools.yaml").unwrap();
+        assert!(reparsed.tools[0].side_effect);
+        assert!(!reparsed.tools[0].require_approval);
+        assert!(!reparsed.tools[1].side_effect);
     }
 }

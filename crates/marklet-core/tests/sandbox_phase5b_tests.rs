@@ -1342,6 +1342,7 @@ async fn host_ts_tool_bridges_ctx_kv_and_ctx_conn_and_validates_requires_bins() 
         timeout_ms: 5000,
         max_output_chars: 4000,
         require_approval: false,
+        side_effect: false,
         approval_timeout: None,
         parameters: None,
         output_schema: None,

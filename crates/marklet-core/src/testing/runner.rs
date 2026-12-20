@@ -399,6 +399,7 @@ async fn run_workspace_tests_inner(
     let wf_contracts = collect_workspace_workflows(&wf_dir);
     let reg_tools = opts.registry.registered_names().await;
     let approval_tools = opts.registry.approval_gated_names().await;
+    let side_effect_tools = opts.registry.side_effect_names().await;
     let tools_file = crate::config::tools::load_tools_file(ws_dir).unwrap_or_default();
     let configured_mcp: HashSet<String> = tools_file
         .mcp_servers
@@ -411,6 +412,7 @@ async fn run_workspace_tests_inner(
         workflow_contracts: &wf_contracts,
         registered_tools: &reg_tools,
         approval_gated_tools: &approval_tools,
+        side_effect_tools: &side_effect_tools,
         configured_mcp_servers: &configured_mcp,
     };
 

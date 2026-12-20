@@ -64,6 +64,9 @@ export function ToolApprovalSwitchRow(props: {
   onChange: (checked: boolean) => void;
   approvalTimeout?: string;
   onApprovalTimeoutChange?: (val: string) => void;
+  showSideEffect?: boolean;
+  sideEffect?: boolean;
+  onSideEffectChange?: (checked: boolean) => void;
 }) {
   return (
     <View
@@ -116,6 +119,35 @@ export function ToolApprovalSwitchRow(props: {
             onChange={(val) => props.onApprovalTimeoutChange?.(val)}
           />
         </Field>
+      </If>
+      <If when={Boolean(props.showSideEffect)}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingTop: 10,
+            borderTopWidth: 1,
+            borderTopColor: cardEdge(),
+          }}
+        >
+          <View style={{ flex: 1, paddingRight: 12, gap: 2 }}>
+            <Text style={{ fontSize: 13.5, fontWeight: "500", color: colors.text }}>
+              {L("External side effects", "声明外部副作用")}
+            </Text>
+            <Text style={{ fontSize: 12, color: colors.muted }}>
+              {L(
+                "Mark as mutating external files, repos, or state even without approval (refused unmocked in tests, intercepted in evals, guarded on recovery).",
+                "标记后会修改外部文件、仓库或状态，即使无需审批也会在测试中禁止实跑、评估中自动拦截、恢复时安全中止。",
+              )}
+            </Text>
+          </View>
+          <Switch
+            testID="tool-side-effect-switch"
+            checked={Boolean(props.sideEffect)}
+            onChange={(val) => props.onSideEffectChange?.(val)}
+          />
+        </View>
       </If>
     </View>
   );
@@ -210,6 +242,7 @@ export function resolveInitialToolDraft(
       timeoutMs: 10000,
       maxOutputChars: 8000,
       requireApproval: false,
+      sideEffect: false,
       approvalTimeout: "",
     };
   }
@@ -261,6 +294,7 @@ export function resolveInitialToolDraft(
     timeoutMs: init.timeout_ms ?? 10000,
     maxOutputChars: init.max_output_chars ?? 8000,
     requireApproval: Boolean(init.require_approval),
+    sideEffect: Boolean(init.side_effect),
     approvalTimeout: init.approval_timeout ?? "",
   };
 }

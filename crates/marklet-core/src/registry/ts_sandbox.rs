@@ -940,6 +940,7 @@ mod tests {
             timeout_ms,
             max_output_chars: 16_000,
             require_approval: false,
+            side_effect: false,
             approval_timeout: None,
             parameters: None,
             output_schema: None,

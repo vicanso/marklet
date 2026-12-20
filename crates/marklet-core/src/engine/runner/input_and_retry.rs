@@ -448,9 +448,12 @@ pub(super) async fn execute_action_with_retry(
         };
 
         let step_exec_meta = crate::registry::connections::StepExecMeta {
+            trace_id: run_seed.trace_id.clone(),
+            session_id: run_seed.session_id.clone(),
             step_id: step_def.id.clone(),
             attempt,
             cancel_token: attempt_cancel_opt.clone(),
+            events_tx: Some(params.events_tx.clone()),
         };
         let mut attempt_run_delta = TokenUsage::default();
         let res = crate::registry::connections::ACTIVE_STEP_EXEC_META

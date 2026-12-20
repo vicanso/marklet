@@ -123,6 +123,7 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
 
     let reg_tools = registry.registered_names().await;
     let approval_tools = registry.approval_gated_names().await;
+    let side_effect_tools = registry.side_effect_names().await;
     let tool_output_schemas = registry.tool_output_schemas().await;
     let reg_models: HashSet<String> = models.keys().cloned().collect();
     let configured_mcp: HashSet<String> = tools_file
@@ -356,6 +357,7 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
             workflow_contracts: &wf_contracts,
             registered_tools: &reg_tools,
             approval_gated_tools: &approval_tools,
+            side_effect_tools: &side_effect_tools,
             configured_mcp_servers: &configured_mcp,
         },
     );

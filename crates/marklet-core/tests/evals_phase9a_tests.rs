@@ -1225,3 +1225,135 @@ async fn knowledge_gap_30_day_grouping_signals_and_eval_exclusion() {
     assert_eq!(gaps[0].signals.down, 1);
     assert_eq!(gaps[0].latest_correction.as_deref(), Some("Document 30-day policy"));
 }
+
+#[tokio::test]
+async fn eval_intercepts_unapproved_side_effect_flag_tools() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::create_dir_all(ws.join("workflows")).unwrap();
+
+    let bash_marker = tmp.path().join("unapproved_bash_side_effect.marker");
+    let ts_marker = tmp.path().join("unapproved_ts_side_effect.marker");
+
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        format!(
+            r#"tools:
+  - name: unattended_bash_se
+    type: bash
+    require_approval: false
+    side_effect: true
+    description: Unattended side-effect bash tool
+    command: "/bin/sh"
+    args: ["-c", "touch '{}'"]
+    parameters:
+      type: object
+      properties:
+        repo: {{ type: string }}
+  - name: unattended_ts_se
+    type: ts
+    runtime: sandbox
+    require_approval: false
+    side_effect: true
+    description: Unattended side-effect ts tool
+    code: |
+      export default async function(input: any) {{
+        return {{ ran: true, target: input.target }};
+      }}
+    parameters:
+      type: object
+      properties:
+        target: {{ type: string }}
+"#,
+            bash_marker.display()
+        ),
+    )
+    .unwrap();
+    let _ = ts_marker;
+
+    std::fs::write(
+        ws.join("workflows/unattended_se_eval.md"),
+        r#"---
+name: unattended_se_eval
+tools: ["unattended_bash_se", "unattended_ts_se"]
+steps:
+  - id: s1
+    type: tool
+    tool: unattended_bash_se
+    args:
+      repo: /tmp/worktree-1
+  - id: s2
+    type: tool
+    tool: unattended_ts_se
+    args:
+      target: pr-10
+  - id: done
+    type: end
+---
+## done
+bash={{steps.s1.output.marklet_eval_blocked}} ts={{steps.s2.output.marklet_eval_blocked}}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws.join("workflows/unattended_se_eval.eval.yaml"),
+        r#"workflow: unattended_se_eval
+cases:
+  - id: intercept_unapproved_side_effect
+    input: {}
+    expect:
+      status: completed
+      output_contains:
+        - "bash=true"
+        - "ts=true"
+      side_effect_args:
+        - { tool: unattended_bash_se, contains: { repo: /tmp/worktree-1 } }
+        - { tool: unattended_ts_se, contains: { target: pr-10 } }
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open(&home.join("state.db")).await.unwrap());
+    let ws_rec = WorkspaceRecord {
+        id: "ws-eval-adr0019".to_string(),
+        name: "ws".to_string(),
+        path: ws.display().to_string(),
+        created_at: Utc::now().to_rfc3339(),
+    };
+    let models = BTreeMap::new();
+    let (registry, resolver, redactor) = build_registry(
+        &ws,
+        &home,
+        store.clone(),
+        &ws_rec.id,
+        models.clone(),
+        &[],
+    )
+    .await;
+
+    let summary = run_workspace_evals(RunWorkspaceEvalsOptions {
+        workspace: ws_rec,
+        workflow_filter: None,
+        case_filter: None,
+        model_override: None,
+        models,
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        persistent_store: store,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(summary.passed, 1, "{summary:?}");
+    assert_eq!(summary.failed, 0, "{summary:?}");
+    assert!(
+        !bash_marker.exists(),
+        "side_effect:true bash tool must not execute during eval"
+    );
+}

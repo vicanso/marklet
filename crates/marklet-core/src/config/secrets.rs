@@ -205,6 +205,37 @@ impl SecretRedactor {
         redact_str_locked(&guard, input)
     }
 
+    /// Returns the byte length of the longest valid-UTF-8 suffix of `text` that is a non-empty
+    /// strict prefix of any registered secret so streaming output holds partial secret matches.
+    pub fn trailing_partial_secret_len(&self, text: &str) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        let Ok(guard) = self.state.read() else {
+            return 0;
+        };
+        if guard.secrets.is_empty() {
+            return 0;
+        }
+        let mut max_hold = 0usize;
+        for secret in &guard.secrets {
+            if secret.len() <= 1 {
+                continue;
+            }
+            for (idx, _) in text.char_indices().rev() {
+                let tail_len = text.len() - idx;
+                if tail_len >= secret.len() {
+                    break;
+                }
+                if tail_len > max_hold && secret.starts_with(&text[idx..]) {
+                    max_hold = tail_len;
+                    break;
+                }
+            }
+        }
+        max_hold
+    }
+
     pub fn redact_json(&self, value: &Value) -> Value {
         let Ok(guard) = self.state.read() else {
             return value.clone();
@@ -766,6 +797,12 @@ mod tests {
         assert_eq!(redacted["nested"]["x_PASSWORD_y"], "[REDACTED]");
         assert_eq!(redacted["arr"][0], "[REDACTED]");
         assert_eq!(redacted["arr"][1], 42);
+
+        // Partial trailing prefix detection for chunked streaming redaction
+        assert_eq!(clone.trailing_partial_secret_len("plain output\n"), 0);
+        assert_eq!(clone.trailing_partial_secret_len("Bearer secret_"), 7);
+        assert_eq!(clone.trailing_partial_secret_len("中文 secret_long"), 11);
+        assert_eq!(clone.trailing_partial_secret_len("full secret_long_token done"), 0);
 
         // Cloning shares live registrations
         clone.register("late_secret_999");

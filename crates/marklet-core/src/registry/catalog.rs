@@ -62,6 +62,7 @@ fn tool_config_to_registered(tool: &ToolConfig) -> RegisteredTool {
             parameters: tool.effective_parameters(),
             output_schema: tool.output_schema.clone(),
             require_approval: tool.require_approval,
+            side_effect: tool.side_effect,
             approval_timeout_ms: tool
                 .approval_timeout
                 .as_deref()
@@ -95,6 +96,7 @@ pub(super) fn build_registered_map(
             parameters: derived.parameters.clone(),
             output_schema: None,
             require_approval: derived.require_approval,
+            side_effect: derived.side_effect,
             approval_timeout_ms: None,
             timeout_ms: derived.timeout_ms,
             max_output_chars: derived.max_output_chars,
@@ -118,6 +120,7 @@ pub(super) fn build_registered_map(
             parameters: mcp_tool.parameters.clone(),
             output_schema: mcp_tool.output_schema.clone(),
             require_approval: mcp_tool.require_approval,
+            side_effect: false,
             approval_timeout_ms: None,
             timeout_ms: mcp_tool.timeout_ms,
             max_output_chars: mcp_tool.max_output_chars,
@@ -138,6 +141,7 @@ pub(super) fn build_registered_map(
             parameters: def.parameters.clone(),
             output_schema: None,
             require_approval: false,
+            side_effect: false,
             approval_timeout_ms: None,
             timeout_ms: def.timeout_ms,
             max_output_chars: def.max_output_chars,

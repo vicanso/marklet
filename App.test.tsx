@@ -51,7 +51,11 @@ import {
   rowsToSchema,
   schemaRequiresJsonMode,
 } from "./src/components/ToolEditorDialog";
-import { extractSchemaFields } from "./src/pages/tools/toolRegistryUtils";
+import {
+  extractSchemaFields,
+  isSideEffectTool,
+  supportsSideEffectToggle,
+} from "./src/pages/tools/toolRegistryUtils";
 import {
   computeArgsForToolSwitch,
   isToolAllowedByWhitelist,
@@ -1147,6 +1151,7 @@ test("cleans untouched default arguments when switching tools while preserving c
     source: { ts: { runtime: "sandbox" } },
     description: "Check whether trigger exists",
     require_approval: false,
+    side_effect: false,
     timeout_ms: 5000,
     max_output_chars: 4000,
     parameters: {
@@ -11598,6 +11603,133 @@ test(
   },
   90_000,
 );
+
+test("toolRegistryUtils and ToolEditorDialog decouple side_effect from require_approval on bash and ts tools", async () => {
+  expect(supportsSideEffectToggle("bash")).toBe(true);
+  expect(supportsSideEffectToggle("ts")).toBe(true);
+  expect(supportsSideEffectToggle("http")).toBe(false);
+  expect(supportsSideEffectToggle("sql")).toBe(false);
+
+  expect(isSideEffectTool({ require_approval: false, side_effect: false })).toBe(false);
+  expect(isSideEffectTool({ require_approval: false, side_effect: true })).toBe(true);
+  expect(isSideEffectTool({ require_approval: true, side_effect: false })).toBe(true);
+
+  const loadedUnapprovedSideEffect = resolveInitialToolDraft(
+    {
+      name: "worktree_coder",
+      type: "bash",
+      description: "Mutates worktree unattended",
+      command: "echo",
+      args: ["ok"],
+      timeout_ms: 10_000,
+      max_output_chars: 8_000,
+      require_approval: false,
+      side_effect: true,
+    },
+    null,
+  );
+  expect(loadedUnapprovedSideEffect.requireApproval).toBe(false);
+  expect(loadedUnapprovedSideEffect.sideEffect).toBe(true);
+
+  const builtPayload = buildValidatedToolPayload({
+    ...loadedUnapprovedSideEffect,
+    paramMode: "form",
+    baseSchema: null,
+    params: [],
+    schemaText: "{}",
+  });
+  expect(builtPayload.error).toBeUndefined();
+  expect(builtPayload.payload?.require_approval).toBe(false);
+  expect(builtPayload.payload?.side_effect).toBe(true);
+
+  const app = await open("./App.tsx", {
+    platform: "macos",
+    width: 1320,
+    height: 840,
+  });
+  const toolName = "adr19_unattended_se_tool";
+  try {
+    await app.waitFor("id:nav-tools", { timeout: 15_000 });
+    await app.press("id:nav-tools");
+    await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
+    await app.press("id:tools-tab-tools");
+    await app.waitFor("id:add-tool-source-btn", { timeout: 10_000 });
+    await app.press("id:add-tool-source-btn");
+    await app.waitFor("id:add-tool-btn", { timeout: 10_000 });
+    await app.press("id:add-tool-btn");
+
+    await app.waitFor("id:tool-type-bash", { timeout: 10_000 });
+    await app.press("id:tool-type-bash");
+    await app.type("id:tool-name-input", toolName);
+    await app.type("id:tool-desc-input", "Runs side-effecting bash without approval");
+    await app.type("id:tool-command-input", "echo");
+    await app.type("id:tool-args-input", "ok");
+
+    // Toggle side_effect ON while keeping require_approval OFF
+    await app.waitFor("id:tool-side-effect-switch", { timeout: 10_000 });
+    expect(app.accessibility("id:tool-require-approval-switch")?.checked).toBe("false");
+    expect(app.accessibility("id:tool-side-effect-switch")?.checked).toBe("false");
+    await app.press("id:tool-side-effect-switch");
+    await app.waitUntil(
+      () =>
+        app.accessibility("id:tool-side-effect-switch")?.checked === "true" &&
+        app.accessibility("id:tool-require-approval-switch")?.checked === "false",
+      { timeout: 5_000 },
+    );
+
+    await app.press("id:tool-save-btn");
+    await app.waitUntil(() => !app.shows("id:tool-editor-dialog"), { timeout: 10_000 });
+    await app.waitFor(`id:tool-row-${toolName}`, { timeout: 10_000 });
+    await app.waitFor(`id:tool-side-effect-badge-${toolName}`, { timeout: 10_000 });
+
+    // Re-open editor and verify side_effect persisted independently of require_approval
+    await app.press(`id:edit-tool-${toolName}`);
+    await app.waitFor("id:tool-side-effect-switch", { timeout: 10_000 });
+    expect(app.accessibility("id:tool-side-effect-switch")?.checked).toBe("true");
+    expect(app.accessibility("id:tool-require-approval-switch")?.checked).toBe("false");
+
+    // Switching to TypeScript preserves independent side_effect toggle
+    await app.press("id:tool-type-ts");
+    await app.waitFor("id:tool-side-effect-switch", { timeout: 10_000 });
+    expect(app.accessibility("id:tool-side-effect-switch")?.checked).toBe("true");
+
+    // Toggle require_approval ON independently without clearing side_effect
+    await app.press("id:tool-require-approval-switch");
+    await app.waitUntil(
+      () =>
+        app.accessibility("id:tool-require-approval-switch")?.checked === "true" &&
+        app.accessibility("id:tool-side-effect-switch")?.checked === "true",
+      { timeout: 5_000 },
+    );
+
+    const overviewRaw = await MarkletNative.request(
+      "GET",
+      "/api/v1/workspaces/starter/tools?include_raw=false",
+      undefined,
+    );
+    const overview = JSON.parse(overviewRaw) as {
+      tools: Array<{ name: string; require_approval: boolean; side_effect: boolean }>;
+      tool_configs: Array<{ name: string; require_approval: boolean; side_effect?: boolean }>;
+    };
+    const unified = overview.tools.find((t) => t.name === toolName);
+    const cfg = overview.tool_configs.find((t) => t.name === toolName);
+    expect(unified?.require_approval).toBe(false);
+    expect(unified?.side_effect).toBe(true);
+    expect(cfg?.require_approval).toBe(false);
+    expect(cfg?.side_effect).toBe(true);
+  } finally {
+    try {
+      await MarkletNative.request(
+        "DELETE",
+        `/api/v1/workspaces/starter/tools/item/${toolName}`,
+        undefined,
+      );
+    } catch {
+      // ignore cleanup errors
+    }
+    app.dispose();
+  }
+}, 60_000);
 
 
 

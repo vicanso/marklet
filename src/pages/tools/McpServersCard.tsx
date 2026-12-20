@@ -49,6 +49,7 @@ function buildServerToolsList(srv: McpServerStatus, allTools: UnifiedToolInfo[])
       description: "",
       parameters: {},
       require_approval: false,
+      side_effect: false,
       timeout_ms: 15000,
       max_output_chars: 32000,
     }));

@@ -13,8 +13,9 @@ use tokio_util::sync::CancellationToken;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::ToolConfig;
 
-use super::bash::truncate_chars;
-use super::bash::ToolExecOutcome;
+use super::bash::{
+    read_pipe_streaming, truncate_chars, SubprocessStreamSink, ToolExecOutcome,
+};
 use super::ts::{
     detect_ts_host_runtime, find_in_effective_path, format_output_value, load_ts_source,
     resolve_tool_env, resolve_ts_host_runtime, TsExecContext, TsExecResult,
@@ -77,12 +78,6 @@ fn send_sigterm(pid: u32) {
     }
     #[cfg(not(unix))]
     let _ = pid;
-}
-
-async fn read_pipe_all<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let _ = reader.read_to_end(&mut buf).await;
-    buf
 }
 
 const MAX_BRIDGE_HEADER_BYTES: usize = 16 * 1024;
@@ -315,7 +310,8 @@ pub(super) async fn execute_ts_host_detailed(
 
     let cancel_token = exec_ctx
         .cancel_token
-        .or_else(|| exec_ctx.step_meta.and_then(|m| m.cancel_token));
+        .or_else(|| exec_ctx.step_meta.as_ref().and_then(|m| m.cancel_token.clone()));
+    let stream_sink = SubprocessStreamSink::from_step_meta(exec_ctx.step_meta.as_ref());
 
     let runtime = if host_runtime_override.is_some() {
         resolve_ts_host_runtime(host_runtime_override)
@@ -478,15 +474,21 @@ pub(super) async fn execute_ts_host_detailed(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(async move {
+    let redactor_out = redactor.clone();
+    let sink_out = stream_sink.clone();
+    let mut stdout_task = tokio::spawn(async move {
         match stdout_pipe {
-            Some(p) => read_pipe_all(p).await,
+            Some(p) => {
+                read_pipe_streaming(p, Some(redactor_out), sink_out, Some(RESULT_MARKER)).await
+            }
             None => Vec::new(),
         }
     });
-    let stderr_task = tokio::spawn(async move {
+    let redactor_err = redactor.clone();
+    let sink_err = stream_sink;
+    let mut stderr_task = tokio::spawn(async move {
         match stderr_pipe {
-            Some(p) => read_pipe_all(p).await,
+            Some(p) => read_pipe_streaming(p, Some(redactor_err), sink_err, None).await,
             None => Vec::new(),
         }
     });
@@ -534,8 +536,30 @@ pub(super) async fn execute_ts_host_detailed(
         }
     };
 
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let (stdout_bytes, stderr_bytes) = if timed_out_hard {
+        let out = tokio::time::timeout(Duration::from_millis(200), &mut stdout_task)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| {
+                stdout_task.abort();
+                Vec::new()
+            });
+        let err = tokio::time::timeout(Duration::from_millis(200), &mut stderr_task)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| {
+                stderr_task.abort();
+                Vec::new()
+            });
+        (out, err)
+    } else {
+        (
+            stdout_task.await.unwrap_or_default(),
+            stderr_task.await.unwrap_or_default(),
+        )
+    };
     let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
     let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
     let logs: Vec<String> = stderr
@@ -561,12 +585,9 @@ pub(super) async fn execute_ts_host_detailed(
         );
     }
 
-    if let Some(marker_line) = stdout
-        .lines()
-        .rev()
-        .find(|line| line.starts_with(RESULT_MARKER))
-    {
-        let json_part = &marker_line[RESULT_MARKER.len()..];
+    if let Some(marker_pos) = stdout.rfind(RESULT_MARKER) {
+        let after = &stdout[marker_pos + RESULT_MARKER.len()..];
+        let json_part = after.lines().next().unwrap_or(after).trim();
         if let Ok(envelope) = serde_json::from_str::<Value>(json_part) {
             if envelope.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                 let rendered = format_output_value(envelope.get("value").unwrap_or(&Value::Null));
@@ -858,10 +879,10 @@ try {
     log: toStderr,
   });
   const value = await mod.default(payload.input ?? {}, ctx);
-  process.stdout.write(`\n${RESULT_MARKER}${JSON.stringify({ ok: true, value: value === undefined ? null : value })}\n`);
+  process.stdout.write(`${RESULT_MARKER}${JSON.stringify({ ok: true, value: value === undefined ? null : value })}\n`);
 } catch (err) {
   const message = err && typeof err === "object" && "message" in err ? String(err.message) : String(err);
-  process.stdout.write(`\n${RESULT_MARKER}${JSON.stringify({ ok: false, error: message })}\n`);
+  process.stdout.write(`${RESULT_MARKER}${JSON.stringify({ ok: false, error: message })}\n`);
   process.exitCode = 1;
 }
 "#;

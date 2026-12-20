@@ -26,9 +26,11 @@ import {
   initialFormValues,
   isBuiltinToolSource,
   isEditableToolSource,
+  isSideEffectTool,
   mcpServerNameOf,
   parseFormArgs,
   sourceLabel,
+  supportsSideEffectToggle,
   type ToolSchemaField,
 } from "./toolRegistryUtils";
 import type { ToolsRegistryFilter } from "./toolsPageActions";
@@ -40,9 +42,11 @@ export {
   initialFormValues,
   isBuiltinToolSource,
   isEditableToolSource,
+  isSideEffectTool,
   mcpServerNameOf,
   parseFormArgs,
   sourceLabel,
+  supportsSideEffectToggle,
   type ToolSchemaField,
 };
 
@@ -131,6 +135,14 @@ function ToolRowEntry(props: {
                 </If>
                 <If when={props.tool.require_approval}>
                   <Badge size="sm" variant="warn" label={L("Approval", "需审批")} />
+                </If>
+                <If when={props.tool.side_effect}>
+                  <Badge
+                    size="sm"
+                    variant={props.tool.require_approval ? "neutral" : "warn"}
+                    label={L("Side-effect", "有副作用")}
+                    testID={`tool-side-effect-badge-${props.tool.name}`}
+                  />
                 </If>
               </View>
               <Text style={{ fontSize: 13, color: colors.muted, numberOfLines: 1 }}>

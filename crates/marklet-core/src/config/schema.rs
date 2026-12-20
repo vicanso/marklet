@@ -239,6 +239,7 @@ fn tool_item_schema() -> Value {
     props.insert("timeout_ms".into(), json!({ "type": "integer", "minimum": 100 }));
     props.insert("max_output_chars".into(), json!({ "type": "integer", "minimum": 1 }));
     props.insert("require_approval".into(), json!({ "type": "boolean" }));
+    props.insert("side_effect".into(), json!({ "type": "boolean" }));
     props.insert("approval_timeout".into(), duration_pattern());
     props.insert("parameters".into(), json!({ "type": "object" }));
     props.insert("output_schema".into(), json!({ "type": "object" }));

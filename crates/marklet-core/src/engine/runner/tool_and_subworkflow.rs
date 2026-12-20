@@ -439,7 +439,11 @@ async fn execute_single_tool(
             };
         }
 
-        if requires_approval {
+        if params
+            .registry
+            .is_side_effect_tool_call(tool_name, &effective_args)
+            .await
+        {
             let err_msg = format!(
                 "unmocked_side_effect_tool: side-effecting tool `{tool_name}` is not mocked in case `{}`",
                 sb.case_name
@@ -458,7 +462,7 @@ async fn execute_single_tool(
                     output_summary: truncate_chars(&err_msg, 500),
                     status: "error".to_string(),
                     latency_ms: t_start.elapsed().as_millis() as u64,
-                    require_approval: true,
+                    require_approval: requires_approval,
                     child_trace_id: None,
                     sources: Vec::new(),
                     ..Default::default()

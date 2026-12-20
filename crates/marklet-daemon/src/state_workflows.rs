@@ -214,6 +214,7 @@ impl DaemonState {
     ) -> WorkflowDetail {
         let reg_tools = rt.registry.registered_names().await;
         let approval_tools = rt.registry.approval_gated_names().await;
+        let side_effect_tools = rt.registry.side_effect_names().await;
         let tool_output_schemas = rt.registry.tool_output_schemas().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
         let wf_dir = Path::new(&rt.workspace.path).join("workflows");
@@ -253,6 +254,7 @@ impl DaemonState {
                     workflow_contracts: &wf_contracts,
                     registered_tools: &reg_tools,
                     approval_gated_tools: &approval_tools,
+                    side_effect_tools: &side_effect_tools,
                     configured_mcp_servers: &configured_mcp,
                 };
                 for tf in discover_workspace_test_files(ws_path) {
@@ -544,6 +546,7 @@ impl DaemonState {
         let wf_dir = ws_path.join("workflows");
         let reg_tools = rt.registry.registered_names().await;
         let approval_tools = rt.registry.approval_gated_names().await;
+        let side_effect_tools = rt.registry.side_effect_names().await;
         let (avail_wfs, wf_contracts) = collect_workspace_workflow_names_and_contracts(&wf_dir);
         let configured_mcp = rt.configured_mcp_servers();
 
@@ -554,6 +557,7 @@ impl DaemonState {
                 workflow_contracts: &wf_contracts,
                 registered_tools: &reg_tools,
                 approval_gated_tools: &approval_tools,
+                side_effect_tools: &side_effect_tools,
                 configured_mcp_servers: &configured_mcp,
             },
         );

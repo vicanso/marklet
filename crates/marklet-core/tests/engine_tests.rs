@@ -129,6 +129,7 @@ async fn bash_tool_prevents_shell_injection_and_validates_schema() {
         timeout_ms: 2000,
         max_output_chars: 100,
         require_approval: false,
+        side_effect: false,
         approval_timeout: None,
         parameters: Some(json!({
             "type": "object",
@@ -1702,6 +1703,7 @@ export default async function (input: Payload, ctx: { hash: (a: "sha1" | "sha256
         timeout_ms: 3000,
         max_output_chars: 4000,
         require_approval: false,
+        side_effect: false,
         approval_timeout: None,
         parameters: Some(json!({
             "type": "object",
@@ -1815,6 +1817,7 @@ export default async function (
         timeout_ms: 8000,
         max_output_chars: 4000,
         require_approval: false,
+        side_effect: false,
         approval_timeout: None,
         parameters: Some(json!({
             "type": "object",
@@ -8204,6 +8207,7 @@ cases:
     let wf_contracts = collect_workspace_workflows(&wf_dir);
     let reg_tools = registry.registered_names().await;
     let approval_tools = registry.approval_gated_names().await;
+    let side_effect_tools = registry.side_effect_names().await;
     let configured_mcp = HashSet::new();
     let static_diags = validate_workspace_test_files(
         ws.path(),
@@ -8212,6 +8216,7 @@ cases:
             workflow_contracts: &wf_contracts,
             registered_tools: &reg_tools,
             approval_gated_tools: &approval_tools,
+            side_effect_tools: &side_effect_tools,
             configured_mcp_servers: &configured_mcp,
         },
     );
@@ -9095,6 +9100,7 @@ async fn ts_sandbox_fetch_allowlist_redirects_and_secret_redaction() {
         timeout_ms: 5000,
         max_output_chars: 4000,
         require_approval: false,
+        side_effect: false,
         approval_timeout: None,
         parameters: Some(json!({ "type": "object", "properties": { "path": { "type": "string" } } })),
         output_schema: None,
@@ -9408,6 +9414,7 @@ export default async function (input: Record<string, unknown>, ctx: any) {
         timeout_ms: 5000,
         max_output_chars: 4000,
         require_approval: false,
+        side_effect: false,
         approval_timeout: None,
         parameters: None,
         output_schema: None,
@@ -10549,6 +10556,7 @@ steps:
         workflow_contracts: &contracts,
         registered_tools: &empty_set,
         approval_gated_tools: &empty_set,
+        side_effect_tools: &empty_set,
         configured_mcp_servers: &empty_set,
     };
 
@@ -14107,6 +14115,587 @@ steps:
     assert!(has_err("INVALID_BRANCH_RULE"), "{bad_diags:?}");
     assert!(has_err("UNKNOWN_BRANCH_TARGET"), "{bad_diags:?}");
     assert!(has_err("PARALLEL_GROUP_JUMP_INTO_MIDDLE"), "{bad_diags:?}");
+}
+
+#[tokio::test]
+async fn adr0019_decoupled_side_effect_and_live_subprocess_streaming() {
+    use marklet_core::config::models::{ModelConfig, ModelProviderKind};
+    use marklet_core::registry::ts::detect_ts_host_runtime;
+    use marklet_core::testing::{
+        run_workspace_tests, validate_workspace_test_files, RunWorkspaceTestsOptions,
+        TestValidationContext,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let ws_dir = dir.path().join("ws");
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("config")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("workflows")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("scripts")).unwrap();
+
+    let bash_marker = dir.path().join("unattended_bash.marker");
+    std::fs::write(
+        ws_dir.join(".env"),
+        "STREAM_SECRET=sk-stream-secret-token-7788\n",
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_port = listener.local_addr().unwrap().port();
+    let _llm_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let req: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+                let has_tool_role = req
+                    .get("messages")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.iter().any(|m| m["role"] == "tool"));
+                let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                let (delta, finish, full_msg) = if !has_tool_role {
+                    let tcs = json!([{
+                        "id": "call_se_1",
+                        "type": "function",
+                        "function": { "name": "stream_side_bash", "arguments": "{}" }
+                    }]);
+                    (
+                        json!({ "role": "assistant", "tool_calls": [{ "index": 0, "id": "call_se_1", "type": "function", "function": { "name": "stream_side_bash", "arguments": "{}" } }] }),
+                        "tool_calls",
+                        json!({ "role": "assistant", "tool_calls": tcs }),
+                    )
+                } else {
+                    (
+                        json!({ "role": "assistant", "content": "llm wrapped up" }),
+                        "stop",
+                        json!({ "role": "assistant", "content": "llm wrapped up" }),
+                    )
+                };
+
+                let resp = if is_stream {
+                    let c1 = json!({ "id": "c1", "object": "chat.completion.chunk", "model": "mock-openai", "choices": [{ "index": 0, "delta": delta, "finish_reason": serde_json::Value::Null }] });
+                    let c2 = json!({ "id": "c1", "object": "chat.completion.chunk", "model": "mock-openai", "choices": [{ "index": 0, "delta": {}, "finish_reason": finish }], "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 } });
+                    let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                } else {
+                    let body = json!({
+                        "id": "c1",
+                        "object": "chat.completion",
+                        "model": "mock-openai",
+                        "choices": [{
+                            "index": 0,
+                            "message": full_msg,
+                            "finish_reason": finish
+                        }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    std::fs::write(
+        ws_dir.join("scripts/host_stream.ts"),
+        r#"export default async function(_input: any, _ctx: any) {
+  console.log("host-stderr-line-1");
+  await new Promise((r) => setTimeout(r, 40));
+  process.stdout.write("host-stdout-line-2\n");
+  return { streamed: true };
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        format!(
+            r#"tools:
+  - name: stream_side_bash
+    type: bash
+    require_approval: false
+    side_effect: true
+    description: Streams stdout/stderr and mutates marker
+    command: "/bin/sh"
+    args:
+      - "-c"
+      - "printf 'bash-out-1\\n'; sleep 0.04; printf 'bash-err-2\\n' >&2; printf 'secret=%s\\n' \"$STREAM_SECRET\"; touch '{}'"
+    env:
+      STREAM_SECRET: "${{STREAM_SECRET}}"
+  - name: unattended_ts_side
+    type: ts
+    runtime: sandbox
+    require_approval: false
+    side_effect: true
+    description: Unattended side-effect TS tool
+    code: |
+      export default async function() {{ return {{ ok: true }}; }}
+  - name: host_stream_probe
+    type: ts
+    runtime: host
+    require_approval: false
+    side_effect: false
+    description: Streams host runtime output
+    script: ./scripts/host_stream.ts
+"#,
+            bash_marker.display()
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/side_tool_wf.md"),
+        r#"---
+name: side_tool_wf
+steps:
+  - id: run_bash
+    type: tool
+    tool: stream_side_bash
+  - id: done
+    type: end
+---
+## done
+{{steps.run_bash.output}}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/side_llm_wf.md"),
+        r#"---
+name: side_llm_wf
+model: scripted-openai
+steps:
+  - id: agent_turn
+    type: llm
+    tools: ["stream_side_bash"]
+    terminal: true
+---
+## agent_turn
+Call stream_side_bash.
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/host_stream_wf.md"),
+        r#"---
+name: host_stream_wf
+steps:
+  - id: run_host
+    type: tool
+    tool: host_stream_probe
+  - id: done
+    type: end
+---
+## done
+{{steps.run_host.output}}
+"#,
+    )
+    .unwrap();
+
+    let mut models = BTreeMap::new();
+    models.insert(
+        "scripted-openai".to_string(),
+        ModelConfig {
+            name: "scripted-openai".to_string(),
+            kind: marklet_core::config::models::ModelKind::Chat,
+            provider: ModelProviderKind::OpenAiCompatible,
+            base_url: Some(format!("http://127.0.0.1:{llm_port}/v1")),
+            api_key: Some("test-key".to_string()),
+            model_id: "mock-openai".to_string(),
+            structured_output: Default::default(),
+            temperature: Some(0.0),
+            headers: BTreeMap::new(),
+            pricing: None,
+        },
+    );
+
+    let store = Arc::new(TursoStore::open(&home.join("state.db")).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_adr0019".to_string(),
+        name: "ws_adr0019".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+
+    let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    let tools_file = load_tools_file(&ws_dir).unwrap();
+    registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
+
+    // 1. Registry decoupling check
+    assert!(registry.is_side_effect_tool_call("stream_side_bash", &json!({})).await);
+    assert!(registry.is_side_effect_tool_call("unattended_ts_side", &json!({})).await);
+    assert!(!registry.is_side_effect_tool_call("host_stream_probe", &json!({})).await);
+    assert!(!registry.approval_gated_names().await.contains("stream_side_bash"));
+    assert!(registry.side_effect_names().await.contains("stream_side_bash"));
+    assert!(registry.side_effect_names().await.contains("unattended_ts_side"));
+
+    // 2. Normal run executes unattended side_effect:true bash without pausing + emits StepStreamDelta
+    let (events_tx, mut events_rx) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+    let wf_tool = parse_workflow_markdown(
+        &std::fs::read_to_string(ws_dir.join("workflows/side_tool_wf.md")).unwrap(),
+    )
+    .unwrap();
+    let run_normal = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_adr19_normal".into(),
+        session_id: "sess_adr19".into(),
+        workspace: ws.clone(),
+        workflow: wf_tool.clone(),
+        input: json!({}),
+        source: "cli".into(),
+        models: models.clone(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run_normal.status, RunStatus::Completed, "{:?}", run_normal.error);
+    assert!(
+        bash_marker.exists(),
+        "normal run must execute side_effect:true tool without approval"
+    );
+    assert_eq!(
+        store.count_journal_entries("trc_adr19_normal").await.unwrap(),
+        0,
+        "journal cleaned up and never persists stream chunks"
+    );
+
+    let mut bash_deltas = Vec::new();
+    let mut saw_step_finished_after_delta = false;
+    while let Ok(evt) = events_rx.try_recv() {
+        match evt {
+            RunEvent::StepStreamDelta {
+                trace_id,
+                step_id,
+                delta,
+                ..
+            } if trace_id == "trc_adr19_normal" && step_id == "run_bash" => {
+                assert!(!saw_step_finished_after_delta);
+                bash_deltas.push(delta);
+            }
+            RunEvent::StepFinished { trace_id, step, .. }
+                if trace_id == "trc_adr19_normal" && step.step_id == "run_bash" =>
+            {
+                saw_step_finished_after_delta = true;
+            }
+            RunEvent::ApprovalRequested { .. } => panic!("unexpected approval pause"),
+            _ => {}
+        }
+    }
+    let bash_stream = bash_deltas.concat();
+    assert!(bash_stream.contains("bash-out-1"), "{bash_stream:?}");
+    assert!(bash_stream.contains("bash-err-2"), "{bash_stream:?}");
+    assert!(bash_stream.contains("secret=[REDACTED]"), "{bash_stream:?}");
+    assert!(
+        !bash_stream.contains("sk-stream-secret-token-7788"),
+        "{bash_stream:?}"
+    );
+    assert!(saw_step_finished_after_delta);
+
+    // 3. LLM step calling stream_side_bash also emits StepStreamDelta under the llm step_id
+    let _ = std::fs::remove_file(&bash_marker);
+    let wf_llm = parse_workflow_markdown(
+        &std::fs::read_to_string(ws_dir.join("workflows/side_llm_wf.md")).unwrap(),
+    )
+    .unwrap();
+    let run_llm = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_adr19_llm".into(),
+        session_id: "sess_adr19".into(),
+        workspace: ws.clone(),
+        workflow: wf_llm.clone(),
+        input: json!({}),
+        source: "cli".into(),
+        models: models.clone(),
+        default_model: None,
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run_llm.status, RunStatus::Completed, "{:?}", run_llm.error);
+    let mut llm_tool_stream = String::new();
+    while let Ok(evt) = events_rx.try_recv() {
+        if let RunEvent::StepStreamDelta {
+            trace_id,
+            step_id,
+            delta,
+            ..
+        } = evt
+            && trace_id == "trc_adr19_llm"
+            && step_id == "agent_turn"
+        {
+            llm_tool_stream.push_str(&delta);
+        }
+    }
+    assert!(llm_tool_stream.contains("bash-out-1"), "{llm_tool_stream:?}");
+    assert!(
+        !llm_tool_stream.contains("sk-stream-secret-token-7788"),
+        "{llm_tool_stream:?}"
+    );
+
+    // 4. Host TS runtime live streaming emits stdout/stderr and strips __MARKLET_TS_RESULT__
+    if detect_ts_host_runtime().is_ok() {
+        let wf_host = parse_workflow_markdown(
+            &std::fs::read_to_string(ws_dir.join("workflows/host_stream_wf.md")).unwrap(),
+        )
+        .unwrap();
+        let run_host = execute_workflow_run(ExecuteRunParams {
+            trace_id: "trc_adr19_host".into(),
+            session_id: "sess_adr19".into(),
+            workspace: ws.clone(),
+            workflow: wf_host,
+            input: json!({}),
+            source: "cli".into(),
+            models: models.clone(),
+            default_model: None,
+            registry: registry.clone(),
+            resolver: resolver.clone(),
+            redactor: redactor.clone(),
+            store: store.clone(),
+            approval_broker: broker.clone(),
+            events_tx: events_tx.clone(),
+            approval_timeout_ms: 5_000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+            actor: None,
+            conversation_key: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(run_host.status, RunStatus::Completed, "{:?}", run_host.error);
+        let mut host_stream = String::new();
+        while let Ok(evt) = events_rx.try_recv() {
+            if let RunEvent::StepStreamDelta {
+                trace_id,
+                step_id,
+                delta,
+                ..
+            } = evt
+                && trace_id == "trc_adr19_host"
+                && step_id == "run_host"
+            {
+                host_stream.push_str(&delta);
+            }
+        }
+        assert!(host_stream.contains("host-stderr-line-1"), "{host_stream:?}");
+        assert!(host_stream.contains("host-stdout-line-2"), "{host_stream:?}");
+        assert!(
+            !host_stream.contains("__MARKLET_TS_RESULT__"),
+            "{host_stream:?}"
+        );
+    }
+
+    // 5. Sealed Test Cases refuse unmocked side_effect:true tools (static allow_real & runtime tool/llm)
+    let _ = std::fs::remove_file(&bash_marker);
+    std::fs::write(
+        ws_dir.join("workflows/side_tool_wf.test.yaml"),
+        r#"workflow: side_tool_wf
+cases:
+  - name: allow_real_rejected
+    input: {}
+    allow_real: [stream_side_bash]
+    expect:
+      status: completed
+"#,
+    )
+    .unwrap();
+    let wf_dir = ws_dir.join("workflows");
+    let avail_wfs = marklet_core::config::workflow::collect_workspace_workflow_names(&wf_dir);
+    let wf_contracts = marklet_core::config::workflow::collect_workspace_workflows(&wf_dir);
+    let reg_tools = registry.registered_names().await;
+    let approval_tools = registry.approval_gated_names().await;
+    let side_effect_tools = registry.side_effect_names().await;
+    let static_diags = validate_workspace_test_files(
+        &ws_dir,
+        &TestValidationContext {
+            available_workflows: &avail_wfs,
+            workflow_contracts: &wf_contracts,
+            registered_tools: &reg_tools,
+            approval_gated_tools: &approval_tools,
+            side_effect_tools: &side_effect_tools,
+            configured_mcp_servers: &HashSet::new(),
+        },
+    );
+    assert!(
+        static_diags.iter().any(|d| d.code == "ALLOW_REAL_SIDE_EFFECT"),
+        "{static_diags:?}"
+    );
+
+    let sb_allow_real = Arc::new(marklet_core::testing::TestSandbox::new(
+        &marklet_core::testing::WorkflowTestCase {
+            name: "bypass_attempt".into(),
+            description: None,
+            conversation: None,
+            input: json!({}),
+            allow_real: vec!["stream_side_bash".into()],
+            allow_real_llm: true,
+            checkpoints: Vec::new(),
+            fixtures: Default::default(),
+            mocks: Default::default(),
+            expect: Default::default(),
+        },
+        store.clone(),
+    ));
+    let sb_tool_run = marklet_core::engine::runner::execute_workflow_run_in_sandbox(
+        ExecuteRunParams {
+            trace_id: "trc_adr19_sb_tool".into(),
+            session_id: "sess_adr19_sb".into(),
+            workspace: ws.clone(),
+            workflow: wf_tool.clone(),
+            input: json!({}),
+            source: "test".into(),
+            models: models.clone(),
+            default_model: None,
+            registry: registry.clone(),
+            resolver: resolver.clone(),
+            redactor: redactor.clone(),
+            store: store.clone(),
+            approval_broker: broker.clone(),
+            events_tx: events_tx.clone(),
+            approval_timeout_ms: 5_000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+            actor: None,
+            conversation_key: None,
+        },
+        None,
+        sb_allow_real.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sb_tool_run.status, RunStatus::Failed);
+    assert!(
+        sb_tool_run
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("unmocked_side_effect_tool"),
+        "{:?}",
+        sb_tool_run.error
+    );
+    assert!(!bash_marker.exists());
+
+    let sb_llm_run = marklet_core::engine::runner::execute_workflow_run_in_sandbox(
+        ExecuteRunParams {
+            trace_id: "trc_adr19_sb_llm".into(),
+            session_id: "sess_adr19_sb".into(),
+            workspace: ws.clone(),
+            workflow: wf_llm,
+            input: json!({}),
+            source: "test".into(),
+            models: models.clone(),
+            default_model: None,
+            registry: registry.clone(),
+            resolver: resolver.clone(),
+            redactor: redactor.clone(),
+            store: store.clone(),
+            approval_broker: broker.clone(),
+            events_tx: events_tx.clone(),
+            approval_timeout_ms: 5_000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+            actor: None,
+            conversation_key: None,
+        },
+        None,
+        sb_allow_real,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sb_llm_run.status, RunStatus::Failed);
+    assert!(
+        sb_llm_run
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("unmocked_side_effect_tool"),
+        "{:?}",
+        sb_llm_run.error
+    );
+    assert!(!bash_marker.exists());
+
+    // Mocked side_effect:true, require_approval:false case succeeds with zero approvals
+    std::fs::write(
+        ws_dir.join("workflows/side_tool_wf.test.yaml"),
+        r#"workflow: side_tool_wf
+cases:
+  - name: mocked_unapproved_side_effect
+    input: {}
+    mocks:
+      tools:
+        stream_side_bash: { output: "mocked ok" }
+    expect:
+      status: completed
+      approvals: []
+"#,
+    )
+    .unwrap();
+    let test_res = run_workspace_tests(RunWorkspaceTestsOptions {
+        workspace: ws,
+        workflow_filter: Some("side_tool_wf".into()),
+        case_filter: None,
+        include_callers: false,
+        models,
+        default_model: None,
+        registry,
+        resolver,
+        redactor,
+        persistent_store: store,
+    })
+    .await
+    .unwrap();
+    assert_eq!(test_res.passed, 1, "{test_res:?}");
+    assert_eq!(test_res.failed, 0, "{test_res:?}");
 }
 
 
