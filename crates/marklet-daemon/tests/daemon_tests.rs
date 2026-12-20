@@ -11621,3 +11621,295 @@ steps:
     state_b.shutdown().await;
 }
 
+#[tokio::test]
+async fn published_workflow_contracts_mcp_eligibility_and_unapproved_host_side_effect_warnings() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.clone(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 60_000,
+    })
+    .await
+    .unwrap();
+
+    let ws = state.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_dir = std::path::PathBuf::from(&ws.path);
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: read_status
+    type: bash
+    description: Read-only host command
+    require_approval: false
+    side_effect: false
+    command: echo
+    args: ["ok"]
+  - name: unattended_coder
+    type: bash
+    description: Unapproved side-effecting host command
+    require_approval: false
+    side_effect: true
+    command: echo
+    args: ["mutated"]
+  - name: approve_gate
+    type: bash
+    description: Approval-gated operator checkpoint
+    require_approval: true
+    side_effect: true
+    command: echo
+    args: ["approved"]
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/pub_missing_contract.md"),
+        r#"---
+name: pub_missing_contract
+published: true
+steps:
+  - id: done
+    type: end
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/pub_mcp_ready.md"),
+        r#"---
+name: pub_mcp_ready
+description: Clean pause-free published workflow
+published: true
+allowed_actors:
+  - alice@acme.com
+input_schema:
+  type: object
+  properties:
+    query:
+      type: string
+output_schema:
+  type: object
+  properties:
+    result:
+      type: string
+steps:
+  - id: check
+    type: tool
+    tool: read_status
+  - id: done
+    type: end
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/pause_helper.md"),
+        r#"---
+name: pause_helper
+description: Child workflow that asks operator for input
+input_schema:
+  type: object
+  properties: {}
+output_schema:
+  type: object
+  properties:
+    ok:
+      type: boolean
+steps:
+  - id: ask
+    type: input
+    prompt: Please confirm
+  - id: done
+    type: end
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/pub_sub_pause.md"),
+        r#"---
+name: pub_sub_pause
+description: Published workflow delegating to pausing subworkflow
+published: true
+allowed_actors:
+  - alice@acme.com
+input_schema:
+  type: object
+  properties: {}
+output_schema:
+  type: object
+  properties:
+    ok:
+      type: boolean
+steps:
+  - id: call_child
+    type: workflow
+    workflow: pause_helper
+  - id: done
+    type: end
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/pub_unapproved_host.md"),
+        r#"---
+name: pub_unapproved_host
+description: Published workflow calling unapproved host side-effecting tool directly
+published: true
+allowed_actors:
+  - alice@acme.com
+input_schema:
+  type: object
+  properties: {}
+output_schema:
+  type: object
+  properties:
+    ok:
+      type: boolean
+steps:
+  - id: code
+    type: tool
+    tool: unattended_coder
+  - id: done
+    type: end
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/pub_gated_host.md"),
+        r#"---
+name: pub_gated_host
+description: Published workflow gated by prior operator approval
+published: true
+allowed_actors:
+  - alice@acme.com
+input_schema:
+  type: object
+  properties: {}
+output_schema:
+  type: object
+  properties:
+    ok:
+      type: boolean
+steps:
+  - id: gate
+    type: tool
+    tool: approve_gate
+  - id: code
+    type: tool
+    tool: unattended_coder
+  - id: done
+    type: end
+---
+"#,
+    )
+    .unwrap();
+
+    state.reload_workspace("starter").await.unwrap();
+
+    let (st_list, raw_list) = state
+        .in_process_request("GET", "/api/v1/workspaces/starter/workflows", None)
+        .await
+        .unwrap();
+    assert_eq!(st_list, 200, "{raw_list}");
+    let list_val: Value = serde_json::from_str(&raw_list).unwrap();
+    let summaries = list_val["workflows"].as_array().unwrap();
+    let find_summary = |name: &str| -> &Value {
+        summaries
+            .iter()
+            .find(|w| w["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing workflow summary for {name}"))
+    };
+
+    let s_missing = find_summary("pub_missing_contract");
+    assert_eq!(s_missing["published"], json!(true));
+    assert_eq!(s_missing["published_mcp_eligible"], json!(false));
+    assert!(s_missing["error_count"].as_u64().unwrap() >= 2);
+
+    let s_mcp = find_summary("pub_mcp_ready");
+    assert_eq!(s_mcp["published"], json!(true));
+    assert_eq!(s_mcp["published_mcp_eligible"], json!(true));
+    assert_eq!(s_mcp["error_count"], json!(0));
+
+    let s_sub_pause = find_summary("pub_sub_pause");
+    assert_eq!(s_sub_pause["published"], json!(true));
+    assert_eq!(s_sub_pause["published_mcp_eligible"], json!(false));
+    assert_eq!(s_sub_pause["error_count"], json!(0));
+
+    let s_unapproved = find_summary("pub_unapproved_host");
+    assert_eq!(s_unapproved["published"], json!(true));
+    assert_eq!(s_unapproved["published_mcp_eligible"], json!(true));
+    assert_eq!(s_unapproved["error_count"], json!(0));
+    assert!(s_unapproved["warning_count"].as_u64().unwrap() >= 1);
+
+    let s_gated = find_summary("pub_gated_host");
+    assert_eq!(s_gated["published"], json!(true));
+    assert_eq!(s_gated["published_mcp_eligible"], json!(false));
+    assert_eq!(s_gated["error_count"], json!(0));
+
+    let get_diag_codes = |wf_name: &str| {
+        let state = state.clone();
+        let name = wf_name.to_string();
+        async move {
+            let (st, raw) = state
+                .in_process_request(
+                    "GET",
+                    &format!("/api/v1/workspaces/starter/workflows/{name}"),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(st, 200, "{raw}");
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            v["workflow"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| (d["code"].as_str().unwrap().to_string(), d["severity"].as_str().unwrap().to_string()))
+                .collect::<Vec<_>>()
+        }
+    };
+
+    let d_missing = get_diag_codes("pub_missing_contract").await;
+    assert!(
+        d_missing
+            .iter()
+            .any(|(c, s)| c == "PUBLISHED_WORKFLOW_MISSING_CONTRACT" && s == "error"),
+        "{d_missing:?}"
+    );
+    assert!(
+        d_missing
+            .iter()
+            .any(|(c, s)| c == "PUBLISHED_WORKFLOW_MISSING_ACTORS" && s == "error"),
+        "{d_missing:?}"
+    );
+
+    let d_unapproved = get_diag_codes("pub_unapproved_host").await;
+    assert!(
+        d_unapproved
+            .iter()
+            .any(|(c, s)| c == "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT" && s == "warning"),
+        "{d_unapproved:?}"
+    );
+
+    let d_gated = get_diag_codes("pub_gated_host").await;
+    assert!(
+        !d_gated
+            .iter()
+            .any(|(c, _)| c == "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT"),
+        "expected no PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT after approval gate: {d_gated:?}"
+    );
+
+    state.shutdown().await;
+}
+
+

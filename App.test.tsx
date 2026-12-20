@@ -78,7 +78,11 @@ import {
   resolveWorkflowDiagnostics,
   validateStepId,
 } from "./src/components/workflow-builder/helpers";
-import { mergeAllFieldDiagnostics } from "./src/components/workflow-builder/inspector/inlineDiagnostics";
+import {
+  collectNodeFieldDiagnostics,
+  collectStepFieldDiagnostics,
+  mergeAllFieldDiagnostics,
+} from "./src/components/workflow-builder/inspector/inlineDiagnostics";
 import { getLangPref, setLangPref } from "./src/lib/i18n";
 import { parseQuickTriggerUrl } from "./src/lib/quickTriggerUrl";
 import { isValidShortcutChord } from "./src/pages/settings/GeneralAndCustomizeTabs";
@@ -11730,6 +11734,202 @@ test("toolRegistryUtils and ToolEditorDialog decouple side_effect from require_a
     app.dispose();
   }
 }, 60_000);
+
+test("ADR-0018/0019 Published Workflow contract, serializer round-trip, UI toggle & directory badge", async () => {
+  // 1. Serializer & advanced config counter round-trip
+  const parsedPub: import("./src/store/types").ParsedWorkflow = {
+    name: "pub_contract_demo",
+    title: "Published Demo",
+    description: "External contract workflow",
+    model: "",
+    published: true,
+    max_depth: 3,
+    max_context_chars: undefined,
+    max_tool_steps: 5,
+    max_workflow_steps: 50,
+    timeout: null,
+    allowed_actors: ["alice@acme.com"],
+    triggers: [],
+    token_budget: null,
+    conversation: null,
+    schedule: null,
+    input_schema: {
+      type: "object",
+      properties: { q: { type: "string" } },
+      required: ["q"],
+    },
+    output_schema: {
+      type: "object",
+      properties: { answer: { type: "string" } },
+    },
+    steps: [{ id: "done", type: "end" }],
+    raw_markdown: "",
+    frontmatter_end_line: 10,
+  };
+  const baseDoc = parsedToEditableDoc(parsedPub);
+  expect(baseDoc.published).toBe(true);
+  expect(countWorkflowAdvancedConfig(baseDoc)).toBeGreaterThanOrEqual(2);
+  const pubMd = serializeWorkflowMarkdown(baseDoc);
+  expect(pubMd).toContain("published: true");
+
+  const privateDoc = parsedToEditableDoc({
+    name: "priv_demo",
+    description: "Internal",
+    model: "",
+    published: false,
+    max_depth: 3,
+    max_context_chars: undefined,
+    max_tool_steps: 5,
+    max_workflow_steps: 50,
+    timeout: null,
+    allowed_actors: [],
+    triggers: [],
+    token_budget: null,
+    conversation: null,
+    schedule: null,
+    input_schema: null,
+    output_schema: null,
+    steps: [{ id: "done", type: "end" }],
+    raw_markdown: "",
+    frontmatter_end_line: 6,
+  });
+  expect(privateDoc.published).toBeUndefined();
+  expect(serializeWorkflowMarkdown(privateDoc)).not.toContain("published:");
+
+  // 2. Diagnostic mapping for Published contract & unapproved host side-effect
+  const pubDiags = [
+    {
+      line: 2,
+      column: 0,
+      end_line: 2,
+      end_column: 80,
+      severity: "error" as const,
+      code: "PUBLISHED_WORKFLOW_MISSING_CONTRACT",
+      message: "Published workflow `pub_contract_demo` must declare output_schema",
+    },
+    {
+      line: 2,
+      column: 0,
+      end_line: 2,
+      end_column: 80,
+      severity: "error" as const,
+      code: "PUBLISHED_WORKFLOW_MISSING_ACTORS",
+      message: "Published workflow `pub_contract_demo` must declare non-empty `allowed_actors`",
+    },
+    {
+      line: 12,
+      column: 0,
+      end_line: 12,
+      end_column: 80,
+      severity: "warning" as const,
+      code: "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT",
+      message: "Published workflow `pub_contract_demo` step `code` can reach unapproved side-effecting host tool `unattended_coder`",
+    },
+  ];
+  const parsedWithCodeStep: import("./src/store/types").ParsedWorkflow = {
+    ...parsedPub,
+    steps: [{ id: "code", type: "tool", tool: "unattended_coder" }],
+  };
+  const wfFields = collectNodeFieldDiagnostics(pubDiags, "workflow", parsedWithCodeStep);
+  const codeFields = collectStepFieldDiagnostics(pubDiags, "code", parsedWithCodeStep);
+  expect(wfFields.published?.severity).toBe("error");
+  expect(wfFields.published?.messages.length).toBe(2);
+  expect(codeFields.tool?.severity).toBe("warning");
+
+  // 3. Full-stack UI E2E: toggle published in Configure panel, observe missing-contract diagnostic, publish valid contract, verify Directory badge
+  const app = await open("./App.tsx", {
+    platform: "macos",
+    width: 1320,
+    height: 840,
+  });
+  const wfName = "adr18_pub_ui_wf";
+  try {
+    await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+    await app.press("id:nav-workflows");
+    await app.waitFor("id:new-workflow-btn", { timeout: 10_000 });
+    await app.press("id:new-workflow-btn");
+    await app.waitFor("id:wf-new-chooser", { timeout: 10_000 });
+    await app.type("id:wf-chooser-title-input", wfName);
+    await app.press("id:wf-chooser-create-btn");
+    await app.waitUntil(() => !app.shows("id:wf-new-chooser"), { timeout: 10_000 });
+
+    await app.waitFor("id:wf-view-visual", { timeout: 10_000 });
+    await app.press("id:wf-view-visual");
+    await app.waitFor("id:wf-panel-mode-configure", { timeout: 10_000 });
+    await app.press("id:wf-panel-mode-configure");
+    await app.waitFor("id:wf-settings-advanced", { timeout: 10_000 });
+    if (!app.shows("id:wf-setting-published")) {
+      await app.press("id:wf-settings-advanced");
+      await app.waitFor("id:wf-setting-published", { timeout: 10_000 });
+    }
+    expect(app.accessibility("id:wf-setting-published")?.checked).toBe("false");
+    await app.press("id:wf-setting-published");
+    await app.waitUntil(
+      () => app.accessibility("id:wf-setting-published")?.checked === "true",
+      { timeout: 5_000 },
+    );
+
+    // Inline diagnostic callout appears right below wf-setting-published when contract/actors are incomplete
+    await app.waitFor("id:wf-diag-workflow-published", { timeout: 10_000 });
+
+    // Switch to source and confirm published: true was serialized, then supply full valid contract
+    await app.press("id:wf-view-source");
+    await app.waitFor("id:wf-markdown-editor", { timeout: 10_000 });
+    expect(app.value("id:wf-markdown-editor")).toContain("published: true");
+
+    await app.clear("id:wf-markdown-editor");
+    await app.paste("id:wf-markdown-editor", {
+      text: [
+        "---",
+        `name: ${wfName}`,
+        "description: Published MCP workflow E2E",
+        "published: true",
+        'allowed_actors: ["alice@acme.com"]',
+        "input_schema:",
+        "  type: object",
+        "  properties:",
+        "    q:",
+        "      type: string",
+        "output_schema:",
+        "  type: object",
+        "  properties:",
+        "    ok:",
+        "      type: boolean",
+        'steps: [{"id":"done","type":"end"}]',
+        "---",
+        "",
+        "## done",
+        "ok",
+      ].join("\n"),
+    });
+
+    await app.press("id:save-workflow-btn");
+    await app.waitUntil(
+      () => !app.texts().some((t) => t === "unsaved" || t === "未保存"),
+      { timeout: 10_000 },
+    );
+
+    // Verify Directory view badge reflects Published · MCP
+    await app.press("id:nav-workflows");
+    await app.waitFor(`id:wf-published-badge-${wfName}`, { timeout: 10_000 });
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("Published · MCP") || t.includes("已发布 · MCP")),
+      { timeout: 5_000 },
+    );
+  } finally {
+    try {
+      await MarkletNative.request(
+        "DELETE",
+        `/api/v1/workspaces/starter/workflows/${wfName}`,
+        undefined,
+      );
+    } catch {
+      // ignore cleanup errors
+    }
+    app.dispose();
+  }
+}, 60_000);
+
 
 
 

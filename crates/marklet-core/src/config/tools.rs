@@ -1105,6 +1105,23 @@ pub fn load_tools_for_workspace(
     Ok(merged)
 }
 
+pub fn is_unapproved_host_side_effect_tool(tool: &ToolConfig) -> bool {
+    tool.side_effect
+        && !tool.require_approval
+        && matches!(
+            (tool.tool_type, tool.runtime.unwrap_or_default()),
+            (ToolType::Bash, _) | (ToolType::Ts, TsRuntime::Host)
+        )
+}
+
+pub fn unapproved_host_side_effect_names(file: &ToolsYamlFile) -> HashSet<String> {
+    file.tools
+        .iter()
+        .filter(|t| is_unapproved_host_side_effect_tool(t))
+        .map(|t| t.name.clone())
+        .collect()
+}
+
 pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError> {
     for pattern in &file.sandbox_network.allowed_hosts {
         parse_host_pattern(pattern).map_err(|err| {

@@ -436,6 +436,7 @@ export interface ParsedWorkflow {
   title?: string | null;
   description?: string | null;
   model?: string | null;
+  published?: boolean;
   is_single_prompt?: boolean;
   max_tool_steps: number;
   max_workflow_steps: number;
@@ -513,6 +514,8 @@ export interface WorkflowSummary {
   token_budget_status?: TokenBudgetStatus | null;
   autorun_state?: WorkflowAutorunState | null;
   callable_as_tool?: boolean;
+  published?: boolean;
+  published_mcp_eligible?: boolean;
 }
 
 export interface WorkflowDetail {

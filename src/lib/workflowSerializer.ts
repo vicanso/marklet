@@ -222,6 +222,7 @@ export function parsedToEditableDoc(
     ...(parsed.title && parsed.title.trim() ? { title: parsed.title } : {}),
     description: parsed.description ?? "",
     model: parsed.model ?? "",
+    ...(parsed.published ? { published: true } : {}),
     is_single_prompt: Boolean(parsed.is_single_prompt),
     max_tool_steps: typeof parsed.max_tool_steps === "number" ? parsed.max_tool_steps : 5,
     max_workflow_steps:
@@ -507,6 +508,9 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
 
   if (doc.model.trim()) {
     fm.push(`model: ${formatYamlScalar(doc.model.trim())}`);
+  }
+  if (doc.published) {
+    fm.push("published: true");
   }
 
   const allowedActors = Array.isArray(doc.allowed_actors)

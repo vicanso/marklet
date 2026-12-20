@@ -200,6 +200,7 @@ impl DaemonState {
             let mut ws_validation_ctx: Option<(
                 HashSet<String>,
                 HashSet<String>,
+                HashSet<String>,
                 HashMap<String, Value>,
                 HashSet<String>,
                 HashSet<String>,
@@ -261,12 +262,14 @@ impl DaemonState {
                 if ws_validation_ctx.is_none() {
                     let reg_tools = rt.registry.registered_names().await;
                     let approval_tools = rt.registry.approval_gated_names().await;
+                    let unapproved_host_se = rt.registry.unapproved_host_side_effect_names().await;
                     let tool_output_schemas = rt.registry.tool_output_schemas().await;
                     let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
                     let configured_mcp = rt.configured_mcp_servers();
                     ws_validation_ctx = Some((
                         reg_tools,
                         approval_tools,
+                        unapproved_host_se,
                         tool_output_schemas,
                         reg_models,
                         configured_mcp,
@@ -275,6 +278,7 @@ impl DaemonState {
                 let (
                     reg_tools,
                     approval_tools,
+                    unapproved_host_se,
                     tool_output_schemas,
                     reg_models,
                     configured_mcp,
@@ -287,6 +291,7 @@ impl DaemonState {
                     &WorkflowValidationOptions {
                         registered_tools: Some(reg_tools),
                         approval_gated_tools: Some(approval_tools),
+                        unapproved_host_side_effect_tools: Some(unapproved_host_se),
                         registered_models: Some(reg_models),
                         model_configs: Some(&rt.models),
                         default_model: rt.default_model.as_deref(),

@@ -22,6 +22,7 @@ export interface EditableWorkflowDoc {
   title?: string;
   description: string;
   model: string;
+  published?: boolean;
   is_single_prompt?: boolean;
   max_tool_steps: number;
   max_workflow_steps: number;

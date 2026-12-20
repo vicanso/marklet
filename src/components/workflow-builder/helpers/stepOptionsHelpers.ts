@@ -665,6 +665,7 @@ export function deleteStepFromDoc(
 export function countWorkflowAdvancedConfig(doc: EditableWorkflowDoc): number {
   let count = 0;
   if (doc.model.trim()) count += 1;
+  if (doc.published) count += 1;
   if (doc.output_schema && Object.keys(doc.output_schema).length > 0) count += 1;
   if (doc.timeout && doc.timeout.trim()) count += 1;
   if (doc.max_tool_steps !== 5) count += 1;

@@ -123,6 +123,7 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
 
     let reg_tools = registry.registered_names().await;
     let approval_tools = registry.approval_gated_names().await;
+    let unapproved_host_se = registry.unapproved_host_side_effect_names().await;
     let side_effect_tools = registry.side_effect_names().await;
     let tool_output_schemas = registry.tool_output_schemas().await;
     let reg_models: HashSet<String> = models.keys().cloned().collect();
@@ -311,6 +312,7 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
                     &WorkflowValidationOptions {
                         registered_tools: Some(&reg_tools),
                         approval_gated_tools: Some(&approval_tools),
+                        unapproved_host_side_effect_tools: Some(&unapproved_host_se),
                         registered_models: Some(&reg_models),
                         model_configs: Some(&models),
                         default_model: default_model.as_deref(),

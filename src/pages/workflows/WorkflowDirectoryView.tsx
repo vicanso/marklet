@@ -505,7 +505,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                         >
                           <Icon name="document" size={17} tint={colors.muted} />
                           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                            <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, minWidth: 0 }}>
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
                               <Text
                                 style={{
                                   flexShrink: 1,
@@ -530,6 +530,18 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                                 >
                                   {wf().name}
                                 </Text>
+                              </If>
+                              <If when={Boolean(wf().published)}>
+                                <Badge
+                                  testID={`wf-published-badge-${wf().name}`}
+                                  size="sm"
+                                  variant="info"
+                                  label={
+                                    wf().published_mcp_eligible
+                                      ? L("Published · MCP", "已发布 · MCP")
+                                      : L("Published", "已发布")
+                                  }
+                                />
                               </If>
                             </View>
                             <If when={Boolean(wf().description)}>

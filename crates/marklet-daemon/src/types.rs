@@ -108,6 +108,10 @@ pub struct WorkflowSummary {
     pub autorun_state: Option<WorkflowAutorunState>,
     #[serde(default)]
     pub callable_as_tool: bool,
+    #[serde(default)]
+    pub published: bool,
+    #[serde(default)]
+    pub published_mcp_eligible: bool,
 }
 
 /// Full parsed markdown, diagnostics, inferred inputs, and budget state for one workflow.

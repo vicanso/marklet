@@ -353,6 +353,25 @@ impl ToolRegistry {
             .collect()
     }
 
+    pub async fn unapproved_host_side_effect_names(&self) -> HashSet<String> {
+        let guard = self.tools.read().await;
+        guard
+            .values()
+            .filter(|t| {
+                t.info.side_effect
+                    && !t.info.require_approval
+                    && matches!(
+                        t.info.source,
+                        UnifiedToolSource::Bash
+                            | UnifiedToolSource::Ts {
+                                runtime: TsRuntime::Host
+                            }
+                    )
+            })
+            .map(|t| t.info.name.clone())
+            .collect()
+    }
+
     pub async fn side_effect_names(&self) -> HashSet<String> {
         let guard = self.tools.read().await;
         guard

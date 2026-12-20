@@ -6,6 +6,7 @@ mod validate_actors;
 mod validate_citations;
 mod validate_core;
 mod validate_graph;
+mod validate_published;
 mod validate_steps;
 
 pub use inference::{
@@ -30,3 +31,4 @@ pub use validate_core::{
     resolve_case_map, validate_workflow, validate_workflow_with_context,
     validate_workflow_with_options, validate_workflow_with_workflows, WorkflowValidationOptions,
 };
+pub use validate_published::workflow_can_pause_for_operator;

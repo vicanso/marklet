@@ -382,6 +382,7 @@ fn workflow_frontmatter_schema() -> Value {
             "name": { "type": "string", "minLength": 1 },
             "title": { "type": "string" },
             "description": { "type": "string" },
+            "published": { "type": "boolean" },
             "model": { "type": "string" },
             "max_tool_steps": { "type": "integer", "minimum": 1 },
             "max_workflow_steps": { "type": "integer", "minimum": 1 },

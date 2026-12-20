@@ -8,6 +8,8 @@ use crate::config::connections::{load_connections_yaml, ConnectionConfig};
 use crate::config::models::{
     load_models_for_workspace, validate_default_model_is_chat, ModelConfig, ModelKind,
 };
+use crate::config::tools::{load_tools_for_workspace, unapproved_host_side_effect_names};
+use crate::registry::connections::derive_connection_tools;
 
 use super::types::{
     DiagnosticSeverity, ParsedWorkflow, WorkflowDiagnostic, BRANCH_EMPTY_CASE,
@@ -15,12 +17,14 @@ use super::types::{
 };
 use super::validate_actors::{validate_allowed_actors, validate_triggers};
 use super::validate_graph::validate_workflow_graph;
+use super::validate_published::validate_published_workflow;
 use super::validate_steps::validate_steps_matrix_and_targets;
 
 #[derive(Default, Clone, Copy)]
 pub struct WorkflowValidationOptions<'a> {
     pub registered_tools: Option<&'a HashSet<String>>,
     pub approval_gated_tools: Option<&'a HashSet<String>>,
+    pub unapproved_host_side_effect_tools: Option<&'a HashSet<String>>,
     pub registered_models: Option<&'a HashSet<String>>,
     pub model_configs: Option<&'a BTreeMap<String, ModelConfig>>,
     pub default_model: Option<&'a str>,
@@ -145,6 +149,7 @@ pub fn validate_workflow_with_context(
         &WorkflowValidationOptions {
             registered_tools,
             approval_gated_tools: None,
+            unapproved_host_side_effect_tools: None,
             registered_models,
             model_configs: None,
             default_model: None,
@@ -211,6 +216,54 @@ pub fn validate_workflow_with_options(
         actors: effective_actors,
         ..*opts
     };
+    let loaded_tools = if wf.published
+        && (opts.unapproved_host_side_effect_tools.is_none()
+            || opts.approval_gated_tools.is_none())
+    {
+        opts.workspace_dir
+            .and_then(|ws| load_tools_for_workspace(opts.marklet_home, ws).ok())
+    } else {
+        None
+    };
+    let derived_unapproved_host_tools = if wf.published
+        && opts.unapproved_host_side_effect_tools.is_none()
+    {
+        loaded_tools.as_ref().map(unapproved_host_side_effect_names)
+    } else {
+        None
+    };
+    let empty_tool_set = HashSet::new();
+    let effective_unapproved_host_tools = opts
+        .unapproved_host_side_effect_tools
+        .or(derived_unapproved_host_tools.as_ref())
+        .unwrap_or(&empty_tool_set);
+    let derived_approval_tools = if wf.published
+        && opts.approval_gated_tools.is_none()
+        && (loaded_tools.is_some() || effective_connections.is_some())
+    {
+        let mut set = HashSet::new();
+        if let Some(tf) = loaded_tools.as_ref() {
+            for t in &tf.tools {
+                if t.require_approval {
+                    set.insert(t.name.clone());
+                }
+            }
+        }
+        if let Some(conns) = effective_connections {
+            for dt in derive_connection_tools(conns) {
+                if dt.require_approval {
+                    set.insert(dt.name);
+                }
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
+    let effective_approval_tools = opts
+        .approval_gated_tools
+        .or(derived_approval_tools.as_ref())
+        .unwrap_or(&empty_tool_set);
 
     let default_model = opts.default_model.map(str::trim).filter(|s| !s.is_empty());
     let wf_model = wf.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -365,6 +418,13 @@ pub fn validate_workflow_with_options(
 
     validate_allowed_actors(wf, &resolved_opts, &mut diags);
     validate_triggers(wf, &mut diags);
+    validate_published_workflow(
+        wf,
+        &resolved_opts,
+        effective_approval_tools,
+        effective_unapproved_host_tools,
+        &mut diags,
+    );
 
     if wf.steps.is_empty() {
         diags.push(diag(

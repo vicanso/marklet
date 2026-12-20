@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use marklet_core::config::schedule::{schedule_rule_key, ScheduleKind};
 use marklet_core::config::workflow::{
     collect_workspace_workflow_names_and_contracts, infer_input_fields_with_workspace,
-    parse_workflow_markdown, validate_workflow_with_options, DiagnosticSeverity, ParsedWorkflow,
-    TokenBudgetStatus, WorkflowValidationOptions,
+    parse_workflow_markdown, validate_workflow_with_options, workflow_can_pause_for_operator,
+    DiagnosticSeverity, ParsedWorkflow, TokenBudgetStatus, WorkflowValidationOptions,
 };
 use marklet_core::config::workspace::{resolve_effective_token_budget, WorkspaceConfig};
 use marklet_core::engine::events::{RunEvent, WorkflowAutorunState};
@@ -52,6 +52,7 @@ impl DaemonState {
         }
         let reg_tools = rt.registry.registered_names().await;
         let approval_tools = rt.registry.approval_gated_names().await;
+        let unapproved_host_se = rt.registry.unapproved_host_side_effect_names().await;
         let tool_output_schemas = rt.registry.tool_output_schemas().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
         let configured_mcp = rt.configured_mcp_servers();
@@ -100,6 +101,7 @@ impl DaemonState {
                         &WorkflowValidationOptions {
                             registered_tools: Some(&reg_tools),
                             approval_gated_tools: Some(&approval_tools),
+                            unapproved_host_side_effect_tools: Some(&unapproved_host_se),
                             registered_models: Some(&reg_models),
                             model_configs: Some(&rt.models),
                             default_model: rt.default_model.as_deref(),
@@ -138,6 +140,14 @@ impl DaemonState {
                         .is_some_and(|d| !d.trim().is_empty())
                         && parsed.input_schema.is_some()
                         && parsed.output_schema.is_some();
+                    let published = parsed.published;
+                    let published_mcp_eligible = published
+                        && error_count == 0
+                        && !workflow_can_pause_for_operator(
+                            &parsed,
+                            &wf_contracts,
+                            &approval_tools,
+                        );
                     let autorun_state = autorun_states
                         .get(&(workspace_id.to_string(), parsed.name.clone()))
                         .cloned();
@@ -156,6 +166,8 @@ impl DaemonState {
                         token_budget_status,
                         autorun_state,
                         callable_as_tool,
+                        published,
+                        published_mcp_eligible,
                     });
                 }
                 Err(diags) => {
@@ -177,6 +189,8 @@ impl DaemonState {
                         token_budget_status: None,
                         autorun_state,
                         callable_as_tool: false,
+                        published: false,
+                        published_mcp_eligible: false,
                     });
                 }
             }
@@ -214,6 +228,7 @@ impl DaemonState {
     ) -> WorkflowDetail {
         let reg_tools = rt.registry.registered_names().await;
         let approval_tools = rt.registry.approval_gated_names().await;
+        let unapproved_host_se = rt.registry.unapproved_host_side_effect_names().await;
         let side_effect_tools = rt.registry.side_effect_names().await;
         let tool_output_schemas = rt.registry.tool_output_schemas().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
@@ -235,6 +250,7 @@ impl DaemonState {
                     &WorkflowValidationOptions {
                         registered_tools: Some(&reg_tools),
                         approval_gated_tools: Some(&approval_tools),
+                        unapproved_host_side_effect_tools: Some(&unapproved_host_se),
                         registered_models: Some(&reg_models),
                         model_configs: Some(&rt.models),
                         default_model: rt.default_model.as_deref(),

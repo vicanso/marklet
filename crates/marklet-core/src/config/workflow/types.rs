@@ -390,6 +390,10 @@ pub fn compile_trigger_glob(raw_pattern: &str) -> Result<Regex, String> {
     Regex::new(&re).map_err(|e| e.to_string())
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowFrontmatter {
     pub name: String,
@@ -397,6 +401,8 @@ pub struct WorkflowFrontmatter {
     pub title: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub published: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default = "default_max_tool_steps")]
@@ -707,6 +713,8 @@ pub struct ParsedWorkflow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub published: bool,
     pub model: Option<String>,
     #[serde(default)]
     pub is_single_prompt: bool,
@@ -769,10 +777,6 @@ pub struct WorkflowDiagnostic {
     pub severity: DiagnosticSeverity,
     pub code: String,
     pub message: String,
-}
-
-fn is_false(v: &bool) -> bool {
-    !*v
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

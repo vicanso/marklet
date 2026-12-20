@@ -22,6 +22,7 @@ import {
   Separator,
   spring,
   springTiming,
+  Switch,
 } from "../../ui";
 import { TokenBudgetBadge } from "../TokenBudgetView";
 import {
@@ -60,6 +61,7 @@ export interface WorkflowSettingsCardProps {
 
 function countWorkflowOnlyAdvancedConfig(doc: EditableWorkflowDoc): number {
   let count = 0;
+  if (doc.published) count++;
   if (doc.model.trim()) count++;
   if (doc.timeout?.trim()) count++;
   if (doc.max_tool_steps !== 5) count++;
@@ -73,6 +75,7 @@ function countWorkflowOnlyAdvancedConfig(doc: EditableWorkflowDoc): number {
 
 const WORKFLOW_ADVANCED_DIAG_KEYS = [
   "name",
+  "published",
   "model",
   "timeout",
   "max_depth",
@@ -153,6 +156,31 @@ export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
             summary={diags().name}
             onApplyQuickFix={props.onApplyQuickFix}
             testIDPrefix="wf-diag-workflow-name"
+          />
+
+          <Field
+            label={L("Published Workflow", "发布为对外工作流")}
+            description={L(
+              "Expose this workflow to external MCP/A2A callers. Requires description, input/output schemas, and non-empty allowed_actors.",
+              "将工作流暴露给外部 MCP/A2A 调用方。需要填写描述、输入/输出 Schema 及非空的允许主体（allowed_actors）。",
+            )}
+          >
+            <Switch
+              testID="wf-setting-published"
+              label={L("Publish externally (published: true)", "对外发布（published: true）")}
+              checked={Boolean(props.doc.published)}
+              onChange={(val) =>
+                props.onUpdateDoc((prev) => ({
+                  ...prev,
+                  published: val ? true : undefined,
+                }))
+              }
+            />
+          </Field>
+          <InlineFieldDiagnosticCallout
+            summary={diags().published}
+            onApplyQuickFix={props.onApplyQuickFix}
+            testIDPrefix="wf-diag-workflow-published"
           />
 
           <Field label={L("Workflow model override", "工作流默认模型")}>
@@ -355,6 +383,14 @@ export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
             <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
               {L("Workflow settings", "工作流配置")}
             </Text>
+            <If when={Boolean(props.doc.published)}>
+              <Badge
+                testID="wf-settings-published-badge"
+                size="sm"
+                variant="info"
+                label={L("Published", "已发布")}
+              />
+            </If>
             <Badge size="sm" variant="neutral" label={props.doc.model || L("default", "默认模型")} />
             <If when={(props.doc.allowed_actors?.length ?? 0) > 0}>
               <Badge

@@ -221,6 +221,11 @@ function resolveStepDiagnosticFieldKey(
       return "disallowed_fields";
     case "PARTIAL_NOT_ALLOWED_HERE":
       return step?.type === "workflow" ? "workflow" : "prompt";
+    case "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT":
+      if (step?.type === "llm") return "tools";
+      if (step?.type === "workflow") return step.on ? "cases" : "workflow";
+      if (step?.type === "tool") return step.on ? "cases" : "tool";
+      return "general";
     default:
       return "general";
   }
@@ -419,6 +424,11 @@ export function resolveDiagnosticInfo(
       break;
     case "EMPTY_STEPS":
       workflowField = "steps";
+      break;
+    case "PUBLISHED_WORKFLOW_MISSING_CONTRACT":
+    case "PUBLISHED_WORKFLOW_MISSING_ACTORS":
+    case "PUBLISHED_UNAPPROVED_HOST_SIDE_EFFECT":
+      workflowField = "published";
       break;
     default:
       workflowField = "general";
