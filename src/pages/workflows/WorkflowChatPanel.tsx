@@ -1,7 +1,6 @@
 import { computed, effect, List, signal, Text, untracked, View } from "nsh";
 import { L } from "../../lib/i18n";
 import {
-  deleteWorkflowConversation,
   fetchRunDetail,
   fetchWorkflowConversation,
   getActiveWorkspaceId,
@@ -44,7 +43,6 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
   const keyCounter = signal(1);
   const draftMessage = signal("");
   const sending = signal(false);
-  const resetting = signal(false);
   const fetchedTurns = signal<ConversationTurnView[]>([]);
   const loadingTurns = signal(false);
   const loadError = signal<string | null>(null);
@@ -65,7 +63,7 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
   const conversationKey = () => {
     const wf = canonicalWorkflow();
     const map = keyByWorkflow();
-    return (wf && map[wf]) || defaultKeyFor(wf);
+    return wf && wf in map ? map[wf] : defaultKeyFor(wf);
   };
 
   const setConversationKey = (nextKey: string) => {
@@ -201,28 +199,20 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
     }
   };
 
-  const handleNewConversation = async () => {
+  const handleNewConversation = () => {
     const wf = canonicalWorkflow();
     const currentKey = conversationKey().trim();
-    if (!wf || resetting()) return;
-    resetting.set(true);
-    try {
-      if (currentKey) {
-        await deleteWorkflowConversation(wf, currentKey, getActiveWorkspaceId()).catch(() => {});
-      }
-      const nextSeq = keyCounter() + 1;
-      keyCounter.set(nextSeq);
-      optimisticTurns.update((prev) => prev.filter((t) => t.conversationKey !== currentKey));
-      fetchedTurns.set([]);
-      loadError.set(null);
-      setConversationKey(`${defaultKeyFor(wf)}:${nextSeq}`);
-      pushToast({
-        title: L("Started new conversation", "已开启新对话"),
-        tone: "info",
-      });
-    } finally {
-      resetting.set(false);
-    }
+    if (!wf) return;
+    const nextSeq = keyCounter() + 1;
+    keyCounter.set(nextSeq);
+    optimisticTurns.update((prev) => prev.filter((t) => t.conversationKey !== currentKey));
+    fetchedTurns.set([]);
+    loadError.set(null);
+    setConversationKey(`${defaultKeyFor(wf)}:${nextSeq}`);
+    pushToast({
+      title: L("Started new conversation", "已开启新对话"),
+      tone: "info",
+    });
   };
 
   const handleSaveTurnAsTest = async (runId: string) => {
@@ -298,8 +288,7 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
             label={L("New conversation", "新对话")}
             testID="wf-chat-new-conversation"
             accessibilityLabel={L("Start a new conversation", "开启新对话")}
-            loading={resetting()}
-            onPress={() => void handleNewConversation()}
+            onPress={handleNewConversation}
           />
         </View>
 

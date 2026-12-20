@@ -99,13 +99,17 @@ import { formatDeadlineCountdown, formatLocalClock } from "./src/lib/time";
 import {
   getHighContrast,
   getLastOverviewVisitAt,
+  getRecentRunsLimit,
   getReduceTransparency,
+  getShowTestRunnerByDefault,
   hydratePreferencesFromFile,
   isValidSessionStatus,
   resetPreferences,
   setHighContrast,
   setLastOverviewVisitAt,
+  setRecentRunsLimit,
   setReduceTransparency,
+  setShowTestRunnerByDefault,
 } from "./src/lib/preferences";
 import { buildWorkflowTemplate, createDefaultStep } from "./src/lib/workflowTemplates";
 import {
@@ -4068,6 +4072,22 @@ test(
         const nextKey = app.value("id:wf-chat-conversation-key") ?? "";
         return nextKey.length > 0 && nextKey !== initialConvKey;
       },
+      { timeout: 10_000 },
+    );
+
+    // Prior conversation remains intact on disk and reloads when switching back to `initialConvKey`
+    const persistedConv = JSON.parse(
+      await MarkletNative.request(
+        "GET",
+        `/api/v1/workspaces/starter/workflows/${encodeURIComponent(chatWfName)}/conversations/${encodeURIComponent(initialConvKey)}`,
+        undefined,
+      ),
+    ) as { turns?: unknown[] };
+    expect((persistedConv.turns ?? []).length).toBe(2);
+    await app.clear("id:wf-chat-conversation-key");
+    await app.type("id:wf-chat-conversation-key", initialConvKey);
+    await app.waitUntil(
+      () => app.texts().some((t) => t.includes("First multi-turn question")),
       { timeout: 10_000 },
     );
   },
@@ -11182,6 +11202,196 @@ test(
     }
   },
   45_000,
+);
+
+test(
+  "prunes orphaned Customize settings while preserving preference exports and guards destructive deletions",
+  async () => {
+    // 1. Underlying preferences.ts compatibility exports stay intact
+    setShowTestRunnerByDefault(false);
+    expect(getShowTestRunnerByDefault()).toBe(false);
+    setRecentRunsLimit(15);
+    expect(getRecentRunsLimit()).toBe(15);
+    resetPreferences();
+    expect(getShowTestRunnerByDefault()).toBe(true);
+    expect(getRecentRunsLimit()).toBe(8);
+
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+    const seenDialogs: Array<{ title: string; message: string }> = [];
+    try {
+      // 2. CustomizeSettingsTab hides dead controls and keeps live Visual/Markdown + Quick Runs/Needs attention
+      await app.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app.press("id:nav-settings");
+      await app.waitFor("id:settings-tab-customize", { timeout: 10_000 });
+      await app.press("id:settings-tab-customize");
+      await app.waitFor("id:pref-editor-visual", { timeout: 10_000 });
+
+      expect(app.shows("id:pref-editor-visual")).toBe(true);
+      expect(app.shows("id:pref-editor-markdown")).toBe(true);
+      expect(app.shows("id:pref-editor-split")).toBe(false);
+      expect(app.shows("id:pref-test-runner-switch")).toBe(false);
+      expect(app.shows("id:pref-sidebar-quickRuns")).toBe(true);
+      expect(app.shows("id:pref-sidebar-approvals")).toBe(true);
+      expect(app.shows("id:pref-sidebar-running")).toBe(false);
+      expect(app.shows("id:pref-sidebar-recent")).toBe(false);
+      expect(
+        app.texts().some((t) => t.includes("Recent runs limit") || t.includes("最近运行显示条数")),
+      ).toBe(false);
+
+      // 3. Quick-Run Preset & Custom Template deletions require confirmation (cancel preserves, confirm removes)
+      await dismissVisibleToasts(app);
+      await app.press("id:settings-add-preset-btn");
+      await app.waitFor("id:quick-run-preset-dialog", { timeout: 10_000 });
+      await app.type("id:preset-title-input", "Item9GuardPreset");
+      await app.press("id:preset-save-btn");
+      await app.waitUntil(() => !app.shows("id:quick-run-preset-dialog"), { timeout: 10_000 });
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("Item9GuardPreset")),
+        { timeout: 5_000 },
+      );
+
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:workflow-item-after_sale_qa", { timeout: 10_000 });
+      await app.press("id:workflow-item-after_sale_qa");
+      await app.waitFor("id:wf-editor-save-template-btn", { timeout: 10_000 });
+      await app.press("id:wf-editor-save-template-btn");
+      await app.waitFor("id:save-template-dialog", { timeout: 10_000 });
+      await app.clear("id:template-name-input");
+      await app.type("id:template-name-input", "Item9GuardTemplate");
+      await app.press("id:save-template-submit-btn");
+      await app.waitUntil(() => !app.shows("id:save-template-dialog"), { timeout: 10_000 });
+
+      await app.press("id:nav-settings");
+      await app.waitFor("id:settings-tab-customize", { timeout: 10_000 });
+      await app.press("id:settings-tab-customize");
+      await app.waitUntil(
+        () =>
+          app.texts().some((t) => t.includes("Item9GuardPreset")) &&
+          app.texts().some((t) => t.includes("Item9GuardTemplate")),
+        { timeout: 10_000 },
+      );
+      await dismissVisibleToasts(app);
+
+      const cancelDialog = (d: { title?: string | null; message?: string | null; buttons: string[] }) => {
+        seenDialogs.push({ title: d.title ?? "", message: d.message ?? "" });
+        return d.buttons.find((b) => b === "Cancel" || b === "取消") ?? null;
+      };
+
+      app.onDialog(cancelDialog);
+      await app.press("label:Remove preset Item9GuardPreset");
+      expect(seenDialogs[seenDialogs.length - 1]?.title.includes("Item9GuardPreset")).toBe(true);
+      expect(app.texts().some((t) => t.includes("Item9GuardPreset"))).toBe(true);
+
+      await app.press("label:Remove template Item9GuardTemplate");
+      expect(seenDialogs[seenDialogs.length - 1]?.title.includes("Item9GuardTemplate")).toBe(true);
+      expect(app.texts().some((t) => t.includes("Item9GuardTemplate"))).toBe(true);
+
+      app.onDialog(
+        (d) => d.buttons.find((b) => b === "Remove" || b === "删除" || b === "移除") ?? null,
+      );
+      await app.press("label:Remove preset Item9GuardPreset");
+      await app.waitUntil(
+        () => !app.texts().some((t) => t.includes("Item9GuardPreset")),
+        { timeout: 5_000 },
+      );
+      await app.press("label:Remove template Item9GuardTemplate");
+      await app.waitUntil(
+        () => !app.texts().some((t) => t.includes("Item9GuardTemplate")),
+        { timeout: 5_000 },
+      );
+
+      // 4. Keychain Secret removal requires confirmation and explicitly names referenced_by models
+      await app.press("id:settings-tab-models");
+      await app.waitFor("id:add-model-btn", { timeout: 10_000 });
+      await app.press("id:add-model-btn");
+      await app.waitFor("id:model-editor-dialog", { timeout: 10_000 });
+      await app.press("id:model-preset-openrouter");
+      await app.clear("id:model-name-input");
+      await app.type("id:model-name-input", "item9-ref-model");
+      await app.clear("id:model-api-key-ref-input");
+      await app.type("id:model-api-key-ref-input", "${ITEM9_REF_KEY}");
+      await app.type("id:model-secret-value-input", "sk-item9-secret-val");
+      await app.press("id:model-save-btn");
+      await app.waitUntil(() => !app.shows("id:model-editor-dialog"), { timeout: 10_000 });
+
+      await app.press("id:settings-tab-secrets");
+      await app.waitFor("id:secret-remove-btn-ITEM9_REF_KEY", { timeout: 10_000 });
+      await dismissVisibleToasts(app);
+
+      app.onDialog(cancelDialog);
+      await app.press("id:secret-remove-btn-ITEM9_REF_KEY");
+      const secDialog = seenDialogs[seenDialogs.length - 1]!;
+      expect(secDialog.title.includes("ITEM9_REF_KEY")).toBe(true);
+      expect(secDialog.message.includes("config/models.yaml")).toBe(true);
+      expect(secDialog.message.includes("item9-ref-model")).toBe(true);
+      expect(app.shows("id:secret-remove-btn-ITEM9_REF_KEY")).toBe(true);
+
+      app.onDialog((d) => d.buttons.find((b) => b === "Remove" || b === "移除") ?? null);
+      await app.press("id:secret-remove-btn-ITEM9_REF_KEY");
+      await app.waitUntil(
+        () => !app.shows("id:secret-remove-btn-ITEM9_REF_KEY"),
+        { timeout: 10_000 },
+      );
+
+      // 5. Workspace Panel deletion guards panels/<name>.tsx permanent file deletion via confirmDestructiveAction
+      await app.press("id:nav-overview");
+      await app.waitFor("id:toggle-workspace-panels-btn", { timeout: 10_000 });
+      if (!app.shows("id:workspace-panel-column")) {
+        await app.press("id:toggle-workspace-panels-btn");
+        await app.waitFor("id:workspace-panel-column", { timeout: 10_000 });
+      }
+      await app.waitUntil(
+        () => app.shows("id:panel-new-btn") || app.shows("id:panel-create-starter-btn"),
+        { timeout: 10_000 },
+      );
+      if (app.shows("id:panel-create-starter-btn")) {
+        await app.press("id:panel-create-starter-btn");
+      } else {
+        await app.press("id:panel-new-btn");
+      }
+      await app.waitUntil(
+        () => app.shows("id:panel-tab-companion") || app.shows("id:panel-tab-companion-2"),
+        { timeout: 12_000 },
+      );
+      const createdPanel = app.shows("id:panel-tab-companion-2") ? "companion-2" : "companion";
+      await app.press(`id:panel-tab-${createdPanel}`);
+      await app.waitFor("id:panel-edit-source-btn", { timeout: 10_000 });
+      await dismissVisibleToasts(app);
+      await app.press("id:panel-edit-source-btn");
+      await app.waitFor("id:panel-delete-btn", { timeout: 10_000 });
+
+      app.onDialog(cancelDialog);
+      await app.press("id:panel-delete-btn");
+      const panelDialog = seenDialogs[seenDialogs.length - 1]!;
+      expect(panelDialog.title.includes(`panels/${createdPanel}.tsx`)).toBe(true);
+      expect(panelDialog.message.includes(`panels/${createdPanel}.tsx`)).toBe(true);
+      expect(app.shows("id:panel-delete-btn")).toBe(true);
+
+      app.onDialog((d) => d.buttons.find((b) => b === "Delete" || b === "删除") ?? null);
+      await app.press("id:panel-delete-btn");
+      await app.waitFor("id:panel-delete-btn", { state: "gone", timeout: 10_000 });
+      await app.waitUntil(() => !app.shows(`id:panel-tab-${createdPanel}`), { timeout: 10_000 });
+      if (app.shows("id:panel-collapse-btn")) {
+        await app.press("id:panel-collapse-btn");
+      }
+    } finally {
+      try {
+        await MarkletNative.request(
+          "DELETE",
+          "/api/v1/workspaces/starter/models/item9-ref-model",
+          undefined,
+        );
+      } catch {
+        // ignore cleanup errors
+      }
+      app.dispose();
+    }
+  },
+  60_000,
 );
 
 

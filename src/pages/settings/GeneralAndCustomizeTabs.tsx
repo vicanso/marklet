@@ -13,10 +13,8 @@ import {
   getOnboardingDismissed,
   getQuickRunPresets,
   getQuickRunShortcut,
-  getRecentRunsLimit,
   getReduceTransparency,
   getShowDevGallery,
-  getShowTestRunnerByDefault,
   getSidebarSections,
   getUiDensity,
   type NotificationModePref,
@@ -31,10 +29,8 @@ import {
   setNotificationMode,
   setOnboardingDismissed,
   setQuickRunShortcut,
-  setRecentRunsLimit,
   setReduceTransparency,
   setShowDevGallery,
-  setShowTestRunnerByDefault,
   setSidebarSections,
   setUiDensity,
   type UiDensity,
@@ -44,6 +40,7 @@ import {
   Badge,
   Button,
   colors,
+  confirmDestructiveAction,
   IconButton,
   Input,
   mono,
@@ -441,6 +438,38 @@ export function CustomizeSettingsTab(props: {
     });
   };
 
+  const handleRemovePreset = async (preset: QuickRunPreset) => {
+    const confirmed = await confirmDestructiveAction({
+      title: L(
+        `Remove quick-run preset "${preset.title}"?`,
+        `删除快捷运行预设“${preset.title}”？`,
+      ),
+      description: L(
+        `Removes "${preset.title}" from Sidebar Quick Runs and ⌘K.`,
+        `将从侧栏「快捷运行」与 ⌘K 命令面板中移除预设“${preset.title}”。`,
+      ),
+      confirmLabel: L("Remove", "删除"),
+    });
+    if (!confirmed) return;
+    removeQuickRunPreset(preset.id);
+  };
+
+  const handleRemoveTemplate = async (tpl: { id: string; name: string }) => {
+    const confirmed = await confirmDestructiveAction({
+      title: L(
+        `Remove custom template "${tpl.name}"?`,
+        `移除自定义工作流模板“${tpl.name}”？`,
+      ),
+      description: L(
+        `Permanently removes template "${tpl.name}" from your saved workflow templates.`,
+        `将从已保存的工作流模板中移除“${tpl.name}”，此操作无法撤销。`,
+      ),
+      confirmLabel: L("Remove", "移除"),
+    });
+    if (!confirmed) return;
+    removeCustomTemplate(tpl.id);
+  };
+
   return (
     <View style={{ gap: 28 }}>
       <SettingsGroup
@@ -507,10 +536,9 @@ export function CustomizeSettingsTab(props: {
               </View>
               <Segmented
                 size="small"
-                value={getDefaultEditorMode()}
+                value={getDefaultEditorMode() === "editor" ? "editor" : "visual"}
                 options={[
                   { value: "visual", label: L("Visual", "可视化"), testID: "pref-editor-visual" },
-                  { value: "split", label: L("Split", "分栏"), testID: "pref-editor-split" },
                   { value: "editor", label: "Markdown", testID: "pref-editor-markdown" },
                 ]}
                 onChange={(v) => setDefaultEditorMode(v as DefaultEditorMode)}
@@ -541,30 +569,12 @@ export function CustomizeSettingsTab(props: {
               />
             </View>
           </SettingsItem>
-
-          <SettingsItem>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>
-                  {L("Expand Test Runner by default", "默认展开调试运行面板")}
-                </Text>
-                <Text style={{ fontSize: 12.5, color: colors.muted }}>
-                  {L("Keep the right-side Test Runner open when editing workflows.", "打开工作流编辑器时默认显示右侧调试运行栏。")}
-                </Text>
-              </View>
-              <Switch
-                testID="pref-test-runner-switch"
-                checked={getShowTestRunnerByDefault()}
-                onChange={(checked) => setShowTestRunnerByDefault(checked)}
-              />
-            </View>
-          </SettingsItem>
         </>
       </SettingsGroup>
 
       <SettingsGroup
         title={L("Sidebar", "侧栏显示")}
-        hint={L("Choose which sections appear in the left sidebar.", "控制左侧导航栏中显示的快捷分组与条数。")}
+        hint={L("Choose which sections appear in the left sidebar.", "控制左侧导航栏中显示的快捷分组。")}
       >
         <>
           <SettingsItem first>
@@ -584,41 +594,6 @@ export function CustomizeSettingsTab(props: {
                 testID="pref-sidebar-approvals"
                 checked={getSidebarSections().approvals}
                 onChange={(checked) => setSidebarSections({ approvals: checked })}
-              />
-            </View>
-          </SettingsItem>
-          <SettingsItem>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-              <Text style={{ fontSize: 14, color: colors.text }}>{L("Running", "运行中")}</Text>
-              <Switch
-                testID="pref-sidebar-running"
-                checked={getSidebarSections().running}
-                onChange={(checked) => setSidebarSections({ running: checked })}
-              />
-            </View>
-          </SettingsItem>
-          <SettingsItem>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-              <Text style={{ fontSize: 14, color: colors.text }}>{L("Recent runs", "最近运行")}</Text>
-              <Switch
-                testID="pref-sidebar-recent"
-                checked={getSidebarSections().recent}
-                onChange={(checked) => setSidebarSections({ recent: checked })}
-              />
-            </View>
-          </SettingsItem>
-          <SettingsItem>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-              <Text style={{ fontSize: 14, color: colors.text }}>{L("Recent runs limit", "最近运行显示条数")}</Text>
-              <Segmented
-                size="small"
-                value={String(getRecentRunsLimit())}
-                options={[
-                  { value: "5", label: "5" },
-                  { value: "8", label: "8" },
-                  { value: "15", label: "15" },
-                ]}
-                onChange={(v) => setRecentRunsLimit(Number(v))}
               />
             </View>
           </SettingsItem>
@@ -677,8 +652,9 @@ export function CustomizeSettingsTab(props: {
                   <IconButton
                     icon="trash"
                     size="sm"
-                    label={L("Remove preset", "删除预设")}
-                    onPress={() => removeQuickRunPreset(preset().id)}
+                    testID={`preset-remove-btn-${preset().id}`}
+                    label={L(`Remove preset ${preset().title}`, `删除预设 ${preset().title}`)}
+                    onPress={() => void handleRemovePreset(preset())}
                   />
                 </View>
               </SettingsItem>
@@ -732,8 +708,10 @@ export function CustomizeSettingsTab(props: {
                     size="sm"
                     variant="ghost"
                     tone="danger"
+                    testID={`template-remove-btn-${tpl().id}`}
                     label={L("Remove", "移除")}
-                    onPress={() => removeCustomTemplate(tpl().id)}
+                    accessibilityLabel={L(`Remove template ${tpl().name}`, `移除模板 ${tpl().name}`)}
+                    onPress={() => void handleRemoveTemplate(tpl())}
                   />
                 </View>
               </SettingsItem>

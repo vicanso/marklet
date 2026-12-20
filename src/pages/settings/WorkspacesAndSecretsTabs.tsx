@@ -5,6 +5,7 @@ import { L, localizeSecretSource } from "../../lib/i18n";
 import { TOKEN_WINDOW_PRESETS } from "../../components/workflow-builder/helpers";
 import {
   getActiveWorkspaceId,
+  getModels,
   getSecrets,
   getWorkspaceConfig,
   getWorkspaces,
@@ -653,6 +654,34 @@ export function WorkspacesSettingsTab() {
 export function SecretsSettingsTab(props: {
   onOpenSecretModal: (key: string, remark?: string, isSet?: boolean) => void;
 }) {
+  const handleRemoveSecret = async (sec: { key: string; referenced_by: string[] }) => {
+    const matchingModels = getModels()
+      .filter((m) => Boolean(m.api_key && m.api_key.includes(sec.key)))
+      .map((m) => m.name);
+    const refs =
+      matchingModels.length > 0
+        ? sec.referenced_by.map((r) =>
+            r === "config/models.yaml" ? `${r} (${matchingModels.join(", ")})` : r,
+          )
+        : sec.referenced_by;
+    const confirmed = await confirmDestructiveAction({
+      title: L(`Remove secret "${sec.key}"?`, `移除凭据“${sec.key}”？`),
+      description:
+        refs.length > 0
+          ? L(
+              `Removes "${sec.key}" from the system keychain. Referenced by: ${refs.join(", ")} — dependent items may fail to authenticate until a replacement secret is provided.`,
+              `将从系统安全凭据库移除“${sec.key}”。当前被以下配置引用：${refs.join("、")}，移除后相关连接或模型将无法鉴权。`,
+            )
+          : L(
+              `Removes "${sec.key}" from the system keychain immediately.`,
+              `将从系统安全凭据库中移除“${sec.key}”，并立即生效。`,
+            ),
+      confirmLabel: L("Remove", "移除"),
+    });
+    if (!confirmed) return;
+    await removeSecret(sec.key);
+  };
+
   return (
     <SettingsGroup
       title={L("Secrets & Keychain", "凭据与钥匙串")}
@@ -704,8 +733,9 @@ export function SecretsSettingsTab(props: {
                     size="sm"
                     variant="ghost"
                     tone="danger"
+                    testID={`secret-remove-btn-${sec().key}`}
                     label={L("Remove", "移除")}
-                    onPress={() => void removeSecret(sec().key)}
+                    onPress={() => void handleRemoveSecret(sec())}
                   />
                 </If>
               </View>

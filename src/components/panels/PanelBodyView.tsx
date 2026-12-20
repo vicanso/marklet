@@ -9,6 +9,7 @@ import {
   CodeEditor,
   Collapsible,
   colors,
+  confirmDestructiveAction,
   corner,
   DisclosureButton,
   Icon,
@@ -46,6 +47,22 @@ export function PanelBodyView(props: PanelBodyViewProps) {
   const logsOpen = signal(false);
   const tid = (suffix: string) => `${props.testIdPrefix ?? "panel"}-${suffix}`;
 
+  const handleConfirmDelete = async () => {
+    const confirmed = await confirmDestructiveAction({
+      title: L(
+        `Delete panel "panels/${props.panelName}.tsx"?`,
+        `删除面板“panels/${props.panelName}.tsx”？`,
+      ),
+      description: L(
+        `Permanently deletes panels/${props.panelName}.tsx from disk. This action cannot be undone.`,
+        `将从工作区磁盘永久删除 panels/${props.panelName}.tsx 源文件，此操作无法撤销。`,
+      ),
+      confirmLabel: L("Delete", "删除"),
+    });
+    if (!confirmed) return;
+    props.onDelete();
+  };
+
   return (
     <View
       style={{ flex: 1, minHeight: 0 }}
@@ -75,7 +92,7 @@ export function PanelBodyView(props: PanelBodyViewProps) {
               size="sm"
               variant="danger"
               label={L("Delete", "删除")}
-              onPress={props.onDelete}
+              onPress={() => void handleConfirmDelete()}
             />
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <Button
