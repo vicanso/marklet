@@ -10865,9 +10865,6 @@ async fn file_watcher_tracks_dynamically_created_workspaces_and_hot_reloads_moun
     let ws_dir = std::path::PathBuf::from(&ws.path);
     std::fs::create_dir_all(ws_dir.join("panels")).unwrap();
 
-    // Let watcher settle on newly registered workspace directories
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-
     // Write config/tools.yaml, workflows/ping.md, and panels/live.tsx directly to disk
     std::fs::write(
         ws_dir.join("config/tools.yaml"),

@@ -21,30 +21,30 @@ async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
 base64 = "0.23"
 block2 = "0.6"
-calamine = "0.39"
+calamine = "0.40"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 csv = "1"
 dotenvy = "0.15"
 futures = "0.3"
-genai = { version = "0.7", default-features = false, features = ["system-proxy"] }
+genai = { version = "0.7.7", default-features = false, features = ["system-proxy"] }
 getrandom = "0.4"
 globset = "0.4"
 hmac = "0.13"
 hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http1", "http2", "tls12", "logging"] }
 ipnet = "2.12"
 jiff = { version = "1.1", default-features = false, features = ["std", "serde", "tz-system", "tz-fat", "tzdb-bundle-platform", "tzdb-zoneinfo", "tzdb-concatenated"] }
-jsonschema = { version = "0.64", default-features = false }
+jsonschema = { version = "0.66", default-features = false }
 libc = "0.2"
 md-5 = "0.11"
 mimalloc = { version = "0.1.52", default-features = false }
 notify = "9"
-notify-rust = "4.18"
+notify-rust = "4.19"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSError", "NSObject", "NSString", "std"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter", "block2", "std"] }
 pdf-extract = "0.12"
-quickjs-jit = { version = "0.15.0", default-features = false, features = ["std", "loader"] }
+quickjs-jit = { version = "0.15.1", default-features = false, features = ["std", "loader"] }
 redis = { version = "1.8.3", default-features = false, features = ["aio", "tokio-comp", "tokio-rustls-comp", "connection-manager", "cluster-async"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
@@ -68,7 +68,7 @@ tracing = "0.1"
 turso_core = { version = "0.8.4", default-features = false, features = ["fs", "json", "time", "uuid", "autovacuum"] }
 url = "2.5"
 uuid = { version = "1", features = ["v4"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }
 
 [profile.dev.package.turso_core]
 opt-level = 2

@@ -86,7 +86,8 @@ pub struct DaemonState {
     pub(crate) storage_cleanup_lock: tokio::sync::Mutex<()>,
     pub(crate) shutdown_done: Arc<AtomicBool>,
     pub(crate) _watcher_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
-    pub(crate) watcher_reg_tx: RwLock<Option<tokio::sync::mpsc::UnboundedSender<PathBuf>>>,
+    pub(crate) watcher_reg_tx:
+        RwLock<Option<tokio::sync::mpsc::UnboundedSender<(PathBuf, tokio::sync::oneshot::Sender<()>)>>>,
     pub(crate) _trigger_watcher_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub(crate) trigger_watcher_tx:
         tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,

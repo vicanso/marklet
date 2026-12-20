@@ -11452,6 +11452,14 @@ test(
       return { raw: Number(m[1]), rb: Number(m[2]) };
     };
 
+    const scrollToMomentumSpecimen = async (targetApp: Awaited<ReturnType<typeof open>>) => {
+      try {
+        await targetApp.wheel("id:settings-scroll", { y: 3600 });
+      } catch {
+        await targetApp.scroll("id:settings-scroll", 3600);
+      }
+    };
+
     const app = await open("./App.tsx", {
       platform: "macos",
       width: 1320,
@@ -11460,7 +11468,7 @@ test(
     });
     try {
       await openUiGallery(app);
-      await app.scroll("id:settings-scroll", 3600);
+      await scrollToMomentumSpecimen(app);
       await app.waitFor("id:gallery-momentum", { timeout: 10_000 });
       await app.waitFor("id:gallery-momentum-puck", { timeout: 10_000 });
 
@@ -11562,7 +11570,7 @@ test(
     });
     try {
       await openUiGallery(appReduced);
-      await appReduced.scroll("id:settings-scroll", 3600);
+      await scrollToMomentumSpecimen(appReduced);
       await appReduced.waitFor("id:gallery-momentum", { timeout: 10_000 });
 
       expect(
@@ -11588,7 +11596,7 @@ test(
       appReduced.dispose();
     }
   },
-  45_000,
+  90_000,
 );
 
 

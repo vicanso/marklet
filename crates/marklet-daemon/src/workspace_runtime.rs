@@ -496,6 +496,25 @@ impl DaemonState {
         }
     }
 
+    fn is_sqlite_db_file(p: &Path) -> bool {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+            name.ends_with(".db")
+                || name.ends_with(".db-wal")
+                || name.ends_with(".db-shm")
+                || name.ends_with(".db-journal")
+        })
+    }
+
+    async fn register_workspace_with_file_watcher(&self, path: PathBuf) {
+        let maybe_tx = self.watcher_reg_tx.read().await.clone();
+        if let Some(tx) = maybe_tx {
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            if tx.send((path, ack_tx)).is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), ack_rx).await;
+            }
+        }
+    }
+
     /// Starts the workspace `workflows/`, `config/`, `panels/`, `prompts/`, `scripts/`, and global config filesystem watcher.
     pub async fn start_file_watcher(self: &Arc<Self>) {
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -503,7 +522,8 @@ impl DaemonState {
             let mut guard = self._watcher_stop.write().await;
             *guard = Some(stop_tx);
         }
-        let (reg_tx, mut reg_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+        let (reg_tx, mut reg_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(PathBuf, tokio::sync::oneshot::Sender<()>)>();
         {
             let mut guard = self.watcher_reg_tx.write().await;
             *guard = Some(reg_tx);
@@ -515,7 +535,9 @@ impl DaemonState {
                 match evt.kind {
                     EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {
                         for p in evt.paths {
-                            let _ = fs_tx.send(p);
+                            if !Self::is_sqlite_db_file(&p) {
+                                let _ = fs_tx.send(p);
+                            }
                         }
                     }
                     _ => {}
@@ -544,16 +566,24 @@ impl DaemonState {
             let mut watcher = watcher;
             let mut watched_dirs = watched_dirs;
             let mut pending_paths: Vec<PathBuf> = Vec::new();
+            let mut flush_deadline: Option<tokio::time::Instant> = None;
+            let mut reg_closed = false;
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
-                    maybe_reg = reg_rx.recv() => {
-                        if let Some(new_ws_path) = maybe_reg {
-                            Self::register_watched_workspace_dirs(
-                                &mut watcher,
-                                &new_ws_path,
-                                &mut watched_dirs,
-                            );
+                    maybe_reg = reg_rx.recv(), if !reg_closed => {
+                        match maybe_reg {
+                            Some((new_ws_path, ack_tx)) => {
+                                Self::register_watched_workspace_dirs(
+                                    &mut watcher,
+                                    &new_ws_path,
+                                    &mut watched_dirs,
+                                );
+                                let _ = ack_tx.send(());
+                            }
+                            None => {
+                                reg_closed = true;
+                            }
                         }
                     }
                     maybe_path = fs_rx.recv() => {
@@ -561,19 +591,34 @@ impl DaemonState {
                             None => break,
                             Some(p) => {
                                 pending_paths.push(p);
-                                // Coalesce burst editor writes
-                                tokio::time::sleep(Duration::from_millis(220)).await;
                                 while let Ok(extra) = fs_rx.try_recv() {
                                     pending_paths.push(extra);
                                 }
-                                let Some(state) = state_weak.upgrade() else {
-                                    break;
-                                };
-                                let paths = std::mem::take(&mut pending_paths);
-                                state
-                                    .handle_fs_changes(paths, &mut watcher, &mut watched_dirs)
-                                    .await;
+                                if flush_deadline.is_none() {
+                                    flush_deadline = Some(
+                                        tokio::time::Instant::now() + Duration::from_millis(220),
+                                    );
+                                }
                             }
+                        }
+                    }
+                    _ = async {
+                        if let Some(dl) = flush_deadline {
+                            tokio::time::sleep_until(dl).await;
+                        }
+                    }, if flush_deadline.is_some() => {
+                        flush_deadline = None;
+                        while let Ok(extra) = fs_rx.try_recv() {
+                            pending_paths.push(extra);
+                        }
+                        let Some(state) = state_weak.upgrade() else {
+                            break;
+                        };
+                        let paths = std::mem::take(&mut pending_paths);
+                        if !paths.is_empty() {
+                            state
+                                .handle_fs_changes(paths, &mut watcher, &mut watched_dirs)
+                                .await;
                         }
                     }
                 }
@@ -591,15 +636,13 @@ impl DaemonState {
                 return true;
             }
         }
-        if let Some(name) = changed.file_name().and_then(|n| n.to_str()) {
-            if name.ends_with(".db")
-                || name.ends_with(".db-wal")
-                || name.ends_with(".db-shm")
-                || name == "marklet-panel.d.ts"
-                || name == "marklet-env.d.ts"
-            {
-                return true;
-            }
+        if Self::is_sqlite_db_file(changed) {
+            return true;
+        }
+        if let Some(name) = changed.file_name().and_then(|n| n.to_str())
+            && matches!(name, "marklet-panel.d.ts" | "marklet-env.d.ts")
+        {
+            return true;
         }
         false
     }
@@ -650,6 +693,7 @@ impl DaemonState {
         }
 
         let mut reloaded = HashSet::new();
+        let mut touches_workflows = false;
         for ws in workspaces {
             let ws_path = Self::canonical_or_self(Path::new(&ws.path));
             Self::register_watched_workspace_dirs(watcher, &ws_path, watched_dirs);
@@ -657,14 +701,19 @@ impl DaemonState {
             let config_dir = ws_path.join("config");
             let scripts_dir = ws_path.join("scripts");
             let prompts_dir = ws_path.join("prompts");
+            let workflows_dir = ws_path.join("workflows");
 
             let relevant_paths: Vec<&PathBuf> = canon_paths
                 .iter()
                 .filter(|p| p.starts_with(&ws_path) && !Self::is_ignored_fs_change(&ws_path, p))
                 .collect();
             if !relevant_paths.is_empty() && reloaded.insert(ws.id.clone()) {
+                if relevant_paths.iter().any(|p| p.starts_with(&workflows_dir)) {
+                    touches_workflows = true;
+                }
                 if relevant_paths.iter().any(|p| {
                     p.starts_with(&prompts_dir)
+                        || p.starts_with(&workflows_dir)
                         || p.extension().and_then(|x| x.to_str()) == Some("md")
                 }) {
                     let mut cache = self.workflow_dir_cache.write().await;
@@ -751,9 +800,10 @@ impl DaemonState {
                 }
             }
         }
-        if canon_paths
-            .iter()
-            .any(|p| p.extension().and_then(|x| x.to_str()) == Some("md"))
+        if touches_workflows
+            || canon_paths
+                .iter()
+                .any(|p| p.extension().and_then(|x| x.to_str()) == Some("md"))
         {
             self.refresh_trigger_watchers().await;
         }
@@ -1305,9 +1355,8 @@ impl DaemonState {
             .to_string();
 
         if let Some(existing) = self.store.get_workspace_by_path(&canonical).await? {
-            if let Some(tx) = self.watcher_reg_tx.read().await.as_ref() {
-                let _ = tx.send(PathBuf::from(&existing.path));
-            }
+            self.register_workspace_with_file_watcher(PathBuf::from(&existing.path))
+                .await;
             let _ = self.reload_workspace(&existing.id).await;
             return Ok(existing);
         }
@@ -1342,9 +1391,8 @@ impl DaemonState {
         };
         self.store.upsert_workspace(&rec).await?;
         self.reload_workspace(&rec.id).await?;
-        if let Some(tx) = self.watcher_reg_tx.read().await.as_ref() {
-            let _ = tx.send(PathBuf::from(&rec.path));
-        }
+        self.register_workspace_with_file_watcher(PathBuf::from(&rec.path))
+            .await;
         let _ = self.events_tx.send(RunEvent::WorkspaceChanged {
             workspace_id: rec.id.clone(),
         });
