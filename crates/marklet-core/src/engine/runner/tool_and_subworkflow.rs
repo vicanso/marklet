@@ -23,8 +23,8 @@ use super::super::recovery::{
 use super::budget_and_input::{
     classify_retrieval_empty, current_ancestor_timers, current_lease_meta, current_test_sandbox,
     is_test_isolation_error, maybe_intercept_eval_tool, maybe_record_eval_sql_rows,
-    validate_tool_output_against_schema, wait_cancelled, ExecuteRunParams, RecoveryLaunchContext,
-    RunExecutionOptions, ACTIVE_ANCESTOR_TIMERS,
+    should_validate_tool_output_schema, validate_tool_output_against_schema, wait_cancelled,
+    ExecuteRunParams, RecoveryLaunchContext, RunExecutionOptions, ACTIVE_ANCESTOR_TIMERS,
 };
 use super::control_and_state::{AttemptOutcome, AttemptResult};
 use super::orchestrator::execute_workflow_run_with_options;
@@ -363,8 +363,11 @@ async fn execute_single_tool(
         .registry
         .get_tool_info_or_connect(tool_name, &params.resolver, &params.redactor)
         .await;
-    let requires_approval = tool_info.as_ref().map(|t| t.require_approval).unwrap_or(false);
     let mut effective_args = rendered_args;
+    let requires_approval = params
+        .registry
+        .tool_requires_approval(tool_name, &effective_args)
+        .await;
     let mut orig_args: Option<Value> = None;
     let orig_redacted_ver = params.redactor.version();
     let orig_redacted = params.redactor.redact_json(&effective_args);
@@ -391,7 +394,9 @@ async fn execute_single_tool(
                 None
             };
             if ok {
-                if let Some(out_schema) = tool_info.as_ref().and_then(|t| t.output_schema.as_ref()) {
+                if let Some(out_schema) =
+                    should_validate_tool_output_schema(tool_info.as_ref(), &effective_args)
+                {
                     match validate_tool_output_against_schema(tool_name, out_schema, &content) {
                         Ok(val) => {
                             parsed_json = Some(val);
@@ -791,6 +796,60 @@ async fn execute_single_tool(
                 is_recovery_fatal: true,
             };
         }
+        JournalLookupOutcome::InFlightStarted(entry)
+            if entry
+                .child_trace_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("tsk_")) =>
+        {
+            let recorded_task_id = entry.child_trace_id.clone().unwrap_or_default();
+            journal
+                .mark_recovery_point(step_id, pos_ctx.step_index, true)
+                .await;
+            if let Some(st) = step_timer {
+                st.end_replay_pause();
+            }
+            let rec_fut = params.registry.recover_a2a_tool_call(
+                tool_name,
+                &recorded_task_id,
+                &effective_args,
+                &params.resolver,
+                &params.redactor,
+                attempt_cancel.clone(),
+                None,
+            );
+            tokio::pin!(rec_fut);
+            let live_res_opt = tokio::select! {
+                _ = wait_cancelled(attempt_cancel) => None,
+                res = &mut rec_fut => Some(res),
+            };
+            match live_res_opt {
+                None => None,
+                Some(Err(fatal_err)) => {
+                    return SingleToolExecResult {
+                        status: RunStatus::Failed,
+                        content: String::new(),
+                        parsed_json: None,
+                        error: Some(fatal_err),
+                        trace_entry: None,
+                        is_validation_error: false,
+                        is_fatal_isolation: false,
+                        is_recovery_fatal: true,
+                    };
+                }
+                Some(Ok(detailed)) => {
+                    let active_ms = t0.elapsed().as_millis() as u64;
+                    let payload = JournalToolCallPayload {
+                        outcome: detailed.outcome.clone(),
+                        sources: detailed.sources.clone(),
+                        sql_trace: detailed.sql_trace.clone(),
+                        duration_ms: detailed.duration_ms,
+                    };
+                    journal.write_completed(&tool_pos, &payload, active_ms).await;
+                    Some((detailed, false))
+                }
+            }
+        }
         JournalLookupOutcome::InFlightStarted(_) | JournalLookupOutcome::ExecuteLive => {
             journal
                 .mark_recovery_point(step_id, pos_ctx.step_index, true)
@@ -802,18 +861,35 @@ async fn execute_single_tool(
                 .registry
                 .is_side_effect_tool_call(tool_name, &effective_args)
                 .await;
+            let a2a_task_id = if params.registry.is_a2a_send_tool(tool_name).await {
+                Some(crate::registry::a2a::derive_deterministic_a2a_task_id(
+                    &run.trace_id,
+                    &tool_pos,
+                ))
+            } else {
+                None
+            };
             journal
-                .write_started(&tool_pos, "tool_call", Some(tool_name), is_side_effect, None)
+                .write_started(
+                    &tool_pos,
+                    "tool_call",
+                    Some(tool_name),
+                    is_side_effect,
+                    a2a_task_id.as_deref(),
+                )
                 .await;
             let is_ts_tool = tool_info
                 .as_ref()
                 .is_some_and(|t| matches!(t.source, crate::registry::UnifiedToolSource::Ts { .. }));
-            let exec_fut = params.registry.execute_tool_detailed(
-                tool_name,
-                &effective_args,
-                &params.resolver,
-                &params.redactor,
-                attempt_cancel.clone(),
+            let exec_fut = crate::registry::connections::ACTIVE_A2A_TASK_ID.scope(
+                a2a_task_id,
+                params.registry.execute_tool_detailed(
+                    tool_name,
+                    &effective_args,
+                    &params.resolver,
+                    &params.redactor,
+                    attempt_cancel.clone(),
+                ),
             );
             tokio::pin!(exec_fut);
             let live_opt = tokio::select! {
@@ -871,7 +947,9 @@ async fn execute_single_tool(
                 None
             };
             if ok {
-                if let Some(out_schema) = tool_info.as_ref().and_then(|t| t.output_schema.as_ref()) {
+                if let Some(out_schema) =
+                    should_validate_tool_output_schema(tool_info.as_ref(), &effective_args)
+                {
                     match validate_tool_output_against_schema(tool_name, out_schema, &content) {
                         Ok(val) => {
                             parsed_json = Some(val);

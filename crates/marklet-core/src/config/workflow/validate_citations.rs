@@ -154,6 +154,9 @@ pub(super) fn is_source_producing_tool_ref(
         if opts
             .configured_mcp_servers
             .is_some_and(|servers| servers.contains(prefix))
+            || opts
+                .configured_a2a_peers
+                .is_some_and(|peers| peers.contains(prefix))
         {
             return true;
         }

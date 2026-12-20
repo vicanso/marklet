@@ -12,11 +12,13 @@ import {
   setSidebarOpen,
 } from "../../store/appStore";
 import type {
+  A2aPeerConfig,
   ConnectionConfig,
   ManagedServiceConfig,
   McpServerConfig,
   ToolConfig,
 } from "../../store/types";
+import { A2aPeerEditorDialog } from "./A2aPeerEditorDialog";
 import {
   ActionSurface,
   alpha,
@@ -85,6 +87,10 @@ export function ToolsPageModals(props: {
   editingMcp: McpServerConfig | null;
   onMcpDialogChange: (open: boolean) => void;
   onMcpSaved: (serverName: string, isNew: boolean) => void;
+  a2aDialogOpen: boolean;
+  editingA2aPeer: A2aPeerConfig | null;
+  onA2aDialogChange: (open: boolean) => void;
+  onA2aSaved: (peerName: string, isNew: boolean) => void;
   serviceDialogOpen: boolean;
   editingService: ManagedServiceConfig | null;
   onServiceDialogChange: (open: boolean) => void;
@@ -112,6 +118,14 @@ export function ToolsPageModals(props: {
           initial={props.editingMcp}
           onOpenChange={props.onMcpDialogChange}
           onSaved={props.onMcpSaved}
+        />
+      </If>
+      <If when={props.a2aDialogOpen}>
+        <A2aPeerEditorDialog
+          open={props.a2aDialogOpen}
+          initial={props.editingA2aPeer}
+          onOpenChange={props.onA2aDialogChange}
+          onSaved={props.onA2aSaved}
         />
       </If>
       <If when={props.serviceDialogOpen}>
@@ -146,6 +160,7 @@ export function ToolsPageHeader(props: {
   onNewTool: () => void;
   onSaveToolsYaml: () => void;
   onAddMcp: () => void;
+  onAddA2aPeer: () => void;
   onToggleServicesYaml: () => void;
   onNewService: () => void;
   onSaveServicesYaml: () => void;
@@ -267,6 +282,12 @@ export function ToolsPageHeader(props: {
                         label={L("Add MCP server", "添加 MCP 服务")}
                         testID="add-mcp-btn"
                         onSelect={props.onAddMcp}
+                      />
+                      <MenuRow
+                        icon="globe"
+                        label={L("Add A2A peer", "添加 A2A 对等节点")}
+                        testID="add-a2a-peer-btn"
+                        onSelect={props.onAddA2aPeer}
                       />
                     </>
                   </DropdownMenu>

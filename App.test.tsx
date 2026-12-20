@@ -9521,6 +9521,7 @@ test(
   90_000,
 );
 
+
 test(
   "creates and reopens an inline-script bash tool without splitting multi-line code into args",
   async () => {
@@ -12564,6 +12565,119 @@ steps:
   },
   90_000,
 );
+
+test(
+  "Settings -> Engine renders Node Identity & Hub card with copyable public key and advanced details",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+    try {
+      await app.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app.press("id:nav-settings");
+      await app.waitFor("id:settings-tab-engine", { timeout: 10_000 });
+      await app.press("id:settings-tab-engine");
+      await app.waitFor("id:settings-engine-identity-card", { timeout: 10_000 });
+      await app.waitFor("id:node-identity-agent-id", { timeout: 10_000 });
+      const idRaw = await MarkletNative.request("GET", "/api/v1/identity", undefined);
+      const idInfo = JSON.parse(idRaw) as { agent_id: string; fingerprint: string; public_key: string };
+      await app.waitUntil(
+        () => app.texts().some((t) => t === idInfo.agent_id),
+        { timeout: 10_000 },
+      );
+
+      expect(app.shows("id:node-identity-hub-status")).toBe(true);
+      expect(app.shows("id:node-identity-public-key")).toBe(true);
+      expect(app.shows("id:node-identity-copy-pubkey-btn")).toBe(true);
+      await app.press("id:node-identity-copy-pubkey-btn");
+
+      // Expand Advanced identity & PKI details
+      await app.press("id:node-identity-advanced-section");
+      await app.waitFor("id:node-identity-fingerprint", { timeout: 10_000 });
+      await app.waitUntil(
+        () => app.texts().some((t) => t === idInfo.fingerprint),
+        { timeout: 10_000 },
+      );
+    } finally {
+      app.dispose();
+    }
+  },
+  45_000,
+);
+
+test(
+  "creates, edits, filters, refreshes, and deletes an A2A peer via A2aPeerEditorDialog and A2aPeersCard",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+    try {
+      await app.waitFor("id:nav-tools", { timeout: 15_000 });
+      await app.press("id:nav-tools");
+      await app.waitFor("id:tools-tab-tools", { timeout: 10_000 });
+      await app.press("id:tools-tab-tools");
+      await app.waitFor("id:add-tool-source-btn", { timeout: 10_000 });
+      await app.press("id:add-tool-source-btn");
+      await app.waitFor("id:add-a2a-peer-btn", { timeout: 10_000 });
+      await app.press("id:add-a2a-peer-btn");
+
+      await app.waitFor("id:a2a-peer-editor-dialog", { timeout: 10_000 });
+      await app.type("id:a2a-peer-name-input", "ui_a2a_peer");
+      await app.type("id:a2a-peer-agent-id-input", "peer-agent-b");
+      await app.type("id:a2a-peer-url-input", "http://127.0.0.1:9");
+
+      // Progressive disclosure: expand Advanced section to set side_effect_skills
+      await app.press("id:a2a-peer-advanced-section");
+      await app.waitFor("id:a2a-peer-side-effect-skills-input", { timeout: 10_000 });
+      await app.type("id:a2a-peer-side-effect-skills-input", "summarize");
+
+      await app.press("id:save-a2a-peer-btn");
+      await app.waitUntil(() => !app.shows("id:a2a-peer-editor-dialog"), { timeout: 10_000 });
+
+      // A2aPeersCard shows newly added peer & A2A filter pill
+      await app.waitFor("id:tools-filter-a2a", { timeout: 10_000 });
+      await app.waitFor("id:a2a-peer-row-ui_a2a_peer", { timeout: 10_000 });
+      await app.waitFor("id:a2a-peer-error-ui_a2a_peer", { timeout: 10_000 });
+
+      // Refresh peer cleanly via daemon route
+      await app.press("id:a2a-refresh-btn-ui_a2a_peer");
+      await app.waitFor("id:a2a-peer-row-ui_a2a_peer", { timeout: 10_000 });
+
+      // Edit peer via card button -> verify persisted advanced field opens automatically
+      await app.press("id:a2a-edit-btn-ui_a2a_peer");
+      await app.waitFor("id:a2a-peer-editor-dialog", { timeout: 10_000 });
+      await app.waitFor("id:a2a-peer-side-effect-skills-input", { timeout: 10_000 });
+      expect(app.value("id:a2a-peer-agent-id-input")).toBe("peer-agent-b");
+      expect(app.value("id:a2a-peer-side-effect-skills-input")).toBe("summarize");
+      await app.clear("id:a2a-peer-timeout-input");
+      await app.type("id:a2a-peer-timeout-input", "12000");
+      await app.press("id:save-a2a-peer-btn");
+      await app.waitUntil(() => !app.shows("id:a2a-peer-editor-dialog"), { timeout: 10_000 });
+
+      // Delete peer cleanly via native confirmation dialog
+      app.onDialog((d) => d.buttons.find((b) => b !== "Cancel" && b !== "取消") ?? null);
+      await app.press("id:a2a-delete-btn-ui_a2a_peer");
+      await app.waitUntil(() => !app.shows("id:a2a-peer-row-ui_a2a_peer"), { timeout: 10_000 });
+    } finally {
+      try {
+        await MarkletNative.request(
+          "DELETE",
+          "/api/v1/workspaces/starter/a2a-peers/ui_a2a_peer",
+          undefined,
+        );
+      } catch {
+        // ignore cleanup errors
+      }
+      app.dispose();
+    }
+  },
+  60_000,
+);
+
 
 
 

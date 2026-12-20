@@ -89,6 +89,7 @@ import {
   cleanupStorage,
   refreshHealth,
   refreshNetworks,
+  refreshNodeIdentity,
   refreshOverviewProblems,
   refreshOverviewSince,
   refreshSchedules,
@@ -171,6 +172,9 @@ export {
   getLiveRunRecords,
   getManagedServices,
   getMarkletEnvDts,
+  getA2aPeerConfigs,
+  getA2aPeers,
+  getA2aUsedBy,
   getMcpServerConfigs,
   getMcpServers,
   getMcpUsedBy,
@@ -178,6 +182,7 @@ export {
   getModelsYamlDraft,
   getNetworksOverview,
   getNetworksYamlDraft,
+  getNodeIdentity,
   getOverviewFocusTarget,
   getOverviewHealthyAutoruns,
   getOverviewProblems,
@@ -350,11 +355,13 @@ export {
   submitRunFeedback,
 } from "./evalsAndFeedbackSlice";
 export {
+  deleteA2aPeer,
   deleteMcpServer,
   deleteModel,
   deleteTool,
   loadToolsRawFile,
   reconnectMcpServer,
+  refreshA2aPeer,
   refreshModels,
   refreshTools,
   saveModelsYaml,
@@ -363,6 +370,7 @@ export {
   setDefaultModel,
   testModelConnectivity,
   testToolExecution,
+  upsertA2aPeer,
   upsertMcpServer,
   upsertModel,
   upsertTool,
@@ -374,6 +382,7 @@ export {
   previewSchedule,
   refreshHealth,
   refreshNetworks,
+  refreshNodeIdentity,
   refreshOverviewProblems,
   refreshOverviewSince,
   refreshSchedules,
@@ -608,6 +617,7 @@ export function setSettingsTab(tab: SettingsTab) {
   if (!ready) return;
   if (tab === "engine") {
     void refreshHealth();
+    void refreshNodeIdentity();
     void refreshStorageStats();
   } else if (tab === "networks") {
     void refreshNetworks();
@@ -722,6 +732,7 @@ export function selectSection(next: AppSection) {
   }
   if (next === "settings") {
     void refreshHealth();
+    void refreshNodeIdentity();
   } else if (next === "overview") {
     void refreshStats();
     void refreshSchedules();
@@ -996,6 +1007,7 @@ export async function bootstrapApp(opts?: { force?: boolean }): Promise<void> {
         refreshWorkspaceEvals(resolvedWs),
         refreshKnowledgeGaps(resolvedWs),
         refreshSecrets(resolvedWs),
+        refreshNodeIdentity(),
         ...(workflowsFirst ? [] : [refreshNetworks()]),
         ...(toolsFirst ? [] : [refreshServices(resolvedWs)]),
       ];

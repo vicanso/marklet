@@ -24,8 +24,9 @@ use super::super::recovery::{
 use super::budget_and_input::{
     classify_retrieval_empty, collect_authorized_secret_keys, current_ancestor_timers,
     current_lease_meta, current_test_sandbox, is_test_isolation_error, maybe_intercept_eval_tool,
-    maybe_record_eval_sql_rows, validate_tool_output_against_schema, ExecuteRunParams,
-    RecoveryLaunchContext, RunExecutionOptions, ACTIVE_ANCESTOR_TIMERS,
+    maybe_record_eval_sql_rows, should_validate_tool_output_schema,
+    validate_tool_output_against_schema, ExecuteRunParams, RecoveryLaunchContext,
+    RunExecutionOptions, ACTIVE_ANCESTOR_TIMERS,
 };
 use super::citations::verify_step_citations;
 use super::control_and_state::{AttemptOutcome, AttemptResult};
@@ -819,11 +820,11 @@ async fn execute_llm_registered_tool(
         .registry
         .get_tool_info_or_connect(&tc.function.name, &params.resolver, &params.redactor)
         .await;
-    let req_approval = tool_info
-        .as_ref()
-        .map(|t| t.require_approval)
-        .unwrap_or(false);
     let mut effective_args = parsed_args;
+    let req_approval = params
+        .registry
+        .tool_requires_approval(&tc.function.name, &effective_args)
+        .await;
     let mut orig_args: Option<Value> = None;
     let orig_redacted_ver = params.redactor.version();
     let orig_redacted = params.redactor.redact_json(&effective_args);
@@ -844,7 +845,8 @@ async fn execute_llm_registered_tool(
                 }
             };
             if ok {
-                if let Some(out_schema) = tool_info.as_ref().and_then(|t| t.output_schema.as_ref())
+                if let Some(out_schema) =
+                    should_validate_tool_output_schema(tool_info.as_ref(), &effective_args)
                 {
                     if let Err(violation) =
                         validate_tool_output_against_schema(&tc.function.name, out_schema, &text)
@@ -1224,6 +1226,71 @@ async fn execute_llm_registered_tool(
                 Some((RunStatus::Failed, Some(err))),
             );
         }
+        JournalLookupOutcome::InFlightStarted(entry)
+            if entry
+                .child_trace_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("tsk_")) =>
+        {
+            let recorded_task_id = entry.child_trace_id.clone().unwrap_or_default();
+            journal
+                .mark_recovery_point(step_id, pos_ctx.step_index, true)
+                .await;
+            if let Some(st) = step_timer {
+                st.end_replay_pause();
+            }
+            let call_t0 = Instant::now();
+            let allowed_secrets =
+                collect_authorized_secret_keys(&params.workflow, &params.input);
+            let attempt_cancel_opt = crate::registry::connections::current_step_exec_meta()
+                .and_then(|m| m.cancel_token);
+            let det = match params
+                .registry
+                .recover_a2a_tool_call(
+                    &tc.function.name,
+                    &recorded_task_id,
+                    &effective_args,
+                    &params.resolver,
+                    &params.redactor,
+                    attempt_cancel_opt,
+                    Some(&allowed_secrets),
+                )
+                .await
+            {
+                Ok(det) => det,
+                Err(err) => {
+                    return (
+                        tc.id.clone(),
+                        err.clone(),
+                        ToolCallTrace {
+                            call_id: tc.id,
+                            tool_name: tc.function.name,
+                            arguments: orig_redacted,
+                            original_args: None,
+                            edited: false,
+                            output_summary: truncate_chars(&err, 500),
+                            status: "error".to_string(),
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            require_approval: req_approval,
+                            child_trace_id: None,
+                            sources: Vec::new(),
+                            ..Default::default()
+                        },
+                        TokenUsage::default(),
+                        Some((RunStatus::Failed, Some(err))),
+                    );
+                }
+            };
+            let active_ms = call_t0.elapsed().as_millis() as u64;
+            let payload = JournalToolCallPayload {
+                outcome: det.outcome.clone(),
+                sources: det.sources.clone(),
+                sql_trace: det.sql_trace.clone(),
+                duration_ms: det.duration_ms,
+            };
+            journal.write_completed(&tool_pos, &payload, active_ms).await;
+            det
+        }
         JournalLookupOutcome::InFlightStarted(_) | JournalLookupOutcome::ExecuteLive => {
             journal
                 .mark_recovery_point(step_id, pos_ctx.step_index, true)
@@ -1235,27 +1302,39 @@ async fn execute_llm_registered_tool(
                 .registry
                 .is_side_effect_tool_call(&tc.function.name, &effective_args)
                 .await;
+            let a2a_task_id = if params.registry.is_a2a_send_tool(&tc.function.name).await {
+                Some(crate::registry::a2a::derive_deterministic_a2a_task_id(
+                    &run.trace_id,
+                    &tool_pos,
+                ))
+            } else {
+                None
+            };
             journal
                 .write_started(
                     &tool_pos,
                     "tool_call",
                     Some(&tc.function.name),
                     is_side_effect,
-                    None,
+                    a2a_task_id.as_deref(),
                 )
                 .await;
             let call_t0 = Instant::now();
             let allowed_secrets =
                 collect_authorized_secret_keys(&params.workflow, &params.input);
-            let det = params
-                .registry
-                .execute_tool_detailed_with_secret_scope(
-                    &tc.function.name,
-                    &effective_args,
-                    &params.resolver,
-                    &params.redactor,
-                    None,
-                    Some(&allowed_secrets),
+            let attempt_cancel_opt = crate::registry::connections::current_step_exec_meta()
+                .and_then(|m| m.cancel_token);
+            let det = crate::registry::connections::ACTIVE_A2A_TASK_ID
+                .scope(
+                    a2a_task_id,
+                    params.registry.execute_tool_detailed_with_secret_scope(
+                        &tc.function.name,
+                        &effective_args,
+                        &params.resolver,
+                        &params.redactor,
+                        attempt_cancel_opt,
+                        Some(&allowed_secrets),
+                    ),
                 )
                 .await;
             let active_ms = call_t0.elapsed().as_millis() as u64;
@@ -1275,7 +1354,9 @@ async fn execute_llm_registered_tool(
     let mut ok = outcome.is_ok();
     let mut text = params.redactor.redact_str(&outcome.into_tool_content());
     if ok {
-        if let Some(out_schema) = tool_info.as_ref().and_then(|t| t.output_schema.as_ref()) {
+        if let Some(out_schema) =
+            should_validate_tool_output_schema(tool_info.as_ref(), &effective_args)
+        {
             if let Err(violation) =
                 validate_tool_output_against_schema(&tc.function.name, out_schema, &text)
             {

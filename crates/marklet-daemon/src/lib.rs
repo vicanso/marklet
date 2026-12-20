@@ -138,6 +138,7 @@ pub struct DaemonState {
     pub(crate) _lease_adopt_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub relay_stop: RwLock<Option<CancellationToken>>,
     pub cli_agent_id_override: RwLock<Option<String>>,
+    pub self_egress_hash: RwLock<Option<String>>,
     pub jti_replay_cache: Arc<ReplayJtiCache>,
     pub pki_cache: RwLock<CachedPkiDirectory>,
     pub(crate) pki_miss_cooldown: RwLock<HashMap<String, Instant>>,
@@ -276,8 +277,30 @@ impl DaemonState {
             Some(id) => Some(validate_agent_id(id)?),
             None => None,
         };
-        *self.cli_agent_id_override.write().await = cleaned;
+        *self.cli_agent_id_override.write().await = cleaned.clone();
+        let runtimes: Vec<_> = self.runtimes.read().await.values().cloned().collect();
+        for rt in runtimes {
+            rt.registry
+                .a2a_pool()
+                .client()
+                .set_agent_id_override(cleaned.clone())
+                .await;
+        }
         Ok(())
+    }
+
+    /// Stores the caller's latest Hub-observed egress hash across active workspace registries.
+    pub async fn set_self_egress_hash(&self, egress_hash: Option<String>) {
+        let cleaned = egress_hash.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        *self.self_egress_hash.write().await = cleaned.clone();
+        let runtimes: Vec<_> = self.runtimes.read().await.values().cloned().collect();
+        for rt in runtimes {
+            rt.registry
+                .a2a_pool()
+                .client()
+                .set_self_egress_hash(cleaned.clone())
+                .await;
+        }
     }
 
     /// Initializes or rotates the node's Ed25519 identity and refreshes the in-memory cache.
@@ -293,6 +316,11 @@ impl DaemonState {
         guard.identity = Some(identity.clone());
         guard.key_meta = next_key;
         guard.meta_file = next_meta;
+        drop(guard);
+        let runtimes: Vec<_> = self.runtimes.read().await.values().cloned().collect();
+        for rt in runtimes {
+            rt.registry.a2a_pool().client().clear_caches().await;
+        }
         Ok(identity)
     }
 
@@ -349,6 +377,23 @@ impl DaemonState {
         let mut guard = self.pki_cache.write().await;
         guard.snapshot = snapshot.clone();
         guard.file_meta = next_meta;
+        drop(guard);
+
+        let runtimes: Vec<(String, Arc<WorkspaceRuntime>)> = self
+            .runtimes
+            .read()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (ws_id, rt) in runtimes {
+            rt.registry.a2a_pool().handle_pki_revoked(agent_id).await;
+            let peers = rt.registry.a2a_statuses().await;
+            let _ = self.events_tx.send(RunEvent::A2aPeerStatusChanged {
+                workspace_id: ws_id,
+                peers,
+            });
+        }
         Ok(snapshot)
     }
 

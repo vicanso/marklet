@@ -399,6 +399,22 @@ pub(super) fn classify_retrieval_empty(
     None
 }
 
+pub(super) fn should_validate_tool_output_schema<'a>(
+    tool_info: Option<&'a crate::registry::UnifiedToolInfo>,
+    args: &Value,
+) -> Option<&'a Value> {
+    let info = tool_info?;
+    let schema = info.output_schema.as_ref()?;
+    if matches!(
+        info.source,
+        crate::registry::UnifiedToolSource::A2a { .. }
+    ) && args.get("wait").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return None;
+    }
+    Some(schema)
+}
+
 pub(super) fn validate_tool_output_against_schema(
     tool_name: &str,
     schema: &Value,

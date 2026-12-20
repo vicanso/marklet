@@ -20,9 +20,11 @@ import {
   getDefaultModel,
   getModels,
   getModelsYamlDraft,
+  getNodeIdentity,
   getSandboxAllowedHosts,
   getSecrets,
   getStorageStats,
+  refreshNodeIdentity,
   refreshStorageStats,
   refreshTools,
   saveModelsYaml,
@@ -33,6 +35,7 @@ import {
 } from "../../store/appStore";
 import type { ModelConfig } from "../../store/types";
 import {
+  AdvancedSection,
   Badge,
   Button,
   CodeBlock,
@@ -408,8 +411,20 @@ export function ModelsSettingsTab(props: {
 export function EngineSettingsTab() {
   const savingSandboxHosts = signal(false);
   const cleaningStorage = signal(false);
+  const refreshingIdentity = signal(false);
   void refreshTools().catch(() => {});
   void refreshStorageStats().catch(() => {});
+  void refreshNodeIdentity().catch(() => {});
+
+  const handleRefreshIdentity = async () => {
+    if (refreshingIdentity()) return;
+    refreshingIdentity.set(true);
+    try {
+      await refreshNodeIdentity();
+    } finally {
+      refreshingIdentity.set(false);
+    }
+  };
 
   const handleCleanupStorage = async () => {
     if (cleaningStorage()) return;
@@ -540,6 +555,148 @@ export function EngineSettingsTab() {
                 {getPreferencesFilePath() || "~/.marklet/config/preferences.yaml"}
               </Text>
             </View>
+          </SettingsItem>
+        </>
+      </SettingsGroup>
+
+      <SettingsGroup
+        testID="settings-engine-identity-card"
+        title={L("Node Identity & Hub", "节点身份与 Hub 中继")}
+        hint={L(
+          "Ed25519 node keypair used for LAN peer verification and optional Hub relay routing.",
+          "用于局域网节点双向 Ed25519 身份认证与 Hub 跨网段中继的本地节点身份。",
+        )}
+      >
+        <>
+          <SettingsItem first>
+            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+              <Text style={{ fontSize: 14, color: colors.text }}>{L("Agent ID", "节点 ID")}</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Text
+                  testID="node-identity-agent-id"
+                  style={{ fontFamily: mono, fontSize: 13, color: colors.text }}
+                >
+                  {getNodeIdentity()?.agent_id ?? "—"}
+                </Text>
+                <IconButton
+                  icon="refresh"
+                  size="sm"
+                  label={L("Refresh node identity", "刷新节点身份状态")}
+                  testID="node-identity-refresh-btn"
+                  disabled={refreshingIdentity()}
+                  onPress={() => void handleRefreshIdentity()}
+                />
+              </View>
+            </View>
+          </SettingsItem>
+          <SettingsItem>
+            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+              <Text style={{ fontSize: 14, color: colors.text }}>{L("Hub status", "Hub 连接状态")}</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Indicator
+                  status={
+                    !getNodeIdentity()?.hub_enabled
+                      ? "idle"
+                      : getNodeIdentity()?.hub_connected
+                        ? "online"
+                        : "waiting"
+                  }
+                />
+                <Text
+                  testID="node-identity-hub-status"
+                  style={{ fontSize: 13, color: colors.muted }}
+                >
+                  {!getNodeIdentity()?.hub_enabled
+                    ? L("Disabled", "未启用")
+                    : getNodeIdentity()?.hub_connected
+                      ? L("Connected", "已连接")
+                      : L("Disconnected", "未连接")}
+                </Text>
+                <If when={Boolean(getNodeIdentity()?.hub_url)}>
+                  <Text
+                    testID="node-identity-hub-url"
+                    style={{ fontFamily: mono, fontSize: 12, color: colors.faint, numberOfLines: 1 }}
+                  >
+                    {getNodeIdentity()!.hub_url!}
+                  </Text>
+                </If>
+              </View>
+            </View>
+          </SettingsItem>
+          <SettingsItem>
+            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+              <Text style={{ fontSize: 14, color: colors.text }}>{L("Public key", "公钥")}</Text>
+              <View style={{ flex: 1, minWidth: 0, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 6 }}>
+                <Text
+                  testID="node-identity-public-key"
+                  style={{
+                    flexShrink: 1,
+                    fontFamily: mono,
+                    fontSize: 12,
+                    color: colors.muted,
+                    numberOfLines: 1,
+                  }}
+                >
+                  {getNodeIdentity()?.public_key ?? "—"}
+                </Text>
+                <If when={Boolean(getNodeIdentity()?.public_key)}>
+                  <IconButton
+                    icon="copy"
+                    size="sm"
+                    label={L("Copy public key", "复制公钥")}
+                    testID="node-identity-copy-pubkey-btn"
+                    onPress={() => {
+                      const pk = getNodeIdentity()?.public_key;
+                      if (!pk) return;
+                      void Clipboard.write({ text: pk });
+                      pushToast({
+                        title: L("Public key copied", "已复制节点公钥"),
+                        tone: "info",
+                      });
+                    }}
+                  />
+                </If>
+              </View>
+            </View>
+          </SettingsItem>
+          <SettingsItem>
+            <AdvancedSection
+              title={L("Advanced identity & PKI", "高级身份与 PKI 详情")}
+              configuredCount={0}
+              testID="node-identity-advanced-section"
+            >
+              <View style={{ gap: 10 }}>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                  <Text style={{ fontSize: 13, color: colors.muted }}>{L("Fingerprint", "密钥指纹")}</Text>
+                  <Text testID="node-identity-fingerprint" style={{ fontFamily: mono, fontSize: 12, color: colors.text }}>
+                    {getNodeIdentity()?.fingerprint ?? "—"}
+                  </Text>
+                </View>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                  <Text style={{ fontSize: 13, color: colors.muted }}>{L("LAN advertise", "局域网广播")}</Text>
+                  <Badge
+                    size="sm"
+                    variant={getNodeIdentity()?.lan_advertise ? "info" : "neutral"}
+                    label={getNodeIdentity()?.lan_advertise ? L("Enabled", "已开启") : L("Disabled", "已关闭")}
+                  />
+                </View>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                  <Text style={{ fontSize: 13, color: colors.muted }}>{L("PKI directory cache", "本地 PKI 缓存")}</Text>
+                  <Text style={{ fontSize: 12.5, color: colors.text, fontVariant: ["tabular-nums"] }}>
+                    {L(
+                      `${getNodeIdentity()?.pki_active_count ?? 0} active / ${getNodeIdentity()?.pki_agents_count ?? 0} total`,
+                      `${getNodeIdentity()?.pki_active_count ?? 0} 个有效 / 共 ${getNodeIdentity()?.pki_agents_count ?? 0} 个节点`,
+                    )}
+                  </Text>
+                </View>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                  <Text style={{ fontSize: 13, color: colors.muted }}>{L("Offline inbox TTL", "离线任务保留")}</Text>
+                  <Text style={{ fontSize: 12.5, color: colors.text, fontVariant: ["tabular-nums"] }}>
+                    {formatDuration((getNodeIdentity()?.offline_task_ttl_secs ?? 86400) * 1000)}
+                  </Text>
+                </View>
+              </View>
+            </AdvancedSection>
           </SettingsItem>
         </>
       </SettingsGroup>

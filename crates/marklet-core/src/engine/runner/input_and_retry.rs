@@ -454,6 +454,7 @@ pub(super) async fn execute_action_with_retry(
             attempt,
             cancel_token: attempt_cancel_opt.clone(),
             events_tx: Some(params.events_tx.clone()),
+            step_timeout_ms: timeout_ms_opt,
         };
         let mut attempt_run_delta = TokenUsage::default();
         let res = crate::registry::connections::ACTIVE_STEP_EXEC_META

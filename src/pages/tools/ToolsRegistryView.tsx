@@ -1,6 +1,6 @@
 import { Text, View } from "nsh";
 import { L } from "../../lib/i18n";
-import type { McpServerStatus, ToolTestResult, UnifiedToolInfo } from "../../store/types";
+import type { A2aPeerStatus, McpServerStatus, ToolTestResult, UnifiedToolInfo } from "../../store/types";
 import {
   alpha,
   Badge,
@@ -19,8 +19,10 @@ import {
   SettingsItem,
   Switch,
 } from "../../ui";
+import { A2aPeersCard } from "./A2aPeersCard";
 import { McpServersCard } from "./McpServersCard";
 import {
+  a2aPeerNameOf,
   buildArgsFromForm,
   extractSchemaFields,
   initialFormValues,
@@ -65,6 +67,7 @@ function ToolRowEntry(props: {
   togglingApproval: string | null;
   onToggleTool: (name: string) => void;
   onToggleMcpApproval: (serverName: string, fullToolName: string, checked: boolean) => void;
+  onToggleA2aApproval: (peerName: string, fullToolName: string, checked: boolean) => void;
   onEditTool: (toolName: string) => void;
   onDeleteTool: (toolName: string) => void;
   onSwitchTestInputMode: (mode: "form" | "json", schema: unknown) => void;
@@ -75,6 +78,7 @@ function ToolRowEntry(props: {
 }) {
   const editable = () => !props.readOnlyGroup && isEditableToolSource(props.tool.source);
   const mcpServer = () => mcpServerNameOf(props.tool.source);
+  const a2aPeer = () => a2aPeerNameOf(props.tool.source);
   const schemaFields = () => extractSchemaFields(props.tool.parameters);
   const expanded = () => props.selectedToolName === props.tool.name;
 
@@ -166,6 +170,28 @@ function ToolRowEntry(props: {
             </View>
           </If>
 
+          <If
+            when={
+              Boolean(a2aPeer()) &&
+              !props.tool.name.endsWith(".send_task") &&
+              !props.tool.name.endsWith(".get_task") &&
+              !props.tool.name.endsWith(".cancel_task")
+            }
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0, paddingLeft: 4 }}>
+              <Text style={{ fontSize: 12, color: colors.muted }}>
+                {L("Approval", "需审批")}
+              </Text>
+              <Switch
+                testID={`a2a-tool-approval-switch-${props.tool.name}`}
+                label={L(`Require approval for ${props.tool.name}`, `为 ${props.tool.name} 开启人工审批`)}
+                checked={props.tool.require_approval}
+                disabled={props.togglingApproval === props.tool.name}
+                onChange={(checked) => props.onToggleA2aApproval(a2aPeer()!, props.tool.name, checked)}
+              />
+            </View>
+          </If>
+
           <If when={editable()}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
               <IconButton
@@ -218,10 +244,15 @@ export function ToolsRegistryView(props: {
   customCount: number;
   connectionCount: number;
   mcpCount: number;
+  a2aCount: number;
   mcpServers: McpServerStatus[];
   mcpUsedBy: Record<string, string[]>;
   expandedMcpName: string | null;
   reconnectingMcp: string | null;
+  a2aPeers: A2aPeerStatus[];
+  a2aUsedBy: Record<string, string[]>;
+  expandedA2aPeerName: string | null;
+  refreshingA2aPeer: string | null;
   toolUsedBy: Record<string, string[]>;
   toolSourceFilter: ToolsRegistryFilter;
   toolSearch: string;
@@ -237,6 +268,7 @@ export function ToolsRegistryView(props: {
   onToolSearchChange: (v: string) => void;
   onToggleTool: (name: string) => void;
   onToggleMcpApproval: (serverName: string, fullToolName: string, checked: boolean) => void;
+  onToggleA2aApproval: (peerName: string, fullToolName: string, checked: boolean) => void;
   onEditTool: (toolName: string) => void;
   onDeleteTool: (toolName: string) => void;
   onSwitchTestInputMode: (mode: "form" | "json", schema: unknown) => void;
@@ -251,11 +283,20 @@ export function ToolsRegistryView(props: {
   onDeleteMcp: (name: string) => void;
   onReconnectMcp: (name: string) => void;
   onInspectMcpTool: (toolName: string) => void;
+  onAddA2aPeer: () => void;
+  onToggleA2aPeer: (name: string) => void;
+  onEditA2aPeer: (name: string) => void;
+  onDeleteA2aPeer: (name: string) => void;
+  onRefreshA2aPeer: (name: string) => void;
+  onInspectA2aTool: (toolName: string) => void;
 }) {
   const showRegisteredGroup = () => {
     if (props.toolSourceFilter === "builtin") return false;
     if (props.toolSourceFilter === "mcp") {
       return props.filteredTools.length > 0 || props.mcpServers.length > 0;
+    }
+    if (props.toolSourceFilter === "a2a") {
+      return props.filteredTools.length > 0 || props.a2aPeers.length > 0;
     }
     return true;
   };
@@ -268,6 +309,8 @@ export function ToolsRegistryView(props: {
         return L("Connection Tools", "来自连接的工具");
       case "mcp":
         return L("MCP Tools", "来自 MCP 的工具");
+      case "a2a":
+        return L("A2A Tools", "来自 A2A 节点的工具");
       default:
         return L("Tools", "已注册工具");
     }
@@ -290,10 +333,15 @@ export function ToolsRegistryView(props: {
           "Discovered tools exposed by connected MCP servers. Click any row to test.",
           "由已连接 MCP 服务暴露的可用工具，点击任意行可展开调试。",
         );
+      case "a2a":
+        return L(
+          "Remote agent skills and task tools exposed by configured A2A peers. Click any row to test.",
+          "由已配置的 A2A 对等节点暴露的远程技能与任务工具，点击任意行可展开调试。",
+        );
       default:
         return L(
-          "Custom, Connection, and MCP tools registered in this workspace.",
-          "当前工作区注册的自定义工具、连接工具与 MCP 工具。",
+          "Custom, Connection, MCP, and A2A tools registered in this workspace.",
+          "当前工作区注册的自定义工具、连接工具、MCP 与 A2A 节点工具。",
         );
     }
   };
@@ -309,6 +357,8 @@ export function ToolsRegistryView(props: {
         return L("No connection tools available yet. Add a Connection first.", "暂无连接工具，请先在「连接」中添加外部连接。");
       case "mcp":
         return L("No MCP tools discovered yet.", "暂未发现可用的 MCP 工具。");
+      case "a2a":
+        return L("No A2A tools discovered yet.", "暂未发现可用的 A2A 节点工具。");
       default:
         return L("No workspace tools registered yet.", "当前工作区暂未注册工具。");
     }
@@ -317,6 +367,10 @@ export function ToolsRegistryView(props: {
   const showMcpCards = () =>
     props.toolSourceFilter === "mcp" ||
     (props.toolSourceFilter === "all" && props.mcpServers.length > 0);
+
+  const showA2aCards = () =>
+    props.toolSourceFilter === "a2a" ||
+    (props.toolSourceFilter === "all" && props.a2aPeers.length > 0);
 
   return (
     <Column max={780}>
@@ -339,6 +393,7 @@ export function ToolsRegistryView(props: {
             { value: "custom", label: L("Custom", "自定义"), count: props.customCount, testID: "tools-filter-custom" },
             { value: "connection", label: L("From Connection", "来自连接"), count: props.connectionCount, testID: "tools-filter-connection" },
             { value: "mcp", label: L("From MCP", "来自 MCP"), count: props.mcpCount, testID: "tools-filter-mcp" },
+            { value: "a2a", label: L("A2A", "A2A 节点"), count: props.a2aCount, testID: "tools-filter-a2a" },
           ]}
           onChange={(v) => props.onToolSourceFilterChange(v as ToolsRegistryFilter)}
         />
@@ -370,6 +425,26 @@ export function ToolsRegistryView(props: {
           onReconnectMcp={props.onReconnectMcp}
           onToggleMcpApproval={props.onToggleMcpApproval}
           onInspectMcpTool={props.onInspectMcpTool}
+        />
+      </If>
+
+      <If when={props.toolSourceFilter === "a2a" && showA2aCards()}>
+        <A2aPeersCard
+          peers={props.a2aPeers}
+          tools={props.allTools}
+          searchQuery={props.toolSearch}
+          a2aUsedBy={props.a2aUsedBy}
+          toolUsedBy={props.toolUsedBy}
+          expandedPeerName={props.expandedA2aPeerName}
+          refreshingPeer={props.refreshingA2aPeer}
+          togglingApproval={props.togglingApproval}
+          onAddPeer={props.onAddA2aPeer}
+          onTogglePeer={props.onToggleA2aPeer}
+          onEditPeer={props.onEditA2aPeer}
+          onDeletePeer={props.onDeleteA2aPeer}
+          onRefreshPeer={props.onRefreshA2aPeer}
+          onInspectTool={props.onInspectA2aTool}
+          onToggleA2aApproval={props.onToggleA2aApproval}
         />
       </If>
 
@@ -423,6 +498,7 @@ export function ToolsRegistryView(props: {
                   togglingApproval={props.togglingApproval}
                   onToggleTool={props.onToggleTool}
                   onToggleMcpApproval={props.onToggleMcpApproval}
+                  onToggleA2aApproval={props.onToggleA2aApproval}
                   onEditTool={props.onEditTool}
                   onDeleteTool={props.onDeleteTool}
                   onSwitchTestInputMode={props.onSwitchTestInputMode}
@@ -454,6 +530,26 @@ export function ToolsRegistryView(props: {
           onReconnectMcp={props.onReconnectMcp}
           onToggleMcpApproval={props.onToggleMcpApproval}
           onInspectMcpTool={props.onInspectMcpTool}
+        />
+      </If>
+
+      <If when={props.toolSourceFilter === "all" && showA2aCards()}>
+        <A2aPeersCard
+          peers={props.a2aPeers}
+          tools={props.allTools}
+          searchQuery={props.toolSearch}
+          a2aUsedBy={props.a2aUsedBy}
+          toolUsedBy={props.toolUsedBy}
+          expandedPeerName={props.expandedA2aPeerName}
+          refreshingPeer={props.refreshingA2aPeer}
+          togglingApproval={props.togglingApproval}
+          onAddPeer={props.onAddA2aPeer}
+          onTogglePeer={props.onToggleA2aPeer}
+          onEditPeer={props.onEditA2aPeer}
+          onDeletePeer={props.onDeleteA2aPeer}
+          onRefreshPeer={props.onRefreshA2aPeer}
+          onInspectTool={props.onInspectA2aTool}
+          onToggleA2aApproval={props.onToggleA2aApproval}
         />
       </If>
 
@@ -496,6 +592,7 @@ export function ToolsRegistryView(props: {
                   togglingApproval={props.togglingApproval}
                   onToggleTool={props.onToggleTool}
                   onToggleMcpApproval={props.onToggleMcpApproval}
+                  onToggleA2aApproval={props.onToggleA2aApproval}
                   onEditTool={props.onEditTool}
                   onDeleteTool={props.onDeleteTool}
                   onSwitchTestInputMode={props.onSwitchTestInputMode}

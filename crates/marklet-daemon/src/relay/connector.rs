@@ -584,7 +584,10 @@ async fn run_connected_ws_session(
                             continue;
                         };
                         match server_frame {
-                            HubServerFrame::Registered { .. } | HubServerFrame::Pong => {}
+                            HubServerFrame::Registered { egress_hash, .. } => {
+                                state.set_self_egress_hash(Some(egress_hash)).await;
+                            }
+                            HubServerFrame::Pong => {}
                             HubServerFrame::PkiRevoked { agent_id: revoked_id, revoked_at } => {
                                 let _ = state.revoke_pki_entry(&revoked_id, Some(revoked_at)).await;
                             }

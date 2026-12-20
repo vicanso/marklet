@@ -204,6 +204,7 @@ impl DaemonState {
                 HashMap<String, Value>,
                 HashSet<String>,
                 HashSet<String>,
+                HashSet<String>,
             )> = None;
 
             for parsed in &cached_wfs.workflows {
@@ -266,6 +267,7 @@ impl DaemonState {
                     let tool_output_schemas = rt.registry.tool_output_schemas().await;
                     let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
                     let configured_mcp = rt.configured_mcp_servers();
+                    let configured_a2a = rt.configured_a2a_peers();
                     ws_validation_ctx = Some((
                         reg_tools,
                         approval_tools,
@@ -273,6 +275,7 @@ impl DaemonState {
                         tool_output_schemas,
                         reg_models,
                         configured_mcp,
+                        configured_a2a,
                     ));
                 }
                 let (
@@ -282,6 +285,7 @@ impl DaemonState {
                     tool_output_schemas,
                     reg_models,
                     configured_mcp,
+                    configured_a2a,
                 ) = ws_validation_ctx
                     .as_ref()
                     .expect("ws_validation_ctx initialized");
@@ -297,6 +301,7 @@ impl DaemonState {
                         default_model: rt.default_model.as_deref(),
                         available_workflows: Some(&cached_wfs.avail_names),
                         configured_mcp_servers: Some(configured_mcp),
+                        configured_a2a_peers: Some(configured_a2a),
                         workflow_contracts: Some(&cached_wfs.contracts),
                         tool_output_schemas: Some(tool_output_schemas),
                         workspace_dir: Some(Path::new(&ws.path)),

@@ -192,6 +192,7 @@ pub(crate) async fn collect_workspace_catalog_data(
         let tool_output_schemas = rt.registry.tool_output_schemas().await;
         let reg_models: HashSet<String> = rt.models.keys().cloned().collect();
         let configured_mcp = rt.configured_mcp_servers();
+        let configured_a2a = rt.configured_a2a_peers();
 
         let mut entries: Vec<_> = std::fs::read_dir(&wf_dir)
             .map_err(|e| GatewayError::Internal(e.to_string()))?
@@ -255,6 +256,7 @@ pub(crate) async fn collect_workspace_catalog_data(
                     default_model: rt.default_model.as_deref(),
                     available_workflows: Some(&avail_wfs),
                     configured_mcp_servers: Some(&configured_mcp),
+                    configured_a2a_peers: Some(&configured_a2a),
                     workflow_contracts: Some(&wf_contracts),
                     tool_output_schemas: Some(&tool_output_schemas),
                     workspace_dir: Some(ws_path),

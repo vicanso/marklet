@@ -206,6 +206,15 @@ impl WorkspaceRuntime {
             .map(|s| s.name.clone())
             .collect()
     }
+
+    /// Returns the names of all A2A peers configured in this workspace's tool configs.
+    pub fn configured_a2a_peers(&self) -> HashSet<String> {
+        self.tools_file
+            .a2a_peers
+            .iter()
+            .map(|p| p.name.clone())
+            .collect()
+    }
 }
 
 const EVENT_BROADCAST_CAPACITY: usize = 128;
@@ -275,6 +284,7 @@ impl DaemonState {
             _lease_adopt_stop: RwLock::new(None),
             relay_stop: RwLock::new(None),
             cli_agent_id_override: RwLock::new(None),
+            self_egress_hash: RwLock::new(None),
             jti_replay_cache: Arc::new(marklet_core::config::identity::ReplayJtiCache::new()),
             pki_cache: RwLock::new(crate::CachedPkiDirectory::default()),
             pki_miss_cooldown: RwLock::new(HashMap::new()),
@@ -897,6 +907,16 @@ impl DaemonState {
         registry
             .attach_marklet_home(self.marklet_home.clone())
             .await;
+        registry
+            .a2a_pool()
+            .client()
+            .set_agent_id_override(self.cli_agent_id_override.read().await.clone())
+            .await;
+        registry
+            .a2a_pool()
+            .client()
+            .set_self_egress_hash(self.self_egress_hash.read().await.clone())
+            .await;
         registry.attach_models(cfg.models.clone()).await;
         registry
             .load_local_and_seed_mcp(&cfg.ws_dir, &cfg.tools_file)
@@ -920,6 +940,7 @@ impl DaemonState {
         });
 
         let servers = rt.registry.mcp_statuses().await;
+        let a2a_peers = rt.registry.a2a_statuses().await;
         {
             let mut guard = self.runtimes.write().await;
             guard.insert(workspace_id.to_string(), rt.clone());
@@ -928,6 +949,10 @@ impl DaemonState {
         let _ = self.events_tx.send(RunEvent::McpStatusChanged {
             workspace_id: workspace_id.to_string(),
             servers,
+        });
+        let _ = self.events_tx.send(RunEvent::A2aPeerStatusChanged {
+            workspace_id: workspace_id.to_string(),
+            peers: a2a_peers,
         });
 
         let state_weak = Arc::downgrade(self);
@@ -941,6 +966,44 @@ impl DaemonState {
                 || !state.is_current_runtime(&ws_id, &rt_bg).await
             {
                 return;
+            }
+
+            let peer_cfgs = rt_bg.tools_file.a2a_peers.clone();
+            if !peer_cfgs.is_empty() {
+                let state_a2a = state.clone();
+                let rt_a2a = rt_bg.clone();
+                let ws_a2a = ws_id.clone();
+                tokio::spawn(async move {
+                    futures::future::join_all(peer_cfgs.into_iter().map(|cfg| {
+                        let state = state_a2a.clone();
+                        let rt_bg = rt_a2a.clone();
+                        let ws_id = ws_a2a.clone();
+                        async move {
+                            if state.shutdown_done.load(Ordering::SeqCst)
+                                || !state.is_current_runtime(&ws_id, &rt_bg).await
+                            {
+                                return;
+                            }
+                            let _ = rt_bg
+                                .registry
+                                .refresh_a2a_peer(&cfg, &rt_bg.resolver, &rt_bg.redactor)
+                                .await;
+                            if !state.shutdown_done.load(Ordering::SeqCst)
+                                && state.is_current_runtime(&ws_id, &rt_bg).await
+                            {
+                                let peers = rt_bg.registry.a2a_statuses().await;
+                                let _ = state.events_tx.send(RunEvent::A2aPeerStatusChanged {
+                                    workspace_id: ws_id.clone(),
+                                    peers,
+                                });
+                                let _ = state.events_tx.send(RunEvent::WorkspaceChanged {
+                                    workspace_id: ws_id,
+                                });
+                            }
+                        }
+                    }))
+                    .await;
+                });
             }
 
             let server_names: Vec<String> = rt_bg
@@ -1049,6 +1112,14 @@ impl DaemonState {
             r.attach_store(workspace_id.to_string(), self.store.clone())
                 .await;
             r.attach_marklet_home(self.marklet_home.clone()).await;
+            r.a2a_pool()
+                .client()
+                .set_agent_id_override(self.cli_agent_id_override.read().await.clone())
+                .await;
+            r.a2a_pool()
+                .client()
+                .set_self_egress_hash(self.self_egress_hash.read().await.clone())
+                .await;
             r
         };
         registry
@@ -1087,6 +1158,7 @@ impl DaemonState {
         });
 
         let servers = rt.registry.mcp_statuses().await;
+        let a2a_peers = rt.registry.a2a_statuses().await;
         let has_disconnected_mcp = servers.iter().any(|s| s.state != McpServerState::Connected);
         let prev_replaced = {
             let mut guard = self.runtimes.write().await;
@@ -1098,6 +1170,10 @@ impl DaemonState {
         let _ = self.events_tx.send(RunEvent::McpStatusChanged {
             workspace_id: workspace_id.to_string(),
             servers,
+        });
+        let _ = self.events_tx.send(RunEvent::A2aPeerStatusChanged {
+            workspace_id: workspace_id.to_string(),
+            peers: a2a_peers,
         });
 
         if has_disconnected_mcp {

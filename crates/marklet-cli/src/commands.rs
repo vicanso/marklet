@@ -381,6 +381,11 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
         .iter()
         .map(|s| s.name.clone())
         .collect();
+    let configured_a2a: HashSet<String> = tools_file
+        .a2a_peers
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
 
     if let Some(d) = check_deprecated_scheduled_jobs(&ws_dir) {
         println!("WRN config/schedules.yaml [{}] {}", d.code, d.message);
@@ -567,6 +572,7 @@ pub(super) async fn cmd_check(workspace: Option<PathBuf>) -> Result<(), String> 
                         default_model: default_model.as_deref(),
                         available_workflows: Some(&avail_wfs),
                         configured_mcp_servers: Some(&configured_mcp),
+                        configured_a2a_peers: Some(&configured_a2a),
                         workflow_contracts: Some(&wf_contracts),
                         tool_output_schemas: Some(&tool_output_schemas),
                         workspace_dir: Some(&ws_dir),

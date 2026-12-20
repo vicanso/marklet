@@ -1255,6 +1255,14 @@ function handleHiddenIncomingEvent(evt: RunEvent) {
       backgroundDirty.health = true;
       break;
     }
+    case "a2a_peer_status_changed": {
+      if (evt.data.workspace_id === untracked(getActiveWorkspaceId)) {
+        storeSignals.a2aPeers.set(evt.data.peers);
+        backgroundDirty.tools = true;
+        backgroundDirty.workflows = true;
+      }
+      break;
+    }
     case "workspace_changed": {
       if (evt.data.workspace_id === untracked(getActiveWorkspaceId)) {
         backgroundDirty.workspaceAll = true;
@@ -1517,6 +1525,15 @@ export function handleIncomingEvent(evt: RunEvent) {
         }
       } else if (daemonReady) {
         scheduleVisibleEventRefresh({ health: true });
+      }
+      break;
+    }
+    case "a2a_peer_status_changed": {
+      if (evt.data.workspace_id === getActiveWorkspaceId()) {
+        storeSignals.a2aPeers.set(evt.data.peers);
+        if (daemonReady) {
+          scheduleMcpStatusRefresh(evt.data.workspace_id);
+        }
       }
       break;
     }

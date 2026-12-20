@@ -30,6 +30,7 @@ pub struct WorkflowValidationOptions<'a> {
     pub default_model: Option<&'a str>,
     pub available_workflows: Option<&'a HashSet<String>>,
     pub configured_mcp_servers: Option<&'a HashSet<String>>,
+    pub configured_a2a_peers: Option<&'a HashSet<String>>,
     pub workflow_contracts: Option<&'a HashMap<String, ParsedWorkflow>>,
     pub tool_output_schemas: Option<&'a HashMap<String, Value>>,
     pub workspace_dir: Option<&'a Path>,
@@ -83,6 +84,43 @@ pub(super) fn mcp_unavailable_diag(
         "MCP_SERVER_UNAVAILABLE",
         format!(
             "Step `{step_id}` references MCP server `{server_prefix}` (`{tool_ref}`), which currently has no loaded tools (check MCP server status or reconnect)"
+        ),
+    )
+}
+
+pub(super) fn is_unfetched_configured_a2a_peer(
+    peer_prefix: &str,
+    registered_tools: &HashSet<String>,
+    configured_a2a_peers: Option<&HashSet<String>>,
+) -> bool {
+    let Some(peers) = configured_a2a_peers else {
+        return false;
+    };
+    if !peers.contains(peer_prefix) {
+        return false;
+    }
+    let dotted = format!("{peer_prefix}.");
+    !registered_tools.iter().any(|reg| {
+        reg.starts_with(&dotted)
+            && !matches!(
+                reg.strip_prefix(&dotted),
+                Some("send_task" | "get_task" | "cancel_task")
+            )
+    })
+}
+
+pub(super) fn a2a_unknown_skill_diag(
+    line: u32,
+    step_id: &str,
+    peer_prefix: &str,
+    tool_ref: &str,
+) -> WorkflowDiagnostic {
+    diag(
+        line,
+        DiagnosticSeverity::Warning,
+        "UNKNOWN_A2A_PEER_TOOL",
+        format!(
+            "Step `{step_id}` references A2A peer `{peer_prefix}` skill (`{tool_ref}`), which has no cached skills yet (refresh peer or check connectivity)"
         ),
     )
 }
@@ -155,6 +193,7 @@ pub fn validate_workflow_with_context(
             default_model: None,
             available_workflows,
             configured_mcp_servers,
+            configured_a2a_peers: None,
             workflow_contracts: None,
             tool_output_schemas: None,
             workspace_dir: None,

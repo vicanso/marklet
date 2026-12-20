@@ -65,6 +65,9 @@ fn workflow_references_adhoc_query(wf: &ParsedWorkflow, opts: &WorkflowValidatio
                 && !opts
                     .configured_mcp_servers
                     .is_some_and(|m| m.contains(conn_name))
+                && !opts
+                    .configured_a2a_peers
+                    .is_some_and(|p| p.contains(conn_name))
             {
                 return opts
                     .registered_tools

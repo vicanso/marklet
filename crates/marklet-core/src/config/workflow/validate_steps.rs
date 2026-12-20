@@ -15,7 +15,8 @@ use super::types::{
 };
 use super::validate_citations::step_has_available_sources;
 use super::validate_core::{
-    diag, is_offline_configured_mcp_server, mcp_unavailable_diag, WorkflowValidationOptions,
+    a2a_unknown_skill_diag, diag, is_offline_configured_mcp_server,
+    is_unfetched_configured_a2a_peer, mcp_unavailable_diag, WorkflowValidationOptions,
 };
 
 fn adhoc_not_enabled_diag(
@@ -576,6 +577,10 @@ fn validate_step_type_specific(
                             is_offline_configured_mcp_server(p, tools, opts.configured_mcp_servers)
                         }) {
                             diags.push(mcp_unavailable_diag(line, &step.id, prefix, tool_name));
+                        } else if let Some((prefix, _)) = tool_name.split_once('.').filter(|(p, _)| {
+                            is_unfetched_configured_a2a_peer(p, tools, opts.configured_a2a_peers)
+                        }) {
+                            diags.push(a2a_unknown_skill_diag(line, &step.id, prefix, tool_name));
                         } else {
                             diags.push(diag(
                                 line,
@@ -664,6 +669,14 @@ fn validate_step_type_specific(
                             && is_offline_configured_mcp_server(prefix, tools, opts.configured_mcp_servers)
                         {
                             diags.push(mcp_unavailable_diag(line, &step.id, prefix, t));
+                        } else if !prefix.is_empty()
+                            && is_unfetched_configured_a2a_peer(
+                                prefix,
+                                tools,
+                                opts.configured_a2a_peers,
+                            )
+                        {
+                            diags.push(a2a_unknown_skill_diag(line, &step.id, prefix, t));
                         } else {
                             diags.push(diag(
                                 line,
@@ -680,6 +693,10 @@ fn validate_step_type_specific(
                         is_offline_configured_mcp_server(p, tools, opts.configured_mcp_servers)
                     }) {
                         diags.push(mcp_unavailable_diag(line, &step.id, prefix, t));
+                    } else if let Some((prefix, _)) = trimmed.split_once('.').filter(|(p, _)| {
+                        is_unfetched_configured_a2a_peer(p, tools, opts.configured_a2a_peers)
+                    }) {
+                        diags.push(a2a_unknown_skill_diag(line, &step.id, prefix, t));
                     } else {
                         diags.push(diag(
                             line,

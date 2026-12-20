@@ -137,6 +137,7 @@ function resolveStepDiagnosticFieldKey(
     case "INVALID_STEP_MODEL_KIND":
       return "model";
     case "MCP_SERVER_UNAVAILABLE":
+    case "UNKNOWN_A2A_PEER_TOOL":
       if (step?.type === "llm") return "tools";
       if (step?.type === "tool" && step.on) return "cases";
       return "tool";

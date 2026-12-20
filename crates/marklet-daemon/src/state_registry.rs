@@ -14,7 +14,7 @@ use marklet_core::config::secrets::extract_env_var_names;
 use marklet_core::config::tools::{
     list_tool_config_files, load_single_tools_file, parse_tools_yaml, read_single_tools_file,
     serialize_tools_yaml, validate_rel_tool_config_path, validate_tools_diagnostics_with_connections,
-    write_single_tools_file, McpServerConfig, ToolConfig, ToolsYamlFile,
+    write_single_tools_file, A2aPeerConfig, McpServerConfig, ToolConfig, ToolsYamlFile,
 };
 use marklet_core::config::workflow::{collect_workspace_workflows, DiagnosticSeverity, ParsedWorkflow};
 use marklet_core::engine::events::RunEvent;
@@ -28,6 +28,38 @@ use crate::workspace_runtime::{
     collect_referenced_mcp_servers, collect_workspace_tool_and_mcp_usage, WorkspaceRuntime,
 };
 use crate::DaemonState;
+
+fn resolve_tools_upsert_target_file(
+    orig_opt: Option<&str>,
+    existing_source_file: Option<Option<&str>>,
+    requested_source_file: Option<&str>,
+    not_found_msg: impl FnOnce(&str) -> String,
+) -> Result<(String, bool), String> {
+    let Some(orig) = orig_opt else {
+        let req = requested_source_file
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("config/tools.yaml");
+        let path = validate_rel_tool_config_path(req).map_err(|e| e.to_string())?;
+        return Ok((path, false));
+    };
+    let existing_opt = existing_source_file.ok_or_else(|| not_found_msg(orig))?;
+    let existing_file = existing_opt.unwrap_or("config/tools.yaml");
+    if existing_file.starts_with("global:") {
+        let req = requested_source_file
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("global:"))
+            .unwrap_or("config/tools.yaml");
+        let path = validate_rel_tool_config_path(req).map_err(|e| e.to_string())?;
+        return Ok((path, false));
+    }
+    let req = requested_source_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(existing_file);
+    let path = validate_rel_tool_config_path(req).map_err(|e| e.to_string())?;
+    Ok((path, true))
+}
 
 impl DaemonState {
     /// Builds the unified tools & MCP overview snapshot for `rt`.
@@ -51,6 +83,7 @@ impl DaemonState {
             .unwrap_or_else(|_| vec!["config/tools.yaml".to_string()]);
         let tools = rt.registry.list_tools().await;
         let mcp_servers = rt.registry.mcp_statuses().await;
+        let a2a_peers = rt.registry.a2a_statuses().await;
         let workflows = collect_workspace_workflows(&ws_path.join("workflows"));
         let known_tool_names: HashSet<String> = tools.iter().map(|t| t.name.clone()).collect();
         let mut configured_mcp = rt.configured_mcp_servers();
@@ -59,16 +92,25 @@ impl DaemonState {
         }
         let (tool_used_by, mcp_used_by) =
             collect_workspace_tool_and_mcp_usage(&workflows, &known_tool_names, &configured_mcp);
+        let mut configured_a2a = rt.configured_a2a_peers();
+        for peer in &a2a_peers {
+            configured_a2a.insert(peer.name.clone());
+        }
+        let (_, a2a_used_by) =
+            collect_workspace_tool_and_mcp_usage(&workflows, &known_tool_names, &configured_a2a);
         ToolsOverview {
             tools,
             mcp_servers,
+            a2a_peers,
             tool_configs: rt.tools_file.tools.clone(),
             mcp_server_configs: rt.tools_file.mcp_servers.clone(),
+            a2a_peer_configs: rt.tools_file.a2a_peers.clone(),
             raw_yaml,
             files,
             sandbox_allowed_hosts: rt.tools_file.sandbox_network.allowed_hosts.clone(),
             tool_used_by,
             mcp_used_by,
+            a2a_used_by,
         }
     }
 
@@ -115,6 +157,9 @@ impl DaemonState {
         for s in &mut parsed_target.mcp_servers {
             s.source_file = Some(target_rel.clone());
         }
+        for p in &mut parsed_target.a2a_peers {
+            p.source_file = Some(target_rel.clone());
+        }
 
         // Validate combined workspace tools across all split files before writing.
         let mut merged = ToolsYamlFile::default();
@@ -130,8 +175,15 @@ impl DaemonState {
                 merged.mcp_servers.push(s.clone());
             }
         }
+        for p in &rt.tools_file.a2a_peers {
+            let sf = p.source_file.as_deref().unwrap_or("config/tools.yaml");
+            if !sf.starts_with("global:") && sf != target_rel {
+                merged.a2a_peers.push(p.clone());
+            }
+        }
         merged.tools.extend(parsed_target.tools);
         merged.mcp_servers.extend(parsed_target.mcp_servers);
+        merged.a2a_peers.extend(parsed_target.a2a_peers);
         for rel in list_tool_config_files(ws_dir).unwrap_or_default() {
             if rel == target_rel {
                 continue;
@@ -169,6 +221,19 @@ impl DaemonState {
                 ));
             }
         }
+        for peer in &merged.a2a_peers {
+            if rt
+                .connections_file
+                .connections
+                .iter()
+                .any(|c| c.name == peer.name)
+            {
+                return Err(format!(
+                    "A2A peer `{}` collides with existing connection `{}`",
+                    peer.name, peer.name
+                ));
+            }
+        }
 
         write_single_tools_file(ws_dir, &target_rel, raw_yaml).map_err(|e| e.to_string())?;
         self.mark_self_config_write(workspace_id).await;
@@ -177,6 +242,11 @@ impl DaemonState {
         let _ = self.events_tx.send(RunEvent::McpStatusChanged {
             workspace_id: workspace_id.to_string(),
             servers: mcp_servers.clone(),
+        });
+        let a2a_peers = next_rt.registry.a2a_statuses().await;
+        let _ = self.events_tx.send(RunEvent::A2aPeerStatusChanged {
+            workspace_id: workspace_id.to_string(),
+            peers: a2a_peers,
         });
         Ok(self.build_tools_overview(&next_rt).await)
     }
@@ -346,61 +416,25 @@ impl DaemonState {
         let ws_dir = Path::new(&rt.workspace.path);
         let orig_opt = original_name.map(str::trim).filter(|s| !s.is_empty());
 
-        let target_file = match orig_opt {
-            Some(orig) => {
-                let existing = rt
-                    .tools_file
-                    .mcp_servers
-                    .iter()
-                    .find(|s| s.name == orig)
-                    .ok_or_else(|| format!("mcp server `{orig}` not found"))?;
-                let existing_file = existing
-                    .source_file
-                    .as_deref()
-                    .unwrap_or("config/tools.yaml")
-                    .to_string();
-                if existing_file.starts_with("global:") {
-                    let req = config
-                        .source_file
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && !s.starts_with("global:"))
-                        .unwrap_or("config/tools.yaml");
-                    validate_rel_tool_config_path(req).map_err(|e| e.to_string())?
-                } else {
-                    let req = config
-                        .source_file
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&existing_file);
-                    validate_rel_tool_config_path(req).map_err(|e| e.to_string())?
-                }
-            }
-            None => {
-                let req = config
-                    .source_file
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("config/tools.yaml");
-                validate_rel_tool_config_path(req).map_err(|e| e.to_string())?
-            }
-        };
+        let existing_sf = orig_opt.and_then(|orig| {
+            rt.tools_file
+                .mcp_servers
+                .iter()
+                .find(|s| s.name == orig)
+                .map(|s| s.source_file.as_deref())
+        });
+        let (target_file, replace_existing) = resolve_tools_upsert_target_file(
+            orig_opt,
+            existing_sf,
+            config.source_file.as_deref(),
+            |orig| format!("mcp server `{orig}` not found"),
+        )?;
 
         config.source_file = Some(target_file.clone());
         let mut target_doc =
             load_single_tools_file(ws_dir, &target_file).map_err(|e| e.to_string())?;
-        match orig_opt {
-            Some(orig)
-                if !rt
-                    .tools_file
-                    .mcp_servers
-                    .iter()
-                    .find(|s| s.name == orig)
-                    .and_then(|s| s.source_file.as_deref())
-                    .is_some_and(|sf| sf.starts_with("global:")) =>
-            {
+        match (orig_opt, replace_existing) {
+            (Some(orig), true) => {
                 let Some(idx) = target_doc.mcp_servers.iter().position(|s| s.name == orig) else {
                     return Err(format!("mcp server `{orig}` not found"));
                 };
@@ -442,6 +476,101 @@ impl DaemonState {
         doc.mcp_servers.retain(|s| s.name != server_name);
         if doc.mcp_servers.len() == before {
             return Err(format!("mcp server `{server_name}` not found"));
+        }
+        let yaml = serialize_tools_yaml(&doc).map_err(|e| e.to_string())?;
+        self.save_tools_yaml_for_file(workspace_id, Some(&target_file), &yaml)
+            .await
+    }
+
+    /// Inserts or updates an A2A peer definition inside its target tool config file.
+    pub async fn upsert_a2a_peer(
+        &self,
+        workspace_id: &str,
+        original_name: Option<&str>,
+        mut config: A2aPeerConfig,
+    ) -> Result<ToolsOverview, String> {
+        config.name = config.name.trim().to_string();
+        config.agent_id = normalize_opt_string(config.agent_id);
+        config.hub_url = normalize_opt_string(config.hub_url);
+        config.url = normalize_opt_string(config.url);
+        config.auth_token = normalize_opt_string(config.auth_token);
+        config.require_approval_skills = config
+            .require_approval_skills
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        config.side_effect_skills = config
+            .side_effect_skills
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_dir = Path::new(&rt.workspace.path);
+        let orig_opt = original_name.map(str::trim).filter(|s| !s.is_empty());
+
+        let existing_sf = orig_opt.and_then(|orig| {
+            rt.tools_file
+                .a2a_peers
+                .iter()
+                .find(|p| p.name == orig)
+                .map(|p| p.source_file.as_deref())
+        });
+        let (target_file, replace_existing) = resolve_tools_upsert_target_file(
+            orig_opt,
+            existing_sf,
+            config.source_file.as_deref(),
+            |orig| format!("a2a peer `{orig}` not found"),
+        )?;
+
+        config.source_file = Some(target_file.clone());
+        let mut target_doc =
+            load_single_tools_file(ws_dir, &target_file).map_err(|e| e.to_string())?;
+        match (orig_opt, replace_existing) {
+            (Some(orig), true) => {
+                let Some(idx) = target_doc.a2a_peers.iter().position(|p| p.name == orig) else {
+                    return Err(format!("a2a peer `{orig}` not found"));
+                };
+                target_doc.a2a_peers[idx] = config;
+            }
+            _ => target_doc.a2a_peers.push(config),
+        }
+        let yaml = serialize_tools_yaml(&target_doc).map_err(|e| e.to_string())?;
+        self.save_tools_yaml_for_file(workspace_id, Some(&target_file), &yaml)
+            .await
+    }
+
+    /// Removes an A2A peer definition from its owning tool configuration file.
+    pub async fn delete_a2a_peer(
+        &self,
+        workspace_id: &str,
+        peer_name: &str,
+    ) -> Result<ToolsOverview, String> {
+        let rt = self.ensure_runtime(workspace_id).await?;
+        let ws_dir = Path::new(&rt.workspace.path);
+        let existing = rt
+            .tools_file
+            .a2a_peers
+            .iter()
+            .find(|p| p.name == peer_name)
+            .ok_or_else(|| format!("a2a peer `{peer_name}` not found"))?;
+        let target_file = existing
+            .source_file
+            .as_deref()
+            .unwrap_or("config/tools.yaml")
+            .to_string();
+        if target_file.starts_with("global:") {
+            return Err(format!(
+                "a2a peer `{peer_name}` is inherited from global config and cannot be deleted from workspace"
+            ));
+        }
+        let mut doc = load_single_tools_file(ws_dir, &target_file).map_err(|e| e.to_string())?;
+        let before = doc.a2a_peers.len();
+        doc.a2a_peers.retain(|p| p.name != peer_name);
+        if doc.a2a_peers.len() == before {
+            return Err(format!("a2a peer `{peer_name}` not found"));
         }
         let yaml = serialize_tools_yaml(&doc).map_err(|e| e.to_string())?;
         self.save_tools_yaml_for_file(workspace_id, Some(&target_file), &yaml)
@@ -656,8 +785,26 @@ impl DaemonState {
                         record_keys(val);
                     }
                 }
+                for peer in &parsed.a2a_peers {
+                    if let Some(tok) = peer.auth_token.as_deref() {
+                        for key in extract_env_var_names(tok) {
+                            refs.entry(key).or_default().push(rel.clone());
+                        }
+                        let trimmed = tok.trim();
+                        if let Some(k) = trimmed
+                            .strip_prefix("secret:")
+                            .or_else(|| trimmed.strip_prefix("env:"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            refs.entry(k.to_string()).or_default().push(rel.clone());
+                        }
+                    }
+                }
             } else if let Ok(raw) = std::fs::read_to_string(ws_path.join(&rel)) {
-                record_keys(&raw);
+                for key in extract_env_var_names(&raw) {
+                    refs.entry(key).or_default().push(rel.clone());
+                }
             }
         }
         if let Ok(conn_file) = load_connections_yaml(ws_path) {

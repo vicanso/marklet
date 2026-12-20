@@ -529,6 +529,7 @@ pub(super) async fn start_run(
                 | RunEvent::ApprovalResolved { approval } => approval.trace_id == trace_id,
                 RunEvent::AutorunStateChanged { .. }
                 | RunEvent::McpStatusChanged { .. }
+                | RunEvent::A2aPeerStatusChanged { .. }
                 | RunEvent::WorkspaceChanged { .. }
                 | RunEvent::PanelUpdated { .. }
                 | RunEvent::PanelDisposed { .. }

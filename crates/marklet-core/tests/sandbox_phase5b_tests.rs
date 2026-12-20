@@ -165,6 +165,7 @@ export default async function (input: { name: string }, ctx: MarkletCtxLike) {
             rw_no_approval,
         ],
         mcp_servers: Vec::new(),
+        a2a_peers: Vec::new(),
     };
 
     let diags = validate_tools_diagnostics_with_workspace(&tools, &conns, ws);
@@ -205,6 +206,7 @@ export default async function (input: { name: string }, ctx: MarkletCtxLike) {
             sandbox_network: Default::default(),
             tools: vec![non_ts],
             mcp_servers: Vec::new(),
+            a2a_peers: Vec::new(),
         },
         &conns,
     );
@@ -870,6 +872,7 @@ export default async function (_input, ctx) {
             ),
         )],
         mcp_servers: Vec::new(),
+        a2a_peers: Vec::new(),
     };
     registry.reload(ws, &tools, &resolver, &redactor).await;
 

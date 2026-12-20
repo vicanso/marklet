@@ -12184,6 +12184,7 @@ async fn wecom_messages_streamable_http_fallback_large_payload_and_reconnect() {
     let mut tools_file = marklet_core::config::tools::ToolsYamlFile {
         tools: vec![filter_tool],
         mcp_servers: Vec::new(),
+        a2a_peers: Vec::new(),
         sandbox_network: Default::default(),
     };
     let bare_yaml = format!(
@@ -14697,6 +14698,908 @@ cases:
     assert_eq!(test_res.passed, 1, "{test_res:?}");
     assert_eq!(test_res.failed, 0, "{test_res:?}");
 }
+
+#[derive(Default)]
+struct MockA2aPeerServerState {
+    send_count: std::sync::atomic::AtomicUsize,
+    get_count: std::sync::atomic::AtomicUsize,
+    cancel_count: std::sync::atomic::AtomicUsize,
+    poll_until_complete: std::sync::atomic::AtomicUsize,
+    seen_task_ids: tokio::sync::Mutex<Vec<String>>,
+    tasks: tokio::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
+}
+
+async fn spawn_mock_a2a_peer_server(
+    state: Arc<MockA2aPeerServerState>,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st = state.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 1024];
+                let header_end;
+                loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let mut content_len: usize = 0;
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut remaining = content_len.saturating_sub(buf.len() - header_end);
+                while remaining > 0 {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    remaining = content_len.saturating_sub(buf.len() - header_end);
+                }
+                let req_line = head.lines().next().unwrap_or("");
+                let body_slice = &buf[header_end..buf.len().min(header_end + content_len)];
+
+                if req_line.starts_with("GET /.well-known/agent-card.json") {
+                    let card = json!({
+                        "name": "reviewer",
+                        "url": format!("http://127.0.0.1:{port}/a2a"),
+                        "skills": [{
+                            "id": "analyze",
+                            "name": "analyze",
+                            "description": "Analyze text on remote peer",
+                            "inputSchema": {
+                                "type": "object",
+                                "required": ["text"],
+                                "properties": {
+                                    "text": { "type": "string" }
+                                }
+                            },
+                            "outputSchema": {
+                                "type": "object",
+                                "required": ["summary"],
+                                "properties": {
+                                    "summary": { "type": "string" }
+                                }
+                            }
+                        }]
+                    });
+                    let body = card.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let req: Value = serde_json::from_slice(body_slice).unwrap_or_default();
+                let rpc_id = req.get("id").cloned().unwrap_or(json!("1"));
+                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let params = req.get("params").cloned().unwrap_or_default();
+
+                match method {
+                    "SendStreamingMessage" => {
+                        st.send_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let tid = params
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tsk_stream")
+                            .to_string();
+                        st.seen_task_ids.lock().await.push(tid.clone());
+                        let ev1 = json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {
+                                "kind": "artifact-update",
+                                "taskId": tid,
+                                "artifact": {
+                                    "artifactId": "art_stream",
+                                    "parts": [{ "kind": "data", "data": { "summary": "streamed ok" } }]
+                                }
+                            }
+                        });
+                        let ev2 = json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {
+                                "kind": "status-update",
+                                "taskId": tid,
+                                "status": { "state": "completed" },
+                                "final": true
+                            }
+                        });
+                        let sse_body = format!("data: {ev1}\n\ndata: {ev2}\n\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse_body.len(),
+                            sse_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    "SendMessage" => {
+                        st.send_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let tid = params
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tsk_mock")
+                            .to_string();
+                        st.seen_task_ids.lock().await.push(tid.clone());
+                        let text_in = params
+                            .pointer("/input/text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("ok");
+                        let completed_task = json!({
+                            "id": tid,
+                            "kind": "task",
+                            "status": { "state": "completed" },
+                            "artifacts": [{
+                                "artifactId": "art_1",
+                                "parts": [{ "kind": "data", "data": { "summary": format!("analyzed:{text_in}") } }]
+                            }]
+                        });
+                        st.tasks.lock().await.insert(tid.clone(), completed_task.clone());
+                        let remaining_polls = st.poll_until_complete.load(std::sync::atomic::Ordering::SeqCst);
+                        let initial = if remaining_polls > 0 {
+                            json!({
+                                "id": tid,
+                                "kind": "task",
+                                "status": { "state": "working" },
+                                "artifacts": []
+                            })
+                        } else {
+                            completed_task
+                        };
+                        let resp_body = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": initial }).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    "GetTask" => {
+                        let count = st.get_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        let tid = params
+                            .get("id")
+                            .or_else(|| params.get("taskId"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let polls_needed = st.poll_until_complete.load(std::sync::atomic::Ordering::SeqCst);
+                        let resp_body = if let Some(stored) = st.tasks.lock().await.get(tid).cloned() {
+                            if count <= polls_needed {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "result": {
+                                        "id": tid,
+                                        "kind": "task",
+                                        "status": { "state": "working" },
+                                        "artifacts": []
+                                    }
+                                })
+                            } else {
+                                json!({ "jsonrpc": "2.0", "id": rpc_id, "result": stored })
+                            }
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "error": { "code": -32001, "message": format!("Task `{tid}` not found") }
+                            })
+                        }
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    "CancelTask" => {
+                        st.cancel_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let tid = params
+                            .get("id")
+                            .or_else(|| params.get("taskId"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let resp_body = json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {
+                                "id": tid,
+                                "kind": "task",
+                                "status": { "state": "canceled" },
+                                "artifacts": []
+                            }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    _ => {
+                        let resp_body = json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "error": { "code": -32601, "message": "Method not found" }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                }
+            });
+        }
+    });
+    (port, handle)
+}
+
+#[test]
+fn a2a_peers_config_diagnostics_and_workflow_warnings() {
+    use marklet_core::config::schema::get_config_schema;
+    use marklet_core::config::tools::{
+        parse_tools_yaml, validate_tools_diagnostics, A2aPeerConfig, McpServerConfig,
+        McpTransport, ToolsYamlFile,
+    };
+    use marklet_core::config::workflow::{validate_workflow_with_options, WorkflowValidationOptions};
+
+    // JSON Schema exposes `a2a_peers`
+    let (_, schema) = get_config_schema("tools").unwrap();
+    assert!(
+        schema
+            .pointer("/properties/a2a_peers/items/properties/agent_id")
+            .is_some(),
+        "{schema}"
+    );
+
+    // parse_tools_yaml rejects invalid A2A peer definitions upfront
+    let bad_parse_err = parse_tools_yaml("a2a_peers:\n  - name: empty_peer\n", "config/tools.yaml")
+        .unwrap_err()
+        .to_string();
+    assert!(bad_parse_err.contains("agent_id") || bad_parse_err.contains("url"), "{bad_parse_err}");
+
+    // validate_tools_diagnostics emits INVALID_A2A_PEER, DUPLICATE_A2A_PEER, CONFLICTING_A2A_PEER_NAME
+    let peer_base = A2aPeerConfig {
+        name: "dup_peer".to_string(),
+        agent_id: None,
+        hub_url: None,
+        url: Some("https://a.example.com".to_string()),
+        auth_token: None,
+        require_approval_skills: Vec::new(),
+        side_effect_skills: Vec::new(),
+        timeout_ms: 30_000,
+        max_output_chars: 32_000,
+        refresh_interval_secs: 300,
+        source_file: None,
+    };
+    let parsed = ToolsYamlFile {
+        mcp_servers: vec![McpServerConfig {
+            name: "shared_alias".to_string(),
+            transport: McpTransport::StreamableHttp,
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            env: Default::default(),
+            url: Some("https://example.com/mcp".to_string()),
+            headers: Default::default(),
+            require_approval_tools: Vec::new(),
+            tool_output_schemas: Default::default(),
+            timeout_ms: 30_000,
+            max_output_chars: 32_000,
+            refresh_interval_secs: 300,
+            source_file: None,
+        }],
+        a2a_peers: vec![
+            A2aPeerConfig {
+                name: "empty_peer".to_string(),
+                url: None,
+                ..peer_base.clone()
+            },
+            peer_base.clone(),
+            A2aPeerConfig {
+                url: Some("https://b.example.com".to_string()),
+                ..peer_base.clone()
+            },
+            A2aPeerConfig {
+                name: "shared_alias".to_string(),
+                agent_id: Some("node-b".to_string()),
+                url: None,
+                ..peer_base
+            },
+        ],
+        ..Default::default()
+    };
+    let diags = validate_tools_diagnostics(&parsed);
+    let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"INVALID_A2A_PEER"), "{diags:?}");
+    assert!(codes.contains(&"DUPLICATE_A2A_PEER"), "{diags:?}");
+    assert!(codes.contains(&"CONFLICTING_A2A_PEER_NAME"), "{diags:?}");
+
+    // Workflow validation emits UNKNOWN_A2A_PEER_TOOL Warning when peer is configured but unfetched
+    let wf_md = r#"---
+name: a2a_diag_wf
+model: mock-smart
+steps:
+  - id: ask_peer
+    type: tool
+    tool: reviewer.analyze
+    args:
+      text: "hello"
+    terminal: true
+---
+## Output
+{{steps.ask_peer.output}}
+"#;
+    let wf = parse_workflow_markdown(wf_md).unwrap();
+    let configured_a2a = HashSet::from(["reviewer".to_string()]);
+    let reg_tools = HashSet::new();
+    let wf_diags = validate_workflow_with_options(
+        &wf,
+        &WorkflowValidationOptions {
+            registered_tools: Some(&reg_tools),
+            configured_a2a_peers: Some(&configured_a2a),
+            registered_models: Some(&HashSet::from(["mock-smart".to_string()])),
+            ..Default::default()
+        },
+    );
+    assert!(
+        wf_diags
+            .iter()
+            .any(|d| d.code == "UNKNOWN_A2A_PEER_TOOL" && d.severity == DiagnosticSeverity::Warning),
+        "{wf_diags:?}"
+    );
+}
+
+#[tokio::test]
+async fn a2a_peer_registry_execution_polling_sse_and_run_recovery() {
+    use marklet_core::config::tools::parse_tools_yaml;
+    use marklet_core::engine::events::RunOrigin;
+    use marklet_core::engine::runner::{
+        execute_workflow_run_with_options, RecoveryLaunchContext, RunExecutionOptions,
+    };
+    use marklet_core::llm::TokenUsage;
+    use marklet_core::registry::a2a::derive_deterministic_a2a_task_id;
+    use marklet_core::registry::UnifiedToolSource;
+
+    let dir = TempDir::new().unwrap();
+    let ws_dir = dir.path().join("ws");
+    seed_workspace_files(&ws_dir).unwrap();
+    let db_path = dir.path().join("state.db");
+    let store = Arc::new(TursoStore::open(&db_path).await.unwrap());
+    let ws = WorkspaceRecord {
+        id: "ws_a2a".to_string(),
+        name: "A2A Test WS".to_string(),
+        path: ws_dir.to_string_lossy().to_string(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    store.upsert_workspace(&ws).await.unwrap();
+
+    let mock_st = Arc::new(MockA2aPeerServerState::default());
+    mock_st
+        .poll_until_complete
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let (port, _srv_h) = spawn_mock_a2a_peer_server(mock_st.clone()).await;
+
+    let tools_yaml = format!(
+        r#"
+a2a_peers:
+  - name: reviewer
+    url: "http://127.0.0.1:{port}"
+    side_effect_skills:
+      - analyze
+    timeout_ms: 5000
+  - name: readonly_peer
+    url: "http://127.0.0.1:{port}"
+    timeout_ms: 5000
+"#
+    );
+    let tools_file = parse_tools_yaml(&tools_yaml, "config/tools.yaml").unwrap();
+    let resolver = Arc::new(SecretResolver::new(dir.path().to_path_buf(), Some(&ws_dir)));
+    let redactor = Arc::new(SecretRedactor::new());
+    let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
+    registry.attach_marklet_home(dir.path().to_path_buf()).await;
+    registry.reload(&ws_dir, &tools_file, &resolver, &redactor).await;
+
+    let tools = registry.list_tools().await;
+    let analyze_info = tools
+        .iter()
+        .find(|t| t.name == "reviewer.analyze")
+        .expect("reviewer.analyze auto-registered");
+    assert_eq!(
+        analyze_info.source,
+        UnifiedToolSource::A2a {
+            peer: "reviewer".to_string()
+        }
+    );
+    assert!(tools.iter().any(|t| t.name == "reviewer.send_task"));
+    assert!(tools.iter().any(|t| t.name == "reviewer.get_task"));
+    assert!(tools.iter().any(|t| t.name == "reviewer.cancel_task"));
+
+    // 1. Live skill call: polls GetTask after initial `working` and records deterministic tsk_ id.
+    let wf_md = r#"---
+name: a2a_skill_wf
+model: mock-smart
+steps:
+  - id: call_peer
+    type: tool
+    tool: reviewer.analyze
+    args:
+      text: "{{input.text}}"
+  - id: finish
+    type: end
+---
+## finish
+{{steps.call_peer.output.summary}}
+"#;
+    let wf = parse_workflow_markdown(wf_md).unwrap();
+    let (events_tx, _) = broadcast::channel(64);
+    let models = load_models_for_workspace(dir.path(), Some(&ws_dir)).unwrap_or_else(|_| {
+        let mut m = BTreeMap::new();
+        m.insert("mock-smart".to_string(), builtin_mock_model());
+        m
+    });
+    let broker = Arc::new(ApprovalBroker::new(events_tx.clone(), store.clone()));
+
+    let live_run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_a2a_live".to_string(),
+        session_id: "sess_a2a_live".to_string(),
+        workspace: ws.clone(),
+        workflow: wf.clone(),
+        source: "studio".to_string(),
+        input: json!({ "text": "hello-poll" }),
+        models: models.clone(),
+        default_model: Some("mock-smart".to_string()),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(live_run.status, RunStatus::Completed, "{live_run:?}");
+    assert_eq!(
+        live_run.final_output.as_deref().unwrap_or("").trim(),
+        "analyzed:hello-poll"
+    );
+    assert_eq!(mock_st.send_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(mock_st.get_count.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    let expected_live_tid =
+        derive_deterministic_a2a_task_id("trc_a2a_live", "s:call_peer#v1/a:1/tool");
+    assert_eq!(
+        mock_st.seen_task_ids.lock().await.first().map(String::as_str),
+        Some(expected_live_tid.as_str())
+    );
+
+    // 2. `wait: false` skips `output_schema` check and returns `{ task_id, state: "working", ... }`.
+    let wf_nowait_md = r#"---
+name: a2a_nowait_wf
+model: mock-smart
+steps:
+  - id: kick_peer
+    type: tool
+    tool: reviewer.analyze
+    args:
+      text: "async-job"
+      wait: false
+  - id: finish
+    type: end
+---
+## finish
+{{steps.kick_peer.output.task_id}}:{{steps.kick_peer.output.state}}
+"#;
+    let wf_nowait = parse_workflow_markdown(wf_nowait_md).unwrap();
+    let nowait_run = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_a2a_nowait".to_string(),
+        session_id: "sess_a2a_nowait".to_string(),
+        workspace: ws.clone(),
+        workflow: wf_nowait,
+        source: "studio".to_string(),
+        input: json!({}),
+        models: models.clone(),
+        default_model: Some("mock-smart".to_string()),
+        registry: registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: events_tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(nowait_run.status, RunStatus::Completed, "{nowait_run:?}");
+    let nowait_expected_tid =
+        derive_deterministic_a2a_task_id("trc_a2a_nowait", "s:kick_peer#v1/a:1/tool");
+    assert_eq!(
+        nowait_run.final_output.as_deref().unwrap_or("").trim(),
+        format!("{nowait_expected_tid}:working")
+    );
+
+    // 3. `stream: true` exercises SSE `SendStreamingMessage` + `cancel_task` / `get_task`.
+    let sse_out = registry
+        .execute(
+            "reviewer.send_task",
+            &json!({ "skill": "analyze", "message": "via-sse", "stream": true }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(sse_out.is_ok(), "{sse_out:?}");
+    assert!(sse_out.into_tool_content().contains("streamed ok"));
+
+    let cancel_out = registry
+        .execute(
+            "reviewer.cancel_task",
+            &json!({ "task_id": expected_live_tid }),
+            &resolver,
+            &redactor,
+        )
+        .await;
+    assert!(cancel_out.is_ok(), "{cancel_out:?}");
+    assert_eq!(
+        mock_st.cancel_count.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // 4a. Run Recovery of interrupted side-effecting A2A call whose task_id EXISTS remotely:
+    // Must query `GetTask(task_id)` FIRST and NEVER re-send `SendMessage`!
+    mock_st.poll_until_complete.store(0, std::sync::atomic::Ordering::SeqCst);
+    mock_st.send_count.store(0, std::sync::atomic::Ordering::SeqCst);
+    mock_st.get_count.store(0, std::sync::atomic::Ordering::SeqCst);
+    let rec_trace = "trc_a2a_rec_hit";
+    let rec_pos = "s:call_peer#v1/a:1/tool";
+    let rec_tid = derive_deterministic_a2a_task_id(rec_trace, rec_pos);
+    mock_st.tasks.lock().await.insert(
+        rec_tid.clone(),
+        json!({
+            "id": rec_tid,
+            "kind": "task",
+            "status": { "state": "completed" },
+            "artifacts": [{
+                "artifactId": "art_rec",
+                "parts": [{ "kind": "data", "data": { "summary": "recovered-from-remote" } }]
+            }]
+        }),
+    );
+    let started_at = chrono::Utc::now().to_rfc3339();
+    store
+        .insert_run(&marklet_core::engine::events::RunRecord {
+            trace_id: rec_trace.to_string(),
+            session_id: "sess_a2a_rec".to_string(),
+            workspace_id: ws.id.clone(),
+            workspace_name: ws.name.clone(),
+            workflow_name: wf.name.clone(),
+            source: "studio".to_string(),
+            origin: RunOrigin::from_source("studio"),
+            actor: marklet_core::config::actors::Actor::local(),
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Running,
+            input_json: json!({ "text": "unused" }),
+            final_output: None,
+            error: None,
+            total_tokens: TokenUsage::default(),
+            latency_ms: 0,
+            started_at: started_at.clone(),
+            finished_at: None,
+            recovery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+    store
+        .insert_journal_started(
+            rec_trace,
+            rec_pos,
+            "tool_call",
+            Some("reviewer.analyze"),
+            true,
+            Some(&rec_tid),
+        )
+        .await
+        .unwrap();
+
+    let recovered = execute_workflow_run_with_options(
+        ExecuteRunParams {
+            trace_id: rec_trace.to_string(),
+            session_id: "sess_a2a_rec".to_string(),
+            workspace: ws.clone(),
+            workflow: wf.clone(),
+            source: "studio".to_string(),
+            input: json!({ "text": "unused" }),
+            models: models.clone(),
+            default_model: Some("mock-smart".to_string()),
+            registry: registry.clone(),
+            resolver: resolver.clone(),
+            redactor: redactor.clone(),
+            store: store.clone(),
+            approval_broker: broker.clone(),
+            events_tx: events_tx.clone(),
+            approval_timeout_ms: 5_000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+            actor: None,
+            conversation_key: None,
+        },
+        None,
+        None,
+        RunExecutionOptions {
+            recovery: Some(RecoveryLaunchContext {
+                previous_status: "running".to_string(),
+                reason: "daemon_restart".to_string(),
+                initial_active_exec_ms: 50,
+                started_at: started_at.clone(),
+            }),
+            already_inserted: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.status, RunStatus::Completed, "{recovered:?}");
+    assert_eq!(
+        recovered.final_output.as_deref().unwrap_or("").trim(),
+        "recovered-from-remote"
+    );
+    assert_eq!(
+        mock_st.send_count.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Run Recovery MUST NOT re-send SendMessage when GetTask succeeds"
+    );
+    assert_eq!(
+        mock_st.get_count.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // 4b. Side-effecting A2A call whose task_id is NOT found (-32001) on recovery must abort with
+    // `interrupted_side_effect_unknown` and NEVER re-send `SendMessage`.
+    mock_st.send_count.store(0, std::sync::atomic::Ordering::SeqCst);
+    mock_st.get_count.store(0, std::sync::atomic::Ordering::SeqCst);
+    let missing_se_trace = "trc_a2a_rec_se_miss";
+    let missing_se_tid = derive_deterministic_a2a_task_id(missing_se_trace, rec_pos);
+    store
+        .insert_run(&marklet_core::engine::events::RunRecord {
+            trace_id: missing_se_trace.to_string(),
+            session_id: "sess_a2a_se_miss".to_string(),
+            workspace_id: ws.id.clone(),
+            workspace_name: ws.name.clone(),
+            workflow_name: wf.name.clone(),
+            source: "studio".to_string(),
+            origin: RunOrigin::from_source("studio"),
+            actor: marklet_core::config::actors::Actor::local(),
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Running,
+            input_json: json!({ "text": "missing" }),
+            final_output: None,
+            error: None,
+            total_tokens: TokenUsage::default(),
+            latency_ms: 0,
+            started_at: started_at.clone(),
+            finished_at: None,
+            recovery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+    store
+        .insert_journal_started(
+            missing_se_trace,
+            rec_pos,
+            "tool_call",
+            Some("reviewer.analyze"),
+            true,
+            Some(&missing_se_tid),
+        )
+        .await
+        .unwrap();
+    let rec_miss_se = execute_workflow_run_with_options(
+        ExecuteRunParams {
+            trace_id: missing_se_trace.to_string(),
+            session_id: "sess_a2a_se_miss".to_string(),
+            workspace: ws.clone(),
+            workflow: wf,
+            source: "studio".to_string(),
+            input: json!({ "text": "missing" }),
+            models: models.clone(),
+            default_model: Some("mock-smart".to_string()),
+            registry: registry.clone(),
+            resolver: resolver.clone(),
+            redactor: redactor.clone(),
+            store: store.clone(),
+            approval_broker: broker.clone(),
+            events_tx: events_tx.clone(),
+            approval_timeout_ms: 5_000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+            actor: None,
+            conversation_key: None,
+        },
+        None,
+        None,
+        RunExecutionOptions {
+            recovery: Some(RecoveryLaunchContext {
+                previous_status: "running".to_string(),
+                reason: "daemon_restart".to_string(),
+                initial_active_exec_ms: 50,
+                started_at: started_at.clone(),
+            }),
+            already_inserted: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rec_miss_se.status, RunStatus::Failed);
+    assert!(
+        rec_miss_se
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("interrupted_side_effect_unknown"),
+        "{:?}",
+        rec_miss_se.error
+    );
+    assert_eq!(mock_st.send_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 4c. Non-side-effecting A2A call whose task_id is NOT found (-32001) on recovery safely
+    // replays `SendMessage` with the identical deterministic `task_id`.
+    let wf_ro_md = r#"---
+name: a2a_ro_wf
+model: mock-smart
+steps:
+  - id: call_peer
+    type: tool
+    tool: readonly_peer.analyze
+    args:
+      text: "{{input.text}}"
+  - id: finish
+    type: end
+---
+## finish
+{{steps.call_peer.output.summary}}
+"#;
+    let wf_ro = parse_workflow_markdown(wf_ro_md).unwrap();
+    let ro_trace = "trc_a2a_rec_ro_miss";
+    let ro_tid = derive_deterministic_a2a_task_id(ro_trace, rec_pos);
+    mock_st.send_count.store(0, std::sync::atomic::Ordering::SeqCst);
+    mock_st.get_count.store(0, std::sync::atomic::Ordering::SeqCst);
+    mock_st.seen_task_ids.lock().await.clear();
+    store
+        .insert_run(&marklet_core::engine::events::RunRecord {
+            trace_id: ro_trace.to_string(),
+            session_id: "sess_a2a_ro_miss".to_string(),
+            workspace_id: ws.id.clone(),
+            workspace_name: ws.name.clone(),
+            workflow_name: wf_ro.name.clone(),
+            source: "studio".to_string(),
+            origin: RunOrigin::from_source("studio"),
+            actor: marklet_core::config::actors::Actor::local(),
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Running,
+            input_json: json!({ "text": "replay-ro" }),
+            final_output: None,
+            error: None,
+            total_tokens: TokenUsage::default(),
+            latency_ms: 0,
+            started_at: started_at.clone(),
+            finished_at: None,
+            recovery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+    store
+        .insert_journal_started(
+            ro_trace,
+            rec_pos,
+            "tool_call",
+            Some("readonly_peer.analyze"),
+            false,
+            Some(&ro_tid),
+        )
+        .await
+        .unwrap();
+    let rec_ro = execute_workflow_run_with_options(
+        ExecuteRunParams {
+            trace_id: ro_trace.to_string(),
+            session_id: "sess_a2a_ro_miss".to_string(),
+            workspace: ws,
+            workflow: wf_ro,
+            source: "studio".to_string(),
+            input: json!({ "text": "replay-ro" }),
+            models,
+            default_model: Some("mock-smart".to_string()),
+            registry,
+            resolver,
+            redactor,
+            store,
+            approval_broker: broker,
+            events_tx,
+            approval_timeout_ms: 5_000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+            actor: None,
+            conversation_key: None,
+        },
+        None,
+        None,
+        RunExecutionOptions {
+            recovery: Some(RecoveryLaunchContext {
+                previous_status: "running".to_string(),
+                reason: "daemon_restart".to_string(),
+                initial_active_exec_ms: 50,
+                started_at,
+            }),
+            already_inserted: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rec_ro.status, RunStatus::Completed, "{rec_ro:?}");
+    assert_eq!(
+        rec_ro.final_output.as_deref().unwrap_or("").trim(),
+        "analyzed:replay-ro"
+    );
+    assert_eq!(mock_st.get_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(mock_st.send_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        mock_st.seen_task_ids.lock().await.first().map(String::as_str),
+        Some(ro_tid.as_str())
+    );
+}
+
 
 
 

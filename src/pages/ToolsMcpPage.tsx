@@ -4,6 +4,9 @@ import { getEditorFontSize } from "../lib/preferences";
 import {
   fetchKnowledgeIndexStatus,
   generateWorkspaceTypes,
+  getA2aPeerConfigs,
+  getA2aPeers,
+  getA2aUsedBy,
   getConnectionDiagnostics,
   getConnections,
   getConnectionsYamlDraft,
@@ -22,6 +25,7 @@ import {
   getToolsYamlDraft,
   loadToolsRawFile,
   reconnectMcpServer,
+  refreshA2aPeer,
   refreshServices,
   restartManagedService,
   saveConnectionsYaml,
@@ -37,6 +41,7 @@ import {
   toggleManagedService,
 } from "../store/appStore";
 import type {
+  A2aPeerConfig,
   ConnectionConfig,
   ConnectionTestResult,
   ManagedServiceConfig,
@@ -49,6 +54,7 @@ import { BackgroundServicesView } from "./tools/BackgroundServicesView";
 import { ConnectionsListView } from "./tools/ConnectionsListView";
 import {
   buildInitialToolTestDraft,
+  confirmAndDeleteA2aPeer,
   confirmAndDeleteConnection,
   confirmAndDeleteMcp,
   confirmAndDeleteService,
@@ -57,6 +63,7 @@ import {
   executeToolTestWithInput,
   filterWorkspaceTools,
   type ToolsRegistryFilter,
+  updateA2aToolApproval,
   updateMcpToolApproval,
 } from "./tools/toolsPageActions";
 import {
@@ -91,6 +98,8 @@ export function ToolsMcpPage() {
 
   const expandedMcpName = signal<string | null>(null);
   const reconnecting = signal<string | null>(null);
+  const expandedA2aPeerName = signal<string | null>(null);
+  const refreshingA2aPeer = signal<string | null>(null);
   const togglingApproval = signal<string | null>(null);
 
   const testingConnName = signal<string | null>(null);
@@ -111,6 +120,8 @@ export function ToolsMcpPage() {
   const editingTool = signal<ToolConfig | null>(null);
   const mcpDialogOpen = signal(false);
   const editingMcp = signal<McpServerConfig | null>(null);
+  const a2aDialogOpen = signal(false);
+  const editingA2aPeer = signal<A2aPeerConfig | null>(null);
   const serviceDialogOpen = signal(false);
   const editingService = signal<ManagedServiceConfig | null>(null);
 
@@ -226,6 +237,69 @@ export function ToolsMcpPage() {
     } finally {
       togglingApproval.set(null);
     }
+  };
+
+  const openNewA2aPeer = () => {
+    editingA2aPeer.set(null);
+    a2aDialogOpen.set(true);
+  };
+
+  const openEditA2aPeer = (peerName: string) => {
+    const cfg = getA2aPeerConfigs().find((p) => p.name === peerName) ?? null;
+    if (!cfg) return;
+    editingA2aPeer.set(cfg);
+    a2aDialogOpen.set(true);
+  };
+
+  const handleDeleteA2aPeer = async (peerName: string) => {
+    if ((await confirmAndDeleteA2aPeer(peerName)) && expandedA2aPeerName() === peerName) {
+      expandedA2aPeerName.set(null);
+    }
+  };
+
+  const handleRefreshA2aPeer = async (peerName: string) => {
+    if (refreshingA2aPeer()) return;
+    refreshingA2aPeer.set(peerName);
+    try {
+      await refreshA2aPeer(peerName);
+    } catch (err) {
+      pushToast({
+        title: L(`Failed to refresh ${peerName}`, `刷新 A2A 节点 ${peerName} 失败`),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      refreshingA2aPeer.set(null);
+    }
+  };
+
+  const handleToggleA2aApproval = async (peerName: string, fullToolName: string, requireApproval: boolean) => {
+    if (togglingApproval()) return;
+    togglingApproval.set(fullToolName);
+    try {
+      await updateA2aToolApproval(peerName, fullToolName, requireApproval);
+    } catch (err) {
+      pushToast({
+        title: L("Failed to update approval policy", "更新审批开关失败"),
+        description: err instanceof Error ? err.message : String(err),
+        tone: "danger",
+      });
+    } finally {
+      togglingApproval.set(null);
+    }
+  };
+
+  const handleInspectA2aTool = (qualifiedName: string) => {
+    setToolsTab("tools");
+    showToolsYaml.set(false);
+    const curFilter = toolSourceFilter();
+    if (curFilter !== "all" && curFilter !== "a2a") {
+      toolSourceFilter.set("a2a");
+    }
+    if (toolSearch().trim().length > 0 && !toolViews().filteredTools.some((t) => t.name === qualifiedName)) {
+      toolSearch.set("");
+    }
+    if (selectedToolName() !== qualifiedName) handleToggleTool(qualifiedName);
   };
 
   const handleToggleTool = (name: string) => {
@@ -482,10 +556,15 @@ export function ToolsMcpPage() {
               customCount={toolViews().customCount}
               connectionCount={toolViews().connectionCount}
               mcpCount={toolViews().mcpCount}
+              a2aCount={toolViews().a2aCount}
               mcpServers={getMcpServers()}
               mcpUsedBy={getMcpUsedBy()}
               expandedMcpName={expandedMcpName()}
               reconnectingMcp={reconnecting()}
+              a2aPeers={getA2aPeers()}
+              a2aUsedBy={getA2aUsedBy()}
+              expandedA2aPeerName={expandedA2aPeerName()}
+              refreshingA2aPeer={refreshingA2aPeer()}
               toolUsedBy={getToolUsedBy()}
               toolSourceFilter={toolSourceFilter()}
               toolSearch={toolSearch()}
@@ -503,6 +582,9 @@ export function ToolsMcpPage() {
               onToggleMcpApproval={(srv, tname, checked) =>
                 void handleToggleMcpApproval(srv, tname, checked)
               }
+              onToggleA2aApproval={(peer, tname, checked) =>
+                void handleToggleA2aApproval(peer, tname, checked)
+              }
               onEditTool={openEditTool}
               onDeleteTool={(name) => void handleDeleteTool(name)}
               onSwitchTestInputMode={handleSwitchTestInputMode}
@@ -519,6 +601,14 @@ export function ToolsMcpPage() {
               onDeleteMcp={(name) => void handleDeleteMcp(name)}
               onReconnectMcp={(name) => void handleReconnect(name)}
               onInspectMcpTool={handleInspectMcpTool}
+              onAddA2aPeer={openNewA2aPeer}
+              onToggleA2aPeer={(name) =>
+                expandedA2aPeerName.set(expandedA2aPeerName() === name ? null : name)
+              }
+              onEditA2aPeer={openEditA2aPeer}
+              onDeleteA2aPeer={(name) => void handleDeleteA2aPeer(name)}
+              onRefreshA2aPeer={(name) => void handleRefreshA2aPeer(name)}
+              onInspectA2aTool={handleInspectA2aTool}
             />
             </Scroll>
           }
@@ -594,6 +684,7 @@ export function ToolsMcpPage() {
           onNewTool={openNewTool}
           onSaveToolsYaml={() => void handleSaveToolsYaml()}
           onAddMcp={openNewMcp}
+          onAddA2aPeer={openNewA2aPeer}
           onToggleServicesYaml={() => showServicesYaml.set(!showServicesYaml())}
           onNewService={openNewService}
           onSaveServicesYaml={() => void handleSaveServicesYaml()}
@@ -621,6 +712,15 @@ export function ToolsMcpPage() {
             toolSourceFilter.set("mcp");
           }
           if (isNew || expandedMcpName() === editingMcp()?.name) expandedMcpName.set(serverName);
+        }}
+        a2aDialogOpen={a2aDialogOpen()}
+        editingA2aPeer={editingA2aPeer()}
+        onA2aDialogChange={(open) => a2aDialogOpen.set(open)}
+        onA2aSaved={(peerName, isNew) => {
+          if (isNew && toolSourceFilter() !== "all" && toolSourceFilter() !== "a2a") {
+            toolSourceFilter.set("a2a");
+          }
+          if (isNew || expandedA2aPeerName() === editingA2aPeer()?.name) expandedA2aPeerName.set(peerName);
         }}
         serviceDialogOpen={serviceDialogOpen()}
         editingService={editingService()}

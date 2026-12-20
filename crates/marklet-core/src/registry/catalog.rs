@@ -7,6 +7,7 @@ use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::{ToolConfig, ToolType};
 use crate::config::workflow::parse_approval_timeout;
 
+use super::a2a::{A2aDiscoveredTool, A2aRegisteredToolKind};
 use super::builtins::builtin_tool_defs;
 use super::connections::{derive_connection_tools, resolve_connection_secret_str, DerivedConnectionTool};
 use super::mcp::McpDiscoveredTool;
@@ -26,6 +27,11 @@ pub(super) enum ToolHandler {
     Mcp {
         server_name: String,
         tool_name: String,
+        parameters: Value,
+    },
+    A2a {
+        peer_name: String,
+        kind: A2aRegisteredToolKind,
         parameters: Value,
     },
 }
@@ -79,6 +85,7 @@ pub(super) fn build_registered_map(
     tools: &[ToolConfig],
     connections: &[ConnectionConfig],
     discovered: Vec<McpDiscoveredTool>,
+    a2a_discovered: Vec<(String, A2aDiscoveredTool)>,
 ) -> BTreeMap<String, RegisteredTool> {
     let mut next = BTreeMap::new();
     for tool in tools {
@@ -131,6 +138,29 @@ pub(super) fn build_registered_map(
             parameters: mcp_tool.parameters,
         };
         next.insert(mcp_tool.qualified_name, RegisteredTool { info, handler });
+    }
+    for (peer_name, a2a_tool) in a2a_discovered {
+        let info = UnifiedToolInfo {
+            name: a2a_tool.tool_name.clone(),
+            display_name: None,
+            source: UnifiedToolSource::A2a {
+                peer: peer_name.clone(),
+            },
+            description: a2a_tool.description,
+            parameters: a2a_tool.parameters_schema.clone(),
+            output_schema: a2a_tool.output_schema,
+            require_approval: a2a_tool.requires_approval,
+            side_effect: a2a_tool.side_effect,
+            approval_timeout_ms: None,
+            timeout_ms: a2a_tool.timeout_ms,
+            max_output_chars: a2a_tool.max_output_chars,
+        };
+        let handler = ToolHandler::A2a {
+            peer_name,
+            kind: a2a_tool.kind,
+            parameters: a2a_tool.parameters_schema,
+        };
+        next.insert(a2a_tool.tool_name, RegisteredTool { info, handler });
     }
     for def in builtin_tool_defs() {
         let info = UnifiedToolInfo {

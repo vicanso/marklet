@@ -9,7 +9,7 @@ use marklet_core::config::preferences::{
     load_preferences_with_status, preferences_file_path, save_preferences, UserPreferencesFile,
 };
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
-use marklet_core::config::tools::{McpServerConfig, ToolConfig};
+use marklet_core::config::tools::{A2aPeerConfig, McpServerConfig, ToolConfig};
 use marklet_core::engine::events::RunEvent;
 use marklet_core::llm::build_provider;
 use marklet_core::store::kv_engine::{test_kv_redis_connection, KvConnectionTestResult};
@@ -194,6 +194,78 @@ pub(super) async fn reconnect_mcp(
         "server": status,
         "mcp_servers": servers,
         "tools": rt.registry.list_tools().await
+    })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpsertA2aPeerBody {
+    #[serde(default)]
+    original_name: Option<String>,
+    peer: A2aPeerConfig,
+}
+
+pub(super) async fn upsert_a2a_peer_route(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpsertA2aPeerBody>,
+) -> Result<Json<ToolsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .upsert_a2a_peer(&id, body.original_name.as_deref(), body.peer)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+pub(super) async fn delete_a2a_peer_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, peer)): Path<(String, String)>,
+) -> Result<Json<ToolsOverview>, (StatusCode, Json<Value>)> {
+    let overview = state
+        .delete_a2a_peer(&id, &peer)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(overview))
+}
+
+pub(super) async fn refresh_a2a_peer_route(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, peer)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let rt = state
+        .ensure_runtime(&id)
+        .await
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e))?;
+    let cfg = rt
+        .tools_file
+        .a2a_peers
+        .iter()
+        .find(|p| p.name == peer)
+        .cloned()
+        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("A2A peer `{peer}` not found")))?;
+    let status_res = rt
+        .registry
+        .refresh_a2a_peer(&cfg, &rt.resolver, &rt.redactor)
+        .await;
+    let peers = rt.registry.a2a_statuses().await;
+    let _ = state.events_tx.send(RunEvent::A2aPeerStatusChanged {
+        workspace_id: id.clone(),
+        peers: peers.clone(),
+    });
+    let _ = state.events_tx.send(RunEvent::WorkspaceChanged {
+        workspace_id: id.clone(),
+    });
+    let status = match status_res {
+        Ok(s) => s,
+        Err(err) => peers
+            .iter()
+            .find(|p| p.name == peer)
+            .cloned()
+            .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, err))?,
+    };
+    Ok(Json(json!({
+        "peer": status,
+        "a2a_peers": peers,
+        "tools": rt.registry.list_tools().await,
     })))
 }
 

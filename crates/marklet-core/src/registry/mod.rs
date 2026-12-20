@@ -1,3 +1,4 @@
+pub mod a2a;
 pub mod bash;
 pub mod builtins;
 mod builtins_search;
@@ -42,17 +43,19 @@ use crate::config::connections::{
 use crate::config::models::{load_models_for_workspace, ModelConfig};
 use crate::config::secrets::{extract_env_var_names, SecretRedactor, SecretResolver};
 use crate::config::sql_check::{validate_sql_ast, SqlAstError};
-use crate::config::tools::{ToolConfig, ToolsYamlFile, TsRuntime};
+use crate::config::tools::{A2aPeerConfig, ToolConfig, ToolsYamlFile, TsRuntime};
 use crate::config::workspace::{load_workspace_config, WorkspaceConfig};
 
+use self::a2a::{A2aPeerPool, A2aPeerStatus, A2aRegisteredToolKind};
 use self::bash::{
     execute_bash_tool_with_stream, validate_tool_args, SubprocessStreamSink, ToolExecOutcome,
 };
 use self::builtins::{execute_builtin_tool_with_context, BuiltinExecContext};
 use self::catalog::{build_registered_map, RegisteredTool, ToolHandler};
 use self::connections::{
-    current_run_state, current_step_exec_meta, test_connection_with_models, ConnectionCallRecord,
-    ConnectionToolOp, SourceRecord, ACTIVE_CALL_SOURCES, ACTIVE_CONNECTION_CALLS,
+    current_a2a_task_id, current_run_state, current_step_exec_meta, current_step_timeout_ms,
+    test_connection_with_models, ConnectionCallRecord, ConnectionToolOp, SourceRecord,
+    ACTIVE_CALL_SOURCES, ACTIVE_CONNECTION_CALLS,
 };
 use self::http::execute_http_tool;
 use self::mcp::{McpPool, McpServerState, McpServerStatus};
@@ -75,6 +78,7 @@ pub enum UnifiedToolSource {
     Connection { connection: String, kind: ConnectionKind },
     Builtin,
     Mcp { server: String },
+    A2a { peer: String },
     Workflow { workflow: String },
 }
 
@@ -118,6 +122,7 @@ pub struct ToolRegistry {
     workspace_config: RwLock<WorkspaceConfig>,
     sandbox_allowed_hosts: RwLock<Vec<String>>,
     mcp_pool: Arc<McpPool>,
+    a2a_pool: Arc<A2aPeerPool>,
     http_client: reqwest::Client,
     store: RwLock<Option<Arc<TursoStore>>>,
     rebuild_lock: AsyncMutex<()>,
@@ -137,6 +142,7 @@ impl ToolRegistry {
             workspace_config: RwLock::new(WorkspaceConfig::default()),
             sandbox_allowed_hosts: RwLock::new(Vec::new()),
             mcp_pool: Arc::new(McpPool::new()),
+            a2a_pool: Arc::new(A2aPeerPool::new(default_marklet_home())),
             http_client: ts_http::shared_http_client(),
             store: RwLock::new(None),
             rebuild_lock: AsyncMutex::new(()),
@@ -149,7 +155,8 @@ impl ToolRegistry {
     }
 
     pub async fn attach_marklet_home(&self, marklet_home: PathBuf) {
-        *self.marklet_home.write().await = Some(marklet_home);
+        *self.marklet_home.write().await = Some(marklet_home.clone());
+        self.a2a_pool.client().set_marklet_home(marklet_home).await;
     }
 
     pub async fn attach_models(&self, models: BTreeMap<String, ModelConfig>) {
@@ -195,6 +202,10 @@ impl ToolRegistry {
         self.mcp_pool.clone()
     }
 
+    pub fn a2a_pool(&self) -> Arc<A2aPeerPool> {
+        self.a2a_pool.clone()
+    }
+
     pub async fn workspace_config(&self) -> WorkspaceConfig {
         self.workspace_config.read().await.clone()
     }
@@ -214,9 +225,15 @@ impl ToolRegistry {
         self.mcp_pool
             .seed_connecting_servers(tools_file.mcp_servers.clone(), workspace_dir)
             .await;
+        self.a2a_pool.seed_connecting(&tools_file.a2a_peers).await;
 
         let _guard = self.rebuild_lock.lock().await;
-        let next = build_registered_map(&tools_file.tools, &connections.connections, Vec::new());
+        let next = build_registered_map(
+            &tools_file.tools,
+            &connections.connections,
+            Vec::new(),
+            Vec::new(),
+        );
         *self.local_tools.write().await = tools_file.tools.clone();
         *self.connections.write().await = connections;
         *self.workspace_config.write().await = ws_cfg;
@@ -261,6 +278,9 @@ impl ToolRegistry {
         self.mcp_pool
             .reload_servers(tools_file.mcp_servers.clone(), workspace_dir, resolver, redactor)
             .await;
+        self.a2a_pool
+            .sync_with_configs(&tools_file.a2a_peers, resolver, redactor)
+            .await;
 
         let marklet_home = self.effective_marklet_home().await;
         if let Ok(loaded_models) = load_models_for_workspace(&marklet_home, Some(workspace_dir)) {
@@ -271,6 +291,7 @@ impl ToolRegistry {
             &tools_file.tools,
             &connections.connections,
             self.mcp_pool.all_discovered_tools().await,
+            self.a2a_pool.all_tools().await,
         );
         *self.local_tools.write().await = tools_file.tools.clone();
         *self.connections.write().await = connections;
@@ -303,6 +324,7 @@ impl ToolRegistry {
                 &tools_file.tools,
                 &connections.connections,
                 self.mcp_pool.all_discovered_tools().await,
+                self.a2a_pool.all_tools().await,
             );
             *self.local_tools.write().await = tools_file.tools.clone();
             *self.connections.write().await = connections.clone();
@@ -320,12 +342,16 @@ impl ToolRegistry {
                 redactor,
             )
             .await;
+        self.a2a_pool
+            .sync_with_configs(&tools_file.a2a_peers, resolver, redactor)
+            .await;
 
         let _guard = self.rebuild_lock.lock().await;
         let next = build_registered_map(
             &tools_file.tools,
             &connections.connections,
             self.mcp_pool.all_discovered_tools().await,
+            self.a2a_pool.all_tools().await,
         );
         *self.local_tools.write().await = tools_file.tools.clone();
         *self.connections.write().await = connections;
@@ -456,8 +482,50 @@ impl ToolRegistry {
                 }
                 _ => false,
             },
+            ToolHandler::A2a { peer_name, kind, .. } => {
+                self.a2a_pool.is_side_effect_call(peer_name, kind).await
+            }
             _ => false,
         }
+    }
+
+    pub async fn tool_requires_approval(&self, name: &str, args: &Value) -> bool {
+        let reg = {
+            let guard = self.tools.read().await;
+            guard.get(name).cloned()
+        };
+        let Some(tool) = reg else {
+            return false;
+        };
+        if tool.info.require_approval {
+            return true;
+        }
+        if let ToolHandler::A2a { peer_name, kind, .. } = &tool.handler {
+            return self
+                .a2a_pool
+                .tool_requires_approval(peer_name, kind, args)
+                .await;
+        }
+        false
+    }
+
+    pub async fn is_a2a_send_tool(&self, name: &str) -> bool {
+        if let Some(tool) = self.tools.read().await.get(name).cloned() {
+            return matches!(
+                tool.handler,
+                ToolHandler::A2a {
+                    kind: A2aRegisteredToolKind::Skill { .. } | A2aRegisteredToolKind::SendTask,
+                    ..
+                }
+            );
+        }
+        matches!(
+            self.a2a_pool.infer_peer_and_kind_from_tool_name(name).await,
+            Some((
+                _,
+                A2aRegisteredToolKind::Skill { .. } | A2aRegisteredToolKind::SendTask
+            ))
+        )
     }
 
     pub async fn get_tool_info(&self, name: &str) -> Option<UnifiedToolInfo> {
@@ -473,6 +541,7 @@ impl ToolRegistry {
             &local_tools,
             &connections,
             self.mcp_pool.all_discovered_tools().await,
+            self.a2a_pool.all_tools().await,
         );
         *self.tools.write().await = next;
     }
@@ -489,18 +558,29 @@ impl ToolRegistry {
         if current_test_sandbox().is_some() {
             return None;
         }
-        let (server_name, _) = name.split_once('.')?;
-        if !self.mcp_pool.has_server(server_name).await {
+        let (prefix, _) = name.split_once('.')?;
+        if self.mcp_pool.has_server(prefix).await {
+            if self
+                .mcp_pool
+                .connect_if_not_connected(prefix, resolver, redactor)
+                .await
+                .is_ok()
+            {
+                self.rebuild_registered_from_cached().await;
+                return self.tools.read().await.get(name).cloned();
+            }
             return None;
         }
-        if self
-            .mcp_pool
-            .connect_if_not_connected(server_name, resolver, redactor)
-            .await
-            .is_ok()
-        {
-            self.rebuild_registered_from_cached().await;
-            return self.tools.read().await.get(name).cloned();
+        if self.a2a_pool.has_peer(prefix).await {
+            if self
+                .a2a_pool
+                .connect_if_not_connected(prefix, resolver, redactor)
+                .await
+                .is_ok()
+            {
+                self.rebuild_registered_from_cached().await;
+                return self.tools.read().await.get(name).cloned();
+            }
         }
         None
     }
@@ -544,6 +624,24 @@ impl ToolRegistry {
                 refreshed = true;
             }
         }
+        let peers = self.a2a_pool.peer_names().await;
+        for peer_name in peers {
+            let prefix = format!("{peer_name}.");
+            let matches_pattern = patterns
+                .iter()
+                .any(|p| p == "*" || p.starts_with(&prefix));
+            if !matches_pattern {
+                continue;
+            }
+            if self
+                .a2a_pool
+                .connect_if_not_connected(&peer_name, resolver, redactor)
+                .await
+                .is_ok()
+            {
+                refreshed = true;
+            }
+        }
         if refreshed {
             self.rebuild_registered_from_cached().await;
         }
@@ -559,6 +657,124 @@ impl ToolRegistry {
 
     pub async fn mcp_statuses(&self) -> Vec<McpServerStatus> {
         self.mcp_pool.statuses().await
+    }
+
+    pub async fn a2a_statuses(&self) -> Vec<A2aPeerStatus> {
+        self.a2a_pool.statuses().await
+    }
+
+    pub async fn due_a2a_refresh_peers(&self) -> Vec<A2aPeerConfig> {
+        self.a2a_pool.due_refresh_peers().await
+    }
+
+    pub async fn refresh_a2a_peer(
+        &self,
+        cfg: &A2aPeerConfig,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) -> Result<A2aPeerStatus, String> {
+        let res = self.a2a_pool.refresh_peer(cfg, resolver, redactor).await;
+        self.rebuild_registered_from_cached().await;
+        res
+    }
+
+    pub async fn refresh_all_a2a_peers(
+        &self,
+        configs: &[A2aPeerConfig],
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+    ) -> Vec<A2aPeerStatus> {
+        self.a2a_pool.seed_connecting(configs).await;
+        let _ = self.a2a_pool.sync_with_configs(configs, resolver, redactor).await;
+        self.rebuild_registered_from_cached().await;
+        self.a2a_pool.statuses().await
+    }
+
+    pub async fn recover_a2a_tool_call(
+        &self,
+        name: &str,
+        task_id: &str,
+        args: &Value,
+        resolver: &SecretResolver,
+        redactor: &SecretRedactor,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        allowed_secret_keys: Option<&BTreeSet<String>>,
+    ) -> Result<ToolDetailedResult, String> {
+        let t0 = std::time::Instant::now();
+        let reg = self.tools.read().await.get(name).cloned();
+        let (peer_name, kind, params_schema) = match reg {
+            Some(tool) => match tool.handler {
+                ToolHandler::A2a {
+                    peer_name,
+                    kind,
+                    parameters,
+                } => (peer_name, kind, Some(parameters)),
+                _ => return Err(format!("Tool `{name}` is not an A2A tool")),
+            },
+            None => {
+                let Some((peer_name, kind)) =
+                    self.a2a_pool.infer_peer_and_kind_from_tool_name(name).await
+                else {
+                    return Err(format!("A2A tool `{name}` is not configured"));
+                };
+                (peer_name, kind, None)
+            }
+        };
+
+        let resolved_args = if let Some(ref schema) = params_schema {
+            match resolve_secret_marked_args(schema, args, resolver, redactor, allowed_secret_keys) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return Ok(ToolDetailedResult {
+                        outcome: ToolExecOutcome::ValidationError(msg),
+                        sources: Vec::new(),
+                        logs: Vec::new(),
+                        connection_calls: Vec::new(),
+                        duration_ms: 0,
+                        sql_trace: None,
+                    });
+                }
+            }
+        } else {
+            args.clone()
+        };
+
+        let cancel = cancel_token.unwrap_or_else(tokio_util::sync::CancellationToken::new);
+        let step_timeout = current_step_timeout_ms();
+        match self
+            .a2a_pool
+            .execute_tool(
+                &peer_name,
+                &kind,
+                name,
+                &resolved_args,
+                resolver,
+                redactor,
+                cancel,
+                Some(task_id),
+                step_timeout,
+                true,
+            )
+            .await
+        {
+            Ok((outcome, _transport)) => Ok(ToolDetailedResult {
+                outcome,
+                sources: Vec::new(),
+                logs: Vec::new(),
+                connection_calls: Vec::new(),
+                duration_ms: t0.elapsed().as_millis() as u64,
+                sql_trace: None,
+            }),
+            Err(err) if err.starts_with("interrupted_side_effect_unknown:") => Err(err),
+            Err(err) => Ok(ToolDetailedResult {
+                outcome: ToolExecOutcome::Error(err),
+                sources: Vec::new(),
+                logs: Vec::new(),
+                connection_calls: Vec::new(),
+                duration_ms: t0.elapsed().as_millis() as u64,
+                sql_trace: None,
+            }),
+        }
     }
 
     pub fn mcp_list_changed_notify(&self) -> Arc<tokio::sync::Notify> {
@@ -1019,6 +1235,38 @@ impl ToolRegistry {
                             self.mcp_pool
                                 .call_tool(&server_name, &tool_name, args, resolver, redactor)
                                 .await
+                        }
+                        ToolHandler::A2a {
+                            peer_name,
+                            kind,
+                            parameters,
+                        } => {
+                            if let Err(err) = validate_tool_args(&parameters, args) {
+                                return ToolExecOutcome::ValidationError(err);
+                            }
+                            let cancel = cancel_token
+                                .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+                            let task_id_override = current_a2a_task_id();
+                            let step_timeout = current_step_timeout_ms();
+                            match self
+                                .a2a_pool
+                                .execute_tool(
+                                    &peer_name,
+                                    &kind,
+                                    name,
+                                    args,
+                                    resolver,
+                                    redactor,
+                                    cancel,
+                                    task_id_override.as_deref(),
+                                    step_timeout,
+                                    false,
+                                )
+                                .await
+                            {
+                                Ok((outcome, _transport)) => outcome,
+                                Err(err) => ToolExecOutcome::Error(err),
+                            }
                         }
                     }
                 }),

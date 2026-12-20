@@ -119,6 +119,10 @@ export function mcpServerOfTool(t: UnifiedToolInfo): string | null {
   return typeof t.source === "object" && t.source && "mcp" in t.source ? t.source.mcp.server : null;
 }
 
+export function a2aPeerOfTool(t: UnifiedToolInfo): string | null {
+  return typeof t.source === "object" && t.source && "a2a" in t.source ? t.source.a2a.peer : null;
+}
+
 export function groupMcpTools(
   tools: UnifiedToolInfo[],
 ): Array<{ server: string; tools: UnifiedToolInfo[] }> {
@@ -133,6 +137,22 @@ export function groupMcpTools(
   return Array.from(grouped.entries())
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([server, list]) => ({ server, tools: list }));
+}
+
+export function groupA2aTools(
+  tools: UnifiedToolInfo[],
+): Array<{ peer: string; tools: UnifiedToolInfo[] }> {
+  const grouped = new Map<string, UnifiedToolInfo[]>();
+  for (const t of tools) {
+    const peer = a2aPeerOfTool(t);
+    if (!peer) continue;
+    const list = grouped.get(peer) ?? [];
+    list.push(t);
+    grouped.set(peer, list);
+  }
+  return Array.from(grouped.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([peer, list]) => ({ peer, tools: list }));
 }
 
 export function isToolAllowedByWhitelist(

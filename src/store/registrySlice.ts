@@ -4,6 +4,8 @@ import { pushToast } from "../ui";
 import { refreshHealth, refreshSecrets } from "./schedulesAndSystemSlice";
 import { apiJson, getActiveWorkspaceId, getSelectedToolsFile, storeSignals } from "./state";
 import type {
+  A2aPeerConfig,
+  A2aPeerStatus,
   McpServerConfig,
   McpServerStatus,
   ModelConfig,
@@ -16,11 +18,14 @@ import { refreshActiveWorkflowDiagnostics, refreshWorkflows } from "./workflowsA
 interface ToolsOverviewResponse {
   tools: UnifiedToolInfo[];
   mcp_servers: McpServerStatus[];
+  a2a_peers?: A2aPeerStatus[];
   tool_configs?: ToolConfig[];
   mcp_server_configs?: McpServerConfig[];
+  a2a_peer_configs?: A2aPeerConfig[];
   sandbox_allowed_hosts?: string[];
   tool_used_by?: Record<string, string[]>;
   mcp_used_by?: Record<string, string[]>;
+  a2a_used_by?: Record<string, string[]>;
   raw_yaml: string;
   files?: string[];
 }
@@ -32,11 +37,14 @@ function applyToolsOverview(
   batch(() => {
     storeSignals.tools.set(res.tools);
     storeSignals.mcpServers.set(res.mcp_servers);
+    storeSignals.a2aPeers.set(res.a2a_peers ?? []);
     if (res.tool_configs) storeSignals.toolConfigs.set(res.tool_configs);
     if (res.mcp_server_configs) storeSignals.mcpServerConfigs.set(res.mcp_server_configs);
+    storeSignals.a2aPeerConfigs.set(res.a2a_peer_configs ?? []);
     storeSignals.sandboxAllowedHosts.set(res.sandbox_allowed_hosts ?? []);
     storeSignals.toolUsedBy.set(res.tool_used_by ?? {});
     storeSignals.mcpUsedBy.set(res.mcp_used_by ?? {});
+    storeSignals.a2aUsedBy.set(res.a2a_used_by ?? {});
     const nextFiles = res.files && res.files.length > 0 ? res.files : ["config/tools.yaml"];
     storeSignals.toolConfigFiles.set(nextFiles);
     if (!nextFiles.includes(getSelectedToolsFile())) {
@@ -204,6 +212,73 @@ export async function reconnectMcpServer(
     title: L(`Reconnected MCP server ${serverName}`, `已重连 MCP 服务 ${serverName}`),
     tone: "info",
   });
+}
+
+export async function upsertA2aPeer(
+  peer: A2aPeerConfig,
+  originalName?: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ToolsOverviewResponse>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/a2a-peers`,
+    {
+      original_name: originalName,
+      peer,
+    },
+  );
+  applyToolsOverview(res);
+  await Promise.all([
+    refreshActiveWorkflowDiagnostics(workspaceId),
+    refreshWorkflows(workspaceId),
+    refreshSecrets(workspaceId),
+  ]);
+  pushToast({
+    title: originalName
+      ? L(`Updated A2A peer ${peer.name}`, `已更新 A2A 对等节点 ${peer.name}`)
+      : L(`Added A2A peer ${peer.name}`, `已添加 A2A 对等节点 ${peer.name}`),
+    tone: "success",
+  });
+}
+
+export async function deleteA2aPeer(
+  peerName: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<void> {
+  const res = await apiJson<ToolsOverviewResponse>(
+    "DELETE",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/a2a-peers/${encodeURIComponent(peerName)}`,
+  );
+  applyToolsOverview(res);
+  await Promise.all([refreshWorkflows(workspaceId), refreshSecrets(workspaceId)]);
+  pushToast({
+    title: L(`Removed A2A peer ${peerName}`, `已删除 A2A 对等节点 ${peerName}`),
+    tone: "info",
+  });
+}
+
+export async function refreshA2aPeer(
+  peerName: string,
+  workspaceId: string = getActiveWorkspaceId(),
+): Promise<A2aPeerStatus> {
+  const res = await apiJson<{ peer: A2aPeerStatus; a2a_peers: A2aPeerStatus[]; tools: UnifiedToolInfo[] }>(
+    "POST",
+    `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/a2a-peers/${encodeURIComponent(peerName)}/refresh`,
+  );
+  batch(() => {
+    storeSignals.a2aPeers.set(res.a2a_peers);
+    storeSignals.tools.set(res.tools);
+  });
+  await Promise.all([refreshActiveWorkflowDiagnostics(workspaceId), refreshWorkflows(workspaceId)]);
+  const ok = res.peer.state === "connected";
+  pushToast({
+    title: ok
+      ? L(`Refreshed A2A peer ${peerName}`, `已刷新 A2A 节点 ${peerName}`)
+      : L(`A2A peer ${peerName} is ${res.peer.state}`, `A2A 节点 ${peerName} 状态：${res.peer.state}`),
+    description: res.peer.error ?? undefined,
+    tone: ok ? "info" : "warning",
+  });
+  return res.peer;
 }
 
 export async function testToolExecution(

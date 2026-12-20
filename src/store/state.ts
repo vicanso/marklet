@@ -12,6 +12,8 @@ import type {
   EvalFileDiagnostic,
   EvalRunSummary,
   EvalSuiteSummary,
+  A2aPeerConfig,
+  A2aPeerStatus,
   FeedbackRecord,
   HealthyAutorunItem,
   HumanInputRequestRecord,
@@ -23,6 +25,7 @@ import type {
   McpServerStatus,
   ModelConfig,
   NetworksOverview,
+  NodeIdentityInfo,
   OverviewSinceResponse,
   PanelDiagnostic,
   PanelEntry,
@@ -73,6 +76,7 @@ export const storeSignals = {
   daemonUrl: signal("in-process"),
   daemonMode: signal<"in_process" | "external">("in_process"),
   daemonHealth: signal<DaemonHealth | null>(null),
+  nodeIdentity: signal<NodeIdentityInfo | null>(null),
 
   workspaces: signal<WorkspaceRecord[]>([]),
   defaultWorkspacesDir: signal<string>(""),
@@ -125,11 +129,14 @@ export const storeSignals = {
 
   tools: signal<UnifiedToolInfo[]>([]),
   mcpServers: signal<McpServerStatus[]>([]),
+  a2aPeers: signal<A2aPeerStatus[]>([]),
   toolConfigs: signal<ToolConfig[]>([]),
   mcpServerConfigs: signal<McpServerConfig[]>([]),
+  a2aPeerConfigs: signal<A2aPeerConfig[]>([]),
   sandboxAllowedHosts: signal<string[]>([]),
   toolUsedBy: signal<Record<string, string[]>>({}),
   mcpUsedBy: signal<Record<string, string[]>>({}),
+  a2aUsedBy: signal<Record<string, string[]>>({}),
   toolConfigFiles: signal<string[]>(["config/tools.yaml"]),
   selectedToolsFile: signal<string>("config/tools.yaml"),
   toolsYamlDraft: signal<string>(""),
@@ -339,10 +346,14 @@ export const isKnowledgeGapsLoading = () => storeSignals.knowledgeGapsLoading();
 
 export const getTools = () => storeSignals.tools();
 export const getMcpServers = () => storeSignals.mcpServers();
+export const getA2aPeers = () => storeSignals.a2aPeers();
 export const getToolUsedBy = () => storeSignals.toolUsedBy();
 export const getMcpUsedBy = () => storeSignals.mcpUsedBy();
+export const getA2aUsedBy = () => storeSignals.a2aUsedBy();
 export const getToolConfigs = () => storeSignals.toolConfigs();
 export const getMcpServerConfigs = () => storeSignals.mcpServerConfigs();
+export const getA2aPeerConfigs = () => storeSignals.a2aPeerConfigs();
+export const getNodeIdentity = () => storeSignals.nodeIdentity();
 export const getSandboxAllowedHosts = () => storeSignals.sandboxAllowedHosts();
 export const getToolConfigFiles = () => storeSignals.toolConfigFiles();
 export const getSelectedToolsFile = () => storeSignals.selectedToolsFile();

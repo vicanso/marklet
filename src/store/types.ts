@@ -552,6 +552,7 @@ export type UnifiedToolSource =
   | { ts: { runtime: TsRuntime } }
   | { connection: { connection: string; kind: ConnectionKind } }
   | { mcp: { server: string } }
+  | { a2a: { peer: string } }
   | { workflow: { workflow: string } | string };
 
 export interface UnifiedToolInfo {
@@ -575,6 +576,45 @@ export interface McpServerStatus {
   tools: string[];
   last_error?: string | null;
   connected_at?: string | null;
+}
+
+export type A2aPeerState = "connected" | "connecting" | "offline" | "error";
+
+export interface A2aSkillSummary {
+  id: string;
+  name: string;
+  description?: string | null;
+  side_effect: boolean;
+}
+
+export interface A2aPeerStatus {
+  name: string;
+  agent_id?: string | null;
+  url?: string | null;
+  hub_url?: string | null;
+  state: A2aPeerState;
+  transport?: string | null;
+  error?: string | null;
+  tool_count: number;
+  skills: A2aSkillSummary[];
+  last_updated_ms: number;
+}
+
+export interface NodeIdentityInfo {
+  agent_id: string;
+  identity_agent_id: string;
+  public_key: string;
+  fingerprint: string;
+  created_at: string;
+  identity_dir: string;
+  hub_enabled: boolean;
+  hub_url?: string | null;
+  hub_connected: boolean;
+  lan_advertise: boolean;
+  offline_task_ttl_secs: number;
+  pki_fetched_at?: string | null;
+  pki_agents_count: number;
+  pki_active_count: number;
 }
 
 export interface ToolConfig {
@@ -861,6 +901,20 @@ export interface McpServerConfig {
   headers?: Record<string, string>;
   require_approval_tools?: string[];
   tool_output_schemas?: Record<string, Record<string, unknown>>;
+  timeout_ms: number;
+  max_output_chars?: number;
+  refresh_interval_secs?: number;
+  source_file?: string | null;
+}
+
+export interface A2aPeerConfig {
+  name: string;
+  agent_id?: string | null;
+  hub_url?: string | null;
+  url?: string | null;
+  auth_token?: string | null;
+  require_approval_skills?: string[];
+  side_effect_skills?: string[];
   timeout_ms: number;
   max_output_chars?: number;
   refresh_interval_secs?: number;
@@ -1159,6 +1213,10 @@ export type RunEvent =
   | {
       event: "mcp_status_changed";
       data: { workspace_id: string; servers: McpServerStatus[] };
+    }
+  | {
+      event: "a2a_peer_status_changed";
+      data: { workspace_id: string; peers: A2aPeerStatus[] };
     }
   | { event: "workspace_changed"; data: { workspace_id: string } }
   | {

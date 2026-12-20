@@ -32,6 +32,7 @@ export function sourceLabel(src: UnifiedToolSource): string {
       return `workflow:${wf}`;
     }
     if ("mcp" in src) return `mcp:${src.mcp.server}`;
+    if ("a2a" in src) return `a2a:${src.a2a.peer}`;
   }
   return "tool";
 }
@@ -61,6 +62,13 @@ export function isEditableToolSource(src: UnifiedToolSource): boolean {
 export function mcpServerNameOf(src: UnifiedToolSource): string | null {
   if (typeof src === "object" && src && "mcp" in src) {
     return src.mcp.server;
+  }
+  return null;
+}
+
+export function a2aPeerNameOf(src: UnifiedToolSource): string | null {
+  if (typeof src === "object" && src && "a2a" in src) {
+    return src.a2a.peer;
   }
   return null;
 }

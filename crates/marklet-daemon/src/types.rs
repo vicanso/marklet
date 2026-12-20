@@ -6,7 +6,7 @@ use marklet_core::config::models::{ModelConfig, ModelProviderKind, PricingCurren
 use marklet_core::config::networks::{LocalNetInterface, NetworkProfileTestResult};
 use marklet_core::config::schedule::{NormalizedScheduleRule, ScheduleFirePreview};
 use marklet_core::config::schedules::ManagedServiceConfig;
-use marklet_core::config::tools::{McpServerConfig, ToolConfig};
+use marklet_core::config::tools::{A2aPeerConfig, McpServerConfig, ToolConfig};
 use marklet_core::config::workflow::{
     InferredInputField, ParsedWorkflow, TokenBudgetStatus, TriggerConfig, WorkflowDiagnostic,
 };
@@ -14,6 +14,7 @@ use marklet_core::engine::events::{
     ApprovalRequestRecord, RunOrigin, RunStatus, WorkflowAutorunState,
 };
 use marklet_core::llm::TokenUsage;
+use marklet_core::registry::a2a::A2aPeerStatus;
 use marklet_core::registry::mcp::McpServerStatus;
 use marklet_core::registry::UnifiedToolInfo;
 use marklet_core::store::turso::{ActiveRunSummary, DailyStatsPoint, WorkflowUsageStats};
@@ -131,13 +132,17 @@ pub struct WorkflowDetail {
     pub autorun_state: Option<WorkflowAutorunState>,
 }
 
-/// Combined registry tools, MCP statuses, config items, and raw YAML for a workspace.
+/// Combined registry tools, MCP statuses, A2A peers, config items, and raw YAML for a workspace.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolsOverview {
     pub tools: Vec<UnifiedToolInfo>,
     pub mcp_servers: Vec<McpServerStatus>,
+    #[serde(default)]
+    pub a2a_peers: Vec<A2aPeerStatus>,
     pub tool_configs: Vec<ToolConfig>,
     pub mcp_server_configs: Vec<McpServerConfig>,
+    #[serde(default)]
+    pub a2a_peer_configs: Vec<A2aPeerConfig>,
     pub raw_yaml: String,
     #[serde(default)]
     pub files: Vec<String>,
@@ -147,6 +152,8 @@ pub struct ToolsOverview {
     pub tool_used_by: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub mcp_used_by: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub a2a_used_by: BTreeMap<String, Vec<String>>,
 }
 
 /// Effective default model, configured models, and raw `models.yaml` for a workspace.

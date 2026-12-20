@@ -460,6 +460,10 @@ pub enum RunEvent {
         workspace_id: String,
         servers: Vec<McpServerStatus>,
     },
+    A2aPeerStatusChanged {
+        workspace_id: String,
+        peers: Vec<crate::registry::a2a::A2aPeerStatus>,
+    },
     WorkspaceChanged {
         workspace_id: String,
     },

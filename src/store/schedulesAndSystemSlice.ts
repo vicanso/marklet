@@ -24,6 +24,7 @@ import type {
   NetworkProfileEntry,
   NetworksOverview,
   NetworkProfileTestResult,
+  NodeIdentityInfo,
   OverviewProblemsResponse,
   OverviewSinceResponse,
   SchedulePreviewResult,
@@ -46,6 +47,16 @@ export async function refreshHealth() {
     reconcileTrayRunsWithHealth(h.active_runs ?? 0, fetchStartedAtMs);
   } catch {
     // ignore transient poll failure
+  }
+}
+
+export async function refreshNodeIdentity(): Promise<NodeIdentityInfo | null> {
+  try {
+    const info = await apiJson<NodeIdentityInfo>("GET", "/api/v1/identity");
+    storeSignals.nodeIdentity.set(info);
+    return info;
+  } catch {
+    return null;
   }
 }
 

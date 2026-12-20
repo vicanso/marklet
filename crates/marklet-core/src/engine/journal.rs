@@ -765,7 +765,12 @@ impl RunJournalSession {
                 return JournalLookupOutcome::Completed(entry.clone());
             }
             if entry.status == "started" {
-                if entry.side_effect {
+                let is_recoverable_a2a = entry.kind == "tool_call"
+                    && entry
+                        .child_trace_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("tsk_"));
+                if entry.side_effect && !is_recoverable_a2a {
                     let tname = entry
                         .tool_name
                         .as_deref()

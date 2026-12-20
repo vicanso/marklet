@@ -272,6 +272,25 @@ fn mcp_server_item_schema() -> Value {
     })
 }
 
+fn a2a_peer_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+            "name": { "type": "string", "pattern": "^[a-z0-9_.-]+$" },
+            "agent_id": { "type": "string" },
+            "hub_url": { "type": "string" },
+            "url": { "type": "string" },
+            "auth_token": { "type": "string" },
+            "require_approval_skills": { "type": "array", "items": { "type": "string" } },
+            "side_effect_skills": { "type": "array", "items": { "type": "string" } },
+            "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 300000 },
+            "max_output_chars": { "type": "integer", "minimum": 1 },
+            "refresh_interval_secs": { "type": "integer", "minimum": 0 }
+        }
+    })
+}
+
 fn tools_schema() -> Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -297,6 +316,10 @@ fn tools_schema() -> Value {
             "mcp_servers": {
                 "type": "array",
                 "items": mcp_server_item_schema()
+            },
+            "a2a_peers": {
+                "type": "array",
+                "items": a2a_peer_item_schema()
             }
         }
     })

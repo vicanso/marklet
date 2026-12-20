@@ -1,11 +1,14 @@
 import { L } from "../../lib/i18n";
 import {
+  deleteA2aPeer,
   deleteConnection,
   deleteManagedService,
   deleteMcpServer,
   deleteTool,
+  getA2aPeerConfigs,
   getMcpServerConfigs,
   testToolExecution,
+  upsertA2aPeer,
   upsertMcpServer,
 } from "../../store/appStore";
 import type { ToolTestResult, UnifiedToolInfo, UnifiedToolSource } from "../../store/types";
@@ -19,7 +22,7 @@ import {
   sourceLabel,
 } from "./toolRegistryUtils";
 
-export type ToolsRegistryFilter = "all" | "builtin" | "custom" | "connection" | "mcp";
+export type ToolsRegistryFilter = "all" | "builtin" | "custom" | "connection" | "mcp" | "a2a";
 
 export function buildInitialToolTestDraft(schema: unknown): {
   formValues: Record<string, string>;
@@ -38,6 +41,7 @@ export function classifyToolSource(src: UnifiedToolSource): Exclude<ToolsRegistr
   if (typeof src === "object" && src) {
     if ("connection" in src) return "connection";
     if ("mcp" in src) return "mcp";
+    if ("a2a" in src) return "a2a";
   }
   return "custom";
 }
@@ -64,6 +68,7 @@ export function filterWorkspaceTools(
     (t) => classifyToolSource(t.source) === "connection",
   ).length;
   const mcpCount = nonBuiltinAll.filter((t) => classifyToolSource(t.source) === "mcp").length;
+  const a2aCount = nonBuiltinAll.filter((t) => classifyToolSource(t.source) === "a2a").length;
 
   const builtinTools =
     mode === "all" || mode === "builtin" ? builtinAll.filter(matches) : [];
@@ -74,6 +79,7 @@ export function filterWorkspaceTools(
           if (mode === "custom" && classifyToolSource(t.source) !== "custom") return false;
           if (mode === "connection" && classifyToolSource(t.source) !== "connection") return false;
           if (mode === "mcp" && classifyToolSource(t.source) !== "mcp") return false;
+          if (mode === "a2a" && classifyToolSource(t.source) !== "a2a") return false;
           return matches(t);
         });
 
@@ -83,6 +89,7 @@ export function filterWorkspaceTools(
     customCount,
     connectionCount,
     mcpCount,
+    a2aCount,
     builtinTools,
     filteredTools,
   };
@@ -230,6 +237,54 @@ export async function updateMcpToolApproval(
   );
   await upsertMcpServer(
     { ...cfg, require_approval_tools: requireApproval ? [...existing, shortName] : existing },
+    cfg.name,
+  );
+}
+
+export async function confirmAndDeleteA2aPeer(peerName: string): Promise<boolean> {
+  const confirmed = await confirmDestructiveAction({
+    title: L(`Remove A2A peer "${peerName}"?`, `删除 A2A 节点“${peerName}”？`),
+    description: L(
+      "Removes this peer and its registered skills from config/tools.yaml.",
+      "将从 config/tools.yaml 中移除该节点及其注册技能。",
+    ),
+    confirmLabel: L("Remove", "移除"),
+  });
+  if (!confirmed) return false;
+  try {
+    await deleteA2aPeer(peerName);
+    return true;
+  } catch (err) {
+    pushToast({
+      title: L(`Failed to remove ${peerName}`, `删除 A2A 节点 ${peerName} 失败`),
+      description: err instanceof Error ? err.message : String(err),
+      tone: "danger",
+    });
+    return false;
+  }
+}
+
+export async function updateA2aToolApproval(
+  peerName: string,
+  fullToolName: string,
+  requireApproval: boolean,
+): Promise<void> {
+  const cfg = getA2aPeerConfigs().find((p) => p.name === peerName);
+  if (!cfg) {
+    pushToast({
+      title: L(`A2A peer "${peerName}" config not found`, `未找到 A2A 节点 ${peerName} 的配置`),
+      tone: "danger",
+    });
+    return;
+  }
+  const shortName = fullToolName.startsWith(`${peerName}.`)
+    ? fullToolName.slice(peerName.length + 1)
+    : fullToolName;
+  const existing = (cfg.require_approval_skills ?? []).filter(
+    (n) => n !== shortName && n !== fullToolName,
+  );
+  await upsertA2aPeer(
+    { ...cfg, require_approval_skills: requireApproval ? [...existing, shortName] : existing },
     cfg.name,
   );
 }

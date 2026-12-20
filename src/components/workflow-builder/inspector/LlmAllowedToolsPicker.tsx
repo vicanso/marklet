@@ -13,6 +13,7 @@ import {
   ToggleChipGroup,
 } from "../../../ui";
 import {
+  groupA2aTools,
   groupConnectionTools,
   groupMcpTools,
   isBuiltinTool,
@@ -20,7 +21,7 @@ import {
   isToolAllowedByWhitelist,
   toggleMcpWildcardInWhitelist,
   toggleToolInWhitelist,
-} from "../helpers";
+} from "../helpers/toolHelpers";
 
 function WildcardToolGroupCard(props: {
   badgeLabel: string;
@@ -140,6 +141,7 @@ export function LlmAllowedToolsPicker(props: {
   const connectionGroups = () => groupConnectionTools(props.tools);
   const customTools = () => props.tools.filter(isCustomWorkspaceTool);
   const mcpGroups = () => groupMcpTools(props.tools);
+  const a2aGroups = () => groupA2aTools(props.tools);
 
   const toggleAllowedTool = (
     toolName: string,
@@ -273,6 +275,27 @@ export function LlmAllowedToolsPicker(props: {
                     tools={group().tools}
                     whitelist={props.whitelist}
                     wildcardTestID={`wf-mcp-wildcard-${group().server}`}
+                    onToggleWildcard={toggleGroupWildcard}
+                    onToggleTool={toggleAllowedTool}
+                  />
+                )}
+              </Each>
+            </View>
+          </If>
+
+          <If when={a2aGroups().length > 0}>
+            <View testID="wf-tools-group-a2a" style={{ gap: 6 }}>
+              <Text style={{ fontSize: 11.5, fontWeight: "500", color: colors.muted }}>
+                A2A
+              </Text>
+              <Each of={a2aGroups()} key={(g) => g.peer}>
+                {(group) => (
+                  <WildcardToolGroupCard
+                    badgeLabel="A2A"
+                    groupName={group().peer}
+                    tools={group().tools}
+                    whitelist={props.whitelist}
+                    wildcardTestID={`wf-a2a-wildcard-${group().peer}`}
                     onToggleWildcard={toggleGroupWildcard}
                     onToggleTool={toggleAllowedTool}
                   />

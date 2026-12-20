@@ -229,14 +229,61 @@ impl McpServerConfig {
             .chain(self.args.iter())
             .chain(self.env.values())
             .chain(self.headers.values())
-            .any(|raw| {
-                let trimmed = raw.trim();
-                trimmed.strip_prefix("env:").map(str::trim) == Some(key)
-                    || (raw.contains("${")
-                        && super::secrets::extract_env_var_names(raw)
-                            .iter()
-                            .any(|name| name == key))
-            })
+            .any(|raw| value_references_secret(raw, key))
+    }
+}
+
+fn value_references_secret(raw: &str, key: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("env:").map(str::trim) == Some(key)
+        || (raw.contains("${")
+            && super::secrets::extract_env_var_names(raw)
+                .iter()
+                .any(|name| name == key))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct A2aPeerConfig {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_approval_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side_effect_skills: Vec<String>,
+    #[serde(default = "default_mcp_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(
+        default = "default_mcp_max_output_chars",
+        skip_serializing_if = "is_default_mcp_max_output_chars"
+    )]
+    pub max_output_chars: usize,
+    #[serde(
+        default = "default_mcp_refresh_interval_secs",
+        skip_serializing_if = "is_default_mcp_refresh_interval_secs"
+    )]
+    pub refresh_interval_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+}
+
+impl A2aPeerConfig {
+    /// Returns whether this A2A peer config references `key` via `${KEY}` or `env:KEY`.
+    pub fn references_secret(&self, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        self.auth_token
+            .iter()
+            .chain(self.hub_url.iter())
+            .chain(self.url.iter())
+            .any(|raw| value_references_secret(raw, key))
     }
 }
 
@@ -258,6 +305,8 @@ pub struct ToolsYamlFile {
     pub tools: Vec<ToolConfig>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub a2a_peers: Vec<A2aPeerConfig>,
     #[serde(default, skip_serializing_if = "SandboxNetworkConfig::is_empty")]
     pub sandbox_network: SandboxNetworkConfig,
 }
@@ -656,7 +705,101 @@ pub fn validate_tools_diagnostics_with_connections(
             }
         }
     }
+
+    let mut seen_a2a_peers: HashMap<String, String> = HashMap::new();
+    for peer in &file.a2a_peers {
+        let cur_file = peer
+            .source_file
+            .as_deref()
+            .unwrap_or("config/tools.yaml")
+            .to_string();
+        if let Some(prev_file) = seen_a2a_peers.get(&peer.name) {
+            diags.push(ToolConfigDiagnostic {
+                tool_name: peer.name.clone(),
+                severity: DiagnosticSeverity::Error,
+                code: "DUPLICATE_A2A_PEER".to_string(),
+                message: format!(
+                    "Duplicate A2A peer name `{}` (defined in `{prev_file}` and `{cur_file}`)",
+                    peer.name
+                ),
+            });
+        } else {
+            seen_a2a_peers.insert(peer.name.clone(), cur_file);
+        }
+
+        if seen_servers.contains_key(&peer.name) || conn_map.contains_key(peer.name.as_str()) {
+            diags.push(ToolConfigDiagnostic {
+                tool_name: peer.name.clone(),
+                severity: DiagnosticSeverity::Error,
+                code: "CONFLICTING_A2A_PEER_NAME".to_string(),
+                message: format!(
+                    "A2A peer `{}` conflicts with an existing MCP server or Connection",
+                    peer.name
+                ),
+            });
+        }
+
+        if let Err(reason) = validate_a2a_peer_fields(peer) {
+            diags.push(ToolConfigDiagnostic {
+                tool_name: peer.name.clone(),
+                severity: DiagnosticSeverity::Error,
+                code: "INVALID_A2A_PEER".to_string(),
+                message: format!("A2A peer `{}` is invalid: {reason}", peer.name),
+            });
+        }
+    }
     diags
+}
+
+fn validate_a2a_peer_http_url(raw: &str, field_name: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || has_secret_reference(trimmed) {
+        return Ok(());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("malformed `{field_name}` `{trimmed}`: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "`{field_name}` `{trimmed}` must use `http://` or `https://`"
+        ));
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err(format!("`{field_name}` `{trimmed}` is missing a host"));
+    }
+    Ok(())
+}
+
+fn validate_a2a_peer_fields(peer: &A2aPeerConfig) -> Result<(), String> {
+    if !is_valid_tool_name(&peer.name) {
+        return Err("name must match [a-z0-9_.-]+".to_string());
+    }
+    if peer.name == "builtin" {
+        return Err("name `builtin` is reserved for built-in tools".to_string());
+    }
+    let agent_id = peer.agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let url = peer.url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if agent_id.is_none() && url.is_none() {
+        return Err("must provide either `agent_id` or `url`".to_string());
+    }
+    if let Some(aid) = agent_id {
+        crate::config::identity::validate_agent_id(aid)?;
+    }
+    if let Some(u) = url {
+        validate_a2a_peer_http_url(u, "url")?;
+    }
+    if let Some(hub) = peer.hub_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_a2a_peer_http_url(hub, "hub_url")?;
+    }
+    if !(1_000..=300_000).contains(&peer.timeout_ms) {
+        return Err(format!(
+            "`timeout_ms` ({}) must be in 1000..=300000",
+            peer.timeout_ms
+        ));
+    }
+    if peer.max_output_chars == 0 {
+        return Err("`max_output_chars` must be at least 1".to_string());
+    }
+    Ok(())
 }
 
 fn validate_tool_connection_diagnostics(
@@ -903,6 +1046,9 @@ pub fn serialize_tools_yaml(file: &ToolsYamlFile) -> Result<String, ToolsConfigE
     for s in &mut clean.mcp_servers {
         s.source_file = None;
     }
+    for p in &mut clean.a2a_peers {
+        p.source_file = None;
+    }
     validate_tools_file(&clean)?;
     crate::config::yaml_util::to_yaml_string(&clean)
         .map_err(|e| ToolsConfigError::Yaml("config/tools.yaml".to_string(), e))
@@ -978,6 +1124,9 @@ pub fn load_single_tools_file(
     for s in &mut parsed.mcp_servers {
         s.source_file = Some(rel.clone());
     }
+    for p in &mut parsed.a2a_peers {
+        p.source_file = Some(rel.clone());
+    }
     Ok(parsed)
 }
 
@@ -1024,6 +1173,7 @@ pub fn load_tools_file(workspace_dir: &Path) -> Result<ToolsYamlFile, ToolsConfi
         let part = load_single_tools_file(workspace_dir, &rel)?;
         merged.tools.extend(part.tools);
         merged.mcp_servers.extend(part.mcp_servers);
+        merged.a2a_peers.extend(part.a2a_peers);
         for host in part.sandbox_network.allowed_hosts {
             if !merged.sandbox_network.allowed_hosts.contains(&host) {
                 merged.sandbox_network.allowed_hosts.push(host);
@@ -1081,6 +1231,10 @@ pub fn load_tools_for_workspace(
         let src = srv.source_file.as_deref().unwrap_or("config/tools.yaml");
         srv.source_file = Some(format!("global:{src}"));
     }
+    for peer in &mut global.a2a_peers {
+        let src = peer.source_file.as_deref().unwrap_or("config/tools.yaml");
+        peer.source_file = Some(format!("global:{src}"));
+    }
 
     let mut merged = global;
     for tool in local.tools {
@@ -1095,6 +1249,13 @@ pub fn load_tools_for_workspace(
             merged.mcp_servers[pos] = srv;
         } else {
             merged.mcp_servers.push(srv);
+        }
+    }
+    for peer in local.a2a_peers {
+        if let Some(pos) = merged.a2a_peers.iter().position(|p| p.name == peer.name) {
+            merged.a2a_peers[pos] = peer;
+        } else {
+            merged.a2a_peers.push(peer);
         }
     }
     for host in local.sandbox_network.allowed_hosts {
@@ -1338,6 +1499,25 @@ pub fn validate_tools_file(file: &ToolsYamlFile) -> Result<(), ToolsConfigError>
                     )));
                 }
             }
+        }
+    }
+
+    let mut seen_a2a = HashSet::new();
+    for peer in &file.a2a_peers {
+        validate_a2a_peer_fields(peer).map_err(|reason| {
+            ToolsConfigError::Validation(format!("A2A peer `{}` is invalid: {reason}", peer.name))
+        })?;
+        if !seen_a2a.insert(peer.name.clone()) {
+            return Err(ToolsConfigError::Validation(format!(
+                "duplicate a2a peer `{}`",
+                peer.name
+            )));
+        }
+        if seen_servers.contains(&peer.name) {
+            return Err(ToolsConfigError::Validation(format!(
+                "A2A peer `{}` conflicts with an existing MCP server",
+                peer.name
+            )));
         }
     }
     Ok(())

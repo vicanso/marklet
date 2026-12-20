@@ -166,10 +166,25 @@ tokio::task_local! {
     pub static ACTIVE_CALL_SOURCES: Arc<Mutex<Vec<SourceRecord>>>;
     pub static ACTIVE_CONNECTION_CALLS: Arc<Mutex<Vec<ConnectionCallRecord>>>;
     pub static ACTIVE_STEP_EXEC_META: StepExecMeta;
+    pub static ACTIVE_A2A_TASK_ID: Option<String>;
 }
 
 pub fn current_run_store() -> Option<Arc<crate::store::turso::TursoStore>> {
     ACTIVE_RUN_STORE.try_with(Clone::clone).ok()
+}
+
+pub fn current_a2a_task_id() -> Option<String> {
+    ACTIVE_A2A_TASK_ID
+        .try_with(|v| v.clone())
+        .ok()
+        .flatten()
+}
+
+pub fn current_step_timeout_ms() -> Option<u64> {
+    ACTIVE_STEP_EXEC_META
+        .try_with(|m| m.step_timeout_ms)
+        .ok()
+        .flatten()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -180,6 +195,7 @@ pub struct StepExecMeta {
     pub attempt: u32,
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
     pub events_tx: Option<tokio::sync::broadcast::Sender<crate::engine::events::RunEvent>>,
+    pub step_timeout_ms: Option<u64>,
 }
 
 pub fn current_step_exec_meta() -> Option<StepExecMeta> {
