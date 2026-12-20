@@ -1336,4 +1336,41 @@ mod tests {
         .unwrap();
         assert!(dup.is_none());
     }
+
+    #[test]
+    fn shared_ed25519_jwt_vector_matches_cf_hub() {
+        let dir = TempDir::new().unwrap();
+        let seed: [u8; 32] = core::array::from_fn(|i| (i + 1) as u8);
+        let sk = SigningKey::from_bytes(&seed);
+        let pub_b64 = STANDARD.encode(sk.verifying_key().to_bytes());
+        assert_eq!(pub_b64, "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ=");
+
+        let meta = IdentityMetadata {
+            agent_id: "agent-vector-alice".to_string(),
+            public_key: pub_b64.clone(),
+            created_at: "2026-12-20T00:00:00Z".to_string(),
+        };
+        fs::create_dir_all(identity_dir(dir.path())).unwrap();
+        fs::write(identity_key_path(dir.path()), seed).unwrap();
+        fs::write(
+            identity_meta_path(dir.path()),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_identity(dir.path()).unwrap().unwrap();
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"skillId":"eng_echo"}}"#;
+        let jwt = sign_eddsa_jwt(
+            &loaded,
+            "agent-vector-bob",
+            body,
+            1_700_000_000,
+            30,
+            Some("vector-jti-001"),
+        )
+        .unwrap();
+        assert_eq!(
+            jwt,
+            "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJhZ2VudC12ZWN0b3ItYWxpY2UiLCJhdWQiOiJhZ2VudC12ZWN0b3ItYm9iIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjE3MDAwMDAwMzAsImp0aSI6InZlY3Rvci1qdGktMDAxIiwiYm9keV9zaGEyNTYiOiIxZTkwZDE4M2Q0OTM5ZGYwNWVjMWFjZWNkMmY3MDVlYWExZDRjOWJmMWZjNWZkZWQ0ZjUwOWMxMmM4NWRiOWE1In0.TIZTxTItjZRrTYdtVpZcPd6unaU3PvUhzpDLbjKEaXcTm55GUDjKDVVD8W2LKm-89phjzgYB3sLdm3TLH4l9DQ"
+        );
+    }
 }

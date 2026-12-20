@@ -1,0 +1,19 @@
+name = "marklet-a2a-hub"
+main = "src/index.ts"
+compatibility_date = "2025-03-01"
+compatibility_flags = ["nodejs_compat"]
+
+[durable_objects]
+bindings = [
+  { name = "A2A_HUB", class_name = "A2AHub" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["A2AHub"]
+
+[vars]
+HUB_TASK_TTL_SECS = "86400"
+# Configure secrets in production via:
+#   wrangler secret put HUB_ADMIN_TOKEN
+#   wrangler secret put HUB_EGRESS_SALT
