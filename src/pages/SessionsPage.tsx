@@ -86,6 +86,8 @@ import {
   type SelectOption,
   size,
   Spinner,
+  spring,
+  springTiming,
   Switch,
   tints,
 } from "../ui";
@@ -1125,7 +1127,9 @@ export function SessionsPage() {
                                 ],
                                 transitionProperty: reduceMotion() ? "none" : "transform",
                                 transitionDuration: reduceMotion() ? 0 : duration.settle,
-                                transitionTimingFunction: "ease-out",
+                                transitionTimingFunction: reduceMotion()
+                                  ? "ease-out"
+                                  : springTiming(spring.control),
                               }}
                             >
                               <Icon name="chevron" size={14} tint={colors.faint} />

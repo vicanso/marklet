@@ -34,15 +34,17 @@ import {
   corner,
   duration,
   fill,
-  finish,
   focusRing,
   Icon,
   IconButton,
   type IconName,
   Indicator,
   type IndicatorStatus,
+  menuGlass,
   mono,
   press,
+  spring,
+  springTiming,
   tints,
 } from "../../ui";
 import { buildStepSummary, resolveWorkflowDiagnostics } from "../workflow-builder/helpers";
@@ -568,7 +570,14 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                   accessibilityLabel={label()}
                   onPress={() => focusStepById(targetId())}
                   hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-                  activeStyle={{ transform: [{ scale: press.control }] }}
+                  activeStyle={
+                    reduceMotion()
+                      ? { backgroundColor: alpha(colors.text, fill.ghostPress) }
+                      : {
+                          backgroundColor: alpha(colors.text, fill.ghostPress),
+                          transform: [{ scale: press.control }],
+                        }
+                  }
                   focusStyle={focusRing()}
                   style={{
                     flexDirection: "row",
@@ -579,6 +588,13 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                     borderRadius: corner.badge,
                     borderCurve: "continuous",
                     backgroundColor: alpha(colors.text, fill.rest * 0.75),
+                    transitionProperty: reduceMotion()
+                      ? "background-color"
+                      : "background-color, transform",
+                    transitionDuration: duration.press,
+                    transitionTimingFunction: reduceMotion()
+                      ? "ease-out"
+                      : springTiming(spring.press),
                   }}
                 >
                   <Icon name="chevron" size={11} tint={accentTint ?? colors.muted} />
@@ -605,7 +621,14 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                   accessibilityLabel={label()}
                   onPress={() => focusStepById(targetId())}
                   hoverStyle={{ backgroundColor: tints.info }}
-                  activeStyle={{ transform: [{ scale: press.control }] }}
+                  activeStyle={
+                    reduceMotion()
+                      ? { backgroundColor: alpha(colors.info, 0.2) }
+                      : {
+                          backgroundColor: alpha(colors.info, 0.2),
+                          transform: [{ scale: press.control }],
+                        }
+                  }
                   focusStyle={focusRing()}
                   style={{
                     flexDirection: "row",
@@ -616,6 +639,13 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                     borderRadius: corner.badge,
                     borderCurve: "continuous",
                     backgroundColor: alpha(colors.info, 0.1),
+                    transitionProperty: reduceMotion()
+                      ? "background-color"
+                      : "background-color, transform",
+                    transitionDuration: duration.press,
+                    transitionTimingFunction: reduceMotion()
+                      ? "ease-out"
+                      : springTiming(spring.press),
                   }}
                 >
                   <Icon name="refresh" size={11} tint={colors.info} />
@@ -947,6 +977,7 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
           <If when={!props.readOnly}>
             <View
               testID={`wf-step-drag-${st().id}`}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 4 }}
               accessibilityLabel={L("Drag to reorder step", "拖动调整步骤顺序")}
               dragValue={{
                 kind: "marklet-workflow-step",
@@ -962,12 +993,7 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                     gap: 8,
                     paddingHorizontal: 12,
                     paddingVertical: 8,
-                    borderRadius: corner.control,
-                    borderCurve: "continuous",
-                    borderWidth: 1,
-                    borderColor: alpha(colors.info, 0.45),
-                    backgroundColor: colors.popover,
-                    boxShadow: finish.menu.boxShadow,
+                    ...menuGlass(colors.popover, corner.control, { elevated: true }),
                   }}
                 >
                   <Icon name="grip" size={13} tint={colors.info} />
@@ -1014,7 +1040,20 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                 ? undefined
                 : { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
             }
-            activeStyle={{ transform: [{ scale: press.row }] }}
+            activeStyle={
+              reduceMotion()
+                ? {
+                    backgroundColor: isSelected()
+                      ? "transparent"
+                      : alpha(colors.text, fill.ghostPress / 2),
+                  }
+                : {
+                    backgroundColor: isSelected()
+                      ? "transparent"
+                      : alpha(colors.text, fill.ghostPress / 2),
+                    transform: [{ scale: press.row }],
+                  }
+            }
             focusStyle={focusRing()}
             style={{
               flex: 1,
@@ -1024,6 +1063,13 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
               paddingVertical: 2,
               borderRadius: corner.icon,
               borderCurve: "continuous",
+              transitionProperty: reduceMotion()
+                ? "background-color"
+                : "background-color, transform",
+              transitionDuration: duration.press,
+              transitionTimingFunction: reduceMotion()
+                ? "ease-out"
+                : springTiming(spring.press),
             }}
           >
             {/* Primary Header Line */}
@@ -1171,8 +1217,11 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                     <View
                       style={{
                         transform: [{ rotate: isExpanded() ? "90deg" : "0deg" }],
-                        transitionProperty: "transform",
-                        transitionDuration: duration.settle,
+                        transitionProperty: reduceMotion() ? "none" : "transform",
+                        transitionDuration: reduceMotion() ? 0 : duration.settle,
+                        transitionTimingFunction: reduceMotion()
+                          ? "ease-out"
+                          : springTiming(spring.control),
                       }}
                     >
                       <Icon name="chevron" size={13} tint={colors.faint} />
@@ -1275,7 +1324,14 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                     )}
                     onPress={() => focusStepById(node().explicitJumpTargetId!)}
                     hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-                    activeStyle={{ transform: [{ scale: press.control }] }}
+                    activeStyle={
+                      reduceMotion()
+                        ? { backgroundColor: alpha(colors.text, fill.ghostPress) }
+                        : {
+                            backgroundColor: alpha(colors.text, fill.ghostPress),
+                            transform: [{ scale: press.control }],
+                          }
+                    }
                     focusStyle={focusRing()}
                     style={{
                       flexDirection: "row",
@@ -1286,6 +1342,13 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                       borderRadius: corner.badge,
                       borderCurve: "continuous",
                       backgroundColor: alpha(colors.text, fill.rest * 0.75),
+                      transitionProperty: reduceMotion()
+                        ? "background-color"
+                        : "background-color, transform",
+                      transitionDuration: duration.press,
+                      transitionTimingFunction: reduceMotion()
+                        ? "ease-out"
+                        : springTiming(spring.press),
                     }}
                   >
                     <Icon name="chevron" size={11} tint={colors.muted} />
@@ -1541,7 +1604,14 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                               accessibilityState={{ expanded: expanded() }}
                               onPress={() => toggleArmExpanded(arm().id, expanded())}
                               hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
-                              activeStyle={{ transform: [{ scale: press.row }] }}
+                              activeStyle={
+                                reduceMotion()
+                                  ? { backgroundColor: alpha(colors.text, fill.ghostPress / 2) }
+                                  : {
+                                      backgroundColor: alpha(colors.text, fill.ghostPress / 2),
+                                      transform: [{ scale: press.row }],
+                                    }
+                              }
                               focusStyle={focusRing()}
                               style={{
                                 flex: 1,
@@ -1557,13 +1627,31 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                                   overlay() && taken()
                                     ? alpha(colors.up, 0.08)
                                     : alpha(colors.text, 0.025),
+                                transitionProperty: reduceMotion()
+                                  ? "background-color"
+                                  : "background-color, transform",
+                                transitionDuration: duration.press,
+                                transitionTimingFunction: reduceMotion()
+                                  ? "ease-out"
+                                  : springTiming(spring.press),
                               }}
                             >
-                              <Icon
-                                name={expanded() ? "chevron-down" : "chevron"}
-                                size={12}
-                                tint={taken() ? colors.up : colors.faint}
-                              />
+                              <View
+                                style={{
+                                  transform: [{ rotate: expanded() ? "90deg" : "0deg" }],
+                                  transitionProperty: reduceMotion() ? "none" : "transform",
+                                  transitionDuration: reduceMotion() ? 0 : duration.settle,
+                                  transitionTimingFunction: reduceMotion()
+                                    ? "ease-out"
+                                    : springTiming(spring.control),
+                                }}
+                              >
+                                <Icon
+                                  name="chevron"
+                                  size={12}
+                                  tint={taken() ? colors.up : colors.faint}
+                                />
+                              </View>
                               <If
                                 when={Boolean(overlay() && !taken() && !expanded())}
                                 else={
@@ -1818,7 +1906,14 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                           accessibilityState={{ expanded: expanded() }}
                           onPress={() => toggleArmExpanded(errArm().id, expanded())}
                           hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
-                          activeStyle={{ transform: [{ scale: press.row }] }}
+                          activeStyle={
+                            reduceMotion()
+                              ? { backgroundColor: alpha(colors.warn, 0.14) }
+                              : {
+                                  backgroundColor: alpha(colors.warn, 0.14),
+                                  transform: [{ scale: press.row }],
+                                }
+                          }
                           focusStyle={focusRing()}
                           style={{
                             flexDirection: "row",
@@ -1829,13 +1924,27 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                             borderRadius: corner.icon,
                             borderCurve: "continuous",
                             backgroundColor: taken() ? tints.warn : alpha(colors.warn, 0.06),
+                            transitionProperty: reduceMotion()
+                              ? "background-color"
+                              : "background-color, transform",
+                            transitionDuration: duration.press,
+                            transitionTimingFunction: reduceMotion()
+                              ? "ease-out"
+                              : springTiming(spring.press),
                           }}
                         >
-                          <Icon
-                            name={expanded() ? "chevron-down" : "chevron"}
-                            size={12}
-                            tint={colors.warn}
-                          />
+                          <View
+                            style={{
+                              transform: [{ rotate: expanded() ? "90deg" : "0deg" }],
+                              transitionProperty: reduceMotion() ? "none" : "transform",
+                              transitionDuration: reduceMotion() ? 0 : duration.settle,
+                              transitionTimingFunction: reduceMotion()
+                                ? "ease-out"
+                                : springTiming(spring.control),
+                            }}
+                          >
+                            <Icon name="chevron" size={12} tint={colors.warn} />
+                          </View>
                           <Icon name="alert" size={12} tint={colors.warn} />
                           <If
                             when={Boolean(overlay() && !taken() && !expanded())}
@@ -2283,7 +2392,20 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
               ? undefined
               : { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
           }
-          activeStyle={{ transform: [{ scale: press.row }] }}
+          activeStyle={
+            reduceMotion()
+              ? {
+                  backgroundColor: isTargetSelected("workflow")
+                    ? tints.info
+                    : alpha(colors.text, fill.ghostPress / 2),
+                }
+              : {
+                  backgroundColor: isTargetSelected("workflow")
+                    ? tints.info
+                    : alpha(colors.text, fill.ghostPress / 2),
+                  transform: [{ scale: press.row }],
+                }
+          }
           focusStyle={focusRing()}
           style={{
             flexDirection: "row",
@@ -2301,8 +2423,13 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
             backgroundColor: isTargetSelected("workflow")
               ? tints.info
               : alpha(colors.text, 0.025),
-            transitionProperty: "background-color, border-color",
-            transitionDuration: duration.quick,
+            transitionProperty: reduceMotion()
+              ? "background-color, border-color"
+              : "background-color, border-color, transform",
+            transitionDuration: duration.press,
+            transitionTimingFunction: reduceMotion()
+              ? "ease-out"
+              : springTiming(spring.press),
           }}
         >
           <Icon name="workflow" size={14} tint={colors.muted} />
@@ -2442,12 +2569,28 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                   accessibilityState={{ expanded: isSinglePromptExpanded() }}
                   onPress={() => props.onToggleExpandStep?.("main")}
                   hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+                  activeStyle={
+                    reduceMotion()
+                      ? { backgroundColor: alpha(colors.text, fill.ghostPress / 2) }
+                      : {
+                          backgroundColor: alpha(colors.text, fill.ghostPress / 2),
+                          transform: [{ scale: press.row }],
+                        }
+                  }
+                  focusVisibleStyle={focusRing()}
                   style={{
                     flexDirection: "row",
                     alignItems: "center",
                     gap: 8,
                     paddingHorizontal: 12,
                     paddingVertical: 10,
+                    transitionProperty: reduceMotion()
+                      ? "background-color"
+                      : "background-color, transform",
+                    transitionDuration: duration.press,
+                    transitionTimingFunction: reduceMotion()
+                      ? "ease-out"
+                      : springTiming(spring.press),
                   }}
                 >
                   <Icon name="bot" size={14} tint={colors.muted} />
@@ -2469,11 +2612,18 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
                       {formatDuration(singlePromptExec()!.latency_ms)}
                     </Text>
                   </If>
-                  <Icon
-                    name={isSinglePromptExpanded() ? "chevron-down" : "chevron"}
-                    size={13}
-                    tint={colors.faint}
-                  />
+                  <View
+                    style={{
+                      transform: [{ rotate: isSinglePromptExpanded() ? "90deg" : "0deg" }],
+                      transitionProperty: reduceMotion() ? "none" : "transform",
+                      transitionDuration: reduceMotion() ? 0 : duration.settle,
+                      transitionTimingFunction: reduceMotion()
+                        ? "ease-out"
+                        : springTiming(spring.control),
+                    }}
+                  >
+                    <Icon name="chevron" size={13} tint={colors.faint} />
+                  </View>
                 </View>
                 <If when={isSinglePromptExpanded()}>
                   {props.renderExpandedStepDetail ? (
@@ -2522,6 +2672,7 @@ export function WorkflowFlowCanvas(props: WorkflowFlowCanvasProps) {
       <If when={!props.readOnly}>
         <View
           testID="wf-flow-empty-space"
+          focusable={false}
           onPress={() => props.onSelectTarget?.({ kind: "workflow" })}
           style={{ minHeight: 28, flexGrow: 1 }}
         />

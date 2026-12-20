@@ -1,4 +1,4 @@
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import { computed, effect, reduceMotion, Scroll, signal, Text, View } from "nsh";
 import {
   buildPayloadFromSchemaValues,
   initSchemaFormValues,
@@ -43,6 +43,7 @@ import {
   duration,
   Empty,
   fill,
+  focusRing,
   Icon,
   IconButton,
   mono,
@@ -52,6 +53,8 @@ import {
   SearchField,
   Segmented,
   size,
+  spring,
+  springTiming,
   Switch,
 } from "../../ui";
 
@@ -462,7 +465,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                           borderRadius: corner.item,
                           borderCurve: "continuous",
                           transitionProperty: "background-color",
-                          transitionDuration: duration.settle,
+                          transitionDuration: duration.quick,
                           transitionTimingFunction: "ease-out",
                         }}
                       >
@@ -472,7 +475,15 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                           testID={`workflow-item-${wf().name}`}
                           accessibilityLabel={primaryLabel()}
                           onPress={() => void openWorkflowEditor(wf().name)}
-                          activeStyle={{ transform: [{ scale: press.row }] }}
+                          activeStyle={
+                            reduceMotion()
+                              ? { backgroundColor: alpha(colors.text, fill.ghostPress / 2) }
+                              : {
+                                  backgroundColor: alpha(colors.text, fill.ghostPress / 2),
+                                  transform: [{ scale: press.row }],
+                                }
+                          }
+                          focusVisibleStyle={focusRing()}
                           style={{
                             flex: 1,
                             minWidth: WORKFLOW_COL_MIN_W,
@@ -481,8 +492,15 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                             gap: 12,
                             paddingVertical: 2,
                             paddingHorizontal: 2,
-                            transitionProperty: "transform",
-                            transitionDuration: duration.settle,
+                            borderRadius: corner.icon,
+                            borderCurve: "continuous",
+                            transitionProperty: reduceMotion()
+                              ? "background-color"
+                              : "background-color, transform",
+                            transitionDuration: duration.press,
+                            transitionTimingFunction: reduceMotion()
+                              ? "ease-out"
+                              : springTiming(spring.press),
                           }}
                         >
                           <Icon name="document" size={17} tint={colors.muted} />

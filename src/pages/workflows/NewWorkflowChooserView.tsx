@@ -50,6 +50,8 @@ import {
   SelectField,
   SettingsGroup,
   SettingsItem,
+  spring,
+  springTiming,
   Textarea,
   tints,
   ToggleChip,
@@ -206,9 +208,20 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                           ? undefined
                           : { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
                       }
-                      activeStyle={{
-                        transform: [{ scale: reduceMotion() ? 1 : press.row }],
-                      }}
+                      activeStyle={
+                        reduceMotion()
+                          ? {
+                              backgroundColor: selected()
+                                ? tints.info
+                                : alpha(colors.text, fill.ghostPress / 2),
+                            }
+                          : {
+                              backgroundColor: selected()
+                                ? tints.info
+                                : alpha(colors.text, fill.ghostPress / 2),
+                              transform: [{ scale: press.row }],
+                            }
+                      }
                       focusStyle={focusRing()}
                       style={{
                         flexDirection: "row",
@@ -219,8 +232,13 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                         borderTopWidth: idx() === 0 ? 0 : 1,
                         borderTopColor: cardEdge(),
                         backgroundColor: selected() ? tints.info : "transparent",
-                        transitionProperty: "background-color, transform",
-                        transitionDuration: duration.quick,
+                        transitionProperty: reduceMotion()
+                          ? "background-color"
+                          : "background-color, transform",
+                        transitionDuration: duration.press,
+                        transitionTimingFunction: reduceMotion()
+                          ? "ease-out"
+                          : springTiming(spring.press),
                       }}
                     >
                       <View
@@ -507,6 +525,22 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                       ? undefined
                       : { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
                   }
+                  activeStyle={
+                    reduceMotion()
+                      ? {
+                          backgroundColor:
+                            props.triggerPreset === "webhook"
+                              ? tints.info
+                              : alpha(colors.text, fill.ghostPress / 2),
+                        }
+                      : {
+                          backgroundColor:
+                            props.triggerPreset === "webhook"
+                              ? tints.info
+                              : alpha(colors.text, fill.ghostPress / 2),
+                          transform: [{ scale: press.row }],
+                        }
+                  }
                   focusStyle={focusRing()}
                   style={{
                     flexDirection: "row",
@@ -516,6 +550,13 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                     paddingVertical: 12,
                     backgroundColor:
                       props.triggerPreset === "webhook" ? tints.info : "transparent",
+                    transitionProperty: reduceMotion()
+                      ? "background-color"
+                      : "background-color, transform",
+                    transitionDuration: duration.press,
+                    transitionTimingFunction: reduceMotion()
+                      ? "ease-out"
+                      : springTiming(spring.press),
                   }}
                 >
                   <Icon
@@ -550,6 +591,22 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                       ? undefined
                       : { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
                   }
+                  activeStyle={
+                    reduceMotion()
+                      ? {
+                          backgroundColor:
+                            props.triggerPreset === "file_watch"
+                              ? tints.info
+                              : alpha(colors.text, fill.ghostPress / 2),
+                        }
+                      : {
+                          backgroundColor:
+                            props.triggerPreset === "file_watch"
+                              ? tints.info
+                              : alpha(colors.text, fill.ghostPress / 2),
+                          transform: [{ scale: press.row }],
+                        }
+                  }
                   focusStyle={focusRing()}
                   style={{
                     flexDirection: "row",
@@ -561,6 +618,13 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                     borderTopColor: cardEdge(),
                     backgroundColor:
                       props.triggerPreset === "file_watch" ? tints.info : "transparent",
+                    transitionProperty: reduceMotion()
+                      ? "background-color"
+                      : "background-color, transform",
+                    transitionDuration: duration.press,
+                    transitionTimingFunction: reduceMotion()
+                      ? "ease-out"
+                      : springTiming(spring.press),
                   }}
                 >
                   <Icon
@@ -666,6 +730,20 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                                 ? undefined
                                 : { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
                             }
+                            activeStyle={
+                              reduceMotion()
+                                ? {
+                                    backgroundColor: selected()
+                                      ? tints.info
+                                      : alpha(colors.text, fill.ghostPress / 2),
+                                  }
+                                : {
+                                    backgroundColor: selected()
+                                      ? tints.info
+                                      : alpha(colors.text, fill.ghostPress / 2),
+                                    transform: [{ scale: press.row }],
+                                  }
+                            }
                             focusStyle={focusRing()}
                             style={{
                               flex: 1,
@@ -676,6 +754,14 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                               paddingVertical: 2,
                               paddingHorizontal: 4,
                               borderRadius: corner.icon,
+                              borderCurve: "continuous",
+                              transitionProperty: reduceMotion()
+                                ? "background-color"
+                                : "background-color, transform",
+                              transitionDuration: duration.press,
+                              transitionTimingFunction: reduceMotion()
+                                ? "ease-out"
+                                : springTiming(spring.press),
                             }}
                           >
                             <Icon

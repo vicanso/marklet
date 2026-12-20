@@ -1,4 +1,4 @@
-import { batch, computed, linkedSignal, Text, untracked, View } from "nsh";
+import { batch, computed, linkedSignal, reduceMotion, Text, untracked, View } from "nsh";
 import { L } from "../../../lib/i18n";
 import type { EditableWorkflowDoc } from "../../../lib/workflowSerializer";
 import type {
@@ -15,12 +15,15 @@ import {
   duration,
   Field,
   fill,
+  focusRing,
   IconButton,
   Input,
   mono,
   press,
   Segmented,
   SelectField,
+  spring,
+  springTiming,
   tints,
 } from "../../../ui";
 import {
@@ -298,7 +301,21 @@ export function ToolBasicSection(props: ToolBasicSectionProps) {
                                 hoverStyle={{
                                   backgroundColor: alpha(colors.text, fill.hover),
                                 }}
-                                activeStyle={{ transform: [{ scale: press.control }] }}
+                                activeStyle={
+                                  reduceMotion()
+                                    ? {
+                                        backgroundColor: isActive()
+                                          ? tints.info
+                                          : alpha(colors.text, fill.press),
+                                      }
+                                    : {
+                                        backgroundColor: isActive()
+                                          ? tints.info
+                                          : alpha(colors.text, fill.press),
+                                        transform: [{ scale: press.control }],
+                                      }
+                                }
+                                focusVisibleStyle={focusRing()}
                                 style={{
                                   height: 22,
                                   paddingHorizontal: 7,
@@ -308,8 +325,13 @@ export function ToolBasicSection(props: ToolBasicSectionProps) {
                                   backgroundColor: isActive()
                                     ? tints.info
                                     : alpha(colors.text, fill.rest),
-                                  transitionProperty: "background-color, transform",
-                                  transitionDuration: duration.quick,
+                                  transitionProperty: reduceMotion()
+                                    ? "background-color"
+                                    : "background-color, transform",
+                                  transitionDuration: duration.press,
+                                  transitionTimingFunction: reduceMotion()
+                                    ? "ease-out"
+                                    : springTiming(spring.press),
                                 }}
                               >
                                 <Text
@@ -431,6 +453,15 @@ export function SubworkflowBasicSection(props: SubworkflowBasicSectionProps) {
                     props.onUpdateStep((s) => ({ ...s, workflow: opt().value }))
                   }
                   hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
+                  activeStyle={
+                    reduceMotion()
+                      ? { backgroundColor: alpha(colors.text, fill.press) }
+                      : {
+                          backgroundColor: alpha(colors.text, fill.press),
+                          transform: [{ scale: press.control }],
+                        }
+                  }
+                  focusVisibleStyle={focusRing()}
                   style={{
                     height: 24,
                     paddingHorizontal: 8,
@@ -438,6 +469,13 @@ export function SubworkflowBasicSection(props: SubworkflowBasicSectionProps) {
                     borderRadius: corner.badge,
                     borderCurve: "continuous",
                     backgroundColor: alpha(colors.text, fill.rest),
+                    transitionProperty: reduceMotion()
+                      ? "background-color"
+                      : "background-color, transform",
+                    transitionDuration: duration.press,
+                    transitionTimingFunction: reduceMotion()
+                      ? "ease-out"
+                      : springTiming(spring.press),
                   }}
                 >
                   <Text style={{ fontFamily: mono, fontSize: 11.5, color: colors.code }}>

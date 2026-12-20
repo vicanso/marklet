@@ -1,4 +1,4 @@
-import { Text, View } from "nsh";
+import { reduceMotion, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import {
   localizeOriginKind,
@@ -29,6 +29,8 @@ import {
   Indicator,
   mono,
   press,
+  spring,
+  springTiming,
   tints,
 } from "../../ui";
 
@@ -94,7 +96,22 @@ export function StartNode(props: StartNodeProps) {
           ? { backgroundColor: alpha(colors.text, fill.ghostHover / 2), borderColor: alpha(colors.text, 0.2) }
           : undefined
       }
-      activeStyle={selectable() ? { transform: [{ scale: press.row }] } : undefined}
+      activeStyle={
+        selectable()
+          ? reduceMotion()
+            ? {
+                backgroundColor: props.selected
+                  ? tints.info
+                  : alpha(colors.text, fill.ghostPress / 2),
+              }
+            : {
+                backgroundColor: props.selected
+                  ? tints.info
+                  : alpha(colors.text, fill.ghostPress / 2),
+                transform: [{ scale: press.row }],
+              }
+          : undefined
+      }
       focusStyle={selectable() ? focusRing() : undefined}
       style={{
         flex: 1,
@@ -107,8 +124,13 @@ export function StartNode(props: StartNodeProps) {
         borderColor: props.selected ? alpha(colors.info, 0.55) : cardEdge(),
         backgroundColor: props.selected ? tints.info : colors.surface,
         gap: 6,
-        transitionProperty: "background-color, border-color, transform",
-        transitionDuration: duration.quick,
+        transitionProperty: reduceMotion()
+          ? "background-color, border-color"
+          : "background-color, border-color, transform",
+        transitionDuration: duration.press,
+        transitionTimingFunction: reduceMotion()
+          ? "ease-out"
+          : springTiming(spring.press),
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -255,7 +277,22 @@ export function OutputNode(props: OutputNodeProps) {
           ? { backgroundColor: alpha(colors.text, fill.ghostHover / 2), borderColor: alpha(colors.text, 0.2) }
           : undefined
       }
-      activeStyle={selectable() ? { transform: [{ scale: press.row }] } : undefined}
+      activeStyle={
+        selectable()
+          ? reduceMotion()
+            ? {
+                backgroundColor: props.selected
+                  ? tints.info
+                  : alpha(colors.text, fill.ghostPress / 2),
+              }
+            : {
+                backgroundColor: props.selected
+                  ? tints.info
+                  : alpha(colors.text, fill.ghostPress / 2),
+                transform: [{ scale: press.row }],
+              }
+          : undefined
+      }
       focusStyle={selectable() ? focusRing() : undefined}
       style={{
         flex: 1,
@@ -268,8 +305,13 @@ export function OutputNode(props: OutputNodeProps) {
         borderColor: props.selected ? alpha(colors.info, 0.55) : cardEdge(),
         backgroundColor: props.selected ? tints.info : colors.surface,
         gap: 6,
-        transitionProperty: "background-color, border-color, transform",
-        transitionDuration: duration.quick,
+        transitionProperty: reduceMotion()
+          ? "background-color, border-color"
+          : "background-color, border-color, transform",
+        transitionDuration: duration.press,
+        transitionTimingFunction: reduceMotion()
+          ? "ease-out"
+          : springTiming(spring.press),
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

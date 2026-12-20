@@ -1,4 +1,4 @@
-import { Text, View } from "nsh";
+import { reduceMotion, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { formatScheduleBadgeLabel } from "../../lib/workflowI18n";
 import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
@@ -20,6 +20,8 @@ import {
   NumberField,
   SelectField,
   Separator,
+  spring,
+  springTiming,
 } from "../../ui";
 import { TokenBudgetBadge } from "../TokenBudgetView";
 import {
@@ -402,8 +404,11 @@ export function WorkflowSettingsCard(props: WorkflowSettingsCardProps) {
             <View
               style={{
                 transform: [{ rotate: (props.open ?? true) ? "90deg" : "0deg" }],
-                transitionProperty: "transform",
-                transitionDuration: duration.settle,
+                transitionProperty: reduceMotion() ? "none" : "transform",
+                transitionDuration: reduceMotion() ? 0 : duration.settle,
+                transitionTimingFunction: reduceMotion()
+                  ? "ease-out"
+                  : springTiming(spring.control),
               }}
             >
               <Icon name="chevron" size={14} tint={colors.faint} />

@@ -1,11 +1,11 @@
 /** Settings: a titled group of items, each item a row that answers the pointer. */
 import type { JSX, ViewStyle } from "nsh";
-import { Text, View } from "nsh";
+import { reduceMotion, Text, View } from "nsh";
 import { Radio, RadioGroup } from "nsh/base";
 import { getHighContrast } from "../lib/preferences";
 import { Icon } from "./icons";
-import { alpha, colors } from "./theme";
-import { corner, duration, fill } from "./tokens";
+import { alpha, colors, focusRing, spring, springTiming } from "./theme";
+import { corner, duration, fill, press } from "./tokens";
 
 /** The settings card's edge and dividers: lighter than `colors.line` by default, stepping up in high-contrast mode. */
 export const cardEdge = () => alpha(colors.text, getHighContrast() ? 0.24 : 0.07);
@@ -81,6 +81,17 @@ export function SettingsItem(props: {
           ? { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
           : undefined
       }
+      activeStyle={
+        props.onPress
+          ? reduceMotion()
+            ? { backgroundColor: alpha(colors.text, fill.ghostPress / 2) }
+            : {
+                backgroundColor: alpha(colors.text, fill.ghostPress / 2),
+                transform: [{ scale: press.row }],
+              }
+          : undefined
+      }
+      focusVisibleStyle={props.onPress ? focusRing() : undefined}
       style={{
         gap: props.compact ? 10 : 12,
         paddingHorizontal: props.compact ? 14 : 16,
@@ -89,8 +100,13 @@ export function SettingsItem(props: {
         borderTopColor: cardEdge(),
         ...(props.onPress
           ? {
-              transitionProperty: "background-color",
-              transitionDuration: duration.quick,
+              transitionProperty: reduceMotion()
+                ? "background-color"
+                : "background-color, transform",
+              transitionDuration: duration.press,
+              transitionTimingFunction: reduceMotion()
+                ? "ease-out"
+                : springTiming(spring.press),
             }
           : {}),
         ...props.style,
@@ -119,11 +135,21 @@ export function SettingsChoices(props: { label: string; choices: SettingsChoice[
             onChange={() => props.onPick(c().id)}
             accessibilityLabel={c().label}
             hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
-            activeStyle={{ backgroundColor: alpha(colors.text, fill.ghostPress / 2) }}
+            activeStyle={
+              reduceMotion()
+                ? { backgroundColor: alpha(colors.text, fill.ghostPress / 2) }
+                : {
+                    backgroundColor: alpha(colors.text, fill.ghostPress / 2),
+                    transform: [{ scale: press.row }],
+                  }
+            }
+            focusVisibleStyle={focusRing()}
             style={{
               minHeight: 48, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, paddingVertical: 10,
               borderTopWidth: i() === 0 ? 0 : 1, borderTopColor: cardEdge(),
-              transitionProperty: "background-color", transitionDuration: duration.quick,
+              transitionProperty: reduceMotion() ? "background-color" : "background-color, transform",
+              transitionDuration: duration.press,
+              transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.press),
             }}
           >
             <View style={{ flex: 1, gap: 2 }}>

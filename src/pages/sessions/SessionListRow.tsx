@@ -18,10 +18,13 @@ import {
   corner,
   duration,
   fill,
+  focusRing,
   Indicator,
   mono,
   press,
   Separator,
+  spring,
+  springTiming,
 } from "../../ui";
 import { RunActorBadge } from "../../components/SqlExecutionCard";
 
@@ -171,7 +174,15 @@ export function SessionListRow(props: SessionListRowProps) {
       accessibilityLabel={`${resolvedTitle()} ${runStatusLabel(status())} ${previewText()}`}
       onPress={() => props.onOpen(traceId())}
       hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-      activeStyle={reduceMotion() ? undefined : { transform: [{ scale: press.row }] }}
+      activeStyle={
+        reduceMotion()
+          ? { backgroundColor: alpha(colors.text, fill.ghostPress) }
+          : {
+              backgroundColor: alpha(colors.text, fill.ghostPress),
+              transform: [{ scale: press.row }],
+            }
+      }
+      focusVisibleStyle={focusRing()}
       style={{
         position: "relative",
         minHeight: props.compact ? 48 : 58,
@@ -182,9 +193,13 @@ export function SessionListRow(props: SessionListRowProps) {
         paddingVertical: props.compact ? 7 : 10,
         borderRadius: corner.item,
         borderCurve: "continuous",
-        transitionProperty: "background-color, transform",
-        transitionDuration: duration.settle,
-        transitionTimingFunction: "ease-out",
+        transitionProperty: reduceMotion()
+          ? "background-color"
+          : "background-color, transform",
+        transitionDuration: duration.press,
+        transitionTimingFunction: reduceMotion()
+          ? "ease-out"
+          : springTiming(spring.press),
       }}
     >
       <If when={props.showTopSeparator}>

@@ -1,4 +1,4 @@
-import { effect, keymap, platform, Scroll, signal, Text, View } from "nsh";
+import { effect, keymap, platform, reduceMotion, Scroll, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { stepTypeLabel } from "../../lib/workflowI18n";
 import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
@@ -19,6 +19,8 @@ import {
   press,
   SearchField,
   Separator,
+  spring,
+  springTiming,
   tints,
 } from "../../ui";
 import {
@@ -332,7 +334,14 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
         accessibilityState={{ selected: highlighted() }}
         onPress={() => item().onPick()}
         hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-        activeStyle={{ backgroundColor: alpha(colors.text, fill.ghostPress), transform: [{ scale: press.row }] }}
+        activeStyle={
+          reduceMotion()
+            ? { backgroundColor: alpha(colors.text, fill.ghostPress) }
+            : {
+                backgroundColor: alpha(colors.text, fill.ghostPress),
+                transform: [{ scale: press.row }],
+              }
+        }
         focusStyle={focusRing()}
         style={{
           flexDirection: "row",
@@ -343,8 +352,13 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
           borderRadius: corner.icon,
           borderCurve: "continuous",
           backgroundColor: highlighted() ? alpha(colors.text, fill.ghostHover) : "transparent",
-          transitionProperty: "background-color, transform",
-          transitionDuration: duration.quick,
+          transitionProperty: reduceMotion()
+            ? "background-color"
+            : "background-color, transform",
+          transitionDuration: duration.press,
+          transitionTimingFunction: reduceMotion()
+            ? "ease-out"
+            : springTiming(spring.press),
         }}
       >
       <View
@@ -402,7 +416,18 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
           onMouseEnter={() => hovered.set(true)}
           onMouseLeave={() => hovered.set(false)}
           hoverStyle={{ backgroundColor: tints.info, borderColor: alpha(colors.info, 0.45) }}
-          activeStyle={{ transform: [{ scale: press.control }] }}
+          activeStyle={
+            reduceMotion()
+              ? {
+                  backgroundColor: tints.info,
+                  borderColor: alpha(colors.info, 0.55),
+                  opacity: 0.9,
+                }
+              : {
+                  backgroundColor: tints.info,
+                  transform: [{ scale: press.control }],
+                }
+          }
           focusStyle={focusRing()}
           style={{
             flexDirection: "row",
@@ -434,8 +459,13 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
                 ? colors.surface
                 : colors.background,
             opacity: open() || hovered() || isTerminalSlot() ? 1 : 0.78,
-            transitionProperty: "opacity, background-color, border-color, transform",
-            transitionDuration: duration.quick,
+            transitionProperty: reduceMotion()
+              ? "opacity, background-color, border-color"
+              : "opacity, background-color, border-color, transform",
+            transitionDuration: duration.press,
+            transitionTimingFunction: reduceMotion()
+              ? "ease-out"
+              : springTiming(spring.press),
           }}
         >
           <Icon
@@ -545,10 +575,14 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
                         accessibilityState={{ selected: highlighted() }}
                         onPress={() => pickSpecificTool(t())}
                         hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-                        activeStyle={{
-                          backgroundColor: alpha(colors.text, fill.ghostPress),
-                          transform: [{ scale: press.row }],
-                        }}
+                        activeStyle={
+                          reduceMotion()
+                            ? { backgroundColor: alpha(colors.text, fill.ghostPress) }
+                            : {
+                                backgroundColor: alpha(colors.text, fill.ghostPress),
+                                transform: [{ scale: press.row }],
+                              }
+                        }
                         focusStyle={focusRing()}
                         style={{
                           flexDirection: "row",
@@ -559,8 +593,13 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
                           borderRadius: corner.icon,
                           borderCurve: "continuous",
                           backgroundColor: highlighted() ? alpha(colors.text, fill.ghostHover) : "transparent",
-                          transitionProperty: "background-color, transform",
-                          transitionDuration: duration.quick,
+                          transitionProperty: reduceMotion()
+                            ? "background-color"
+                            : "background-color, transform",
+                          transitionDuration: duration.press,
+                          transitionTimingFunction: reduceMotion()
+                            ? "ease-out"
+                            : springTiming(spring.press),
                         }}
                       >
                         <Icon name="plug" size={13} tint={colors.muted} />

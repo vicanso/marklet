@@ -1,4 +1,4 @@
-import { Text, View } from "nsh";
+import { reduceMotion, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import type { InputFieldSchemaRow } from "../../lib/workflowSerializer";
 import {
@@ -16,6 +16,8 @@ import {
   IconButton,
   Input,
   SelectField,
+  spring,
+  springTiming,
   Switch,
 } from "../../ui";
 import { INPUT_TYPE_OPTIONS } from "./helpers";
@@ -225,8 +227,11 @@ export function WorkflowInputSchemaCard(props: WorkflowInputSchemaCardProps) {
             <View
               style={{
                 transform: [{ rotate: props.open ? "90deg" : "0deg" }],
-                transitionProperty: "transform",
-                transitionDuration: duration.settle,
+                transitionProperty: reduceMotion() ? "none" : "transform",
+                transitionDuration: reduceMotion() ? 0 : duration.settle,
+                transitionTimingFunction: reduceMotion()
+                  ? "ease-out"
+                  : springTiming(spring.control),
               }}
             >
               <Icon name="chevron" size={14} tint={colors.faint} />

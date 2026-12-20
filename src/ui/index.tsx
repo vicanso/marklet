@@ -4,8 +4,8 @@ import { reduceMotion } from "nsh";
 import { type AnimatedValue, createAnimatedValue } from "nsh";
 import { platform } from "nsh";
 import { Button as BaseButton, Progress } from "nsh/base";
-import { alpha, colors, finish, focusRing, motion, spring, toneColor, type Tone } from "./theme";
-import { tracking } from "./tokens";
+import { alpha, colors, finish, focusRing, motion, spring, springTiming, toneColor, type Tone } from "./theme";
+import { duration, fill, press, tracking } from "./tokens";
 
 export * from "./theme";
 export { Segmented, TabStrip, TabStripItem } from "./segmented";
@@ -47,6 +47,7 @@ export function Press(props: {
       disabled={props.disabled ?? props.accessibilityState?.disabled}
       selected={props.accessibilityState?.selected}
       hoverStyle={props.disabled ? undefined : (props.hoverStyle ?? { opacity: 0.86 })}
+      activeStyle={props.disabled || !reduceMotion() ? undefined : { opacity: 0.76 }}
       focusVisibleStyle={focusRing()}
       onPressDown={() => {
         if (!reduceMotion()) void s.spring(props.scale ?? 0.97, spring.press);
@@ -207,7 +208,20 @@ export function Row(props: { first?: boolean; onPress?: () => void; children: JS
   return (
     <View
       onPress={props.onPress}
-      activeStyle={props.onPress ? { backgroundColor: colors.raised } : undefined}
+      role={props.onPress ? "button" : undefined}
+      hoverStyle={
+        props.onPress
+          ? { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
+          : undefined
+      }
+      activeStyle={
+        props.onPress
+          ? reduceMotion()
+            ? { backgroundColor: colors.raised }
+            : { backgroundColor: colors.raised, transform: [{ scale: press.row }] }
+          : undefined
+      }
+      focusVisibleStyle={props.onPress ? focusRing() : undefined}
       style={{
         minHeight: density.row,
         paddingVertical: 8,
@@ -216,6 +230,17 @@ export function Row(props: { first?: boolean; onPress?: () => void; children: JS
         gap: 12,
         borderTopWidth: props.first ? 0 : 1,
         borderTopColor: colors.line,
+        ...(props.onPress
+          ? {
+              transitionProperty: reduceMotion()
+                ? "background-color"
+                : "background-color, transform",
+              transitionDuration: duration.press,
+              transitionTimingFunction: reduceMotion()
+                ? "ease-out"
+                : springTiming(spring.press),
+            }
+          : {}),
       }}
     >
       {props.children}

@@ -1,4 +1,4 @@
-import { computed, linkedSignal, Text, untracked, View } from "nsh";
+import { computed, linkedSignal, reduceMotion, Text, untracked, View } from "nsh";
 import { L } from "../../../lib/i18n";
 import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../../lib/workflowSerializer";
 import type {
@@ -18,6 +18,7 @@ import {
   duration,
   Field,
   fill,
+  focusRing,
   Icon,
   IconButton,
   Input,
@@ -26,6 +27,8 @@ import {
   press,
   Segmented,
   SelectField,
+  spring,
+  springTiming,
   Textarea,
   ToggleChip,
   ToggleChipGroup,
@@ -68,7 +71,15 @@ export function VariableChipStrip(props: VariableChipStripProps) {
                 accessibilityLabel={chip()}
                 onPress={() => props.onInsert(chip())}
                 hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
-                activeStyle={{ transform: [{ scale: press.control }] }}
+                activeStyle={
+                  reduceMotion()
+                    ? { backgroundColor: alpha(colors.text, fill.press) }
+                    : {
+                        backgroundColor: alpha(colors.text, fill.press),
+                        transform: [{ scale: press.control }],
+                      }
+                }
+                focusVisibleStyle={focusRing()}
                 style={{
                   height: 24,
                   paddingHorizontal: 8,
@@ -76,8 +87,13 @@ export function VariableChipStrip(props: VariableChipStripProps) {
                   borderRadius: corner.badge,
                   borderCurve: "continuous",
                   backgroundColor: alpha(colors.text, fill.rest),
-                  transitionProperty: "background-color, transform",
-                  transitionDuration: duration.quick,
+                  transitionProperty: reduceMotion()
+                    ? "background-color"
+                    : "background-color, transform",
+                  transitionDuration: duration.press,
+                  transitionTimingFunction: reduceMotion()
+                    ? "ease-out"
+                    : springTiming(spring.press),
                 }}
               >
                 <Text style={{ fontFamily: mono, fontSize: 11.5, color: colors.code }}>
@@ -205,8 +221,18 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
         >
           <View
             role="button"
+            accessibilityState={{ expanded: imagesOpen() }}
             onPress={() => imagesOpen.update((v) => !v)}
             hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+            activeStyle={
+              reduceMotion()
+                ? { backgroundColor: alpha(colors.text, fill.ghostPress / 2) }
+                : {
+                    backgroundColor: alpha(colors.text, fill.ghostPress / 2),
+                    transform: [{ scale: press.control }],
+                  }
+            }
+            focusVisibleStyle={focusRing()}
             style={{
               flexDirection: "row",
               alignItems: "center",
@@ -214,13 +240,24 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
               paddingVertical: 3,
               paddingHorizontal: 4,
               borderRadius: corner.icon,
+              borderCurve: "continuous",
+              transitionProperty: reduceMotion()
+                ? "background-color"
+                : "background-color, transform",
+              transitionDuration: duration.press,
+              transitionTimingFunction: reduceMotion()
+                ? "ease-out"
+                : springTiming(spring.press),
             }}
           >
             <View
               style={{
                 transform: [{ rotate: imagesOpen() ? "90deg" : "0deg" }],
-                transitionProperty: "transform",
-                transitionDuration: duration.settle,
+                transitionProperty: reduceMotion() ? "none" : "transform",
+                transitionDuration: reduceMotion() ? 0 : duration.settle,
+                transitionTimingFunction: reduceMotion()
+                  ? "ease-out"
+                  : springTiming(spring.control),
               }}
             >
               <Icon name="chevron" size={13} tint={colors.faint} />
@@ -260,7 +297,15 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
                       accessibilityLabel={chip()}
                       onPress={() => appendImageSpec(chip())}
                       hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
-                      activeStyle={{ transform: [{ scale: press.control }] }}
+                      activeStyle={
+                        reduceMotion()
+                          ? { backgroundColor: alpha(colors.text, fill.press) }
+                          : {
+                              backgroundColor: alpha(colors.text, fill.press),
+                              transform: [{ scale: press.control }],
+                            }
+                      }
+                      focusVisibleStyle={focusRing()}
                       style={{
                         height: 24,
                         paddingHorizontal: 8,
@@ -268,8 +313,13 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
                         borderRadius: corner.badge,
                         borderCurve: "continuous",
                         backgroundColor: alpha(colors.text, fill.rest),
-                        transitionProperty: "background-color, transform",
-                        transitionDuration: duration.quick,
+                        transitionProperty: reduceMotion()
+                          ? "background-color"
+                          : "background-color, transform",
+                        transitionDuration: duration.press,
+                        transitionTimingFunction: reduceMotion()
+                          ? "ease-out"
+                          : springTiming(spring.press),
                       }}
                     >
                       <Text style={{ fontFamily: mono, fontSize: 11.5, color: colors.code }}>
@@ -347,8 +397,18 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
         >
           <View
             role="button"
+            accessibilityState={{ expanded: outputSchemaOpen() }}
             onPress={() => outputSchemaOpen.update((v) => !v)}
             hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+            activeStyle={
+              reduceMotion()
+                ? { backgroundColor: alpha(colors.text, fill.ghostPress / 2) }
+                : {
+                    backgroundColor: alpha(colors.text, fill.ghostPress / 2),
+                    transform: [{ scale: press.control }],
+                  }
+            }
+            focusVisibleStyle={focusRing()}
             style={{
               flexDirection: "row",
               alignItems: "center",
@@ -356,13 +416,24 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
               paddingVertical: 3,
               paddingHorizontal: 4,
               borderRadius: corner.icon,
+              borderCurve: "continuous",
+              transitionProperty: reduceMotion()
+                ? "background-color"
+                : "background-color, transform",
+              transitionDuration: duration.press,
+              transitionTimingFunction: reduceMotion()
+                ? "ease-out"
+                : springTiming(spring.press),
             }}
           >
             <View
               style={{
                 transform: [{ rotate: outputSchemaOpen() ? "90deg" : "0deg" }],
-                transitionProperty: "transform",
-                transitionDuration: duration.settle,
+                transitionProperty: reduceMotion() ? "none" : "transform",
+                transitionDuration: reduceMotion() ? 0 : duration.settle,
+                transitionTimingFunction: reduceMotion()
+                  ? "ease-out"
+                  : springTiming(spring.control),
               }}
             >
               <Icon name="chevron" size={13} tint={colors.faint} />

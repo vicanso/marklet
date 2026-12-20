@@ -66,6 +66,8 @@ import {
   pushToast,
   Segmented,
   size,
+  spring,
+  springTiming,
 } from "../ui";
 import {
   OverviewDailyTrendSection,
@@ -457,6 +459,9 @@ export function OverviewPage() {
                     transform: [{ rotate: usageCostOpen() ? "90deg" : "0deg" }],
                     transitionProperty: reduceMotion() ? "none" : "transform",
                     transitionDuration: reduceMotion() ? 0 : duration.settle,
+                    transitionTimingFunction: reduceMotion()
+                      ? "ease-out"
+                      : springTiming(spring.control),
                   }}
                 >
                   <Icon name="chevron" size={14} tint={colors.faint} />
