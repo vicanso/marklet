@@ -92,6 +92,21 @@ pub struct PublishedWorkflowView {
 }
 
 #[derive(Clone)]
+pub(crate) struct WorkspacePublishedMeta {
+    pub parsed: ParsedWorkflow,
+    pub published_mcp_eligible: bool,
+    pub can_pause_for_operator: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct WorkspaceCatalogData {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub actors_file: marklet_core::config::actors::ActorsYamlFile,
+    pub workflows: Vec<WorkspacePublishedMeta>,
+}
+
+#[derive(Clone)]
 struct WorkspacePublishedCandidate {
     workspace_id: String,
     workspace_name: String,
@@ -146,18 +161,11 @@ pub async fn resolve_workspace_ids(
     Ok(all.into_iter().map(|w| w.id).collect())
 }
 
-async fn collect_valid_published_candidates(
+pub(crate) async fn collect_workspace_catalog_data(
     state: &DaemonState,
     workspace_ids: &[String],
-    base_actor: &Actor,
-) -> Result<Vec<WorkspacePublishedCandidate>, GatewayError> {
-    if base_actor.is_local() || base_actor.id.eq_ignore_ascii_case("local") {
-        return Err(GatewayError::Forbidden(
-            "external gateway strictly forbids `local` actors".to_string(),
-        ));
-    }
-
-    let mut out = Vec::new();
+) -> Result<Vec<WorkspaceCatalogData>, GatewayError> {
+    let mut result = Vec::new();
     let configured_networks = state.load_configured_network_names();
 
     for ws_id in workspace_ids {
@@ -166,13 +174,17 @@ async fn collect_valid_published_candidates(
             .await
             .map_err(GatewayError::Internal)?;
         let ws_path = Path::new(&rt.workspace.path);
+        let actors_file = load_actors_yaml(ws_path).unwrap_or_else(|_| rt.actors_file.clone());
         let wf_dir = ws_path.join("workflows");
         if !wf_dir.exists() {
+            result.push(WorkspaceCatalogData {
+                workspace_id: rt.workspace.id.clone(),
+                workspace_name: rt.workspace.name.clone(),
+                actors_file,
+                workflows: Vec::new(),
+            });
             continue;
         }
-
-        let actors_file = load_actors_yaml(ws_path).unwrap_or_else(|_| rt.actors_file.clone());
-        let resolved_actor = base_actor.clone().with_resolved_groups(&actors_file);
 
         let reg_tools = rt.registry.registered_names().await;
         let approval_tools = rt.registry.approval_gated_names().await;
@@ -213,6 +225,7 @@ async fn collect_valid_published_candidates(
             }
         }
 
+        let mut workflows = Vec::new();
         for parsed in parsed_list {
             if !parsed.published {
                 continue;
@@ -261,12 +274,46 @@ async fn collect_valid_published_candidates(
 
             let can_pause_for_operator =
                 workflow_can_pause_for_operator(&parsed, &wf_contracts, &approval_tools);
-            out.push(WorkspacePublishedCandidate {
-                workspace_id: rt.workspace.id.clone(),
-                workspace_name: rt.workspace.name.clone(),
+            workflows.push(WorkspacePublishedMeta {
                 parsed,
                 published_mcp_eligible: !can_pause_for_operator,
                 can_pause_for_operator,
+            });
+        }
+
+        result.push(WorkspaceCatalogData {
+            workspace_id: rt.workspace.id.clone(),
+            workspace_name: rt.workspace.name.clone(),
+            actors_file,
+            workflows,
+        });
+    }
+
+    Ok(result)
+}
+
+async fn collect_valid_published_candidates(
+    state: &DaemonState,
+    workspace_ids: &[String],
+    base_actor: &Actor,
+) -> Result<Vec<WorkspacePublishedCandidate>, GatewayError> {
+    if base_actor.is_local() || base_actor.id.eq_ignore_ascii_case("local") {
+        return Err(GatewayError::Forbidden(
+            "external gateway strictly forbids `local` actors".to_string(),
+        ));
+    }
+
+    let ws_data = collect_workspace_catalog_data(state, workspace_ids).await?;
+    let mut out = Vec::new();
+    for ws in ws_data {
+        let resolved_actor = base_actor.clone().with_resolved_groups(&ws.actors_file);
+        for wf in ws.workflows {
+            out.push(WorkspacePublishedCandidate {
+                workspace_id: ws.workspace_id.clone(),
+                workspace_name: ws.workspace_name.clone(),
+                parsed: wf.parsed,
+                published_mcp_eligible: wf.published_mcp_eligible,
+                can_pause_for_operator: wf.can_pause_for_operator,
                 resolved_actor: resolved_actor.clone(),
             });
         }

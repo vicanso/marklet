@@ -273,6 +273,7 @@ impl DaemonState {
             _scheduler_stop: RwLock::new(None),
             _lease_renew_stop: RwLock::new(None),
             _lease_adopt_stop: RwLock::new(None),
+            relay_stop: RwLock::new(None),
             panel_sessions: RwLock::new(HashMap::new()),
             active_panel_workspace: RwLock::new(None),
             active_panel_workbench: RwLock::new(HashMap::new()),
@@ -344,6 +345,12 @@ impl DaemonState {
             let mut adopt_stop = self._lease_adopt_stop.write().await;
             if let Some(tx) = adopt_stop.take() {
                 let _ = tx.send(());
+            }
+        }
+        {
+            let mut relay_stop = self.relay_stop.write().await;
+            if let Some(tok) = relay_stop.take() {
+                tok.cancel();
             }
         }
         let _ = self

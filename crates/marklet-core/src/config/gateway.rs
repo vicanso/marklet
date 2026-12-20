@@ -2,12 +2,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::actors::{Actor, ActorKind};
 use super::secrets::{SecretRedactor, SecretResolver};
 
 pub const GLOBAL_GATEWAY_REL_PATH: &str = "config/gateway.yaml";
 pub const DEFAULT_GATEWAY_PORT: u16 = 17892;
+pub const DEFAULT_RELAY_PORT: u16 = 17893;
+pub const DEFAULT_RELAY_TASK_TTL_MS: u64 = 86_400_000;
+pub const DEFAULT_RELAY_HEARTBEAT_TIMEOUT_MS: u64 = 30_000;
 
 fn default_true() -> bool {
     true
@@ -38,6 +42,25 @@ pub struct GatewayTokenEntry {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayRelayConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Bearer token or secret reference (`${ENV_VAR}` / `env:ENV_VAR`) used by daemon to authenticate to Relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_poll_interval_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -57,6 +80,32 @@ pub struct GatewayConfigFile {
     pub public_url: Option<String>,
     #[serde(default, alias = "actors")]
     pub tokens: Vec<GatewayTokenEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<GatewayRelayConfig>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayYamlFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub daemon_tokens: Vec<String>,
+    #[serde(default, alias = "tokens")]
+    pub caller_tokens: Vec<GatewayTokenEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_ttl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +117,38 @@ pub struct ResolvedGatewayToken {
 /// Returns `<marklet_home>/config/gateway.yaml`.
 pub fn gateway_file_path(marklet_home: &Path) -> PathBuf {
     marklet_home.join("config").join("gateway.yaml")
+}
+
+/// Computes the lowercase hex SHA-256 digest of a bearer token so Relay never stores plaintext tokens.
+pub fn gateway_token_sha256_hex(secret: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(secret.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Parses and validates a standalone Relay YAML config file, rejecting `local` caller tokens.
+pub fn parse_relay_yaml(raw: &str, source_name: &str) -> Result<RelayYamlFile, String> {
+    if raw.trim().is_empty() {
+        return Ok(RelayYamlFile::default());
+    }
+    let parsed: RelayYamlFile = super::yaml_util::from_yaml_str(raw)
+        .map_err(|e| format!("invalid YAML in `{source_name}`: {e}"))?;
+    for (idx, entry) in parsed.caller_tokens.iter().enumerate() {
+        parse_gateway_actor(entry)
+            .map_err(|e| format!("relay.caller_tokens[{idx}]: {e}"))?;
+        if entry.token.trim().is_empty() {
+            return Err(format!(
+                "relay.caller_tokens[{idx}]: `token` cannot be empty"
+            ));
+        }
+    }
+    Ok(parsed)
 }
 
 /// Parses an external gateway actor specification, strictly rejecting `local` / `user:local`.
@@ -128,6 +209,19 @@ pub fn validate_gateway_config(cfg: &GatewayConfigFile) -> Result<(), String> {
     if let Some(host) = cfg.host.as_deref() {
         if host.trim().is_empty() {
             return Err("gateway `host` cannot be empty".to_string());
+        }
+    }
+    if let Some(relay) = &cfg.relay {
+        if let Some(url) = relay.url.as_deref() {
+            let trimmed = url.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+            {
+                return Err(format!(
+                    "gateway.relay.url `{trimmed}` must start with `http://` or `https://`"
+                ));
+            }
         }
     }
     for (idx, entry) in cfg.tokens.iter().enumerate() {

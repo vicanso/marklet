@@ -17,7 +17,7 @@ use marklet_daemon::default_daemon_port;
 
 use commands::{
     cmd_approve, cmd_check, cmd_export, cmd_human_input, cmd_import, cmd_index, cmd_migrate_jobs,
-    cmd_runs, cmd_schema, cmd_serve, cmd_sessions, cmd_test, cmd_trace, cmd_types,
+    cmd_relay, cmd_runs, cmd_schema, cmd_serve, cmd_sessions, cmd_test, cmd_trace, cmd_types,
 };
 use eval_cmd::cmd_eval;
 use run_cmd::cmd_run;
@@ -45,6 +45,31 @@ enum Commands {
         /// Optional external gateway bind port (overrides `<marklet_home>/config/gateway.yaml`)
         #[arg(long)]
         gateway_port: Option<u16>,
+        /// Optional outbound Relay base URL (overrides `<marklet_home>/config/gateway.yaml` `relay.url`)
+        #[arg(long)]
+        relay_url: Option<String>,
+        /// Optional outbound Relay daemon bearer token (overrides `gateway.yaml` `relay.token`)
+        #[arg(long)]
+        relay_token: Option<String>,
+    },
+    /// Start the store-and-forward Relay service (no workspace secrets, models, or execution)
+    Relay {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = marklet_core::config::gateway::DEFAULT_RELAY_PORT)]
+        port: u16,
+        /// Optional relay YAML configuration file
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Daemon peer bearer token (or set MARKLET_RELAY_DAEMON_TOKEN)
+        #[arg(long)]
+        daemon_token: Option<String>,
+        /// Expiring inbox task TTL (e.g. 24h, 30m, 5s)
+        #[arg(long)]
+        task_ttl: Option<String>,
+        /// Heartbeat timeout before connected daemon is marked offline (e.g. 30s)
+        #[arg(long)]
+        heartbeat_timeout: Option<String>,
     },
     /// Execute a Markdown workflow (delegates to local daemon when online, else runs directly)
     Run {
@@ -219,7 +244,38 @@ async fn main() {
             workspace,
             gateway_host,
             gateway_port,
-        } => cmd_serve(host, port, workspace, gateway_host, gateway_port).await,
+            relay_url,
+            relay_token,
+        } => {
+            cmd_serve(
+                host,
+                port,
+                workspace,
+                gateway_host,
+                gateway_port,
+                relay_url,
+                relay_token,
+            )
+            .await
+        }
+        Commands::Relay {
+            host,
+            port,
+            config,
+            daemon_token,
+            task_ttl,
+            heartbeat_timeout,
+        } => {
+            cmd_relay(
+                host,
+                port,
+                config,
+                daemon_token,
+                task_ttl,
+                heartbeat_timeout,
+            )
+            .await
+        }
         Commands::Run {
             workflow,
             input,

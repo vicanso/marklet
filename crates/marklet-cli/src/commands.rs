@@ -65,6 +65,8 @@ pub(super) async fn cmd_serve(
     workspace: Option<PathBuf>,
     gateway_host: Option<String>,
     gateway_port: Option<u16>,
+    relay_url: Option<String>,
+    relay_token: Option<String>,
 ) -> Result<(), String> {
     let marklet_home = default_marklet_home();
     let (gw_cfg, _) = marklet_core::config::gateway::load_gateway_config(&marklet_home)?;
@@ -101,11 +103,180 @@ pub(super) async fn cmd_serve(
         println!("Marklet external gateway listening at http://{gw_addr}");
     }
 
+    let relay_cfg = gw_cfg.relay.unwrap_or_default();
+    let eff_relay_url = relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            if relay_cfg.enabled.unwrap_or(true) {
+                relay_cfg
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            } else {
+                None
+            }
+        });
+    if let Some(r_url) = eff_relay_url {
+        let resolver = SecretResolver::new(marklet_home.clone(), None);
+        let redactor = SecretRedactor::new();
+        let raw_tok = relay_token
+            .or(relay_cfg.token)
+            .or_else(|| std::env::var("MARKLET_RELAY_DAEMON_TOKEN").ok())
+            .ok_or_else(|| {
+                "relay connection configured without a token (pass --relay-token, set gateway.yaml relay.token, or set MARKLET_RELAY_DAEMON_TOKEN)".to_string()
+            })?;
+        let resolved_tok = resolver
+            .resolve_secret_ref(&raw_tok, &redactor)
+            .map_err(|e| format!("failed to resolve relay token: {e}"))?;
+        let stop_tok = tokio_util::sync::CancellationToken::new();
+        {
+            let mut guard = state.relay_stop.write().await;
+            *guard = Some(stop_tok.clone());
+        }
+        let conn_cfg = marklet_daemon::RelayConnectorConfig {
+            relay_url: r_url.clone(),
+            relay_token: resolved_tok,
+            peer_id: relay_cfg
+                .peer_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "default".to_string()),
+            heartbeat_interval: std::time::Duration::from_millis(
+                relay_cfg.heartbeat_interval_ms.unwrap_or(10_000),
+            ),
+            reconnect_interval: std::time::Duration::from_millis(
+                relay_cfg.reconnect_interval_ms.unwrap_or(2_000),
+            ),
+            inbox_poll_interval: std::time::Duration::from_millis(
+                relay_cfg.inbox_poll_interval_ms.unwrap_or(2_000),
+            ),
+        };
+        let _relay_handle = marklet_daemon::start_relay_connector(state.clone(), conn_cfg, stop_tok);
+        println!("Marklet outbound relay connector active -> {r_url}");
+    }
+
     println!("State DB: {}", marklet_home.join("state.db").display());
 
     tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
     state.shutdown().await;
     let _ = std::fs::remove_file(marklet_home.join("daemon.json"));
+    Ok(())
+}
+
+pub(super) async fn cmd_relay(
+    host: String,
+    port: u16,
+    config_path: Option<PathBuf>,
+    daemon_token: Option<String>,
+    task_ttl: Option<String>,
+    heartbeat_timeout: Option<String>,
+) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let resolver = SecretResolver::new(marklet_home, None);
+    let redactor = SecretRedactor::new();
+
+    let yaml_cfg = if let Some(path) = config_path {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read relay config `{}`: {e}", path.display()))?;
+        marklet_core::config::gateway::parse_relay_yaml(&raw, &path.display().to_string())?
+    } else {
+        Default::default()
+    };
+
+    let mut daemon_tokens = Vec::new();
+    for raw_tok in yaml_cfg.daemon_tokens {
+        let resolved = resolver
+            .resolve_secret_ref(&raw_tok, &redactor)
+            .map_err(|e| format!("failed to resolve relay daemon token: {e}"))?;
+        if !resolved.trim().is_empty() {
+            daemon_tokens.push(resolved);
+        }
+    }
+    if let Some(cli_tok) = daemon_token
+        .or_else(|| std::env::var("MARKLET_RELAY_DAEMON_TOKEN").ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let resolved = resolver
+            .resolve_secret_ref(&cli_tok, &redactor)
+            .map_err(|e| format!("failed to resolve --daemon-token: {e}"))?;
+        if !resolved.trim().is_empty() {
+            daemon_tokens.push(resolved);
+        }
+    }
+    let generated_daemon_token = if daemon_tokens.is_empty() {
+        let tok = format!("rlytok_{}", uuid::Uuid::new_v4().simple());
+        daemon_tokens.push(tok.clone());
+        Some(tok)
+    } else {
+        None
+    };
+
+    let mut caller_tokens = Vec::new();
+    for entry in yaml_cfg.caller_tokens {
+        if !entry.enabled {
+            continue;
+        }
+        let actor = marklet_core::config::gateway::parse_gateway_actor(&entry)?;
+        let secret = resolver
+            .resolve_secret_ref(&entry.token, &redactor)
+            .map_err(|e| format!("failed to resolve relay caller token: {e}"))?;
+        caller_tokens.push(marklet_daemon::RelayCallerToken::from_secret(
+            actor, &secret,
+        )?);
+    }
+
+    let eff_ttl_ms = match task_ttl.or(yaml_cfg.task_ttl) {
+        Some(raw) => marklet_core::config::workflow::parse_duration_ms(
+            &raw,
+            50,
+            30 * 86_400_000,
+        )?
+        .1,
+        None => marklet_core::config::gateway::DEFAULT_RELAY_TASK_TTL_MS,
+    };
+    let eff_hb_ms = match heartbeat_timeout.or(yaml_cfg.heartbeat_timeout) {
+        Some(raw) => marklet_core::config::workflow::parse_duration_ms(&raw, 100, 3_600_000)?.1,
+        None => marklet_core::config::gateway::DEFAULT_RELAY_HEARTBEAT_TIMEOUT_MS,
+    };
+
+    let eff_host = if host != "127.0.0.1" {
+        host
+    } else {
+        yaml_cfg.host.unwrap_or(host)
+    };
+    let eff_port = if port != marklet_core::config::gateway::DEFAULT_RELAY_PORT {
+        port
+    } else {
+        yaml_cfg.port.unwrap_or(port)
+    };
+
+    let (bound_addr, relay_state, _handle) = marklet_daemon::start_relay_server(
+        marklet_daemon::RelayConfig {
+            host: eff_host,
+            port: eff_port,
+            daemon_tokens,
+            caller_tokens,
+            task_ttl_ms: eff_ttl_ms,
+            heartbeat_timeout_ms: eff_hb_ms,
+            agent_name: yaml_cfg.agent_name,
+            agent_version: yaml_cfg.agent_version,
+            agent_description: yaml_cfg.agent_description,
+            public_url: yaml_cfg.public_url,
+        },
+    )
+    .await?;
+
+    println!("Marklet store-and-forward Relay listening at http://{bound_addr}");
+    if let Some(tok) = generated_daemon_token {
+        println!("Generated daemon enrollment token (pass via --relay-token or MARKLET_RELAY_DAEMON_TOKEN): {tok}");
+    }
+
+    tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
+    relay_state.shutdown().await;
     Ok(())
 }
 

@@ -7,18 +7,21 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::{Method, Request};
+use axum::http::{Method, Request, StatusCode};
+use axum::middleware::Next;
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Router;
+use marklet_core::config::actors::Actor;
+use marklet_core::config::gateway::GatewayConfigFile;
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
 use tower_http::cors::CorsLayer;
 
 use crate::DaemonState;
 
-/// Builds the isolated external gateway Axum router (MCP + A2A only, zero `/api/v1/*` routes).
-pub fn router(state: Arc<DaemonState>) -> Router {
-    let authed_routes = Router::new()
+fn gateway_routes() -> Router<Arc<DaemonState>> {
+    Router::new()
         .route("/.well-known/agent.json", get(a2a::handle_agent_card_unscoped))
         .route(
             "/workspaces/{id}/.well-known/agent.json",
@@ -38,13 +41,45 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         )
         .route("/a2a", post(a2a::handle_a2a_unscoped))
         .route("/workspaces/{id}/a2a", post(a2a::handle_a2a_scoped))
+}
+
+/// Builds the isolated external gateway Axum router (MCP + A2A only, zero `/api/v1/*` routes).
+pub fn router(state: Arc<DaemonState>) -> Router {
+    gateway_routes()
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_gateway_auth,
-        ));
-
-    authed_routes
+        ))
         .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+/// In-process gateway router for trusted outbound Relay-authenticated callers (never bound to a socket).
+pub(crate) fn router_for_relay_actor(
+    state: Arc<DaemonState>,
+    actor: Actor,
+    config: GatewayConfigFile,
+) -> Router {
+    let ctx = auth::GatewayAuthContext { actor, config };
+    gateway_routes()
+        .route_layer(axum::middleware::from_fn(
+            move |mut req: Request<Body>, next: Next| {
+                let ctx = ctx.clone();
+                async move {
+                    if ctx.actor.is_local() || ctx.actor.id.eq_ignore_ascii_case("local") {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            crate::Json(serde_json::json!({
+                                "error": "unauthorized: external gateway forbids `local` actors"
+                            })),
+                        )
+                            .into_response();
+                    }
+                    req.extensions_mut().insert(ctx);
+                    next.run(req).await
+                }
+            },
+        ))
         .with_state(state)
 }
 

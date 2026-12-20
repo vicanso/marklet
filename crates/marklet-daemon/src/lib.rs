@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 pub mod gateway;
+pub mod relay;
 pub mod routes;
 pub mod services;
 
@@ -38,6 +39,10 @@ use tokio_util::sync::CancellationToken;
 pub use crate::services::ServiceManager;
 pub use gateway::{router as gateway_router, start_gateway_server};
 pub use json::Json;
+pub use relay::{
+    build_sanitized_catalog, relay_router, start_relay_connector, start_relay_server,
+    RelayCallerToken, RelayConfig, RelayConnectorConfig, RelayState,
+};
 
 pub use state_panels::{DaemonPanelEntry, PanelSourceResponse};
 pub use triggers_and_scheduler::{evaluate_schedule_rule_due, ScheduleRuleTickDecision};
@@ -107,6 +112,7 @@ pub struct DaemonState {
     pub(crate) _scheduler_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub(crate) _lease_renew_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub(crate) _lease_adopt_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
+    pub relay_stop: RwLock<Option<CancellationToken>>,
     pub(crate) panel_sessions:
         RwLock<HashMap<(String, String), marklet_core::panels::PanelSessionHandle>>,
     pub(crate) active_panel_workspace: RwLock<Option<String>>,

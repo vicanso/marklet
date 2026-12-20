@@ -22,7 +22,7 @@ use super::core::{
     resolve_published_target, resolve_workspace_ids, GatewayError, PublishedWorkflowView,
 };
 
-const OPERATOR_WAIT_MESSAGE: &str = "Waiting for local operator";
+pub(crate) const OPERATOR_WAIT_MESSAGE: &str = "Waiting for local operator";
 
 pub fn map_run_status_to_a2a_state(status: RunStatus) -> &'static str {
     match status {
@@ -35,7 +35,7 @@ pub fn map_run_status_to_a2a_state(status: RunStatus) -> &'static str {
     }
 }
 
-fn detail_waiting_for_operator(detail: &RunDetail) -> bool {
+pub(crate) fn detail_waiting_for_operator(detail: &RunDetail) -> bool {
     matches!(
         detail.run.status,
         RunStatus::WaitingApproval | RunStatus::WaitingInput
@@ -429,7 +429,7 @@ async fn handle_a2a_inner(
     }
 }
 
-fn extract_skill_name(params: &Value) -> Option<String> {
+pub(crate) fn extract_skill_name(params: &Value) -> Option<String> {
     let candidates = [
         params.get("skillId"),
         params.get("skill_id"),
@@ -451,7 +451,7 @@ fn extract_skill_name(params: &Value) -> Option<String> {
     None
 }
 
-fn extract_context_id(params: &Value) -> String {
+pub(crate) fn extract_context_id(params: &Value) -> String {
     let candidates = [
         params.pointer("/message/contextId"),
         params.get("contextId"),
@@ -469,7 +469,7 @@ fn extract_context_id(params: &Value) -> String {
     format!("sess_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
 }
 
-fn extract_a2a_input(params: &Value, wf: &ParsedWorkflow) -> Result<Value, GatewayError> {
+pub(crate) fn extract_a2a_input(params: &Value, wf: &ParsedWorkflow) -> Result<Value, GatewayError> {
     if let Some(explicit_input) = params.get("input") {
         if !explicit_input.is_null() {
             if explicit_input.is_object() {
@@ -546,7 +546,7 @@ fn extract_a2a_input(params: &Value, wf: &ParsedWorkflow) -> Result<Value, Gatew
     Ok(json!({}))
 }
 
-async fn resolve_a2a_target(
+pub(crate) async fn resolve_a2a_target(
     state: &DaemonState,
     workspace_id: Option<&str>,
     auth: &GatewayAuthContext,
@@ -605,7 +605,7 @@ async fn start_a2a_run(
     Ok((target, context_id, run))
 }
 
-async fn is_run_or_descendant(
+pub(crate) async fn is_run_or_descendant(
     state: &DaemonState,
     root_trace_id: &str,
     candidate_trace_id: &str,
