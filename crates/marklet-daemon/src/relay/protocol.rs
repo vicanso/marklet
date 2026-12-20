@@ -4,6 +4,10 @@ use marklet_core::config::actors::Actor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Maximum raw JSON-RPC payload size on `/relay/{id}` and WebSocket forward/offline frames (`900 KiB`),
+/// leaving safe headroom beneath Cloudflare Durable Object's `1 MiB` WebSocket Hibernation frame limit.
+pub const MAX_RELAY_BODY_BYTES: usize = 921_600;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayTokenVerifier {
     pub actor: Actor,
@@ -49,113 +53,134 @@ pub struct RelaySanitizedCatalog {
     pub token_verifiers: Vec<RelayTokenVerifier>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayRegisterRequest {
-    pub peer_id: String,
-    pub catalog: RelaySanitizedCatalog,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayRegisterResponse {
-    pub session_id: String,
-    pub inbox_pending: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayHeartbeatRequest {
-    pub peer_id: String,
-    pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub catalog: Option<RelaySanitizedCatalog>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayDisconnectRequest {
-    pub peer_id: String,
-    pub session_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayForwardRequest {
-    pub request_id: String,
-    pub method: String,
-    pub path: String,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verified_actor: Option<Actor>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayForwardResponse {
-    pub request_id: String,
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayForwardStreamHead {
-    pub request_id: String,
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayForwardStreamChunk {
-    pub request_id: String,
-    pub data: String,
-    pub done: bool,
-}
-
+/// WebSocket JSON frames sent from a Marklet daemon (`connector`) to the Hub (`GET /ws?id={agent_id}`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum RelayTunnelEvent {
-    ForwardRequest(RelayForwardRequest),
-    InboxAvailable { pending: usize },
-    InboxCancel { task_id: String, local_trace_id: Option<String> },
+pub enum HubClientFrame {
+    Register {
+        #[serde(default)]
+        lan_urls: Vec<String>,
+        #[serde(default)]
+        card: Value,
+        #[serde(default)]
+        mcp_tools: Vec<Value>,
+        #[serde(default)]
+        token_verifiers: Vec<RelayTokenVerifier>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog: Option<RelaySanitizedCatalog>,
+    },
+    ForwardRes {
+        request_id: String,
+        status: u16,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        body_b64: String,
+    },
+    StreamStart {
+        request_id: String,
+        status: u16,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+    },
+    StreamChunk {
+        request_id: String,
+        data: String,
+    },
+    StreamEnd {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    OfflineAck {
+        task_id: String,
+        status: String,
+        task_json: Value,
+        terminal: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_trace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    TaskSync {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_id: Option<String>,
+        state: String,
+        task_json: Value,
+        terminal: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_trace_id: Option<String>,
+    },
     Ping,
 }
 
+/// WebSocket JSON frames sent from the Hub to a connected Marklet daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayInboxPullRequest {
-    pub peer_id: String,
-    pub session_id: String,
-    #[serde(default = "default_pull_limit")]
-    pub limit: usize,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HubServerFrame {
+    Registered {
+        agent_id: String,
+        egress_hash: String,
+        inbox_pending: usize,
+        pki_version: u64,
+    },
+    ForwardReq {
+        request_id: String,
+        method: String,
+        path: String,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        body_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_id: Option<String>,
+        /// Populated ONLY when Hub verified a Hub-local static `RelayCallerToken`.
+        /// Always `None` for EdDSA JWT callers so the target performs full local verification.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verified_actor: Option<Actor>,
+    },
+    OfflineTask {
+        task_id: String,
+        caller_id: String,
+        auth_header: String,
+        payload: String,
+        enqueued_at: i64,
+        /// Populated ONLY when Hub verified a Hub-local static `RelayCallerToken`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verified_actor: Option<Actor>,
+    },
+    PkiRevoked {
+        agent_id: String,
+        revoked_at: i64,
+    },
+    InboxCancel {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_trace_id: Option<String>,
+    },
+    Pong,
 }
 
-fn default_pull_limit() -> usize {
-    16
+/// Request payload for `PUT /admin/agents/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminAgentUpsertRequest {
+    pub public_key: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
 }
 
+/// Sanitized agent metadata returned by `GET /agents` and `GET /agents/{id}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayPulledTask {
-    pub task_id: String,
+pub struct HubAgentRecordView {
+    pub agent_id: String,
+    pub public_key: String,
+    pub status: String,
+    pub egress_hash: String,
+    pub lan_urls: Vec<String>,
+    pub card: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skill_id: Option<String>,
-    pub context_id: String,
-    pub actor: Actor,
-    pub params: Value,
-    pub created_at: String,
-    pub expires_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayInboxPullResponse {
-    pub tasks: Vec<RelayPulledTask>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayInboxSyncRequest {
-    pub peer_id: String,
-    pub session_id: String,
-    pub task_id: String,
-    pub state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_trace_id: Option<String>,
-    pub task_json: Value,
-    pub terminal: bool,
+    pub display_name: Option<String>,
+    pub online: bool,
+    pub updated_at: i64,
 }

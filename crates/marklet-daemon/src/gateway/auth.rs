@@ -115,7 +115,7 @@ pub(super) async fn require_gateway_auth(
                 ));
             }
         };
-        let pki = state.get_pki_directory().await;
+        let pki = state.refresh_pki_from_hub_on_miss(&cfg, &presented).await;
         let now_secs = Utc::now().timestamp();
         let claims = match verify_live_eddsa_jwt(
             &presented,

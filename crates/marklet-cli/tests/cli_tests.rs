@@ -1734,3 +1734,252 @@ fn cli_identity_init_and_show() {
         .unwrap()
         .starts_with("SHA256:"));
 }
+
+struct ChildGuard(Option<std::process::Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn free_local_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn wait_http_ok(addr: std::net::SocketAddr) {
+    use std::io::{Read, Write};
+    for _ in 0..80 {
+        if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+            &addr,
+            std::time::Duration::from_millis(100),
+        ) {
+            let _ = stream.write_all(
+                b"GET /_relay/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            );
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+            if buf.starts_with("HTTP/1.1 200") {
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("timed out waiting for HTTP {addr}");
+}
+
+#[test]
+fn cli_hub_relay_db_and_serve_flags() {
+    let bin = env!("CARGO_BIN_EXE_marklet");
+    let hub_home = TempDirGuard::new("marklet_cli_hub_home");
+    let peer_home = TempDirGuard::new("marklet_cli_peer_home");
+    let db_path = hub_home.path().join("hub.db");
+    let admin_tok = "cli-hub-admin-secret";
+
+    // Initialize peer identity
+    let init_peer = Command::new(bin)
+        .env("MARKLET_HOME", peer_home.path())
+        .args(["identity", "init", "--agent-id", "cli-peer-node", "--json"])
+        .output()
+        .unwrap();
+    assert!(init_peer.status.success());
+    let peer_id_json: serde_json::Value = serde_json::from_slice(&init_peer.stdout).unwrap();
+    let peer_pk = peer_id_json["public_key"].as_str().unwrap().to_string();
+
+    // Start `marklet relay --db --admin-token`
+    let relay_port = free_local_port();
+    let relay_url = format!("http://127.0.0.1:{relay_port}");
+    let relay_child = Command::new(bin)
+        .env("MARKLET_HOME", hub_home.path())
+        .args([
+            "relay",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &relay_port.to_string(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--admin-token",
+            admin_tok,
+        ])
+        .spawn()
+        .unwrap();
+    let mut relay_guard = ChildGuard(Some(relay_child));
+    wait_http_ok(std::net::SocketAddr::from(([127, 0, 0, 1], relay_port)));
+
+    // `marklet hub allow`
+    let allow_out = Command::new(bin)
+        .env("MARKLET_HOME", hub_home.path())
+        .args([
+            "hub",
+            "allow",
+            "cli-peer-node",
+            "--public-key",
+            &peer_pk,
+            "--hub-url",
+            &relay_url,
+            "--admin-token",
+            admin_tok,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        allow_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&allow_out.stderr)
+    );
+    let allow_val: serde_json::Value = serde_json::from_slice(&allow_out.stdout).unwrap();
+    assert_eq!(allow_val["agent_id"], serde_json::json!("cli-peer-node"));
+    assert_eq!(allow_val["status"], serde_json::json!("active"));
+
+    // Start `marklet serve --hub-url --agent-id`
+    let serve_port = free_local_port();
+    let serve_child = Command::new(bin)
+        .env("MARKLET_HOME", peer_home.path())
+        .args([
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &serve_port.to_string(),
+            "--hub-url",
+            &relay_url,
+            "--agent-id",
+            "cli-peer-node",
+        ])
+        .spawn()
+        .unwrap();
+    let mut serve_guard = ChildGuard(Some(serve_child));
+
+    // Poll `marklet hub agents --json` until cli-peer-node reports online=true
+    let mut saw_online = false;
+    for _ in 0..80 {
+        let agents_out = Command::new(bin)
+            .env("MARKLET_HOME", hub_home.path())
+            .args([
+                "hub",
+                "agents",
+                "--hub-url",
+                &relay_url,
+                "--admin-token",
+                admin_tok,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        if agents_out.status.success() {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&agents_out.stdout) {
+                if val["agents"]
+                    .as_array()
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|a| a["agent_id"] == "cli-peer-node" && a["online"] == true)
+                    })
+                {
+                    saw_online = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(75));
+    }
+    assert!(saw_online, "expected cli-peer-node online via marklet serve --hub-url");
+
+    // Stop serve and restart relay on the SAME --db path to verify SQLite persistence
+    if let Some(mut c) = serve_guard.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    if let Some(mut c) = relay_guard.0.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+
+    let relay_port2 = free_local_port();
+    let relay_url2 = format!("http://127.0.0.1:{relay_port2}");
+    let relay_child2 = Command::new(bin)
+        .env("MARKLET_HOME", hub_home.path())
+        .args([
+            "relay",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &relay_port2.to_string(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--admin-token",
+            admin_tok,
+        ])
+        .spawn()
+        .unwrap();
+    let _relay_guard2 = ChildGuard(Some(relay_child2));
+    wait_http_ok(std::net::SocketAddr::from(([127, 0, 0, 1], relay_port2)));
+
+    let agents_after_restart = Command::new(bin)
+        .env("MARKLET_HOME", hub_home.path())
+        .args([
+            "hub",
+            "agents",
+            "--hub-url",
+            &relay_url2,
+            "--admin-token",
+            admin_tok,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(agents_after_restart.status.success());
+    let after_val: serde_json::Value =
+        serde_json::from_slice(&agents_after_restart.stdout).unwrap();
+    assert!(after_val["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["agent_id"] == "cli-peer-node"));
+
+    // `marklet hub revoke`
+    let revoke_out = Command::new(bin)
+        .env("MARKLET_HOME", hub_home.path())
+        .args([
+            "hub",
+            "revoke",
+            "cli-peer-node",
+            "--hub-url",
+            &relay_url2,
+            "--admin-token",
+            admin_tok,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(revoke_out.status.success());
+    let revoke_val: serde_json::Value = serde_json::from_slice(&revoke_out.stdout).unwrap();
+    assert_eq!(revoke_val["status"], serde_json::json!("revoked"));
+
+    let agents_after_revoke = Command::new(bin)
+        .env("MARKLET_HOME", hub_home.path())
+        .args([
+            "hub",
+            "agents",
+            "--hub-url",
+            &relay_url2,
+            "--admin-token",
+            admin_tok,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(agents_after_revoke.status.success());
+    let revoked_list: serde_json::Value =
+        serde_json::from_slice(&agents_after_revoke.stdout).unwrap();
+    assert!(!revoked_list["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["agent_id"] == "cli-peer-node"));
+}

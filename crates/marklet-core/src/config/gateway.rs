@@ -176,6 +176,15 @@ impl GatewayConfigFile {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| identity.agent_id())
     }
+
+    /// Resolves the advertised LAN HTTP gateway port (`hub.lan_port` -> `port` -> `17892`).
+    pub fn effective_lan_port(&self) -> u16 {
+        self.hub
+            .as_ref()
+            .and_then(|h| h.lan_port)
+            .or(self.port)
+            .unwrap_or(DEFAULT_GATEWAY_PORT)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +195,10 @@ pub struct RelayYamlFile {
     pub port: Option<u16>,
     #[serde(default)]
     pub daemon_tokens: Vec<String>,
+    #[serde(default)]
+    pub admin_tokens: Vec<String>,
+    #[serde(default, alias = "db", skip_serializing_if = "Option::is_none")]
+    pub db_path: Option<String>,
     #[serde(default, alias = "tokens")]
     pub caller_tokens: Vec<GatewayTokenEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

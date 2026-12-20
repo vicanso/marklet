@@ -65,7 +65,8 @@ pub(super) async fn cmd_serve(
     workspace: Option<PathBuf>,
     gateway_host: Option<String>,
     gateway_port: Option<u16>,
-    relay_url: Option<String>,
+    hub_url: Option<String>,
+    agent_id: Option<String>,
     relay_token: Option<String>,
 ) -> Result<(), String> {
     let marklet_home = default_marklet_home();
@@ -77,6 +78,8 @@ pub(super) async fn cmd_serve(
         approval_timeout_ms: marklet_core::config::workflow::DEFAULT_APPROVAL_TIMEOUT_MS,
     })
     .await?;
+
+    state.set_cli_agent_id_override(agent_id.clone()).await?;
 
     if let Some(ws_path) = workspace {
         let _ = state
@@ -91,27 +94,29 @@ pub(super) async fn cmd_serve(
     let cfg_gw_enabled = gw_cfg
         .enabled
         .unwrap_or_else(|| gw_cfg.port.is_some() || gw_cfg.host.is_some());
+    let mut bound_gw_port: Option<u16> = None;
     if cli_gw_requested || cfg_gw_enabled {
         let eff_gw_host = gateway_host
-            .or(gw_cfg.host)
+            .or_else(|| gw_cfg.host.clone())
             .unwrap_or_else(|| "127.0.0.1".to_string());
         let eff_gw_port = gateway_port
             .or(gw_cfg.port)
             .unwrap_or(marklet_core::config::gateway::DEFAULT_GATEWAY_PORT);
         let (gw_addr, _gw_handle) =
             marklet_daemon::start_gateway_server(state.clone(), &eff_gw_host, eff_gw_port).await?;
+        bound_gw_port = Some(gw_addr.port());
         println!("Marklet external gateway listening at http://{gw_addr}");
     }
 
-    let relay_cfg = gw_cfg.relay.unwrap_or_default();
-    let eff_relay_url = relay_url
+    let hub_cfg = gw_cfg.effective_hub().unwrap_or_default();
+    let eff_hub_url = hub_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or_else(|| {
-            if relay_cfg.enabled.unwrap_or(true) {
-                relay_cfg
+            if hub_cfg.enabled.unwrap_or(true) {
+                hub_cfg
                     .url
                     .as_deref()
                     .map(str::trim)
@@ -121,42 +126,54 @@ pub(super) async fn cmd_serve(
                 None
             }
         });
-    if let Some(r_url) = eff_relay_url {
+    if let Some(h_url) = eff_hub_url {
         let resolver = SecretResolver::new(marklet_home.clone(), None);
         let redactor = SecretRedactor::new();
         let raw_tok = relay_token
-            .or(relay_cfg.token)
-            .or_else(|| std::env::var("MARKLET_RELAY_DAEMON_TOKEN").ok())
-            .ok_or_else(|| {
-                "relay connection configured without a token (pass --relay-token, set gateway.yaml relay.token, or set MARKLET_RELAY_DAEMON_TOKEN)".to_string()
-            })?;
-        let resolved_tok = resolver
-            .resolve_secret_ref(&raw_tok, &redactor)
-            .map_err(|e| format!("failed to resolve relay token: {e}"))?;
+            .or(hub_cfg.token.clone())
+            .or_else(|| std::env::var("MARKLET_RELAY_DAEMON_TOKEN").ok());
+        let resolved_tok = match raw_tok.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => resolver
+                .resolve_secret_ref(raw, &redactor)
+                .map_err(|e| format!("failed to resolve relay token: {e}"))?,
+            None => String::new(),
+        };
+        let eff_agent_id = state.effective_agent_id(&gw_cfg).await?;
         let stop_tok = tokio_util::sync::CancellationToken::new();
         {
             let mut guard = state.relay_stop.write().await;
             *guard = Some(stop_tok.clone());
         }
         let conn_cfg = marklet_daemon::RelayConnectorConfig {
-            relay_url: r_url.clone(),
+            relay_url: h_url.clone(),
             relay_token: resolved_tok,
-            peer_id: relay_cfg
+            agent_id: Some(eff_agent_id.clone()),
+            peer_id: hub_cfg
                 .peer_id
+                .clone()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "default".to_string()),
+                .unwrap_or_else(|| eff_agent_id.clone()),
+            lan_advertise: hub_cfg.lan_advertise.unwrap_or(true),
+            lan_port: hub_cfg.lan_port.or(bound_gw_port).or(gw_cfg.port),
+            exclude_vpn_lan: hub_cfg.exclude_vpn_lan.unwrap_or(true),
+            offline_task_ttl: Some(std::time::Duration::from_secs(
+                hub_cfg.effective_offline_task_ttl_secs() as u64,
+            )),
+            pki_cache_ttl: Some(std::time::Duration::from_secs(
+                hub_cfg.effective_pki_cache_ttl_secs(),
+            )),
             heartbeat_interval: std::time::Duration::from_millis(
-                relay_cfg.heartbeat_interval_ms.unwrap_or(10_000),
+                hub_cfg.heartbeat_interval_ms.unwrap_or(10_000),
             ),
             reconnect_interval: std::time::Duration::from_millis(
-                relay_cfg.reconnect_interval_ms.unwrap_or(2_000),
+                hub_cfg.reconnect_interval_ms.unwrap_or(2_000),
             ),
             inbox_poll_interval: std::time::Duration::from_millis(
-                relay_cfg.inbox_poll_interval_ms.unwrap_or(2_000),
+                hub_cfg.inbox_poll_interval_ms.unwrap_or(2_000),
             ),
         };
         let _relay_handle = marklet_daemon::start_relay_connector(state.clone(), conn_cfg, stop_tok);
-        println!("Marklet outbound relay connector active -> {r_url}");
+        println!("Marklet outbound Hub connector active (`{eff_agent_id}`) -> {h_url}");
     }
 
     println!("State DB: {}", marklet_home.join("state.db").display());
@@ -167,10 +184,13 @@ pub(super) async fn cmd_serve(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn cmd_relay(
     host: String,
     port: u16,
     config_path: Option<PathBuf>,
+    db_path: Option<PathBuf>,
+    admin_token: Option<String>,
     daemon_token: Option<String>,
     task_ttl: Option<String>,
     heartbeat_timeout: Option<String>,
@@ -185,6 +205,34 @@ pub(super) async fn cmd_relay(
         marklet_core::config::gateway::parse_relay_yaml(&raw, &path.display().to_string())?
     } else {
         Default::default()
+    };
+
+    let mut admin_tokens = Vec::new();
+    for raw_tok in yaml_cfg.admin_tokens {
+        let resolved = resolver
+            .resolve_secret_ref(&raw_tok, &redactor)
+            .map_err(|e| format!("failed to resolve relay admin token: {e}"))?;
+        if !resolved.trim().is_empty() {
+            admin_tokens.push(resolved);
+        }
+    }
+    if let Some(cli_adm) = admin_token
+        .or_else(|| std::env::var("MARKLET_HUB_ADMIN_TOKEN").ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let resolved = resolver
+            .resolve_secret_ref(&cli_adm, &redactor)
+            .map_err(|e| format!("failed to resolve --admin-token: {e}"))?;
+        if !resolved.trim().is_empty() {
+            admin_tokens.push(resolved);
+        }
+    }
+    let generated_admin_token = if admin_tokens.is_empty() {
+        let tok = format!("hubadm_{}", uuid::Uuid::new_v4().simple());
+        admin_tokens.push(tok.clone());
+        Some(tok)
+    } else {
+        None
     };
 
     let mut daemon_tokens = Vec::new();
@@ -253,11 +301,14 @@ pub(super) async fn cmd_relay(
     } else {
         yaml_cfg.port.unwrap_or(port)
     };
+    let eff_db_path = db_path.or_else(|| yaml_cfg.db_path.map(PathBuf::from));
 
     let (bound_addr, relay_state, _handle) = marklet_daemon::start_relay_server(
         marklet_daemon::RelayConfig {
             host: eff_host,
             port: eff_port,
+            db_path: eff_db_path.clone(),
+            admin_tokens,
             daemon_tokens,
             caller_tokens,
             task_ttl_ms: eff_ttl_ms,
@@ -266,13 +317,20 @@ pub(super) async fn cmd_relay(
             agent_version: yaml_cfg.agent_version,
             agent_description: yaml_cfg.agent_description,
             public_url: yaml_cfg.public_url,
+            egress_salt: None,
         },
     )
     .await?;
 
-    println!("Marklet store-and-forward Relay listening at http://{bound_addr}");
+    println!("Marklet Hub/Relay listening at http://{bound_addr}");
+    if let Some(ref dbp) = eff_db_path {
+        println!("Hub SQLite DB: {}", dbp.display());
+    }
+    if let Some(tok) = generated_admin_token {
+        println!("Generated Hub admin token (pass via --admin-token or MARKLET_HUB_ADMIN_TOKEN): {tok}");
+    }
     if let Some(tok) = generated_daemon_token {
-        println!("Generated daemon enrollment token (pass via --relay-token or MARKLET_RELAY_DAEMON_TOKEN): {tok}");
+        println!("Generated legacy daemon enrollment token (pass via --relay-token or MARKLET_RELAY_DAEMON_TOKEN): {tok}");
     }
 
     tokio::signal::ctrl_c().await.map_err(|e| e.to_string())?;
@@ -1279,4 +1337,233 @@ pub(super) fn cmd_identity_show(json_out: bool) -> Result<(), String> {
         marklet_core::config::identity::validate_agent_id(gw_cfg.effective_agent_id(&identity))
             .unwrap_or_else(|_| identity.agent_id().to_string());
     print_identity_output(&identity, &effective_agent_id, &marklet_home, json_out)
+}
+
+fn resolve_cli_hub_url(
+    marklet_home: &Path,
+    hub_url_arg: Option<String>,
+) -> Result<(String, marklet_core::config::gateway::GatewayConfigFile), String> {
+    let resolver = SecretResolver::new(marklet_home.to_path_buf(), None);
+    let redactor = SecretRedactor::new();
+    let (gw_cfg, _) =
+        marklet_core::config::gateway::load_gateway_runtime(marklet_home, &resolver, &redactor);
+
+    let url = hub_url_arg
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var("MARKLET_HUB_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            gw_cfg
+                .effective_hub()
+                .and_then(|h| h.url)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            "Hub URL not configured (pass --hub-url, set MARKLET_HUB_URL, or configure hub.url in gateway.yaml)".to_string()
+        })?;
+    Ok((url.trim_end_matches('/').to_string(), gw_cfg))
+}
+
+fn resolve_cli_hub_admin_token(
+    marklet_home: &Path,
+    gw_cfg: &marklet_core::config::gateway::GatewayConfigFile,
+    admin_token_arg: Option<String>,
+) -> Result<String, String> {
+    let resolver = SecretResolver::new(marklet_home.to_path_buf(), None);
+    let redactor = SecretRedactor::new();
+    let raw = admin_token_arg
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var("MARKLET_HUB_ADMIN_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            gw_cfg
+                .effective_hub()
+                .and_then(|h| h.admin_token)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            "Hub admin token not configured (pass --admin-token, set MARKLET_HUB_ADMIN_TOKEN, or configure hub.admin_token in gateway.yaml)".to_string()
+        })?;
+    let resolved = resolver
+        .resolve_secret_ref(&raw, &redactor)
+        .map_err(|e| format!("failed to resolve Hub admin token: {e}"))?;
+    let trimmed = resolved.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Hub admin token cannot be empty".to_string());
+    }
+    Ok(trimmed)
+}
+
+pub(super) async fn cmd_hub_allow(
+    agent_id: &str,
+    public_key: &str,
+    display_name: Option<String>,
+    hub_url: Option<String>,
+    admin_token: Option<String>,
+    json_out: bool,
+) -> Result<(), String> {
+    let clean_id = marklet_core::config::identity::validate_agent_id(agent_id)?;
+    let _ = marklet_core::config::identity::parse_ed25519_public_key(public_key)?;
+    let marklet_home = default_marklet_home();
+    let (base_url, gw_cfg) = resolve_cli_hub_url(&marklet_home, hub_url)?;
+    let token = resolve_cli_hub_admin_token(&marklet_home, &gw_cfg, admin_token)?;
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut body = json!({
+        "public_key": public_key.trim(),
+        "status": "active",
+    });
+    if let Some(dn) = display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body["display_name"] = json!(dn);
+    }
+
+    let resp = client
+        .put(format!("{base_url}/admin/agents/{clean_id}"))
+        .bearer_auth(&token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("failed to call Hub PUT /admin/agents/{clean_id}: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Hub returned HTTP {}: {text}", status.as_u16()));
+    }
+    let val: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    } else {
+        println!("Allowed agent `{clean_id}` on {base_url} (status: active)");
+    }
+    Ok(())
+}
+
+pub(super) async fn cmd_hub_revoke(
+    agent_id: &str,
+    hub_url: Option<String>,
+    admin_token: Option<String>,
+    json_out: bool,
+) -> Result<(), String> {
+    let clean_id = marklet_core::config::identity::validate_agent_id(agent_id)?;
+    let marklet_home = default_marklet_home();
+    let (base_url, gw_cfg) = resolve_cli_hub_url(&marklet_home, hub_url)?;
+    let token = resolve_cli_hub_admin_token(&marklet_home, &gw_cfg, admin_token)?;
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .delete(format!("{base_url}/admin/agents/{clean_id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| format!("failed to call Hub DELETE /admin/agents/{clean_id}: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Hub returned HTTP {}: {text}", status.as_u16()));
+    }
+    let val: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    } else {
+        let purged = val.get("purged_tasks").and_then(|v| v.as_u64()).unwrap_or(0);
+        println!("Revoked agent `{clean_id}` on {base_url} (purged_tasks: {purged})");
+    }
+    Ok(())
+}
+
+pub(super) async fn cmd_hub_agents(
+    hub_url: Option<String>,
+    admin_token: Option<String>,
+    json_out: bool,
+) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let (base_url, gw_cfg) = resolve_cli_hub_url(&marklet_home, hub_url)?;
+
+    let bearer = if let Ok(adm) = resolve_cli_hub_admin_token(&marklet_home, &gw_cfg, admin_token) {
+        adm
+    } else if let Some(identity) = marklet_core::config::identity::load_identity(&marklet_home)? {
+        let eff_id = gw_cfg.effective_agent_id(&identity);
+        marklet_core::config::identity::sign_request_eddsa_jwt(&identity, Some(eff_id), "hub", b"")?
+    } else {
+        return Err(
+            "cannot authenticate to Hub GET /agents: pass --admin-token or initialize node identity (`marklet identity init`)"
+                .to_string(),
+        );
+    };
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(format!("{base_url}/agents"))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .map_err(|e| format!("failed to call Hub GET /agents: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Hub returned HTTP {}: {text}", status.as_u16()));
+    }
+    let val: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("invalid JSON from Hub: {e}"))?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    let agents = val
+        .get("agents")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if agents.is_empty() {
+        println!("No active agents enrolled on {base_url}");
+        return Ok(());
+    }
+    for agent in agents {
+        let aid = agent.get("agent_id").and_then(|v| v.as_str()).unwrap_or("-");
+        let online = agent.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
+        let pk = agent.get("public_key").and_then(|v| v.as_str()).unwrap_or("");
+        let lans = agent
+            .get("lan_urls")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        println!(
+            "{aid}\tonline={online}\tpublic_key={pk}{}",
+            if lans.is_empty() {
+                String::new()
+            } else {
+                format!("\tlan_urls={lans}")
+            }
+        );
+    }
+    Ok(())
 }

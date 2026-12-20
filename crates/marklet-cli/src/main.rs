@@ -16,9 +16,10 @@ use marklet_core::registry::mcp::run_demo_mcp_stdio_server;
 use marklet_daemon::default_daemon_port;
 
 use commands::{
-    cmd_approve, cmd_check, cmd_export, cmd_human_input, cmd_identity_init, cmd_identity_show,
-    cmd_import, cmd_index, cmd_migrate_jobs, cmd_relay, cmd_runs, cmd_schema, cmd_serve,
-    cmd_sessions, cmd_test, cmd_trace, cmd_types,
+    cmd_approve, cmd_check, cmd_export, cmd_hub_agents, cmd_hub_allow, cmd_hub_revoke,
+    cmd_human_input, cmd_identity_init, cmd_identity_show, cmd_import, cmd_index,
+    cmd_migrate_jobs, cmd_relay, cmd_runs, cmd_schema, cmd_serve, cmd_sessions, cmd_test,
+    cmd_trace, cmd_types,
 };
 use eval_cmd::cmd_eval;
 use run_cmd::cmd_run;
@@ -46,14 +47,17 @@ enum Commands {
         /// Optional external gateway bind port (overrides `<marklet_home>/config/gateway.yaml`)
         #[arg(long)]
         gateway_port: Option<u16>,
-        /// Optional outbound Relay base URL (overrides `<marklet_home>/config/gateway.yaml` `relay.url`)
+        /// Optional outbound Hub/Relay base URL (overrides `<marklet_home>/config/gateway.yaml` `hub.url` / `relay.url`)
+        #[arg(long, alias = "relay-url")]
+        hub_url: Option<String>,
+        /// Optional node `agent_id` override (defaults to `gateway.yaml` `agent_id` or `identity.json`)
         #[arg(long)]
-        relay_url: Option<String>,
-        /// Optional outbound Relay daemon bearer token (overrides `gateway.yaml` `relay.token`)
+        agent_id: Option<String>,
+        /// Optional outbound Relay legacy daemon bearer token (overrides `gateway.yaml` `relay.token`)
         #[arg(long)]
         relay_token: Option<String>,
     },
-    /// Start the store-and-forward Relay service (no workspace secrets, models, or execution)
+    /// Start the unified WS+PKI Hub / store-and-forward Relay service
     Relay {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -62,7 +66,13 @@ enum Commands {
         /// Optional relay YAML configuration file
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Daemon peer bearer token (or set MARKLET_RELAY_DAEMON_TOKEN)
+        /// Optional SQLite database path for Hub persistence (uses a temporary DB when omitted)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Hub PKI admin bearer token (or set MARKLET_HUB_ADMIN_TOKEN)
+        #[arg(long)]
+        admin_token: Option<String>,
+        /// Legacy daemon peer bearer token (or set MARKLET_RELAY_DAEMON_TOKEN)
         #[arg(long)]
         daemon_token: Option<String>,
         /// Expiring inbox task TTL (e.g. 24h, 30m, 5s)
@@ -234,6 +244,48 @@ enum Commands {
         #[command(subcommand)]
         action: IdentityCommands,
     },
+    /// Manage enrolled peer PKI keys and status on a Marklet Hub
+    Hub {
+        #[command(subcommand)]
+        action: HubCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum HubCommands {
+    /// Enroll or rotate an active Ed25519 agent public key on the Hub
+    Allow {
+        agent_id: String,
+        #[arg(long)]
+        public_key: String,
+        #[arg(long)]
+        display_name: Option<String>,
+        #[arg(long)]
+        hub_url: Option<String>,
+        #[arg(long)]
+        admin_token: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an agent's Ed25519 public key on the Hub immediately
+    Revoke {
+        agent_id: String,
+        #[arg(long)]
+        hub_url: Option<String>,
+        #[arg(long)]
+        admin_token: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List enrolled agents and online status from the Hub PKI directory
+    Agents {
+        #[arg(long)]
+        hub_url: Option<String>,
+        #[arg(long)]
+        admin_token: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -268,7 +320,8 @@ async fn main() {
             workspace,
             gateway_host,
             gateway_port,
-            relay_url,
+            hub_url,
+            agent_id,
             relay_token,
         } => {
             cmd_serve(
@@ -277,7 +330,8 @@ async fn main() {
                 workspace,
                 gateway_host,
                 gateway_port,
-                relay_url,
+                hub_url,
+                agent_id,
                 relay_token,
             )
             .await
@@ -286,6 +340,8 @@ async fn main() {
             host,
             port,
             config,
+            db,
+            admin_token,
             daemon_token,
             task_ttl,
             heartbeat_timeout,
@@ -294,6 +350,8 @@ async fn main() {
                 host,
                 port,
                 config,
+                db,
+                admin_token,
                 daemon_token,
                 task_ttl,
                 heartbeat_timeout,
@@ -387,6 +445,27 @@ async fn main() {
                 json,
             } => cmd_identity_init(agent_id, force, json),
             IdentityCommands::Show { json } => cmd_identity_show(json),
+        },
+        Commands::Hub { action } => match action {
+            HubCommands::Allow {
+                agent_id,
+                public_key,
+                display_name,
+                hub_url,
+                admin_token,
+                json,
+            } => cmd_hub_allow(&agent_id, &public_key, display_name, hub_url, admin_token, json).await,
+            HubCommands::Revoke {
+                agent_id,
+                hub_url,
+                admin_token,
+                json,
+            } => cmd_hub_revoke(&agent_id, hub_url, admin_token, json).await,
+            HubCommands::Agents {
+                hub_url,
+                admin_token,
+                json,
+            } => cmd_hub_agents(hub_url, admin_token, json).await,
         },
     };
 

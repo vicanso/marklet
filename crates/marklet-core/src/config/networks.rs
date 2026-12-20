@@ -325,6 +325,123 @@ pub fn list_active_local_interfaces() -> Vec<LocalNetInterface> {
     items
 }
 
+/// Returns `true` if `ip` belongs to the CGNAT overlay mesh range (`100.64.0.0/10`, e.g. Tailscale).
+pub fn is_cgnat_overlay_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 100 && (b & 0b1100_0000) == 64
+}
+
+/// Returns `true` if `ip` is a private RFC1918 IPv4 address (`10/8`, `172.16/12`, `192.168/16`).
+pub fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+/// Returns `true` if `ip` or `iface_name` corresponds to a local container or VM bridge network
+/// (`172.17.0.0/16..=172.31.0.0/16`, `192.168.64.0/18`, or Docker/WSL/VM bridge interfaces).
+pub fn is_virtual_bridge_ipv4(ip: Ipv4Addr, iface_name: &str) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let bridge_cidr =
+        (a == 172 && (17..=31).contains(&b)) || (a == 192 && b == 168 && (64..=127).contains(&c));
+    if bridge_cidr {
+        return true;
+    }
+    let lower = iface_name.trim().to_ascii_lowercase();
+    const BRIDGE_PREFIXES: [&str; 10] = [
+        "docker", "br-", "veth", "virbr", "vmnet", "lxcbr", "lxdbr", "cni", "flannel", "podman",
+    ];
+    if BRIDGE_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    lower.contains("vethernet") || lower.contains("wsl") || lower.contains("vboxnet")
+}
+
+/// Returns `true` when `iface` carries an IPv4 address safe to advertise for LAN peer discovery.
+pub fn is_advertisable_lan_ipv4(iface: &LocalNetInterface, exclude_vpn_lan: bool) -> bool {
+    let IpAddr::V4(v4) = iface.ip else {
+        return false;
+    };
+    if v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+    {
+        return false;
+    }
+    if is_virtual_bridge_ipv4(v4, &iface.name) {
+        return false;
+    }
+    if is_cgnat_overlay_ipv4(v4) {
+        return true;
+    }
+    !(exclude_vpn_lan && iface.is_vpn)
+}
+
+/// Discovers and orders advertisable LAN gateway URLs (`http://<ip>:<lan_port>/a2a`) from `interfaces`.
+/// Orders RFC1918 private LAN addresses first, CGNAT overlay (`100.64.0.0/10`) second, and other
+/// routable IPv4 addresses third while filtering loopback, link-local, and Docker/VM bridge ranges.
+pub fn discover_advertisable_lan_urls_from_interfaces(
+    interfaces: &[LocalNetInterface],
+    lan_port: u16,
+    exclude_vpn_lan: bool,
+) -> Vec<String> {
+    if lan_port == 0 {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(u8, usize, String)> = Vec::new();
+    for (idx, iface) in interfaces.iter().enumerate() {
+        if !is_advertisable_lan_ipv4(iface, exclude_vpn_lan) {
+            continue;
+        }
+        let IpAddr::V4(v4) = iface.ip else {
+            continue;
+        };
+        let tier = if is_rfc1918_ipv4(v4) {
+            0
+        } else if is_cgnat_overlay_ipv4(v4) {
+            1
+        } else {
+            2
+        };
+        candidates.push((tier, idx, format!("http://{v4}:{lan_port}/a2a")));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (_, _, url) in candidates {
+        if seen.insert(url.clone()) {
+            out.push(url);
+        }
+    }
+    out
+}
+
+/// Discovers and filters local IPv4 LAN URLs (`http://<ip>:<lan_port>/a2a`) for Hub registration.
+pub fn discover_advertisable_lan_urls(lan_port: u16, exclude_vpn_lan: bool) -> Vec<String> {
+    let ifaces = list_active_local_interfaces();
+    discover_advertisable_lan_urls_from_interfaces(&ifaces, lan_port, exclude_vpn_lan)
+}
+
+/// Filters a peer's advertised `lan_url` against `egress_hash` equivalence:
+/// skips RFC1918 addresses when `same_egress` is `false` while keeping overlay (`100.64.0.0/10`) URLs.
+pub fn is_lan_url_allowed_for_egress(raw_url: &str, same_egress: bool) -> bool {
+    if same_egress {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    match host.parse::<Ipv4Addr>() {
+        Ok(v4) => is_cgnat_overlay_ipv4(v4) || !is_rfc1918_ipv4(v4),
+        Err(_) => true,
+    }
+}
+
 #[cfg(unix)]
 fn collect_platform_interfaces() -> Vec<LocalNetInterface> {
     use std::ffi::CStr;
@@ -1023,5 +1140,81 @@ networks:
             evaluate_network_profile(&bad_profile, &[], Duration::from_millis(1_000)).await;
         assert!(!res_bad.matched);
         assert_eq!(res_bad.probe_results[0].status_code, Some(502));
+    }
+
+    #[test]
+    fn lan_advertiser_filters_bridges_loopback_link_local_and_honors_vpn_and_cgnat() {
+        let ifaces = vec![
+            LocalNetInterface {
+                name: "lo0".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                is_vpn: false,
+            },
+            LocalNetInterface {
+                name: "en1".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(169, 254, 12, 34)),
+                is_vpn: false,
+            },
+            LocalNetInterface {
+                name: "docker0".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1)),
+                is_vpn: false,
+            },
+            LocalNetInterface {
+                name: "br-abc".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(172, 24, 0, 1)),
+                is_vpn: false,
+            },
+            LocalNetInterface {
+                name: "bridge100".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(192, 168, 64, 1)),
+                is_vpn: false,
+            },
+            LocalNetInterface {
+                name: "tailscale0".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(100, 64, 12, 5)),
+                is_vpn: true,
+            },
+            LocalNetInterface {
+                name: "wg0".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 9)),
+                is_vpn: true,
+            },
+            LocalNetInterface {
+                name: "en0".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
+                is_vpn: false,
+            },
+            LocalNetInterface {
+                name: "en0".to_string(),
+                ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
+                is_vpn: false,
+            },
+        ];
+
+        // With exclude_vpn_lan = true: RFC1918 en0 first, CGNAT tailscale0 second; wg0 & bridges excluded.
+        let strict = discover_advertisable_lan_urls_from_interfaces(&ifaces, 17892, true);
+        assert_eq!(
+            strict,
+            vec![
+                "http://192.168.1.42:17892/a2a".to_string(),
+                "http://100.64.12.5:17892/a2a".to_string(),
+            ]
+        );
+
+        // With exclude_vpn_lan = false: wg0 (10.20.0.9) is also included in RFC1918 tier.
+        let permissive = discover_advertisable_lan_urls_from_interfaces(&ifaces, 17892, false);
+        assert_eq!(
+            permissive,
+            vec![
+                "http://10.20.0.9:17892/a2a".to_string(),
+                "http://192.168.1.42:17892/a2a".to_string(),
+                "http://100.64.12.5:17892/a2a".to_string(),
+            ]
+        );
+
+        assert!(!is_lan_url_allowed_for_egress("http://192.168.1.42:17892/a2a", false));
+        assert!(is_lan_url_allowed_for_egress("http://100.64.12.5:17892/a2a", false));
+        assert!(is_lan_url_allowed_for_egress("http://192.168.1.42:17892/a2a", true));
     }
 }

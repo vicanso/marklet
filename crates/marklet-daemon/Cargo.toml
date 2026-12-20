@@ -9,6 +9,7 @@ sql-remote = ["marklet-core/sql-remote"]
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
 ed25519-dalek.workspace = true
 futures.workspace = true
@@ -17,11 +18,14 @@ notify.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "net", "process"] }
 tokio-stream.workspace = true
+tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 tower.workspace = true
 tower-http.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

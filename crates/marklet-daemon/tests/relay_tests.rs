@@ -1,14 +1,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
 use futures::StreamExt;
 use marklet_core::config::actors::{Actor, ActorKind};
 use marklet_core::config::gateway::{gateway_file_path, parse_relay_yaml};
+use marklet_core::config::identity::{
+    load_or_init_identity, pki_directory_path, sign_eddsa_jwt, sign_request_eddsa_jwt,
+    verify_offline_eddsa_jwt_with_store, NodeIdentity, DEFAULT_OFFLINE_TASK_TTL_SECS,
+};
 use marklet_core::config::secrets::SecretResolver;
 use marklet_core::store::turso::RunListFilter;
 use marklet_daemon::{
-    build_sanitized_catalog, start_http_server, start_relay_connector, start_relay_server,
-    DaemonConfig, DaemonState, RelayCallerToken, RelayConfig, RelayConnectorConfig,
+    build_sanitized_catalog, start_gateway_server, start_http_server, start_relay_connector,
+    start_relay_server, DaemonConfig, DaemonState, RelayCallerToken, RelayConfig,
+    RelayConnectorConfig, MAX_RELAY_BODY_BYTES,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -315,6 +321,7 @@ async fn relay_online_forwarding_offline_mcp_fast_fail_and_a2a_inbox_reconnect_s
             heartbeat_interval: Duration::from_millis(200),
             reconnect_interval: Duration::from_millis(100),
             inbox_poll_interval: Duration::from_millis(100),
+            ..Default::default()
         },
         stop1.clone(),
     );
@@ -603,6 +610,7 @@ async fn relay_online_forwarding_offline_mcp_fast_fail_and_a2a_inbox_reconnect_s
             heartbeat_interval: Duration::from_millis(200),
             reconnect_interval: Duration::from_millis(100),
             inbox_poll_interval: Duration::from_millis(100),
+            ..Default::default()
         },
         stop2.clone(),
     );
@@ -896,6 +904,7 @@ async fn relay_cold_offline_inbox_ttl_expiry_and_offline_cancel_never_execute() 
             heartbeat_interval: Duration::from_millis(150),
             reconnect_interval: Duration::from_millis(100),
             inbox_poll_interval: Duration::from_millis(80),
+            ..Default::default()
         },
         stop.clone(),
     );
@@ -922,4 +931,1049 @@ async fn relay_cold_offline_inbox_ttl_expiry_and_offline_cancel_never_execute() 
     relay_handle.abort();
     mgmt_handle.abort();
     state.shutdown().await;
+}
+
+async fn setup_pki_peer_daemon(
+    agent_id: &str,
+    hub_url: Option<&str>,
+) -> (
+    TempDir,
+    Arc<DaemonState>,
+    NodeIdentity,
+    String,
+    tokio::task::JoinHandle<()>,
+) {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().to_path_buf();
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    let identity = load_or_init_identity(&home, Some(agent_id)).unwrap();
+
+    let hub_block = match hub_url {
+        Some(url) => format!(
+            "hub:\n  enabled: true\n  url: \"{url}\"\n  lan_advertise: false\n  offline_task_ttl: \"24h\"\n"
+        ),
+        None => String::new(),
+    };
+    std::fs::write(
+        gateway_file_path(&home),
+        format!(
+            "default_workspace: starter\nagent_id: \"{agent_id}\"\nagent_name: \"Peer {agent_id}\"\n{hub_block}"
+        ),
+    )
+    .unwrap();
+
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.clone(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 30_000,
+    })
+    .await
+    .expect("peer daemon init");
+
+    let ws = state.store.get_workspace("starter").await.unwrap().unwrap();
+    let ws_dir = std::path::PathBuf::from(&ws.path);
+
+    std::fs::write(
+        ws_dir.join("config/tools.yaml"),
+        r#"tools:
+  - name: echo_json
+    type: ts
+    runtime: sandbox
+    description: Echo JSON payload safely
+    require_approval: false
+    side_effect: false
+    parameters:
+      type: object
+      properties:
+        query:
+          type: string
+    code: |
+      export default async function(input, ctx) {
+        return {
+          echo: input.query ?? "",
+          actor: ctx.run?.actor?.id ?? ""
+        };
+      }
+  - name: slow_stream_echo
+    type: ts
+    runtime: sandbox
+    description: Slow echo for multiplexed SSE stream tests
+    require_approval: false
+    side_effect: false
+    parameters:
+      type: object
+      properties:
+        query:
+          type: string
+        delay_ms:
+          type: integer
+    code: |
+      export default async function(input, ctx) {
+        await new Promise((r) => setTimeout(r, Number(input.delay_ms ?? 30)));
+        return {
+          streamed_echo: input.query ?? "",
+          actor: ctx.run?.actor?.id ?? ""
+        };
+      }
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/eng_echo.md"),
+        r#"---
+name: eng_echo
+description: Pause-free echo for Ed25519 peers
+published: true
+allowed_actors:
+  - "system:*"
+input_schema:
+  type: object
+  required: ["query"]
+  properties:
+    query:
+      type: string
+output_schema:
+  type: object
+  required: ["echo", "actor"]
+  properties:
+    echo:
+      type: string
+    actor:
+      type: string
+steps:
+  - id: run
+    type: tool
+    tool: echo_json
+    args:
+      query: "{{input.query}}"
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_dir.join("workflows/slow_echo.md"),
+        r#"---
+name: slow_echo
+description: Delayed echo workflow for concurrent stream multiplexing
+published: true
+allowed_actors:
+  - "system:*"
+input_schema:
+  type: object
+  required: ["query"]
+  properties:
+    query:
+      type: string
+    delay_ms:
+      type: integer
+output_schema:
+  type: object
+  required: ["streamed_echo", "actor"]
+  properties:
+    streamed_echo:
+      type: string
+    actor:
+      type: string
+steps:
+  - id: run
+    type: tool
+    tool: slow_stream_echo
+    args:
+      query: "{{input.query}}"
+      delay_ms: "{{input.delay_ms}}"
+---
+"#,
+    )
+    .unwrap();
+
+    state.reload_workspace("starter").await.unwrap();
+    let (mgmt_addr, mgmt_handle) = start_http_server(state.clone(), "127.0.0.1", 0, false)
+        .await
+        .unwrap();
+
+    (dir, state, identity, format!("http://{mgmt_addr}"), mgmt_handle)
+}
+
+async fn enroll_hub_agent(
+    client: &reqwest::Client,
+    hub_url: &str,
+    admin_token: &str,
+    agent_id: &str,
+    public_key: &str,
+) {
+    let resp = client
+        .put(format!("{hub_url}/admin/agents/{agent_id}"))
+        .bearer_auth(admin_token)
+        .json(&json!({
+            "public_key": public_key,
+            "status": "active",
+            "display_name": agent_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "enroll {agent_id}");
+}
+
+async fn wait_for_agent_online(
+    client: &reqwest::Client,
+    hub_url: &str,
+    caller: &NodeIdentity,
+    target_id: &str,
+    expected: bool,
+) -> Value {
+    for _ in 0..80 {
+        let jwt = sign_request_eddsa_jwt(caller, None, "hub", b"").unwrap();
+        if let Ok(resp) = client
+            .get(format!("{hub_url}/agents/{target_id}"))
+            .bearer_auth(&jwt)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if val["online"].as_bool() == Some(expected) {
+                        return val;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for agent `{target_id}` online={expected}");
+}
+
+#[tokio::test]
+async fn hub_two_stage_offline_jwt_replay_2h_persistence_and_task_snapshots() {
+    marklet_core::ensure_tls_provider();
+    let db_dir = TempDir::new().unwrap();
+    let db_path = db_dir.path().join("hub-state.db");
+    let admin_tok = "hub-admin-secret-m2";
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let (hub_addr, hub_state, hub_handle) = start_relay_server(RelayConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        db_path: Some(db_path.clone()),
+        admin_tokens: vec![admin_tok.to_string()],
+        task_ttl_ms: 48 * 3_600_000,
+        heartbeat_timeout_ms: 5_000,
+        egress_salt: Some("test-salt-1".to_string()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let hub_url = format!("http://{hub_addr}");
+
+    let alice_dir = TempDir::new().unwrap();
+    let alice_id = load_or_init_identity(alice_dir.path(), Some("agent-alice")).unwrap();
+    let charlie_dir = TempDir::new().unwrap();
+    let charlie_id = load_or_init_identity(charlie_dir.path(), Some("agent-charlie")).unwrap();
+
+    let (_bob_dir, bob_state, bob_id, _bob_mgmt, bob_mgmt_handle) =
+        setup_pki_peer_daemon("agent-bob", Some(&hub_url)).await;
+
+    // Admin endpoint rejects unauthorized calls
+    let unauth_put = client
+        .put(format!("{hub_url}/admin/agents/agent-alice"))
+        .bearer_auth("wrong-admin-token")
+        .json(&json!({ "public_key": alice_id.public_key_b64() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_put.status().as_u16(), 401);
+
+    enroll_hub_agent(&client, &hub_url, admin_tok, "agent-alice", alice_id.public_key_b64()).await;
+    enroll_hub_agent(&client, &hub_url, admin_tok, "agent-bob", bob_id.public_key_b64()).await;
+    enroll_hub_agent(&client, &hub_url, admin_tok, "agent-charlie", charlie_id.public_key_b64()).await;
+
+    // Stage 1 rejections while Bob is offline: expired, wrong aud, tampered body
+    let payload_ok = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "SendMessage",
+        "params": {
+            "id": "tsk_stage1_bad",
+            "skillId": "eng_echo",
+            "message": { "role": "user", "parts": [{ "kind": "data", "data": { "query": "nope" } }] }
+        }
+    }))
+    .unwrap();
+    let now_s = Utc::now().timestamp();
+    let expired_jwt = sign_eddsa_jwt(&alice_id, "agent-bob", &payload_ok, now_s - 100, 30, None).unwrap();
+    assert_eq!(
+        client
+            .post(format!("{hub_url}/relay/agent-bob"))
+            .bearer_auth(&expired_jwt)
+            .body(payload_ok.clone())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    let wrong_aud_jwt = sign_eddsa_jwt(&alice_id, "agent-charlie", &payload_ok, now_s, 30, None).unwrap();
+    assert_eq!(
+        client
+            .post(format!("{hub_url}/relay/agent-bob"))
+            .bearer_auth(&wrong_aud_jwt)
+            .body(payload_ok.clone())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    let tampered_jwt = sign_eddsa_jwt(&alice_id, "agent-bob", b"{}", now_s, 30, None).unwrap();
+    assert_eq!(
+        client
+            .post(format!("{hub_url}/relay/agent-bob"))
+            .bearer_auth(&tampered_jwt)
+            .body(payload_ok)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+
+    // Simulate 2 hours earlier during offline enqueue: 30s JWT expires 2h before target reconnects!
+    let t_2h_ago = Utc::now().timestamp() - 7200;
+    hub_state.set_test_clock_offset_secs(-7200);
+
+    let body_2h_1 = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "SendMessage",
+        "params": {
+            "id": "tsk_2h_1",
+            "skillId": "eng_echo",
+            "message": {
+                "role": "user",
+                "contextId": "ctx-2h",
+                "parts": [{ "kind": "data", "data": { "query": "from-2h-ago" } }]
+            }
+        }
+    }))
+    .unwrap();
+    let jwt_2h_1 = sign_eddsa_jwt(
+        &alice_id,
+        "agent-bob",
+        &body_2h_1,
+        t_2h_ago,
+        30,
+        Some("jti-offline-2h-1"),
+    )
+    .unwrap();
+    let q1_resp: Value = client
+        .post(format!("{hub_url}/relay/agent-bob"))
+        .bearer_auth(&jwt_2h_1)
+        .body(body_2h_1.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q1_resp["result"]["id"], json!("tsk_2h_1"));
+    assert_eq!(q1_resp["result"]["status"]["state"], json!("submitted"));
+    assert_eq!(q1_resp["result"]["metadata"]["queuedOffline"], json!(true));
+    assert_eq!(q1_resp["result"]["metadata"]["targetAgentId"], json!("agent-bob"));
+
+    // Idempotent duplicate SendMessage with same task_id + caller_id returns existing submitted Task
+    let jwt_2h_dup = sign_eddsa_jwt(
+        &alice_id,
+        "agent-bob",
+        &body_2h_1,
+        t_2h_ago + 1,
+        30,
+        Some("jti-offline-2h-dup"),
+    )
+    .unwrap();
+    let dup_resp: Value = client
+        .post(format!("{hub_url}/relay/agent-bob"))
+        .bearer_auth(&jwt_2h_dup)
+        .body(body_2h_1.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dup_resp["result"]["status"]["state"], json!("submitted"));
+
+    // Cross-caller conflict on same task_id is rejected
+    let charlie_conflict_jwt = sign_eddsa_jwt(
+        &charlie_id,
+        "agent-bob",
+        &body_2h_1,
+        t_2h_ago + 2,
+        30,
+        None,
+    )
+    .unwrap();
+    let conflict_resp: Value = client
+        .post(format!("{hub_url}/relay/agent-bob"))
+        .bearer_auth(&charlie_conflict_jwt)
+        .body(body_2h_1.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp["error"]["code"], json!(-32003));
+
+    // Queue a second task 1s later and cancel it before Bob reconnects
+    let body_cancel = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "SendMessage",
+        "params": {
+            "id": "tsk_cancel_offline",
+            "skillId": "eng_echo",
+            "message": { "role": "user", "parts": [{ "kind": "data", "data": { "query": "never-run" } }] }
+        }
+    }))
+    .unwrap();
+    let jwt_cancel_send = sign_eddsa_jwt(&alice_id, "agent-bob", &body_cancel, t_2h_ago + 2, 30, None).unwrap();
+    let _ = client
+        .post(format!("{hub_url}/relay/agent-bob"))
+        .bearer_auth(&jwt_cancel_send)
+        .body(body_cancel)
+        .send()
+        .await
+        .unwrap();
+
+    let cancel_req = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "CancelTask",
+        "params": { "id": "tsk_cancel_offline" }
+    }))
+    .unwrap();
+    let jwt_cancel = sign_eddsa_jwt(&alice_id, "agent-bob", &cancel_req, t_2h_ago + 3, 30, None).unwrap();
+    let canceled_resp: Value = client
+        .post(format!("{hub_url}/relay/agent-bob"))
+        .bearer_auth(&jwt_cancel)
+        .body(cancel_req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(canceled_resp["result"]["status"]["state"], json!("canceled"));
+
+    // Queue a task 25 hours ago (exceeds Bob's 24h offline_task_ttl)
+    let t_25h_ago = Utc::now().timestamp() - 25 * 3600;
+    hub_state.set_test_clock_offset_secs(-25 * 3600);
+    let body_old = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "SendMessage",
+        "params": {
+            "id": "tsk_too_old_25h",
+            "skillId": "eng_echo",
+            "message": { "role": "user", "parts": [{ "kind": "data", "data": { "query": "expired-ttl" } }] }
+        }
+    }))
+    .unwrap();
+    let jwt_old = sign_eddsa_jwt(&alice_id, "agent-bob", &body_old, t_25h_ago, 30, Some("jti-too-old-25h")).unwrap();
+    let old_resp: Value = client
+        .post(format!("{hub_url}/relay/agent-bob"))
+        .bearer_auth(&jwt_old)
+        .body(body_old)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(old_resp["result"]["status"]["state"], json!("submitted"));
+
+    // Advance Hub clock back to present AND restart Hub against the exact same SQLite DB file!
+    hub_state.shutdown().await;
+    hub_handle.abort();
+
+    let (hub_addr2, hub_state2, hub_handle2) = start_relay_server(RelayConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        db_path: Some(db_path.clone()),
+        admin_tokens: vec![admin_tok.to_string()],
+        task_ttl_ms: 48 * 3_600_000,
+        heartbeat_timeout_ms: 5_000,
+        egress_salt: Some("test-salt-1".to_string()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let hub_url2 = format!("http://{hub_addr2}");
+
+    // Connect Bob using pure EdDSA JWT WS auth (empty relay_token)
+    let bob_stop = CancellationToken::new();
+    let bob_conn = start_relay_connector(
+        bob_state.clone(),
+        RelayConnectorConfig {
+            relay_url: hub_url2.clone(),
+            relay_token: String::new(),
+            agent_id: Some("agent-bob".to_string()),
+            lan_advertise: false,
+            heartbeat_interval: Duration::from_millis(200),
+            reconnect_interval: Duration::from_millis(100),
+            ..Default::default()
+        },
+        bob_stop.clone(),
+    );
+    wait_for_agent_online(&client, &hub_url2, &alice_id, "agent-bob", true).await;
+
+    // Wait for tsk_2h_1 to pass Stage 2 (with 2h-old 30s JWT!) and complete on Bob
+    let mut completed_2h = Value::Null;
+    for _ in 0..80 {
+        let get_body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "GetTask",
+            "params": { "id": "tsk_2h_1" }
+        }))
+        .unwrap();
+        let jwt_get = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &get_body).unwrap();
+        let val: Value = client
+            .post(format!("{hub_url2}/relay/agent-bob"))
+            .bearer_auth(&jwt_get)
+            .body(get_body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if val["result"]["status"]["state"] == "completed" {
+            completed_2h = val["result"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(completed_2h["status"]["state"], json!("completed"));
+    assert_eq!(
+        completed_2h["artifacts"][0]["parts"][0]["data"]["echo"],
+        json!("from-2h-ago")
+    );
+    assert_eq!(
+        completed_2h["artifacts"][0]["parts"][0]["data"]["actor"],
+        json!("agent-alice")
+    );
+
+    // Durable JTI recorded in Bob's state.db prevents duplicate execution
+    assert!(bob_state
+        .store
+        .is_a2a_jti_processed("agent-alice", "jti-offline-2h-1")
+        .await
+        .unwrap());
+    let pki_bob = bob_state.get_pki_directory().await;
+    let dup_check = verify_offline_eddsa_jwt_with_store(
+        &jwt_2h_1,
+        &pki_bob,
+        &bob_state.store,
+        "agent-bob",
+        &body_2h_1,
+        t_2h_ago + 5,
+        Utc::now().timestamp(),
+        DEFAULT_OFFLINE_TASK_TTL_SECS,
+    )
+    .await
+    .unwrap();
+    assert!(dup_check.is_none(), "duplicate offline (iss, jti) must be rejected");
+
+    // tsk_too_old_25h was rejected by Stage 2 offline_task_ttl (> 24h)
+    let mut rejected_25h = Value::Null;
+    for _ in 0..60 {
+        let get_old = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "GetTask",
+            "params": { "id": "tsk_too_old_25h" }
+        }))
+        .unwrap();
+        let jwt_get_old = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &get_old).unwrap();
+        let val: Value = client
+            .post(format!("{hub_url2}/relay/agent-bob"))
+            .bearer_auth(&jwt_get_old)
+            .body(get_old)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if val["result"]["status"]["state"] == "rejected" {
+            rejected_25h = val["result"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(rejected_25h["status"]["state"], json!("rejected"));
+
+    // Only tsk_2h_1 ran locally (canceled + 25h-expired never ran)
+    let ran = bob_state
+        .store
+        .list_runs_with_filter(&RunListFilter {
+            workspace_id: Some("starter"),
+            workflow_name: Some("eng_echo"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].trace_id, "tsk_2h_1");
+
+    // Live SendMessage while Bob is online also syncs `task_snapshots` via `task_sync`
+    let live_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "SendMessage",
+        "params": {
+            "id": "tsk_live_sync",
+            "skillId": "eng_echo",
+            "message": { "role": "user", "parts": [{ "kind": "data", "data": { "query": "live-sync-check" } }] }
+        }
+    }))
+    .unwrap();
+    let live_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &live_body).unwrap();
+    let live_resp: Value = client
+        .post(format!("{hub_url2}/relay/agent-bob"))
+        .bearer_auth(&live_jwt)
+        .body(live_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(live_resp["result"]["status"]["state"], json!("completed"));
+
+    // Disconnect Bob! Post-completion GetTask still succeeds for Alice via `task_snapshots`
+    bob_stop.cancel();
+    let _ = bob_conn.await;
+    wait_for_agent_online(&client, &hub_url2, &alice_id, "agent-bob", false).await;
+
+    for tid in ["tsk_2h_1", "tsk_live_sync"] {
+        let get_after = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "GetTask",
+            "params": { "id": tid }
+        }))
+        .unwrap();
+        let alice_get_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &get_after).unwrap();
+        let alice_snap: Value = client
+            .post(format!("{hub_url2}/relay/agent-bob"))
+            .bearer_auth(&alice_get_jwt)
+            .body(get_after.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_snap["result"]["status"]["state"], json!("completed"), "tid={tid}");
+
+        // Cross-caller GetTask returns TaskNotFound (-32001)
+        let charlie_get_jwt = sign_request_eddsa_jwt(&charlie_id, None, "agent-bob", &get_after).unwrap();
+        let charlie_snap: Value = client
+            .post(format!("{hub_url2}/relay/agent-bob"))
+            .bearer_auth(&charlie_get_jwt)
+            .body(get_after)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(charlie_snap["error"]["code"], json!(-32001), "tid={tid}: {charlie_snap}");
+    }
+
+    hub_state2.shutdown().await;
+    hub_handle2.abort();
+    bob_mgmt_handle.abort();
+    bob_state.shutdown().await;
+}
+
+#[tokio::test]
+async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan() {
+    marklet_core::ensure_tls_provider();
+    let admin_tok = "hub-admin-revocation";
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let (hub_addr, hub_state, hub_handle) = start_relay_server(RelayConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        admin_tokens: vec![admin_tok.to_string()],
+        task_ttl_ms: 86_400_000,
+        heartbeat_timeout_ms: 5_000,
+        egress_salt: Some("salt-m2".to_string()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let hub_url = format!("http://{hub_addr}");
+
+    let (_alice_dir, alice_state, alice_id, _alice_mgmt, alice_mgmt_handle) =
+        setup_pki_peer_daemon("agent-alice", Some(&hub_url)).await;
+    let (_bob_dir, bob_state, bob_id, _bob_mgmt, bob_mgmt_handle) =
+        setup_pki_peer_daemon("agent-bob", Some(&hub_url)).await;
+    let (_charlie_dir, charlie_state, charlie_id, _charlie_mgmt, charlie_mgmt_handle) =
+        setup_pki_peer_daemon("agent-charlie", Some(&hub_url)).await;
+    let dave_dir = TempDir::new().unwrap();
+    let dave_id = load_or_init_identity(dave_dir.path(), Some("agent-dave")).unwrap();
+
+    // Start Bob's direct LAN gateway to verify LAN resilience during Hub outage and revocation rejection
+    let (bob_gw_addr, bob_gw_handle) = start_gateway_server(bob_state.clone(), "127.0.0.1", 0)
+        .await
+        .unwrap();
+    let bob_lan_url = format!("http://{bob_gw_addr}");
+
+    enroll_hub_agent(&client, &hub_url, admin_tok, "agent-alice", alice_id.public_key_b64()).await;
+    enroll_hub_agent(&client, &hub_url, admin_tok, "agent-bob", bob_id.public_key_b64()).await;
+    enroll_hub_agent(&client, &hub_url, admin_tok, "agent-charlie", charlie_id.public_key_b64()).await;
+    enroll_hub_agent(&client, &hub_url, admin_tok, "agent-dave", dave_id.public_key_b64()).await;
+
+    // 1. Offline checks: 900 KiB limit (921_601 bytes -> 413), offline /mcp -> 503 -32010, offline SendStreamingMessage -> 503 -32010
+    let oversized = vec![b'x'; MAX_RELAY_BODY_BYTES + 1];
+    let oversized_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &oversized).unwrap();
+    let resp_413 = client
+        .post(format!("{hub_url}/relay/agent-bob"))
+        .bearer_auth(&oversized_jwt)
+        .body(oversized)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_413.status().as_u16(), 413);
+    let err_413: Value = resp_413.json().await.unwrap();
+    assert_eq!(err_413["error"]["code"], json!(-32600));
+    assert!(err_413["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("relay_payload_too_large"));
+
+    let mcp_body = serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap();
+    let mcp_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &mcp_body).unwrap();
+    let mcp_off = client
+        .post(format!("{hub_url}/relay/agent-bob/mcp"))
+        .bearer_auth(&mcp_jwt)
+        .body(mcp_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_off.status().as_u16(), 503);
+    let mcp_off_val: Value = mcp_off.json().await.unwrap();
+    assert_eq!(mcp_off_val["error"]["code"], json!(-32010));
+
+    let stream_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "SendStreamingMessage",
+        "params": {
+            "skillId": "slow_echo",
+            "message": { "role": "user", "parts": [{ "kind": "data", "data": { "query": "offline-stream", "delay_ms": 10 } }] }
+        }
+    }))
+    .unwrap();
+    let stream_off_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &stream_body).unwrap();
+    let stream_off = client
+        .post(format!("{hub_url}/relay/agent-bob"))
+        .bearer_auth(&stream_off_jwt)
+        .body(stream_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_off.status().as_u16(), 503);
+    let stream_off_val: Value = stream_off.json().await.unwrap();
+    assert_eq!(stream_off_val["error"]["code"], json!(-32010));
+
+    // Queue an offline task for offline `agent-dave`, then revoke `agent-dave`
+    let dave_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "SendMessage",
+        "params": {
+            "id": "tsk_dave_purged",
+            "skillId": "eng_echo",
+            "message": { "role": "user", "parts": [{ "kind": "data", "data": { "query": "for-dave" } }] }
+        }
+    }))
+    .unwrap();
+    let dave_send_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-dave", &dave_body).unwrap();
+    let dave_queued: Value = client
+        .post(format!("{hub_url}/relay/agent-dave"))
+        .bearer_auth(&dave_send_jwt)
+        .body(dave_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dave_queued["result"]["status"]["state"], json!("submitted"));
+
+    let revoke_dave = client
+        .delete(format!("{hub_url}/admin/agents/agent-dave"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_dave.status().as_u16(), 200);
+    let revoke_dave_val: Value = revoke_dave.json().await.unwrap();
+    assert_eq!(revoke_dave_val["purged_tasks"], json!(1));
+
+    let dave_get_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "GetTask",
+        "params": { "id": "tsk_dave_purged" }
+    }))
+    .unwrap();
+    let dave_get_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-dave", &dave_get_body).unwrap();
+    let dave_revoked_get = client
+        .post(format!("{hub_url}/relay/agent-dave"))
+        .bearer_auth(&dave_get_jwt)
+        .body(dave_get_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dave_revoked_get.status().as_u16(), 403);
+
+    // 2. Connect Bob and Charlie via WS -> check egress_hash, AgentCard, and concurrent multiplexed SSE streams
+    let bob_stop = CancellationToken::new();
+    let bob_conn = start_relay_connector(
+        bob_state.clone(),
+        RelayConnectorConfig {
+            relay_url: hub_url.clone(),
+            agent_id: Some("agent-bob".to_string()),
+            lan_port: Some(bob_gw_addr.port()),
+            heartbeat_interval: Duration::from_millis(200),
+            reconnect_interval: Duration::from_millis(100),
+            ..Default::default()
+        },
+        bob_stop.clone(),
+    );
+    let charlie_stop = CancellationToken::new();
+    let charlie_conn = start_relay_connector(
+        charlie_state.clone(),
+        RelayConnectorConfig {
+            relay_url: hub_url.clone(),
+            agent_id: Some("agent-charlie".to_string()),
+            lan_advertise: false,
+            heartbeat_interval: Duration::from_millis(200),
+            reconnect_interval: Duration::from_millis(100),
+            ..Default::default()
+        },
+        charlie_stop.clone(),
+    );
+
+    let bob_info = wait_for_agent_online(&client, &hub_url, &alice_id, "agent-bob", true).await;
+    wait_for_agent_online(&client, &hub_url, &alice_id, "agent-charlie", true).await;
+    assert!(!bob_info["egress_hash"].as_str().unwrap_or("").is_empty());
+
+    // Salted egress_hash comparison using CF-Connecting-IP header
+    let jwt_hub_1 = sign_request_eddsa_jwt(&alice_id, None, "hub", b"").unwrap();
+    let same_ip_info: Value = client
+        .get(format!("{hub_url}/agents/agent-bob"))
+        .header("CF-Connecting-IP", "127.0.0.1")
+        .bearer_auth(&jwt_hub_1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let jwt_hub_2 = sign_request_eddsa_jwt(&alice_id, None, "hub", b"").unwrap();
+    let diff_ip_info: Value = client
+        .get(format!("{hub_url}/agents/agent-bob"))
+        .header("CF-Connecting-IP", "203.0.113.99")
+        .bearer_auth(&jwt_hub_2)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(same_ip_info["egress_hash"], same_ip_info["caller_egress_hash"]);
+    assert_ne!(diff_ip_info["egress_hash"], diff_ip_info["caller_egress_hash"]);
+
+    // Relay AgentCard endpoints
+    for card_path in [
+        format!("{hub_url}/relay/agent-bob/.well-known/agent-card.json"),
+        format!("{hub_url}/relay/agent-bob/.well-known/agent.json"),
+    ] {
+        let jwt_card = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", b"").unwrap();
+        let card: Value = client
+            .get(&card_path)
+            .bearer_auth(&jwt_card)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(card["url"].as_str().unwrap().ends_with("/relay/agent-bob"));
+        assert!(card["securitySchemes"]["agentJwt"].is_object());
+    }
+
+    // Concurrent multiplexed SSE streams (`request_id`-multiplexed over Bob's single WS)
+    let make_stream_req = |rpc_id: i64, q: &str, delay_ms: i64| {
+        let body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "SendStreamingMessage",
+            "params": {
+                "skillId": "slow_echo",
+                "message": { "role": "user", "parts": [{ "kind": "data", "data": { "query": q, "delay_ms": delay_ms } }] }
+            }
+        }))
+        .unwrap();
+        let jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &body).unwrap();
+        (body, jwt)
+    };
+    let (sbody1, sjwt1) = make_stream_req(101, "mux-one", 80);
+    let (sbody2, sjwt2) = make_stream_req(102, "mux-two", 20);
+
+    let read_sse_final = |body: Vec<u8>, jwt: String| {
+        let cli = client.clone();
+        let url = format!("{hub_url}/relay/agent-bob");
+        async move {
+            let resp = cli.post(url).bearer_auth(&jwt).body(body).send().await.unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            let mut stream = resp.bytes_stream();
+            let mut buf = String::new();
+            let mut artifact_echo = None;
+            let mut saw_final = false;
+            while let Some(Ok(chunk)) = stream.next().await {
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = buf.find("\n\n") {
+                    let block = buf[..pos].to_string();
+                    buf.drain(..pos + 2);
+                    for line in block.lines() {
+                        if let Some(raw) = line.strip_prefix("data:") {
+                            let evt: Value = serde_json::from_str(raw.trim()).unwrap();
+                            if evt["result"]["kind"] == "artifact-update" {
+                                artifact_echo = evt["result"]["artifact"]["parts"][0]["data"]["streamed_echo"]
+                                    .as_str()
+                                    .map(ToString::to_string);
+                            }
+                            if evt["result"]["kind"] == "status-update" && evt["result"]["final"] == true {
+                                saw_final = evt["result"]["status"]["state"] == "completed";
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(saw_final, "expected final SSE status-update");
+            artifact_echo.unwrap()
+        }
+    };
+
+    let (echo1, echo2) = tokio::join!(read_sse_final(sbody1, sjwt1), read_sse_final(sbody2, sjwt2));
+    assert_eq!(echo1, "mux-one");
+    assert_eq!(echo2, "mux-two");
+
+    // 3. Real-time revocation of connected `agent-charlie`
+    for _ in 0..40 {
+        if pki_directory_path(bob_state.marklet_home.as_path()).exists() {
+            let snap = bob_state.get_pki_directory().await;
+            if snap.get_active_public_key("agent-charlie").is_some()
+                && snap.get_active_public_key("agent-alice").is_some()
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let revoke_charlie = client
+        .delete(format!("{hub_url}/admin/agents/agent-charlie"))
+        .bearer_auth(admin_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_charlie.status().as_u16(), 200);
+
+    // Charlie's active WS is dropped immediately
+    wait_for_agent_online(&client, &hub_url, &alice_id, "agent-charlie", false).await;
+
+    // Bob receives `pki_revoked` WS push and evicts Charlie immediately
+    let mut bob_evicted_charlie = false;
+    for _ in 0..60 {
+        let snap = bob_state.get_pki_directory().await;
+        if snap.get_active_public_key("agent-charlie").is_none() {
+            bob_evicted_charlie = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(bob_evicted_charlie, "Bob must evict Charlie upon pki_revoked WS push");
+
+    // Revoked Charlie is rejected on Hub AND direct LAN gateway
+    let charlie_lan_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 900,
+        "method": "SendMessage",
+        "params": {
+            "skillId": "eng_echo",
+            "message": { "role": "user", "parts": [{ "kind": "data", "data": { "query": "revoked-lan" } }] }
+        }
+    }))
+    .unwrap();
+    let charlie_lan_jwt = sign_request_eddsa_jwt(&charlie_id, None, "agent-bob", &charlie_lan_body).unwrap();
+    assert_eq!(
+        client
+            .post(format!("{bob_lan_url}/a2a"))
+            .bearer_auth(&charlie_lan_jwt)
+            .body(charlie_lan_body.clone())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+
+    // 4. Hub outage resilience: shut down Hub; Alice (active in Bob's local pki_directory.json)
+    // can still call Bob over direct LAN HTTP!
+    bob_stop.cancel();
+    charlie_stop.cancel();
+    let _ = bob_conn.await;
+    let _ = charlie_conn.await;
+    hub_state.shutdown().await;
+    hub_handle.abort();
+
+    let alice_lan_jwt = sign_request_eddsa_jwt(&alice_id, None, "agent-bob", &charlie_lan_body).unwrap();
+    let alice_lan_resp = client
+        .post(format!("{bob_lan_url}/a2a"))
+        .bearer_auth(&alice_lan_jwt)
+        .body(charlie_lan_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_lan_resp.status().as_u16(), 200);
+    let alice_lan_val: Value = alice_lan_resp.json().await.unwrap();
+    assert_eq!(alice_lan_val["result"]["status"]["state"], json!("completed"));
+    assert_eq!(
+        alice_lan_val["result"]["artifacts"][0]["parts"][0]["data"]["echo"],
+        json!("revoked-lan")
+    );
+
+    bob_gw_handle.abort();
+    alice_mgmt_handle.abort();
+    bob_mgmt_handle.abort();
+    charlie_mgmt_handle.abort();
+    alice_state.shutdown().await;
+    bob_state.shutdown().await;
+    charlie_state.shutdown().await;
 }
