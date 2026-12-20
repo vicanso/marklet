@@ -105,12 +105,12 @@ _Avoid_: Cursor file, Dedup cache, Offset
 ### Human involvement
 
 **Approval Gate**:
-A human review pause before a side-effecting tool call, in which the reviewer approves — optionally after editing the call's arguments — or rejects before the gate's deadline; rejection and expiry both end the run.
+A review pause before a side-effecting tool call, in which the local operator approves — optionally after editing the call's arguments — or rejects before the gate's deadline; rejection and expiry both end the run.
 _Avoid_: Confirmation popup, Manual pause, Review step
 
 **Human Input Step**:
-An Action Step that pauses the run to collect structured data or a decision from a person through a form, whose submission becomes the step's output.
-_Avoid_: Prompt user, Manual step, Approval
+An Action Step that pauses the run to collect structured data or a decision from the local operator through a form, whose submission becomes the step's output.
+_Avoid_: Prompt user, Manual step, Approval, Caller prompt
 
 ### Tools
 
@@ -165,6 +165,16 @@ _Avoid_: User, Caller, Requester, Principal
 **Conversation**:
 A bounded, expiring record of completed turns — each turn is a run's input and declared output — that links successive runs sharing one conversation key. It is owned by the layer that declared the key and appended only by the engine.
 _Avoid_: Session, 会话, Chat history, Thread, Memory
+
+### External collaboration
+
+**Published Workflow**:
+A Workflow explicitly opened to external Actors with declared input and output contracts and an allowed-Actor policy; Workflows remain private to the local workbench unless published.
+_Avoid_: Public workflow, Shared agent, Remote skill, Exposed endpoint
+
+**Relay**:
+An intermediary that forwards live external calls to an online workbench and holds asynchronous requests in an expiring inbox while the workbench is offline, without storing workspace secrets or executing Workflows itself.
+_Avoid_: Cloud runner, Hosted engine, Proxy server
 
 ### Starting runs
 
