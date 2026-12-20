@@ -10,6 +10,7 @@ sql-remote = ["marklet-core/sql-remote"]
 [dependencies]
 axum.workspace = true
 chrono.workspace = true
+ed25519-dalek.workspace = true
 futures.workspace = true
 marklet-core.workspace = true
 notify.workspace = true
@@ -24,4 +25,5 @@ tower-http.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 tempfile.workspace = true

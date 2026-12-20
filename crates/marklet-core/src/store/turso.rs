@@ -1,3 +1,4 @@
+mod a2a_jti;
 mod approvals_and_stats;
 pub mod autorun;
 pub mod conversations;
@@ -325,6 +326,15 @@ CREATE TABLE IF NOT EXISTS run_journal (
 );
 CREATE INDEX IF NOT EXISTS idx_run_journal_trace
     ON run_journal(trace_id);
+
+CREATE TABLE IF NOT EXISTS a2a_processed_jtis (
+    iss TEXT NOT NULL,
+    jti TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (iss, jti)
+);
+CREATE INDEX IF NOT EXISTS idx_a2a_processed_jtis_expires
+    ON a2a_processed_jtis(expires_at);
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

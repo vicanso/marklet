@@ -1,6 +1,7 @@
 mod connections;
 mod conversations;
 mod evals_and_feedback;
+mod identity;
 mod networks;
 mod panels;
 mod registry_and_secrets;
@@ -30,6 +31,7 @@ use evals_and_feedback::{
     list_knowledge_gaps_route, list_workspace_evals_route, list_workspace_feedback_route,
     run_workspace_eval_route, submit_feedback_route,
 };
+use identity::{get_identity_route, init_identity_route};
 use networks::{
     delete_network_profile_route, get_networks_route, save_networks_yaml_route,
     test_network_profile_route, upsert_network_profile_route,
@@ -71,6 +73,8 @@ pub fn router(state: Arc<DaemonState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/events", get(events_sse))
+        .route("/api/v1/identity", get(get_identity_route))
+        .route("/api/v1/identity/init", post(init_identity_route))
         .route("/api/v1/workspaces", get(list_workspaces).post(create_workspace))
         .route(
             "/api/v1/workspaces/{id}",

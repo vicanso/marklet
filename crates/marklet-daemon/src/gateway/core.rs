@@ -462,6 +462,28 @@ pub async fn dispatch_published_run(
     session_id: Option<String>,
     origin_kind: &str,
 ) -> Result<RunRecord, GatewayError> {
+    dispatch_published_run_with_trace_id(
+        state,
+        target,
+        input,
+        conversation_key,
+        session_id,
+        origin_kind,
+        None,
+    )
+    .await
+}
+
+/// Dispatches a Published Workflow run with an optional deterministic `trace_id`.
+pub async fn dispatch_published_run_with_trace_id(
+    state: &Arc<DaemonState>,
+    target: &PublishedWorkflowView,
+    input: Value,
+    conversation_key: Option<String>,
+    session_id: Option<String>,
+    origin_kind: &str,
+    trace_id: Option<String>,
+) -> Result<RunRecord, GatewayError> {
     if target.resolved_actor.is_local() || target.resolved_actor.id.eq_ignore_ascii_case("local") {
         return Err(GatewayError::Forbidden(
             "external gateway strictly forbids `local` actors".to_string(),
@@ -494,19 +516,22 @@ pub async fn dispatch_published_run(
         conversation,
     };
 
-    state.start_run(req).await.map_err(|err| {
-        if err.starts_with("input_schema_violation:")
-            || err.starts_with("conversation_not_declared:")
-            || err.starts_with("conversation_key_empty:")
-            || err.starts_with("conversation_queue_full:")
-        {
-            GatewayError::InvalidParams(err)
-        } else if err.contains("actor_not_allowed") {
-            GatewayError::Forbidden(format!("forbidden: {err}"))
-        } else {
-            GatewayError::Internal(err)
-        }
-    })
+    state
+        .start_run_with_trace_id(req, trace_id)
+        .await
+        .map_err(|err| {
+            if err.starts_with("input_schema_violation:")
+                || err.starts_with("conversation_not_declared:")
+                || err.starts_with("conversation_key_empty:")
+                || err.starts_with("conversation_queue_full:")
+            {
+                GatewayError::InvalidParams(err)
+            } else if err.contains("actor_not_allowed") {
+                GatewayError::Forbidden(format!("forbidden: {err}"))
+            } else {
+                GatewayError::Internal(err)
+            }
+        })
 }
 
 /// Extracts structured JSON and text representations from a completed `RunDetail` / `RunRecord`.

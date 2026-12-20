@@ -1217,3 +1217,66 @@ pub(super) async fn cmd_import(
     }
     Ok(())
 }
+
+fn print_identity_output(
+    identity: &marklet_core::config::identity::NodeIdentity,
+    effective_agent_id: &str,
+    marklet_home: &Path,
+    json_out: bool,
+) -> Result<(), String> {
+    let dir = marklet_core::config::identity::identity_dir(marklet_home);
+    if json_out {
+        let payload = json!({
+            "agent_id": effective_agent_id,
+            "identity_agent_id": identity.agent_id(),
+            "public_key": identity.public_key_b64(),
+            "fingerprint": identity.fingerprint(),
+            "created_at": identity.created_at(),
+            "identity_dir": dir.to_string_lossy().to_string(),
+        });
+        let encoded = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        println!("{encoded}");
+    } else {
+        println!("agent_id: {effective_agent_id}");
+        if effective_agent_id != identity.agent_id() {
+            println!("identity_agent_id: {}", identity.agent_id());
+        }
+        println!("public_key: {}", identity.public_key_b64());
+        println!("fingerprint: {}", identity.fingerprint());
+        println!("created_at: {}", identity.created_at());
+        println!("identity_dir: {}", dir.display());
+    }
+    Ok(())
+}
+
+pub(super) fn cmd_identity_init(
+    agent_id: Option<String>,
+    force: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let identity = marklet_core::config::identity::init_or_rotate_identity(
+        &marklet_home,
+        agent_id.as_deref(),
+        force,
+    )?;
+    print_identity_output(&identity, identity.agent_id(), &marklet_home, json_out)
+}
+
+pub(super) fn cmd_identity_show(json_out: bool) -> Result<(), String> {
+    let marklet_home = default_marklet_home();
+    let identity = marklet_core::config::identity::load_identity(&marklet_home)?.ok_or_else(|| {
+        format!(
+            "node identity not initialized in `{}`; run `marklet identity init`",
+            marklet_core::config::identity::identity_dir(&marklet_home).display()
+        )
+    })?;
+    let resolver = SecretResolver::new(marklet_home.clone(), None);
+    let redactor = SecretRedactor::new();
+    let (gw_cfg, _) =
+        marklet_core::config::gateway::load_gateway_runtime(&marklet_home, &resolver, &redactor);
+    let effective_agent_id =
+        marklet_core::config::identity::validate_agent_id(gw_cfg.effective_agent_id(&identity))
+            .unwrap_or_else(|_| identity.agent_id().to_string());
+    print_identity_output(&identity, &effective_agent_id, &marklet_home, json_out)
+}

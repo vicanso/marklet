@@ -18,7 +18,8 @@ pub use js_expr::{build_js_steps_object, check_js_expression_syntax, eval_workfl
 pub use parser::parse_workflow_markdown;
 pub use types::{
     compile_trigger_glob, expand_tilde_path, parse_approval_timeout, parse_conversation_policy,
-    parse_conversation_ttl_ms, parse_duration_ms, parse_input_step_timeout, parse_kv_ttl_ms,
+    parse_conversation_ttl_ms, parse_duration_ms, parse_duration_with_days_ms,
+    parse_input_step_timeout, parse_kv_ttl_ms,
     parse_step_timeout, parse_token_budget, parse_workflow_timeout, ActorMappingConfig,
     BranchRule, CitationMode, ConversationKeyConfig, ConversationPolicy, ConversationPolicyInput,
     DiagnosticSeverity, InferredInputField, NormalizedTokenBudget, ParsedWorkflow, PromptSection,

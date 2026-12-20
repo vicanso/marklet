@@ -22,7 +22,12 @@ use crate::DaemonState;
 
 fn gateway_routes() -> Router<Arc<DaemonState>> {
     Router::new()
+        .route("/.well-known/agent-card.json", get(a2a::handle_agent_card_unscoped))
         .route("/.well-known/agent.json", get(a2a::handle_agent_card_unscoped))
+        .route(
+            "/workspaces/{id}/.well-known/agent-card.json",
+            get(a2a::handle_agent_card_scoped),
+        )
         .route(
             "/workspaces/{id}/.well-known/agent.json",
             get(a2a::handle_agent_card_scoped),
@@ -89,6 +94,7 @@ pub async fn start_gateway_server(
     host: &str,
     port: u16,
 ) -> Result<(SocketAddr, JoinHandle<()>), String> {
+    let _ = state.effective_identity().await?;
     let bind_addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await

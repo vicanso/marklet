@@ -42,7 +42,16 @@ use crate::DaemonState;
 impl DaemonState {
     /// Starts an asynchronous workflow execution after validation, budget checks, and input normalization.
     pub async fn start_run(self: &Arc<Self>, req: StartRunRequest) -> Result<RunRecord, String> {
-        self.start_run_with_rerun_seed(req, None).await
+        self.start_run_internal(req, None, None).await
+    }
+
+    /// Starts an asynchronous workflow execution with an explicit deterministic `trace_id`.
+    pub async fn start_run_with_trace_id(
+        self: &Arc<Self>,
+        req: StartRunRequest,
+        trace_id: Option<String>,
+    ) -> Result<RunRecord, String> {
+        self.start_run_internal(req, None, trace_id).await
     }
 
     /// Starts an asynchronous workflow execution with optional debug rerun-from-step seed.
@@ -50,6 +59,15 @@ impl DaemonState {
         self: &Arc<Self>,
         req: StartRunRequest,
         rerun_seed: Option<DebugRerunSeed>,
+    ) -> Result<RunRecord, String> {
+        self.start_run_internal(req, rerun_seed, None).await
+    }
+
+    async fn start_run_internal(
+        self: &Arc<Self>,
+        req: StartRunRequest,
+        rerun_seed: Option<DebugRerunSeed>,
+        trace_id_override: Option<String>,
     ) -> Result<RunRecord, String> {
         let rt = self.ensure_runtime(&req.workspace_id).await?;
         let mut detail = self
@@ -145,7 +163,12 @@ impl DaemonState {
             }
         };
 
-        let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+        let trace_id = trace_id_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("trc_{}", uuid::Uuid::new_v4().simple()));
         let session_id = req
             .session_id
             .filter(|s| !s.trim().is_empty())

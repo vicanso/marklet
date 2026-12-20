@@ -5,13 +5,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::actors::{Actor, ActorKind};
+use super::identity::{
+    validate_agent_id, NodeIdentity, DEFAULT_OFFLINE_TASK_TTL_SECS,
+};
 use super::secrets::{SecretRedactor, SecretResolver};
+use super::workflow::parse_duration_with_days_ms;
 
 pub const GLOBAL_GATEWAY_REL_PATH: &str = "config/gateway.yaml";
 pub const DEFAULT_GATEWAY_PORT: u16 = 17892;
 pub const DEFAULT_RELAY_PORT: u16 = 17893;
 pub const DEFAULT_RELAY_TASK_TTL_MS: u64 = 86_400_000;
 pub const DEFAULT_RELAY_HEARTBEAT_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_PKI_CACHE_TTL_SECS: u64 = 300;
 
 fn default_true() -> bool {
     true
@@ -61,6 +66,73 @@ pub struct GatewayRelayConfig {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayHubConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_token: Option<String>,
+    /// Legacy Bearer token or secret reference (`${ENV_VAR}` / `env:ENV_VAR`) when using legacy Relay auth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_advertise: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_vpn_lan: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_task_ttl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pki_cache_ttl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_poll_interval_ms: Option<u64>,
+}
+
+impl GatewayHubConfig {
+    pub fn from_relay(relay: &GatewayRelayConfig) -> Self {
+        Self {
+            enabled: relay.enabled,
+            url: relay.url.clone(),
+            admin_token: None,
+            token: relay.token.clone(),
+            peer_id: relay.peer_id.clone(),
+            lan_advertise: None,
+            lan_port: None,
+            exclude_vpn_lan: None,
+            offline_task_ttl: None,
+            pki_cache_ttl: None,
+            heartbeat_interval_ms: relay.heartbeat_interval_ms,
+            reconnect_interval_ms: relay.reconnect_interval_ms,
+            inbox_poll_interval_ms: relay.inbox_poll_interval_ms,
+        }
+    }
+
+    pub fn effective_offline_task_ttl_secs(&self) -> i64 {
+        self.offline_task_ttl
+            .as_deref()
+            .and_then(|raw| parse_duration_with_days_ms(raw, 60_000, 30 * 86_400_000).ok())
+            .map(|(_, ms)| (ms / 1000) as i64)
+            .unwrap_or(DEFAULT_OFFLINE_TASK_TTL_SECS)
+    }
+
+    pub fn effective_pki_cache_ttl_secs(&self) -> u64 {
+        self.pki_cache_ttl
+            .as_deref()
+            .and_then(|raw| parse_duration_with_days_ms(raw, 1_000, 7 * 86_400_000).ok())
+            .map(|(_, ms)| ms / 1000)
+            .unwrap_or(DEFAULT_PKI_CACHE_TTL_SECS)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -68,6 +140,8 @@ pub struct GatewayConfigFile {
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,7 +155,27 @@ pub struct GatewayConfigFile {
     #[serde(default, alias = "actors")]
     pub tokens: Vec<GatewayTokenEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<GatewayHubConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<GatewayRelayConfig>,
+}
+
+impl GatewayConfigFile {
+    /// Returns explicit `hub:` config, falling back to legacy `relay:` when `hub` is omitted.
+    pub fn effective_hub(&self) -> Option<GatewayHubConfig> {
+        self.hub
+            .clone()
+            .or_else(|| self.relay.as_ref().map(GatewayHubConfig::from_relay))
+    }
+
+    /// Resolves effective node `agent_id` (`gateway.yaml` `agent_id` override else `identity.json`).
+    pub fn effective_agent_id<'a>(&'a self, identity: &'a NodeIdentity) -> &'a str {
+        self.agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| identity.agent_id())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +303,30 @@ pub fn validate_gateway_config(cfg: &GatewayConfigFile) -> Result<(), String> {
     if let Some(host) = cfg.host.as_deref() {
         if host.trim().is_empty() {
             return Err("gateway `host` cannot be empty".to_string());
+        }
+    }
+    if let Some(agent_id) = cfg.agent_id.as_deref() {
+        validate_agent_id(agent_id).map_err(|e| format!("gateway.agent_id: {e}"))?;
+    }
+    if let Some(hub) = &cfg.hub {
+        if let Some(url) = hub.url.as_deref() {
+            let trimmed = url.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+            {
+                return Err(format!(
+                    "gateway.hub.url `{trimmed}` must start with `http://` or `https://`"
+                ));
+            }
+        }
+        if let Some(ttl) = hub.offline_task_ttl.as_deref() {
+            parse_duration_with_days_ms(ttl, 60_000, 30 * 86_400_000)
+                .map_err(|e| format!("gateway.hub.offline_task_ttl: {e}"))?;
+        }
+        if let Some(pki_ttl) = hub.pki_cache_ttl.as_deref() {
+            parse_duration_with_days_ms(pki_ttl, 1_000, 7 * 86_400_000)
+                .map_err(|e| format!("gateway.hub.pki_cache_ttl: {e}"))?;
         }
     }
     if let Some(relay) = &cfg.relay {
@@ -380,5 +498,48 @@ tokens:
         assert_eq!(tokens[0].actor.id, "alice");
         assert_eq!(tokens[0].actor.display_name.as_deref(), Some("Alice"));
         assert_eq!(tokens[0].secret, "tok-alice-super-secret");
+    }
+
+    #[test]
+    fn gateway_yaml_hub_config_and_relay_fallback() {
+        let cfg = parse_gateway_yaml(
+            r#"
+agent_id: agent-macbook-alice
+hub:
+  enabled: true
+  url: https://hub.example.com
+  lan_advertise: true
+  offline_task_ttl: 12h
+  pki_cache_ttl: 2m
+"#,
+            "gateway.yaml",
+        )
+        .unwrap();
+        assert_eq!(cfg.agent_id.as_deref(), Some("agent-macbook-alice"));
+        let hub = cfg.effective_hub().unwrap();
+        assert_eq!(hub.effective_offline_task_ttl_secs(), 12 * 3600);
+        assert_eq!(hub.effective_pki_cache_ttl_secs(), 120);
+
+        let legacy = parse_gateway_yaml(
+            r#"
+relay:
+  enabled: true
+  url: http://127.0.0.1:17893
+  peer_id: mac-alice
+"#,
+            "gateway.yaml",
+        )
+        .unwrap();
+        let legacy_hub = legacy.effective_hub().unwrap();
+        assert_eq!(legacy_hub.url.as_deref(), Some("http://127.0.0.1:17893"));
+        assert_eq!(legacy_hub.peer_id.as_deref(), Some("mac-alice"));
+        assert_eq!(
+            legacy_hub.effective_offline_task_ttl_secs(),
+            DEFAULT_OFFLINE_TASK_TTL_SECS
+        );
+
+        assert!(parse_gateway_yaml("agent_id: user:local\n", "gw").is_err());
+        assert!(parse_gateway_yaml("hub:\n  offline_task_ttl: 10s\n", "gw").is_err());
+        assert!(parse_gateway_yaml("hub:\n  url: ftp://bad\n", "gw").is_err());
     }
 }

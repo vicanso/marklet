@@ -3,23 +3,26 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use chrono::Utc;
 use marklet_core::config::actors::Actor;
+use marklet_core::config::identity::{sign_probe_challenge, validate_agent_id, validate_probe_nonce};
 use marklet_core::config::workflow::{infer_input_fields_with_workspace, ParsedWorkflow};
 use marklet_core::engine::events::{RunDetail, RunEvent, RunRecord, RunStatus};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::DaemonState;
 
 use super::auth::GatewayAuthContext;
 use super::core::{
-    dispatch_published_run, extract_run_output, is_terminal_run_status, list_published_workflows,
-    resolve_published_target, resolve_workspace_ids, GatewayError, PublishedWorkflowView,
+    dispatch_published_run_with_trace_id, extract_run_output, is_terminal_run_status,
+    list_published_workflows, resolve_published_target, resolve_workspace_ids, GatewayError,
+    PublishedWorkflowView,
 };
 
 pub(crate) const OPERATOR_WAIT_MESSAGE: &str = "Waiting for local operator";
@@ -273,55 +276,116 @@ pub async fn build_agent_card_json(
         "defaultInputModes": ["application/json", "text/plain"],
         "defaultOutputModes": ["application/json", "text/plain"],
         "securitySchemes": {
-            "bearerAuth": {
+            "agentJwt": {
+                "type": "http",
+                "scheme": "bearer",
+                "bearerFormat": "JWT"
+            },
+            "staticBearer": {
                 "type": "http",
                 "scheme": "bearer"
             }
         },
-        "security": [{ "bearerAuth": [] }],
+        "security": [
+            { "agentJwt": [] },
+            { "staticBearer": [] }
+        ],
         "skills": skills
     }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(super) struct AgentCardQuery {
+    #[serde(default)]
+    challenge: Option<String>,
+}
+
+async fn handle_agent_card_inner(
+    state: Arc<DaemonState>,
+    auth: GatewayAuthContext,
+    headers: HeaderMap,
+    workspace_id: Option<&str>,
+    challenge: Option<String>,
+) -> Response {
+    if let Some(ref nonce) = challenge {
+        if let Err(msg) = validate_probe_nonce(nonce) {
+            return (StatusCode::BAD_REQUEST, crate::Json(json!({ "error": msg }))).into_response();
+        }
+    }
+
+    let card = match build_agent_card_json(&state, &auth, &headers, workspace_id).await {
+        Ok(card) => card,
+        Err(GatewayError::WorkspaceNotFound(m)) => {
+            return (StatusCode::NOT_FOUND, crate::Json(json!({ "error": m }))).into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::from_u16(err.http_status_hint())
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                crate::Json(json!({ "error": err.message() })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut resp = (StatusCode::OK, crate::Json(card)).into_response();
+    if let Some(nonce) = challenge {
+        let identity = match state.effective_identity().await {
+            Ok(id) => id,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    crate::Json(json!({ "error": format!("failed to load node identity: {err}") })),
+                )
+                    .into_response();
+            }
+        };
+        let local_agent_id = match validate_agent_id(auth.config.effective_agent_id(&identity)) {
+            Ok(id) => id,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    crate::Json(json!({ "error": format!("invalid local agent_id: {err}") })),
+                )
+                    .into_response();
+            }
+        };
+        let sig_b64 = match sign_probe_challenge(&identity, Some(&local_agent_id), &nonce) {
+            Ok(sig) => sig,
+            Err(err) => {
+                return (StatusCode::BAD_REQUEST, crate::Json(json!({ "error": err })))
+                    .into_response();
+            }
+        };
+        if let Ok(agent_val) = HeaderValue::from_str(&local_agent_id) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-marklet-agent-id"), agent_val);
+        }
+        if let Ok(sig_val) = HeaderValue::from_str(&sig_b64) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-marklet-probe-signature"), sig_val);
+        }
+    }
+    resp
 }
 
 pub(super) async fn handle_agent_card_unscoped(
     State(state): State<Arc<DaemonState>>,
     Extension(auth): Extension<GatewayAuthContext>,
+    Query(query): Query<AgentCardQuery>,
     headers: HeaderMap,
 ) -> Response {
-    match build_agent_card_json(&state, &auth, &headers, None).await {
-        Ok(card) => (StatusCode::OK, crate::Json(card)).into_response(),
-        Err(GatewayError::WorkspaceNotFound(m)) => (
-            StatusCode::NOT_FOUND,
-            crate::Json(json!({ "error": m })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::from_u16(err.http_status_hint()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            crate::Json(json!({ "error": err.message() })),
-        )
-            .into_response(),
-    }
+    handle_agent_card_inner(state, auth, headers, None, query.challenge).await
 }
 
 pub(super) async fn handle_agent_card_scoped(
     State(state): State<Arc<DaemonState>>,
     Path(workspace_id): Path<String>,
     Extension(auth): Extension<GatewayAuthContext>,
+    Query(query): Query<AgentCardQuery>,
     headers: HeaderMap,
 ) -> Response {
-    match build_agent_card_json(&state, &auth, &headers, Some(&workspace_id)).await {
-        Ok(card) => (StatusCode::OK, crate::Json(card)).into_response(),
-        Err(GatewayError::WorkspaceNotFound(m)) => (
-            StatusCode::NOT_FOUND,
-            crate::Json(json!({ "error": m })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::from_u16(err.http_status_hint()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            crate::Json(json!({ "error": err.message() })),
-        )
-            .into_response(),
-    }
+    handle_agent_card_inner(state, auth, headers, Some(&workspace_id), query.challenge).await
 }
 
 fn jsonrpc_ok(id: Option<Value>, result: Value) -> Response {
@@ -413,16 +477,16 @@ async fn handle_a2a_inner(
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
 
     match method {
-        "message/send" | "tasks/send" => {
+        "message/send" | "tasks/send" | "SendMessage" => {
             handle_a2a_send(state, workspace_id.as_deref(), &auth, id, params).await
         }
-        "message/stream" | "tasks/sendSubscribe" => {
+        "message/stream" | "tasks/sendSubscribe" | "SendStreamingMessage" => {
             handle_a2a_stream(state, workspace_id.as_deref(), &auth, id, params).await
         }
-        "tasks/get" => {
+        "tasks/get" | "GetTask" => {
             handle_a2a_tasks_get(state, workspace_id.as_deref(), &auth, id, params).await
         }
-        "tasks/cancel" => {
+        "tasks/cancel" | "CancelTask" => {
             handle_a2a_tasks_cancel(state, workspace_id.as_deref(), &auth, id, params).await
         }
         other => jsonrpc_err(id, -32601, &format!("Method not found: {other}")),
@@ -579,12 +643,149 @@ pub(crate) async fn resolve_a2a_target(
     ))
 }
 
-async fn start_a2a_run(
+enum A2aRunStartOutcome {
+    Started {
+        context_id: String,
+        run: RunRecord,
+    },
+    Existing {
+        context_id: String,
+        detail: RunDetail,
+    },
+}
+
+fn validate_caller_task_id(raw: &str) -> Result<String, GatewayError> {
+    let trimmed = raw.trim();
+    if trimmed.len() > 128 {
+        return Err(GatewayError::InvalidParams(
+            "Invalid params: task_id cannot exceed 128 characters".to_string(),
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+        return Err(GatewayError::InvalidParams(
+            "Invalid params: task_id must contain only `[A-Za-z0-9._:-]`".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn extract_caller_task_id(params: &Value) -> Result<Option<String>, GatewayError> {
+    let id_val = params.get("id");
+    let msg_task_id_val = params.pointer("/message/taskId");
+    let fallback_vals = [
+        params.get("taskId"),
+        params.pointer("/message/task_id"),
+        params.get("task_id"),
+    ];
+
+    let parse_opt = |val: Option<&Value>, label: &str| -> Result<Option<String>, GatewayError> {
+        match val {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Ok(None)
+                } else {
+                    validate_caller_task_id(t).map(Some)
+                }
+            }
+            Some(_) => Err(GatewayError::InvalidParams(format!(
+                "Invalid params: `{label}` must be a string"
+            ))),
+        }
+    };
+
+    let p_id = parse_opt(id_val, "id")?;
+    let m_tid = parse_opt(msg_task_id_val, "message.taskId")?;
+    if let (Some(a), Some(b)) = (&p_id, &m_tid) {
+        if a != b {
+            return Err(GatewayError::InvalidParams(
+                "Invalid params: conflicting `params.id` and `params.message.taskId`".to_string(),
+            ));
+        }
+    }
+    if let Some(id) = p_id.or(m_tid) {
+        return Ok(Some(id));
+    }
+    for val in fallback_vals {
+        if let Some(id) = parse_opt(val, "taskId")? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+fn verify_existing_task_ownership(
+    detail: &RunDetail,
+    workspace_id: Option<&str>,
+    actor: &Actor,
+    task_id: &str,
+) -> Result<(), GatewayError> {
+    if detail.run.origin.kind != "a2a"
+        || detail.run.actor.is_local()
+        || detail.run.actor.id.eq_ignore_ascii_case("local")
+        || detail.run.parent_trace_id.is_some()
+    {
+        return Err(GatewayError::Forbidden(format!(
+            "forbidden: task `{task_id}` is not an external A2A task"
+        )));
+    }
+    if let Some(ws) = workspace_id {
+        if detail.run.workspace_id != ws {
+            return Err(GatewayError::Forbidden(format!(
+                "forbidden: task `{task_id}` belongs to a different workspace"
+            )));
+        }
+    }
+    if detail.run.actor.kind != actor.kind || detail.run.actor.id != actor.id {
+        return Err(GatewayError::Forbidden(format!(
+            "forbidden: actor `{}` does not own task `{task_id}`",
+            actor.qualified_id()
+        )));
+    }
+    Ok(())
+}
+
+async fn start_or_resume_a2a_run(
     state: &Arc<DaemonState>,
     workspace_id: Option<&str>,
     auth: &GatewayAuthContext,
     params: &Value,
-) -> Result<(PublishedWorkflowView, String, RunRecord), GatewayError> {
+) -> Result<A2aRunStartOutcome, GatewayError> {
+    let caller_task_id = extract_caller_task_id(params)?;
+
+    if let Some(ref tid) = caller_task_id {
+        if let Some(existing) = state
+            .store
+            .get_run_detail(tid)
+            .await
+            .map_err(GatewayError::Internal)?
+        {
+            verify_existing_task_ownership(&existing, workspace_id, &auth.actor, tid)?;
+            if extract_skill_name(params).is_some() {
+                let target = resolve_a2a_target(state, workspace_id, auth, params).await?;
+                if target.workflow_name != existing.run.workflow_name {
+                    return Err(GatewayError::InvalidParams(format!(
+                        "Invalid params: task `{tid}` already exists for workflow `{}`",
+                        existing.run.workflow_name
+                    )));
+                }
+            }
+            let context_id = existing
+                .run
+                .conversation_key
+                .clone()
+                .unwrap_or_else(|| existing.run.session_id.clone());
+            return Ok(A2aRunStartOutcome::Existing {
+                context_id,
+                detail: existing,
+            });
+        }
+    }
+
     let target = resolve_a2a_target(state, workspace_id, auth, params).await?;
     let input = extract_a2a_input(params, &target.parsed)?;
     let context_id = extract_context_id(params);
@@ -593,16 +794,43 @@ async fn start_a2a_run(
     } else {
         None
     };
-    let run = dispatch_published_run(
+
+    match dispatch_published_run_with_trace_id(
         state,
         &target,
         input,
         conversation_key,
         Some(context_id.clone()),
         "a2a",
+        caller_task_id.clone(),
     )
-    .await?;
-    Ok((target, context_id, run))
+    .await
+    {
+        Ok(run) => Ok(A2aRunStartOutcome::Started { context_id, run }),
+        Err(err) => {
+            if let Some(ref tid) = caller_task_id {
+                if let Ok(Some(existing)) = state.store.get_run_detail(tid).await {
+                    verify_existing_task_ownership(&existing, workspace_id, &auth.actor, tid)?;
+                    if target.workflow_name != existing.run.workflow_name {
+                        return Err(GatewayError::InvalidParams(format!(
+                            "Invalid params: task `{tid}` already exists for workflow `{}`",
+                            existing.run.workflow_name
+                        )));
+                    }
+                    let ctx = existing
+                        .run
+                        .conversation_key
+                        .clone()
+                        .unwrap_or_else(|| existing.run.session_id.clone());
+                    return Ok(A2aRunStartOutcome::Existing {
+                        context_id: ctx,
+                        detail: existing,
+                    });
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 pub(crate) async fn is_run_or_descendant(
@@ -630,11 +858,16 @@ async fn handle_a2a_send(
     params: Value,
 ) -> Response {
     let mut rx = state.events_tx.subscribe();
-    let (_target, _context_id, initial_run) =
-        match start_a2a_run(&state, workspace_id, auth, &params).await {
-            Ok(v) => v,
-            Err(err) => return gateway_err(id, err),
-        };
+    let initial_run = match start_or_resume_a2a_run(&state, workspace_id, auth, &params).await {
+        Ok(A2aRunStartOutcome::Existing { detail, .. }) => {
+            if is_terminal_run_status(detail.run.status) || detail_waiting_for_operator(&detail) {
+                return jsonrpc_ok(id, build_a2a_task_from_detail(&detail));
+            }
+            detail.run
+        }
+        Ok(A2aRunStartOutcome::Started { run, .. }) => run,
+        Err(err) => return gateway_err(id, err),
+    };
 
     let blocking = params
         .pointer("/configuration/blocking")
@@ -720,9 +953,10 @@ async fn handle_a2a_stream(
     params: Value,
 ) -> Response {
     let rx = state.events_tx.subscribe();
-    let (_target, context_id, initial_run) =
-        match start_a2a_run(&state, workspace_id, auth, &params).await {
-            Ok(v) => v,
+    let (context_id, initial_run) =
+        match start_or_resume_a2a_run(&state, workspace_id, auth, &params).await {
+            Ok(A2aRunStartOutcome::Started { context_id, run }) => (context_id, run),
+            Ok(A2aRunStartOutcome::Existing { context_id, detail }) => (context_id, detail.run),
             Err(err) => return gateway_err(id, err),
         };
 
@@ -745,21 +979,23 @@ fn async_stream_channel(
 
     tokio::spawn(async move {
         let initial_state = map_run_status_to_a2a_state(initial_run.status);
-        let _ = tx
-            .send(sse_jsonrpc_event(
-                &req_id,
-                json!({
-                    "kind": "status-update",
-                    "taskId": root_trace_id,
-                    "contextId": context_id,
-                    "status": {
-                        "state": initial_state,
-                        "timestamp": Utc::now().to_rfc3339()
-                    },
-                    "final": false
-                }),
-            ))
-            .await;
+        if !is_terminal_run_status(initial_run.status) {
+            let _ = tx
+                .send(sse_jsonrpc_event(
+                    &req_id,
+                    json!({
+                        "kind": "status-update",
+                        "taskId": root_trace_id,
+                        "contextId": context_id,
+                        "status": {
+                            "state": initial_state,
+                            "timestamp": Utc::now().to_rfc3339()
+                        },
+                        "final": false
+                    }),
+                ))
+                .await;
+        }
 
         let mut known_traces = HashSet::from([root_trace_id.clone()]);
         let mut last_operator_wait = false;

@@ -1658,3 +1658,79 @@ steps:
         String::from_utf8_lossy(&chk_out.stderr)
     );
 }
+
+#[test]
+fn cli_identity_init_and_show() {
+    let bin = env!("CARGO_BIN_EXE_marklet");
+    let home = TempDirGuard::new("marklet_cli_identity_home");
+
+    // `show` before init fails cleanly
+    let show_before = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["identity", "show"])
+        .output()
+        .unwrap();
+    assert!(!show_before.status.success());
+
+    // `init --agent-id` creates keypair + metadata
+    let init_out = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["identity", "init", "--agent-id", "cli-test-node", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_val: serde_json::Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    assert_eq!(init_val["agent_id"], serde_json::json!("cli-test-node"));
+    let pk1 = init_val["public_key"].as_str().unwrap().to_string();
+    assert!(!pk1.is_empty());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(home.path().join("identity/ed25519.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Re-running `init` without `--force` fails
+    let init_dup = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["identity", "init"])
+        .output()
+        .unwrap();
+    assert!(!init_dup.status.success());
+
+    // `init --force` rotates public_key while preserving agent_id
+    let rotate_out = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["identity", "init", "--force", "--json"])
+        .output()
+        .unwrap();
+    assert!(rotate_out.status.success());
+    let rotate_val: serde_json::Value = serde_json::from_slice(&rotate_out.stdout).unwrap();
+    assert_eq!(rotate_val["agent_id"], serde_json::json!("cli-test-node"));
+    let pk2 = rotate_val["public_key"].as_str().unwrap().to_string();
+    assert_ne!(pk2, pk1);
+
+    // `show --json` prints rotated identity + fingerprint
+    let show_out = Command::new(bin)
+        .env("MARKLET_HOME", home.path())
+        .args(["identity", "show", "--json"])
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+    let show_val: serde_json::Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    assert_eq!(show_val["agent_id"], serde_json::json!("cli-test-node"));
+    assert_eq!(show_val["public_key"], serde_json::json!(pk2));
+    assert!(show_val["fingerprint"]
+        .as_str()
+        .unwrap()
+        .starts_with("SHA256:"));
+}

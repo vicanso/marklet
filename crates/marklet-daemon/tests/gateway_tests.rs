@@ -1619,3 +1619,538 @@ steps:
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn gateway_eddsa_jwt_auth_body_sha256_and_static_bearer_fallback() {
+    use marklet_core::config::identity::{
+        load_or_init_identity, sign_eddsa_jwt, sign_eddsa_jwt_with_iss, PkiAgentEntry,
+        PkiKeyStatus,
+    };
+
+    let (dir, state, mgmt_url, gw_url, mgmt_handle, gw_handle) = setup_gateway_test_env().await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Management identity API (`GET /api/v1/identity`, `POST /api/v1/identity/init`)
+    let id_resp: Value = client
+        .get(format!("{mgmt_url}/api/v1/identity"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let local_agent_id = id_resp["agent_id"].as_str().unwrap().to_string();
+    let initial_pubkey = id_resp["public_key"].as_str().unwrap().to_string();
+    assert!(!local_agent_id.is_empty());
+    assert!(!initial_pubkey.is_empty());
+
+    // Init without force fails with 409 Conflict once initialized
+    let conflict_resp = client
+        .post(format!("{mgmt_url}/api/v1/identity/init"))
+        .json(&json!({ "agent_id": "new-node-id", "force": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status().as_u16(), 409);
+
+    // Rotate with force=true updates public key and agent_id
+    let rotated_resp = client
+        .post(format!("{mgmt_url}/api/v1/identity/init"))
+        .json(&json!({ "agent_id": "gateway-node-m1", "force": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotated_resp.status().as_u16(), 200);
+    let rotated: Value = rotated_resp.json().await.unwrap();
+    assert_eq!(rotated["agent_id"], json!("gateway-node-m1"));
+    assert_ne!(rotated["public_key"], json!(initial_pubkey));
+    let local_agent_id = "gateway-node-m1".to_string();
+
+    // 2. Provision a peer Ed25519 identity (`peer-alice`) and enroll in PKI directory + actors.yaml
+    let peer_home = dir.path().join("peer_alice_home");
+    let peer_id = load_or_init_identity(&peer_home, Some("peer-alice")).unwrap();
+    let ws = state.store.get_workspace("starter").await.unwrap().unwrap();
+    std::fs::write(
+        std::path::PathBuf::from(&ws.path).join("config/actors.yaml"),
+        r#"groups:
+  engineering:
+    - alice
+    - system:peer-alice
+  ops:
+    - user:bob
+"#,
+    )
+    .unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    state
+        .upsert_pki_entry(PkiAgentEntry {
+            agent_id: peer_id.agent_id().to_string(),
+            public_key: peer_id.public_key_b64().to_string(),
+            status: PkiKeyStatus::Active,
+            display_name: Some("Peer Alice".to_string()),
+            lan_urls: Vec::new(),
+            egress_hash: None,
+            updated_at: Some(chrono::Utc::now().timestamp_millis()),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+
+    let now = chrono::Utc::now().timestamp();
+    let valid_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "SendMessage",
+        "params": {
+            "skillId": "eng_echo",
+            "configuration": { "blocking": true },
+            "message": {
+                "role": "user",
+                "parts": [{ "kind": "data", "data": { "query": "jwt-hello" } }]
+            }
+        }
+    }))
+    .unwrap();
+    let valid_jwt =
+        sign_eddsa_jwt(&peer_id, &local_agent_id, &valid_body, now, 30, Some("jti-ok-1"))
+            .unwrap();
+
+    let ok_resp = client
+        .post(format!("{gw_url}/a2a"))
+        .bearer_auth(&valid_jwt)
+        .header("content-type", "application/json")
+        .body(valid_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status().as_u16(), 200);
+    let ok_json: Value = ok_resp.json().await.unwrap();
+    assert_eq!(ok_json["result"]["status"]["state"], json!("completed"));
+    assert_eq!(
+        ok_json["result"]["metadata"]["actor"],
+        json!("system:peer-alice")
+    );
+    assert_eq!(
+        ok_json["result"]["artifacts"][0]["parts"][0]["data"]["echo"],
+        json!("jwt-hello")
+    );
+    assert_eq!(
+        ok_json["result"]["artifacts"][0]["parts"][0]["data"]["actor"],
+        json!("peer-alice")
+    );
+
+    // Duplicate jti replay -> 401
+    let replay_resp = client
+        .post(format!("{gw_url}/a2a"))
+        .bearer_auth(&valid_jwt)
+        .header("content-type", "application/json")
+        .body(valid_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status().as_u16(), 401);
+
+    // Tampered body (body_sha256 mismatch) -> 401
+    let tampered_jwt =
+        sign_eddsa_jwt(&peer_id, &local_agent_id, b"{}", now, 30, Some("jti-tamper")).unwrap();
+    let tampered_resp = client
+        .post(format!("{gw_url}/a2a"))
+        .bearer_auth(&tampered_jwt)
+        .header("content-type", "application/json")
+        .body(valid_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tampered_resp.status().as_u16(), 401);
+
+    // Wrong aud -> 401
+    let wrong_aud_jwt =
+        sign_eddsa_jwt(&peer_id, "wrong-target-node", &valid_body, now, 30, None).unwrap();
+    assert_eq!(
+        client
+            .post(format!("{gw_url}/a2a"))
+            .bearer_auth(&wrong_aud_jwt)
+            .header("content-type", "application/json")
+            .body(valid_body.clone())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+
+    // Expired exp -> 401
+    let expired_jwt =
+        sign_eddsa_jwt(&peer_id, &local_agent_id, &valid_body, now - 50, 30, None).unwrap();
+    assert_eq!(
+        client
+            .post(format!("{gw_url}/a2a"))
+            .bearer_auth(&expired_jwt)
+            .header("content-type", "application/json")
+            .body(valid_body.clone())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+
+    // Forbidden `local` / `user:local` iss (even if somehow signed with valid key) -> 401
+    let _ = sign_eddsa_jwt_with_iss; // validation rejects `local` at sign time; verify raw crafted JWT too
+    {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","typ":"JWT"}"#);
+        let pay = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "iss": "local",
+                "aud": local_agent_id,
+                "iat": now,
+                "exp": now + 30,
+                "jti": "local-attempt",
+                "body_sha256": marklet_core::config::identity::sha256_hex(&valid_body)
+            }))
+            .unwrap(),
+        );
+        let sig = URL_SAFE_NO_PAD.encode(peer_id.sign_bytes(format!("{hdr}.{pay}").as_bytes()));
+        let forged_local = format!("{hdr}.{pay}.{sig}");
+        assert_eq!(
+            client
+                .post(format!("{gw_url}/a2a"))
+                .bearer_auth(&forged_local)
+                .header("content-type", "application/json")
+                .body(valid_body.clone())
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            401
+        );
+    }
+
+    // Revoking peer key in PKI immediately rejects new JWTs with 401
+    state
+        .revoke_pki_entry("peer-alice", Some(now * 1000))
+        .await
+        .unwrap();
+    let after_revoke_jwt =
+        sign_eddsa_jwt(&peer_id, &local_agent_id, &valid_body, now, 30, Some("jti-after-rev"))
+            .unwrap();
+    assert_eq!(
+        client
+            .post(format!("{gw_url}/a2a"))
+            .bearer_auth(&after_revoke_jwt)
+            .header("content-type", "application/json")
+            .body(valid_body.clone())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+
+    // Static Bearer fallback continues working concurrently -> 200
+    let static_resp = client
+        .post(format!("{gw_url}/a2a"))
+        .bearer_auth("secret-alice-token-123")
+        .header("content-type", "application/json")
+        .body(valid_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(static_resp.status().as_u16(), 200);
+    let static_json: Value = static_resp.json().await.unwrap();
+    assert_eq!(static_json["result"]["status"]["state"], json!("completed"));
+    assert_eq!(
+        static_json["result"]["metadata"]["actor"],
+        json!("user:alice")
+    );
+
+    gw_handle.abort();
+    mgmt_handle.abort();
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn gateway_a2a_v1_agent_card_challenge_probe_pascalcase_and_deterministic_task_id() {
+    use marklet_core::config::identity::{
+        load_or_init_identity, sign_eddsa_jwt, verify_probe_challenge, PkiAgentEntry, PkiKeyStatus,
+    };
+
+    let (dir, state, mgmt_url, gw_url, mgmt_handle, gw_handle) = setup_gateway_test_env().await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let id_resp: Value = client
+        .get(format!("{mgmt_url}/api/v1/identity"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let local_agent_id = id_resp["agent_id"].as_str().unwrap().to_string();
+    let local_pubkey = id_resp["public_key"].as_str().unwrap().to_string();
+
+    let peer_id =
+        load_or_init_identity(&dir.path().join("peer_probe"), Some("peer-probe")).unwrap();
+    state
+        .upsert_pki_entry(PkiAgentEntry {
+            agent_id: peer_id.agent_id().to_string(),
+            public_key: peer_id.public_key_b64().to_string(),
+            status: PkiKeyStatus::Active,
+            display_name: None,
+            lan_urls: Vec::new(),
+            egress_hash: None,
+            updated_at: None,
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+    let ws = state.store.get_workspace("starter").await.unwrap().unwrap();
+    std::fs::write(
+        std::path::PathBuf::from(&ws.path).join("config/actors.yaml"),
+        r#"groups:
+  engineering:
+    - alice
+    - system:peer-probe
+  ops:
+    - user:bob
+"#,
+    )
+    .unwrap();
+    state.reload_workspace("starter").await.unwrap();
+
+    // 1. Both `/.well-known/agent-card.json` and `/.well-known/agent.json` serve A2A v1.0 card + signed `?challenge=`
+    let now = chrono::Utc::now().timestamp();
+    for path in [
+        "/.well-known/agent-card.json?challenge=nonce-alpha-42",
+        "/workspaces/starter/.well-known/agent-card.json?challenge=nonce-beta-99",
+        "/.well-known/agent.json?challenge=nonce-legacy-7",
+    ] {
+        let jwt = sign_eddsa_jwt(&peer_id, &local_agent_id, b"", now, 30, None).unwrap();
+        let resp = client
+            .get(format!("{gw_url}{path}"))
+            .bearer_auth(&jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "path={path}");
+
+        let hdr_agent = resp
+            .headers()
+            .get("x-marklet-agent-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let hdr_sig = resp
+            .headers()
+            .get("x-marklet-probe-signature")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(hdr_agent, local_agent_id);
+        let nonce = path.split("challenge=").nth(1).unwrap();
+        verify_probe_challenge(&local_pubkey, &hdr_agent, nonce, &hdr_sig)
+            .expect("valid X-Marklet-Probe-Signature");
+
+        let card: Value = resp.json().await.unwrap();
+        assert_eq!(
+            card["defaultInputModes"],
+            json!(["application/json", "text/plain"])
+        );
+        assert_eq!(
+            card["defaultOutputModes"],
+            json!(["application/json", "text/plain"])
+        );
+        assert_eq!(card["securitySchemes"]["agentJwt"]["bearerFormat"], json!("JWT"));
+        assert_eq!(card["securitySchemes"]["staticBearer"]["type"], json!("http"));
+        assert_eq!(
+            card["security"],
+            json!([{ "agentJwt": [] }, { "staticBearer": [] }])
+        );
+    }
+
+    // Invalid empty challenge -> 400 Bad Request
+    let bad_chal_jwt = sign_eddsa_jwt(&peer_id, &local_agent_id, b"", now, 30, None).unwrap();
+    let bad_chal = client
+        .get(format!("{gw_url}/.well-known/agent-card.json?challenge="))
+        .bearer_auth(&bad_chal_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_chal.status().as_u16(), 400);
+
+    // 2. Deterministic caller-supplied task_id (`params.id`) idempotency & cross-caller isolation
+    let det_id = "tsk_det_m1_approval_01";
+    let send_det: Value = client
+        .post(format!("{gw_url}/a2a"))
+        .bearer_auth("secret-alice-token-123")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "SendMessage",
+            "params": {
+                "id": det_id,
+                "skillId": "gated_approval",
+                "message": { "role": "user", "parts": [{ "kind": "data", "data": { "query": "det-1" } }] }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(send_det["result"]["id"], json!(det_id));
+    assert_eq!(send_det["result"]["status"]["state"], json!("working"));
+
+    // Retry from same caller returns existing task idempotently without creating duplicate run
+    let retry_det: Value = client
+        .post(format!("{gw_url}/a2a"))
+        .bearer_auth("secret-alice-token-123")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "SendMessage",
+            "params": {
+                "id": det_id,
+                "skillId": "gated_approval",
+                "message": { "role": "user", "parts": [{ "kind": "data", "data": { "query": "det-1" } }] }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retry_det["result"]["id"], json!(det_id));
+    assert_eq!(retry_det["result"]["status"]["state"], json!("working"));
+
+    // Different caller reusing Alice's deterministic task_id -> Forbidden (-32003)
+    let hijack_det: Value = client
+        .post(format!("{gw_url}/a2a"))
+        .bearer_auth("secret-bob-token-456")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "SendMessage",
+            "params": {
+                "id": det_id,
+                "skillId": "gated_approval",
+                "message": { "role": "user", "parts": [{ "kind": "data", "data": { "query": "hijack" } }] }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hijack_det["error"]["code"], json!(-32003), "{hijack_det}");
+
+    // PascalCase `GetTask` and `CancelTask`
+    let get_det: Value = client
+        .post(format!("{gw_url}/a2a"))
+        .bearer_auth("secret-alice-token-123")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "GetTask",
+            "params": { "id": det_id }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(get_det["result"]["id"], json!(det_id));
+    assert_eq!(get_det["result"]["status"]["state"], json!("working"));
+
+    let cancel_det: Value = client
+        .post(format!("{gw_url}/a2a"))
+        .bearer_auth("secret-alice-token-123")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "CancelTask",
+            "params": { "id": det_id }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancel_det["result"]["id"], json!(det_id));
+    assert_eq!(cancel_det["result"]["status"]["state"], json!("canceled"));
+
+    // 3. `params.message.taskId` + `SendStreamingMessage` + idempotent terminal replay
+    let stream_tid = "tsk_det_m1_stream_01";
+    let sse_resp = client
+        .post(format!("{gw_url}/a2a"))
+        .bearer_auth("secret-alice-token-123")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "SendStreamingMessage",
+            "params": {
+                "skillId": "eng_echo",
+                "message": {
+                    "role": "user",
+                    "taskId": stream_tid,
+                    "parts": [{ "kind": "data", "data": { "query": "pascal-stream" } }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status().as_u16(), 200);
+    let sse_text = sse_resp.text().await.unwrap();
+    assert!(sse_text.contains(stream_tid), "{sse_text}");
+    assert!(sse_text.contains("pascal-stream"), "{sse_text}");
+    assert!(sse_text.contains("\"final\":true"), "{sse_text}");
+
+    // Retry SendMessage on already-completed deterministic `params.message.taskId` returns completed task idempotently
+    let replay_done: Value = client
+        .post(format!("{gw_url}/a2a"))
+        .bearer_auth("secret-alice-token-123")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "SendMessage",
+            "params": {
+                "skillId": "eng_echo",
+                "message": {
+                    "role": "user",
+                    "taskId": stream_tid,
+                    "parts": [{ "kind": "data", "data": { "query": "pascal-stream" } }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay_done["result"]["id"], json!(stream_tid));
+    assert_eq!(replay_done["result"]["status"]["state"], json!("completed"));
+    assert_eq!(
+        replay_done["result"]["artifacts"][0]["parts"][0]["data"]["echo"],
+        json!("pascal-stream")
+    );
+
+    gw_handle.abort();
+    mgmt_handle.abort();
+    state.shutdown().await;
+}
+

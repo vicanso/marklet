@@ -600,6 +600,15 @@ pub fn parse_duration_ms(raw: &str, min_ms: u64, max_ms: u64) -> Result<(String,
     parse_duration_ms_inner(raw, min_ms, max_ms, false)
 }
 
+/// Parses a duration string (`<N>ms`, `<N>s`, `<N>m`, `<N>h`, `<N>d`) and enforces `[min_ms, max_ms]`.
+pub fn parse_duration_with_days_ms(
+    raw: &str,
+    min_ms: u64,
+    max_ms: u64,
+) -> Result<(String, u64), String> {
+    parse_duration_ms_inner(raw, min_ms, max_ms, true)
+}
+
 /// Parses and validates a `ctx.kv.set` TTL (`1s`..=`30d`, supporting `ms`, `s`, `m`, `h`, `d`).
 pub fn parse_kv_ttl_ms(raw: &str) -> Result<u64, String> {
     if raw.trim().is_empty() {

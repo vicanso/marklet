@@ -16,8 +16,9 @@ use marklet_core::registry::mcp::run_demo_mcp_stdio_server;
 use marklet_daemon::default_daemon_port;
 
 use commands::{
-    cmd_approve, cmd_check, cmd_export, cmd_human_input, cmd_import, cmd_index, cmd_migrate_jobs,
-    cmd_relay, cmd_runs, cmd_schema, cmd_serve, cmd_sessions, cmd_test, cmd_trace, cmd_types,
+    cmd_approve, cmd_check, cmd_export, cmd_human_input, cmd_identity_init, cmd_identity_show,
+    cmd_import, cmd_index, cmd_migrate_jobs, cmd_relay, cmd_runs, cmd_schema, cmd_serve,
+    cmd_sessions, cmd_test, cmd_trace, cmd_types,
 };
 use eval_cmd::cmd_eval;
 use run_cmd::cmd_run;
@@ -228,6 +229,29 @@ enum Commands {
     },
     /// Run the built-in CRM & Ops stdio MCP demo server
     McpDemo,
+    /// Manage this node's Ed25519 cryptographic identity
+    Identity {
+        #[command(subcommand)]
+        action: IdentityCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum IdentityCommands {
+    /// Generate or rotate `<marklet_home>/identity/` Ed25519 keypair
+    Init {
+        #[arg(long)]
+        agent_id: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print this node's agent_id, Base64 public key, and SHA-256 fingerprint
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -356,6 +380,14 @@ async fn main() {
             workspace,
         } => cmd_index(connection, workspace).await,
         Commands::McpDemo => run_demo_mcp_stdio_server().await,
+        Commands::Identity { action } => match action {
+            IdentityCommands::Init {
+                agent_id,
+                force,
+                json,
+            } => cmd_identity_init(agent_id, force, json),
+            IdentityCommands::Show { json } => cmd_identity_show(json),
+        },
     };
 
     if let Err(err) = res {
