@@ -342,18 +342,18 @@ pub(crate) async fn read_pipe_streaming<R: tokio::io::AsyncRead + Unpin>(
                         Err(e) => {
                             let valid_up_to = e.valid_up_to();
                             if valid_up_to > 0 {
-                                let valid = std::str::from_utf8(&utf8_pending[..valid_up_to])
-                                    .expect("valid utf8 prefix");
-                                push_filtered_text(
-                                    valid,
-                                    false,
-                                    suppress_marker,
-                                    &mut marker_pending,
-                                    &mut in_marker_line,
-                                    redactor.as_ref(),
-                                    &sink,
-                                    &mut secret_pending,
-                                );
+                                if let Ok(valid) = std::str::from_utf8(&utf8_pending[..valid_up_to]) {
+                                    push_filtered_text(
+                                        valid,
+                                        false,
+                                        suppress_marker,
+                                        &mut marker_pending,
+                                        &mut in_marker_line,
+                                        redactor.as_ref(),
+                                        &sink,
+                                        &mut secret_pending,
+                                    );
+                                }
                             }
                             match e.error_len() {
                                 None => {

@@ -889,7 +889,10 @@ pub(super) async fn cmd_trace(trace_id: &str) -> Result<(), String> {
         .get_run_detail(trace_id)
         .await?
         .ok_or_else(|| format!("trace `{trace_id}` not found"))?;
-    println!("{}", serde_json::to_string_pretty(&detail).unwrap());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 

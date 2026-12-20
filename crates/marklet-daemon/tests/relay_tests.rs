@@ -328,18 +328,24 @@ async fn relay_online_forwarding_offline_mcp_fast_fail_and_a2a_inbox_reconnect_s
     wait_for_relay_online(&client, &relay_url, true).await;
 
     // 1. Online forwarding: AgentCard, MCP tools/list, MCP tools/call, ACL enforcement, and live A2A SSE streaming
-    let card: Value = client
+    let card_resp = client
         .get(format!("{relay_url}/.well-known/agent.json"))
         .bearer_auth("alice-relay-secret-111")
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    let card_status = card_resp.status();
+    let card_body = card_resp.text().await.unwrap();
+    assert_eq!(
+        card_status.as_u16(),
+        200,
+        "expected 200 for /.well-known/agent.json, got {card_status}: {card_body}"
+    );
+    let card: Value = serde_json::from_str(&card_body)
+        .unwrap_or_else(|e| panic!("invalid JSON from /.well-known/agent.json ({e}): {card_body}"));
     let skill_ids: Vec<&str> = card["skills"]
         .as_array()
-        .unwrap()
+        .unwrap_or_else(|| panic!("expected `skills` array in agent card, got: {card}"))
         .iter()
         .map(|s| s["id"].as_str().unwrap())
         .collect();
@@ -1976,4 +1982,196 @@ async fn hub_real_time_revocation_900kib_cap_sse_multiplexing_and_hub_outage_lan
     alice_state.shutdown().await;
     bob_state.shutdown().await;
     charlie_state.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_waits_for_ws_register_before_reporting_online_or_authenticating() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use futures::SinkExt;
+    use marklet_core::config::gateway::gateway_token_sha256_hex;
+    use marklet_daemon::relay::protocol::{
+        HubClientFrame, HubServerFrame, RelayCatalogWorkflow, RelaySanitizedCatalog,
+        RelayTokenVerifier,
+    };
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let relay_daemon_tok = "race-daemon-secret";
+    let caller_secret = "race-caller-secret";
+    let (relay_addr, relay_state, relay_handle) = start_relay_server(RelayConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        daemon_tokens: vec![relay_daemon_tok.to_string()],
+        caller_tokens: Vec::new(),
+        task_ttl_ms: 30_000,
+        heartbeat_timeout_ms: 5_000,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let relay_url = format!("http://{relay_addr}");
+    let ws_url = format!("ws://{relay_addr}/ws?id=race-peer");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let mut req = ws_url.into_client_request().unwrap();
+    req.headers_mut().insert(
+        tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {relay_daemon_tok}")).unwrap(),
+    );
+    let (ws_stream, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let (mut sink, mut stream) = ws_stream.split();
+
+    // Even after WS upgrade, peer must NOT be reported online before `HubClientFrame::Register`
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let health_before: Value = client
+        .get(format!("{relay_url}/_relay/v1/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_before["peer_online"], json!(false));
+
+    let register_frame = HubClientFrame::Register {
+        lan_urls: Vec::new(),
+        card: json!({
+            "name": "race-peer",
+            "skills": [{ "id": "race_echo", "name": "Race Echo" }]
+        }),
+        mcp_tools: Vec::new(),
+        token_verifiers: vec![RelayTokenVerifier {
+            actor: Actor {
+                kind: ActorKind::User,
+                id: "alice".to_string(),
+                display_name: Some("Alice".to_string()),
+                groups: Vec::new(),
+            },
+            token_sha256: gateway_token_sha256_hex(caller_secret),
+        }],
+        catalog: Some(RelaySanitizedCatalog {
+            agent_name: Some("race-peer".to_string()),
+            workflows: vec![RelayCatalogWorkflow {
+                workspace_id: "starter".to_string(),
+                workspace_name: "starter".to_string(),
+                workflow_name: "race_echo".to_string(),
+                exposed_name: "race_echo".to_string(),
+                title: Some("Race Echo".to_string()),
+                description: "Race test workflow".to_string(),
+                input_schema: json!({ "type": "object" }),
+                output_schema: json!({ "type": "object" }),
+                published_mcp_eligible: true,
+                can_pause_for_operator: false,
+                has_conversation: false,
+                allowed_actors: vec!["user:alice".to_string()],
+            }],
+            ..Default::default()
+        }),
+    };
+
+    let ws_task = tokio::spawn(async move {
+        // Delay Register to keep the peer in `registered == false` while HTTP requests arrive.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let txt = serde_json::to_string(&register_frame).unwrap();
+        sink.send(WsMessage::Text(txt.into())).await.unwrap();
+
+        while let Some(Ok(msg)) = stream.next().await {
+            if let WsMessage::Text(raw) = msg {
+                if let Ok(HubServerFrame::ForwardReq { request_id, path, .. }) =
+                    serde_json::from_str::<HubServerFrame>(raw.as_str())
+                {
+                    let body = if path == "/mcp" {
+                        serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": { "tools": [{ "name": "race_echo" }] }
+                        }))
+                        .unwrap()
+                    } else {
+                        serde_json::to_vec(&json!({
+                            "name": "race-peer",
+                            "skills": [{ "id": "race_echo", "name": "Race Echo" }]
+                        }))
+                        .unwrap()
+                    };
+                    let reply = HubClientFrame::ForwardRes {
+                        request_id,
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "application/json".to_string())],
+                        body_b64: STANDARD.encode(body),
+                    };
+                    let reply_txt = serde_json::to_string(&reply).unwrap();
+                    if sink.send(WsMessage::Text(reply_txt.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // Fire caller-facing requests BEFORE `Register` arrives; they must wait and succeed with 200.
+    let legacy_fut = client
+        .get(format!("{relay_url}/.well-known/agent.json"))
+        .bearer_auth(caller_secret)
+        .send();
+    let scoped_fut = client
+        .get(format!("{relay_url}/relay/race-peer/.well-known/agent-card.json"))
+        .bearer_auth(caller_secret)
+        .send();
+    let mcp_fut = client
+        .post(format!("{relay_url}/relay/race-peer/mcp"))
+        .bearer_auth(caller_secret)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .send();
+
+    let (legacy_res, scoped_res, mcp_res) = tokio::join!(legacy_fut, scoped_fut, mcp_fut);
+
+    let legacy_resp = legacy_res.unwrap();
+    let legacy_status = legacy_resp.status();
+    let legacy_body = legacy_resp.text().await.unwrap();
+    assert_eq!(
+        legacy_status.as_u16(),
+        200,
+        "legacy card should wait for register, got {legacy_status}: {legacy_body}"
+    );
+    let legacy_card: Value = serde_json::from_str(&legacy_body).unwrap();
+    assert_eq!(legacy_card["skills"][0]["id"], json!("race_echo"));
+
+    let scoped_resp = scoped_res.unwrap();
+    let scoped_status = scoped_resp.status();
+    let scoped_body = scoped_resp.text().await.unwrap();
+    assert_eq!(
+        scoped_status.as_u16(),
+        200,
+        "scoped card should wait for register, got {scoped_status}: {scoped_body}"
+    );
+    let scoped_card: Value = serde_json::from_str(&scoped_body).unwrap();
+    assert_eq!(scoped_card["skills"][0]["id"], json!("race_echo"));
+
+    let mcp_resp = mcp_res.unwrap();
+    let mcp_status = mcp_resp.status();
+    let mcp_body = mcp_resp.text().await.unwrap();
+    assert_eq!(
+        mcp_status.as_u16(),
+        200,
+        "relay mcp should wait for register, got {mcp_status}: {mcp_body}"
+    );
+    let mcp_json: Value = serde_json::from_str(&mcp_body).unwrap();
+    assert_eq!(mcp_json["result"]["tools"][0]["name"], json!("race_echo"));
+
+    let health_after: Value = client
+        .get(format!("{relay_url}/_relay/v1/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_after["peer_online"], json!(true));
+
+    ws_task.abort();
+    relay_state.shutdown().await;
+    relay_handle.abort();
 }

@@ -576,7 +576,7 @@ fn run_panel_thread(
     let allowed_hosts = bundle.meta.allowed_hosts.clone();
     let deadline_clone = call_deadline.clone();
 
-    *call_deadline.lock().unwrap() = Some(Instant::now() + Duration::from_millis(PANEL_CALL_BUDGET_MS));
+    *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + Duration::from_millis(PANEL_CALL_BUDGET_MS));
     let init_res = ctx.with(|qctx| -> Result<(), String> {
         let globals = qctx.globals();
 
@@ -846,7 +846,7 @@ fn run_panel_thread(
             .map_err(|e| format!("panel mount error: {}", format_qjs_error(&qctx, e)))?;
         Ok(())
     });
-    *deadline_clone.lock().unwrap() = None;
+    *deadline_clone.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
     if let Err(e) = init_res {
         publish_error(e, paused);
@@ -855,11 +855,11 @@ fn run_panel_thread(
     }
 
     let drain_and_publish = |force: bool, paused_val: bool, notify_host: bool| -> PanelStateSnapshot {
-        *call_deadline.lock().unwrap() =
+        *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Instant::now() + Duration::from_millis(PANEL_CALL_BUDGET_MS));
         while rt.is_job_pending() {
             if let Err(e) = rt.execute_pending_job() {
-                *call_deadline.lock().unwrap() = None;
+                *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let detail = ctx.with(|qctx| {
                     let val = qctx.catch();
                     if let Some(exc) = val.as_exception() {
@@ -894,7 +894,7 @@ fn run_panel_thread(
                 .map_err(|e| format_qjs_error(&qctx, e))?;
             Ok(raw)
         });
-        *call_deadline.lock().unwrap() = None;
+        *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         match consume_res {
             Err(e) => publish_error(e, paused_val),
@@ -957,7 +957,7 @@ fn run_panel_thread(
         }
         let due_ids = timer_state.take_due(Instant::now());
         if !due_ids.is_empty() {
-            *call_deadline.lock().unwrap() =
+            *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(Instant::now() + Duration::from_millis(PANEL_CALL_BUDGET_MS));
             let timer_res = ctx.with(|qctx| -> Result<(), String> {
                 let fire_fn: Function = qctx
@@ -973,7 +973,7 @@ fn run_panel_thread(
                 }
                 Ok(())
             });
-            *call_deadline.lock().unwrap() = None;
+            *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
             if let Err(e) = timer_res {
                 publish_error(e, paused_val);
             } else {
@@ -1026,14 +1026,14 @@ fn run_panel_thread(
 
         match next_msg {
             Ok(PanelCmd::Dispose) => {
-                *call_deadline.lock().unwrap() =
+                *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Instant::now() + Duration::from_millis(500));
                 ctx.with(|qctx| {
                     if let Ok(cb) = qctx.globals().get::<_, Function>("__marklet_panel_dispose") {
                         let _ = cb.call::<_, ()>(());
                     }
                 });
-                *call_deadline.lock().unwrap() = None;
+                *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 if let Ok(mut g) = run_event_filters.write() {
                     g.clear();
                 }
@@ -1059,7 +1059,7 @@ fn run_panel_thread(
                 value_json,
                 reply,
             }) => {
-                *call_deadline.lock().unwrap() =
+                *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Instant::now() + Duration::from_millis(PANEL_CALL_BUDGET_MS));
                 let call_res = ctx.with(|qctx| -> Result<(), String> {
                     let fn_invoke: Function = qctx
@@ -1072,7 +1072,7 @@ fn run_panel_thread(
                         .catch(&qctx)
                         .map_err(|e| format_qjs_error(&qctx, e))
                 });
-                *call_deadline.lock().unwrap() = None;
+                *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let snap = match call_res {
                     Err(e) => publish_error(e, paused),
                     Ok(()) => {
@@ -1089,7 +1089,7 @@ fn run_panel_thread(
             }
             Ok(PanelCmd::UpdateWorkbench { workbench, reply }) => {
                 let wb_str = serde_json::to_string(&workbench).unwrap_or_else(|_| "{}".into());
-                *call_deadline.lock().unwrap() =
+                *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Instant::now() + Duration::from_millis(PANEL_CALL_BUDGET_MS));
                 let call_res = ctx.with(|qctx| -> Result<(), String> {
                     let fn_wb: Function = qctx
@@ -1102,7 +1102,7 @@ fn run_panel_thread(
                         .catch(&qctx)
                         .map_err(|e| format_qjs_error(&qctx, e))
                 });
-                *call_deadline.lock().unwrap() = None;
+                *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let snap = match call_res {
                     Err(e) => publish_error(e, paused),
                     Ok(()) => drain_and_publish(false, paused, false),
@@ -1113,7 +1113,7 @@ fn run_panel_thread(
             }
             Ok(PanelCmd::UpdateViewport { viewport, reply }) => {
                 let vp_str = serde_json::to_string(&viewport).unwrap_or_else(|_| "{}".into());
-                *call_deadline.lock().unwrap() =
+                *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Instant::now() + Duration::from_millis(PANEL_CALL_BUDGET_MS));
                 let call_res = ctx.with(|qctx| -> Result<(), String> {
                     let fn_vp: Function = qctx
@@ -1126,7 +1126,7 @@ fn run_panel_thread(
                         .catch(&qctx)
                         .map_err(|e| format_qjs_error(&qctx, e))
                 });
-                *call_deadline.lock().unwrap() = None;
+                *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let snap = match call_res {
                     Err(e) => publish_error(e, paused),
                     Ok(()) => drain_and_publish(false, paused, false),
@@ -1137,7 +1137,7 @@ fn run_panel_thread(
             }
             Ok(PanelCmd::NotifyRunEvent { event_json }) => {
                 if !paused {
-                    *call_deadline.lock().unwrap() =
+                    *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(Instant::now() + Duration::from_millis(PANEL_CALL_BUDGET_MS));
                     let needs_drain = ctx.with(|qctx| {
                         if let Ok(fn_evt) =
@@ -1148,7 +1148,7 @@ fn run_panel_thread(
                             false
                         }
                     });
-                    *call_deadline.lock().unwrap() = None;
+                    *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     if needs_drain || rt.is_job_pending() {
                         drain_and_publish(false, paused, true);
                     }
@@ -1167,14 +1167,14 @@ fn run_panel_thread(
                 let _ = reply.send(snap);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                *call_deadline.lock().unwrap() =
+                *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(Instant::now() + Duration::from_millis(500));
                 ctx.with(|qctx| {
                     if let Ok(cb) = qctx.globals().get::<_, Function>("__marklet_panel_dispose") {
                         let _ = cb.call::<_, ()>(());
                     }
                 });
-                *call_deadline.lock().unwrap() = None;
+                *call_deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 if let Ok(mut g) = run_event_filters.write() {
                     g.clear();
                 }

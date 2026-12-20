@@ -908,7 +908,9 @@ fn patch_flow_mapping_enabled(inner: &str, bool_str: &str) -> String {
             cur.push(ch);
             if ch == '\'' {
                 if chars.peek() == Some(&'\'') {
-                    cur.push(chars.next().unwrap());
+                    if let Some(next_ch) = chars.next() {
+                        cur.push(next_ch);
+                    }
                 } else {
                     in_single = false;
                 }

@@ -386,7 +386,9 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-            let ch = self.src[self.pos..].chars().next().unwrap();
+            let Some(ch) = self.src[self.pos..].chars().next() else {
+                break;
+            };
             out.push(ch);
             self.pos += ch.len_utf8();
         }
@@ -668,7 +670,9 @@ impl<'a> Parser<'a> {
                 if self.pos > text_start
                     && let Some(text_node) = normalize_jsx_text(&self.src[text_start..self.pos])
                 {
-                    child_exprs.push(serde_json::to_string(&text_node).unwrap());
+                    child_exprs.push(
+                        serde_json::to_string(&text_node).map_err(|e| e.to_string())?,
+                    );
                 }
                 if self.pos + 1 < n && self.bytes[self.pos + 1] == b'/' {
                     // Closing tag `</Tag>` or `</>`
@@ -705,7 +709,9 @@ impl<'a> Parser<'a> {
                 if self.pos > text_start
                     && let Some(text_node) = normalize_jsx_text(&self.src[text_start..self.pos])
                 {
-                    child_exprs.push(serde_json::to_string(&text_node).unwrap());
+                    child_exprs.push(
+                        serde_json::to_string(&text_node).map_err(|e| e.to_string())?,
+                    );
                 }
                 self.pos += 1;
                 let mut expr = String::new();

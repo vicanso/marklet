@@ -1169,7 +1169,14 @@ impl HybridA2AClient {
             Ok(r) => r,
             Err(e) if !is_hub && e.is_connect() && peer.agent_id.is_some() => {
                 // Unreachable cached LAN socket: evict cache and try Hub fallback.
-                let target_id = peer.agent_id.as_deref().unwrap();
+                let Some(target_id) = peer.agent_id.as_deref() else {
+                    return Err(A2aTransportError {
+                        message: format!("A2A streaming request failed: {e}"),
+                        code: None,
+                        http_status: None,
+                        from_verified_peer: false,
+                    });
+                };
                 self.invalidate_route_cache(target_id, peer.url.as_deref()).await;
                 let meta = self
                     .resolve_target_metadata(target_id, peer.hub_url.as_deref(), false)

@@ -112,7 +112,9 @@ fn replace_path_var_tokens(input: &str, replacement: &str) -> String {
                 continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

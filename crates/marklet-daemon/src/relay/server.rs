@@ -28,7 +28,7 @@ use marklet_core::config::identity::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::CorsLayer;
@@ -107,6 +107,8 @@ struct ConnectedWsPeer {
     agent_id: String,
     session_id: String,
     last_seen: Instant,
+    registered: bool,
+    ready_notify: Arc<Notify>,
     ws_tx: mpsc::Sender<HubServerFrame>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
@@ -238,6 +240,7 @@ impl RelayState {
         }
         let mut peers = self.peers.write().await;
         for (_, mut peer) in peers.drain() {
+            peer.ready_notify.notify_waiters();
             if let Some(tx) = peer.shutdown_tx.take() {
                 let _ = tx.send(());
             }
@@ -269,6 +272,7 @@ impl RelayState {
                 .collect();
             for k in keys {
                 if let Some(mut peer) = peers.remove(&k) {
+                    peer.ready_notify.notify_waiters();
                     stale.push((peer.agent_id, peer.session_id, peer.shutdown_tx.take()));
                 }
             }
@@ -304,17 +308,64 @@ impl RelayState {
     pub async fn is_peer_online(&self) -> bool {
         let hb_timeout = Duration::from_millis(self.config.heartbeat_timeout_ms.max(50));
         let peers = self.peers.read().await;
-        peers
-            .values()
-            .any(|p| p.last_seen.elapsed() <= hb_timeout && !p.ws_tx.is_closed())
+        peers.values().any(|p| {
+            p.registered && p.last_seen.elapsed() <= hb_timeout && !p.ws_tx.is_closed()
+        })
     }
 
     pub async fn is_agent_online(&self, agent_id: &str) -> bool {
         let hb_timeout = Duration::from_millis(self.config.heartbeat_timeout_ms.max(50));
         let peers = self.peers.read().await;
         peers.get(agent_id).is_some_and(|p| {
-            p.last_seen.elapsed() <= hb_timeout && !p.ws_tx.is_closed()
+            p.registered && p.last_seen.elapsed() <= hb_timeout && !p.ws_tx.is_closed()
         })
+    }
+
+    async fn wait_for_registering_peer(&self, target_id: Option<&str>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let hb_timeout = Duration::from_millis(self.config.heartbeat_timeout_ms.max(50));
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+
+            let peers = self.peers.read().await;
+            let registering = match target_id {
+                Some(id) => peers.get(id).filter(|p| {
+                    !p.registered && p.last_seen.elapsed() <= hb_timeout && !p.ws_tx.is_closed()
+                }),
+                None => {
+                    let any_registered = peers.values().any(|p| {
+                        p.registered
+                            && p.last_seen.elapsed() <= hb_timeout
+                            && !p.ws_tx.is_closed()
+                    });
+                    if any_registered {
+                        None
+                    } else {
+                        peers.values().find(|p| {
+                            !p.registered
+                                && p.last_seen.elapsed() <= hb_timeout
+                                && !p.ws_tx.is_closed()
+                        })
+                    }
+                }
+            };
+            let Some(p) = registering else {
+                return;
+            };
+            let notify = p.ready_notify.clone();
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            drop(peers);
+
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return;
+            }
+        }
     }
 
     async fn active_peer_for(
@@ -324,7 +375,7 @@ impl RelayState {
         let hb_timeout = Duration::from_millis(self.config.heartbeat_timeout_ms.max(50));
         let peers = self.peers.read().await;
         let p = peers.get(agent_id)?;
-        if p.last_seen.elapsed() <= hb_timeout && !p.ws_tx.is_closed() {
+        if p.registered && p.last_seen.elapsed() <= hb_timeout && !p.ws_tx.is_closed() {
             Some((p.agent_id.clone(), p.session_id.clone(), p.ws_tx.clone()))
         } else {
             None
@@ -335,10 +386,9 @@ impl RelayState {
         {
             let hb_timeout = Duration::from_millis(self.config.heartbeat_timeout_ms.max(50));
             let peers = self.peers.read().await;
-            if let Some((id, _)) = peers
-                .iter()
-                .find(|(_, p)| p.last_seen.elapsed() <= hb_timeout && !p.ws_tx.is_closed())
-            {
+            if let Some((id, _)) = peers.iter().find(|(_, p)| {
+                p.registered && p.last_seen.elapsed() <= hb_timeout && !p.ws_tx.is_closed()
+            }) {
                 return id.clone();
             }
         }
@@ -915,6 +965,7 @@ async fn handle_ws_session(
     let (ws_tx, mut ws_rx) = mpsc::channel::<HubServerFrame>(128);
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
+    let ready_notify = Arc::new(Notify::new());
     let old_peer = {
         let mut peers = state.peers.write().await;
         peers.insert(
@@ -923,12 +974,15 @@ async fn handle_ws_session(
                 agent_id: agent_id.clone(),
                 session_id: session_id.clone(),
                 last_seen: Instant::now(),
+                registered: false,
+                ready_notify,
                 ws_tx: ws_tx.clone(),
                 shutdown_tx: Some(shutdown_tx),
             },
         )
     };
     if let Some(mut old) = old_peer {
+        old.ready_notify.notify_waiters();
         if let Some(tx) = old.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -999,6 +1053,7 @@ async fn handle_ws_session(
                             handle_client_ws_frame(
                                 &state,
                                 &agent_id,
+                                &session_id,
                                 &egress_hash,
                                 &ws_tx,
                                 &mut flushed_in_session,
@@ -1034,17 +1089,19 @@ async fn handle_ws_session(
         }
     }
 
-    let mut cleared = false;
+    let mut removed_notify: Option<Arc<Notify>> = None;
     {
         let mut peers = state.peers.write().await;
         if let Some(p) = peers.get(&agent_id) {
             if p.session_id == session_id {
-                peers.remove(&agent_id);
-                cleared = true;
+                if let Some(removed) = peers.remove(&agent_id) {
+                    removed_notify = Some(removed.ready_notify);
+                }
             }
         }
     }
-    if cleared {
+    if let Some(notify) = removed_notify {
+        notify.notify_waiters();
         state
             .fail_pending_for_session(&session_id, "agent ws disconnected")
             .await;
@@ -1054,6 +1111,7 @@ async fn handle_ws_session(
 async fn handle_client_ws_frame(
     state: &Arc<RelayState>,
     agent_id: &str,
+    session_id: &str,
     egress_hash: &str,
     ws_tx: &mpsc::Sender<HubServerFrame>,
     flushed_in_session: &mut HashSet<String>,
@@ -1099,6 +1157,21 @@ async fn handle_client_ws_frame(
                     .write()
                     .await
                     .insert(agent_id.to_string(), cat);
+            }
+            let notify_opt = {
+                let mut peers = state.peers.write().await;
+                if let Some(p) = peers.get_mut(agent_id)
+                    && p.session_id == session_id
+                {
+                    p.registered = true;
+                    p.last_seen = Instant::now();
+                    Some(p.ready_notify.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(notify) = notify_opt {
+                notify.notify_waiters();
             }
             let inbox_pending = state
                 .store
@@ -1436,6 +1509,7 @@ async fn revoke_agent_inner(state: &Arc<RelayState>, agent_id: &str) -> Response
     // 1. Immediately drop revoked agent's active WS & fail its pending forwards
     let removed_peer = state.peers.write().await.remove(agent_id);
     if let Some(mut peer) = removed_peer {
+        peer.ready_notify.notify_waiters();
         if let Some(tx) = peer.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -1710,6 +1784,7 @@ async fn handle_relay_agent_card(
         Ok(id) => id,
         Err(e) => return (StatusCode::BAD_REQUEST, crate::Json(json!({ "error": e }))).into_response(),
     };
+    state.wait_for_registering_peer(Some(&target_id)).await;
     if let Err(msg) = state
         .authenticate_caller(&headers, b"", Some(&target_id), true, false)
         .await
@@ -1817,6 +1892,7 @@ async fn handle_relay_mcp(
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    state.wait_for_registering_peer(Some(&target_id)).await;
     let caller = match state
         .authenticate_caller(&headers, &raw_body, Some(&target_id), false, false)
         .await
@@ -1891,6 +1967,7 @@ async fn handle_relay_a2a(
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    state.wait_for_registering_peer(Some(&target_id)).await;
     let caller = match state
         .authenticate_caller(&headers, &raw_body, Some(&target_id), false, false)
         .await
@@ -2525,6 +2602,7 @@ async fn handle_legacy_agent_card_inner(
     workspace_id: Option<String>,
     headers: HeaderMap,
 ) -> Response {
+    state.wait_for_registering_peer(None).await;
     let target_id = state.resolve_legacy_target_id().await;
     let caller = match state
         .authenticate_caller(&headers, b"", Some(&target_id), true, false)
@@ -2659,6 +2737,7 @@ async fn handle_legacy_mcp_inner(
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    state.wait_for_registering_peer(None).await;
     let target_id = state.resolve_legacy_target_id().await;
     let caller = match state
         .authenticate_caller(&headers, &raw_body, Some(&target_id), false, false)
@@ -2767,6 +2846,7 @@ async fn handle_legacy_a2a_inner(
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    state.wait_for_registering_peer(None).await;
     let target_id = state.resolve_legacy_target_id().await;
     let caller = match state
         .authenticate_caller(&headers, &raw_body, Some(&target_id), false, false)

@@ -438,7 +438,11 @@ pub async fn resolve_published_target(
         )));
     }
 
-    let chosen = matches.into_iter().next().expect("single match");
+    let Some(chosen) = matches.into_iter().next() else {
+        return Err(GatewayError::WorkflowNotFound(format!(
+            "not_found: published workflow `{trimmed}` not found"
+        )));
+    };
     if let Err(acl_err) = check_actor_allowed(&chosen.parsed.allowed_actors, &chosen.resolved_actor)
     {
         return Err(GatewayError::Forbidden(format!("forbidden: {acl_err}")));

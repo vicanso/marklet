@@ -283,7 +283,10 @@ async fn run_via_daemon(
 
     if let Some(run_val) = final_run {
         if json_output {
-            println!("{}", serde_json::to_string_pretty(&run_val).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&run_val).map_err(|e| e.to_string())?
+            );
         }
         let st = run_val["status"].as_str().unwrap_or("failed");
         if st == "failed" || st == "rejected" {
@@ -664,7 +667,10 @@ async fn run_offline_direct(
     evt_task.abort();
 
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&run).unwrap());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?
+        );
     }
     if matches!(
         run.status,

@@ -31,7 +31,7 @@ fn session_header_value(headers: &HeaderMap) -> HeaderValue {
         }
     }
     let fresh = format!("mcp_{}", uuid::Uuid::new_v4().simple());
-    HeaderValue::from_str(&fresh).expect("ascii session id")
+    HeaderValue::from_str(&fresh).unwrap_or_else(|_| HeaderValue::from_static("mcp_default"))
 }
 
 fn jsonrpc_ok_response(id: Option<Value>, result: Value, session_hdr: HeaderValue) -> Response {

@@ -629,18 +629,17 @@ pub(crate) async fn resolve_a2a_target(
 
     let available =
         list_published_workflows(state, workspace_id, &auth.config, &auth.actor).await?;
-    if available.len() == 1 {
-        return Ok(available.into_iter().next().expect("single workflow"));
-    }
-    if available.is_empty() {
-        return Err(GatewayError::WorkflowNotFound(
+    let mut iter = available.into_iter();
+    match (iter.next(), iter.next()) {
+        (Some(single), None) => Ok(single),
+        (None, _) => Err(GatewayError::WorkflowNotFound(
             "not_found: no permitted published workflows available".to_string(),
-        ));
+        )),
+        (Some(_), Some(_)) => Err(GatewayError::InvalidParams(
+            "Invalid params: multiple published workflows available; specify `skillId` or `workflow`"
+                .to_string(),
+        )),
     }
-    Err(GatewayError::InvalidParams(
-        "Invalid params: multiple published workflows available; specify `skillId` or `workflow`"
-            .to_string(),
-    ))
 }
 
 enum A2aRunStartOutcome {
