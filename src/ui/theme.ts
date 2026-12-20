@@ -3,6 +3,7 @@ import type { Tokens, ViewStyle } from "nsh";
 import { token } from "nsh";
 import { Easing } from "nsh";
 import { colorScheme } from "nsh";
+import { getHighContrast } from "../lib/preferences";
 import finishes from "./finishes.json";
 
 /** Whether the shared example UI shows its dark palette (reactive: reading it subscribes). */
@@ -272,15 +273,24 @@ export const motion = {
 export const hovered = (): ViewStyle => ({ backgroundColor: alpha(colors.text, 0.1) });
 
 /**
- * The keyboard focus (`focusStyle`): the edge turns the theme's muted olive
- * `ring` and a 3-point halo of it lies around the view (`offset` moves the
- * halo out from the edge).
+ * The keyboard focus (`focusStyle`): the edge turns the theme's `ring`
+ * and a 3-point halo lies around the view (`offset` moves the halo out
+ * from the edge), stepping up contrast when `getHighContrast()` is active.
  */
-export const focusRing = (offset = 0): ViewStyle => ({
-  borderColor: token("ring"),
-  outlineStyle: "solid",
-  outlineWidth: 3,
-  outlineColor: isDark() ? "rgba(245,245,245,0.12)" : "rgba(17,17,17,0.10)",
-  outlineOffset: offset,
-});
+export const focusRing = (offset = 0): ViewStyle => {
+  const hc = getHighContrast();
+  return {
+    borderColor: token("ring"),
+    outlineStyle: "solid",
+    outlineWidth: 3,
+    outlineColor: isDark()
+      ? hc
+        ? "rgba(245,245,245,0.28)"
+        : "rgba(245,245,245,0.12)"
+      : hc
+        ? "rgba(17,17,17,0.24)"
+        : "rgba(17,17,17,0.10)",
+    outlineOffset: offset,
+  };
+};
 

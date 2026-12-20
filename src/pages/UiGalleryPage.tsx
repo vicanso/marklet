@@ -1,6 +1,7 @@
-import { signal, Text, View } from "nsh";
+import { linkedSignal, signal, Text, View } from "nsh";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { L } from "../lib/i18n";
+import { getHighContrast, getReduceTransparency } from "../lib/preferences";
 import type { ApprovalRequestRecord } from "../store/types";
 import {
   Accordion,
@@ -90,7 +91,7 @@ export function UiGalleryPage() {
   const popoverOpen = signal(false);
   const tableSort = signal<DataTableSort | null>(null);
   const showEmptyTable = signal(false);
-  const reducedTransparency = signal(false);
+  const reducedTransparency = linkedSignal(() => getReduceTransparency());
   const springTarget = signal(false);
   const sheetOpen = signal(false);
 
@@ -549,7 +550,9 @@ export function UiGalleryPage() {
                   {L("Heavy Chrome", "重半透明结构层")}
                 </Text>
                 <Text style={{ fontSize: 12, letterSpacing: tracking.caption, color: colors.muted }}>
-                  blur(24px) saturate(180%)
+                  {reducedTransparency() || getReduceTransparency() || getHighContrast()
+                    ? L("opaque fallback", "实色降级")
+                    : "blur(24px) saturate(180%)"}
                 </Text>
               </View>
               <View
@@ -565,7 +568,9 @@ export function UiGalleryPage() {
                   {L("Light Glass", "轻浮层玻璃")}
                 </Text>
                 <Text style={{ fontSize: 12, letterSpacing: tracking.caption, color: colors.muted }}>
-                  blur(20px) + specular
+                  {reducedTransparency() || getReduceTransparency() || getHighContrast()
+                    ? L("opaque + crisp border", "实色 + 清晰描边")
+                    : "blur(20px) + specular"}
                 </Text>
               </View>
             </View>

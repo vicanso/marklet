@@ -2,12 +2,13 @@
 import type { JSX, ViewStyle } from "nsh";
 import { Text, View } from "nsh";
 import { Radio, RadioGroup } from "nsh/base";
+import { getHighContrast } from "../lib/preferences";
 import { Icon } from "./icons";
 import { alpha, colors } from "./theme";
 import { corner, duration, fill } from "./tokens";
 
-/** The settings card's edge and dividers: lighter than `colors.line`, which read too heavy on a large card. */
-export const cardEdge = () => alpha(colors.text, 0.07);
+/** The settings card's edge and dividers: lighter than `colors.line` by default, stepping up in high-contrast mode. */
+export const cardEdge = () => alpha(colors.text, getHighContrast() ? 0.24 : 0.07);
 
 /** A titled group of settings items on one card. */
 export function SettingsGroup(props: {

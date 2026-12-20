@@ -8,11 +8,13 @@ import {
   getDefaultEditorMode,
   getDefaultHomeTab,
   getEditorFontSize,
+  getHighContrast,
   getNotificationPrefs,
   getOnboardingDismissed,
   getQuickRunPresets,
   getQuickRunShortcut,
   getRecentRunsLimit,
+  getReduceTransparency,
   getShowDevGallery,
   getShowTestRunnerByDefault,
   getSidebarSections,
@@ -25,10 +27,12 @@ import {
   setDefaultEditorMode,
   setDefaultHomeTab,
   setEditorFontSize,
+  setHighContrast,
   setNotificationMode,
   setOnboardingDismissed,
   setQuickRunShortcut,
   setRecentRunsLimit,
+  setReduceTransparency,
   setShowDevGallery,
   setShowTestRunnerByDefault,
   setSidebarSections,
@@ -126,6 +130,60 @@ export function GeneralSettingsTab() {
             },
           ]}
         />
+      </SettingsGroup>
+
+      <SettingsGroup
+        title={L("Accessibility", "无障碍视觉")}
+        hint={L(
+          "Replace translucent glass with solid surfaces and sharpen borders for clearer visual separation.",
+          "将半透明玻璃材质切换为实色背景，并强化边框与焦点环对比度以提升可读性。",
+        )}
+      >
+        <>
+          <SettingsItem first>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>
+                  {L("Reduce transparency", "降低透明度")}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                  {L(
+                    "Render sidebars, headers, menus, and dialogs with opaque backgrounds instead of blurred glass.",
+                    "侧栏、顶栏、菜单与弹窗改用实色背景，关闭模糊半透明效果。",
+                  )}
+                </Text>
+              </View>
+              <Switch
+                testID="pref-reduce-transparency-switch"
+                label={L("Reduce transparency", "降低透明度")}
+                checked={getReduceTransparency()}
+                onChange={(checked) => setReduceTransparency(checked)}
+              />
+            </View>
+          </SettingsItem>
+
+          <SettingsItem>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <Text style={{ fontSize: 14, fontWeight: "500", color: colors.text }}>
+                  {L("Increase contrast", "增强对比度")}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                  {L(
+                    "Use solid surfaces with stronger control borders, card hairlines, and keyboard focus rings.",
+                    "启用实色背景，并加深控件边框、卡片分割线与键盘焦点环对比度。",
+                  )}
+                </Text>
+              </View>
+              <Switch
+                testID="pref-high-contrast-switch"
+                label={L("Increase contrast", "增强对比度")}
+                checked={getHighContrast()}
+                onChange={(checked) => setHighContrast(checked)}
+              />
+            </View>
+          </SettingsItem>
+        </>
       </SettingsGroup>
 
       <SettingsGroup

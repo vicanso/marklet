@@ -95,6 +95,8 @@ export interface PreferencesFilePayload {
   editor_font_size: EditorFontSize;
   show_test_runner_by_default: boolean;
   show_dev_gallery: boolean;
+  reduce_transparency?: boolean;
+  high_contrast?: boolean;
   onboarding_dismissed: boolean;
   active_workspace_id: string;
   sidebar_open: boolean;
@@ -197,6 +199,8 @@ interface PersistedPrefs {
   editorFontSize: EditorFontSize;
   showTestRunnerByDefault: boolean;
   showDevGallery: boolean;
+  reduceTransparency: boolean;
+  highContrast: boolean;
   sidebarSections: SidebarSectionVisibility;
   recentRunsLimit: number;
   onboardingDismissed: boolean;
@@ -264,6 +268,8 @@ const DEFAULT_PREFS: PersistedPrefs = {
   editorFontSize: 13,
   showTestRunnerByDefault: true,
   showDevGallery: false,
+  reduceTransparency: false,
+  highContrast: false,
   sidebarSections: { ...DEFAULT_SIDEBAR_SECTIONS },
   recentRunsLimit: 8,
   onboardingDismissed: false,
@@ -295,6 +301,8 @@ const defaultEditorMode = signal<DefaultEditorMode>(DEFAULT_PREFS.defaultEditorM
 const editorFontSize = signal<EditorFontSize>(DEFAULT_PREFS.editorFontSize);
 const showTestRunnerByDefault = signal<boolean>(DEFAULT_PREFS.showTestRunnerByDefault);
 const showDevGallery = signal<boolean>(DEFAULT_PREFS.showDevGallery);
+const reduceTransparency = signal<boolean>(DEFAULT_PREFS.reduceTransparency);
+const highContrast = signal<boolean>(DEFAULT_PREFS.highContrast);
 const sidebarSections = signal<SidebarSectionVisibility>({ ...DEFAULT_SIDEBAR_SECTIONS });
 const recentRunsLimit = signal<number>(DEFAULT_PREFS.recentRunsLimit);
 const onboardingDismissed = signal<boolean>(DEFAULT_PREFS.onboardingDismissed);
@@ -354,6 +362,8 @@ function snapshotPrefs(): PersistedPrefs {
     editorFontSize: editorFontSize(),
     showTestRunnerByDefault: showTestRunnerByDefault(),
     showDevGallery: showDevGallery(),
+    reduceTransparency: reduceTransparency(),
+    highContrast: highContrast(),
     sidebarSections: { ...sidebarSections() },
     recentRunsLimit: recentRunsLimit(),
     onboardingDismissed: onboardingDismissed(),
@@ -395,6 +405,8 @@ function buildPreferencesFilePayload(): PreferencesFilePayload {
     editor_font_size: editorFontSize(),
     show_test_runner_by_default: showTestRunnerByDefault(),
     show_dev_gallery: showDevGallery(),
+    reduce_transparency: reduceTransparency(),
+    high_contrast: highContrast(),
     onboarding_dismissed: onboardingDismissed(),
     active_workspace_id: activeWorkspaceIdPref(),
     sidebar_open: sidebarOpenPref(),
@@ -702,6 +714,12 @@ export async function initUserPreferences(): Promise<void> {
         if (typeof parsed.showDevGallery === "boolean") {
           showDevGallery.set(parsed.showDevGallery);
         }
+        if (typeof parsed.reduceTransparency === "boolean") {
+          reduceTransparency.set(parsed.reduceTransparency);
+        }
+        if (typeof parsed.highContrast === "boolean") {
+          highContrast.set(parsed.highContrast);
+        }
         if (parsed.sidebarSections && typeof parsed.sidebarSections === "object") {
           const s = parsed.sidebarSections as Partial<SidebarSectionVisibility>;
           sidebarSections.set({
@@ -855,6 +873,16 @@ export function hydratePreferencesFromFile(
       if (typeof filePrefs.show_dev_gallery === "boolean") {
         showDevGallery.set(filePrefs.show_dev_gallery);
       }
+      reduceTransparency.set(
+        typeof filePrefs.reduce_transparency === "boolean"
+          ? filePrefs.reduce_transparency
+          : DEFAULT_PREFS.reduceTransparency,
+      );
+      highContrast.set(
+        typeof filePrefs.high_contrast === "boolean"
+          ? filePrefs.high_contrast
+          : DEFAULT_PREFS.highContrast,
+      );
       if (typeof filePrefs.onboarding_dismissed === "boolean") {
         onboardingDismissed.set(filePrefs.onboarding_dismissed);
       }
@@ -1083,6 +1111,24 @@ export function getShowDevGallery(): boolean {
 
 export function setShowDevGallery(show: boolean): void {
   showDevGallery.set(show);
+  persistPrefs();
+}
+
+export function getReduceTransparency(): boolean {
+  return reduceTransparency();
+}
+
+export function setReduceTransparency(next: boolean): void {
+  reduceTransparency.set(Boolean(next));
+  persistPrefs();
+}
+
+export function getHighContrast(): boolean {
+  return highContrast();
+}
+
+export function setHighContrast(next: boolean): void {
+  highContrast.set(Boolean(next));
   persistPrefs();
 }
 
@@ -1346,6 +1392,8 @@ export function resetPreferences(): void {
     editorFontSize.set(DEFAULT_PREFS.editorFontSize);
     showTestRunnerByDefault.set(DEFAULT_PREFS.showTestRunnerByDefault);
     showDevGallery.set(DEFAULT_PREFS.showDevGallery);
+    reduceTransparency.set(DEFAULT_PREFS.reduceTransparency);
+    highContrast.set(DEFAULT_PREFS.highContrast);
     sidebarSections.set({ ...DEFAULT_SIDEBAR_SECTIONS });
     recentRunsLimit.set(DEFAULT_PREFS.recentRunsLimit);
     onboardingDismissed.set(DEFAULT_PREFS.onboardingDismissed);

@@ -97,9 +97,15 @@ import {
 } from "./src/lib/statusFormat";
 import { formatDeadlineCountdown, formatLocalClock } from "./src/lib/time";
 import {
+  getHighContrast,
   getLastOverviewVisitAt,
+  getReduceTransparency,
+  hydratePreferencesFromFile,
   isValidSessionStatus,
+  resetPreferences,
+  setHighContrast,
   setLastOverviewVisitAt,
+  setReduceTransparency,
 } from "./src/lib/preferences";
 import { buildWorkflowTemplate, createDefaultStep } from "./src/lib/workflowTemplates";
 import {
@@ -122,7 +128,14 @@ import {
 import {
   actionShortcutLabel,
   APP_ACTIONS,
+  cardEdge,
+  chromeGlass,
   computeDiffStats,
+  edge,
+  focusRing,
+  glass,
+  menuGlass,
+  scrollEdgeSep,
 } from "./src/ui";
 import { resolveTsCompletions } from "./src/ui/tsCompletions";
 import {
@@ -2391,6 +2404,19 @@ test(
       { timeout: 10_000 },
     );
 
+    await app1.press("id:nav-settings");
+    await app1.waitFor("id:pref-reduce-transparency-switch", { timeout: 10_000 });
+    expect(app1.accessibility("id:pref-reduce-transparency-switch")?.checked).toBe("false");
+    expect(app1.accessibility("id:pref-high-contrast-switch")?.checked).toBe("false");
+    await app1.press("id:pref-reduce-transparency-switch");
+    await app1.press("id:pref-high-contrast-switch");
+    await app1.waitUntil(
+      () =>
+        app1.accessibility("id:pref-reduce-transparency-switch")?.checked === "true" &&
+        app1.accessibility("id:pref-high-contrast-switch")?.checked === "true",
+      { timeout: 5_000 },
+    );
+
     await app1.press("id:nav-overview");
     await app1.waitFor("id:overview-range-30d", { timeout: 10_000 });
     await app1.press("id:overview-range-30d");
@@ -2406,6 +2432,13 @@ test(
 
     await app2.waitFor("id:nav-settings", { timeout: 15_000 });
     await app2.press("id:nav-settings");
+    await app2.waitFor("id:pref-reduce-transparency-switch", { timeout: 10_000 });
+    await app2.waitUntil(
+      () =>
+        app2.accessibility("id:pref-reduce-transparency-switch")?.checked === "true" &&
+        app2.accessibility("id:pref-high-contrast-switch")?.checked === "true",
+      { timeout: 10_000 },
+    );
     await app2.waitFor("id:settings-tab-engine", { timeout: 10_000 });
     await app2.press("id:settings-tab-engine");
     await app2.waitUntil(
@@ -2433,6 +2466,11 @@ test(
     await app2.waitFor("id:pref-reset-btn", { timeout: 10_000 });
     await app2.press("id:pref-reset-btn");
     await app2.wait(250);
+
+    await app2.press("id:settings-tab-general");
+    await app2.waitFor("id:pref-reduce-transparency-switch", { timeout: 10_000 });
+    expect(app2.accessibility("id:pref-reduce-transparency-switch")?.checked).toBe("false");
+    expect(app2.accessibility("id:pref-high-contrast-switch")?.checked).toBe("false");
 
     await app2.press("id:nav-sessions");
     await app2.waitFor("id:sessions-new-run-btn", { timeout: 10_000 });
@@ -2632,6 +2670,20 @@ test(
     await app.waitUntil(
       () => app.accessibility("id:gallery-acc-trigger-kb")?.expanded === true,
       { timeout: 10_000 },
+    );
+
+    // Gallery reduced-transparency preview switch toggles opaque fallback cleanly
+    await app.waitFor("id:gallery-reduced-transparency-switch", { timeout: 10_000 });
+    expect(app.texts().some((t) => t === "blur(24px) saturate(180%)")).toBe(true);
+    await app.press("id:gallery-reduced-transparency-switch");
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "opaque fallback" || t === "实色降级"),
+      { timeout: 5_000 },
+    );
+    await app.press("id:gallery-reduced-transparency-switch");
+    await app.waitUntil(
+      () => app.texts().some((t) => t === "blur(24px) saturate(180%)"),
+      { timeout: 5_000 },
     );
   },
   30_000,
@@ -10671,6 +10723,75 @@ test(
   },
   45_000,
 );
+
+test("reduced transparency and high contrast tokens adapt glass, edges, cardEdge, focusRing, and reset cleanly", () => {
+  try {
+    resetPreferences();
+    expect(getReduceTransparency()).toBe(false);
+    expect(getHighContrast()).toBe(false);
+    expect(edge.rest).toBe(0.11);
+    expect(edge.hover).toBe(0.18);
+    expect(scrollEdgeSep().borderBottomWidth).toBe(0.5);
+
+    const baseCardEdge = cardEdge();
+    const baseFocus = focusRing();
+    const baseChrome = chromeGlass("#112233");
+    const baseMenu = menuGlass("#112233", 10);
+    const baseGlass = glass("#112233", 12);
+    expect(baseChrome.backdropFilter).toBe("blur(24px) saturate(180%)");
+    expect(baseMenu.backdropFilter).toBe("blur(20px) saturate(180%)");
+    expect(baseGlass.backdropFilter).toBe("blur(20px) saturate(180%)");
+
+    // 1. Reduced transparency collapses chromeGlass, menuGlass, and glass to solid tint without touching contrast edges
+    setReduceTransparency(true);
+    expect(getReduceTransparency()).toBe(true);
+    expect(chromeGlass("#112233")).toEqual({ backgroundColor: "#112233" });
+    expect(menuGlass("#112233", 10).backgroundColor).toBe("#112233");
+    expect(menuGlass("#112233", 10).backdropFilter).toBeUndefined();
+    expect(menuGlass("#112233", 10).glassEffect).toBeUndefined();
+    expect(glass("#112233", 12).backgroundColor).toBe("#112233");
+    expect(glass("#112233", 12).backdropFilter).toBeUndefined();
+    expect(edge.rest).toBe(0.11);
+
+    // 2. High contrast also collapses glass to near-solid AND steps up edge, scrollEdgeSep, cardEdge, and focusRing
+    setReduceTransparency(false);
+    setHighContrast(true);
+    expect(getHighContrast()).toBe(true);
+    expect(chromeGlass("#112233")).toEqual({ backgroundColor: "#112233" });
+    expect(menuGlass("#112233", 10).backgroundColor).toBe("#112233");
+    expect(menuGlass("#112233", 10).backdropFilter).toBeUndefined();
+    expect(glass("#112233", 12).backgroundColor).toBe("#112233");
+    expect(edge.rest).toBe(0.28);
+    expect(edge.hover).toBe(0.42);
+    expect(scrollEdgeSep().borderBottomWidth).toBe(1);
+    expect(cardEdge()).not.toBe(baseCardEdge);
+    expect(cardEdge()).toContain("24%");
+    expect(focusRing().outlineColor).not.toBe(baseFocus.outlineColor);
+    expect(["rgba(245,245,245,0.28)", "rgba(17,17,17,0.24)"]).toContain(
+      focusRing().outlineColor as string,
+    );
+
+    // 3. File hydration & resetPreferences round-trip
+    const payload = hydratePreferencesFromFile(
+      { reduce_transparency: true, high_contrast: true },
+      true,
+    );
+    expect(payload.reduce_transparency).toBe(true);
+    expect(payload.high_contrast).toBe(true);
+    expect(getReduceTransparency()).toBe(true);
+    expect(getHighContrast()).toBe(true);
+
+    resetPreferences();
+    expect(getReduceTransparency()).toBe(false);
+    expect(getHighContrast()).toBe(false);
+    expect(edge.rest).toBe(0.11);
+    expect(edge.hover).toBe(0.18);
+    expect(cardEdge()).toBe(baseCardEdge);
+    expect(focusRing().outlineColor).toBe(baseFocus.outlineColor);
+  } finally {
+    resetPreferences();
+  }
+});
 
 
 

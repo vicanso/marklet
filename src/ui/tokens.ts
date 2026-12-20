@@ -4,6 +4,7 @@
  */
 import type { ViewStyle } from "nsh";
 import { keymap, platform } from "nsh";
+import { getHighContrast, getReduceTransparency } from "../lib/preferences";
 import { alpha, colors, isDark } from "./theme";
 
 /** A touch screen: 44-point targets. */
@@ -92,8 +93,18 @@ export const space = { xs: 4, sm: 6, md: 8, lg: 12, xl: 16, xxl: 24 } as const;
  */
 export const fill = { rest: 0.07, hover: 0.12, press: 0.16, ghostHover: 0.1, ghostPress: 0.15, selected: 0.12, menuOpen: 0.06 } as const;
 
-/** A control's edge: a neutral hairline of the text color, so it reads as part of the surface rather than a grey line. */
-export const edge = { rest: 0.11, hover: 0.18 } as const;
+/**
+ * A control's edge: a neutral hairline of the text color (`0.11` / `0.18`), stepping up
+ * to crisp high-contrast boundaries (`0.28` / `0.42`) when `getHighContrast()` is active.
+ */
+export const edge = {
+  get rest() {
+    return getHighContrast() ? 0.28 : 0.11;
+  },
+  get hover() {
+    return getHighContrast() ? 0.42 : 0.18;
+  },
+};
 
 /** Durations shared by discrete state transitions and reduced-motion cross-fades (milliseconds). */
 export const duration = { press: 100, quick: 120, fade: 160, settle: 180, enter: 320 } as const;
@@ -120,40 +131,52 @@ const noBackdropBlur = () =>
  * the window while content scrolls cleanly beneath. Falls back to opaque `tint` when
  * backdrop filtering is unavailable or `opts.opaque` (reduced transparency) is requested.
  */
-export const chromeGlass = (tint: string, opts?: { opaque?: boolean }): ViewStyle =>
-  noBackdropBlur() || opts?.opaque
+export const chromeGlass = (tint: string, opts?: { opaque?: boolean }): ViewStyle => {
+  const opaque = Boolean(opts?.opaque || getReduceTransparency() || getHighContrast());
+  return noBackdropBlur() || opaque
     ? { backgroundColor: tint }
     : {
         backgroundColor: iosGlass ? "transparent" : alpha(tint, isDark() ? 0.84 : 0.8),
         glassEffect: "regular" as const,
         backdropFilter: "blur(24px) saturate(180%)",
       };
+};
 
 /** Soft scroll-edge hairline where floating chrome meets scrolling content (`DESIGN.md §2`). */
-export const scrollEdgeSep = (): ViewStyle => ({
-  borderBottomWidth: 0.5,
-  borderBottomColor: alpha(colors.text, isDark() ? 0.08 : 0.07),
-});
+export const scrollEdgeSep = (): ViewStyle => {
+  const hc = getHighContrast();
+  return {
+    borderBottomWidth: hc ? 1 : 0.5,
+    borderBottomColor: alpha(colors.text, hc ? (isDark() ? 0.26 : 0.22) : isDark() ? 0.08 : 0.07),
+  };
+};
 
 /**
  * A floating surface, for the composer and cards: Apple's Liquid Glass where it is drawn (iOS 26, macOS 26), a
- * blur elsewhere. Linux and Android before 12 draw no backdrop, so they stay opaque there, or what is behind would show
- * through the text on it.
+ * blur elsewhere. Linux, Android before 12, Reduced Transparency, and High Contrast render near-solid `tint`.
  */
-export const glass = (tint: string, cornerRadius: number): ViewStyle => ({
-  borderRadius: cornerRadius,
-  borderCurve: "continuous",
-  borderWidth: 1,
-  borderColor: alpha(colors.text, 0.1),
-  boxShadow: "0 8px 28px rgba(0,0,0,0.1)",
-  ...(noBackdropBlur()
-    ? { backgroundColor: tint }
-    : {
-        backgroundColor: alpha(tint, 0.55),
-        glassEffect: "regular" as const,
-        backdropFilter: "blur(20px) saturate(180%)",
-      }),
-});
+export const glass = (
+  tint: string,
+  cornerRadius: number,
+  opts?: { opaque?: boolean },
+): ViewStyle => {
+  const hc = getHighContrast();
+  const opaque = Boolean(opts?.opaque || getReduceTransparency() || hc);
+  return {
+    borderRadius: cornerRadius,
+    borderCurve: "continuous",
+    borderWidth: 1,
+    borderColor: alpha(colors.text, hc ? 0.28 : 0.1),
+    boxShadow: "0 8px 28px rgba(0,0,0,0.1)",
+    ...(noBackdropBlur() || opaque
+      ? { backgroundColor: tint }
+      : {
+          backgroundColor: alpha(tint, 0.55),
+          glassEffect: "regular" as const,
+          backdropFilter: "blur(20px) saturate(180%)",
+        }),
+  };
+};
 
 /** The elevated shadow on the floating page edge when the sidebar is open. */
 export const pageShadow: ViewStyle = { boxShadow: "-3px 0 18px rgba(0,0,0,0.08)" };
@@ -162,22 +185,24 @@ export const pageShadow: ViewStyle = { boxShadow: "-3px 0 18px rgba(0,0,0,0.08)"
  * Light floating glass for overlays (`DropdownMenu`, `Popover`, `HoverCard`, `CommandPalette`, `Sheet`, `Toast`).
  * Uses native Liquid Glass on iOS 26+ / macOS 26+ with `blur(20px) saturate(180%)` fallback, specular top edge,
  * and context-scaled elevation shadow (`elevated: true` for large modals/sheets). Falls back to opaque `tint` on
- * Linux, Android < 12, or when `opts.opaque` (reduced transparency) is active.
+ * Linux, Android < 12, or when Reduced Transparency / High Contrast (`opts.opaque`) is active.
  */
 export const menuGlass = (
   tint: string,
   cornerRadius: number,
   opts?: { opaque?: boolean; elevated?: boolean },
 ): ViewStyle => {
+  const hc = getHighContrast();
+  const opaque = Boolean(opts?.opaque || getReduceTransparency() || hc);
   const borderProps: ViewStyle = {
     borderRadius: cornerRadius,
     borderCurve: "continuous",
   };
-  if (noBackdropBlur() || opts?.opaque) {
+  if (noBackdropBlur() || opaque) {
     return {
       ...borderProps,
       borderWidth: 1,
-      borderColor: alpha(colors.text, isDark() ? 0.14 : 0.11),
+      borderColor: alpha(colors.text, hc ? (isDark() ? 0.3 : 0.26) : isDark() ? 0.14 : 0.11),
       backgroundColor: tint,
       boxShadow: opts?.elevated
         ? "0 18px 42px -12px rgba(0,0,0,0.28), 0 4px 12px rgba(0,0,0,0.12)"
@@ -215,18 +240,24 @@ export const menuGlass = (
  * material, and the glass draws its own edge, so it takes no hairline or shadow either. Earlier iOS keeps the blur
  * with a light tint; the desktops keep their tinted glass.
  */
-export const composerGlass = (active = false): ViewStyle => ({
-  ...glass(colors.field, corner.composer),
-  // Keep the material, fill, border and overflow mask on the same curve.
-  // Use the same circular outline for the compact pill and expanded field.
-  borderCurve: "circular",
-  ...(platform.os === "ios" ? { backgroundColor: iosGlass ? "transparent" : alpha(colors.field, 0.25) } : {}),
-  boxShadow: iosGlass ? "none" : "0 4px 16px rgba(0,0,0,0.06)",
-  borderWidth: platform.os === "ios" || platform.os === "macos" ? 0 : 1,
-  borderColor: alpha(colors.text, active ? 0.22 : 0.1),
-  transitionProperty: "border-color",
-  transitionDuration: duration.quick,
-});
+export const composerGlass = (active = false): ViewStyle => {
+  const hc = getHighContrast();
+  const opaque = Boolean(getReduceTransparency() || hc);
+  return {
+    ...glass(colors.field, corner.composer, { opaque }),
+    // Keep the material, fill, border and overflow mask on the same curve.
+    // Use the same circular outline for the compact pill and expanded field.
+    borderCurve: "circular",
+    ...(platform.os === "ios" && !opaque
+      ? { backgroundColor: iosGlass ? "transparent" : alpha(colors.field, 0.25) }
+      : {}),
+    boxShadow: iosGlass && !opaque ? "none" : "0 4px 16px rgba(0,0,0,0.06)",
+    borderWidth: (platform.os === "ios" || platform.os === "macos") && !opaque ? 0 : 1,
+    borderColor: alpha(colors.text, active ? (hc ? 0.42 : 0.22) : edge.rest),
+    transitionProperty: "border-color",
+    transitionDuration: duration.quick,
+  };
+};
 
 /** Canonical Marklet action IDs bound via `keymap.load` so shortcut hints stay live via `keymap.keystrokesFor`. */
 export const APP_ACTIONS = {
