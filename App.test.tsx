@@ -139,7 +139,11 @@ import {
   focusRing,
   glass,
   menuGlass,
+  projectMomentum,
+  rubberband,
   scrollEdgeSep,
+  spring,
+  springSpec,
 } from "./src/ui";
 import { resolveTsCompletions } from "./src/ui/tsCompletions";
 import {
@@ -11392,6 +11396,199 @@ test(
     }
   },
   60_000,
+);
+
+test("springSpec critical damping formula, projectMomentum exponential decay, and rubberband progressive boundary compression", () => {
+  // 1. springSpec(dampingRatio, responseSeconds): ω₀ = 2π/T, k = round(ω₀²), c = round(2·ζ·ω₀)
+  expect(springSpec(1.0, 0.16)).toEqual({ stiffness: 1542, damping: 79 });
+  expect(springSpec(1.0, 0.25)).toEqual(spring.control);
+  expect(springSpec(1.0, 0.35)).toEqual(spring.surface);
+  expect(springSpec(0.82, 0.32)).toEqual(spring.momentum);
+
+  // Critically damped ζ = 1.0 obeys c / (2 * sqrt(k)) ≈ 1.0; responseSeconds floor prevents division by 0
+  for (const response of [0.16, 0.25, 0.35, 0.5]) {
+    const spec = springSpec(1.0, response);
+    const effectiveZeta = spec.damping / (2 * Math.sqrt(spec.stiffness));
+    expect(Math.abs(effectiveZeta - 1.0) < 0.02).toBe(true);
+  }
+  const clampedFast = springSpec(1.0, 0);
+  expect(clampedFast).toEqual(springSpec(1.0, 0.05));
+  expect(Number.isFinite(clampedFast.stiffness) && clampedFast.stiffness > 0).toBe(true);
+
+  // 2. projectMomentum(velocity, decelerationRate)
+  expect(projectMomentum(0)).toBe(0);
+  expect(Math.abs(projectMomentum(1000) - 499) < 1e-6).toBe(true);
+  expect(Math.abs(projectMomentum(-850) + projectMomentum(850)) < 1e-9).toBe(true);
+  expect(projectMomentum(600, 0.999) > projectMomentum(600, 0.995)).toBe(true);
+
+  // 3. rubberband(overshoot, dimension, constant = 0.55)
+  expect(rubberband(0, 300)).toBe(0);
+  expect(rubberband(120, 0)).toBe(0);
+  expect(rubberband(120, -50)).toBe(0);
+  expect(Math.abs(rubberband(-120, 300) + rubberband(120, 300)) < 1e-9).toBe(true);
+
+  const r60 = rubberband(60, 300);
+  const r120 = rubberband(120, 300);
+  const r500 = rubberband(500, 300);
+  const rHuge = rubberband(100_000, 300);
+  expect(r60 > 0 && r60 < 60).toBe(true);
+  expect(r120 > r60 && r120 < 120).toBe(true);
+  // Diminishing marginal movement (progressive resistance) and asymptotic bound < dimension
+  expect(r120 - r60 < r60).toBe(true);
+  expect(r500 > r120 && r500 < 300).toBe(true);
+  expect(rHuge > r500 && rHuge < 300).toBe(true);
+});
+
+test(
+  "UI Gallery momentum projection & rubber-banding specimen projects flick detents, compresses boundary overshoots, and honors reducedMotion",
+  async () => {
+    const parseOvershootPair = (texts: string[]): { raw: number; rb: number } | null => {
+      const line = texts.find(
+        (t) => (t.startsWith("Overshoot:") || t.startsWith("越界阻尼:")) && t.includes("→"),
+      );
+      if (!line) return null;
+      const m = /(-?\d+)pt\s*→\s*(-?\d+)pt/.exec(line);
+      if (!m) return null;
+      return { raw: Number(m[1]), rb: Number(m[2]) };
+    };
+
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+      reducedMotion: false,
+    });
+    try {
+      await openUiGallery(app);
+      await app.scroll("id:settings-scroll", 3600);
+      await app.waitFor("id:gallery-momentum", { timeout: 10_000 });
+      await app.waitFor("id:gallery-momentum-puck", { timeout: 10_000 });
+
+      expect(app.accessibility("id:gallery-momentum-puck")?.role).toBe("adjustable");
+      expect(app.accessibility("id:gallery-momentum-puck")?.value).toBe("0%");
+      expect(app.texts().some((t) => t === "spring.momentum")).toBe(true);
+
+      // 1. Moderate flick from 0% projects onto the 50% detent and settles natively via spring.momentum
+      await app.press("id:gallery-momentum-flick-mid");
+      await app.waitUntil(
+        () =>
+          app.accessibility("id:gallery-momentum-puck")?.value === "50%" &&
+          app.texts().some((t) => t === "spring.momentum"),
+        { timeout: 5_000 },
+      );
+      expect(
+        app.texts().some((t) => (t.startsWith("Detent:") || t.startsWith("吸附点:")) && t.includes("50%")),
+      ).toBe(true);
+
+      // 2. Fast flick from 0% projects past 50% straight onto the 100% detent
+      await app.press("id:gallery-momentum-flick-end");
+      await app.waitUntil(
+        () =>
+          app.accessibility("id:gallery-momentum-puck")?.value === "100%" &&
+          app.texts().some((t) => t === "spring.momentum"),
+        { timeout: 5_000 },
+      );
+
+      // 3. Boundary pull controls compress ±120pt overshoots via rubberband() and snap back on release
+      await app.press("id:gallery-momentum-pull-left");
+      const leftPull = parseOvershootPair(app.texts());
+      expect(leftPull).not.toBeNull();
+      expect(leftPull!.raw).toBe(-120);
+      expect(leftPull!.rb < 0 && leftPull!.rb > -120).toBe(true);
+
+      await app.press("id:gallery-momentum-release");
+      await app.waitUntil(
+        () => {
+          const pair = parseOvershootPair(app.texts());
+          return (
+            pair?.raw === 0 &&
+            pair?.rb === 0 &&
+            app.accessibility("id:gallery-momentum-puck")?.value === "0%" &&
+            app.texts().some((t) => t === "spring.momentum")
+          );
+        },
+        { timeout: 5_000 },
+      );
+
+      await app.press("id:gallery-momentum-pull-right");
+      const rightPull = parseOvershootPair(app.texts());
+      expect(rightPull).not.toBeNull();
+      expect(rightPull!.raw).toBe(120);
+      expect(rightPull!.rb > 0 && rightPull!.rb < 120).toBe(true);
+
+      await app.press("id:gallery-momentum-release");
+      await app.waitUntil(
+        () =>
+          parseOvershootPair(app.texts())?.raw === 0 &&
+          app.accessibility("id:gallery-momentum-puck")?.value === "100%",
+        { timeout: 5_000 },
+      );
+
+      // 4. Direct pointer manipulation: dragAndHold past left bound shows live rubber-banding, drop snaps back,
+      // and a short brisk pointer flick rightwards projects forward via release velocity
+      await app.press("id:gallery-momentum-reset");
+      expect(app.accessibility("id:gallery-momentum-puck")?.value).toBe("0%");
+
+      await app.dragAndHold("id:gallery-momentum-puck", { x: -100 }, { hold: 20 });
+      const heldDrag = parseOvershootPair(app.texts());
+      expect(heldDrag).not.toBeNull();
+      expect(heldDrag!.raw < -50).toBe(true);
+      expect(heldDrag!.rb < 0 && Math.abs(heldDrag!.rb) < Math.abs(heldDrag!.raw)).toBe(true);
+
+      await app.wait(100);
+      await app.drop();
+      await app.waitUntil(
+        () =>
+          parseOvershootPair(app.texts())?.raw === 0 &&
+          app.accessibility("id:gallery-momentum-puck")?.value === "0%",
+        { timeout: 5_000 },
+      );
+
+      await app.drag("id:gallery-momentum-puck", { x: 90 }, { hold: 20 });
+      await app.waitUntil(
+        () => app.accessibility("id:gallery-momentum-puck")?.value !== "0%",
+        { timeout: 5_000 },
+      );
+    } finally {
+      app.dispose();
+    }
+
+    // 5. Under reducedMotion: true, flicks and boundary releases snap instantaneously without spring oscillation
+    const appReduced = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+      reducedMotion: true,
+    });
+    try {
+      await openUiGallery(appReduced);
+      await appReduced.scroll("id:settings-scroll", 3600);
+      await appReduced.waitFor("id:gallery-momentum", { timeout: 10_000 });
+
+      expect(
+        appReduced
+          .texts()
+          .some((t) => t === "instant (reduceMotion)" || t === "瞬时定位 (减少动态)"),
+      ).toBe(true);
+
+      await appReduced.press("id:gallery-momentum-flick-end");
+      expect(appReduced.accessibility("id:gallery-momentum-puck")?.value).toBe("100%");
+      expect(
+        appReduced
+          .texts()
+          .some((t) => t === "spring.momentum" || t === "spring.momentum · active"),
+      ).toBe(false);
+
+      await appReduced.press("id:gallery-momentum-pull-left");
+      expect(parseOvershootPair(appReduced.texts())?.raw).toBe(-120);
+      await appReduced.press("id:gallery-momentum-release");
+      expect(parseOvershootPair(appReduced.texts())?.raw).toBe(0);
+      expect(appReduced.accessibility("id:gallery-momentum-puck")?.value).toBe("0%");
+    } finally {
+      appReduced.dispose();
+    }
+  },
+  45_000,
 );
 
 

@@ -1,4 +1,12 @@
-import { linkedSignal, signal, Text, View } from "nsh";
+import {
+  createAnimatedValue,
+  type GestureResponderEvent,
+  linkedSignal,
+  reduceMotion,
+  signal,
+  Text,
+  View,
+} from "nsh";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { L } from "../lib/i18n";
 import { getHighContrast, getReduceTransparency } from "../lib/preferences";
@@ -23,13 +31,16 @@ import {
   Field,
   follow,
   HoverCard,
+  Icon,
   IconButton,
   Indicator,
   Input,
   Kbd,
   menuGlass,
   Popover,
+  projectMomentum,
   pushToast,
+  rubberband,
   SearchField,
   Section,
   Segmented,
@@ -47,6 +58,7 @@ import {
   TableHeader,
   TableRow,
   Textarea,
+  tints,
   tracking,
   type UiDataTableColumn,
 } from "../ui";
@@ -77,6 +89,526 @@ const SAMPLE_TABLE_ROWS: GalleryMetricRow[] = [
   { workflow: "ops_diagnose", runs: 19, latency_ms: 1410, status: "healthy" },
   { workflow: "policy_lookup", runs: 7, latency_ms: 540, status: "queued" },
 ];
+
+type MomentumDetentId = "0%" | "50%" | "100%";
+
+const MOMENTUM_PUCK_WIDTH = 56;
+const MOMENTUM_TRACK_PAD = 4;
+const MOMENTUM_PULL_OVERSHOOT_PT = 120;
+
+interface PointerVelocitySample {
+  x: number;
+  t: number;
+}
+
+function MomentumProjectionSpecimen() {
+  const puckX = createAnimatedValue(0);
+  const trackSpan = signal(240);
+  const activeDetent = signal<MomentumDetentId>("0%");
+  const dragging = signal(false);
+  const settling = signal(false);
+  const lastVelocity = signal(0);
+  const projectedX = signal(0);
+  const rawOvershoot = signal(0);
+  const rubberbandOffset = signal(0);
+  const liveOffsetPt = signal(0);
+
+  let currentPuckX = 0;
+  let grabStartPageX = 0;
+  let grabStartPuckX = 0;
+  let springInFlight = false;
+  let settleGeneration = 0;
+  let samples: PointerVelocitySample[] = [];
+  let lastMoveTime = 0;
+
+  const detentRatioOf = (id: MomentumDetentId): number =>
+    id === "100%" ? 1 : id === "50%" ? 0.5 : 0;
+
+  const detentsForSpan = (span: number) => [
+    { id: "0%" as const, x: 0 },
+    { id: "50%" as const, x: Math.round(span * 0.5) },
+    { id: "100%" as const, x: span },
+  ];
+
+  const applyDragDisplacement = (rawX: number) => {
+    const span = trackSpan();
+    let nextX = rawX;
+    let rawOver = 0;
+    let rb = 0;
+    if (rawX < 0) {
+      rawOver = rawX;
+      rb = rubberband(rawX, span);
+      nextX = rb;
+    } else if (rawX > span) {
+      rawOver = rawX - span;
+      rb = rubberband(rawX - span, span);
+      nextX = span + rb;
+    }
+    currentPuckX = nextX;
+    puckX.set(nextX);
+    rawOvershoot.set(Math.round(rawOver));
+    rubberbandOffset.set(Math.round(rb));
+    liveOffsetPt.set(Math.round(nextX));
+  };
+
+  const estimateReleaseVelocity = (endPageX: number, endTimestamp: number): number => {
+    if (samples.length === 0) return 0;
+    if (endTimestamp - lastMoveTime > 80) return 0;
+    const windowStart = endTimestamp - 80;
+    let anchor = samples[0]!;
+    for (const s of samples) {
+      if (s.t >= windowStart) {
+        anchor = s;
+        break;
+      }
+      anchor = s;
+    }
+    const dt = endTimestamp - anchor.t;
+    if (dt < 2) return 0;
+    const rawVel = ((endPageX - anchor.x) / dt) * 1000;
+    return Math.max(-4000, Math.min(4000, rawVel));
+  };
+
+  const settleFrom = (fromX: number, velocityPtPerSec: number) => {
+    const span = trackSpan();
+    const projected = fromX + projectMomentum(velocityPtPerSec);
+    const detents = detentsForSpan(span);
+    let nearest = detents[0]!;
+    let bestDist = Math.abs(projected - nearest.x);
+    for (let i = 1; i < detents.length; i += 1) {
+      const candidate = detents[i]!;
+      const dist = Math.abs(projected - candidate.x);
+      if (dist < bestDist) {
+        bestDist = dist;
+        nearest = candidate;
+      }
+    }
+
+    settleGeneration += 1;
+    const gen = settleGeneration;
+    currentPuckX = nearest.x;
+    activeDetent.set(nearest.id);
+    lastVelocity.set(Math.round(velocityPtPerSec));
+    projectedX.set(Math.round(projected));
+    rawOvershoot.set(0);
+    rubberbandOffset.set(0);
+
+    if (reduceMotion()) {
+      springInFlight = false;
+      settling.set(false);
+      puckX.set(nearest.x);
+      liveOffsetPt.set(nearest.x);
+      return;
+    }
+
+    springInFlight = true;
+    settling.set(true);
+    liveOffsetPt.set(nearest.x);
+    void puckX
+      .spring(nearest.x, {
+        ...spring.momentum,
+        velocity: velocityPtPerSec,
+      })
+      .then(({ finished }) => {
+        if (gen !== settleGeneration) return;
+        springInFlight = false;
+        if (finished) {
+          settling.set(false);
+          void puckX.getValue().then((val) => {
+            if (gen === settleGeneration && !dragging()) {
+              currentPuckX = val;
+              liveOffsetPt.set(Math.round(val));
+            }
+          });
+        }
+      });
+  };
+
+  const recordPointerSample = (e: GestureResponderEvent) => {
+    for (const c of e.coalesced ?? []) {
+      samples.push({ x: c.pageX, t: c.timestamp });
+    }
+    samples.push({ x: e.pageX, t: e.timestamp });
+    lastMoveTime = e.timestamp;
+    const cutoff = e.timestamp - 120;
+    while (samples.length > 2 && samples[0]!.t < cutoff) {
+      samples.shift();
+    }
+  };
+
+  const handleResponderGrant = (e: GestureResponderEvent) => {
+    settleGeneration += 1;
+    const grantGen = settleGeneration;
+    dragging.set(true);
+    settling.set(false);
+    grabStartPageX = e.pageX;
+    grabStartPuckX = currentPuckX;
+    samples = [{ x: e.pageX, t: e.timestamp }];
+    lastMoveTime = e.timestamp;
+    if (springInFlight) {
+      springInFlight = false;
+      void puckX.stop().then(({ value }) => {
+        if (grantGen === settleGeneration && dragging()) {
+          grabStartPuckX = value;
+          currentPuckX = value;
+          liveOffsetPt.set(Math.round(value));
+        }
+      });
+    }
+    return true;
+  };
+
+  const handleResponderMove = (e: GestureResponderEvent) => {
+    if (!dragging()) return;
+    recordPointerSample(e);
+    const vel = estimateReleaseVelocity(e.pageX, e.timestamp);
+    lastVelocity.set(Math.round(vel));
+    const rawX = grabStartPuckX + (e.pageX - grabStartPageX);
+    projectedX.set(Math.round(rawX + projectMomentum(vel)));
+    applyDragDisplacement(rawX);
+  };
+
+  const handleResponderEnd = (e: GestureResponderEvent) => {
+    if (!dragging()) return;
+    dragging.set(false);
+    if (e.timestamp > lastMoveTime && e.pageX !== samples[samples.length - 1]?.x) {
+      samples.push({ x: e.pageX, t: e.timestamp });
+      lastMoveTime = e.timestamp;
+    }
+    const releaseVel = estimateReleaseVelocity(e.pageX, e.timestamp);
+    settleFrom(currentPuckX, releaseVel);
+  };
+
+  const triggerFlickFromStart = (velocityMultiplier: number) => {
+    settleGeneration += 1;
+    dragging.set(false);
+    springInFlight = false;
+    currentPuckX = 0;
+    puckX.set(0);
+    const vel = Math.round(trackSpan() * velocityMultiplier);
+    settleFrom(0, vel);
+  };
+
+  const triggerBoundaryPull = (direction: -1 | 1) => {
+    settleGeneration += 1;
+    dragging.set(false);
+    springInFlight = false;
+    settling.set(false);
+    const span = trackSpan();
+    const anchor = direction < 0 ? 0 : span;
+    activeDetent.set(direction < 0 ? "0%" : "100%");
+    lastVelocity.set(0);
+    const rawX = anchor + direction * MOMENTUM_PULL_OVERSHOOT_PT;
+    projectedX.set(anchor);
+    applyDragDisplacement(rawX);
+  };
+
+  const resetToOrigin = () => {
+    settleGeneration += 1;
+    dragging.set(false);
+    springInFlight = false;
+    settling.set(false);
+    currentPuckX = 0;
+    puckX.set(0);
+    activeDetent.set("0%");
+    lastVelocity.set(0);
+    projectedX.set(0);
+    rawOvershoot.set(0);
+    rubberbandOffset.set(0);
+    liveOffsetPt.set(0);
+  };
+
+  return (
+    <View testID="gallery-momentum" style={{ gap: 12 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+        <Button
+          testID="gallery-momentum-flick-mid"
+          size="sm"
+          variant="secondary"
+          icon="play"
+          label={L("Flick → 50%", "轻拂 → 50%")}
+          onPress={() => triggerFlickFromStart(1)}
+        />
+        <Button
+          testID="gallery-momentum-flick-end"
+          size="sm"
+          variant="secondary"
+          icon="play"
+          label={L("Fast flick → 100%", "快划 → 100%")}
+          onPress={() => triggerFlickFromStart(2.1)}
+        />
+        <Button
+          testID="gallery-momentum-pull-left"
+          size="sm"
+          variant="outline"
+          label={L("Pull −120pt", "左拉 −120pt")}
+          onPress={() => triggerBoundaryPull(-1)}
+        />
+        <Button
+          testID="gallery-momentum-pull-right"
+          size="sm"
+          variant="outline"
+          label={L("Pull +120pt", "右拉 +120pt")}
+          onPress={() => triggerBoundaryPull(1)}
+        />
+        <Button
+          testID="gallery-momentum-release"
+          size="sm"
+          variant="outline"
+          label={L("Release", "松手回弹")}
+          onPress={() => settleFrom(currentPuckX, 0)}
+        />
+        <Button
+          testID="gallery-momentum-reset"
+          size="sm"
+          variant="ghost"
+          label={L("Reset 0%", "重置 0%")}
+          onPress={resetToOrigin}
+        />
+      </View>
+
+      {/* Overshoot stage keeps left/right rubber-band compression fully visible without card clipping */}
+      <View
+        style={{
+          paddingHorizontal: 64,
+          paddingTop: 10,
+          paddingBottom: 8,
+          gap: 6,
+          borderRadius: corner.field,
+          borderCurve: "continuous",
+          borderWidth: 1,
+          borderColor: colors.line,
+          backgroundColor: alpha(colors.text, 0.02),
+        }}
+      >
+        <View
+          testID="gallery-momentum-track"
+          onLayout={(e) => {
+            const nextSpan = Math.max(
+              140,
+              Math.round(e.bounds.size.width - MOMENTUM_PUCK_WIDTH - MOMENTUM_TRACK_PAD * 2),
+            );
+            if (nextSpan !== trackSpan()) {
+              trackSpan.set(nextSpan);
+              if (!dragging() && !springInFlight && rawOvershoot() === 0) {
+                const nextX = Math.round(detentRatioOf(activeDetent()) * nextSpan);
+                currentPuckX = nextX;
+                puckX.set(nextX);
+                liveOffsetPt.set(nextX);
+              }
+            }
+          }}
+          style={{
+            position: "relative",
+            height: 38,
+            paddingHorizontal: MOMENTUM_TRACK_PAD,
+            justifyContent: "center",
+            borderRadius: corner.control + 2,
+            borderCurve: "continuous",
+            backgroundColor: colors.inset,
+            borderWidth: 1,
+            borderColor: rawOvershoot() !== 0 ? alpha(colors.info, 0.45) : colors.border,
+          }}
+        >
+          {/* Visual snap detent markers at 0%, 50%, 100% */}
+          <View
+            style={{
+              position: "absolute",
+              left: MOMENTUM_TRACK_PAD + MOMENTUM_PUCK_WIDTH / 2,
+              right: MOMENTUM_TRACK_PAD + MOMENTUM_PUCK_WIDTH / 2,
+              top: 0,
+              bottom: 0,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              pointerEvents: "none",
+            }}
+          >
+            {(["0%", "50%", "100%"] as const).map((detent) => (
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor:
+                    activeDetent() === detent ? colors.info : alpha(colors.text, 0.2),
+                }}
+              />
+            ))}
+          </View>
+
+          {/* Direct-manipulation draggable / flickable puck */}
+          <View
+            testID="gallery-momentum-puck"
+            role="adjustable"
+            accessibilityLabel={L("Momentum puck", "动量滑块")}
+            accessibilityValue={{
+              min: 0,
+              max: 100,
+              now: detentRatioOf(activeDetent()) * 100,
+              text: activeDetent(),
+            }}
+            accessibilityActions={[
+              { name: "increment", label: L("Next detent", "下一吸附点") },
+              { name: "decrement", label: L("Previous detent", "上一吸附点") },
+            ]}
+            onAccessibilityAction={({ actionName }) => {
+              const order: MomentumDetentId[] = ["0%", "50%", "100%"];
+              const curIdx = order.indexOf(activeDetent());
+              const nextIdx =
+                actionName === "increment"
+                  ? Math.min(order.length - 1, curIdx + 1)
+                  : actionName === "decrement"
+                    ? Math.max(0, curIdx - 1)
+                    : curIdx;
+              if (nextIdx !== curIdx) {
+                const targetX = Math.round(detentRatioOf(order[nextIdx]!) * trackSpan());
+                settleFrom(targetX, 0);
+              }
+            }}
+            hitSlop={10}
+            onStartShouldSetResponder={() => true}
+            onMoveShouldSetResponder={() => true}
+            onResponderTerminationRequest={() => false}
+            onResponderGrant={handleResponderGrant}
+            onResponderMove={handleResponderMove}
+            onResponderRelease={handleResponderEnd}
+            onResponderTerminate={handleResponderEnd}
+            style={{
+              width: MOMENTUM_PUCK_WIDTH,
+              height: 28,
+              borderRadius: corner.control,
+              borderCurve: "continuous",
+              backgroundColor: colors.accentFill,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 4,
+              cursor: dragging() ? "grabbing" : "grab",
+              transform: [{ translateX: puckX }],
+            }}
+          >
+            <Icon name="grip" size={12} tint={colors.onAccent} />
+            <Text
+              style={{
+                fontSize: 11,
+                lineHeight: 14,
+                letterSpacing: tracking.count,
+                fontWeight: "600",
+                color: colors.onAccent,
+                fontVariant: ["tabular-nums"],
+              }}
+            >
+              {activeDetent()}
+            </Text>
+          </View>
+        </View>
+
+        <View
+          style={{
+            flexDirection: "row",
+            justifyContent: "space-between",
+            paddingHorizontal: MOMENTUM_TRACK_PAD + 14,
+          }}
+        >
+          {(["0%", "50%", "100%"] as const).map((detent) => (
+            <Text
+              style={{
+                fontSize: 11,
+                lineHeight: 14,
+                letterSpacing: tracking.count,
+                fontWeight: activeDetent() === detent ? "600" : "500",
+                color: activeDetent() === detent ? colors.info : colors.faint,
+                fontVariant: ["tabular-nums"],
+              }}
+            >
+              {detent}
+            </Text>
+          ))}
+        </View>
+      </View>
+
+      {/* Live tabular-nums telemetry readout */}
+      <View
+        testID="gallery-momentum-telemetry"
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+          borderRadius: corner.control,
+          borderCurve: "continuous",
+          backgroundColor: rawOvershoot() !== 0 ? tints.info : colors.inset,
+          borderWidth: 0.5,
+          borderColor: colors.line,
+        }}
+      >
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
+          <Text
+            testID="gallery-momentum-detent"
+            style={{
+              fontSize: 12,
+              letterSpacing: tracking.caption,
+              fontWeight: "600",
+              color: colors.text,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {`${L("Detent", "吸附点")}: ${activeDetent()} (${liveOffsetPt()}pt / ${trackSpan()}pt)`}
+          </Text>
+          <Text
+            testID="gallery-momentum-velocity"
+            style={{
+              fontSize: 12,
+              letterSpacing: tracking.caption,
+              color: colors.muted,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {`${L("Velocity", "释放速度")}: ${lastVelocity() >= 0 ? "+" : ""}${lastVelocity()} pt/s`}
+          </Text>
+          <Text
+            testID="gallery-momentum-projected"
+            style={{
+              fontSize: 12,
+              letterSpacing: tracking.caption,
+              color: colors.muted,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {`${L("Projected", "动量投射")}: ${projectedX()}pt`}
+          </Text>
+          <Text
+            testID="gallery-momentum-overshoot"
+            style={{
+              fontSize: 12,
+              letterSpacing: tracking.caption,
+              color: rawOvershoot() !== 0 ? colors.info : colors.faint,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {`${L("Overshoot", "越界阻尼")}: ${rawOvershoot()}pt → ${rubberbandOffset()}pt`}
+          </Text>
+        </View>
+        <Badge
+          testID="gallery-momentum-mode"
+          size="sm"
+          variant={reduceMotion() ? "neutral" : settling() || rawOvershoot() !== 0 ? "info" : "neutral"}
+          label={
+            reduceMotion()
+              ? L("instant (reduceMotion)", "瞬时定位 (减少动态)")
+              : settling()
+                ? "spring.momentum · active"
+                : "spring.momentum"
+          }
+        />
+      </View>
+    </View>
+  );
+}
 
 export function UiGalleryPage() {
   const inputVal = signal("ORD-2026001");
@@ -716,6 +1248,13 @@ export function UiGalleryPage() {
             )}
           </Text>
         </Sheet>
+      </Section>
+
+      <Section
+        title={L("Momentum projection & rubber-banding", "动量投射与边界橡皮筋")}
+        note="projectMomentum · rubberband · spring.momentum"
+      >
+        <MomentumProjectionSpecimen />
       </Section>
     </View>
   );
