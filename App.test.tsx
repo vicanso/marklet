@@ -2583,6 +2583,28 @@ test(
     await app.keyboard.press("escape");
     await app.waitFor("id:gallery-hovercard-content", { state: "gone", timeout: 10_000 });
 
+    // ModalDialog & CommandPalette symmetric enter + delayed-unmount exit and query reset
+    await app.press("id:sidebar-new-run-btn");
+    await app.waitFor("id:new-run-dialog", { timeout: 10_000 });
+    await app.keyboard.press("escape");
+    await app.waitFor("id:new-run-dialog", { state: "gone", timeout: 10_000 });
+
+    await app.press("id:sidebar-search-btn");
+    await app.waitFor("id:command-palette-dialog", { timeout: 10_000 });
+    await app.type("id:command-palette-dialog", "Background Services");
+    await app.waitUntil(
+      () => !app.texts().some((t) => t === "Go to Auto-run Workflows"),
+      { timeout: 5_000 },
+    );
+    await app.press("id:command-palette-backdrop", { position: { x: 12, y: 12 } });
+    await app.waitFor("id:command-palette-dialog", { state: "gone", timeout: 10_000 });
+
+    await app.press("id:sidebar-search-btn");
+    await app.waitFor("id:command-palette-dialog", { timeout: 10_000 });
+    await app.waitFor("text:Go to Auto-run Workflows", { timeout: 5_000 });
+    await app.keyboard.press("escape");
+    await app.waitFor("id:command-palette-dialog", { state: "gone", timeout: 10_000 });
+
     // DataTable row selection and sortable column button interaction
     await app.press("text:policy_lookup");
     await app.waitUntil(
@@ -3651,6 +3673,7 @@ test(
     expect(app.shows("id:wf-step-citations-off")).toBe(true);
     expect(app.shows("id:wf-step-citations-optional")).toBe(true);
     expect(app.shows("id:wf-step-citations-required")).toBe(true);
+    await dismissVisibleToasts(app);
     await app.press("id:wf-step-model-select");
     await app.waitUntil(() => app.texts().some((t) => t.includes("mock-smart")), { timeout: 5_000 });
     expect(app.texts().some((t) => t.includes("embed-mock"))).toBe(false);

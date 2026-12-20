@@ -2,10 +2,13 @@ import {
   cleanup,
   createMotion,
   effect,
+  linkedSignal,
   Overlay,
+  reduceMotion,
   signal,
   Text,
   token,
+  untracked,
   View,
   type JSX,
   type ViewStyle,
@@ -26,10 +29,10 @@ import { L } from "../lib/i18n";
 import { IconButton, Indicator, Kbd } from "./controls";
 import { Icon } from "./icons";
 import { MenuPanel, menuBox, menuEnter } from "./menu";
-import { popIn } from "./popup";
+import { dialogEnter, dialogExit } from "./popup";
 import { cardEdge } from "./settings";
 import { alpha, colors } from "./theme";
-import { corner, fill, menuGlass, tracking } from "./tokens";
+import { corner, duration, fill, menuGlass, tracking } from "./tokens";
 
 export type ToastTone = "info" | "success" | "warning" | "danger";
 
@@ -211,7 +214,97 @@ export function AppToastStack() {
   );
 }
 
-/** Centered modal dialog using light floating glass (`menuGlass`) and `spring.control` entrance. */
+/**
+ * Delayed-unmount dialog presence controller: mounts synchronously when `isOpen()` turns
+ * `true` (playing `dialogEnter`) and keeps `<BaseDialog open={false}>` mounted for `160ms`
+ * (`duration.fade`) when `isOpen()` turns `false` so `dialogExit` and scrim fade complete
+ * symmetrically. Interrupting mid-exit re-targets smoothly from live animated values.
+ */
+function createDialogPresence(
+  isOpen: () => boolean,
+  opts?: { enterDistance?: number; exitDistance?: number; onExited?: () => void },
+) {
+  const enterDist = opts?.enterDistance ?? 8;
+  const exitDist = opts?.exitDistance ?? 6;
+  const initiallyOpen = untracked(isOpen);
+  let wasOpen = initiallyOpen;
+  let prevOpen = initiallyOpen;
+  let exiting = false;
+  let exitTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const mounted = linkedSignal<boolean>(() => {
+    const open = isOpen();
+    if (open) {
+      wasOpen = true;
+      return true;
+    }
+    return wasOpen;
+  });
+
+  const m = createMotion(
+    initiallyOpen
+      ? { enter: dialogEnter(enterDist) }
+      : {
+          initial: reduceMotion()
+            ? { opacity: 0 }
+            : { opacity: 0, scale: 0.96, translateY: enterDist },
+        },
+  );
+
+  cleanup(() => {
+    if (exitTimer !== undefined) {
+      clearTimeout(exitTimer);
+      exitTimer = undefined;
+    }
+  });
+
+  effect(() => {
+    const open = isOpen();
+    if (open === prevOpen) return;
+    prevOpen = open;
+
+    if (open) {
+      wasOpen = true;
+      if (exitTimer !== undefined) {
+        clearTimeout(exitTimer);
+        exitTimer = undefined;
+      }
+      if (!exiting) {
+        if (reduceMotion()) {
+          m.opacity.set(0);
+          m.scale.set(1);
+          m.translateY.set(0);
+        } else {
+          m.opacity.set(0);
+          m.scale.set(0.96);
+          m.translateY.set(enterDist);
+        }
+      }
+      exiting = false;
+      void m.play(dialogEnter(enterDist));
+      return;
+    }
+
+    if (wasOpen) {
+      exiting = true;
+      void m.play(dialogExit(exitDist));
+      if (exitTimer !== undefined) clearTimeout(exitTimer);
+      exitTimer = setTimeout(() => {
+        exitTimer = undefined;
+        exiting = false;
+        if (!untracked(isOpen)) {
+          wasOpen = false;
+          mounted.set(false);
+          opts?.onExited?.();
+        }
+      }, duration.fade);
+    }
+  });
+
+  return { mounted, style: m.style };
+}
+
+/** Centered modal dialog using light floating glass (`menuGlass`) and symmetric `spring.control` enter / `150ms` exit. */
 export function ModalDialog(props: {
   open: boolean;
   title: string;
@@ -222,13 +315,10 @@ export function ModalDialog(props: {
   width?: number;
   children: JSX.Element;
 }) {
-  const m = createMotion({ enter: popIn("bottom", 8) });
-  effect(() => {
-    if (props.open) void m.play(popIn("bottom", 8));
-  });
+  const presence = createDialogPresence(() => props.open);
 
   return (
-    <If when={props.open}>
+    <If when={presence.mounted()}>
       <BaseDialog
         open={props.open}
         autoFocus={props.autoFocus}
@@ -248,7 +338,7 @@ export function ModalDialog(props: {
             padding: 20,
             gap: 16,
             ...menuGlass(colors.popover, corner.dialog, { elevated: true }),
-            ...m.style,
+            ...presence.style,
           }}
         >
           <View style={{ gap: 4 }}>
@@ -380,110 +470,127 @@ export function CommandPalette(props: {
   items: CommandItem[];
   placeholder?: string;
   emptyText?: string;
+  testID?: string;
+  backdropTestID?: string;
   accessibilityLabel?: string;
   searchAccessibilityLabel?: string;
 }) {
-  const query = signal("");
-  const m = createMotion({ enter: popIn("bottom", 6) });
-  effect(() => {
-    if (props.open) void m.play(popIn("bottom", 6));
+  let lastQuery = "";
+  const query = linkedSignal(() => {
+    if (props.open) {
+      lastQuery = "";
+      return "";
+    }
+    return lastQuery;
   });
+  const resetQuery = () => {
+    lastQuery = "";
+    query.set("");
+  };
+  const presence = createDialogPresence(() => props.open, { onExited: resetQuery });
 
   return (
-    <BaseDialog
-      open={props.open}
-      animation="fade"
-      accessibilityLabel={props.accessibilityLabel ?? L("Command Palette", "命令面板")}
-      onOpenChange={({ open }) => {
-        if (!open) query.set("");
-        props.onOpenChange(open);
-      }}
-      backdropStyle={{ backgroundColor: token("scrim") }}
-      style={{ flex: 1, alignItems: "center", paddingTop: 88, paddingHorizontal: 16, pointerEvents: "box-none" }}
-    >
-      <View
-        style={{
-          width: "100%",
-          maxWidth: 560,
-          overflow: "hidden",
-          ...menuGlass(colors.popover, corner.dialog, { elevated: true }),
-          ...m.style,
+    <If when={presence.mounted()}>
+      <BaseDialog
+        open={props.open}
+        testID={props.testID ?? "command-palette-dialog"}
+        backdropTestID={props.backdropTestID ?? "command-palette-backdrop"}
+        animation="fade"
+        accessibilityLabel={props.accessibilityLabel ?? L("Command Palette", "命令面板")}
+        onOpenChange={({ open }) => {
+          if (!open) resetQuery();
+          props.onOpenChange(open);
         }}
+        backdropStyle={{ backgroundColor: token("scrim") }}
+        style={{ flex: 1, alignItems: "center", paddingTop: 88, paddingHorizontal: 16, pointerEvents: "box-none" }}
       >
-        <Command
-          items={props.items}
-          query={query()}
-          autoFocus
-          placeholder={props.placeholder ?? L("Search commands, workflows, runs…", "搜索命令、工作流、运行记录…")}
-          accessibilityLabel={props.accessibilityLabel ?? L("Command Palette", "命令面板")}
-          searchAccessibilityLabel={props.searchAccessibilityLabel ?? L("Filter commands", "筛选命令")}
-          onQueryChange={(e) => query.set(e.query)}
-          onSelect={(e) => {
-            query.set("");
-            props.onOpenChange(false);
-            props.onSelect?.(e.id);
+        <View
+          style={{
+            width: "100%",
+            maxWidth: 560,
+            overflow: "hidden",
+            ...menuGlass(colors.popover, corner.dialog, { elevated: true }),
+            ...presence.style,
           }}
-          onCancel={() => {
-            query.set("");
-            props.onOpenChange(false);
-          }}
-          searchPrefix={<Icon name="search" size={15} tint={colors.faint} />}
-          searchBarStyle={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 10,
-            paddingHorizontal: 14,
-            height: 46,
-            borderBottomWidth: 0.5,
-            borderBottomColor: colors.line,
-          }}
-          searchStyle={{
-            flex: 1,
-            color: colors.text,
-            fontSize: 14.5,
-            backgroundColor: "transparent",
-          }}
-          listStyle={{ maxHeight: 340, padding: 6 }}
-          groupStyle={{
-            paddingHorizontal: 10,
-            paddingTop: 10,
-            paddingBottom: 4,
-            fontSize: 11.5,
-            letterSpacing: tracking.eyebrow,
-            fontWeight: "600",
-            color: colors.faint,
-          }}
-          separatorStyle={{ height: 0.5, marginVertical: 4, marginHorizontal: 8, backgroundColor: colors.line }}
-          renderItem={(entry) => (
-            <View
-              hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-              style={{
-                height: 34,
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 10,
-                paddingHorizontal: 10,
-                borderRadius: corner.item,
-                borderCurve: "continuous",
-              }}
-            >
-              <Text style={{ flex: 1, fontSize: 13.5, color: colors.text, numberOfLines: 1 }}>{entry.label}</Text>
-              <If when={entry.shortcutLabel}>
-                <Kbd keys={entry.shortcutLabel!} />
-              </If>
-            </View>
-          )}
-          empty={
-            <View style={{ padding: 24, alignItems: "center" }}>
-              <Text style={{ fontSize: 13.5, color: colors.faint }}>
-                {props.emptyText ?? L("No matching commands", "没有匹配的命令")}
-              </Text>
-            </View>
-          }
-        />
-      </View>
-    </BaseDialog>
+        >
+          <Command
+            items={props.items}
+            query={query()}
+            autoFocus
+            placeholder={props.placeholder ?? L("Search commands, workflows, runs…", "搜索命令、工作流、运行记录…")}
+            accessibilityLabel={props.accessibilityLabel ?? L("Command Palette", "命令面板")}
+            searchAccessibilityLabel={props.searchAccessibilityLabel ?? L("Filter commands", "筛选命令")}
+            onQueryChange={(e) => {
+              lastQuery = e.query;
+              query.set(e.query);
+            }}
+            onSelect={(e) => {
+              resetQuery();
+              props.onOpenChange(false);
+              props.onSelect?.(e.id);
+            }}
+            onCancel={() => {
+              resetQuery();
+              props.onOpenChange(false);
+            }}
+            searchPrefix={<Icon name="search" size={15} tint={colors.faint} />}
+            searchBarStyle={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 10,
+              paddingHorizontal: 14,
+              height: 46,
+              borderBottomWidth: 0.5,
+              borderBottomColor: colors.line,
+            }}
+            searchStyle={{
+              flex: 1,
+              color: colors.text,
+              fontSize: 14.5,
+              backgroundColor: "transparent",
+            }}
+            listStyle={{ maxHeight: 340, padding: 6 }}
+            groupStyle={{
+              paddingHorizontal: 10,
+              paddingTop: 10,
+              paddingBottom: 4,
+              fontSize: 11.5,
+              letterSpacing: tracking.eyebrow,
+              fontWeight: "600",
+              color: colors.faint,
+            }}
+            separatorStyle={{ height: 0.5, marginVertical: 4, marginHorizontal: 8, backgroundColor: colors.line }}
+            renderItem={(entry) => (
+              <View
+                hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
+                style={{
+                  height: 34,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  paddingHorizontal: 10,
+                  borderRadius: corner.item,
+                  borderCurve: "continuous",
+                }}
+              >
+                <Text style={{ flex: 1, fontSize: 13.5, color: colors.text, numberOfLines: 1 }}>{entry.label}</Text>
+                <If when={entry.shortcutLabel}>
+                  <Kbd keys={entry.shortcutLabel!} />
+                </If>
+              </View>
+            )}
+            empty={
+              <View style={{ padding: 24, alignItems: "center" }}>
+                <Text style={{ fontSize: 13.5, color: colors.faint }}>
+                  {props.emptyText ?? L("No matching commands", "没有匹配的命令")}
+                </Text>
+              </View>
+            }
+          />
+        </View>
+      </BaseDialog>
+    </If>
   );
 }
 

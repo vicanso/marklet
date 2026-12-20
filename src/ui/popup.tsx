@@ -43,6 +43,42 @@ export function popIn(side: PopupSide = "bottom", distance = 4): MotionSpec {
 }
 
 /**
+ * Centered dialog / command-palette entrance (`dialogEnter`): rises `+distance -> 0`
+ * (`+8pt -> 0pt` default) from `0.96` scale on critically damped `spring.control`.
+ * Under `reduceMotion()`, plays a `160ms` (`duration.fade`) cubic-out opacity cross-fade.
+ */
+export function dialogEnter(distance = 8): MotionSpec {
+  if (reduceMotion()) {
+    return {
+      duration: duration.fade,
+      easing: Easing.out(Easing.cubic),
+      ignoreReduceMotion: true,
+      keyframes: { opacity: [0, 1] },
+    };
+  }
+  return {
+    spring: spring.control,
+    keyframes: { opacity: [0, 1], scale: [0.96, 1], translateY: [distance, 0] },
+  };
+}
+
+/**
+ * Symmetric centered dialog / command-palette exit (`dialogExit`): settles `0 -> +distance`
+ * (`0 -> +6pt` default) and `1 -> 0.96` scale over `150ms` cubic-in, or a pure opacity
+ * fade-out under `reduceMotion()`.
+ */
+export function dialogExit(distance = 6): MotionSpec {
+  return {
+    duration: 150,
+    easing: Easing.in(Easing.cubic),
+    ignoreReduceMotion: true,
+    keyframes: reduceMotion()
+      ? { opacity: [1, 0] }
+      : { opacity: [1, 0], scale: [1, 0.96], translateY: [0, distance] },
+  };
+}
+
+/**
  * A popup's surface that comes in with `popIn` each time it is made: the
  * content of a `Popover`, a `Menu` or a `Submenu`, which make it on every
  * opening. The look is `class` and `style` (the popup's own box keeps

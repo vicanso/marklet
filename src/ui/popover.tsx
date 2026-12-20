@@ -1,5 +1,5 @@
 import type { JSX, ViewRef, ViewStyle } from "nsh";
-import { reduceMotion, signal } from "nsh";
+import { reduceMotion, signal, View } from "nsh";
 import {
   type Align,
   HoverCard as BaseHoverCard,
@@ -7,7 +7,7 @@ import {
   type Placement,
   Popover as BasePopover,
 } from "nsh/base";
-import { PopIn, popupOrigin, popupSurface } from "./popup";
+import { popupOrigin, popupSurface } from "./popup";
 import { spring, springTiming } from "./theme";
 import { duration, space } from "./tokens";
 
@@ -85,7 +85,8 @@ const popupTransitionStyle = (side: Placement): ViewStyle => ({
 
 /**
  * Anchored popover wrapping `nsh/base`'s `Popover` with `popupSurface()`,
- * trigger-anchored `PopIn` (`spring.control`), Escape dismissal, and `reduceMotion()` cross-fade.
+ * symmetric trigger-anchored `spring.control` materialization (`popupStartingStyle` / `popupEndingStyle`),
+ * Escape dismissal, and `reduceMotion()` cross-fade.
  */
 export function Popover(props: PopoverProps): JSX.Element {
   const resolvedSide = signal<Placement>(props.placement ?? "bottom");
@@ -102,7 +103,15 @@ export function Popover(props: PopoverProps): JSX.Element {
       margin={props.margin ?? 8}
       closeOnEscape={props.closeOnEscape ?? true}
       closeOnPressOutside={props.closeOnPressOutside ?? true}
-      popupStyle={popupTransitionStyle(resolvedSide())}
+      popupStyle={{
+        ...popupSurface(),
+        padding: props.padding ?? space.lg,
+        minWidth: props.minWidth ?? 220,
+        maxWidth: props.maxWidth ?? 380,
+        ...props.contentStyle,
+        ...popupTransitionStyle(resolvedSide()),
+      }}
+      popupStartingStyle={popupExitStyle(resolvedSide())}
       popupEndingStyle={popupExitStyle(resolvedSide())}
       onOpenChange={
         props.onOpenChange ? ({ open, reason }) => props.onOpenChange?.(open, reason) : undefined
@@ -114,26 +123,17 @@ export function Popover(props: PopoverProps): JSX.Element {
       anchor={props.anchor}
       trigger={props.trigger}
     >
-      <PopIn
-        side={resolvedSide()}
-        testID={props.contentTestID ?? (props.testID ? `${props.testID}-content` : undefined)}
-        style={{
-          ...popupSurface(),
-          padding: props.padding ?? space.lg,
-          minWidth: props.minWidth ?? 220,
-          maxWidth: props.maxWidth ?? 380,
-          ...props.contentStyle,
-        }}
-      >
+      <View testID={props.contentTestID ?? (props.testID ? `${props.testID}-content` : undefined)}>
         {props.children}
-      </PopIn>
+      </View>
     </BasePopover>
   );
 }
 
 /**
  * Hover/focus preview card wrapping `nsh/base`'s `HoverCard` with the shared
- * `popupSurface()`, trigger-anchored `PopIn`, and `reduceMotion()` cross-fade contract.
+ * `popupSurface()`, symmetric trigger-anchored `spring.control` materialization
+ * (`popupStartingStyle` / `popupEndingStyle`), and `reduceMotion()` cross-fade contract.
  */
 export function HoverCard(props: HoverCardProps): JSX.Element {
   const resolvedSide = signal<Placement>(props.placement ?? "bottom");
@@ -150,7 +150,15 @@ export function HoverCard(props: HoverCardProps): JSX.Element {
       align={props.align ?? "center"}
       offset={props.offset ?? 6}
       margin={props.margin ?? 8}
-      popupStyle={popupTransitionStyle(resolvedSide())}
+      popupStyle={{
+        ...popupSurface(),
+        padding: props.padding ?? space.lg,
+        minWidth: props.minWidth ?? 220,
+        maxWidth: props.maxWidth ?? 360,
+        ...props.contentStyle,
+        ...popupTransitionStyle(resolvedSide()),
+      }}
+      popupStartingStyle={popupExitStyle(resolvedSide())}
       popupEndingStyle={popupExitStyle(resolvedSide())}
       onOpenChange={
         props.onOpenChange ? ({ open, reason }) => props.onOpenChange?.(open, reason) : undefined
@@ -160,19 +168,9 @@ export function HoverCard(props: HoverCardProps): JSX.Element {
       onPosition={({ placement }) => resolvedSide.set(placement)}
       trigger={props.trigger}
     >
-      <PopIn
-        side={resolvedSide()}
-        testID={props.contentTestID ?? (props.testID ? `${props.testID}-content` : undefined)}
-        style={{
-          ...popupSurface(),
-          padding: props.padding ?? space.lg,
-          minWidth: props.minWidth ?? 220,
-          maxWidth: props.maxWidth ?? 360,
-          ...props.contentStyle,
-        }}
-      >
+      <View testID={props.contentTestID ?? (props.testID ? `${props.testID}-content` : undefined)}>
         {props.children}
-      </PopIn>
+      </View>
     </BaseHoverCard>
   );
 }

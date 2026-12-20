@@ -504,14 +504,12 @@ function WorkbenchShell() {
       <If when={isNewWorkspaceModalOpen()}>
         <NewWorkspaceDialog />
       </If>
-      <If when={isCommandPaletteOpen()}>
-        <CommandPalette
-          open={isCommandPaletteOpen()}
-          items={commandItems()}
-          onOpenChange={(open) => setCommandPaletteOpen(open)}
-          onSelect={handleCommandSelect}
-        />
-      </If>
+      <CommandPalette
+        open={isCommandPaletteOpen()}
+        items={commandItems()}
+        onOpenChange={(open) => setCommandPaletteOpen(open)}
+        onSelect={handleCommandSelect}
+      />
       <AppToastStack />
       </View>
     </PageBarTrailingContext.Provider>
