@@ -29,6 +29,7 @@ flowchart LR
     P8 --> P9
     P9 --> P10["Phase 10: UX Overhaul"]
     P10 --> P11["Phase 11: Unattended Operations"]
+    P11 --> P12["Phase 12: Hybrid A2A v1.0 & Ed25519 Hub"]
 ```
 
 > **Cross-phase note**: Phase 4 (`workflows/<name>.test.yaml`) depends only on Phase 0 for core execution, except mocking **Human Input Steps** (`type: input`), which requires Phase 3. Implementers running Phase 4 before Phase 3 must implement tool/llm/workflow mocks immediately and add `input`-step mock support once `StepType::Input` lands in Phase 3.
@@ -51,6 +52,7 @@ flowchart LR
 | **Phase 9** | [phase-9-evals-and-feedback.md](./phase-9-evals-and-feedback.md) | [ADR-0011](../adr/0011-eval-suites-separate-from-tests.md) | `workflows/<name>.eval.yaml`, live read + intercepted side effects, LLM judge, 20-run regression diff, `marklet eval`, **Feedback** (`builtin.feedback` + Run UI), 30-day **Knowledge Gaps** with human-approved KB writeback |
 | **Phase 10** | [phase-10-ux-overhaul.md](./phase-10-ux-overhaul.md) | [ADR-0012](../adr/0012-run-as-unit-and-run-origin.md), [DESIGN.md](../../DESIGN.md) | 4-item nav (`schedules` retired into Workflows Auto-run & Tools Background Services), slim Sidebar, **Run** + **Run Origin** (`debug`, `workflow_call`, retiring Session), workflow/step `title` + canonical step names, left-flow (Start/Output + flow rail + `"+"` picker) & right Configure \| Debug editor, Flow \| Tests \| Evals top tabs, goal-based New Workflow chooser, author-centric Overview, result-first Run detail |
 | **Phase 11** | [phase-11-unattended-operations.md](./phase-11-unattended-operations.md) | [ADR-0014](../adr/0014-network-gated-schedules.md), [ADR-0015](../adr/0015-run-recovery-via-journal-replay.md), [ADR-0016](../adr/0016-auto-run-suspension.md), [ADR-0017](../adr/0017-wall-clock-schedule-catch-up.md), [DESIGN.md](../../DESIGN.md) | Persisted wall-clock **Schedule** catch-up (`every` + opt-in cron `catch_up: true`), **Auto-run Suspension** (threshold 3, webhook `409`, streak-aware notifications), **Run Recovery** via **Run Journal** replay + 24h/7d waits + per-tool `approval_timeout` + executor lease, Overview triage queue (`Needs me` `Accordion`, `Problem workflows`, `Since last visit`), Tray/Sidebar/Run detail/Workflows UX |
+| **Phase 12** | [phase-12-hybrid-a2a-hub.md](./phase-12-hybrid-a2a-hub.md) | [ADR-0018](../adr/0018-published-workflows-and-store-and-forward-relay.md), [ADR-0020](../adr/0020-hybrid-a2a-ed25519-and-cf-hub.md) | Local Ed25519 identity + dual-mode `EdDSA` JWT (`body_sha256`, two-stage offline replay) / static Bearer auth, A2A v1.0 discovery & challenge probe, unified WS+PKI Hub protocol (`marklet relay` + `cf-hub/` DO SQLite & Hibernation), `task_snapshots`, `900 KiB` relay cap, egress-filtered `200ms` LAN `HybridA2AClient`, `a2a_peers` workspace tools |
 
 ---
 
