@@ -30,6 +30,7 @@ import {
   SettingsItem,
   spring,
   tints,
+  tracking,
 } from "../../ui";
 
 export function MetricCard(props: {
@@ -64,6 +65,8 @@ export function MetricCard(props: {
       <Text
         style={{
           fontSize: 22,
+          lineHeight: 28,
+          letterSpacing: tracking.display,
           fontWeight: "600",
           color: colors.text,
           fontVariant: ["tabular-nums"],

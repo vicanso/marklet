@@ -32,6 +32,7 @@ import {
   pushToast,
   SelectField,
   tints,
+  tracking,
 } from "../../ui";
 import { WorkflowEvalCaseDetail } from "./WorkflowEvalCaseDetail";
 import {
@@ -283,6 +284,8 @@ export function WorkflowEvalsPanel(props: WorkflowEvalsPanelProps) {
                 testID="wf-eval-pass-rate"
                 style={{
                   fontSize: 20,
+                  lineHeight: 26,
+                  letterSpacing: tracking.display,
                   fontWeight: "600",
                   color: activeRun()!.failed > 0 ? colors.danger : colors.info,
                   fontVariant: ["tabular-nums"],

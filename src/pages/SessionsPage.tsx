@@ -90,6 +90,7 @@ import {
   springTiming,
   Switch,
   tints,
+  tracking,
 } from "../ui";
 import { SessionListRow, summarizeRunInputPreview } from "./sessions/SessionListRow";
 
@@ -1040,7 +1041,15 @@ export function SessionsPage() {
                     </View>
 
                     <View selectable testID="run-detail-headline">
-                      <Text style={{ fontSize: 20, lineHeight: 28, fontWeight: "600", color: colors.text }}>
+                      <Text
+                        style={{
+                          fontSize: 20,
+                          lineHeight: 28,
+                          letterSpacing: tracking.display,
+                          fontWeight: "600",
+                          color: colors.text,
+                        }}
+                      >
                         {runHeadline(detail()!.run)}
                       </Text>
                     </View>

@@ -5,7 +5,7 @@ import { Radio, RadioGroup } from "nsh/base";
 import { getHighContrast } from "../lib/preferences";
 import { Icon } from "./icons";
 import { alpha, colors, focusRing, spring, springTiming } from "./theme";
-import { corner, duration, fill, press } from "./tokens";
+import { corner, duration, fill, press, tracking } from "./tokens";
 
 /** The settings card's edge and dividers: lighter than `colors.line` by default, stepping up in high-contrast mode. */
 export const cardEdge = () => alpha(colors.text, getHighContrast() ? 0.24 : 0.07);
@@ -34,15 +34,20 @@ export function SettingsGroup(props: {
       >
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
           <Text
-            style={
-              props.compactTitle
-                ? { fontSize: 13, fontWeight: "600", color: colors.muted }
-                : { fontSize: 15, fontWeight: "600", color: colors.text }
-            }
+            style={{
+              fontSize: props.compactTitle ? 13 : 15,
+              letterSpacing: props.compactTitle ? tracking.caption : tracking.section,
+              fontWeight: "600",
+              color: props.compactTitle ? colors.muted : colors.text,
+            }}
           >
             {props.title}
           </Text>
-          {props.hint ? <Text style={{ fontSize: 13.5, lineHeight: 20, color: colors.muted }}>{props.hint}</Text> : null}
+          {props.hint ? (
+            <Text style={{ fontSize: 13.5, lineHeight: 20, letterSpacing: tracking.meta, color: colors.muted }}>
+              {props.hint}
+            </Text>
+          ) : null}
         </View>
         {props.right ?? null}
       </View>

@@ -21,7 +21,7 @@ import { menuBox, menuEnter } from "./menu";
 import { popupSurface } from "./popup";
 import { cardEdge } from "./settings";
 import { alpha, colors, focusRing, mono, motion, spring, type SpringParams, springTiming, tints } from "./theme";
-import { corner, duration, edge, fill, font, press, size, space, touch } from "./tokens";
+import { corner, duration, edge, fill, font, press, size, space, touch, tracking } from "./tokens";
 
 export type SelectOption = SelectItem;
 export type { ComboboxRef };
@@ -212,7 +212,7 @@ export function Field(props: {
   return (
     <View style={{ gap: 6 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-        <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "500", color: colors.text }}>{props.label}</Text>
+        <Text style={{ fontSize: 13, lineHeight: 18, letterSpacing: tracking.meta, fontWeight: "500", color: colors.text }}>{props.label}</Text>
         <If when={props.required}>
           <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "500", color: colors.danger }}>*</Text>
         </If>
@@ -220,10 +220,10 @@ export function Field(props: {
       {typeof props.children === "function" ? props.children(descRef!) : props.children}
       <If when={props.error} else={
         <If when={props.description}>
-          <Text ref={needsDescRef ? setDescRef : undefined} style={{ fontSize: 12.5, lineHeight: 17, color: colors.faint }}>{props.description}</Text>
+          <Text ref={needsDescRef ? setDescRef : undefined} style={{ fontSize: 12.5, lineHeight: 17, letterSpacing: tracking.caption, color: colors.faint }}>{props.description}</Text>
         </If>
       }>
-        <Text ref={needsDescRef ? setDescRef : undefined} style={{ fontSize: 12.5, lineHeight: 17, color: colors.danger }}>{props.error}</Text>
+        <Text ref={needsDescRef ? setDescRef : undefined} style={{ fontSize: 12.5, lineHeight: 17, letterSpacing: tracking.caption, color: colors.danger }}>{props.error}</Text>
       </If>
     </View>
   );

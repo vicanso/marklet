@@ -11110,6 +11110,81 @@ test(
   45_000,
 );
 
+test(
+  "applies size-specific optical tracking, toolbar icon craft, and inline model metadata hierarchy",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+    });
+    try {
+      await app.waitFor("id:overview-page", { timeout: 15_000 });
+
+      // 1. Optical tracking & leading across display headlines, segmented controls, and KPI metrics
+      const approx = (actual: number, expected: number) => Math.abs(actual - expected) < 0.005;
+      const workbenchTitle = app.spanStyle("text:Workspace Workbench");
+      expect(workbenchTitle.fontSize).toBe(20);
+      expect(workbenchTitle.lineHeight).toBe(26);
+      expect(approx(workbenchTitle.letterSpacing, -0.4)).toBe(true);
+
+      const segLabel = app.spanStyle("id:overview-range-today >> text:Today");
+      expect(segLabel.fontSize).toBe(12);
+      expect(approx(segLabel.letterSpacing, 0.12)).toBe(true);
+
+      await app.press("id:overview-usage-cost-toggle");
+      await app.waitFor("id:overview-kpi-runs", { timeout: 10_000 });
+      const kpiTexts = app.texts();
+      const runsLabelIdx = kpiTexts.indexOf("Workflow Runs");
+      expect(runsLabelIdx).toBeGreaterThan(-1);
+      const metricVal = app.spanStyle(`id:overview-kpi-runs >> text:${kpiTexts[runsLabelIdx + 1]}`);
+      expect(metricVal.fontSize).toBe(22);
+      expect(metricVal.lineHeight).toBe(28);
+      expect(approx(metricVal.letterSpacing, -0.4)).toBe(true);
+
+      // 2. ToolsPageHeader overflow trigger uses nsh-icon instead of Unicode "…" and opens menu cleanly
+      await app.press("id:nav-tools");
+      await app.waitFor("id:tools-overflow-menu-btn", { timeout: 10_000 });
+      expect(app.shows("id:tools-overflow-menu-btn >> text:…")).toBe(false);
+      await app.press("id:tools-overflow-menu-btn");
+      await app.waitFor("id:tools-tab-yaml", { timeout: 5_000 });
+      await app.keyboard.press("Escape");
+      await app.waitUntil(() => !app.shows("id:tools-tab-yaml"), { timeout: 5_000 });
+
+      // 3. SettingsGroup tracking, Field tracking, and ModelsSettingsTab inline metadata hierarchy
+      await app.press("id:nav-settings");
+      await app.waitFor("id:settings-tab-models", { timeout: 10_000 });
+      await app.press("id:settings-tab-models");
+      await app.waitFor("id:model-meta-mock-smart", { timeout: 10_000 });
+
+      const groupTitle = app.spanStyle("text:Configured models");
+      expect(groupTitle.fontSize).toBe(15);
+      expect(approx(groupTitle.letterSpacing, -0.15)).toBe(true);
+
+      expect(app.shows("id:model-meta-mock-smart >> text:·")).toBe(true);
+      const metaDot = app.spanStyle("id:model-meta-mock-smart >> text:·");
+      expect(metaDot.fontSize).toBe(12.5);
+
+      await app.press("id:settings-tab-secrets");
+      await app.waitFor("id:add-secret-btn", { timeout: 10_000 });
+      await app.press("id:add-secret-btn");
+      await app.waitFor("id:secret-editor-dialog", { timeout: 10_000 });
+      const fieldLabel = app.spanStyle("id:secret-editor-dialog >> text:Variable Name");
+      expect(fieldLabel.fontSize).toBe(13);
+      expect(approx(fieldLabel.letterSpacing, 0.05)).toBe(true);
+      const fieldDesc = app.spanStyle(
+        "id:secret-editor-dialog >> text:Optional note describing what this secret is used for.",
+      );
+      expect(fieldDesc.fontSize).toBe(12.5);
+      expect(approx(fieldDesc.letterSpacing, 0.12)).toBe(true);
+    } finally {
+      app.dispose();
+    }
+  },
+  45_000,
+);
+
+
 
 
 

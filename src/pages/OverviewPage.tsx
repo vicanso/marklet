@@ -68,6 +68,7 @@ import {
   size,
   spring,
   springTiming,
+  tracking,
 } from "../ui";
 import {
   OverviewDailyTrendSection,
@@ -296,7 +297,15 @@ export function OverviewPage() {
           <PageHeader>
             <>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                <Text style={{ fontSize: 20, fontWeight: "600", color: colors.text }}>
+                <Text
+                  style={{
+                    fontSize: 20,
+                    lineHeight: 26,
+                    letterSpacing: tracking.display,
+                    fontWeight: "600",
+                    color: colors.text,
+                  }}
+                >
                   {L("Workspace Workbench", "工作台概览")}
                 </Text>
                 <If when={isStatsLoading()}>

@@ -47,6 +47,7 @@ import {
   SettingsGroup,
   SettingsItem,
   Switch,
+  tracking,
 } from "../../ui";
 import { GlobalKvCacheCard } from "../../components/KvCacheSettingsCard";
 import { SandboxNetworkCard } from "../tools/SandboxNetworkCard";
@@ -232,86 +233,163 @@ export function ModelsSettingsTab(props: {
                 const probe = () => modelTests()[model().name];
                 const readiness = () => modelKeyReadiness(model());
                 return (
-                  <SettingsItem first={idx() === 0}>
+                  <SettingsItem first={idx() === 0} testID={`model-row-${model().name}`}>
                     <View style={{ gap: 6 }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                        <Indicator status={readiness().ready ? "done" : "waiting"} />
-                        <Text style={{ fontFamily: mono, fontSize: 14, fontWeight: "500", color: colors.text }}>
-                          {model().name}
-                        </Text>
-                        <If when={getDefaultModel() === model().name}>
-                          <View testID={`default-model-badge-${model().name}`}>
-                            <Badge size="sm" variant="info" label={L("Default", "默认")} />
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 12,
+                        }}
+                      >
+                        <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: 8,
+                            }}
+                          >
+                            <Indicator status={readiness().ready ? "done" : "waiting"} />
+                            <Text
+                              style={{
+                                fontFamily: mono,
+                                fontSize: 14,
+                                fontWeight: "500",
+                                color: colors.text,
+                              }}
+                            >
+                              {model().name}
+                            </Text>
+                            <If when={getDefaultModel() === model().name}>
+                              <View testID={`default-model-badge-${model().name}`}>
+                                <Badge size="sm" variant="info" label={L("Default", "默认")} />
+                              </View>
+                            </If>
+                            <Badge
+                              size="sm"
+                              variant={model().kind === "embedding" ? "accent" : "neutral"}
+                              label={
+                                model().kind === "embedding"
+                                  ? L("Embedding", "向量")
+                                  : L("Chat", "对话")
+                              }
+                            />
+                            <Badge
+                              size="sm"
+                              variant={readiness().ready ? "neutral" : "warn"}
+                              label={readiness().label}
+                            />
+                            <If when={Boolean(probe())}>
+                              <Badge
+                                size="sm"
+                                variant={probe()!.ok ? "info" : "danger"}
+                                label={probe()!.ok ? L("Connected", "连通") : L("Failed", "失败")}
+                              />
+                            </If>
                           </View>
-                        </If>
-                        <Badge
-                          size="sm"
-                          variant={model().kind === "embedding" ? "accent" : "neutral"}
-                          label={model().kind === "embedding" ? L("Embedding", "向量") : L("Chat", "对话")}
-                        />
-                        <Badge
-                          size="sm"
-                          variant={readiness().ready ? "neutral" : "warn"}
-                          label={readiness().label}
-                        />
-                        <Badge
-                          size="sm"
-                          variant="neutral"
-                          label={formatProviderLabel(model().provider)}
-                        />
-                        <If when={Boolean(model().pricing)}>
-                          <Badge
-                            size="sm"
-                            variant="neutral"
-                            label={`${model().pricing!.currency === "CNY" ? "¥" : "$"}${model().pricing!.input_per_1m}/${model().pricing!.output_per_1m}`}
-                          />
-                        </If>
-                        <Text style={{ flex: 1, fontFamily: mono, fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>
-                          {model().model_id}
-                        </Text>
-                        <If when={Boolean(probe())}>
-                          <Badge
-                            size="sm"
-                            variant={probe()!.ok ? "info" : "danger"}
-                            label={probe()!.ok ? L("Connected", "连通") : L("Failed", "失败")}
-                          />
-                        </If>
-                        <If when={getDefaultModel() !== model().name && model().kind !== "embedding"}>
+
+                          <View
+                            testID={`model-meta-${model().name}`}
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: 6,
+                              paddingLeft: 16,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 12.5,
+                                letterSpacing: tracking.meta,
+                                color: colors.muted,
+                              }}
+                            >
+                              {formatProviderLabel(model().provider)}
+                            </Text>
+                            <Text style={{ fontSize: 12.5, color: colors.faint }}>{"·"}</Text>
+                            <Text
+                              style={{
+                                fontFamily: mono,
+                                fontSize: 12.5,
+                                color: colors.muted,
+                                flexShrink: 1,
+                                numberOfLines: 1,
+                              }}
+                            >
+                              {model().model_id}
+                            </Text>
+                            <If when={Boolean(model().pricing)}>
+                              <Text style={{ fontSize: 12.5, color: colors.faint }}>{"·"}</Text>
+                              <Text
+                                style={{
+                                  fontSize: 12.5,
+                                  letterSpacing: tracking.meta,
+                                  color: colors.muted,
+                                  fontVariant: ["tabular-nums"],
+                                }}
+                              >
+                                {`${model().pricing!.currency === "CNY" ? "¥" : "$"}${model().pricing!.input_per_1m}/${model().pricing!.output_per_1m}`}
+                              </Text>
+                            </If>
+                          </View>
+                        </View>
+
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 6,
+                            flexShrink: 0,
+                          }}
+                        >
+                          <If when={getDefaultModel() !== model().name && model().kind !== "embedding"}>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              label={L("Set as default", "设为默认")}
+                              testID={`set-default-model-${model().name}`}
+                              onPress={() => void setDefaultModel(model().name)}
+                            />
+                          </If>
                           <Button
                             size="sm"
                             variant="ghost"
-                            label={L("Set as default", "设为默认")}
-                            testID={`set-default-model-${model().name}`}
-                            onPress={() => void setDefaultModel(model().name)}
+                            label={L("Test", "测试")}
+                            loading={testingModel() === model().name}
+                            testID={`test-model-${model().name}`}
+                            onPress={() => void handleTestModel(model().name)}
                           />
-                        </If>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          label={L("Test", "测试")}
-                          loading={testingModel() === model().name}
-                          testID={`test-model-${model().name}`}
-                          onPress={() => void handleTestModel(model().name)}
-                        />
-                        <IconButton
-                          icon="edit"
-                          size="sm"
-                          label={L("Edit model", "编辑模型")}
-                          testID={`edit-model-${model().name}`}
-                          onPress={() => props.onEditModel(model())}
-                        />
-                        <If when={model().name !== "mock-smart"}>
                           <IconButton
-                            icon="trash"
+                            icon="edit"
                             size="sm"
-                            label={L("Delete model", "删除模型")}
-                            testID={`delete-model-${model().name}`}
-                            onPress={() => void handleDeleteModel(model().name)}
+                            label={L("Edit model", "编辑模型")}
+                            testID={`edit-model-${model().name}`}
+                            onPress={() => props.onEditModel(model())}
                           />
-                        </If>
+                          <If when={model().name !== "mock-smart"}>
+                            <IconButton
+                              icon="trash"
+                              size="sm"
+                              label={L("Delete model", "删除模型")}
+                              testID={`delete-model-${model().name}`}
+                              onPress={() => void handleDeleteModel(model().name)}
+                            />
+                          </If>
+                        </View>
                       </View>
                       <If when={Boolean(probe()?.message)}>
-                        <Text style={{ fontFamily: mono, fontSize: 12, color: colors.muted }}>
+                        <Text
+                          style={{
+                            fontFamily: mono,
+                            fontSize: 12,
+                            color: colors.muted,
+                            paddingLeft: 16,
+                          }}
+                        >
                           {probe()!.message}
                         </Text>
                       </If>

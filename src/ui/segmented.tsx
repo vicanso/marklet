@@ -2,7 +2,7 @@ import type { JSX, ViewStyle } from "nsh";
 import { platform, Scroll, Text } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import { alpha, colors, finish, focusRing } from "./theme";
-import { corner, duration, fill } from "./tokens";
+import { corner, duration, fill, tracking } from "./tokens";
 
 /**
  * Segmented control backed by `nsh/base`'s `Tabs` + `Tab` for native spring
@@ -86,6 +86,7 @@ export function Segmented<T extends string>(props: {
                 style={{
                   numberOfLines: 1,
                   fontSize: pointer ? 12 : props.size === "small" ? 13 : 14,
+                  letterSpacing: pointer ? tracking.caption : tracking.body,
                   fontWeight: "500",
                   color: selected() ? colors.text : colors.muted,
                 }}
@@ -93,7 +94,14 @@ export function Segmented<T extends string>(props: {
                 {option().label}
               </Text>
               <If when={option().count !== undefined}>
-                <Text style={{ fontSize: pointer ? 11 : 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
+                <Text
+                  style={{
+                    fontSize: pointer ? 11 : 12,
+                    letterSpacing: tracking.count,
+                    color: colors.faint,
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
                   {String(option().count)}
                 </Text>
               </If>

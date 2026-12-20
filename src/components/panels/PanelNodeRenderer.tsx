@@ -130,6 +130,8 @@ function StatPanelWidget(props: { node: () => PanelUiNode }): JSX.Element {
       <Text
         style={{
           fontSize: 18,
+          lineHeight: 24,
+          letterSpacing: -0.3,
           fontWeight: "600",
           color: colors.text,
           fontVariant: ["tabular-nums"],

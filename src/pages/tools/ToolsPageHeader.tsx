@@ -1,4 +1,4 @@
-import { Text, View } from "nsh";
+import { reduceMotion, View } from "nsh";
 import { ConnectionEditorDialog } from "../../components/ConnectionEditorDialog";
 import { McpEditorDialog } from "../../components/McpEditorDialog";
 import { ServiceEditorDialog } from "../../components/ServiceEditorDialog";
@@ -19,13 +19,16 @@ import type {
 } from "../../store/types";
 import {
   ActionSurface,
+  alpha,
   Button,
   colors,
   corner,
   DropdownMenu,
   duration,
+  fill,
   focusRing,
   hovered,
+  Icon,
   IconButton,
   MenuRow,
   PageBar,
@@ -33,6 +36,8 @@ import {
   Segmented,
   SelectField,
   size,
+  spring,
+  springTiming,
 } from "../../ui";
 
 export type ToolsPageTab = "connections" | "tools" | "services";
@@ -44,7 +49,10 @@ function OverflowMenuTrigger(props: { label: string }) {
       testID="tools-overflow-menu-btn"
       accessibilityLabel={props.label}
       hoverStyle={hovered()}
-      activeStyle={{ transform: [{ scale: press.control }] }}
+      activeStyle={{
+        backgroundColor: alpha(colors.text, fill.ghostPress),
+        ...(reduceMotion() ? {} : { transform: [{ scale: press.control }] }),
+      }}
       focusVisibleStyle={focusRing()}
       style={{
         width: size.controlSm,
@@ -55,14 +63,12 @@ function OverflowMenuTrigger(props: { label: string }) {
         borderCurve: "continuous",
         borderWidth: 1,
         borderColor: colors.border,
-        transitionProperty: "background-color, transform",
-        transitionDuration: duration.settle,
-        transitionTimingFunction: "ease-out",
+        transitionProperty: reduceMotion() ? "background-color" : "background-color, transform",
+        transitionDuration: duration.press,
+        transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.press),
       }}
     >
-      <Text style={{ fontSize: 13, fontWeight: "600", color: colors.muted, lineHeight: 16 }}>
-        {"…"}
-      </Text>
+      <Icon name="more" size={15} tint={colors.muted} />
     </ActionSurface>
   );
 }
