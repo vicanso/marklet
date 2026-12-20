@@ -10885,6 +10885,99 @@ test(
   45_000,
 );
 
+test(
+  "spring layout transitions glide Sidebar (mod+b), Right Panel (mod+\\), and sliding primary nav pill cleanly",
+  async () => {
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+      reducedMotion: false,
+    });
+    try {
+      await app.waitFor("id:sidebar-nav-selection-pill", { timeout: 15_000 });
+      await app.waitFor("id:nav-overview", { timeout: 10_000 });
+
+      // 1. Sliding primary nav pill owns the active fill while rows stay transparent and ARIA-selected
+      expect(app.accessibility("id:nav-overview")?.selected).toBe(true);
+      expect(app.accessibility("id:nav-workflows")?.selected).toBe(false);
+      expect(app.viewStyle("id:nav-overview")?.backgroundColor).toBeUndefined();
+      expect(app.viewStyle("id:sidebar-nav-selection-pill")?.opacity).toBe(1);
+      expect(app.viewStyle("id:sidebar-nav-selection-pill")?.backgroundColor).toBeTruthy();
+
+      const overviewRow = app.layout("id:nav-overview")!;
+      const pillInitial = app.layout("id:sidebar-nav-selection-pill")!;
+      expect(pillInitial.width).toBe(overviewRow.width);
+      expect(pillInitial.height).toBe(overviewRow.height);
+
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:workflows-directory-page-bar", { timeout: 10_000 });
+      expect(app.accessibility("id:nav-overview")?.selected).toBe(false);
+      expect(app.accessibility("id:nav-workflows")?.selected).toBe(true);
+      expect(app.viewStyle("id:nav-workflows")?.backgroundColor).toBeUndefined();
+      expect(app.viewStyle("id:sidebar-nav-selection-pill")?.opacity).toBe(1);
+
+      // 2. Switching to Settings fades the primary nav pill to opacity 0; returning fades back in cleanly
+      await app.press("id:nav-settings");
+      await app.waitFor("id:settings-page-bar", { timeout: 10_000 });
+      await app.waitUntil(
+        () => app.viewStyle("id:sidebar-nav-selection-pill")?.opacity === 0,
+        { timeout: 5_000 },
+      );
+
+      await app.press("id:nav-overview");
+      await app.waitFor("id:overview-page-bar", { timeout: 10_000 });
+      await app.waitUntil(
+        () => app.viewStyle("id:sidebar-nav-selection-pill")?.opacity === 1,
+        { timeout: 5_000 },
+      );
+
+      // 3. Sidebar mod+b collapse & expand transitions width (264 <-> 0) and page corner radii (16 <-> 0)
+      expect(app.layout("id:sidebar-shell")?.width).toBe(264);
+      expect(app.layout("id:main-page-shell")?.x).toBe(264);
+      expect(app.viewStyle("id:main-page-shell")?.cornerRadii?.[0]).toBe(16);
+      expect(app.viewStyle("id:main-page-shell")?.cornerRadii?.[3]).toBe(16);
+
+      await app.keyboard.press("mod+b");
+      await app.waitUntil(
+        () =>
+          !app.shows("id:nav-overview") &&
+          (app.layout("id:sidebar-shell")?.width ?? 0) === 0 &&
+          app.layout("id:main-page-shell")?.x === 0 &&
+          (app.viewStyle("id:main-page-shell")?.cornerRadii?.[0] ?? 0) === 0,
+        { timeout: 5_000 },
+      );
+
+      await app.keyboard.press("mod+b");
+      await app.waitUntil(
+        () =>
+          app.shows("id:nav-overview") &&
+          app.layout("id:sidebar-shell")?.width === 264 &&
+          app.layout("id:main-page-shell")?.x === 264 &&
+          app.viewStyle("id:main-page-shell")?.cornerRadii?.[0] === 16,
+        { timeout: 5_000 },
+      );
+
+      // 4. Right panel mod+\ expand & collapse resizes primary workbench pane without locking input
+      const paneWidthClosed = app.layout("id:primary-workbench-pane")!.width;
+      await app.keyboard.press("mod+\\");
+      await app.waitFor("id:panel-collapse-btn", { timeout: 10_000 });
+      expect(app.layout("id:primary-workbench-pane")!.width).toBeLessThan(paneWidthClosed);
+
+      await app.keyboard.press("mod+\\");
+      await app.waitUntil(
+        () =>
+          !app.shows("id:panel-collapse-btn") &&
+          app.layout("id:primary-workbench-pane")?.width === paneWidthClosed,
+        { timeout: 5_000 },
+      );
+    } finally {
+      app.dispose();
+    }
+  },
+  45_000,
+);
+
 
 
 

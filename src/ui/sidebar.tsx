@@ -1,5 +1,5 @@
 /** The sidebar's row: one look for every entry, with its own context menu. */
-import type { JSX, ViewStyle } from "nsh";
+import type { JSX, ViewProps, ViewStyle } from "nsh";
 import { reduceMotion, signal, View } from "nsh";
 import { Button as BaseButton, ContextMenu } from "nsh/base";
 import { MenuPanel, menuBox, menuEnter } from "./menu";
@@ -11,7 +11,16 @@ import { Tooltip } from "./tooltip";
  * A sidebar row, `size.row` high. `menu` is its context menu: while that is open the row keeps a light fill (`fill.menuOpen`, fainter than selected),
  * so it is clear which row the menu is about.
  */
-export function SidebarRow(props: { onPress?: () => void; selected?: boolean; title?: string; testID?: string; menu?: JSX.Element; children: JSX.Element }) {
+export function SidebarRow(props: {
+  onPress?: () => void;
+  selected?: boolean;
+  hideSelectedFill?: boolean;
+  onLayout?: ViewProps["onLayout"];
+  title?: string;
+  testID?: string;
+  menu?: JSX.Element;
+  children: JSX.Element;
+}) {
   const menuOpen = signal(false);
   const rowStyle = (): ViewStyle => ({
     minHeight: size.row,
@@ -25,7 +34,12 @@ export function SidebarRow(props: { onPress?: () => void; selected?: boolean; ti
     paddingHorizontal: 10,
     borderRadius: corner.item,
     borderCurve: "continuous",
-    backgroundColor: props.selected ? alpha(colors.text, fill.selected) : menuOpen() ? alpha(colors.text, fill.menuOpen) : "transparent",
+    backgroundColor:
+      props.selected && !props.hideSelectedFill
+        ? alpha(colors.text, fill.selected)
+        : menuOpen()
+          ? alpha(colors.text, fill.menuOpen)
+          : "transparent",
     transitionProperty: reduceMotion() ? "background-color" : "background-color, transform",
     transitionDuration: duration.press,
     transitionTimingFunction: reduceMotion() ? "ease-out" : springTiming(spring.press),
@@ -35,8 +49,13 @@ export function SidebarRow(props: { onPress?: () => void; selected?: boolean; ti
       testID={props.testID}
       selected={props.selected}
       onPress={props.onPress}
+      onLayout={props.onLayout}
       accessibilityLabel={props.title}
-      hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
+      hoverStyle={
+        props.selected && props.hideSelectedFill
+          ? undefined
+          : { backgroundColor: alpha(colors.text, fill.hover) }
+      }
       activeStyle={reduceMotion() ? { backgroundColor: alpha(colors.text, fill.press) } : { transform: [{ scale: press.row }] }}
       focusVisibleStyle={focusRing()}
       style={rowStyle()}
@@ -46,6 +65,7 @@ export function SidebarRow(props: { onPress?: () => void; selected?: boolean; ti
   ) : (
     <View
       testID={props.testID}
+      onLayout={props.onLayout}
       accessibilityLabel={props.title}
       tooltip={props.title ? <Tooltip label={props.title} placement="right" /> : undefined}
       style={rowStyle()}

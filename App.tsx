@@ -1,4 +1,4 @@
-import { cleanup, colorScheme, effect, keymap, mount, signal, Text, untracked, UrlScheme, View } from "nsh";
+import { cleanup, colorScheme, effect, keymap, LayoutAnimation, mount, reduceMotion, signal, Text, untracked, UrlScheme, View, type ViewRef } from "nsh";
 import {
   Application,
   GlobalShortcut,
@@ -100,6 +100,7 @@ import {
   colors,
   type CommandItem,
   CommandPalette,
+  duration,
   Empty,
   IconButton,
   PageBarTrailingContext,
@@ -109,6 +110,8 @@ import {
   Spinner,
   SplitPane,
   SplitPaneGroup,
+  spring,
+  springTiming,
 } from "./src/ui";
 
 let appKeymapLoaded = false;
@@ -138,6 +141,44 @@ function ensureAppKeymapLoaded() {
 
 function WorkbenchShell() {
   ensureAppKeymapLoaded();
+
+  const surfaceLayoutSpring = {
+    type: LayoutAnimation.Types.spring,
+    ...spring.surface,
+  } as const;
+  let sidebarShellRef: ViewRef | null = null;
+  let primaryPaneRef: ViewRef | null = null;
+  let rightPaneShellRef: ViewRef | null = null;
+
+  let wasBootedForSidebar = untracked(isBooted);
+  let prevSidebarOpen = untracked(isSidebarOpen);
+  effect(() => {
+    const booted = isBooted();
+    const nextOpen = isSidebarOpen();
+    if (nextOpen !== prevSidebarOpen) {
+      prevSidebarOpen = nextOpen;
+      if (booted && wasBootedForSidebar && !reduceMotion()) {
+        sidebarShellRef?.animateLayout(surfaceLayoutSpring);
+        primaryPaneRef?.animateLayout(surfaceLayoutSpring);
+      }
+    }
+    wasBootedForSidebar = booted;
+  });
+
+  let wasBootedForPanels = untracked(isBooted);
+  let prevRightPanelVisible = untracked(isRightPanelVisible);
+  effect(() => {
+    const booted = isBooted();
+    const nextVisible = isRightPanelVisible();
+    if (nextVisible !== prevRightPanelVisible) {
+      prevRightPanelVisible = nextVisible;
+      if (booted && wasBootedForPanels && !reduceMotion()) {
+        primaryPaneRef?.animateLayout(surfaceLayoutSpring);
+        rightPaneShellRef?.animateLayout(surfaceLayoutSpring);
+      }
+    }
+    wasBootedForPanels = booted;
+  });
 
   effect(() => {
     if (!isBooted()) return;
@@ -414,14 +455,27 @@ function WorkbenchShell() {
       }
     >
       <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.sidebar, overflow: "hidden" }}>
-      <If when={isSidebarOpen()}>
-        <View style={{ width: size.sidebar }}>
-          <Sidebar />
-        </View>
-      </If>
+      <View
+        ref={(r) => {
+          sidebarShellRef = r;
+        }}
+        testID="sidebar-shell"
+        style={{
+          width: isSidebarOpen() ? size.sidebar : 0,
+          overflow: "hidden",
+          flexShrink: 0,
+        }}
+      >
+        <If when={isSidebarOpen()}>
+          <View style={{ width: size.sidebar, flex: 1 }}>
+            <Sidebar />
+          </View>
+        </If>
+      </View>
 
       {/* Rounded floating page over the sidebar */}
       <View
+        testID="main-page-shell"
         style={{
           flex: 1,
           minWidth: 0,
@@ -430,7 +484,10 @@ function WorkbenchShell() {
           borderBottomLeftRadius: isSidebarOpen() ? 16 : 0,
           borderCurve: "continuous",
           overflow: "hidden",
-          ...(isSidebarOpen() ? pageShadow : {}),
+          boxShadow: isSidebarOpen() ? pageShadow.boxShadow : "none",
+          transitionProperty: reduceMotion() ? "none" : "all",
+          transitionDuration: reduceMotion() ? 0 : duration.settle,
+          transitionTimingFunction: reduceMotion() ? "linear" : springTiming(spring.surface),
         }}
       >
         <If
@@ -466,7 +523,13 @@ function WorkbenchShell() {
         >
           <SplitPaneGroup axis="horizontal">
             <SplitPane style={{ minWidth: 0 }}>
-              <View style={{ flex: 1, minHeight: 0 }}>
+              <View
+                ref={(r) => {
+                  primaryPaneRef = r;
+                }}
+                testID="primary-workbench-pane"
+                style={{ flex: 1, minHeight: 0 }}
+              >
                 <If when={activeSection() === "overview"}>
                   <OverviewPage />
                 </If>
@@ -492,9 +555,16 @@ function WorkbenchShell() {
               visible={isRightPanelVisible()}
               onResize={({ size: nextSize }) => setPanelColumnWidth(nextSize)}
             >
-              <If when={isRightPanelVisible()}>
-                <WorkspacePanelColumn />
-              </If>
+              <View
+                ref={(r) => {
+                  rightPaneShellRef = r;
+                }}
+                style={{ flex: 1, minHeight: 0, overflow: "hidden" }}
+              >
+                <If when={isRightPanelVisible()}>
+                  <WorkspacePanelColumn />
+                </If>
+              </View>
             </SplitPane>
           </SplitPaneGroup>
         </If>

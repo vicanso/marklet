@@ -1,4 +1,4 @@
-import { computed, reduceMotion, Scroll, signal, Text, View, type JSX, type Signal } from "nsh";
+import { type Bounds, computed, effect, reduceMotion, Scroll, signal, Text, View, type JSX, type Signal } from "nsh";
 import { L } from "../lib/i18n";
 import {
   getQuickRunPresets,
@@ -53,6 +53,7 @@ import {
   duration,
   fill,
   focusRing,
+  follow,
   hovered,
   Icon,
   IconButton,
@@ -167,6 +168,58 @@ export function Sidebar() {
   const launchingPresetId = signal<string | null>(null);
   const sidebarScrollY = signal(0);
   const sidebarScrolled = computed(() => sidebarScrollY() > 2);
+
+  const primaryNavIndex = computed<number>(() => {
+    const sec = activeSection();
+    if (sec === "overview") return 0;
+    if (sec === "sessions" && !isRunDetailOpen()) return 1;
+    if (sec === "workflows" && !isWorkflowEditorOpen()) return 2;
+    if (sec === "tools") return 3;
+    return -1;
+  });
+
+  const defaultRowMetrics = (idx: number) => ({
+    y: 4 + 1 + idx * (size.row + 2),
+    height: size.row,
+  });
+  const navRowMetrics = signal<Record<number, { y: number; height: number }>>({});
+  const rowMetricFor = (idx: number) => navRowMetrics()[idx] ?? defaultRowMetrics(idx);
+  const recordNavRowLayout = (idx: number, bounds: Bounds) => {
+    const nextY = bounds.origin.y;
+    const nextH = bounds.size.height;
+    if (!(nextH > 0)) return;
+    const prev = navRowMetrics()[idx];
+    if (prev && Math.abs(prev.y - nextY) < 0.25 && Math.abs(prev.height - nextH) < 0.25) {
+      return;
+    }
+    navRowMetrics.update((m) => ({ ...m, [idx]: { y: nextY, height: nextH } }));
+    if (!prev && idx === primaryNavIndex()) {
+      pillY.set(nextY);
+    }
+  };
+
+  let lastValidNavIndex = (() => {
+    const init = primaryNavIndex();
+    return init >= 0 ? init : 0;
+  })();
+  const clampedNavIndex = computed(() => {
+    const idx = primaryNavIndex();
+    if (idx >= 0) {
+      lastValidNavIndex = idx;
+    }
+    return lastValidNavIndex;
+  });
+
+  const pillY = follow(() => rowMetricFor(clampedNavIndex()).y, spring.control);
+  let wasPrimaryNavActive = primaryNavIndex() >= 0;
+  effect(() => {
+    const idx = primaryNavIndex();
+    const active = idx >= 0;
+    if (active && !wasPrimaryNavActive) {
+      pillY.set(rowMetricFor(idx).y);
+    }
+    wasPrimaryNavActive = active;
+  });
 
   const rowText = (muted = false) =>
     ({
@@ -359,11 +412,35 @@ export function Sidebar() {
             </SidebarRow>
           </View>
 
-          {/* Primary navigation (4 items) */}
-          <View style={{ paddingTop: 4 }}>
+          {/* Primary navigation (4 items) with single sliding selection pill */}
+          <View testID="sidebar-primary-nav" style={{ paddingTop: 4, position: "relative" }}>
+            <View
+              testID="sidebar-nav-selection-pill"
+              accessibilityElementsHidden
+              importantForAccessibility="no-hide-descendants"
+              style={{
+                pointerEvents: "none",
+                position: "absolute",
+                top: 0,
+                left: 10,
+                right: 10,
+                height: rowMetricFor(clampedNavIndex()).height,
+                borderRadius: corner.item,
+                borderCurve: "continuous",
+                backgroundColor: alpha(colors.text, fill.selected),
+                opacity: primaryNavIndex() >= 0 ? 1 : 0,
+                transform: [{ translateY: pillY }],
+                transitionProperty: reduceMotion() ? "none" : "opacity, background-color",
+                transitionDuration: reduceMotion() ? 0 : duration.quick,
+                transitionTimingFunction: "ease-out",
+              }}
+            />
+
             <SidebarRow
               onPress={() => selectSection("overview")}
               selected={activeSection() === "overview"}
+              hideSelectedFill
+              onLayout={({ bounds }) => recordNavRowLayout(0, bounds)}
               testID="nav-overview"
               title={L("Overview", "概览")}
             >
@@ -392,6 +469,8 @@ export function Sidebar() {
                 closeRunDetail();
               }}
               selected={activeSection() === "sessions" && !isRunDetailOpen()}
+              hideSelectedFill
+              onLayout={({ bounds }) => recordNavRowLayout(1, bounds)}
               testID="nav-sessions"
               title={L("Runs", "运行记录")}
             >
@@ -422,6 +501,8 @@ export function Sidebar() {
                 closeWorkflowEditor();
               }}
               selected={activeSection() === "workflows" && !isWorkflowEditorOpen()}
+              hideSelectedFill
+              onLayout={({ bounds }) => recordNavRowLayout(2, bounds)}
               testID="nav-workflows"
               title={L("Workflows", "工作流")}
             >
@@ -445,6 +526,8 @@ export function Sidebar() {
             <SidebarRow
               onPress={() => selectSection("tools")}
               selected={activeSection() === "tools"}
+              hideSelectedFill
+              onLayout={({ bounds }) => recordNavRowLayout(3, bounds)}
               testID="nav-tools"
               title={L("Tools & Connections", "工具与连接")}
             >
