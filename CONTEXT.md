@@ -62,6 +62,10 @@ _Avoid_: DAG, Concurrent block, Parallel branch
 A reusable workspace-level Markdown fragment included by name into step prompts.
 _Avoid_: Snippet, Include file, System prompt
 
+**Built-in Workflow**:
+A read-only system Workflow shipped with Marklet and available in every workspace without living in its workflow files, executed as a normal Run with engine-only capabilities that ordinary Workflows cannot invoke.
+_Avoid_: System agent, Meta-flow, Workspace template, Self-evolving workflow
+
 ### Runs
 
 **Run**:
@@ -231,6 +235,16 @@ _Avoid_: Rating, Review, Annotation
 **Knowledge Gap**:
 A recurring question that runs could not answer with grounded Sources, evidenced by empty retrieval, failed Citations, or negative Feedback.
 _Avoid_: Miss, Unanswered list
+
+### Evolution
+
+**Candidate**:
+An isolated staging copy of a workspace's mutable Workflows, tools, prompts, and tests where proposed changes are validated and trial-run without affecting live Runs or Auto-run, replacing live files only upon local operator approval.
+_Avoid_: Temp version, 临时版本, Draft workflow, Staging branch, Self-evolution
+
+**Revision**:
+An immutable snapshot of a workspace's mutable Workflows, tools, prompts, and tests captured across approved Candidate switches — including automatic pre-change baselines when files have drifted — tagged with its target Workflow so prior behavior can be restored through a validated Candidate.
+_Avoid_: Workflow version, Git commit, File backup
 
 ### Workbench
 
