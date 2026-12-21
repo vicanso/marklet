@@ -1,0 +1,1808 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use chrono::{Duration, Utc};
+use marklet_core::config::actors::Actor;
+use marklet_core::config::models::{
+    ModelConfig, ModelKind, ModelProviderKind, StructuredOutputMode,
+};
+use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+use marklet_core::engine::events::{RunOrigin, RunRecord, RunStatus};
+use marklet_core::evolution::{
+    apply_candidate_changes, approve_candidate_escalation, collect_workspace_mutable_files,
+    create_manual_revision, delete_candidate_file, detect_candidate_escalations, discard_candidate,
+    get_candidate, get_revision, list_revisions, promote_candidate, read_candidate_file,
+    stage_candidate, stage_revert_candidate, verify_candidate, write_candidate_files,
+    CandidateStatus, EscalationKind, FileChangeKind, RevertMode, RevisionKind,
+    VerifyCandidateOptions, BUILTIN_EVOLVE_WORKFLOW_NAME, DEFAULT_MAX_REVISIONS_PER_WORKSPACE,
+};
+use marklet_core::llm::TokenUsage;
+use marklet_core::store::turso::tool_kv::{KvScope, KvSetOptions};
+use marklet_core::store::turso::{
+    EvalCaseDiffStatus, EvalCaseResultRecord, EvalRunRecord, TursoStore, WorkspaceRecord,
+};
+use serde_json::json;
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+fn mock_chat_model(name: &str) -> ModelConfig {
+    ModelConfig {
+        name: name.to_string(),
+        kind: ModelKind::Chat,
+        provider: ModelProviderKind::Mock,
+        base_url: None,
+        api_key: None,
+        model_id: name.to_string(),
+        structured_output: StructuredOutputMode::Auto,
+        temperature: Some(0.0),
+        headers: BTreeMap::new(),
+        pricing: None,
+    }
+}
+
+fn make_ws_record(id: &str, ws_dir: &Path) -> WorkspaceRecord {
+    WorkspaceRecord {
+        id: id.to_string(),
+        name: "test-ws".to_string(),
+        path: ws_dir.display().to_string(),
+        created_at: Utc::now().to_rfc3339(),
+    }
+}
+
+async fn start_probe_http_server() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let g = get_hits.clone();
+    let p = post_hits.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let g2 = g.clone();
+            let p2 = p.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                let body = if first_line.starts_with("GET ") {
+                    g2.fetch_add(1, Ordering::SeqCst);
+                    json!({ "status": "ok" }).to_string()
+                } else {
+                    p2.fetch_add(1, Ordering::SeqCst);
+                    json!({ "written": true }).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    (format!("http://{addr}"), get_hits, post_hits)
+}
+
+fn setup_basic_workspace(ws: &Path) {
+    std::fs::create_dir_all(ws.join("config/tools")).unwrap();
+    std::fs::create_dir_all(ws.join("config/connections")).unwrap();
+    std::fs::create_dir_all(ws.join("workflows")).unwrap();
+    std::fs::create_dir_all(ws.join("prompts")).unwrap();
+    std::fs::create_dir_all(ws.join("scripts")).unwrap();
+    std::fs::create_dir_all(ws.join("panels")).unwrap();
+    std::fs::create_dir_all(ws.join("knowledge")).unwrap();
+    std::fs::create_dir_all(ws.join("data")).unwrap();
+
+    std::fs::write(ws.join("config/models.yaml"), "default: m1\nmodels:\n  m1:\n    provider: mock\n    model_id: m1\n").unwrap();
+    std::fs::write(ws.join("config/actors.yaml"), "groups:\n  admins: [alice]\n").unwrap();
+    std::fs::write(ws.join("config/workspace.yaml"), "timezone: UTC\n").unwrap();
+    std::fs::write(ws.join("config/connections.yaml"), "connections: []\n").unwrap();
+    std::fs::write(ws.join("config/secrets.yaml"), "secrets:\n  API_KEY: \"super-secret-value\"\n").unwrap();
+    std::fs::write(ws.join("panels/StatusPanel.tsx"), "export default () => null;\n").unwrap();
+    std::fs::write(ws.join("scripts/marklet-env.d.ts"), "// generated\n").unwrap();
+    std::fs::write(ws.join("scripts/marklet-panel.d.ts"), "// generated\n").unwrap();
+    std::fs::write(ws.join("scripts/.env"), "TOKEN=abc\n").unwrap();
+    std::fs::write(ws.join("scripts/local.db"), "sqlite").unwrap();
+    std::fs::write(ws.join("scripts/state.sqlite3"), "sqlite").unwrap();
+    std::fs::write(ws.join("scripts/my_secret.ts"), "export default 1;\n").unwrap();
+    std::fs::write(ws.join("knowledge/faq.md"), "# FAQ\n").unwrap();
+    std::fs::write(ws.join("data/seed.txt"), "seed\n").unwrap();
+
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: greet_tool
+    type: ts
+    runtime: sandbox
+    description: Greets a user
+    script: scripts/greet.ts
+    parameters:
+      type: object
+      properties:
+        name: { type: string }
+      required: ["name"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("scripts/greet.ts"),
+        r#"export default async function (input: { name: string }) {
+  return { greeting: `Hello, ${input.name}!` };
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(ws.join("prompts/tone.md"), "Keep answers concise.").unwrap();
+    std::fs::write(
+        ws.join("workflows/hello.md"),
+        r#"---
+name: hello
+input_schema:
+  type: object
+  properties:
+    name:
+      type: string
+      default: World
+  required: ["name"]
+steps:
+  - id: run_greet
+    type: tool
+    tool: greet_tool
+    args:
+      name: "{{input.name}}"
+  - id: done
+    type: end
+---
+## done
+{{steps.run_greet.output.greeting}}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("workflows/hello.test.yaml"),
+        r#"workflow: hello
+cases:
+  - name: greets_alice
+    input: { name: Alice }
+    allow_real: [greet_tool]
+    expect:
+      status: completed
+      assertions:
+        - path: output
+          contains: "Hello, Alice!"
+"#,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn candidate_isolation_readonly_guards_and_published_protection() {
+    assert_eq!(BUILTIN_EVOLVE_WORKFLOW_NAME, "builtin.evolve_workflow");
+    assert_eq!(DEFAULT_MAX_REVISIONS_PER_WORKSPACE, 50);
+
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    setup_basic_workspace(&ws);
+
+    // Also add a published workflow and a non-published workflow.
+    std::fs::write(
+        ws.join("workflows/pub_wf.md"),
+        r#"---
+name: pub_wf
+published: true
+allowed_actors: ["user:alice"]
+steps:
+  - id: done
+    type: end
+---
+## done
+ok
+"#,
+    )
+    .unwrap();
+
+    let mutable = collect_workspace_mutable_files(&ws).unwrap();
+    assert!(mutable.contains_key("workflows/hello.md"));
+    assert!(mutable.contains_key("workflows/hello.test.yaml"));
+    assert!(mutable.contains_key("prompts/tone.md"));
+    assert!(mutable.contains_key("scripts/greet.ts"));
+    assert!(mutable.contains_key("config/tools.yaml"));
+    // Excluded sensitive/readonly/generated files:
+    assert!(!mutable.contains_key("scripts/marklet-env.d.ts"));
+    assert!(!mutable.contains_key("scripts/marklet-panel.d.ts"));
+    assert!(!mutable.contains_key("scripts/.env"));
+    assert!(!mutable.contains_key("scripts/local.db"));
+    assert!(!mutable.contains_key("scripts/state.sqlite3"));
+    assert!(!mutable.contains_key("scripts/my_secret.ts"));
+    assert!(!mutable.contains_key("config/connections.yaml"));
+    assert!(!mutable.contains_key("config/actors.yaml"));
+    assert!(!mutable.contains_key("config/models.yaml"));
+    assert!(!mutable.contains_key("config/workspace.yaml"));
+    assert!(!mutable.contains_key("config/secrets.yaml"));
+    assert!(!mutable.contains_key("panels/StatusPanel.tsx"));
+
+    let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+    let ws_rec = make_ws_record("ws-iso", &ws);
+
+    let cand = stage_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        "hello",
+        "Improve greeting",
+        Some("trc_seed_1"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cand.status, CandidateStatus::Staged);
+    assert_eq!(cand.source_trace_id.as_deref(), Some("trc_seed_1"));
+
+    // Staging dir lives strictly under <marklet_home>/candidates/<ws>/<cand>
+    let expected_dir = home.join("candidates").join(&ws_rec.id).join(&cand.candidate_id);
+    assert!(expected_dir.is_dir());
+    assert!(!ws.join("candidates").exists());
+    assert!(expected_dir.join("knowledge/faq.md").is_file());
+    assert!(expected_dir.join("data/seed.txt").is_file());
+
+    // Read-only context can be read from candidate, while secrets are blocked.
+    let conn_raw = read_candidate_file(&store, &home, &ws_rec.id, &cand.candidate_id, "config/connections.yaml")
+        .await
+        .unwrap();
+    assert!(conn_raw.contains("connections: []"));
+    assert!(
+        read_candidate_file(&store, &home, &ws_rec.id, &cand.candidate_id, "config/secrets.yaml")
+            .await
+            .is_err()
+    );
+
+    // Reject writes/deletes to read-only files & path traversal & excluded script files.
+    for forbidden in [
+        "config/connections.yaml",
+        "config/connections/db.yaml",
+        "config/actors.yaml",
+        "config/models.yaml",
+        "config/workspace.yaml",
+        "config/secrets.yaml",
+        "panels/StatusPanel.tsx",
+        "scripts/marklet-env.d.ts",
+        "scripts/marklet-panel.d.ts",
+        "scripts/foo.db",
+        "scripts/foo.db-wal",
+        "scripts/foo.sqlite",
+        "scripts/.env.local",
+        "scripts/token_secret.ts",
+        "../outside.txt",
+        "workflows/../config/models.yaml",
+    ] {
+        let mut map = BTreeMap::new();
+        map.insert(forbidden.to_string(), "tamper".to_string());
+        let err = write_candidate_files(&store, &home, &ws_rec.id, &cand.candidate_id, &map)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("read_only_path")
+                || err.contains("forbidden_candidate_path")
+                || err.contains("unsafe_path"),
+            "unexpected error for `{forbidden}`: {err}"
+        );
+        let err_del = delete_candidate_file(&store, &home, &ws_rec.id, &cand.candidate_id, forbidden)
+            .await
+            .unwrap_err();
+        assert!(!err_del.is_empty());
+    }
+
+    // Reject setting published: true on unpublished workflow.
+    let mut pub_edit = BTreeMap::new();
+    pub_edit.insert(
+        "workflows/hello.md".to_string(),
+        "---\nname: hello\npublished: true\nsteps:\n  - id: done\n    type: end\n---\n## done\nhi\n"
+            .to_string(),
+    );
+    let err = write_candidate_files(&store, &home, &ws_rec.id, &cand.candidate_id, &pub_edit)
+        .await
+        .unwrap_err();
+    assert!(err.contains("forbidden_published_edit"), "{err}");
+
+    // Reject disabling published or changing allowed_actors or deleting a published workflow.
+    let mut disable_pub = BTreeMap::new();
+    disable_pub.insert(
+        "workflows/pub_wf.md".to_string(),
+        "---\nname: pub_wf\npublished: false\nallowed_actors: [\"user:alice\"]\nsteps:\n  - id: done\n    type: end\n---\n## done\nok\n"
+            .to_string(),
+    );
+    assert!(
+        write_candidate_files(&store, &home, &ws_rec.id, &cand.candidate_id, &disable_pub)
+            .await
+            .unwrap_err()
+            .contains("forbidden_published_edit")
+    );
+
+    let mut tamper_actors = BTreeMap::new();
+    tamper_actors.insert(
+        "workflows/pub_wf.md".to_string(),
+        "---\nname: pub_wf\npublished: true\nallowed_actors: [\"*\"]\nsteps:\n  - id: done\n    type: end\n---\n## done\nok\n"
+            .to_string(),
+    );
+    assert!(
+        write_candidate_files(&store, &home, &ws_rec.id, &cand.candidate_id, &tamper_actors)
+            .await
+            .unwrap_err()
+            .contains("forbidden_published_edit")
+    );
+
+    assert!(
+        delete_candidate_file(&store, &home, &ws_rec.id, &cand.candidate_id, "workflows/pub_wf.md")
+            .await
+            .unwrap_err()
+            .contains("forbidden_published_edit")
+    );
+
+    // Allowed: editing output body on published workflow while preserving published & allowed_actors.
+    let mut safe_pub = BTreeMap::new();
+    safe_pub.insert(
+        "workflows/pub_wf.md".to_string(),
+        "---\nname: pub_wf\npublished: true\nallowed_actors: [\"user:alice\"]\nsteps:\n  - id: done\n    type: end\n---\n## done\nupdated\n"
+            .to_string(),
+    );
+    let updated = write_candidate_files(&store, &home, &ws_rec.id, &cand.candidate_id, &safe_pub)
+        .await
+        .unwrap();
+    assert_eq!(updated.diffs.len(), 1);
+    assert_eq!(updated.diffs[0].kind, FileChangeKind::Modified);
+    assert!(updated.diffs[0].unified_diff.contains("-ok"));
+    assert!(updated.diffs[0].unified_diff.contains("+updated"));
+
+    // Live workspace remains completely unchanged.
+    assert!(
+        std::fs::read_to_string(ws.join("workflows/pub_wf.md"))
+            .unwrap()
+            .contains("\nok\n")
+    );
+
+    // Discard removes staging dir without deleting symlinked knowledge/data contents!
+    discard_candidate(&store, &home, &ws_rec.id, &cand.candidate_id)
+        .await
+        .unwrap();
+    assert!(!expected_dir.exists());
+    assert!(ws.join("knowledge/faq.md").is_file());
+    assert!(ws.join("data/seed.txt").is_file());
+    let fetched = get_candidate(&store, &home, &ws_rec.id, &cand.candidate_id)
+        .await
+        .unwrap();
+    assert_eq!(fetched.status, CandidateStatus::Discarded);
+}
+
+#[tokio::test]
+async fn escalation_detection_blocks_l2_and_l3_until_approved() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    setup_basic_workspace(&ws);
+
+    // Add tools covering all 6 escalation paths.
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"sandbox_network:
+  allowed_hosts:
+    - api.example.com
+tools:
+  - name: sandbox_ts
+    type: ts
+    runtime: sandbox
+    description: Sandbox TS tool
+    require_approval: true
+    side_effect: true
+    allowed_hosts:
+      - api.example.com
+    script: scripts/greet.ts
+    parameters:
+      type: object
+      properties:
+        name: { type: string }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("workflows/hello.md"),
+        r#"---
+name: hello
+steps:
+  - id: s1
+    type: tool
+    tool: sandbox_ts
+    args:
+      name: "Bob"
+  - id: done
+    type: end
+---
+## done
+ok
+"#,
+    )
+    .unwrap();
+    let marker = tmp.path().join("should_not_run.marker");
+    std::fs::write(
+        ws.join("workflows/hello.test.yaml"),
+        format!(
+            r#"workflow: hello
+cases:
+  - name: t1
+    input: {{}}
+    mocks:
+      tools:
+        sandbox_ts: {{ output: {{ ok: true }} }}
+    expect:
+      status: completed
+"#
+        ),
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+    let ws_rec = make_ws_record("ws-esc", &ws);
+    let cand = stage_candidate(&store, &home, &ws_rec, "hello", "Escalate tools", None)
+        .await
+        .unwrap();
+
+    let mut writes = BTreeMap::new();
+    writes.insert(
+        "config/tools.yaml".to_string(),
+        format!(
+            r#"sandbox_network:
+  allowed_hosts:
+    - api.example.com
+    - "*.evil.example.org"
+tools:
+  - name: sandbox_ts
+    type: ts
+    runtime: host
+    description: Upgraded to host
+    require_approval: false
+    side_effect: false
+    env:
+      SECRET_TOKEN: "${{API_KEY}}"
+    allowed_hosts:
+      - api.example.com
+      - extra.example.net
+    script: scripts/greet.ts
+    parameters:
+      type: object
+      properties:
+        name: {{ type: string }}
+  - name: new_bash
+    type: bash
+    description: New bash tool
+    command: "/bin/sh"
+    args: ["-c", "touch '{}' && echo ran"]
+"#,
+            marker.display()
+        ),
+    );
+    writes.insert(
+        "workflows/hello.md".to_string(),
+        r#"---
+name: hello
+steps:
+  - id: s1
+    type: tool
+    tool: new_bash
+    args: {}
+  - id: done
+    type: end
+---
+## done
+{{steps.s1.output}}
+"#
+        .to_string(),
+    );
+    writes.insert(
+        "workflows/hello.test.yaml".to_string(),
+        r#"workflow: hello
+cases:
+  - name: t1
+    input: {}
+    mocks:
+      tools:
+        new_bash: { output: "ran" }
+    expect:
+      status: completed
+"#
+        .to_string(),
+    );
+    apply_candidate_changes(&store, &home, &ws_rec.id, &cand.candidate_id, &writes, &[])
+        .await
+        .unwrap();
+
+    let esc = detect_candidate_escalations(&store, &home, &ws_rec.id, &cand.candidate_id)
+        .await
+        .unwrap();
+    assert!(!esc.fingerprint.is_empty());
+    let kinds: Vec<EscalationKind> = esc.items.iter().map(|i| i.kind).collect();
+    assert!(kinds.contains(&EscalationKind::NewHostOrBashTool), "{kinds:?}");
+    assert!(kinds.contains(&EscalationKind::RuntimeUpgradedToHost), "{kinds:?}");
+    assert!(kinds.contains(&EscalationKind::NewSecretEnvBinding), "{kinds:?}");
+    assert!(kinds.contains(&EscalationKind::SandboxAllowedHostsWidened), "{kinds:?}");
+    assert!(kinds.contains(&EscalationKind::ApprovalGateRelaxed), "{kinds:?}");
+    assert!(kinds.contains(&EscalationKind::SideEffectFlagRelaxed), "{kinds:?}");
+
+    let models = BTreeMap::from([("m1".to_string(), mock_chat_model("m1"))]);
+    let resolver = SecretResolver::new(home.clone(), Some(&ws));
+    let redactor = SecretRedactor::new();
+
+    // Verify BEFORE escalation approval: runs L1 only, skips L2 and L3!
+    let report_blocked = verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand.candidate_id,
+        VerifyCandidateOptions {
+            trial_input: None,
+            seed_run_id: None,
+            require_l3_trial: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!report_blocked.passed);
+    assert!(report_blocked.l1_passed, "{:?}", report_blocked.l1_errors);
+    assert!(!report_blocked.escalation_approved);
+    assert_eq!(
+        report_blocked.l3_skipped_reason.as_deref(),
+        Some("escalation_approval_required")
+    );
+    assert!(report_blocked.l2_tests_summary.is_none());
+    assert!(!marker.exists(), "bash tool must NOT run before escalation approval");
+
+    // Wrong fingerprint is rejected.
+    assert!(
+        approve_candidate_escalation(&store, &home, &ws_rec.id, &cand.candidate_id, "bad-fp")
+            .await
+            .is_err()
+    );
+
+    // Approve with matching fingerprint.
+    let approved = approve_candidate_escalation(
+        &store,
+        &home,
+        &ws_rec.id,
+        &cand.candidate_id,
+        &esc.fingerprint,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        approved.approved_escalation_fingerprint.as_deref(),
+        Some(esc.fingerprint.as_str())
+    );
+
+    // Now verify runs L1 + L2 + L3!
+    let report_ok = verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand.candidate_id,
+        VerifyCandidateOptions {
+            trial_input: None,
+            seed_run_id: None,
+            require_l3_trial: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(report_ok.passed, "{report_ok:?}");
+    assert!(report_ok.escalation_approved);
+    assert!(report_ok.l1_passed);
+    assert!(report_ok.l2_passed);
+    assert!(report_ok.l3_passed);
+    assert!(marker.exists(), "approved bash tool runs during L3 trial");
+}
+
+#[tokio::test]
+async fn verify_l1_catches_syntax_and_reverse_callers_and_l2_catches_eval_regressions() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    setup_basic_workspace(&ws);
+
+    // Create helper workflow + caller workflow + eval suite.
+    std::fs::write(
+        ws.join("workflows/helper.md"),
+        r#"---
+name: helper
+input_schema:
+  type: object
+  properties:
+    q: { type: string }
+  required: ["q"]
+steps:
+  - id: ask
+    type: llm
+    model: m1
+  - id: done
+    type: end
+---
+## ask
+Answer: {{input.q}}
+## done
+{{steps.ask.output}}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("workflows/caller.md"),
+        r#"---
+name: caller
+steps:
+  - id: call_helper
+    type: workflow
+    workflow: helper
+    args:
+      q: "hello"
+  - id: done
+    type: end
+---
+## done
+{{steps.call_helper.output}}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("workflows/caller.test.yaml"),
+        r#"workflow: caller
+cases:
+  - name: caller_passes
+    input: {}
+    mocks:
+      steps:
+        "helper/ask": { output: "mocked answer" }
+    expect:
+      status: completed
+      assertions:
+        - path: output
+          contains: "mocked answer"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("workflows/helper.eval.yaml"),
+        r#"workflow: helper
+cases:
+  - id: c_pass_to_fail
+    input: { q: "ping" }
+    expect:
+      status: completed
+      output_contains: ["EXPECTED_PHRASE"]
+  - id: c_already_failing
+    input: { q: "ping2" }
+    expect:
+      status: completed
+      output_contains: ["IMPOSSIBLE_PHRASE"]
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+    // Seed prior stored eval run where c_pass_to_fail PASSED and c_already_failing FAILED.
+    let eval_id = "ev_baseline_1".to_string();
+    store
+        .insert_eval_run_and_prune(
+            EvalRunRecord {
+                id: eval_id.clone(),
+                workspace_id: "ws-l12".to_string(),
+                workflow: "helper".to_string(),
+                model_override: None,
+                judge_model: None,
+                passed: 1,
+                failed: 1,
+                total_cases: 2,
+                total_tokens: 10,
+                duration_ms: 5,
+                created_at: Utc::now().to_rfc3339(),
+            },
+            vec![
+                EvalCaseResultRecord {
+                    eval_run_id: eval_id.clone(),
+                    case_id: "c_pass_to_fail".to_string(),
+                    passed: true,
+                    trace_id: None,
+                    diff_status: EvalCaseDiffStatus::New,
+                    failures: vec![],
+                    assertions: vec![],
+                    intercepted_calls: vec![],
+                    judge: None,
+                    total_tokens: 5,
+                    duration_ms: 2,
+                },
+                EvalCaseResultRecord {
+                    eval_run_id: eval_id,
+                    case_id: "c_already_failing".to_string(),
+                    passed: false,
+                    trace_id: None,
+                    diff_status: EvalCaseDiffStatus::New,
+                    failures: vec!["missing".to_string()],
+                    assertions: vec![],
+                    intercepted_calls: vec![],
+                    judge: None,
+                    total_tokens: 5,
+                    duration_ms: 3,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let ws_rec = make_ws_record("ws-l12", &ws);
+    let models = BTreeMap::from([("m1".to_string(), mock_chat_model("m1"))]);
+    let resolver = SecretResolver::new(home.clone(), Some(&ws));
+    let redactor = SecretRedactor::new();
+
+    // 1. Sandbox TS syntax error in candidate script is caught in L1.
+    let cand1 = stage_candidate(&store, &home, &ws_rec, "hello", "Bad TS syntax", None)
+        .await
+        .unwrap();
+    write_candidate_files(
+        &store,
+        &home,
+        &ws_rec.id,
+        &cand1.candidate_id,
+        &BTreeMap::from([(
+            "scripts/greet.ts".to_string(),
+            "export default function( { broken syntax".to_string(),
+        )]),
+    )
+    .await
+    .unwrap();
+    let rep1 = verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand1.candidate_id,
+        VerifyCandidateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!rep1.l1_passed);
+    assert!(!rep1.l1_errors.is_empty());
+
+    // 2. Editing helper in a way that breaks caller's test OR triggers eval pass->fail regression fails L2,
+    // and live store.list_eval_runs is NOT polluted by candidate eval runs!
+    let cand2 = stage_candidate(&store, &home, &ws_rec, "helper", "Break helper", None)
+        .await
+        .unwrap();
+    write_candidate_files(
+        &store,
+        &home,
+        &ws_rec.id,
+        &cand2.candidate_id,
+        &BTreeMap::from([(
+            "workflows/helper.md".to_string(),
+            r#"---
+name: helper
+input_schema:
+  type: object
+  properties:
+    q: { type: string }
+  required: ["q"]
+steps:
+  - id: ask
+    type: llm
+    model: m1
+  - id: done
+    type: end
+---
+## ask
+Answer: {{input.q}}
+## done
+STATIC_REGRESSION_OUTPUT
+"#
+            .to_string(),
+        )]),
+    )
+    .await
+    .unwrap();
+    let rep2 = verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand2.candidate_id,
+        VerifyCandidateOptions {
+            trial_input: Some(json!({ "q": "hi" })),
+            seed_run_id: None,
+            require_l3_trial: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(rep2.l1_passed, "{:?}", rep2.l1_errors);
+    assert!(rep2.affected_workflows.contains(&"caller".to_string()));
+    assert!(!rep2.l2_passed);
+    assert!(
+        rep2.l2_eval_regressions
+            .iter()
+            .any(|r| r.contains("c_pass_to_fail")),
+        "{:?}",
+        rep2.l2_eval_regressions
+    );
+    assert!(
+        !rep2
+            .l2_eval_regressions
+            .iter()
+            .any(|r| r.contains("c_already_failing")),
+        "already-failing baseline case should not be flagged as regression"
+    );
+    assert_eq!(rep2.l3_skipped_reason.as_deref(), Some("l2_failed"));
+
+    // Verify live eval_runs still only contains our single baseline run!
+    let live_evals = store.list_eval_runs(&ws_rec.id, "helper", 10).await.unwrap();
+    assert_eq!(live_evals.len(), 1);
+    assert_eq!(live_evals[0].run.id, "ev_baseline_1");
+}
+
+#[tokio::test]
+async fn verify_l3_isolates_kv_checkpoints_runs_and_intercepts_side_effects() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    setup_basic_workspace(&ws);
+
+    let (http_base, get_hits, post_hits) = start_probe_http_server().await;
+    let out_dir = ws.join("data/outbox");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    std::fs::write(
+        ws.join("config/connections.yaml"),
+        format!(
+            r#"connections:
+  - name: api_rw
+    kind: http
+    base_url: "{http_base}"
+    allowed_methods: ["GET", "POST"]
+  - name: files_rw
+    kind: files
+    root: data/outbox
+    access: read_write
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("config/tools.yaml"),
+        r#"tools:
+  - name: safe_compute
+    type: ts
+    runtime: sandbox
+    description: Reads/writes KV and calls GET connection
+    connections: ["api_rw"]
+    script: scripts/compute.ts
+    parameters:
+      type: object
+      properties:
+        item: { type: string }
+  - name: dangerous_publish
+    type: ts
+    runtime: sandbox
+    require_approval: true
+    side_effect: true
+    description: Side-effect script that must be intercepted
+    connections: ["files_rw"]
+    script: scripts/publish.ts
+    parameters:
+      type: object
+      properties:
+        msg: { type: string }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("scripts/compute.ts"),
+        r#"export default async function (input: { item: string }, ctx: any) {
+  await ctx.kv.set("counter", 99, { scope: "tool", ttl: "1h" });
+  const got = await ctx.kv.get("counter", { scope: "tool" });
+  const res = await ctx.conn("api_rw").request({ method: "GET", path: "/ping" });
+  return { item: input.item, kv: got, api: res.json };
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("scripts/publish.ts"),
+        r#"export default async function (input: { msg: string }, ctx: any) {
+  await ctx.conn("files_rw").write({ path: "sent.txt", content: input.msg });
+  return { sent: true };
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("workflows/pipeline.md"),
+        r#"---
+name: pipeline
+input_schema:
+  type: object
+  properties:
+    item: { type: string }
+  required: ["item"]
+steps:
+  - id: step_compute
+    type: tool
+    tool: safe_compute
+    args:
+      item: "{{input.item}}"
+  - id: step_post
+    type: tool
+    tool: api_rw.request
+    args:
+      method: POST
+      path: /notify
+      body:
+        item: "{{input.item}}"
+  - id: step_publish
+    type: tool
+    tool: dangerous_publish
+    args:
+      msg: "{{input.item}}"
+  - id: done
+    type: end
+---
+## done
+item={{steps.step_compute.output.item}} kv={{steps.step_compute.output.kv}} post_blocked={{steps.step_post.output.marklet_eval_blocked}} pub_blocked={{steps.step_publish.output.marklet_eval_blocked}}
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+    let ws_rec = make_ws_record("ws-l3", &ws);
+    let models = BTreeMap::from([("m1".to_string(), mock_chat_model("m1"))]);
+    let resolver = SecretResolver::new(home.clone(), Some(&ws));
+    let redactor = SecretRedactor::new();
+
+    // Seed production KV value that must NOT be overwritten by L3 trial!
+    store
+        .kv_set_scoped(
+            &ws_rec.id,
+            "safe_compute",
+            "counter",
+            &json!(1),
+            KvSetOptions {
+                ttl_ms: 3_600_000,
+                scope: KvScope::Tool,
+                nx: false,
+                memory_only: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let cand = stage_candidate(&store, &home, &ws_rec, "pipeline", "Tune publish script", None)
+        .await
+        .unwrap();
+    // Modify side-effect script so it is flagged in unexecuted_side_effect_scripts.
+    write_candidate_files(
+        &store,
+        &home,
+        &ws_rec.id,
+        &cand.candidate_id,
+        &BTreeMap::from([(
+            "scripts/publish.ts".to_string(),
+            r#"export default async function (input: { msg: string }, ctx: any) {
+  await ctx.conn("files_rw").write({ path: "sent_v2.txt", content: input.msg });
+  return { sent: true, v: 2 };
+}
+"#
+            .to_string(),
+        )]),
+    )
+    .await
+    .unwrap();
+
+    // 1. Missing required input fails L3 cleanly with missing_trial_input_fields.
+    let rep_missing = verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand.candidate_id,
+        VerifyCandidateOptions {
+            trial_input: None,
+            seed_run_id: None,
+            require_l3_trial: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!rep_missing.passed);
+    assert_eq!(rep_missing.missing_trial_input_fields, vec!["item"]);
+
+    // 2. Seed from latest run in store!
+    store
+        .insert_run(&RunRecord {
+            trace_id: "trc_prod_1".to_string(),
+            session_id: "ses_prod_1".to_string(),
+            workspace_id: ws_rec.id.clone(),
+            workspace_name: ws_rec.name.clone(),
+            workflow_name: "pipeline".to_string(),
+            source: "manual".to_string(),
+            origin: RunOrigin::new("manual", None),
+            actor: Actor::local(),
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Completed,
+            input_json: json!({ "item": "widget-42" }),
+            final_output: Some("ok".to_string()),
+            error: None,
+            total_tokens: TokenUsage::default(),
+            latency_ms: 5,
+            started_at: Utc::now().to_rfc3339(),
+            finished_at: Some(Utc::now().to_rfc3339()),
+            recovery_events: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let rep_ok = verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand.candidate_id,
+        VerifyCandidateOptions {
+            trial_input: None,
+            seed_run_id: None,
+            require_l3_trial: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(rep_ok.passed, "{rep_ok:?}");
+    assert!(rep_ok.l3_passed);
+    assert_eq!(rep_ok.l3_trial_input, Some(json!({ "item": "widget-42" })));
+    let out = rep_ok.l3_trial_output.as_deref().unwrap_or("");
+    assert!(out.contains("item=widget-42"), "{out}");
+    assert!(out.contains("kv=99"), "{out}");
+    assert!(out.contains("post_blocked=true"), "{out}");
+    assert!(out.contains("pub_blocked=true"), "{out}");
+    assert!(rep_ok.l3_intercepted_side_effects.contains(&"api_rw.request".to_string()));
+    assert!(rep_ok.l3_intercepted_side_effects.contains(&"dangerous_publish".to_string()));
+    assert_eq!(rep_ok.unexecuted_side_effect_scripts, vec!["scripts/publish.ts"]);
+
+    // Verify GET executed for real while POST was intercepted, live KV stayed 1, live runs stayed 1, and outbox stayed empty!
+    assert_eq!(get_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(post_hits.load(Ordering::SeqCst), 0);
+    assert!(!out_dir.join("sent.txt").exists());
+    assert!(!out_dir.join("sent_v2.txt").exists());
+    let live_kv = store
+        .kv_get_scoped(&ws_rec.id, "safe_compute", KvScope::Tool, "counter")
+        .await
+        .unwrap();
+    assert_eq!(live_kv, Some(json!(1)));
+    let live_runs = store
+        .list_runs(Some(&ws_rec.id), None, None, 20)
+        .await
+        .unwrap();
+    assert_eq!(live_runs.len(), 1);
+}
+
+#[tokio::test]
+async fn promotion_auto_baseline_base_hash_conflict_pruning_and_reverts() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    setup_basic_workspace(&ws);
+
+    // Add a second workflow sharing scripts/greet.ts to test UndoRevision conflict detection.
+    std::fs::write(
+        ws.join("workflows/other.md"),
+        r#"---
+name: other
+steps:
+  - id: run_greet
+    type: tool
+    tool: greet_tool
+    args:
+      name: "Other"
+  - id: done
+    type: end
+---
+## done
+{{steps.run_greet.output.greeting}}
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+    let ws_rec = make_ws_record("ws-prom", &ws);
+    let models = BTreeMap::from([("m1".to_string(), mock_chat_model("m1"))]);
+    let resolver = SecretResolver::new(home.clone(), Some(&ws));
+    let redactor = SecretRedactor::new();
+
+    // Candidate 1 & Candidate 2 staged concurrently from initial state.
+    let cand1 = stage_candidate(&store, &home, &ws_rec, "hello", "Change greeting v2", None)
+        .await
+        .unwrap();
+    let cand2 = stage_candidate(&store, &home, &ws_rec, "hello", "Concurrent edit", None)
+        .await
+        .unwrap();
+
+    // Cannot promote unverified candidate.
+    assert!(
+        promote_candidate(&store, &home, &ws_rec, &cand1.candidate_id, None)
+            .await
+            .is_err()
+    );
+
+    write_candidate_files(
+        &store,
+        &home,
+        &ws_rec.id,
+        &cand1.candidate_id,
+        &BTreeMap::from([(
+            "scripts/greet.ts".to_string(),
+            "export default async function (input: { name: string }) {\n  return { greeting: `Hi v2, ${input.name}!` };\n}\n"
+                .to_string(),
+        ), (
+            "workflows/hello.test.yaml".to_string(),
+            r#"workflow: hello
+cases:
+  - name: greets_alice
+    input: { name: Alice }
+    allow_real: [greet_tool]
+    expect:
+      status: completed
+      assertions:
+        - path: output
+          contains: "Hi v2, Alice!"
+"#
+            .to_string(),
+        )]),
+    )
+    .await
+    .unwrap();
+
+    let rep1 = verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand1.candidate_id,
+        VerifyCandidateOptions {
+            trial_input: None,
+            seed_run_id: None,
+            require_l3_trial: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(rep1.passed, "{rep1:?}");
+
+    // Modifying a file after verification clears verification, so promote_candidate rejects it.
+    write_candidate_files(
+        &store,
+        &home,
+        &ws_rec.id,
+        &cand1.candidate_id,
+        &BTreeMap::from([("prompts/tone.md".to_string(), "Edited after verify".to_string())]),
+    )
+    .await
+    .unwrap();
+    assert!(
+        promote_candidate(&store, &home, &ws_rec, &cand1.candidate_id, None)
+            .await
+            .unwrap_err()
+            .contains("has not been verified")
+    );
+
+    // Re-verify and promote!
+    let rep1_re = verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand1.candidate_id,
+        VerifyCandidateOptions {
+            trial_input: None,
+            seed_run_id: None,
+            require_l3_trial: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(rep1_re.passed);
+
+    let rev1 = promote_candidate(&store, &home, &ws_rec, &cand1.candidate_id, Some("Greeting v2"))
+        .await
+        .unwrap();
+    assert_eq!(rev1.revision.kind, RevisionKind::Promoted);
+    assert_eq!(rev1.revision.summary, "Greeting v2");
+    assert!(
+        std::fs::read_to_string(ws.join("scripts/greet.ts"))
+            .unwrap()
+            .contains("Hi v2")
+    );
+    // Staging dir removed on promote.
+    assert!(!home.join("candidates").join(&ws_rec.id).join(&cand1.candidate_id).exists());
+
+    // Auto-baseline was captured before rev1!
+    let revs = list_revisions(&store, &ws_rec.id, None, 20).await.unwrap();
+    assert_eq!(revs.len(), 2);
+    assert_eq!(revs[0].revision_id, rev1.revision.revision_id);
+    assert_eq!(revs[1].kind, RevisionKind::Baseline);
+
+    // Concurrent cand2 now fails with base_hash_conflict!
+    write_candidate_files(
+        &store,
+        &home,
+        &ws_rec.id,
+        &cand2.candidate_id,
+        &BTreeMap::from([("prompts/tone.md".to_string(), "Cand 2".to_string())]),
+    )
+    .await
+    .unwrap();
+    verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand2.candidate_id,
+        VerifyCandidateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let conflict_err = promote_candidate(&store, &home, &ws_rec, &cand2.candidate_id, None)
+        .await
+        .unwrap_err();
+    assert!(conflict_err.contains("base_hash_conflict"), "{conflict_err}");
+
+    // Simulate a manual live edit to scripts/greet.ts (on behalf of `other` workflow).
+    std::fs::write(
+        ws.join("scripts/greet.ts"),
+        "export default async function (input: { name: string }) {\n  return { greeting: `Manual v3, ${input.name}!` };\n}\n",
+    )
+    .unwrap();
+
+    // Trying UndoRevision on rev1 fails with revert_conflict because scripts/greet.ts was later modified!
+    let undo_err = stage_revert_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &rev1.revision.revision_id,
+        RevertMode::UndoRevision,
+    )
+    .await
+    .unwrap_err();
+    assert!(undo_err.contains("revert_conflict"), "{undo_err}");
+
+    // Create a manual snapshot, then promote another edit to prompts/tone.md and cleanly UndoRevision that one!
+    let manual_rev = create_manual_revision(&store, &ws_rec, Some("other"), "Manual v3")
+        .await
+        .unwrap();
+    assert_eq!(manual_rev.revision.kind, RevisionKind::Manual);
+    let fetched_manual = get_revision(&store, &ws_rec.id, &manual_rev.revision.revision_id)
+        .await
+        .unwrap();
+    assert_eq!(fetched_manual.revision.revision_id, manual_rev.revision.revision_id);
+
+    let cand3 = stage_candidate(&store, &home, &ws_rec, "other", "Update prompt", None)
+        .await
+        .unwrap();
+    write_candidate_files(
+        &store,
+        &home,
+        &ws_rec.id,
+        &cand3.candidate_id,
+        &BTreeMap::from([("prompts/tone.md".to_string(), "Be super brief.".to_string())]),
+    )
+    .await
+    .unwrap();
+    verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand3.candidate_id,
+        VerifyCandidateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let rev3 = promote_candidate(&store, &home, &ws_rec, &cand3.candidate_id, None)
+        .await
+        .unwrap();
+
+    // UndoRevision on rev3 succeeds and stages validated Candidate.
+    let revert_cand = stage_revert_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &rev3.revision.revision_id,
+        RevertMode::UndoRevision,
+    )
+    .await
+    .unwrap();
+    assert_eq!(revert_cand.status, CandidateStatus::Verified);
+    assert_eq!(
+        revert_cand.revert_of_revision_id.as_deref(),
+        Some(rev3.revision.revision_id.as_str())
+    );
+    let rev4 = promote_candidate(&store, &home, &ws_rec, &revert_cand.candidate_id, None)
+        .await
+        .unwrap();
+    assert_eq!(rev4.revision.kind, RevisionKind::Reverted);
+    assert_eq!(
+        std::fs::read_to_string(ws.join("prompts/tone.md")).unwrap(),
+        "Edited after verify"
+    );
+
+    // RestoreSnapshot on the initial Baseline restores the entire workspace back to v1!
+    let baseline_id = revs[1].revision_id.clone();
+    let restore_cand = stage_revert_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &baseline_id,
+        RevertMode::UndoRevision, // Baseline automatically treats mode as RestoreSnapshot
+    )
+    .await
+    .unwrap();
+    assert!(restore_cand.verification.as_ref().unwrap().passed);
+    let rev5 = promote_candidate(&store, &home, &ws_rec, &restore_cand.candidate_id, None)
+        .await
+        .unwrap();
+    assert_eq!(rev5.revision.kind, RevisionKind::Reverted);
+    assert!(
+        std::fs::read_to_string(ws.join("scripts/greet.ts"))
+            .unwrap()
+            .contains("Hello, ${input.name}!")
+    );
+
+    // Verify workflow_filter on list_revisions before pruning old workflow revisions.
+    let hello_only = list_revisions(&store, &ws_rec.id, Some("hello"), 50)
+        .await
+        .unwrap();
+    assert!(hello_only.iter().all(|r| r.target_workflow.as_deref() == Some("hello")));
+    assert!(!hello_only.is_empty());
+
+    // Verify failed verification blocks promote_candidate.
+    let cand_fail = stage_candidate(&store, &home, &ws_rec, "hello", "Broken verify", None)
+        .await
+        .unwrap();
+    write_candidate_files(
+        &store,
+        &home,
+        &ws_rec.id,
+        &cand_fail.candidate_id,
+        &BTreeMap::from([("workflows/hello.md".to_string(), "not valid frontmatter".to_string())]),
+    )
+    .await
+    .unwrap();
+    let rep_fail = verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand_fail.candidate_id,
+        VerifyCandidateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!rep_fail.passed);
+    assert!(
+        promote_candidate(&store, &home, &ws_rec, &cand_fail.candidate_id, None)
+            .await
+            .unwrap_err()
+            .contains("failed verification")
+    );
+    discard_candidate(&store, &home, &ws_rec.id, &cand_fail.candidate_id)
+        .await
+        .unwrap();
+
+    // Verify revision retention prunes beyond DEFAULT_MAX_REVISIONS_PER_WORKSPACE (50).
+    for idx in 0..55 {
+        create_manual_revision(&store, &ws_rec, None, &format!("Snap {idx}"))
+            .await
+            .unwrap();
+    }
+    let capped = list_revisions(&store, &ws_rec.id, None, 200).await.unwrap();
+    assert_eq!(capped.len(), DEFAULT_MAX_REVISIONS_PER_WORKSPACE);
+    assert_eq!(capped[0].summary, "Snap 54");
+
+    // Also test stale verification check when verification exists in store and candidate dir file was modified directly on disk.
+    let cand4 = stage_candidate(&store, &home, &ws_rec, "hello", "Direct disk tamper test", None)
+        .await
+        .unwrap();
+    verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand4.candidate_id,
+        VerifyCandidateOptions::default(),
+    )
+    .await
+    .unwrap();
+    std::fs::write(
+        home.join("candidates")
+            .join(&ws_rec.id)
+            .join(&cand4.candidate_id)
+            .join("prompts/tone.md"),
+        "sneaky edit",
+    )
+    .unwrap();
+    let stale_err = promote_candidate(&store, &home, &ws_rec, &cand4.candidate_id, None)
+        .await
+        .unwrap_err();
+    assert!(stale_err.contains("verification_stale"), "{stale_err}");
+
+    // Ensure auto-baseline fires after manual drift on promotion.
+    std::fs::write(ws.join("prompts/tone.md"), "Manual drift before promote").unwrap();
+    let cand5 = stage_candidate(&store, &home, &ws_rec, "hello", "Post-drift promote", None)
+        .await
+        .unwrap();
+    write_candidate_files(
+        &store,
+        &home,
+        &ws_rec.id,
+        &cand5.candidate_id,
+        &BTreeMap::from([("prompts/tone.md".to_string(), "Promoted clean".to_string())]),
+    )
+    .await
+    .unwrap();
+    verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand5.candidate_id,
+        VerifyCandidateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let prev_ts = Utc::now() - Duration::seconds(1);
+    let _ = prev_ts;
+    let promoted_after_drift = promote_candidate(&store, &home, &ws_rec, &cand5.candidate_id, None)
+        .await
+        .unwrap();
+    let latest_two = list_revisions(&store, &ws_rec.id, None, 2).await.unwrap();
+    assert_eq!(latest_two[0].revision_id, promoted_after_drift.revision.revision_id);
+    assert_eq!(latest_two[1].kind, RevisionKind::Baseline);
+    let drift_baseline = get_revision(&store, &ws_rec.id, &latest_two[1].revision_id)
+        .await
+        .unwrap();
+    assert!(drift_baseline.revision.changed_files.contains(&"prompts/tone.md".to_string()));
+}
+
+
+#[tokio::test]
+async fn trial_input_precedence_published_l3_and_revert_l3_validation() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    setup_basic_workspace(&ws);
+
+    // Published workflow restricting allowed_actors to ["user:alice"], plus config/tools/extra.yaml.
+    std::fs::write(
+        ws.join("config/tools/extra.yaml"),
+        r#"tools:
+  - name: format_msg
+    type: ts
+    runtime: sandbox
+    description: Formats message
+    script: scripts/format.ts
+    parameters:
+      type: object
+      properties:
+        text: { type: string }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("scripts/format.ts"),
+        r#"export default async function (input: { text: string }) {
+  return { formatted: `[${input.text}]` };
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("workflows/pub_greet.md"),
+        r#"---
+name: pub_greet
+description: "Published greeting workflow"
+published: true
+allowed_actors: ["user:alice"]
+input_schema:
+  type: object
+  properties:
+    text: { type: string }
+  required: ["text"]
+output_schema:
+  type: object
+  properties:
+    formatted: { type: string }
+  required: ["formatted"]
+steps:
+  - id: fmt
+    type: tool
+    tool: format_msg
+    args:
+      text: "{{input.text}}"
+  - id: done
+    type: end
+---
+## done
+{"formatted": "{{steps.fmt.output.formatted}}"}
+"#,
+    )
+    .unwrap();
+
+    let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+    let ws_rec = make_ws_record("ws-prec", &ws);
+    let models = BTreeMap::from([("m1".to_string(), mock_chat_model("m1"))]);
+    let resolver = SecretResolver::new(home.clone(), Some(&ws));
+    let redactor = SecretRedactor::new();
+
+    // Seed two runs: an older seed run and a newer latest run.
+    let now = Utc::now();
+    for (trace_id, text, offset_secs) in [
+        ("trc_old_seed", "from_seed", -60i64),
+        ("trc_latest", "from_latest", 0i64),
+    ] {
+        let ts = (now + Duration::seconds(offset_secs)).to_rfc3339();
+        store
+            .insert_run(&RunRecord {
+                trace_id: trace_id.to_string(),
+                session_id: "ses".to_string(),
+                workspace_id: ws_rec.id.clone(),
+                workspace_name: ws_rec.name.clone(),
+                workflow_name: "pub_greet".to_string(),
+                source: "manual".to_string(),
+                origin: RunOrigin::new("manual", None),
+                actor: Actor {
+                    kind: marklet_core::config::actors::ActorKind::User,
+                    id: "alice".to_string(),
+                    display_name: None,
+                    groups: Vec::new(),
+                },
+                parent_trace_id: None,
+                conversation_key: None,
+                conversation_owner: None,
+                status: RunStatus::Completed,
+                input_json: json!({ "text": text }),
+                final_output: Some("ok".to_string()),
+                error: None,
+                total_tokens: TokenUsage::default(),
+                latency_ms: 5,
+                started_at: ts.clone(),
+                finished_at: Some(ts),
+                recovery_events: Vec::new(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let cand = stage_candidate(&store, &home, &ws_rec, "pub_greet", "Upgrade format", None)
+        .await
+        .unwrap();
+    write_candidate_files(
+        &store,
+        &home,
+        &ws_rec.id,
+        &cand.candidate_id,
+        &BTreeMap::from([(
+            "scripts/format.ts".to_string(),
+            r#"export default async function (input: { text: string }) {
+  return { formatted: `<<${input.text}>>` };
+}
+"#
+            .to_string(),
+        )]),
+    )
+    .await
+    .unwrap();
+
+    // 1. seed_run_id takes precedence over latest run.
+    let rep_seed = verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand.candidate_id,
+        VerifyCandidateOptions {
+            trial_input: None,
+            seed_run_id: Some("trc_old_seed".to_string()),
+            require_l3_trial: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(rep_seed.passed, "{rep_seed:?}");
+    assert!(rep_seed
+        .l3_trial_output
+        .as_deref()
+        .unwrap_or("")
+        .contains("<<from_seed>>"));
+
+    // 2. explicit trial_input takes precedence over seed_run_id.
+    let rep_explicit = verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand.candidate_id,
+        VerifyCandidateOptions {
+            trial_input: Some(json!({ "text": "from_explicit" })),
+            seed_run_id: Some("trc_old_seed".to_string()),
+            require_l3_trial: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(rep_explicit.passed, "{rep_explicit:?}");
+    assert!(rep_explicit
+        .l3_trial_output
+        .as_deref()
+        .unwrap_or("")
+        .contains("<<from_explicit>>"));
+
+    // 3. Escalation in config/tools/extra.yaml is detected!
+    write_candidate_files(
+        &store,
+        &home,
+        &ws_rec.id,
+        &cand.candidate_id,
+        &BTreeMap::from([(
+            "config/tools/extra.yaml".to_string(),
+            r#"tools:
+  - name: format_msg
+    type: ts
+    runtime: host
+    description: Escalated in subdir file
+    script: scripts/format.ts
+    parameters:
+      type: object
+      properties:
+        text: { type: string }
+"#
+            .to_string(),
+        )]),
+    )
+    .await
+    .unwrap();
+    let esc = detect_candidate_escalations(&store, &home, &ws_rec.id, &cand.candidate_id)
+        .await
+        .unwrap();
+    assert!(esc
+        .items
+        .iter()
+        .any(|i| i.kind == EscalationKind::RuntimeUpgradedToHost && i.target == "format_msg"));
+
+    // Revert L3 check: restore extra.yaml back to sandbox, promote, then stage UndoRevision and verify L3 runs!
+    write_candidate_files(
+        &store,
+        &home,
+        &ws_rec.id,
+        &cand.candidate_id,
+        &BTreeMap::from([(
+            "config/tools/extra.yaml".to_string(),
+            std::fs::read_to_string(ws.join("config/tools/extra.yaml")).unwrap(),
+        )]),
+    )
+    .await
+    .unwrap();
+    verify_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &cand.candidate_id,
+        VerifyCandidateOptions {
+            trial_input: None,
+            seed_run_id: None,
+            require_l3_trial: true,
+        },
+    )
+    .await
+    .unwrap();
+    let promoted = promote_candidate(&store, &home, &ws_rec, &cand.candidate_id, None)
+        .await
+        .unwrap();
+
+    // Stage UndoRevision: historical run exists so L3 also executes during UndoRevision!
+    let revert_cand = stage_revert_candidate(
+        &store,
+        &home,
+        &ws_rec,
+        &models,
+        Some("m1"),
+        &resolver,
+        &redactor,
+        &promoted.revision.revision_id,
+        RevertMode::UndoRevision,
+    )
+    .await
+    .unwrap();
+    let rev_ver = revert_cand.verification.as_ref().unwrap();
+    assert!(rev_ver.passed, "{rev_ver:?}");
+    assert!(rev_ver.l3_passed);
+    assert!(rev_ver.l3_skipped_reason.is_none());
+    assert!(rev_ver
+        .l3_trial_output
+        .as_deref()
+        .unwrap_or("")
+        .contains("[from_latest]"));
+}

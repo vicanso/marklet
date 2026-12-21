@@ -2,6 +2,7 @@ pub mod attachments;
 pub mod config;
 pub mod engine;
 pub mod evals;
+pub mod evolution;
 pub mod llm;
 pub mod memory;
 pub mod notify;

@@ -3,6 +3,7 @@ mod approvals_and_stats;
 pub mod autorun;
 pub mod conversations;
 pub mod evals_and_feedback;
+pub mod evolution;
 pub mod human_inputs;
 pub mod journal;
 pub mod knowledge_gaps;
@@ -33,6 +34,7 @@ pub use evals_and_feedback::{
     EvalCaseDiffStatus, EvalCaseResultRecord, EvalDiffSummary, EvalRunRecord, EvalRunWithCases,
     FeedbackRecord,
 };
+pub use evolution::{StoredCandidateRecord, StoredRevisionRecord};
 pub use human_inputs::StoredHumanInputRow;
 pub use journal::{ExpiredRunRecord, JournalEntryRecord};
 pub use knowledge_gaps::{KnowledgeGapGroup, KnowledgeGapRunRef, KnowledgeGapSignals};
@@ -335,6 +337,46 @@ CREATE TABLE IF NOT EXISTS a2a_processed_jtis (
 );
 CREATE INDEX IF NOT EXISTS idx_a2a_processed_jtis_expires
     ON a2a_processed_jtis(expires_at);
+
+CREATE TABLE IF NOT EXISTS workspace_revisions (
+    revision_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    target_workflow TEXT,
+    kind TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    source_trace_id TEXT,
+    candidate_id TEXT,
+    reverted_from_revision_id TEXT,
+    changed_files_json TEXT NOT NULL,
+    diffs_json TEXT NOT NULL,
+    verification_json TEXT,
+    verification_passed INTEGER NOT NULL DEFAULT 0,
+    files_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_revisions_ws_created
+    ON workspace_revisions(workspace_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS workspace_candidates (
+    candidate_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    target_workflow TEXT NOT NULL,
+    status TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    source_trace_id TEXT,
+    revert_of_revision_id TEXT,
+    base_revision_id TEXT,
+    base_files_json TEXT NOT NULL,
+    base_hashes_json TEXT NOT NULL,
+    approved_escalation_fingerprint TEXT,
+    diffs_json TEXT NOT NULL,
+    verification_json TEXT,
+    is_snapshot_revert INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_candidates_ws_updated
+    ON workspace_candidates(workspace_id, updated_at DESC);
 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,6 +459,7 @@ pub struct TursoStore {
     pub(super) read_cursor: AtomicUsize,
     pub(super) conversation_coordinator: Arc<ConversationCoordinator>,
     pub(super) l1_kv: std::sync::Mutex<tool_kv::L1KvCache>,
+    pub(super) evolution_lock: Mutex<()>,
 }
 
 impl TursoStore {
@@ -593,6 +636,7 @@ impl TursoStore {
             read_cursor: AtomicUsize::new(0),
             conversation_coordinator: Arc::new(ConversationCoordinator::new()),
             l1_kv: std::sync::Mutex::new(tool_kv::L1KvCache::default()),
+            evolution_lock: Mutex::new(()),
         })
     }
 }
