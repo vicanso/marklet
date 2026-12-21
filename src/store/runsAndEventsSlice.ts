@@ -77,6 +77,7 @@ import type {
   WorkflowAutorunState,
 } from "./types";
 import {
+  openWorkflow,
   refreshActiveWorkflowDiagnostics,
   refreshWorkflows,
   refreshWorkspaceTests,
@@ -831,10 +832,12 @@ export async function decideApproval(
   editedArgs?: Record<string, unknown>,
   toolNameHint?: string,
 ): Promise<void> {
-  const matchedTool =
-    toolNameHint?.trim() ||
-    untracked(getPendingApprovals).find((a) => a.approval_id === approvalId)?.tool_name ||
-    "";
+  const pendingMatch = untracked(getPendingApprovals).find((a) => a.approval_id === approvalId);
+  const matchedTool = toolNameHint?.trim() || pendingMatch?.tool_name || "";
+  const targetWorkspaceId =
+    pendingMatch?.workspace_id ||
+    untracked(storeSignals.selectedDetail)?.run.workspace_id ||
+    getActiveWorkspaceId();
   await apiJson("POST", `/api/v1/approvals/${encodeURIComponent(approvalId)}/decide`, {
     approved,
     reason: reason || undefined,
@@ -846,6 +849,30 @@ export async function decideApproval(
   );
   updateDockBadge(getPendingAttentionCount());
   await refreshApprovals();
+  if (approved && matchedTool === "candidate.promote") {
+    await Promise.all([
+      refreshWorkflows(targetWorkspaceId),
+      refreshTools(targetWorkspaceId),
+      refreshConnections(targetWorkspaceId).catch(() => {}),
+      refreshWorkspaceTests(targetWorkspaceId),
+      refreshWorkspaceEvals(targetWorkspaceId),
+      refreshSchedules(targetWorkspaceId),
+      refreshOverviewProblems(),
+    ]);
+    const editorOpen = untracked(storeSignals.workflowEditorOpen);
+    const selectedName = untracked(storeSignals.selectedWorkflowName);
+    const wfDetail = untracked(storeSignals.workflowDetail);
+    const isDirty =
+      wfDetail !== null && untracked(storeSignals.workflowDraft) !== wfDetail.raw_markdown;
+    if (
+      editorOpen &&
+      selectedName &&
+      !isDirty &&
+      targetWorkspaceId === untracked(getActiveWorkspaceId)
+    ) {
+      await openWorkflow(selectedName, targetWorkspaceId).catch(() => {});
+    }
+  }
   const tid = getSelectedTraceId();
   if (tid) await selectTrace(tid);
   const liveTid = getWorkflowLiveTraceId();

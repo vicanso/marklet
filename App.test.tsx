@@ -83,7 +83,15 @@ import {
   collectStepFieldDiagnostics,
   mergeAllFieldDiagnostics,
 } from "./src/components/workflow-builder/inspector/inlineDiagnostics";
-import { getLangPref, setLangPref } from "./src/lib/i18n";
+import {
+  getLangPref,
+  localizeCandidateStatus,
+  localizeEscalationKind,
+  localizeFileChangeKind,
+  localizeRevertMode,
+  localizeRevisionKind,
+  setLangPref,
+} from "./src/lib/i18n";
 import { parseQuickTriggerUrl } from "./src/lib/quickTriggerUrl";
 import { isValidShortcutChord } from "./src/pages/settings/GeneralAndCustomizeTabs";
 import {
@@ -150,6 +158,7 @@ import {
   focusRing,
   glass,
   menuGlass,
+  parseUnifiedDiffStats,
   projectMomentum,
   rubberband,
   scrollEdgeSep,
@@ -167,17 +176,25 @@ import {
   serializeWorkflowMarkdown,
 } from "./src/lib/workflowSerializer";
 import {
+  closeEvolveDialog,
+  closeRevisionsDialog,
   consumeBackgroundDirtyFlags,
   getHiddenRunningCount,
   getOverviewVisitBaseline,
+  getSelectedRevisionDetail,
   getSessions,
+  getStagedRevertCandidate,
   getTrayMaturedTraceIds,
   getTrayRunningCount,
   handleIncomingEvent,
   hideMainWindowToTray,
+  isEvolveDialogOpen,
+  isRevisionsDialogOpen,
   isWindowVisible,
   markOverviewVisitedIfActive,
+  openEvolveDialog,
   openOverviewProblems,
+  openRevisionsDialog,
   reconcileTrayRunsWithHealth,
   resetTrayRunTracking,
   revealMainWindow,
@@ -186,12 +203,24 @@ import {
   trackTrayRunStarted,
 } from "./src/store/appStore";
 import { storeSignals } from "./src/store/state";
+import {
+  extractEscalationReviewArgs,
+  extractPromoteReviewArgs,
+  inferDiffLanguage,
+} from "./src/components/CandidateReviewSection";
 import type {
+  ApprovalRequestRecord,
+  CandidateDetail,
+  CandidateFileDiff,
+  CandidateVerificationReport,
   EvalRunSummary,
   EvalSuiteSummary,
   InferredInputField,
   ModelConfig,
   ParsedWorkflow,
+  ProblemWorkflowItem,
+  RevisionDetail,
+  RevisionSummary,
   RunDetail,
   RunRecord,
   StepExecutionRecord,
@@ -12677,6 +12706,999 @@ test(
   },
   60_000,
 );
+
+test("ADR-0021 unit: evolution argument parsers, diff language/stats, localized badges, and dialog intents", () => {
+  expect(inferDiffLanguage("workflows/after_sale_qa.md")).toBe("markdown");
+  expect(inferDiffLanguage("tools/check.ts")).toBe("typescript");
+  expect(inferDiffLanguage("scripts/run.sh")).toBe("text");
+  expect(inferDiffLanguage("queries/gap.sql")).toBe("sql");
+
+  const stats = parseUnifiedDiffStats(
+    [
+      "--- a/workflows/after_sale_qa.md",
+      "+++ b/workflows/after_sale_qa.md",
+      "@@ -1,3 +1,4 @@",
+      " # after_sale_qa",
+      "-Old policy text",
+      "+New policy text",
+      "+Always cite KB",
+    ].join("\n"),
+  );
+  expect(stats).toEqual({ added: 2, deleted: 1, hunks: 1 });
+
+  expect(extractEscalationReviewArgs(null)).toEqual({ items: [] });
+  const parsedEsc = extractEscalationReviewArgs({
+    candidate_id: "cand_esc_1",
+    target_workflow: "after_sale_qa",
+    fingerprint: "fp_123",
+    escalations: [
+      {
+        kind: "new_host_or_bash_tool",
+        target: "notify_webhook",
+        detail: "Uses host shell execution",
+      },
+      {
+        kind: "new_secret_env_binding",
+        target: "WEBHOOK_TOKEN",
+        detail: "Binds secret environment variable",
+      },
+    ],
+  });
+  expect(parsedEsc.candidateId).toBe("cand_esc_1");
+  expect(parsedEsc.targetWorkflow).toBe("after_sale_qa");
+  expect(parsedEsc.fingerprint).toBe("fp_123");
+  expect(parsedEsc.items.length).toBe(2);
+  expect(parsedEsc.items[0]?.kind).toBe("new_host_or_bash_tool");
+
+  const parsedEscNested = extractEscalationReviewArgs({
+    escalation: {
+      items: [{ kind: "sandbox_allowed_hosts_widened", target: "api.example.com", detail: "Added host" }],
+    },
+  });
+  expect(parsedEscNested.items.length).toBe(1);
+  expect(parsedEscNested.items[0]?.target).toBe("api.example.com");
+
+  expect(extractPromoteReviewArgs("invalid")).toEqual({
+    diffs: [],
+    verification: null,
+    unexecutedSideEffectScripts: [],
+  });
+  const parsedPromote = extractPromoteReviewArgs({
+    candidate_id: "cand_promo_1",
+    target_workflow: "after_sale_qa",
+    summary: "Add citation check",
+    unexecuted_side_effect_scripts: ["scripts/notify.sh"],
+    verification: {
+      passed: true,
+      verified_at: "2026-12-21T10:00:00Z",
+      content_fingerprint: "fp_p1",
+      affected_workflows: ["after_sale_qa"],
+      l1_passed: true,
+      l1_errors: [],
+      l1_warnings: [],
+      l2_passed: true,
+      l2_tests_summary: { passed: 1, failed: 0, total: 1 },
+      l2_eval_regressions: [],
+      l3_passed: true,
+      l3_intercepted_side_effects: ["http_post(https://example.test/hook)"],
+      unexecuted_side_effect_scripts: ["scripts/notify.sh", "scripts/audit.ts"],
+      escalation: { items: [], fingerprint: "fp_0" },
+      escalation_approved: true,
+      missing_trial_input_fields: [],
+    },
+    diffs: [
+      {
+        path: "workflows/after_sale_qa.md",
+        kind: "modified",
+        unified_diff: "@@ -1 +1 @@\n-old\n+new",
+        is_side_effect_script: false,
+      },
+      {
+        path: "scripts/notify.sh",
+        kind: "added",
+        before: null,
+        after: "echo hi",
+        unified_diff: "",
+        is_side_effect_script: true,
+      },
+    ],
+  });
+  expect(parsedPromote.candidateId).toBe("cand_promo_1");
+  expect(parsedPromote.diffs.length).toBe(2);
+  expect(parsedPromote.diffs[1]?.is_side_effect_script).toBe(true);
+  expect(parsedPromote.unexecutedSideEffectScripts).toEqual([
+    "scripts/notify.sh",
+    "scripts/audit.ts",
+  ]);
+
+  const prevLang = getLangPref();
+  try {
+    setLangPref("en");
+    expect(localizeRevisionKind("baseline")).toBe("Baseline");
+    expect(localizeRevisionKind("promoted")).toBe("Promoted");
+    expect(localizeRevisionKind("reverted")).toBe("Reverted");
+    expect(localizeCandidateStatus("verified")).toBe("Verified");
+    expect(localizeFileChangeKind("deleted")).toBe("Deleted");
+    expect(localizeEscalationKind("new_host_or_bash_tool")).toBe("New host or bash tool");
+    expect(localizeRevertMode("undo_revision")).toBe("Undo revision");
+
+    setLangPref("zh");
+    expect(localizeRevisionKind("baseline")).toBe("基线");
+    expect(localizeRevisionKind("manual")).toBe("手动快照");
+    expect(localizeCandidateStatus("verified")).toBe("已验证");
+    expect(localizeFileChangeKind("added")).toBe("新增");
+    expect(localizeEscalationKind("new_secret_env_binding")).toBe("新增密钥环境变量绑定");
+    expect(localizeRevertMode("restore_snapshot")).toBe("恢复至此快照");
+  } finally {
+    setLangPref(prevLang);
+  }
+
+  try {
+    openEvolveDialog({
+      workflowName: "after_sale_qa",
+      seedRunId: "trc_seed_1",
+      feedbackId: "fb_1",
+      gapQuery: "refund sla",
+      requirement: "Fix SLA citation",
+    });
+    expect(isEvolveDialogOpen()).toBe(true);
+    expect(storeSignals.evolveLaunchIntent()?.workflowName).toBe("after_sale_qa");
+    expect(storeSignals.evolveLaunchIntent()?.seedRunId).toBe("trc_seed_1");
+    closeEvolveDialog();
+    expect(isEvolveDialogOpen()).toBe(false);
+
+    openRevisionsDialog({ workflowName: "after_sale_qa" });
+    expect(isRevisionsDialogOpen()).toBe(true);
+    expect(storeSignals.revisionsLaunchIntent()?.workflowName).toBe("after_sale_qa");
+    closeRevisionsDialog();
+    expect(isRevisionsDialogOpen()).toBe(false);
+    expect(getSelectedRevisionDetail()).toBeNull();
+    expect(getStagedRevertCandidate()).toBeNull();
+  } finally {
+    closeEvolveDialog();
+    closeRevisionsDialog();
+  }
+});
+
+test(
+  "ADR-0021 UI: EvalAndFeedbackHarness triggers Evolve dialog from failed Eval, negative Feedback, and Knowledge Gap",
+  async () => {
+    const app = await open("./src/components/EvalAndFeedbackHarness.tsx", {
+      platform: "macos",
+      width: 1200,
+      height: 840,
+    });
+    try {
+      // 1. Failed eval case offers Evolve Fix trigger prefilling workflow & failure details
+      await app.waitFor("id:wf-eval-evolve-btn", { timeout: 10_000 });
+      await app.press("id:wf-eval-evolve-btn");
+      await app.waitFor("id:workflow-evolve-dialog", { timeout: 10_000 });
+      expect(app.shows("id:evolve-target-workflow-badge")).toBe(true);
+      await app.press("id:evolve-cancel-btn");
+      await app.waitFor("id:workflow-evolve-dialog", { state: "gone", timeout: 10_000 });
+
+      // 2. Submitting negative feedback exposes per-entry Evolve button with feedback_id seed pill
+      await app.waitFor("id:run-feedback-down-btn", { timeout: 10_000 });
+      await app.press("id:run-feedback-down-btn");
+      await app.waitFor("id:run-feedback-correction-input", { timeout: 10_000 });
+      await app.type("id:run-feedback-correction-input", "Needs refund cutoff dates");
+      await app.press("id:run-feedback-submit-btn");
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("Needs refund cutoff dates")),
+        { timeout: 10_000 },
+      );
+      await app.waitFor("id:run-feedback-evolve-fb-1", { timeout: 10_000 });
+      await app.press("id:run-feedback-evolve-fb-1");
+      await app.waitFor("id:workflow-evolve-dialog", { timeout: 10_000 });
+      await app.waitFor("id:evolve-seed-feedback-pill", { timeout: 10_000 });
+      await app.press("id:evolve-cancel-btn");
+      await app.waitFor("id:workflow-evolve-dialog", { state: "gone", timeout: 10_000 });
+
+      // 3. Overview Knowledge Gap card triggers Evolve dialog with gap_query seed pill
+      await app.waitFor("id:overview-gap-evolve-0", { timeout: 10_000 });
+      await app.press("id:overview-gap-evolve-0");
+      await app.waitFor("id:workflow-evolve-dialog", { timeout: 10_000 });
+      await app.waitFor("id:evolve-seed-gap-pill", { timeout: 10_000 });
+      await app.press("id:evolve-cancel-btn");
+      await app.waitFor("id:workflow-evolve-dialog", { state: "gone", timeout: 10_000 });
+    } finally {
+      app.dispose();
+    }
+  },
+  60_000,
+);
+
+test(
+  "ADR-0021 UI E2E: WorkflowEvolveDialog contextual entry points, ApprovalCard candidate gates, and WorkflowRevisionsDialog validated revert",
+  async () => {
+    const sampleDiffs: CandidateFileDiff[] = [
+      {
+        path: "workflows/after_sale_qa.md",
+        kind: "modified",
+        before: "# after_sale_qa\nAnswer customer question.",
+        after: "# after_sale_qa\nAlways cite knowledge base and notify on escalation.",
+        unified_diff: [
+          "--- a/workflows/after_sale_qa.md",
+          "+++ b/workflows/after_sale_qa.md",
+          "@@ -1,2 +1,2 @@",
+          " # after_sale_qa",
+          "-Answer customer question.",
+          "+Always cite knowledge base and notify on escalation.",
+        ].join("\n"),
+        is_side_effect_script: false,
+      },
+      {
+        path: "scripts/notify.sh",
+        kind: "added",
+        before: null,
+        after: "#!/bin/sh\necho notify",
+        unified_diff: [
+          "--- /dev/null",
+          "+++ b/scripts/notify.sh",
+          "@@ -0,0 +1,2 @@",
+          "+#!/bin/sh",
+          "+echo notify",
+        ].join("\n"),
+        is_side_effect_script: true,
+      },
+    ];
+
+    const sampleVerification: CandidateVerificationReport = {
+      passed: true,
+      verified_at: "2026-12-21T12:00:00Z",
+      content_fingerprint: "fp_cand_evolve_1",
+      affected_workflows: ["after_sale_qa"],
+      l1_passed: true,
+      l1_errors: [],
+      l1_warnings: [],
+      l2_passed: true,
+      l2_tests_summary: { passed: 2, failed: 0, total: 2 },
+      l2_eval_regressions: [],
+      l3_passed: true,
+      l3_skipped_reason: null,
+      l3_trial_input: { question: "Refund deadline?" },
+      l3_trial_status: "completed",
+      l3_trial_output: "Refunds process in 3-5 business days.",
+      l3_trial_error: null,
+      l3_intercepted_side_effects: ["http_post(https://hooks.example.test/after_sale)"],
+      unexecuted_side_effect_scripts: ["scripts/notify.sh"],
+      escalation: { items: [], fingerprint: "fp_esc_none" },
+      escalation_approved: true,
+      missing_trial_input_fields: [],
+    };
+
+    const rev1: RevisionSummary = {
+      revision_id: "rev_001",
+      workspace_id: "starter",
+      target_workflow: "after_sale_qa",
+      kind: "baseline",
+      summary: "Baseline starter workspace",
+      source_trace_id: null,
+      candidate_id: null,
+      reverted_from_revision_id: null,
+      changed_files: ["workflows/after_sale_qa.md"],
+      verification_passed: true,
+      created_at: "2026-12-20T09:00:00Z",
+    };
+
+    const rev2: RevisionSummary = {
+      revision_id: "rev_002",
+      workspace_id: "starter",
+      target_workflow: "after_sale_qa",
+      kind: "promoted",
+      summary: "Promoted escalation & citation policy",
+      source_trace_id: "trc_prev_evolve",
+      candidate_id: "cand_prev_1",
+      reverted_from_revision_id: null,
+      changed_files: ["workflows/after_sale_qa.md", "scripts/notify.sh"],
+      verification_passed: true,
+      created_at: "2026-12-21T10:00:00Z",
+    };
+
+    const revisionsState: RevisionSummary[] = [rev2, rev1];
+    const revisionDetailsById = new Map<string, RevisionDetail>([
+      [
+        "rev_001",
+        {
+          revision: rev1,
+          diffs: [],
+          verification: null,
+          files: { "workflows/after_sale_qa.md": "# after_sale_qa\nAnswer customer question." },
+        },
+      ],
+      [
+        "rev_002",
+        {
+          revision: rev2,
+          diffs: sampleDiffs,
+          verification: sampleVerification,
+          files: {
+            "workflows/after_sale_qa.md": "# after_sale_qa\nAlways cite knowledge base.",
+            "scripts/notify.sh": "#!/bin/sh\necho notify",
+          },
+        },
+      ],
+    ]);
+
+    const revertCandidate: CandidateDetail = {
+      candidate_id: "cand_revert_1",
+      workspace_id: "starter",
+      target_workflow: "after_sale_qa",
+      status: "verified",
+      summary: "Revert promoted revision rev_002",
+      source_trace_id: null,
+      revert_of_revision_id: "rev_002",
+      base_revision_id: "rev_002",
+      created_at: "2026-12-21T12:10:00Z",
+      updated_at: "2026-12-21T12:11:00Z",
+      approved_escalation_fingerprint: null,
+      diffs: [
+        {
+          path: "workflows/after_sale_qa.md",
+          kind: "modified",
+          before: "# after_sale_qa\nAlways cite knowledge base.",
+          after: "# after_sale_qa\nAnswer customer question.",
+          unified_diff: "--- a/workflows/after_sale_qa.md\n+++ b/workflows/after_sale_qa.md\n@@ -1 +1 @@\n-Always cite knowledge base.\n+Answer customer question.",
+          is_side_effect_script: false,
+        },
+        {
+          path: "scripts/notify.sh",
+          kind: "deleted",
+          before: "#!/bin/sh\necho notify",
+          after: null,
+          unified_diff: "--- a/scripts/notify.sh\n+++ /dev/null\n@@ -1 +0,0 @@\n-#!/bin/sh\n-echo notify",
+          is_side_effect_script: true,
+        },
+      ],
+      verification: {
+        ...sampleVerification,
+        l3_intercepted_side_effects: [],
+        unexecuted_side_effect_scripts: [],
+      },
+    };
+
+    let evolveStarted = false;
+    let evolvePhase: "escalation" | "promote" | "completed" = "escalation";
+    let revertDiscarded = false;
+    let revertPromoted = false;
+    let baselineWorkflowLoads = 0;
+    let baselineToolLoads = 0;
+    let workflowLoadsAfterPromote = 0;
+    let toolLoadsAfterPromote = 0;
+    let countingAfterPromote = false;
+
+    const evolveRequests: Array<{ workflow: string; body: Record<string, unknown> }> = [];
+    const approvalDecisions: Array<{ id: string; approved: boolean }> = [];
+    const snapshotBodies: Array<Record<string, unknown>> = [];
+    const revertRequests: Array<{ revisionId: string; mode?: string }> = [];
+    const discardedCandidateIds: string[] = [];
+    const promotedCandidateIds: string[] = [];
+
+    const escApproval: ApprovalRequestRecord = {
+      approval_id: "apr_esc_1",
+      trace_id: "trc_evolve_1",
+      session_id: "sess_evolve_1",
+      workspace_id: "starter",
+      workflow_name: "builtin.evolve_workflow",
+      step_id: "verify_candidate",
+      tool_name: "candidate.approve_escalation",
+      arguments: {
+        candidate_id: "cand_evolve_1",
+        target_workflow: "after_sale_qa",
+        fingerprint: "fp_esc_1",
+        escalations: [
+          {
+            kind: "new_host_or_bash_tool",
+            target: "scripts/notify.sh",
+            detail: "Executes host shell script during notification step",
+          },
+          {
+            kind: "new_secret_env_binding",
+            target: "AFTER_SALE_HOOK_KEY",
+            detail: "Reads webhook secret from environment",
+          },
+        ],
+      },
+      status: "pending",
+      created_at: "2026-12-21T12:00:00Z",
+      expires_at: "2026-12-21T12:30:00Z",
+      workspace_name: "Starter",
+      origin: { kind: "manual" },
+    };
+
+    const promoteApproval: ApprovalRequestRecord = {
+      approval_id: "apr_promote_1",
+      trace_id: "trc_evolve_1",
+      session_id: "sess_evolve_1",
+      workspace_id: "starter",
+      workflow_name: "builtin.evolve_workflow",
+      step_id: "promote_candidate",
+      tool_name: "candidate.promote",
+      arguments: {
+        candidate_id: "cand_evolve_1",
+        target_workflow: "after_sale_qa",
+        summary: "Add citation check and webhook notification",
+        diffs: sampleDiffs,
+        verification: sampleVerification,
+        unexecuted_side_effect_scripts: ["scripts/notify.sh"],
+      },
+      status: "pending",
+      created_at: "2026-12-21T12:01:00Z",
+      expires_at: "2026-12-21T12:30:00Z",
+      workspace_name: "Starter",
+      origin: { kind: "manual" },
+    };
+
+    const evolveRunBase: RunRecord = {
+      trace_id: "trc_evolve_1",
+      session_id: "sess_evolve_1",
+      workspace_id: "starter",
+      workspace_name: "Starter",
+      workflow_name: "builtin.evolve_workflow",
+      source: "studio",
+      origin: { kind: "manual" },
+      status: "waiting_approval",
+      input_json: { target_workflow: "after_sale_qa" },
+      final_output: null,
+      total_tokens: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 },
+      latency_ms: 180,
+      started_at: "2026-12-21T12:00:00Z",
+      finished_at: null,
+    };
+
+    const failedSeedRun: RunRecord = {
+      trace_id: "trc_failed_seed_1",
+      session_id: "sess_failed_seed_1",
+      workspace_id: "starter",
+      workspace_name: "Starter",
+      workflow_name: "after_sale_qa",
+      source: "studio",
+      origin: { kind: "manual" },
+      status: "failed",
+      error: "Citation check failed: no KB document cited",
+      input_json: { question: "What is the refund deadline?" },
+      final_output: null,
+      total_tokens: { prompt_tokens: 18, completion_tokens: 8, total_tokens: 26 },
+      latency_ms: 95,
+      started_at: "2026-12-21T11:30:00Z",
+      finished_at: "2026-12-21T11:30:01Z",
+    };
+
+    const makeStep = (traceId: string, stepId: string): StepExecutionRecord => ({
+      id: 1,
+      trace_id: traceId,
+      step_index: 0,
+      step_id: stepId,
+      step_type: "llm",
+      status: traceId === "trc_failed_seed_1" ? "failed" : "completed",
+      model: "mock-smart",
+      input_summary: "{}",
+      output_text: traceId === "trc_failed_seed_1" ? "" : "Candidate generated",
+      tool_calls: [],
+      token_usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      latency_ms: 50,
+      error: traceId === "trc_failed_seed_1" ? "Citation check failed" : null,
+      started_at: "2026-12-21T11:30:00Z",
+      finished_at: "2026-12-21T11:30:01Z",
+    });
+
+    const suspendedProblem: ProblemWorkflowItem = {
+      workspace_id: "starter",
+      workspace_name: "Starter",
+      workflow_name: "after_sale_qa",
+      workflow_title: "after_sale_qa",
+      kind: "autorun_suspended",
+      consecutive_failures: 3,
+      suspended: true,
+      suspended_at: "2026-12-21T11:35:00Z",
+      latest_error: "Citation check failed: no KB document cited",
+      latest_trace_id: "trc_failed_seed_1",
+      latest_run_at: "2026-12-21T11:30:01Z",
+      has_schedule: true,
+      trigger_kinds: ["schedule"],
+    };
+
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+      modules: {
+        "marklet-native": {
+          "MarkletNative.request": async (method: string, path: string, body?: string) => {
+            const parsedBody = body ? (JSON.parse(body) as Record<string, unknown>) : {};
+
+            // 1. Track workflow & tool refreshes (used to verify candidate.promote and Revert promotion refresh!)
+            if (method === "GET" && path === "/api/v1/workspaces/starter/workflows") {
+              baselineWorkflowLoads += 1;
+              if (countingAfterPromote) workflowLoadsAfterPromote += 1;
+              return MarkletNative.request(method, path, body);
+            }
+            if (method === "GET" && path.startsWith("/api/v1/workspaces/starter/tools")) {
+              baselineToolLoads += 1;
+              if (countingAfterPromote) toolLoadsAfterPromote += 1;
+              return MarkletNative.request(method, path, body);
+            }
+
+            // 2. Patch workflow detail for after_sale_qa so Auto-run Suspension banner renders in Editor
+            if (method === "GET" && path === "/api/v1/workspaces/starter/workflows/after_sale_qa") {
+              const raw = await MarkletNative.request(method, path, body);
+              const parsed = JSON.parse(raw) as { workflow: Record<string, unknown> };
+              parsed.workflow.autorun_state = {
+                workspace_id: "starter",
+                workflow_name: "after_sale_qa",
+                consecutive_failures: 3,
+                suspended: true,
+                suspended_at: "2026-12-21T11:35:00Z",
+                last_failure_trace_id: "trc_failed_seed_1",
+                last_failure_error: "Citation check failed",
+                last_failure_at: "2026-12-21T11:30:01Z",
+                updated_at: "2026-12-21T11:35:00Z",
+              };
+              return JSON.stringify(parsed);
+            }
+
+            // 3. Inject suspended problem workflow + knowledge gap on Overview
+            if (method === "GET" && path.startsWith("/api/v1/overview/problems")) {
+              return JSON.stringify({ problems: [suspendedProblem] });
+            }
+            if (method === "GET" && path.startsWith("/api/v1/workspaces/starter/knowledge-gaps")) {
+              return JSON.stringify({
+                days: 7,
+                total_unresolved_down: 1,
+                gaps: [
+                  {
+                    group_key: "gap_refund_sla",
+                    sample_question: "What is the international refund SLA?",
+                    count: 2,
+                    signals: { empty: 0, citation: 1, down: 1 },
+                    latest_correction: "Include 7-10 day window for cross-border cards",
+                    latest_runs: [
+                      {
+                        trace_id: "trc_failed_seed_1",
+                        workflow_name: "after_sale_qa",
+                        started_at: "2026-12-21T11:30:00Z",
+                        actor: { kind: "user", label: "Operator" },
+                        feedback_id: "fb_gap_1",
+                      },
+                    ],
+                    feedback_ids: ["fb_gap_1"],
+                  },
+                ],
+              });
+            }
+
+            // 4. Evolution start endpoint
+            const evolveMatch = path.match(/^\/api\/v1\/workspaces\/starter\/workflows\/([^/]+)\/evolve$/);
+            if (method === "POST" && evolveMatch) {
+              const targetWf = decodeURIComponent(evolveMatch[1]);
+              evolveRequests.push({ workflow: targetWf, body: parsedBody });
+              evolveStarted = true;
+              return JSON.stringify({
+                trace_id: "trc_evolve_1",
+                session_id: "sess_evolve_1",
+                candidate_id: "cand_evolve_1",
+                target_workflow: targetWf,
+              });
+            }
+
+            // 5. Revisions & Candidates endpoints
+            if (method === "GET" && path.startsWith("/api/v1/workspaces/starter/revisions?")) {
+              const qWfMatch = path.match(/[?&]workflow=([^&]+)/);
+              const filterWf = qWfMatch ? decodeURIComponent(qWfMatch[1]) : null;
+              const filtered = filterWf
+                ? revisionsState.filter((r) => r.target_workflow === filterWf)
+                : revisionsState;
+              return JSON.stringify({ revisions: filtered });
+            }
+            if (method === "GET" && path === "/api/v1/workspaces/starter/revisions") {
+              return JSON.stringify({ revisions: revisionsState });
+            }
+            if (method === "POST" && path === "/api/v1/workspaces/starter/revisions/snapshot") {
+              snapshotBodies.push(parsedBody);
+              const snapId = `rev_snap_${snapshotBodies.length}`;
+              const snap: RevisionSummary = {
+                revision_id: snapId,
+                workspace_id: "starter",
+                target_workflow:
+                  typeof parsedBody.workflow === "string" ? parsedBody.workflow : null,
+                kind: "manual",
+                summary:
+                  typeof parsedBody.summary === "string" && parsedBody.summary.trim()
+                    ? parsedBody.summary.trim()
+                    : "Manual snapshot",
+                source_trace_id: null,
+                candidate_id: null,
+                reverted_from_revision_id: null,
+                changed_files: ["workflows/after_sale_qa.md"],
+                verification_passed: true,
+                created_at: "2026-12-21T12:05:00Z",
+              };
+              revisionsState.unshift(snap);
+              const detail: RevisionDetail = {
+                revision: snap,
+                diffs: [],
+                verification: null,
+                files: { "workflows/after_sale_qa.md": "# Snapshot copy" },
+              };
+              revisionDetailsById.set(snapId, detail);
+              return JSON.stringify({ revision: detail });
+            }
+            const revDetailMatch = path.match(/^\/api\/v1\/workspaces\/starter\/revisions\/([^/]+)$/);
+            if (method === "GET" && revDetailMatch) {
+              const rid = decodeURIComponent(revDetailMatch[1]);
+              const detail = revisionDetailsById.get(rid);
+              if (!detail) {
+                throw new Error(JSON.stringify({ error: `Revision ${rid} not found` }));
+              }
+              return JSON.stringify({ revision: detail });
+            }
+            const revertMatch = path.match(
+              /^\/api\/v1\/workspaces\/starter\/revisions\/([^/]+)\/revert$/,
+            );
+            if (method === "POST" && revertMatch) {
+              const rid = decodeURIComponent(revertMatch[1]);
+              revertRequests.push({
+                revisionId: rid,
+                mode: typeof parsedBody.mode === "string" ? parsedBody.mode : undefined,
+              });
+              revertDiscarded = false;
+              return JSON.stringify({ candidate: revertCandidate });
+            }
+            const candPromoteMatch = path.match(
+              /^\/api\/v1\/workspaces\/starter\/candidates\/([^/]+)\/promote$/,
+            );
+            if (method === "POST" && candPromoteMatch) {
+              const cid = decodeURIComponent(candPromoteMatch[1]);
+              promotedCandidateIds.push(cid);
+              revertPromoted = true;
+              const revBack: RevisionSummary = {
+                revision_id: "rev_003",
+                workspace_id: "starter",
+                target_workflow: "after_sale_qa",
+                kind: "reverted",
+                summary: "Reverted rev_002 cleanly",
+                source_trace_id: null,
+                candidate_id: cid,
+                reverted_from_revision_id: "rev_002",
+                changed_files: ["workflows/after_sale_qa.md", "scripts/notify.sh"],
+                verification_passed: true,
+                created_at: "2026-12-21T12:15:00Z",
+              };
+              revisionsState.unshift(revBack);
+              const detail: RevisionDetail = {
+                revision: revBack,
+                diffs: revertCandidate.diffs,
+                verification: revertCandidate.verification,
+                files: { "workflows/after_sale_qa.md": "# after_sale_qa\nAnswer customer question." },
+              };
+              revisionDetailsById.set("rev_003", detail);
+              return JSON.stringify({ revision: detail });
+            }
+            const candDeleteMatch = path.match(
+              /^\/api\/v1\/workspaces\/starter\/candidates\/([^/]+)$/,
+            );
+            if (method === "DELETE" && candDeleteMatch) {
+              discardedCandidateIds.push(decodeURIComponent(candDeleteMatch[1]));
+              revertDiscarded = true;
+              return JSON.stringify({ ok: true });
+            }
+
+            // 6. Sessions, Runs, Approvals for Evolve flow + Failed Seed Run
+            if (method === "GET" && path.startsWith("/api/v1/sessions")) {
+              const raw = await MarkletNative.request(method, path, body);
+              const parsed = JSON.parse(raw) as {
+                sessions?: Array<Record<string, unknown>>;
+                runs?: RunRecord[];
+                total?: number;
+              };
+              const syntheticSessions: Array<Record<string, unknown>> = [];
+              const syntheticRuns: RunRecord[] = [];
+              if (evolveStarted) {
+                const evolveRunCurrent: RunRecord = {
+                  ...evolveRunBase,
+                  status: evolvePhase === "completed" ? "completed" : "waiting_approval",
+                  final_output:
+                    evolvePhase === "completed" ? "Promoted cand_evolve_1 to rev_002" : null,
+                  finished_at: evolvePhase === "completed" ? "2026-12-21T12:02:00Z" : null,
+                };
+                syntheticRuns.push(evolveRunCurrent);
+                syntheticSessions.push({
+                  session_id: "sess_evolve_1",
+                  latest_trace_id: "trc_evolve_1",
+                  workspace_id: "starter",
+                  workspace_name: "Starter",
+                  workflow_name: "builtin.evolve_workflow",
+                  source: "studio",
+                  origin: { kind: "manual" },
+                  status: evolveRunCurrent.status,
+                  run_count: 1,
+                  pending_approvals: evolvePhase === "completed" ? 0 : 1,
+                  input_preview: '{"target_workflow":"after_sale_qa"}',
+                  output_preview: evolvePhase === "completed" ? "Promoted candidate" : "",
+                  total_tokens: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 },
+                  latency_ms: 180,
+                  started_at: "2026-12-21T12:00:00Z",
+                  updated_at: "2026-12-21T12:01:00Z",
+                });
+              }
+              syntheticRuns.push(failedSeedRun);
+              syntheticSessions.push({
+                session_id: "sess_failed_seed_1",
+                latest_trace_id: "trc_failed_seed_1",
+                workspace_id: "starter",
+                workspace_name: "Starter",
+                workflow_name: "after_sale_qa",
+                source: "studio",
+                origin: { kind: "manual" },
+                status: "failed",
+                run_count: 1,
+                pending_approvals: 0,
+                input_preview: '{"question":"What is the refund deadline?"}',
+                output_preview: "",
+                total_tokens: { prompt_tokens: 18, completion_tokens: 8, total_tokens: 26 },
+                latency_ms: 95,
+                started_at: "2026-12-21T11:30:00Z",
+                updated_at: "2026-12-21T11:30:01Z",
+              });
+              const mergedSessions = [...syntheticSessions, ...(parsed.sessions ?? [])];
+              const mergedRuns = [...syntheticRuns, ...(parsed.runs ?? [])];
+              return JSON.stringify({
+                ...parsed,
+                sessions: mergedSessions,
+                runs: mergedRuns,
+                total: mergedSessions.length,
+              });
+            }
+
+            if (method === "GET" && path === "/api/v1/runs/trc_evolve_1") {
+              const approvals: ApprovalRequestRecord[] = [];
+              if (evolvePhase === "escalation") {
+                approvals.push(escApproval);
+              } else if (evolvePhase === "promote") {
+                approvals.push(
+                  { ...escApproval, status: "approved", decided_by: "operator" },
+                  promoteApproval,
+                );
+              } else {
+                approvals.push(
+                  { ...escApproval, status: "approved", decided_by: "operator" },
+                  { ...promoteApproval, status: "approved", decided_by: "operator" },
+                );
+              }
+              const detail: RunDetail = {
+                run: {
+                  ...evolveRunBase,
+                  status: evolvePhase === "completed" ? "completed" : "waiting_approval",
+                  final_output:
+                    evolvePhase === "completed" ? "Promoted cand_evolve_1 to rev_002" : null,
+                  finished_at: evolvePhase === "completed" ? "2026-12-21T12:02:00Z" : null,
+                },
+                steps: [makeStep("trc_evolve_1", "verify_candidate")],
+                approvals,
+                pending_human_inputs: [],
+                sibling_runs: [],
+                child_runs: [],
+              };
+              return JSON.stringify({ detail });
+            }
+
+            if (method === "GET" && path === "/api/v1/runs/trc_failed_seed_1") {
+              const detail: RunDetail = {
+                run: failedSeedRun,
+                steps: [makeStep("trc_failed_seed_1", "answer")],
+                approvals: [],
+                pending_human_inputs: [],
+                sibling_runs: [],
+                child_runs: [],
+              };
+              return JSON.stringify({ detail });
+            }
+
+            if (method === "GET" && path === "/api/v1/approvals") {
+              const pending: ApprovalRequestRecord[] = [];
+              if (evolveStarted && evolvePhase === "escalation") pending.push(escApproval);
+              if (evolveStarted && evolvePhase === "promote") pending.push(promoteApproval);
+              return JSON.stringify({ approvals: pending });
+            }
+
+            if (method === "POST" && path === "/api/v1/approvals/apr_esc_1/decide") {
+              const approved = Boolean(parsedBody.approved);
+              approvalDecisions.push({ id: "apr_esc_1", approved });
+              if (approved) evolvePhase = "promote";
+              return JSON.stringify({ ok: true });
+            }
+
+            if (method === "POST" && path === "/api/v1/approvals/apr_promote_1/decide") {
+              const approved = Boolean(parsedBody.approved);
+              approvalDecisions.push({ id: "apr_promote_1", approved });
+              if (approved) {
+                countingAfterPromote = true;
+                workflowLoadsAfterPromote = 0;
+                toolLoadsAfterPromote = 0;
+                evolvePhase = "completed";
+              }
+              return JSON.stringify({ ok: true });
+            }
+
+            return MarkletNative.request(method, path, body);
+          },
+        },
+      },
+    });
+
+    try {
+      // A. Directory row Evolve trigger & Revisions PageBar trigger
+      await app.waitFor("id:nav-workflows", { timeout: 15_000 });
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:wf-dir-revisions-btn", { timeout: 10_000 });
+      await app.waitFor("id:wf-evolve-after_sale_qa", { timeout: 10_000 });
+      await app.press("id:wf-evolve-after_sale_qa");
+      await app.waitFor("id:workflow-evolve-dialog", { timeout: 10_000 });
+      expect(app.shows("id:evolve-target-workflow-badge")).toBe(true);
+      await app.press("id:evolve-cancel-btn");
+      await app.waitFor("id:workflow-evolve-dialog", { state: "gone", timeout: 10_000 });
+
+      // B. Workflow Editor Evolve & Auto-run Suspension banner -> Submit Evolution -> Run Detail
+      await app.press("id:workflow-item-after_sale_qa");
+      await app.waitFor("id:wf-editor-evolve-btn", { timeout: 10_000 });
+      await app.waitFor("id:wf-editor-revisions-btn", { timeout: 10_000 });
+      await app.waitFor("id:wf-editor-autorun-suspended-banner", { timeout: 10_000 });
+      await app.press("id:wf-editor-suspended-evolve-btn");
+      await app.waitFor("id:workflow-evolve-dialog", { timeout: 10_000 });
+
+      await app.clear("id:evolve-requirement-input");
+      await app.type("id:evolve-requirement-input", "Always cite KB and trigger notification hook");
+      await app.press("id:evolve-sample-input-toggle");
+      await app.waitFor("id:evolve-sample-input-json", { timeout: 5_000 });
+      await app.clear("id:evolve-sample-input-json");
+      await app.paste("id:evolve-sample-input-json", { text: '{"question":"Refund deadline?"}' });
+      await app.press("id:evolve-submit-btn");
+
+      // Should call POST .../evolve and navigate straight to Run Detail!
+      await app.waitFor("id:run-detail-scroll", { timeout: 15_000 });
+      expect(evolveRequests.length).toBe(1);
+      expect(evolveRequests[0]?.workflow).toBe("after_sale_qa");
+      expect(evolveRequests[0]?.body.requirement).toBe(
+        "Always cite KB and trigger notification hook",
+      );
+      expect(evolveRequests[0]?.body.sample_input).toEqual({ question: "Refund deadline?" });
+      // `builtin.evolve_workflow` runs must not display the generic "Evolve" rerun trigger
+      expect(app.shows("id:run-evolve-btn")).toBe(false);
+
+      // C. ApprovalCard 1: `candidate.approve_escalation`
+      await app.waitFor("id:approval-card-apr_esc_1", { timeout: 10_000 });
+      expect(app.shows("id:escalation-review")).toBe(true);
+      expect(app.shows("id:escalation-warning-callout")).toBe(true);
+      expect(app.shows("id:escalation-item-0")).toBe(true);
+      expect(app.shows("id:escalation-item-1")).toBe(true);
+      expect(app.shows("id:approval-edit-args-toggle")).toBe(false);
+      await app.press("id:approve-btn");
+
+      // D. ApprovalCard 2: `candidate.promote` (L1/L2/L3 + intercepted + unexecuted script warning + collapsible diffs)
+      await app.waitFor("id:approval-card-apr_promote_1", { timeout: 10_000 });
+      expect(app.shows("id:candidate-promote-review")).toBe(true);
+      expect(app.shows("id:candidate-promote-verify-summary")).toBe(true);
+      expect(app.shows("id:candidate-promote-verify-affected-workflows")).toBe(true);
+      expect(app.shows("id:candidate-promote-verify-l1")).toBe(true);
+      expect(app.shows("id:candidate-promote-verify-l2")).toBe(true);
+      expect(app.shows("id:candidate-promote-verify-l3")).toBe(true);
+      expect(app.shows("id:candidate-promote-verify-l3-intercepted")).toBe(true);
+      expect(app.shows("id:candidate-promote-verify-unexecuted-scripts-warning")).toBe(true);
+      expect(app.shows("id:candidate-promote-diff-list")).toBe(true);
+      expect(app.shows("id:candidate-promote-diff-body-0")).toBe(true);
+      expect(app.shows("id:approval-edit-args-toggle")).toBe(false);
+
+      // Collapse and re-expand first diff block + inspect raw JSON toggle
+      await app.press("id:candidate-promote-diff-toggle-0");
+      await app.waitFor("id:candidate-promote-diff-body-0", { state: "gone", timeout: 5_000 });
+      await app.press("id:candidate-promote-diff-toggle-0");
+      await app.waitFor("id:candidate-promote-diff-body-0", { timeout: 5_000 });
+      await app.press("id:approval-raw-args-toggle");
+
+      await app.press("id:approve-btn");
+      await app.waitFor("id:approval-card-apr_promote_1", { state: "gone", timeout: 10_000 });
+      await app.waitUntil(
+        () => workflowLoadsAfterPromote >= 1 && toolLoadsAfterPromote >= 1,
+        { timeout: 10_000 },
+      );
+      expect(approvalDecisions).toEqual([
+        { id: "apr_esc_1", approved: true },
+        { id: "apr_promote_1", approved: true },
+      ]);
+
+      // E. Failed Run -> `run-evolve-btn` & `run-exec-evolve-btn` prefill `seed_run_id`
+      await app.press("id:nav-sessions");
+      await app.waitFor("id:run-list-row-trc_failed_seed_1", { timeout: 10_000 });
+      await app.press("id:run-list-row-trc_failed_seed_1");
+      await app.waitFor("id:run-exec-failed-evolve-bar", { timeout: 10_000 });
+      expect(app.shows("id:run-evolve-btn")).toBe(true);
+      await app.press("id:run-exec-evolve-btn");
+      await app.waitFor("id:workflow-evolve-dialog", { timeout: 10_000 });
+      expect(app.shows("id:evolve-seed-run-pill")).toBe(true);
+      await app.press("id:evolve-clear-seed-run-btn");
+      await app.waitFor("id:evolve-seed-run-pill", { state: "gone", timeout: 5_000 });
+      await app.press("id:evolve-cancel-btn");
+      await app.waitFor("id:workflow-evolve-dialog", { state: "gone", timeout: 10_000 });
+
+      // F. Overview Auto-run Suspension banner, Problem workflow menu, Knowledge Gap entry
+      await app.press("id:nav-overview");
+      await app.waitFor("id:overview-autorun-suspended-banner", { timeout: 10_000 });
+      await app.press("id:overview-suspended-evolve-btn");
+      await app.waitFor("id:workflow-evolve-dialog", { timeout: 10_000 });
+      await app.press("id:evolve-cancel-btn");
+      await app.waitFor("id:workflow-evolve-dialog", { state: "gone", timeout: 10_000 });
+
+      await app.waitFor("id:overview-gap-evolve-0", { timeout: 10_000 });
+      await app.press("id:overview-gap-evolve-0");
+      await app.waitFor("id:workflow-evolve-dialog", { timeout: 10_000 });
+      expect(app.shows("id:evolve-seed-gap-pill")).toBe(true);
+      await app.press("id:evolve-cancel-btn");
+      await app.waitFor("id:workflow-evolve-dialog", { state: "gone", timeout: 10_000 });
+
+      await app.press("id:overview-problem-menu-after_sale_qa");
+      await app.waitFor("id:overview-problem-menu-evolve-after_sale_qa", { timeout: 10_000 });
+      await app.press("id:overview-problem-menu-evolve-after_sale_qa");
+      await app.waitFor("id:workflow-evolve-dialog", { timeout: 10_000 });
+      await app.press("id:evolve-cancel-btn");
+      await app.waitFor("id:workflow-evolve-dialog", { state: "gone", timeout: 10_000 });
+
+      // G. WorkflowRevisionsDialog: Snapshot, Inspect Diffs, Stage Revert -> Discard, Stage Revert -> Confirm Revert
+      await app.press("id:overview-suspended-revisions-btn");
+      await app.waitFor("id:workflow-revisions-dialog", { timeout: 10_000 });
+
+      // Switch scope workspace <-> workflow
+      await app.press("id:revisions-scope-workspace");
+      await app.waitFor("id:revision-row-rev_002", { timeout: 10_000 });
+
+      // Create snapshot
+      await app.press("id:revisions-snapshot-btn");
+      await app.waitFor("id:revisions-snapshot-summary-input", { timeout: 5_000 });
+      await app.type("id:revisions-snapshot-summary-input", "Pre-revert checkpoint");
+      await app.press("id:revisions-snapshot-confirm-btn");
+      await app.waitFor("id:revision-row-rev_snap_1", { timeout: 10_000 });
+      expect(snapshotBodies.length).toBe(1);
+
+      // Inspect promoted rev_002 diffs & verification, then stage Undo Revert and Discard
+      await app.press("id:revision-row-rev_002");
+      await app.waitFor("id:revision-detail-verify-summary", { timeout: 10_000 });
+      expect(app.shows("id:revision-diff-list")).toBe(true);
+      await app.press("id:revision-mode-restore");
+      await app.press("id:revision-mode-undo");
+      await app.press("id:revision-revert-btn");
+      await app.waitFor("id:revert-candidate-review", { timeout: 10_000 });
+      expect(app.shows("id:revert-verify-summary")).toBe(true);
+      expect(app.shows("id:revert-verify-affected-workflows")).toBe(true);
+      expect(app.shows("id:revert-diff-list")).toBe(true);
+
+      await app.press("id:revert-discard-btn");
+      await app.waitFor("id:revert-candidate-review", { state: "gone", timeout: 10_000 });
+      expect(revertDiscarded).toBe(true);
+      expect(discardedCandidateIds).toEqual(["cand_revert_1"]);
+
+      // Re-stage Revert and Confirm Revert -> refreshes workflows & tools and appends rev_003
+      workflowLoadsAfterPromote = 0;
+      toolLoadsAfterPromote = 0;
+      await app.press("id:revision-revert-btn");
+      await app.waitFor("id:revert-confirm-btn", { timeout: 10_000 });
+      await app.press("id:revert-confirm-btn");
+      await app.waitFor("id:revert-candidate-review", { state: "gone", timeout: 10_000 });
+      await app.waitFor("id:revision-row-rev_003", { timeout: 10_000 });
+      await app.waitUntil(
+        () => workflowLoadsAfterPromote >= 1 && toolLoadsAfterPromote >= 1,
+        { timeout: 10_000 },
+      );
+      expect(revertPromoted).toBe(true);
+      expect(promotedCandidateIds).toEqual(["cand_revert_1"]);
+      expect(revertRequests.length).toBe(2);
+      expect(baselineWorkflowLoads).toBeGreaterThanOrEqual(1);
+      expect(baselineToolLoads).toBeGreaterThanOrEqual(1);
+    } finally {
+      app.dispose();
+    }
+  },
+  60_000,
+);
+
 
 
 

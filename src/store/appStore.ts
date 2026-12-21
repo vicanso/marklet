@@ -264,6 +264,15 @@ export {
   isWindowVisible,
   isWorkflowChooserOpen,
   isWorkflowEditorOpen,
+  isEvolveDialogOpen,
+  getEvolveLaunchIntent,
+  isRevisionsDialogOpen,
+  getRevisionsLaunchIntent,
+  getRevisions,
+  isRevisionsLoading,
+  getSelectedRevisionDetail,
+  getStagedRevertCandidate,
+  getActiveCandidateById,
   setActorsYamlDraft,
   setCommandPaletteOpen,
   setConnectionsYamlDraft,
@@ -306,6 +315,21 @@ export {
   upsertConnection,
   upsertKnowledgeDocument,
 } from "./connectionsSlice";
+export {
+  closeEvolveDialog,
+  closeRevisionsDialog,
+  createRevisionSnapshot,
+  discardCandidate,
+  evolveWorkflow,
+  fetchCandidate,
+  fetchRevisionDetail,
+  openEvolveDialog,
+  openRevisionsDialog,
+  promoteCandidate,
+  refreshAfterCandidatePromotion,
+  refreshRevisions,
+  stageRevisionRevert,
+} from "./evolutionSlice";
 export {
   type BackgroundDirtyFlags,
   TRAY_RUNNING_DELAY_MS,
@@ -794,6 +818,10 @@ export async function selectWorkspace(workspaceId: string) {
     storeSignals.panelEmptyDrawerOpen.set(false);
     storeSignals.panelAutoCollapsed.set(false);
     storeSignals.activePanelName.set(null);
+    storeSignals.revisions.set([]);
+    storeSignals.selectedRevisionDetail.set(null);
+    storeSignals.stagedRevertCandidate.set(null);
+    storeSignals.activeCandidateById.set({});
   });
   await loadWorkspaceResources(workspaceId);
   batch(() => {

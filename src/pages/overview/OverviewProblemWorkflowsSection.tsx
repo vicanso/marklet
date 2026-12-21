@@ -12,6 +12,8 @@ import {
   getActiveWorkspaceId,
   getStatsScope,
   getWorkspaces,
+  openEvolveDialog,
+  openRevisionsDialog,
   openRunDetail,
   openWorkflowEditor,
   openWorkflowRunHistory,
@@ -452,6 +454,52 @@ export function OverviewProblemWorkflowsSection(props: {
                               }
                             >
                               <>
+                                <MenuRow
+                                  icon="sparkles"
+                                  label={L("Evolve Fix", "生成修复候选")}
+                                  testID={
+                                    exiting()
+                                      ? undefined
+                                      : `overview-problem-menu-evolve-${item().workflow_name}`
+                                  }
+                                  onSelect={() => {
+                                    const target = item();
+                                    const sampleObj =
+                                      target.latest_run_input &&
+                                      typeof target.latest_run_input === "object" &&
+                                      !Array.isArray(target.latest_run_input)
+                                        ? (target.latest_run_input as Record<string, unknown>)
+                                        : undefined;
+                                    openEvolveDialog({
+                                      workspaceId: target.workspace_id,
+                                      workflowName: target.workflow_name,
+                                      seedRunId: target.latest_trace_id ?? undefined,
+                                      sampleInput: sampleObj,
+                                      requirement: target.latest_error
+                                        ? L(
+                                            `Fix recurring workflow problem: ${target.latest_error}`,
+                                            `修复工作流异常问题：${target.latest_error}`,
+                                          )
+                                        : "",
+                                    });
+                                  }}
+                                />
+                                <MenuRow
+                                  icon="history"
+                                  label={L("Revisions", "修订历史")}
+                                  testID={
+                                    exiting()
+                                      ? undefined
+                                      : `overview-problem-menu-revisions-${item().workflow_name}`
+                                  }
+                                  onSelect={() =>
+                                    openRevisionsDialog({
+                                      workspaceId: item().workspace_id,
+                                      workflowName: item().workflow_name,
+                                    })
+                                  }
+                                />
+                                <MenuSep />
                                 <MenuRow
                                   icon="edit"
                                   label={L("Open editor", "在编辑器中打开")}

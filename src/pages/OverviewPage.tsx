@@ -23,6 +23,8 @@ import {
   isBooted,
   isSidebarOpen,
   isStatsLoading,
+  openEvolveDialog,
+  openRevisionsDialog,
   refreshApprovals,
   refreshHumanInputs,
   refreshKnowledgeGaps,
@@ -69,6 +71,7 @@ import {
   size,
   spring,
   springTiming,
+  tints,
   tracking,
 } from "../ui";
 import {
@@ -131,6 +134,8 @@ export function OverviewPage() {
 
   const services = () => getServiceStatuses();
   const crashedServices = () => services().filter((s) => s.state === "crashed");
+  const suspendedProblems = () =>
+    getOverviewProblems().filter((p) => p.kind === "autorun_suspended");
 
   const budgetByWorkflowName = () => {
     const map: Record<string, TokenBudgetStatus> = {};
@@ -345,6 +350,96 @@ export function OverviewPage() {
               problemsSectionRef = r;
             }}
           />
+
+          {/* Conditional Auto-run Suspension Fix & Revisions Banner */}
+          <If when={suspendedProblems().length > 0}>
+            {() => {
+              const primary = () => suspendedProblems()[0];
+              const wfTitle = () =>
+                primary().workflow_title?.trim() || primary().workflow_name;
+              return (
+                <View
+                  testID="overview-autorun-suspended-banner"
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 10,
+                    paddingHorizontal: 14,
+                    paddingVertical: 11,
+                    borderRadius: corner.field + 2,
+                    borderCurve: "continuous",
+                    borderWidth: 1,
+                    borderColor: alpha(colors.danger, 0.35),
+                    backgroundColor: tints.danger,
+                  }}
+                >
+                  <View style={{ flex: 1, minWidth: 220, gap: 2 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                      <Icon name="alert" size={15} tint={colors.danger} />
+                      <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.danger }}>
+                        {suspendedProblems().length === 1
+                          ? L(
+                              `Auto-run suspended: ${wfTitle()}`,
+                              `已挂起自动运行：${wfTitle()}`,
+                            )
+                          : L(
+                              `${suspendedProblems().length} auto-runs suspended`,
+                              `${suspendedProblems().length} 个工作流已挂起自动运行`,
+                            )}
+                      </Text>
+                    </View>
+                    <If when={Boolean(primary().latest_error)}>
+                      <Text style={{ fontSize: 12, color: colors.muted, numberOfLines: 1 }}>
+                        {primary().latest_error!}
+                      </Text>
+                    </If>
+                  </View>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon="sparkles"
+                      label={L("Evolve Fix", "生成修复候选")}
+                      testID="overview-suspended-evolve-btn"
+                      onPress={() => {
+                        const target = primary();
+                        openEvolveDialog({
+                          workspaceId: target.workspace_id,
+                          workflowName: target.workflow_name,
+                          seedRunId: target.latest_trace_id ?? undefined,
+                          requirement: target.latest_error
+                            ? L(
+                                `Fix recurring auto-run failure: ${target.latest_error}`,
+                                `修复自动运行连续失败问题：${target.latest_error}`,
+                              )
+                            : L(
+                                "Investigate and fix the recurring auto-run failure.",
+                                "排查并修复导致自动运行连续失败的问题。",
+                              ),
+                        });
+                      }}
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      icon="history"
+                      label={L("Revisions", "修订历史")}
+                      testID="overview-suspended-revisions-btn"
+                      onPress={() => {
+                        const target = primary();
+                        openRevisionsDialog({
+                          workspaceId: target.workspace_id,
+                          workflowName: target.workflow_name,
+                        });
+                      }}
+                    />
+                  </View>
+                </View>
+              );
+            }}
+          </If>
 
           {/* 3. Since last visit (Button counts + notable event rows) */}
           <OverviewSinceLastVisitSection

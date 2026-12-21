@@ -1,4 +1,11 @@
 import { Storage, colorScheme, locale, setColorScheme, signal } from "nsh";
+import type {
+  CandidateStatus,
+  EscalationKind,
+  FileChangeKind,
+  RevertMode,
+  RevisionKind,
+} from "../store/types";
 
 export type LangPref = "system" | "en" | "zh";
 export type Lang = "en" | "zh";
@@ -84,6 +91,81 @@ export function localizeActor(actor?: string | null): string {
   if (!actor || actor === "system") return L("System", "系统");
   if (actor === "studio-user") return L("You (Studio)", "当前用户");
   return actor;
+}
+
+/** Localize workspace revision kind badge (`baseline` / `manual` / `promoted` / `reverted`). */
+export function localizeRevisionKind(kind: RevisionKind | string): string {
+  switch (kind) {
+    case "baseline":
+      return L("Baseline", "基线");
+    case "manual":
+      return L("Snapshot", "手动快照");
+    case "promoted":
+      return L("Promoted", "已切换");
+    case "reverted":
+      return L("Reverted", "已回退");
+    default:
+      return kind;
+  }
+}
+
+/** Localize candidate status badge (`staged` / `verified` / `promoted` / `discarded` / `failed`). */
+export function localizeCandidateStatus(status: CandidateStatus | string): string {
+  switch (status) {
+    case "staged":
+      return L("Staged", "已暂存");
+    case "verified":
+      return L("Verified", "已验证");
+    case "promoted":
+      return L("Promoted", "已切换");
+    case "discarded":
+      return L("Discarded", "已放弃");
+    case "failed":
+      return L("Failed", "未通过");
+    default:
+      return status;
+  }
+}
+
+/** Localize candidate file change kind (`added` / `modified` / `deleted`). */
+export function localizeFileChangeKind(kind: FileChangeKind | string): string {
+  switch (kind) {
+    case "added":
+      return L("Added", "新增");
+    case "modified":
+      return L("Modified", "修改");
+    case "deleted":
+      return L("Deleted", "删除");
+    default:
+      return kind;
+  }
+}
+
+/** Localize candidate tool privilege escalation kind. */
+export function localizeEscalationKind(kind: EscalationKind | string): string {
+  switch (kind) {
+    case "new_host_or_bash_tool":
+      return L("New host or bash tool", "新增宿主机或 Bash 工具");
+    case "runtime_upgraded_to_host":
+      return L("Upgraded to host runtime", "升级为宿主机运行时");
+    case "new_secret_env_binding":
+      return L("New secret env binding", "新增密钥环境变量绑定");
+    case "sandbox_allowed_hosts_widened":
+      return L("Allowed hosts widened", "扩大沙箱外网白名单");
+    case "approval_gate_relaxed":
+      return L("Approval gate relaxed", "放宽审批关口限制");
+    case "side_effect_flag_relaxed":
+      return L("Side-effect flag relaxed", "取消副作用标记");
+    default:
+      return kind;
+  }
+}
+
+/** Localize revision revert mode label. */
+export function localizeRevertMode(mode: RevertMode): string {
+  return mode === "undo_revision"
+    ? L("Undo revision", "撤销此次修订")
+    : L("Restore snapshot", "恢复至此快照");
 }
 
 /** Update and persist the UI language preference. */

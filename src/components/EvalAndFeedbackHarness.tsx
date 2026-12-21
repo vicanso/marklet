@@ -11,6 +11,7 @@ import type {
 } from "../store/types";
 import { colors } from "../ui";
 import { RunExecutionView } from "./RunExecutionView";
+import { WorkflowEvolveDialog } from "./WorkflowEvolveDialog";
 
 const SAMPLE_SUITE: EvalSuiteSummary = {
   workflow: "refund_qa",
@@ -168,22 +169,25 @@ function EvalAndFeedbackHarness() {
   };
 
   return (
-    <Scroll style={{ flex: 1, backgroundColor: colors.background }}>
-      <View style={{ padding: 20, gap: 24 }}>
-        <WorkflowEvalsPanel
-          workflowName="refund_qa"
-          suiteOverride={SAMPLE_SUITE}
-          runsOverride={SAMPLE_RUNS}
-          diagnosticsOverride={[]}
-        />
-        <RunExecutionView
-          detail={SAMPLE_DETAIL}
-          feedbackEntries={feedbackEntries()}
-          onSubmitFeedback={handleSubmit}
-        />
-        <OverviewKnowledgeGapsSection gapsOverride={SAMPLE_GAPS} />
-      </View>
-    </Scroll>
+    <View style={{ flex: 1, backgroundColor: colors.background }}>
+      <Scroll style={{ flex: 1 }}>
+        <View style={{ padding: 20, gap: 24 }}>
+          <WorkflowEvalsPanel
+            workflowName="refund_qa"
+            suiteOverride={SAMPLE_SUITE}
+            runsOverride={SAMPLE_RUNS}
+            diagnosticsOverride={[]}
+          />
+          <RunExecutionView
+            detail={SAMPLE_DETAIL}
+            feedbackEntries={feedbackEntries()}
+            onSubmitFeedback={handleSubmit}
+          />
+          <OverviewKnowledgeGapsSection gapsOverride={SAMPLE_GAPS} />
+        </View>
+      </Scroll>
+      <WorkflowEvolveDialog />
+    </View>
   );
 }
 

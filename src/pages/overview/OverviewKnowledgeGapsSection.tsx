@@ -6,6 +6,7 @@ import {
   getActiveWorkspaceId,
   getKnowledgeGaps,
   isKnowledgeGapsLoading,
+  openEvolveDialog,
   openRunDetail,
   refreshKnowledgeGaps,
   saveRunAsEvalCase,
@@ -31,6 +32,7 @@ import { OverviewKnowledgeGapWriteModal } from "./OverviewKnowledgeGapWriteModal
 
 export interface OverviewKnowledgeGapsSectionProps {
   gapsOverride?: KnowledgeGapsResponse | null;
+  onEvolveGap?: (gap: KnowledgeGapGroup) => void;
 }
 
 /** 30-day Knowledge Gaps aggregation panel with Add-to-Eval, Write-to-KB approval modal, and Dismiss actions. */
@@ -360,6 +362,38 @@ export function OverviewKnowledgeGapsSection(props: OverviewKnowledgeGapsSection
                         label={L("Add to Eval Suite", "加入评测集")}
                         testID={exiting() ? undefined : `overview-gap-add-eval-${liveIdx()}`}
                         onPress={() => void handleAddToEval(gap())}
+                      />
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        icon="sparkles"
+                        label={L("Evolve", "优化修复")}
+                        testID={exiting() ? undefined : `overview-gap-evolve-${liveIdx()}`}
+                        onPress={() => {
+                          const currentGap = gap();
+                          if (props.onEvolveGap) {
+                            props.onEvolveGap(currentGap);
+                            return;
+                          }
+                          const runRef = currentGap.latest_runs[0];
+                          const correction = currentGap.latest_correction?.trim();
+                          openEvolveDialog({
+                            workspaceId: getActiveWorkspaceId(),
+                            workflowName: runRef?.workflow_name,
+                            feedbackId: currentGap.feedback_ids[0],
+                            gapQuery: currentGap.sample_question,
+                            seedRunId: runRef?.trace_id,
+                            requirement: correction
+                              ? L(
+                                  `Fix knowledge gap for "${currentGap.sample_question}": ${correction}`,
+                                  `修复「${currentGap.sample_question}」相关问题：${correction}`,
+                                )
+                              : L(
+                                  `Improve workflow handling for unresolved query: ${currentGap.sample_question}`,
+                                  `改进工作流对未解决问题的处理：${currentGap.sample_question}`,
+                                ),
+                          });
+                        }}
                       />
                       <Button
                         size="sm"

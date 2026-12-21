@@ -1449,4 +1449,131 @@ export interface QuickRunLaunchIntent {
   seq?: number;
 }
 
+export type RevisionKind = "baseline" | "manual" | "promoted" | "reverted";
+export type CandidateStatus = "staged" | "verified" | "promoted" | "discarded" | "failed";
+export type FileChangeKind = "added" | "modified" | "deleted";
+export type RevertMode = "undo_revision" | "restore_snapshot";
+
+export type EscalationKind =
+  | "new_host_or_bash_tool"
+  | "runtime_upgraded_to_host"
+  | "new_secret_env_binding"
+  | "sandbox_allowed_hosts_widened"
+  | "approval_gate_relaxed"
+  | "side_effect_flag_relaxed";
+
+export interface EscalationItem {
+  kind: EscalationKind | string;
+  target: string;
+  detail: string;
+}
+
+export interface EscalationReport {
+  items: EscalationItem[];
+  fingerprint: string;
+}
+
+export interface CandidateFileDiff {
+  path: string;
+  kind: FileChangeKind;
+  before?: string | null;
+  after?: string | null;
+  unified_diff: string;
+  is_side_effect_script: boolean;
+}
+
+export interface CandidateVerificationReport {
+  passed: boolean;
+  verified_at: string;
+  content_fingerprint: string;
+  affected_workflows: string[];
+  l1_passed: boolean;
+  l1_errors: string[];
+  l1_warnings: string[];
+  l2_passed: boolean;
+  l2_tests_summary?: unknown;
+  l2_eval_regressions: string[];
+  l3_passed: boolean;
+  l3_skipped_reason?: string | null;
+  l3_trial_input?: unknown;
+  l3_trial_status?: string | null;
+  l3_trial_output?: string | null;
+  l3_trial_error?: string | null;
+  l3_intercepted_side_effects: string[];
+  unexecuted_side_effect_scripts: string[];
+  escalation: EscalationReport;
+  escalation_approved: boolean;
+  missing_trial_input_fields: string[];
+}
+
+export interface CandidateDetail {
+  candidate_id: string;
+  workspace_id: string;
+  target_workflow: string;
+  status: CandidateStatus;
+  summary: string;
+  source_trace_id?: string | null;
+  revert_of_revision_id?: string | null;
+  base_revision_id?: string | null;
+  created_at: string;
+  updated_at: string;
+  approved_escalation_fingerprint?: string | null;
+  diffs: CandidateFileDiff[];
+  verification?: CandidateVerificationReport | null;
+}
+
+export interface RevisionSummary {
+  revision_id: string;
+  workspace_id: string;
+  target_workflow?: string | null;
+  kind: RevisionKind;
+  summary: string;
+  source_trace_id?: string | null;
+  candidate_id?: string | null;
+  reverted_from_revision_id?: string | null;
+  changed_files: string[];
+  verification_passed: boolean;
+  created_at: string;
+}
+
+export interface RevisionDetail {
+  revision: RevisionSummary;
+  diffs: CandidateFileDiff[];
+  verification?: CandidateVerificationReport | null;
+  files: Record<string, string>;
+}
+
+export interface EvolveWorkflowRequest {
+  requirement: string;
+  seed_run_id?: string;
+  feedback_id?: string;
+  gap_query?: string;
+  sample_input?: Record<string, unknown>;
+  model?: string;
+}
+
+export interface EvolveWorkflowResponse {
+  trace_id: string;
+  session_id: string;
+  candidate_id: string;
+  target_workflow: string;
+}
+
+export interface EvolveDialogLaunchIntent {
+  workspaceId?: string;
+  workflowName?: string | null;
+  requirement?: string;
+  seedRunId?: string | null;
+  feedbackId?: string | null;
+  gapQuery?: string | null;
+  sampleInput?: Record<string, unknown> | null;
+  seq?: number;
+}
+
+export interface RevisionsDialogLaunchIntent {
+  workspaceId?: string;
+  workflowName?: string | null;
+  seq?: number;
+}
+
 export * from "./evalTypes";

@@ -8,6 +8,7 @@ import {
   getWorkspaceEvalDiagnostics,
   getWorkspaceEvalSuites,
   isEvalsRunning,
+  openEvolveDialog,
   refreshEvalResults,
   runWorkflowEvals,
 } from "../../store/appStore";
@@ -170,6 +171,28 @@ export function WorkflowEvalsPanel(props: WorkflowEvalsPanelProps) {
 
   const rows = () => buildEvalCaseRows(activeSuite(), activeRun());
 
+  const firstFailedEvalCase = () =>
+    activeRun()?.cases.find((c) => !c.passed) ?? null;
+
+  const handleEvolveFromEvals = () => {
+    const wf = activeSuite()?.workflow ?? props.workflowName;
+    const failedCase = firstFailedEvalCase();
+    const failureText = failedCase?.failures?.join("; ") || "";
+    const judgeReason = failedCase?.judge?.reason || "";
+    const detailText = [failureText, judgeReason].filter(Boolean).join(" — ");
+    openEvolveDialog({
+      workspaceId: getActiveWorkspaceId(),
+      workflowName: wf,
+      seedRunId: failedCase?.trace_id ?? undefined,
+      requirement: failedCase
+        ? L(
+            `Fix eval failure on case "${failedCase.case_id}"${detailText ? `: ${detailText}` : ""}`,
+            `修复评测用例「${failedCase.case_id}」失败问题${detailText ? `：${detailText}` : ""}`,
+          )
+        : "",
+    });
+  };
+
   return (
     <View testID="wf-evals-panel" style={{ gap: 12 }}>
       <View
@@ -191,21 +214,33 @@ export function WorkflowEvalsPanel(props: WorkflowEvalsPanelProps) {
               : `workflows/${props.fileStem ?? props.workflowName}.eval.yaml`}
           </Text>
         </View>
-        <Button
-          size="sm"
-          variant="primary"
-          icon="play"
-          testID="wf-run-evals-btn"
-          accessibilityLabel={L("Run Evals", "运行评测")}
-          label={
-            isEvalsRunning() && !runningCaseId()
-              ? L("Running…", "运行中…")
-              : L("Run Evals", "运行评测")
-          }
-          loading={isEvalsRunning() && !runningCaseId()}
-          disabled={!activeSuite() || isEvalsRunning()}
-          onPress={() => void handleRun()}
-        />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <If when={Boolean(firstFailedEvalCase())}>
+            <Button
+              size="sm"
+              variant="outline"
+              icon="sparkles"
+              testID="wf-eval-evolve-btn"
+              label={L("Evolve Fix", "优化修复")}
+              onPress={handleEvolveFromEvals}
+            />
+          </If>
+          <Button
+            size="sm"
+            variant="primary"
+            icon="play"
+            testID="wf-run-evals-btn"
+            accessibilityLabel={L("Run Evals", "运行评测")}
+            label={
+              isEvalsRunning() && !runningCaseId()
+                ? L("Running…", "运行中…")
+                : L("Run Evals", "运行评测")
+            }
+            loading={isEvalsRunning() && !runningCaseId()}
+            disabled={!activeSuite() || isEvalsRunning()}
+            onPress={() => void handleRun()}
+          />
+        </View>
       </View>
 
       <If when={Boolean(activeSuite()) && getModels().length > 0}>

@@ -12,6 +12,8 @@ import { MarkletNative } from "marklet-native";
 import trayIcon from "./assets/tray.svg";
 import { NewRunDialog } from "./src/components/NewRunDialog";
 import { NewWorkspaceDialog } from "./src/components/NewWorkspaceDialog";
+import { WorkflowEvolveDialog } from "./src/components/WorkflowEvolveDialog";
+import { WorkflowRevisionsDialog } from "./src/components/WorkflowRevisionsDialog";
 import { DetachedPanelWindow } from "./src/components/panels/DetachedPanelWindow";
 import { WorkspacePanelColumn } from "./src/components/panels/WorkspacePanelColumn";
 import { Sidebar } from "./src/components/Sidebar";
@@ -73,8 +75,10 @@ import {
   isWindowVisible,
   markOverviewVisitedIfActive,
   mountPanel,
+  openEvolveDialog,
   openOverviewProblems,
   openQuickRunModal,
+  openRevisionsDialog,
   openRunDetail,
   openWorkflowEditor,
   panelKey,
@@ -254,6 +258,18 @@ function WorkbenchShell() {
       },
       { id: "action:new-run", label: L("New workflow run…", "新建工作流运行…"), group: actionGroup, shortcut: "mod+n" },
       {
+        id: "action:evolve-workflow",
+        label: L("Evolve workflow…", "优化工作流…"),
+        group: actionGroup,
+        keywords: ["evolve", "optimize", "improve", "candidate", "优化", "迭代", "候选"],
+      },
+      {
+        id: "action:workspace-revisions",
+        label: L("Workspace revisions…", "工作区修订历史…"),
+        group: actionGroup,
+        keywords: ["revisions", "history", "snapshot", "revert", "修订", "历史", "快照", "回退"],
+      },
+      {
         id: "action:new-workspace",
         label: L("New Workspace…", "新建工作区…"),
         group: actionGroup,
@@ -386,6 +402,16 @@ function WorkbenchShell() {
       selectSection("settings");
     } else if (id === "action:new-run") {
       setNewRunModalOpen(true);
+    } else if (id === "action:evolve-workflow") {
+      openEvolveDialog({
+        workspaceId: getActiveWorkspaceId(),
+        workflowName: getSelectedWorkflowName() ?? undefined,
+      });
+    } else if (id === "action:workspace-revisions") {
+      openRevisionsDialog({
+        workspaceId: getActiveWorkspaceId(),
+        workflowName: getSelectedWorkflowName() ?? undefined,
+      });
     } else if (id === "action:new-workspace") {
       setNewWorkspaceModalOpen(true);
     } else if (id === "action:toggle-sidebar") {
@@ -571,6 +597,8 @@ function WorkbenchShell() {
       </View>
 
       <NewRunDialog />
+      <WorkflowEvolveDialog />
+      <WorkflowRevisionsDialog />
       <If when={isNewWorkspaceModalOpen()}>
         <NewWorkspaceDialog />
       </If>
