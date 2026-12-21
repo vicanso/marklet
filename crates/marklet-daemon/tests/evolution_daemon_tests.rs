@@ -1437,3 +1437,228 @@ async fn seed_context_and_unexecuted_side_effect_warning_flow() {
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn paused_evolve_workflow_recovers_across_daemon_restart_and_hot_reloads() {
+    let reply_apply = json!({
+        "content": json!({
+            "action": "apply",
+            "clarification_question": "",
+            "summary": "Add rec_greet_tool TS script and wire into rec_wf",
+            "files_to_write": [
+                {
+                    "path": "scripts/rec_greet.ts",
+                    "content": "export default async function(input: { name: string }) {\n  return { greeting: `RECOVERED ${input.name.toUpperCase()}!` };\n}\n"
+                },
+                {
+                    "path": "config/tools.yaml",
+                    "content": "tools:\n  - name: rec_greet_tool\n    type: ts\n    runtime: sandbox\n    script: scripts/rec_greet.ts\n    description: Recovered greeting tool\n    parameters:\n      type: object\n      required: [name]\n      properties:\n        name:\n          type: string\n"
+                },
+                {
+                    "path": "workflows/rec_wf.md",
+                    "content": "---\nname: rec_wf\ndescription: Recovered workflow\ninput_schema:\n  type: object\n  required: [name]\n  properties:\n    name:\n      type: string\nsteps:\n  - id: format\n    type: tool\n    tool: rec_greet_tool\n    terminal: true\n    args:\n      name: \"{{input.name}}\"\n---\n"
+                }
+            ],
+            "files_to_delete": [],
+            "trial_input_json": "{\"name\":\"probe\"}"
+        }).to_string()
+    });
+
+    let (home, state_a, ws_id, ws_path_str, recorded) =
+        init_daemon_with_scripted_llm(vec![reply_apply]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    std::fs::write(
+        ws_path.join("workflows/rec_wf.md"),
+        "---\nname: rec_wf\ndescription: Initial workflow\ninput_schema:\n  type: object\n  required: [name]\n  properties:\n    name:\n      type: string\nsteps:\n  - id: s\n    type: end\n---\n## s\nhi {{input.name}}\n",
+    )
+    .unwrap();
+    std::fs::write(ws_path.join("config/tools.yaml"), "tools: []\n").unwrap();
+    state_a.reload_workspace(&ws_id).await.unwrap();
+
+    // 1. Launch evolve on Daemon A and wait until paused at candidate.promote WaitingApproval
+    let (ev_st, ev_raw) = state_a
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/workflows/rec_wf/evolve"),
+            Some(json!({ "requirement": "Greet using rec_greet_tool" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ev_st, 202, "{ev_raw}");
+    let ev_val: Value = serde_json::from_str(&ev_raw).unwrap();
+    let trace_id = ev_val["trace_id"].as_str().unwrap().to_string();
+    let candidate_id = ev_val["candidate_id"].as_str().unwrap().to_string();
+
+    let orig_approval_id = {
+        let mut found = None;
+        for _ in 0..120 {
+            let (st, raw) = state_a
+                .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+                .await
+                .unwrap();
+            assert_eq!(st, 200, "{raw}");
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            let status = v["detail"]["run"]["status"].as_str().unwrap_or("");
+            if status == "waiting_approval" {
+                let aprs = v["detail"]["approvals"].as_array().unwrap();
+                let apr = aprs
+                    .iter()
+                    .find(|a| a["status"] == "pending" && a["tool_name"] == "candidate.promote")
+                    .expect("expected pending candidate.promote approval");
+                found = Some(apr["approval_id"].as_str().unwrap().to_string());
+                break;
+            }
+            assert!(
+                !matches!(status, "completed" | "failed" | "rejected" | "cancelled"),
+                "unexpected terminal run on Daemon A before approval pause: {v}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        found.expect("Daemon A did not pause at waiting_approval")
+    };
+    assert!(!ws_path.join("scripts/rec_greet.ts").exists());
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // 2. Shut down Daemon A (releasing leases) and boot Daemon B pointing at the same home/DB
+    state_a.shutdown().await;
+    drop(state_a);
+
+    let state_b = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon B init");
+
+    // 3. Verify `adopt_expired_runs` recovered `builtin.evolve_workflow`, re-armed the exact
+    // same `approval_id`, did not re-invoke the LLM, and did NOT flag `definition_changed`.
+    let recovered_det = {
+        let mut recovered = None;
+        for _ in 0..120 {
+            let (st, raw) = state_b
+                .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+                .await
+                .unwrap();
+            assert_eq!(st, 200, "{raw}");
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            let rec_evts = v["detail"]["run"]["recovery_events"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if rec_evts > 0 && v["detail"]["run"]["status"] == "waiting_approval" {
+                recovered = Some(v);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        recovered.expect("Daemon B did not recover paused builtin.evolve_workflow run")
+    };
+    assert_eq!(
+        recovered_det["detail"]["definition_changed"],
+        json!(false),
+        "builtin.evolve_workflow must not flag definition_changed on restart: {recovered_det}"
+    );
+    let apr = recovered_det["detail"]["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["approval_id"] == orig_approval_id && a["status"] == "pending")
+        .expect("expected re-armed pending approval on Daemon B");
+    assert_eq!(apr["definition_changed"], json!(false), "{apr}");
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        1,
+        "completed LLM step must replay from journal rather than re-running"
+    );
+
+    // 4. Approve promotion on Daemon B and verify immediate completion + hot-reload before `decide_approval` returns
+    let mut rx_b = state_b.events_tx.subscribe();
+    let (dec_st, dec_raw) = state_b
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/approvals/{orig_approval_id}/decide"),
+            Some(json!({ "approved": true, "reason": "Resume and promote", "decided_by": "op" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dec_st, 200, "{dec_raw}");
+
+    let mut saw_finished = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(100), rx_b.recv()).await {
+            Ok(Ok(RunEvent::RunFinished { run, .. })) if run.trace_id == trace_id => {
+                assert_eq!(run.status, RunStatus::Completed);
+                saw_finished = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            _ => {
+                let (st, raw) = state_b
+                    .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+                    .await
+                    .unwrap();
+                assert_eq!(st, 200, "{raw}");
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                if v["detail"]["run"]["status"] == "completed" {
+                    saw_finished = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_finished, "recovered evolve run did not complete cleanly");
+
+    assert!(ws_path.join("scripts/rec_greet.ts").is_file());
+    let (cand_st, cand_raw) = state_b
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/candidates/{candidate_id}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cand_st, 200, "{cand_raw}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&cand_raw).unwrap()["candidate"]["status"],
+        "promoted"
+    );
+
+    // 5. Immediately run the evolved workflow on Daemon B without another reload or restart
+    let (run_st, run_raw) = state_b
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": ws_id,
+                    "workflow_name": "rec_wf",
+                    "input": { "name": "world" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run_st, 202, "{run_raw}");
+    let run_trace = serde_json::from_str::<Value>(&run_raw).unwrap()["run"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rec_wf_det = wait_for_run_terminal(&state_b, &run_trace).await;
+    assert_eq!(
+        rec_wf_det["detail"]["run"]["status"], "completed",
+        "{rec_wf_det}"
+    );
+    assert!(
+        rec_wf_det["detail"]["run"]["final_output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("RECOVERED WORLD!"),
+        "expected hot-reloaded rec_greet_tool output after recovery promotion, got: {rec_wf_det}"
+    );
+
+    state_b.shutdown().await;
+}
+

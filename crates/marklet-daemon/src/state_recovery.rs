@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
+use marklet_core::config::workflow::{resolve_builtin_workflow, ParsedWorkflow};
 use marklet_core::engine::conversation::QueuedRunTicket;
 use marklet_core::engine::events::{
     ApprovalRequestRecord, ApprovalStatus, HumanInputRequestRecord, RunDetail, RunEvent,
@@ -21,7 +22,7 @@ use marklet_core::engine::runner::{
 use marklet_core::store::turso::ExpiredRunRecord;
 use tokio_util::sync::CancellationToken;
 
-use crate::DaemonState;
+use crate::{DaemonState, WorkspaceRuntime};
 
 impl DaemonState {
     /// Periodically renews the executor lease on all unfinished runs owned by this daemon.
@@ -276,16 +277,18 @@ impl DaemonState {
             }
         };
 
-        let mut detail = match self
-            .get_workflow_detail(&item.run.workspace_id, &item.run.workflow_name)
+        let workflow = match self
+            .resolve_workflow_for_recovery(
+                &item.run.workspace_id,
+                &item.run.workflow_name,
+                &rt,
+                true,
+                "recovery",
+            )
             .await
         {
-            Ok(d) => d,
-            Err(err) => {
-                let err_msg = format!(
-                    "replay_diverged: workflow `{}` unavailable during recovery: {err}",
-                    item.run.workflow_name
-                );
+            Ok(wf) => wf,
+            Err(err_msg) => {
                 if let Ok(Some(failed)) = self
                     .store
                     .fail_run_tree_interrupted(&trace_id, &err_msg, "system:interrupted", &now)
@@ -295,39 +298,6 @@ impl DaemonState {
                 }
                 return;
             }
-        };
-        if let Some(ref parsed_wf) = detail.parsed {
-            if self
-                .reconnect_offline_mcp_for_workflow(&item.run.workspace_id, &rt, parsed_wf)
-                .await
-            {
-                if let Ok(refreshed) = self
-                    .get_workflow_detail(&item.run.workspace_id, &item.run.workflow_name)
-                    .await
-                {
-                    detail = refreshed;
-                }
-            }
-        }
-        let Some(workflow) = detail.parsed else {
-            let msgs = detail
-                .diagnostics
-                .into_iter()
-                .map(|d| d.message)
-                .collect::<Vec<_>>()
-                .join("; ");
-            let err_msg = format!(
-                "replay_diverged: workflow `{}` has parse errors during recovery: {msgs}",
-                item.run.workflow_name
-            );
-            if let Ok(Some(failed)) = self
-                .store
-                .fail_run_tree_interrupted(&trace_id, &err_msg, "system:interrupted", &now)
-                .await
-            {
-                self.emit_failed_recovery_run(failed, true).await;
-            }
-            return;
         };
 
         let queued_ticket = if let Some(ref conv_key) = item.run.conversation_key {
@@ -381,6 +351,9 @@ impl DaemonState {
             started_at: item.run.started_at.clone(),
         };
 
+        let (exec_events_tx, fwd_handle) =
+            self.wrap_recovery_events_tx(&workflow, &rt.workspace.id, &item.run.input_json);
+
         let params = ExecuteRunParams {
             trace_id: trace_id.clone(),
             session_id: item.run.session_id.clone(),
@@ -395,7 +368,7 @@ impl DaemonState {
             redactor: rt.redactor.clone(),
             store: self.store.clone(),
             approval_broker: self.approval_broker.clone(),
-            events_tx: self.events_tx.clone(),
+            events_tx: exec_events_tx,
             approval_timeout_ms: self.approval_timeout_ms,
             cancel_token: Some(cancel_token),
             depth: 0,
@@ -423,6 +396,9 @@ impl DaemonState {
         tokio::spawn(async move {
             let res =
                 execute_workflow_run_with_options(params, origin, queued_ticket, exec_opts).await;
+            if let Some(handle) = fwd_handle {
+                let _ = handle.await;
+            }
             if let Err(err) = res {
                 let fail_now = Utc::now().to_rfc3339();
                 let err_msg = if err.starts_with("replay_diverged:")
@@ -486,16 +462,18 @@ impl DaemonState {
             }
         };
 
-        let detail = match self
-            .get_workflow_detail(&item.run.workspace_id, &item.run.workflow_name)
+        let workflow = match self
+            .resolve_workflow_for_recovery(
+                &item.run.workspace_id,
+                &item.run.workflow_name,
+                &rt,
+                false,
+                "queued run adoption",
+            )
             .await
         {
-            Ok(d) => d,
-            Err(err) => {
-                let err_msg = format!(
-                    "replay_diverged: workflow `{}` unavailable during queued run adoption: {err}",
-                    item.run.workflow_name
-                );
+            Ok(wf) => wf,
+            Err(err_msg) => {
                 if let Ok(Some(failed)) = self
                     .store
                     .fail_run_tree_interrupted(&trace_id, &err_msg, "system:interrupted", &now)
@@ -505,26 +483,6 @@ impl DaemonState {
                 }
                 return;
             }
-        };
-        let Some(workflow) = detail.parsed else {
-            let msgs = detail
-                .diagnostics
-                .into_iter()
-                .map(|d| d.message)
-                .collect::<Vec<_>>()
-                .join("; ");
-            let err_msg = format!(
-                "replay_diverged: workflow `{}` has parse errors during queued run adoption: {msgs}",
-                item.run.workflow_name
-            );
-            if let Ok(Some(failed)) = self
-                .store
-                .fail_run_tree_interrupted(&trace_id, &err_msg, "system:interrupted", &now)
-                .await
-            {
-                self.emit_failed_recovery_run(failed, true).await;
-            }
-            return;
         };
 
         let queued_ticket = if let Some(ref conv_key) = item.run.conversation_key {
@@ -584,6 +542,9 @@ impl DaemonState {
             None
         };
 
+        let (exec_events_tx, fwd_handle) =
+            self.wrap_recovery_events_tx(&workflow, &rt.workspace.id, &item.run.input_json);
+
         let params = ExecuteRunParams {
             trace_id: trace_id.clone(),
             session_id: item.run.session_id.clone(),
@@ -598,7 +559,7 @@ impl DaemonState {
             redactor: rt.redactor.clone(),
             store: self.store.clone(),
             approval_broker: self.approval_broker.clone(),
-            events_tx: self.events_tx.clone(),
+            events_tx: exec_events_tx,
             approval_timeout_ms: self.approval_timeout_ms,
             cancel_token: Some(cancel_token),
             depth: 0,
@@ -626,6 +587,9 @@ impl DaemonState {
         tokio::spawn(async move {
             let res =
                 execute_workflow_run_with_options(params, origin, queued_ticket, exec_opts).await;
+            if let Some(handle) = fwd_handle {
+                let _ = handle.await;
+            }
             if let Err(err) = res {
                 let fail_now = Utc::now().to_rfc3339();
                 if let Ok(Some(failed)) = state_c
@@ -645,6 +609,45 @@ impl DaemonState {
             let mut guard = state_c.running_cancels.write().await;
             guard.remove(&trace_id_c);
         });
+    }
+
+    async fn resolve_workflow_for_recovery(
+        &self,
+        workspace_id: &str,
+        workflow_name: &str,
+        rt: &Arc<WorkspaceRuntime>,
+        reconnect_mcp: bool,
+        phase_label: &str,
+    ) -> Result<ParsedWorkflow, String> {
+        if let Some(builtin_wf) = resolve_builtin_workflow(workflow_name) {
+            return Ok(builtin_wf);
+        }
+        let mut detail = self
+            .get_workflow_detail(workspace_id, workflow_name)
+            .await
+            .map_err(|err| {
+                format!("replay_diverged: workflow `{workflow_name}` unavailable during {phase_label}: {err}")
+            })?;
+        if reconnect_mcp
+            && let Some(ref parsed_wf) = detail.parsed
+            && self
+                .reconnect_offline_mcp_for_workflow(workspace_id, rt, parsed_wf)
+                .await
+            && let Ok(refreshed) = self.get_workflow_detail(workspace_id, workflow_name).await
+        {
+            detail = refreshed;
+        }
+        detail.parsed.ok_or_else(|| {
+            let msgs = detail
+                .diagnostics
+                .into_iter()
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!(
+                "replay_diverged: workflow `{workflow_name}` has parse errors during {phase_label}: {msgs}"
+            )
+        })
     }
 
     async fn resolve_workspace_path(&self, workspace_id: &str) -> Option<String> {
@@ -670,6 +673,9 @@ impl DaemonState {
         current_hashes: &mut HashMap<(String, String), Option<String>>,
         stored_hashes: &mut HashMap<String, Option<String>>,
     ) -> bool {
+        if resolve_builtin_workflow(workflow_name).is_some() {
+            return false;
+        }
         let stored = if let Some(val) = stored_hashes.get(trace_id) {
             val.clone()
         } else {
