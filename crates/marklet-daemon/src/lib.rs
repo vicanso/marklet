@@ -10,6 +10,7 @@ mod json;
 mod knowledge_ops;
 mod state_connections;
 mod state_evals;
+mod state_evolution;
 mod state_networks;
 mod state_panels;
 mod state_recovery;
@@ -58,12 +59,12 @@ pub use relay::{
 pub use state_panels::{DaemonPanelEntry, PanelSourceResponse};
 pub use triggers_and_scheduler::{evaluate_schedule_rule_due, ScheduleRuleTickDecision};
 pub use types::{
-    default_daemon_port, DaemonConfig, DaemonDiscovery, ManagedServicesOverview, ModelUsageStats,
-    ModelsOverview, NetworkProfileOverviewItem, NetworksOverview, RunConversationInput,
-    ScheduleItemKind, ScheduleNetworkStatus, ScheduleStatusItem, ScheduleSummary,
-    StartRunHttpRequest, StartRunRequest, StatsOverview, StorageCleanupResult,
-    StorageStatsOverview, ToolsOverview, WorkflowDetail, WorkflowSummary, DEFAULT_DAEMON_PORT,
-    DEFAULT_DEV_DAEMON_PORT,
+    default_daemon_port, DaemonConfig, DaemonDiscovery, EvolveWorkflowRequest,
+    EvolveWorkflowResponse, ManagedServicesOverview, ModelUsageStats, ModelsOverview,
+    NetworkProfileOverviewItem, NetworksOverview, RunConversationInput, ScheduleItemKind,
+    ScheduleNetworkStatus, ScheduleStatusItem, ScheduleSummary, StartRunHttpRequest,
+    StartRunRequest, StatsOverview, StorageCleanupResult, StorageStatsOverview, ToolsOverview,
+    WorkflowDetail, WorkflowSummary, DEFAULT_DAEMON_PORT, DEFAULT_DEV_DAEMON_PORT,
 };
 pub use workspace_runtime::WorkspaceRuntime;
 

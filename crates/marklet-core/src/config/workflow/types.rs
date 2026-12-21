@@ -727,6 +727,8 @@ pub struct ParsedWorkflow {
     pub model: Option<String>,
     #[serde(default)]
     pub is_single_prompt: bool,
+    #[serde(default)]
+    pub is_builtin: bool,
     pub max_tool_steps: usize,
     pub max_workflow_steps: usize,
     #[serde(default = "default_max_depth")]

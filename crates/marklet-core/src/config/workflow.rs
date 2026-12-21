@@ -1,3 +1,4 @@
+mod builtin;
 mod inference;
 mod js_expr;
 mod parser;
@@ -8,6 +9,11 @@ mod validate_core;
 mod validate_graph;
 mod validate_published;
 mod validate_steps;
+
+pub use builtin::{
+    list_builtin_workflows, resolve_builtin_workflow, BUILTIN_EVOLVE_WORKFLOW_MD,
+    BUILTIN_EVOLVE_WORKFLOW_NAME,
+};
 
 pub use inference::{
     collect_workspace_workflow_names, collect_workspace_workflow_names_and_contracts,

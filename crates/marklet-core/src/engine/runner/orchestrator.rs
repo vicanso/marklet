@@ -633,6 +633,14 @@ async fn execute_workflow_steps_loop(
         run_error = Some(msg);
     }
 
+    if run_error.is_none()
+        && !params.workflow.is_builtin
+        && super::candidate_tools::workflow_references_candidate_primitives(&params.workflow)
+    {
+        terminal_status = RunStatus::Failed;
+        run_error = Some(super::candidate_tools::FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string());
+    }
+
     if run_error.is_none() {
         if let Some(eb) = current_eval_sandbox() {
             if let Err(msg) = eb.check_token_cap() {

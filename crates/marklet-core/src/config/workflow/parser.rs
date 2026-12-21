@@ -239,6 +239,7 @@ pub fn parse_workflow_markdown(raw: &str) -> Result<ParsedWorkflow, Vec<Workflow
         published: fm.published,
         model,
         is_single_prompt,
+        is_builtin: false,
         max_tool_steps: fm.max_tool_steps,
         max_workflow_steps: fm.max_workflow_steps,
         max_depth: fm.max_depth,

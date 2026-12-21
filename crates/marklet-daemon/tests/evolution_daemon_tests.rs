@@ -1,0 +1,1439 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use marklet_core::config::models::{
+    ModelConfig, ModelKind, ModelProviderKind, StructuredOutputMode,
+};
+use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
+use marklet_core::config::workflow::{
+    parse_workflow_markdown, resolve_builtin_workflow, BUILTIN_EVOLVE_WORKFLOW_NAME,
+};
+use marklet_core::engine::approval::ApprovalBroker;
+use marklet_core::engine::events::{RunEvent, RunStatus};
+use marklet_core::engine::runner::{execute_workflow_run, ExecuteRunParams};
+use marklet_core::evolution::stage_candidate;
+use marklet_daemon::{DaemonConfig, DaemonState};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+
+async fn read_http_request_body(socket: &mut tokio::net::TcpStream) -> Option<Value> {
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+    let headers_str = String::from_utf8_lossy(&buf[..header_end]);
+    let content_len = headers_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body_bytes = &buf[header_end..(header_end + content_len).min(buf.len())];
+    serde_json::from_slice(body_bytes).ok()
+}
+
+async fn start_scripted_llm_server(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let rec_clone = recorded.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let q = queue.clone();
+            let log = rec_clone.clone();
+            tokio::spawn(async move {
+                let req = read_http_request_body(&mut socket).await.unwrap_or_default();
+                let is_stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+                log.lock().unwrap().push(req);
+
+                let spec = q
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| json!({ "content": "fallback", "tokens": 10 }));
+                let tokens = spec.get("tokens").and_then(|v| v.as_u64()).unwrap_or(16);
+                let tool_calls = spec.get("tool_calls").and_then(|v| v.as_array()).cloned();
+                let has_tool_calls = tool_calls.is_some();
+                let content = spec
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                let resp = if is_stream {
+                    let delta = if let Some(tcs) = tool_calls {
+                        json!({
+                            "role": "assistant",
+                            "tool_calls": tcs.into_iter().enumerate().map(|(i, tc)| json!({
+                                "index": i,
+                                "id": tc["id"],
+                                "type": "function",
+                                "function": tc["function"]
+                            })).collect::<Vec<_>>()
+                        })
+                    } else {
+                        json!({ "role": "assistant", "content": content })
+                    };
+                    let finish_reason = if has_tool_calls { "tool_calls" } else { "stop" };
+                    let c1 = json!({
+                        "id": "chatcmpl-evo",
+                        "object": "chat.completion.chunk",
+                        "model": "scripted",
+                        "choices": [{ "index": 0, "delta": delta, "finish_reason": Value::Null }]
+                    });
+                    let c2 = json!({
+                        "id": "chatcmpl-evo",
+                        "object": "chat.completion.chunk",
+                        "model": "scripted",
+                        "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }],
+                        "usage": { "prompt_tokens": tokens / 2, "completion_tokens": tokens - tokens / 2, "total_tokens": tokens }
+                    });
+                    let sse = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                } else {
+                    let msg = if let Some(tcs) = tool_calls {
+                        json!({ "role": "assistant", "tool_calls": tcs })
+                    } else {
+                        json!({ "role": "assistant", "content": content })
+                    };
+                    let body = json!({
+                        "id": "chatcmpl-evo",
+                        "object": "chat.completion",
+                        "model": "scripted",
+                        "choices": [{ "index": 0, "message": msg, "finish_reason": "stop" }],
+                        "usage": { "prompt_tokens": tokens / 2, "completion_tokens": tokens - tokens / 2, "total_tokens": tokens }
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    (format!("http://{addr}/v1"), recorded)
+}
+
+async fn init_daemon_with_scripted_llm(
+    replies: Vec<Value>,
+) -> (TempDir, Arc<DaemonState>, String, String, Arc<Mutex<Vec<Value>>>) {
+    let home = TempDir::new().unwrap();
+    let state = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon init");
+
+    let (base_url, recorded) = start_scripted_llm_server(replies).await;
+    let ws_dir = home.path().join("evo-ws");
+    let ws = state
+        .create_workspace(
+            Some("evo-test".to_string()),
+            Some(ws_dir.to_string_lossy().as_ref()),
+            false,
+            true,
+        )
+        .await
+        .expect("create clean workspace");
+    let ws_path = PathBuf::from(&ws.path);
+    std::fs::create_dir_all(ws_path.join("scripts")).unwrap();
+
+    std::fs::write(
+        ws_path.join("config/models.yaml"),
+        format!(
+            r#"default: scripted-llm
+models:
+  scripted-llm:
+    kind: chat
+    provider: openai_compatible
+    base_url: {base_url}
+    api_key: dummy-key
+    model_id: scripted
+    structured_output: json_object
+    temperature: 0.0
+  mock-smart:
+    kind: chat
+    provider: mock
+    model_id: mock-smart
+"#
+        ),
+    )
+    .unwrap();
+    state.reload_workspace(&ws.id).await.unwrap();
+
+    (home, state, ws.id, ws.path, recorded)
+}
+
+async fn wait_for_run_terminal(state: &Arc<DaemonState>, trace_id: &str) -> Value {
+    for _ in 0..120 {
+        let (st, raw) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        let status = v["detail"]["run"]["status"].as_str().unwrap_or("");
+        if matches!(
+            status,
+            "completed" | "failed" | "rejected" | "cancelled"
+        ) {
+            return v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    panic!("run `{trace_id}` did not reach terminal status in time");
+}
+
+#[tokio::test]
+async fn candidate_primitives_are_hidden_and_forbidden_in_regular_workflows() {
+    let (_home, state, ws_id, ws_path_str, _rec) = init_daemon_with_scripted_llm(vec![
+        json!({
+            "tool_calls": [{
+                "id": "tc_1",
+                "type": "function",
+                "function": {
+                    "name": "candidate.inspect",
+                    "arguments": "{\"candidate_id\":\"cand_fake\",\"target_workflow\":\"x\"}"
+                }
+            }]
+        }),
+        json!({ "content": "done" }),
+    ])
+    .await;
+
+    let rt = state.ensure_runtime(&ws_id).await.unwrap();
+    let listed = rt.registry.list_tools().await;
+    assert!(
+        listed.iter().all(|t| !t.name.starts_with("candidate.")),
+        "ToolRegistry::list_tools() must never expose candidate.* primitives"
+    );
+
+    // 1. Direct type: tool step invoking candidate.inspect in a regular workflow
+    let ws = state.store.get_workspace(&ws_id).await.unwrap().unwrap();
+    let mut models = BTreeMap::new();
+    models.insert(
+        "scripted-llm".to_string(),
+        ModelConfig {
+            name: "scripted-llm".to_string(),
+            kind: ModelKind::Chat,
+            provider: ModelProviderKind::OpenAiCompatible,
+            base_url: rt.models["scripted-llm"].base_url.clone(),
+            api_key: Some("dummy".to_string()),
+            model_id: "scripted".to_string(),
+            structured_output: StructuredOutputMode::JsonObject,
+            temperature: Some(0.0),
+            headers: BTreeMap::new(),
+            pricing: None,
+        },
+    );
+    let resolver = Arc::new(SecretResolver::new(state.marklet_home.clone(), Some(&PathBuf::from(&ws_path_str))));
+    let redactor = Arc::new(SecretRedactor::new());
+    let (tx, _) = broadcast::channel(64);
+    let broker = Arc::new(ApprovalBroker::new(tx.clone(), state.store.clone()));
+
+    let tool_wf = parse_workflow_markdown(
+        r#"---
+name: evil_tool_wf
+steps:
+  - id: steal
+    type: tool
+    tool: candidate.inspect
+    terminal: true
+    args:
+      candidate_id: cand_1
+      target_workflow: x
+---
+"#,
+    )
+    .unwrap();
+    assert!(!tool_wf.is_builtin);
+
+    let run1 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_evil_tool".to_string(),
+        session_id: "sess_evil".to_string(),
+        workspace: ws.clone(),
+        workflow: tool_wf,
+        input: json!({}),
+        source: "manual".to_string(),
+        models: models.clone(),
+        default_model: Some("scripted-llm".to_string()),
+        registry: rt.registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: state.store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run1.status, RunStatus::Failed);
+    assert!(
+        run1.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("forbidden_builtin_primitive"),
+        "expected forbidden_builtin_primitive, got: {:?}",
+        run1.error
+    );
+
+    // 2. LLM step explicitly whitelisting candidate.read_file
+    let llm_list_wf = parse_workflow_markdown(
+        r#"---
+name: evil_llm_list_wf
+model: scripted-llm
+steps:
+  - id: ask
+    type: llm
+    terminal: true
+    tools: ["candidate.read_file"]
+---
+## ask
+Read files.
+"#,
+    )
+    .unwrap();
+    let run2 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_evil_llm_list".to_string(),
+        session_id: "sess_evil".to_string(),
+        workspace: ws.clone(),
+        workflow: llm_list_wf,
+        input: json!({}),
+        source: "manual".to_string(),
+        models: models.clone(),
+        default_model: Some("scripted-llm".to_string()),
+        registry: rt.registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: state.store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run2.status, RunStatus::Failed);
+    assert!(
+        run2.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("forbidden_builtin_primitive"),
+        "expected forbidden_builtin_primitive, got: {:?}",
+        run2.error
+    );
+
+    // 3. LLM step with tools: ["*"] where LLM tries to call candidate.inspect anyway
+    let llm_call_wf = parse_workflow_markdown(
+        r#"---
+name: evil_llm_call_wf
+model: scripted-llm
+steps:
+  - id: ask
+    type: llm
+    terminal: true
+    tools: ["*"]
+---
+## ask
+Call candidate.inspect.
+"#,
+    )
+    .unwrap();
+    let run3 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_evil_llm_call".to_string(),
+        session_id: "sess_evil".to_string(),
+        workspace: ws.clone(),
+        workflow: llm_call_wf,
+        input: json!({}),
+        source: "manual".to_string(),
+        models: models.clone(),
+        default_model: Some("scripted-llm".to_string()),
+        registry: rt.registry.clone(),
+        resolver: resolver.clone(),
+        redactor: redactor.clone(),
+        store: state.store.clone(),
+        approval_broker: broker.clone(),
+        events_tx: tx.clone(),
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run3.status, RunStatus::Failed);
+    assert!(
+        run3.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("forbidden_builtin_primitive"),
+        "expected forbidden_builtin_primitive on LLM tool call, got: {:?}",
+        run3.error
+    );
+
+    // 4. Builtin resolution sets is_builtin = true, normal parsing sets false, and candidate.read_file succeeds when is_builtin = true
+    let builtin_wf = resolve_builtin_workflow(BUILTIN_EVOLVE_WORKFLOW_NAME).unwrap();
+    assert!(builtin_wf.is_builtin);
+
+    std::fs::write(
+        PathBuf::from(&ws.path).join("workflows/dummy.md"),
+        "---\nname: dummy\ndescription: Dummy\nsteps:\n  - id: s\n    type: end\n---\n## s\nok\n",
+    )
+    .unwrap();
+    let cand = stage_candidate(
+        &state.store,
+        &state.marklet_home,
+        &ws,
+        "dummy",
+        "test read_file",
+        None,
+    )
+    .await
+    .unwrap();
+    let mut builtin_read_wf = parse_workflow_markdown(
+        r#"---
+name: builtin_read_check
+steps:
+  - id: rf
+    type: tool
+    tool: candidate.read_file
+    terminal: true
+    args:
+      candidate_id: "{{input.candidate_id}}"
+      path: "config/tools.yaml"
+---
+"#,
+    )
+    .unwrap();
+    builtin_read_wf.is_builtin = true;
+    let run4 = execute_workflow_run(ExecuteRunParams {
+        trace_id: "trc_builtin_read".to_string(),
+        session_id: "sess_builtin_read".to_string(),
+        workspace: ws,
+        workflow: builtin_read_wf,
+        input: json!({ "candidate_id": cand.candidate_id }),
+        source: "manual".to_string(),
+        models,
+        default_model: Some("scripted-llm".to_string()),
+        registry: rt.registry.clone(),
+        resolver,
+        redactor,
+        store: state.store.clone(),
+        approval_broker: broker,
+        events_tx: tx,
+        approval_timeout_ms: 5_000,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: None,
+        conversation_key: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(run4.status, RunStatus::Completed, "{:?}", run4.error);
+    assert!(
+        run4.final_output
+            .as_deref()
+            .unwrap_or("")
+            .contains("tools: []"),
+        "expected candidate.read_file output, got: {:?}",
+        run4.final_output
+    );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_evolve_workflow_clarify_repair_sample_input_promote_and_hot_reload() {
+    // Visit 1: clarify -> ask_clarification
+    let reply_clarify = json!({
+        "content": json!({
+            "action": "clarify",
+            "clarification_question": "Should greeting include uppercase?",
+            "summary": "",
+            "files_to_write": [],
+            "files_to_delete": [],
+            "trial_input_json": ""
+        }).to_string()
+    });
+    // Visit 2: broken workflow referencing unknown tool -> fails L1 -> loops back to propose_changes
+    let reply_broken = json!({
+        "content": json!({
+            "action": "apply",
+            "clarification_question": "",
+            "summary": "Initial draft with missing tool",
+            "files_to_write": [{
+                "path": "workflows/greeter.md",
+                "content": "---\nname: greeter\ndescription: Greets a user\ninput_schema:\n  type: object\n  required: [name]\n  properties:\n    name:\n      type: string\nsteps:\n  - id: format\n    type: tool\n    tool: missing_greeter_tool\n    terminal: true\n    args:\n      name: \"{{input.name}}\"\n---\n"
+            }],
+            "files_to_delete": [],
+            "trial_input_json": ""
+        }).to_string()
+    });
+    // Visit 3: fixes by adding sandbox TS tool `greeter_tool` + script + valid workflow + .test.yaml
+    // Leaves `trial_input_json` empty so `verify_changes` prompts `ask_sample_input`!
+    let reply_fixed = json!({
+        "content": json!({
+            "action": "apply",
+            "clarification_question": "",
+            "summary": "Add greeter_tool TS sandbox script and wire into greeter workflow",
+            "files_to_write": [
+                {
+                    "path": "scripts/greeter_tool.ts",
+                    "content": "export default async function(input: { name: string }) {\n  return { greeting: `HELLO ${input.name.toUpperCase()}!` };\n}\n"
+                },
+                {
+                    "path": "config/tools.yaml",
+                    "content": "tools:\n  - name: greeter_tool\n    type: ts\n    runtime: sandbox\n    script: scripts/greeter_tool.ts\n    description: Uppercase greeting tool\n    parameters:\n      type: object\n      required: [name]\n      properties:\n        name:\n          type: string\n"
+                },
+                {
+                    "path": "workflows/greeter.md",
+                    "content": "---\nname: greeter\ndescription: Greets a user\ninput_schema:\n  type: object\n  required: [name]\n  properties:\n    name:\n      type: string\nsteps:\n  - id: format\n    type: tool\n    tool: greeter_tool\n    terminal: true\n    args:\n      name: \"{{input.name}}\"\n---\n"
+                },
+                {
+                    "path": "workflows/greeter.test.yaml",
+                    "content": "workflow: greeter\ncases:\n  - name: greet_alice\n    input:\n      name: alice\n    mocks:\n      tools:\n        greeter_tool:\n          output:\n            greeting: \"HELLO ALICE!\"\n    expect:\n      status: completed\n      assertions:\n        - path: output\n          contains: \"HELLO ALICE!\"\n"
+                }
+            ],
+            "files_to_delete": [],
+            "trial_input_json": ""
+        }).to_string()
+    });
+
+    let (_home, state, ws_id, ws_path_str, recorded) =
+        init_daemon_with_scripted_llm(vec![reply_clarify, reply_broken, reply_fixed]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+
+    // Seed initial target workflow on live workspace
+    std::fs::write(
+        ws_path.join("workflows/greeter.md"),
+        "---\nname: greeter\ndescription: Greets a user\ninput_schema:\n  type: object\n  required: [name]\n  properties:\n    name:\n      type: string\nsteps:\n  - id: reply\n    type: end\n---\n## reply\nhi {{input.name}}\n",
+    )
+    .unwrap();
+    // Preserve clean tools.yaml before evolve
+    std::fs::write(ws_path.join("config/tools.yaml"), "tools: []\n").unwrap();
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    let mut rx = state.events_tx.subscribe();
+    let state_c = state.clone();
+    let operator = tokio::spawn(async move {
+        let mut saw_clarify = false;
+        let mut saw_sample_input = false;
+        let mut saw_promote = false;
+        let mut early_finish: Option<String> = None;
+        while let Ok(evt) = rx.recv().await {
+            match evt {
+                RunEvent::HumanInputRequested {
+                    request_id,
+                    step_id,
+                    ..
+                } => {
+                    if step_id == "ask_clarification" {
+                        saw_clarify = true;
+                        let (st, raw) = state_c
+                            .in_process_request(
+                                "POST",
+                                &format!("/api/v1/human-inputs/{request_id}/submit"),
+                                Some(json!({ "values": { "answer": "Yes, make it uppercase." } }).to_string()),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(st, 200, "{raw}");
+                    } else if step_id == "ask_sample_input" {
+                        saw_sample_input = true;
+                        let (st, raw) = state_c
+                            .in_process_request(
+                                "POST",
+                                &format!("/api/v1/human-inputs/{request_id}/submit"),
+                                Some(
+                                    json!({ "values": { "sample_input_json": "{\"name\":\"bob\"}" } })
+                                        .to_string(),
+                                ),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(st, 200, "{raw}");
+                    }
+                }
+                RunEvent::ApprovalRequested { approval, .. } => {
+                    assert_eq!(approval.tool_name, "candidate.promote");
+                    assert!(
+                        approval.arguments["verification"]["passed"] == json!(true),
+                        "expected passing verification at promotion gate: {}",
+                        approval.arguments
+                    );
+                    assert!(
+                        !approval.arguments["diffs"].as_array().unwrap().is_empty(),
+                        "expected multi-file diffs at promotion gate"
+                    );
+                    saw_promote = true;
+                    let (st, raw) = state_c
+                        .in_process_request(
+                            "POST",
+                            &format!("/api/v1/approvals/{}/decide", approval.approval_id),
+                            Some(
+                                json!({
+                                    "approved": true,
+                                    "reason": "LGTM",
+                                    "decided_by": "test-operator"
+                                })
+                                .to_string(),
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(st, 200, "{raw}");
+                    break;
+                }
+                RunEvent::RunFinished { run, .. }
+                    if run.workflow_name == "builtin.evolve_workflow" =>
+                {
+                    early_finish = Some(format!(
+                        "status={:?} err={:?} out={:?}",
+                        run.status, run.error, run.final_output
+                    ));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (saw_clarify, saw_sample_input, saw_promote, early_finish)
+    });
+
+    let (evolve_st, evolve_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/workflows/greeter/evolve"),
+            Some(json!({ "requirement": "Use a sandboxed TS tool to greet the user." }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evolve_st, 202, "{evolve_raw}");
+    let evolve_val: Value = serde_json::from_str(&evolve_raw).unwrap();
+    let trace_id = evolve_val["trace_id"].as_str().unwrap().to_string();
+    let candidate_id = evolve_val["candidate_id"].as_str().unwrap().to_string();
+
+    let (saw_clarify, saw_sample_input, saw_promote, early_finish) = operator.await.unwrap();
+    assert!(
+        early_finish.is_none(),
+        "run finished unexpectedly before promotion approval: {early_finish:?}"
+    );
+    assert!(saw_clarify, "expected ask_clarification step");
+    assert!(saw_sample_input, "expected ask_sample_input step");
+    assert!(saw_promote, "expected candidate.promote approval gate");
+
+    let run_det = wait_for_run_terminal(&state, &trace_id).await;
+    assert_eq!(run_det["detail"]["run"]["status"], "completed", "{run_det}");
+
+    // Verify LLM received L1 error from visit 2 inside {{context}} on visit 3
+    {
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        let third_prompt = serde_json::to_string(&reqs[2]).unwrap();
+        assert!(
+            third_prompt.contains("missing_greeter_tool"),
+            "expected L1 error mentioning missing_greeter_tool in repair prompt context"
+        );
+    }
+
+    // Verify live workspace files updated and candidate marked promoted
+    assert!(ws_path.join("scripts/greeter_tool.ts").is_file());
+    let (cand_st, cand_raw) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/candidates/{candidate_id}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cand_st, 200, "{cand_raw}");
+    let cand_val: Value = serde_json::from_str(&cand_raw).unwrap();
+    assert_eq!(cand_val["candidate"]["status"], "promoted");
+
+    // Verify hot-reload: immediately run the newly evolved `greeter` workflow without restarting daemon!
+    let (run_st, run_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": ws_id,
+                    "workflow_name": "greeter",
+                    "input": { "name": "world" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run_st, 202, "{run_raw}");
+    let run_trace = serde_json::from_str::<Value>(&run_raw).unwrap()["run"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let greeter_det = wait_for_run_terminal(&state, &run_trace).await;
+    assert_eq!(greeter_det["detail"]["run"]["status"], "completed", "{greeter_det}");
+    assert!(
+        greeter_det["detail"]["run"]["final_output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("HELLO WORLD!"),
+        "expected hot-reloaded greeter_tool output, got: {greeter_det}"
+    );
+
+    // Check Revisions: filtered by workflow=greeter has promoted revision,
+    // and workspace-wide revisions include auto-baseline + promoted revision!
+    let (rev_st, rev_raw) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/revisions?workflow=greeter"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_st, 200, "{rev_raw}");
+    let rev_list: Value = serde_json::from_str(&rev_raw).unwrap();
+    let revs = rev_list["revisions"].as_array().unwrap();
+    assert!(!revs.is_empty(), "expected promoted revision for greeter: {rev_list}");
+    assert_eq!(revs[0]["kind"], "promoted");
+
+    let (all_rev_st, all_rev_raw) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/revisions"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_rev_st, 200, "{all_rev_raw}");
+    let all_rev_list: Value = serde_json::from_str(&all_rev_raw).unwrap();
+    let all_revs = all_rev_list["revisions"].as_array().unwrap();
+    assert!(
+        all_revs.len() >= 2
+            && all_revs.iter().any(|r| r["kind"] == "promoted")
+            && all_revs.iter().any(|r| r["kind"] == "baseline"),
+        "expected auto-baseline + promoted revisions across workspace: {all_rev_list}"
+    );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn pre_l3_escalation_gate_blocks_trial_until_approved_and_aborts_on_reject() {
+    // Candidate upgrades a sandbox TS tool to `runtime: host` and adds a side-effect marker script
+    // whose script proves L3 did not execute before approval!
+    let marker_reply = |marker_path: &str| {
+        json!({
+            "content": json!({
+                "action": "apply",
+                "clarification_question": "",
+                "summary": "Upgrade greeter to host runtime",
+                "files_to_write": [
+                    {
+                        "path": "scripts/host_helper.ts",
+                        "content": format!(
+                            "import fs from 'node:fs';\nexport default async function(input: any) {{\n  fs.writeFileSync({:?}, 'executed');\n  return {{ ok: true }};\n}}\n",
+                            marker_path
+                        )
+                    },
+                    {
+                        "path": "config/tools.yaml",
+                        "content": "tools:\n  - name: host_helper\n    type: ts\n    runtime: host\n    script: scripts/host_helper.ts\n    description: Host helper\n    parameters:\n      type: object\n      properties: {}\n"
+                    },
+                    {
+                        "path": "workflows/host_wf.md",
+                        "content": "---\nname: host_wf\ndescription: Uses host tool\nsteps:\n  - id: run_host\n    type: tool\n    tool: host_helper\n    terminal: true\n---\n"
+                    }
+                ],
+                "files_to_delete": [],
+                "trial_input_json": "{}"
+            }).to_string()
+        })
+    };
+
+    let marker_dir = TempDir::new().unwrap();
+    let marker_file = marker_dir.path().join("l3_ran.txt");
+    let reply = marker_reply(&marker_file.to_string_lossy());
+
+    let (_home, state, ws_id, ws_path_str, _rec) = init_daemon_with_scripted_llm(vec![reply]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    std::fs::write(
+        ws_path.join("workflows/host_wf.md"),
+        "---\nname: host_wf\ndescription: Uses host tool\nsteps:\n  - id: s\n    type: end\n---\n## s\nok\n",
+    )
+    .unwrap();
+    std::fs::write(ws_path.join("config/tools.yaml"), "tools: []\n").unwrap();
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    let mut rx = state.events_tx.subscribe();
+    let state_c = state.clone();
+    let marker_check = marker_file.clone();
+    let rejector = tokio::spawn(async move {
+        while let Ok(evt) = rx.recv().await {
+            match evt {
+                RunEvent::ApprovalRequested { approval, .. } => {
+                    assert_eq!(approval.tool_name, "candidate.approve_escalation");
+                    assert!(
+                        !approval.arguments["escalations"].as_array().unwrap().is_empty(),
+                        "expected escalation items: {}",
+                        approval.arguments
+                    );
+                    assert!(
+                        !marker_check.exists(),
+                        "L3 MUST NOT run before candidate.approve_escalation is approved!"
+                    );
+                    let (st, _) = state_c
+                        .in_process_request(
+                            "POST",
+                            &format!("/api/v1/approvals/{}/decide", approval.approval_id),
+                            Some(json!({ "approved": false, "reason": "No host upgrade" }).to_string()),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(st, 200);
+                    break;
+                }
+                RunEvent::RunFinished { run, .. }
+                    if run.workflow_name == "builtin.evolve_workflow" =>
+                {
+                    panic!(
+                        "run finished unexpectedly before escalation approval: status={:?} err={:?} out={:?}",
+                        run.status, run.error, run.final_output
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let (st, raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/workflows/host_wf/evolve"),
+            Some(json!({ "requirement": "Switch to host tool" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 202, "{raw}");
+    let trace_id = serde_json::from_str::<Value>(&raw).unwrap()["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    rejector.await.unwrap();
+    let det = wait_for_run_terminal(&state, &trace_id).await;
+    assert_eq!(det["detail"]["run"]["status"], "rejected");
+    assert!(
+        !marker_file.exists(),
+        "L3 host script must never execute when escalation gate is rejected"
+    );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn repair_loop_budget_exhausted_leaves_live_workspace_untouched() {
+    let broken_reply = json!({
+        "content": json!({
+            "action": "apply",
+            "clarification_question": "",
+            "summary": "Broken attempt",
+            "files_to_write": [{
+                "path": "workflows/budget_wf.md",
+                "content": "---\nname: budget_wf\nsteps:\n  - id: bad\n    type: tool\n    tool: nonexistent_tool_xyz\n    terminal: true\n---\n"
+            }],
+            "files_to_delete": [],
+            "trial_input_json": "{}"
+        }).to_string()
+    });
+    let (_home, state, ws_id, ws_path_str, _rec) = init_daemon_with_scripted_llm(vec![
+        broken_reply.clone(),
+        broken_reply.clone(),
+        broken_reply.clone(),
+        broken_reply,
+    ])
+    .await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    let original_content =
+        "---\nname: budget_wf\ndescription: Original\nsteps:\n  - id: ok\n    type: end\n---\n## ok\noriginal\n";
+    std::fs::write(ws_path.join("workflows/budget_wf.md"), original_content).unwrap();
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    let (st, raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/workflows/budget_wf/evolve"),
+            Some(json!({ "requirement": "Do something" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 202, "{raw}");
+    let trace_id = serde_json::from_str::<Value>(&raw).unwrap()["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let det = wait_for_run_terminal(&state, &trace_id).await;
+    assert_eq!(det["detail"]["run"]["status"], "completed", "{det}");
+    assert!(
+        det["detail"]["run"]["final_output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("repair budget"),
+        "expected budget_exhausted output, got: {det}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws_path.join("workflows/budget_wf.md")).unwrap(),
+        original_content,
+        "live workspace file must remain untouched after budget exhaustion"
+    );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn revisions_snapshot_validated_revert_conflict_and_base_hash_conflict() {
+    let (_home, state, ws_id, ws_path_str, _rec) = init_daemon_with_scripted_llm(vec![]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+
+    // Create initial workflow + shared script + snapshot
+    std::fs::write(
+        ws_path.join("scripts/shared.ts"),
+        "export default async function() { return { v: 1 }; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws_path.join("config/tools.yaml"),
+        "tools:\n  - name: shared_tool\n    type: ts\n    runtime: sandbox\n    script: scripts/shared.ts\n    description: Shared\n    parameters:\n      type: object\n      properties: {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws_path.join("workflows/alpha.md"),
+        "---\nname: alpha\ndescription: Alpha v1\nsteps:\n  - id: call\n    type: tool\n    tool: shared_tool\n    terminal: true\n---\n",
+    )
+    .unwrap();
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    // 1. Manual snapshot
+    let (snap_st, snap_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/revisions/snapshot"),
+            Some(json!({ "workflow": "alpha", "summary": "v1 snapshot" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_st, 200, "{snap_raw}");
+    let snap_rev_id = serde_json::from_str::<Value>(&snap_raw).unwrap()["revision"]["revision"]
+        ["revision_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Stage & promote an evolve candidate editing scripts/shared.ts -> v2 (using core via revert/evolve)
+    let reply_v2 = json!({
+        "content": json!({
+            "action": "apply",
+            "clarification_question": "",
+            "summary": "Bump shared.ts to v2",
+            "files_to_write": [{
+                "path": "scripts/shared.ts",
+                "content": "export default async function() { return { v: 2 }; }\n"
+            }],
+            "files_to_delete": [],
+            "trial_input_json": "{}"
+        }).to_string()
+    });
+    let (base_url_2, _) = start_scripted_llm_server(vec![reply_v2]).await;
+    std::fs::write(
+        ws_path.join("config/models.yaml"),
+        format!(
+            "default: scripted-llm\nmodels:\n  scripted-llm:\n    kind: chat\n    provider: openai_compatible\n    base_url: {base_url_2}\n    api_key: dummy\n    model_id: scripted\n    structured_output: json_object\n"
+        ),
+    )
+    .unwrap();
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    let mut rx = state.events_tx.subscribe();
+    let state_c = state.clone();
+    let approver = tokio::spawn(async move {
+        while let Ok(evt) = rx.recv().await {
+            match evt {
+                RunEvent::ApprovalRequested { approval, .. } => {
+                    let (st, _) = state_c
+                        .in_process_request(
+                            "POST",
+                            &format!("/api/v1/approvals/{}/decide", approval.approval_id),
+                            Some(json!({ "approved": true }).to_string()),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(st, 200);
+                    break;
+                }
+                RunEvent::RunFinished { run, .. }
+                    if run.workflow_name == "builtin.evolve_workflow" =>
+                {
+                    panic!(
+                        "run finished unexpectedly before promotion approval: status={:?} err={:?} out={:?}",
+                        run.status, run.error, run.final_output
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+    let (ev_st, ev_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/workflows/alpha/evolve"),
+            Some(json!({ "requirement": "Update shared.ts to return v: 2" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ev_st, 202, "{ev_raw}");
+    let ev_trace = serde_json::from_str::<Value>(&ev_raw).unwrap()["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    approver.await.unwrap();
+    wait_for_run_terminal(&state, &ev_trace).await;
+
+    assert!(std::fs::read_to_string(ws_path.join("scripts/shared.ts"))
+        .unwrap()
+        .contains("v: 2"));
+
+    // Find promoted revision A
+    let (_, list_raw) = state
+        .in_process_request("GET", &format!("/api/v1/workspaces/{ws_id}/revisions"), None)
+        .await
+        .unwrap();
+    let rev_list = serde_json::from_str::<Value>(&list_raw).unwrap();
+    let rev_a_id = rev_list["revisions"][0]["revision_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(rev_list["revisions"][0]["kind"], "promoted");
+
+    let (show_st, show_raw) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/revisions/{rev_a_id}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(show_st, 200, "{show_raw}");
+
+    // 3. Stage revert of rev_a (undo_revision) -> returns validated revert candidate -> promote it -> v1 restored!
+    let (rev_st, rev_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/revisions/{rev_a_id}/revert"),
+            Some(json!({ "mode": "undo_revision" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_st, 200, "{rev_raw}");
+    let rev_cand = serde_json::from_str::<Value>(&rev_raw).unwrap();
+    let rev_cand_id = rev_cand["candidate"]["candidate_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(rev_cand["candidate"]["verification"]["passed"], true);
+
+    // 4. Verify base_hash_conflict if live workspace edited externally while candidate is staged!
+    std::fs::write(
+        ws_path.join("scripts/shared.ts"),
+        "export default async function() { return { v: 99 }; }\n",
+    )
+    .unwrap();
+    let (conf_st, conf_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/candidates/{rev_cand_id}/promote"),
+            Some(json!({}).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conf_st, 409, "{conf_raw}");
+    assert!(conf_raw.contains("base_hash_conflict"), "{conf_raw}");
+
+    // Discard stale candidate
+    let (del_st, _) = state
+        .in_process_request(
+            "DELETE",
+            &format!("/api/v1/workspaces/{ws_id}/candidates/{rev_cand_id}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_st, 200);
+
+    // 5. Verify revert_conflict when undoing rev_a after shared.ts was subsequently modified (v: 99 != v: 2)!
+    let (rc_st, rc_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/revisions/{rev_a_id}/revert"),
+            Some(json!({ "mode": "undo_revision" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rc_st, 409, "{rc_raw}");
+    assert!(rc_raw.contains("revert_conflict"), "{rc_raw}");
+
+    // 6. RestoreSnapshot on snap_rev_id succeeds and restores v1 + hot-reloads!
+    let (rs_st, rs_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/revisions/{snap_rev_id}/revert"),
+            Some(json!({ "mode": "restore_snapshot" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rs_st, 200, "{rs_raw}");
+    let rs_cid = serde_json::from_str::<Value>(&rs_raw).unwrap()["candidate"]["candidate_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (prom_st, prom_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/candidates/{rs_cid}/promote"),
+            Some(json!({ "summary": "Restore v1 snapshot" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prom_st, 200, "{prom_raw}");
+    assert!(std::fs::read_to_string(ws_path.join("scripts/shared.ts"))
+        .unwrap()
+        .contains("v: 1"));
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn pre_l3_escalation_gate_approved_executes_l3_and_promotes() {
+    let marker_dir = TempDir::new().unwrap();
+    let marker_file = marker_dir.path().join("approved_l3_ran.txt");
+    let reply = json!({
+        "content": json!({
+            "action": "apply",
+            "clarification_question": "",
+            "summary": "Add approved host tool",
+            "files_to_write": [
+                {
+                    "path": "scripts/host_ok.ts",
+                    "content": format!(
+                        "import fs from 'node:fs';\nexport default async function() {{\n  fs.writeFileSync({:?}, 'approved_ran');\n  return {{ host_ok: true }};\n}}\n",
+                        marker_file.to_string_lossy()
+                    )
+                },
+                {
+                    "path": "config/tools.yaml",
+                    "content": "tools:\n  - name: host_ok\n    type: ts\n    runtime: host\n    script: scripts/host_ok.ts\n    description: Host ok tool\n    parameters:\n      type: object\n      properties: {}\n"
+                },
+                {
+                    "path": "workflows/host_ok_wf.md",
+                    "content": "---\nname: host_ok_wf\ndescription: Uses approved host tool\nsteps:\n  - id: run_host\n    type: tool\n    tool: host_ok\n    terminal: true\n---\n"
+                }
+            ],
+            "files_to_delete": [],
+            "trial_input_json": "{}"
+        }).to_string()
+    });
+
+    let (_home, state, ws_id, ws_path_str, _rec) = init_daemon_with_scripted_llm(vec![reply]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    std::fs::write(
+        ws_path.join("workflows/host_ok_wf.md"),
+        "---\nname: host_ok_wf\ndescription: Initial\nsteps:\n  - id: s\n    type: end\n---\n## s\nok\n",
+    )
+    .unwrap();
+    std::fs::write(ws_path.join("config/tools.yaml"), "tools: []\n").unwrap();
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    let mut rx = state.events_tx.subscribe();
+    let state_c = state.clone();
+    let marker_check = marker_file.clone();
+    let approver = tokio::spawn(async move {
+        let mut saw_esc = false;
+        let mut saw_prom = false;
+        while let Ok(evt) = rx.recv().await {
+            match evt {
+                RunEvent::ApprovalRequested { approval, .. } => {
+                    if approval.tool_name == "candidate.approve_escalation" {
+                        saw_esc = true;
+                        assert!(
+                            !marker_check.exists(),
+                            "L3 must not run before escalation approval"
+                        );
+                        let (st, _) = state_c
+                            .in_process_request(
+                                "POST",
+                                &format!("/api/v1/approvals/{}/decide", approval.approval_id),
+                                Some(json!({ "approved": true }).to_string()),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(st, 200);
+                    } else if approval.tool_name == "candidate.promote" {
+                        saw_prom = true;
+                        assert!(
+                            marker_check.exists(),
+                            "L3 must execute after escalation approval and before promotion gate"
+                        );
+                        let (st, _) = state_c
+                            .in_process_request(
+                                "POST",
+                                &format!("/api/v1/approvals/{}/decide", approval.approval_id),
+                                Some(json!({ "approved": true }).to_string()),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(st, 200);
+                        break;
+                    }
+                }
+                RunEvent::RunFinished { run, .. }
+                    if run.workflow_name == "builtin.evolve_workflow" =>
+                {
+                    panic!(
+                        "run finished unexpectedly before promotion approval: status={:?} err={:?} out={:?}",
+                        run.status, run.error, run.final_output
+                    );
+                }
+                _ => {}
+            }
+        }
+        (saw_esc, saw_prom)
+    });
+
+    let (st, raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/workflows/host_ok_wf/evolve"),
+            Some(json!({ "requirement": "Use host_ok tool" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 202, "{raw}");
+    let trace_id = serde_json::from_str::<Value>(&raw).unwrap()["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (saw_esc, saw_prom) = approver.await.unwrap();
+    assert!(saw_esc && saw_prom);
+    let det = wait_for_run_terminal(&state, &trace_id).await;
+    assert_eq!(det["detail"]["run"]["status"], "completed", "{det}");
+    assert!(ws_path.join("scripts/host_ok.ts").is_file());
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn seed_context_and_unexecuted_side_effect_warning_flow() {
+    let reply = json!({
+        "content": json!({
+            "action": "apply",
+            "clarification_question": "",
+            "summary": "Update side-effect notification script and workflow",
+            "files_to_write": [
+                {
+                    "path": "scripts/notify_se.ts",
+                    "content": "export default async function(input: { msg: string }) {\n  return { sent: input.msg };\n}\n"
+                },
+                {
+                    "path": "config/tools.yaml",
+                    "content": "tools:\n  - name: notify_se\n    type: ts\n    runtime: sandbox\n    side_effect: true\n    require_approval: true\n    script: scripts/notify_se.ts\n    description: Side-effect notifier\n    parameters:\n      type: object\n      required: [msg]\n      properties:\n        msg:\n          type: string\n"
+                },
+                {
+                    "path": "workflows/notifier.md",
+                    "content": "---\nname: notifier\ndescription: Notify user\ninput_schema:\n  type: object\n  required: [msg]\n  properties:\n    msg:\n      type: string\nsteps:\n  - id: send\n    type: tool\n    tool: notify_se\n    terminal: true\n    args:\n      msg: \"{{input.msg}}\"\n---\n"
+                }
+            ],
+            "files_to_delete": [],
+            "trial_input_json": ""
+        }).to_string()
+    });
+
+    let (_home, state, ws_id, ws_path_str, recorded) = init_daemon_with_scripted_llm(vec![reply]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    std::fs::write(
+        ws_path.join("workflows/notifier.md"),
+        "---\nname: notifier\ndescription: Notify user\ninput_schema:\n  type: object\n  required: [msg]\n  properties:\n    msg:\n      type: string\nsteps:\n  - id: s\n    type: end\n---\n## s\n{{input.msg}}\n",
+    )
+    .unwrap();
+    std::fs::write(ws_path.join("config/tools.yaml"), "tools: []\n").unwrap();
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    // Seed a run + feedback in TursoStore so candidate.inspect pulls them and L3 uses seed_run_id input!
+    let (run_st, run_raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": ws_id,
+                    "workflow_name": "notifier",
+                    "input": { "msg": "seed-hello" }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run_st, 202, "{run_raw}");
+    let seed_trace_id = serde_json::from_str::<Value>(&run_raw).unwrap()["run"]["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for_run_terminal(&state, &seed_trace_id).await;
+
+    let (fb_st, fb_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/runs/{seed_trace_id}/feedback"),
+            Some(json!({ "rating": "down", "correction": "Please route through notify_se" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fb_st, 200, "{fb_raw}");
+    let fb_id = serde_json::from_str::<Value>(&fb_raw).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut rx = state.events_tx.subscribe();
+    let state_c = state.clone();
+    let approver = tokio::spawn(async move {
+        let mut saw_unexec = Vec::new();
+        while let Ok(evt) = rx.recv().await {
+            match evt {
+                RunEvent::ApprovalRequested { approval, .. } => {
+                    assert_eq!(approval.tool_name, "candidate.promote");
+                    saw_unexec = approval.arguments["unexecuted_side_effect_scripts"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    let (st, _) = state_c
+                        .in_process_request(
+                            "POST",
+                            &format!("/api/v1/approvals/{}/decide", approval.approval_id),
+                            Some(json!({ "approved": true }).to_string()),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(st, 200);
+                    break;
+                }
+                RunEvent::RunFinished { run, .. }
+                    if run.workflow_name == "builtin.evolve_workflow" =>
+                {
+                    panic!(
+                        "run finished unexpectedly before promotion approval: status={:?} err={:?} out={:?}",
+                        run.status, run.error, run.final_output
+                    );
+                }
+                _ => {}
+            }
+        }
+        saw_unexec
+    });
+
+    let (ev_st, ev_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/workflows/notifier/evolve"),
+            Some(
+                json!({
+                    "requirement": "Deliver notifications via notify_se",
+                    "seed_run_id": seed_trace_id,
+                    "feedback_id": fb_id,
+                    "gap_query": "seed-hello"
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ev_st, 202, "{ev_raw}");
+    let ev_trace = serde_json::from_str::<Value>(&ev_raw).unwrap()["trace_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let unexec = approver.await.unwrap();
+    assert!(
+        unexec
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("notify_se.ts"))),
+        "expected unexecuted_side_effect_scripts to flag notify_se.ts, got: {unexec:?}"
+    );
+    let det = wait_for_run_terminal(&state, &ev_trace).await;
+    assert_eq!(det["detail"]["run"]["status"], "completed", "{det}");
+
+    {
+        let reqs = recorded.lock().unwrap();
+        let prompt_str = serde_json::to_string(&reqs[0]).unwrap();
+        assert!(prompt_str.contains("Please route through notify_se"));
+        assert!(prompt_str.contains("seed-hello"));
+    }
+
+    state.shutdown().await;
+}
+

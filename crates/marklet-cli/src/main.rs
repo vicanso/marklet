@@ -1,5 +1,6 @@
 mod commands;
 mod eval_cmd;
+mod evolve_cmd;
 mod run_cmd;
 
 use std::path::PathBuf;
@@ -22,6 +23,10 @@ use commands::{
     cmd_trace, cmd_types,
 };
 use eval_cmd::cmd_eval;
+use evolve_cmd::{
+    cmd_evolve, cmd_revisions_list, cmd_revisions_revert, cmd_revisions_show,
+    cmd_revisions_snapshot, CliRevertMode,
+};
 use run_cmd::cmd_run;
 
 #[derive(Parser)]
@@ -244,10 +249,83 @@ enum Commands {
         #[command(subcommand)]
         action: IdentityCommands,
     },
+    /// Evolve a workflow using the Built-in Workflow (`builtin.evolve_workflow`) with isolated verification
+    Evolve {
+        workflow: String,
+        #[arg(long)]
+        requirement: String,
+        #[arg(long)]
+        from_run: Option<String>,
+        #[arg(long)]
+        sample_input: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        feedback: Option<String>,
+        #[arg(long)]
+        gap_query: Option<String>,
+        #[arg(long)]
+        no_interactive: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect, snapshot, and safely revert workspace Revisions
+    Revisions {
+        #[command(subcommand)]
+        action: RevisionCommands,
+    },
     /// Manage enrolled peer PKI keys and status on a Marklet Hub
     Hub {
         #[command(subcommand)]
         action: HubCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum RevisionCommands {
+    /// List immutable workspace Revisions
+    List {
+        #[arg(long)]
+        workflow: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show detailed diffs and file manifest for a Revision
+    Show {
+        revision_id: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a manual workspace Revision snapshot
+    Snapshot {
+        #[arg(long)]
+        workflow: Option<String>,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stage and validate a Candidate reverting a Revision (pass --yes to promote immediately)
+    Revert {
+        revision_id: String,
+        #[arg(long, value_enum, default_value_t = CliRevertMode::UndoRevision)]
+        mode: CliRevertMode,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -446,6 +524,58 @@ async fn main() {
             } => cmd_identity_init(agent_id, force, json),
             IdentityCommands::Show { json } => cmd_identity_show(json),
         },
+        Commands::Evolve {
+            workflow,
+            requirement,
+            from_run,
+            sample_input,
+            model,
+            workspace,
+            feedback,
+            gap_query,
+            no_interactive,
+            json,
+        } => {
+            cmd_evolve(
+                workflow,
+                requirement,
+                from_run,
+                sample_input,
+                model,
+                workspace,
+                feedback,
+                gap_query,
+                no_interactive,
+                json,
+            )
+            .await
+        }
+        Commands::Revisions { action } => match action {
+            RevisionCommands::List {
+                workflow,
+                limit,
+                workspace,
+                json,
+            } => cmd_revisions_list(workflow, limit, workspace, json).await,
+            RevisionCommands::Show {
+                revision_id,
+                workspace,
+                json,
+            } => cmd_revisions_show(revision_id, workspace, json).await,
+            RevisionCommands::Snapshot {
+                workflow,
+                summary,
+                workspace,
+                json,
+            } => cmd_revisions_snapshot(workflow, summary, workspace, json).await,
+            RevisionCommands::Revert {
+                revision_id,
+                mode,
+                yes,
+                workspace,
+                json,
+            } => cmd_revisions_revert(revision_id, mode, yes, workspace, json).await,
+        },
         Commands::Hub { action } => match action {
             HubCommands::Allow {
                 agent_id,
@@ -472,5 +602,135 @@ async fn main() {
     if let Err(err) = res {
         eprintln!("error: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn cli_parses_evolve_and_revisions_subcommands() {
+        let cli = Cli::try_parse_from([
+            "marklet",
+            "evolve",
+            "after_sale_qa",
+            "--requirement",
+            "Handle refund edge cases",
+            "--from-run",
+            "trc_123",
+            "--sample-input",
+            "{\"order_id\":\"ORD-1\"}",
+            "--model",
+            "mock-smart",
+            "--workspace",
+            "/tmp/ws",
+            "--json",
+        ])
+        .expect("parse evolve");
+        match cli.command {
+            Commands::Evolve {
+                workflow,
+                requirement,
+                from_run,
+                sample_input,
+                model,
+                workspace,
+                json,
+                ..
+            } => {
+                assert_eq!(workflow, "after_sale_qa");
+                assert_eq!(requirement, "Handle refund edge cases");
+                assert_eq!(from_run.as_deref(), Some("trc_123"));
+                assert_eq!(sample_input.as_deref(), Some("{\"order_id\":\"ORD-1\"}"));
+                assert_eq!(model.as_deref(), Some("mock-smart"));
+                assert_eq!(workspace, Some(PathBuf::from("/tmp/ws")));
+                assert!(json);
+            }
+            _ => panic!("expected Evolve command"),
+        }
+
+        let rev_list = Cli::try_parse_from([
+            "marklet",
+            "revisions",
+            "list",
+            "--workflow",
+            "after_sale_qa",
+            "--limit",
+            "10",
+            "--workspace",
+            "/tmp/ws",
+            "--json",
+        ])
+        .expect("parse revisions list");
+        assert!(matches!(
+            rev_list.command,
+            Commands::Revisions {
+                action: RevisionCommands::List { limit: 10, json: true, .. }
+            }
+        ));
+
+        let rev_show = Cli::try_parse_from([
+            "marklet",
+            "revisions",
+            "show",
+            "rev_abc",
+            "--workspace",
+            "/tmp/ws",
+            "--json",
+        ])
+        .expect("parse revisions show");
+        assert!(matches!(
+            rev_show.command,
+            Commands::Revisions {
+                action: RevisionCommands::Show { .. }
+            }
+        ));
+
+        let rev_snap = Cli::try_parse_from([
+            "marklet",
+            "revisions",
+            "snapshot",
+            "--workflow",
+            "after_sale_qa",
+            "--summary",
+            "Manual save",
+            "--workspace",
+            "/tmp/ws",
+            "--json",
+        ])
+        .expect("parse revisions snapshot");
+        assert!(matches!(
+            rev_snap.command,
+            Commands::Revisions {
+                action: RevisionCommands::Snapshot { .. }
+            }
+        ));
+
+        let rev_revert = Cli::try_parse_from([
+            "marklet",
+            "revisions",
+            "revert",
+            "rev_abc",
+            "--mode",
+            "restore_snapshot",
+            "--yes",
+            "--workspace",
+            "/tmp/ws",
+            "--json",
+        ])
+        .expect("parse revisions revert");
+        assert!(matches!(
+            rev_revert.command,
+            Commands::Revisions {
+                action: RevisionCommands::Revert {
+                    mode: CliRevertMode::RestoreSnapshot,
+                    yes: true,
+                    json: true,
+                    ..
+                }
+            }
+        ));
     }
 }

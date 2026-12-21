@@ -547,3 +547,28 @@ pub struct OverviewProblemsResponse {
     pub problems: Vec<ProblemWorkflowItem>,
     pub healthy_autoruns: Vec<HealthyAutorunItem>,
 }
+
+/// Request payload for `POST /api/v1/workspaces/{id}/workflows/{name}/evolve`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EvolveWorkflowRequest {
+    pub requirement: String,
+    #[serde(default)]
+    pub seed_run_id: Option<String>,
+    #[serde(default)]
+    pub feedback_id: Option<String>,
+    #[serde(default)]
+    pub gap_query: Option<String>,
+    #[serde(default)]
+    pub sample_input: Option<Value>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// Response payload for `POST /api/v1/workspaces/{id}/workflows/{name}/evolve`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvolveWorkflowResponse {
+    pub trace_id: String,
+    pub session_id: String,
+    pub candidate_id: String,
+    pub target_workflow: String,
+}

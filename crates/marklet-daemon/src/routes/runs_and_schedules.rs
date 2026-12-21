@@ -590,6 +590,7 @@ pub(super) async fn decide_approval(
     Path(approval_id): Path<String>,
     Json(body): Json<DecideApprovalBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut evt_rx = body.approved.then(|| state.events_tx.subscribe());
     let updated = state
         .approval_broker
         .decide_checked(
@@ -603,6 +604,40 @@ pub(super) async fn decide_approval(
         )
         .await
         .map_err(decide_err)?;
+    if updated.status == marklet_core::engine::events::ApprovalStatus::Approved
+        && updated.tool_name == "candidate.promote"
+        && let Some(ref mut rx) = evt_rx
+    {
+        let trace_id = updated.trace_id.clone();
+        let wait_fut = async {
+            loop {
+                if let Ok(Some(rec)) = state.store.get_run_record(&trace_id).await
+                    && !matches!(
+                        rec.status,
+                        marklet_core::engine::events::RunStatus::Queued
+                            | marklet_core::engine::events::RunStatus::Running
+                            | marklet_core::engine::events::RunStatus::WaitingApproval
+                            | marklet_core::engine::events::RunStatus::WaitingInput
+                    )
+                {
+                    return Some(rec.status);
+                }
+                match rx.recv().await {
+                    Ok(RunEvent::RunFinished { run, .. }) if run.trace_id == trace_id => {
+                        return Some(run.status);
+                    }
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        };
+        if let Ok(Some(marklet_core::engine::events::RunStatus::Completed)) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), wait_fut).await
+        {
+            let _ = state.reload_after_evolution(&updated.workspace_id).await;
+        }
+    }
     Ok(Json(json!({ "approval": updated })))
 }
 

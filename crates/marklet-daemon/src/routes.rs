@@ -1,6 +1,7 @@
 mod connections;
 mod conversations;
 mod evals_and_feedback;
+mod evolution;
 mod identity;
 mod networks;
 mod panels;
@@ -30,6 +31,11 @@ use evals_and_feedback::{
     add_eval_case_route, dismiss_knowledge_gap_route, get_eval_results_route,
     list_knowledge_gaps_route, list_workspace_evals_route, list_workspace_feedback_route,
     run_workspace_eval_route, submit_feedback_route,
+};
+use evolution::{
+    create_revision_snapshot_route, discard_candidate_route, evolve_workflow_route,
+    get_candidate_route, get_revision_route, list_revisions_route, promote_candidate_route,
+    revert_revision_route,
 };
 use identity::{get_identity_route, init_identity_route};
 use networks::{
@@ -102,6 +108,34 @@ pub fn router(state: Arc<DaemonState>) -> Router {
         .route(
             "/api/v1/workspaces/{id}/workflows/{name}/autorun/resume",
             post(resume_workflow_autorun_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/workflows/{name}/evolve",
+            post(evolve_workflow_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/candidates/{candidate_id}",
+            get(get_candidate_route).delete(discard_candidate_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/candidates/{candidate_id}/promote",
+            post(promote_candidate_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/revisions",
+            get(list_revisions_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/revisions/snapshot",
+            post(create_revision_snapshot_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/revisions/{revision_id}",
+            get(get_revision_route),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/revisions/{revision_id}/revert",
+            post(revert_revision_route),
         )
         .route(
             "/api/v1/workspaces/{id}/autorun/skips",

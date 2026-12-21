@@ -338,6 +338,34 @@ pub(super) async fn execute_action_step_core(
     pos_ctx: &StepPositionContext,
 ) -> ActionStepOutcome {
     let step_timer = Instant::now();
+    if !params.workflow.is_builtin
+        && super::candidate_tools::step_references_candidate_primitives(step_def)
+    {
+        let err_msg = super::candidate_tools::FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string();
+        return ActionStepOutcome {
+            status: RunStatus::Failed,
+            error: Some(err_msg),
+            input_summary: step_def.id.clone(),
+            output_text: String::new(),
+            output_json: None,
+            ctx_parsed: None,
+            should_record_output: false,
+            append_evidence: None,
+            resolved_state: Vec::new(),
+            last_output: None,
+            branch_decision: None,
+            reasoning_text: None,
+            child_meta: None,
+            tool_calls: Vec::new(),
+            citations: Vec::new(),
+            token_usage: TokenUsage::default(),
+            run_token_delta: TokenUsage::default(),
+            attempts: 1,
+            latency_ms: step_timer.elapsed().as_millis() as u64,
+            finished_at: Utc::now().to_rfc3339(),
+            aborted: None,
+        };
+    }
     let mut status = RunStatus::Running;
     let mut error: Option<String> = None;
     let mut input_summary = String::new();
