@@ -11,14 +11,20 @@ import {
   Button,
   cardEdge,
   CodeBlock,
+  Collapsible,
   colors,
   corner,
+  DisclosureButton,
   Icon,
   Input,
   JsonDiffBlock,
   pushToast,
   Textarea,
 } from "../ui";
+import {
+  CandidatePromoteReviewBlock,
+  EscalationReviewBlock,
+} from "./CandidateReviewSection";
 import {
   buildPayloadFromSchemaValues,
   inferFieldsFromJsonSchema,
@@ -40,9 +46,14 @@ export function ApprovalCard(props: ApprovalCardProps) {
   const reason = signal("");
   const busy = signal(false);
   const editingArgs = signal(false);
+  const rawPayloadOpen = signal(false);
   const editRawJson = signal("{}");
   const editError = signal<string | null>(null);
   const nowMs = signal(Date.now());
+
+  const isEscalationGate = () => props.approval.tool_name === "candidate.approve_escalation";
+  const isPromoteGate = () => props.approval.tool_name === "candidate.promote";
+  const isCandidateGate = () => isEscalationGate() || isPromoteGate();
 
   const tick = setInterval(() => {
     nowMs.set(Date.now());
@@ -81,6 +92,7 @@ export function ApprovalCard(props: ApprovalCardProps) {
     if (aid === lastAprId) return;
     lastAprId = aid;
     editingArgs.set(false);
+    rawPayloadOpen.set(false);
     resetEditDrafts();
   });
 
@@ -177,6 +189,20 @@ export function ApprovalCard(props: ApprovalCardProps) {
   const deadline = () =>
     isPending() ? formatDeadlineCountdown(props.approval.expires_at, nowMs()) : null;
 
+  const headerTitle = () => {
+    if (isEscalationGate()) {
+      return isPending()
+        ? L("Capability Escalation Approval", "权限升级审批")
+        : L("Capability escalation", "权限升级记录");
+    }
+    if (isPromoteGate()) {
+      return isPending()
+        ? L("Candidate Promotion Approval", "候选变更切换审批")
+        : L("Candidate promotion", "候选变更切换");
+    }
+    return isPending() ? L("Human Approval Required", "需要人工审批") : L("Tool approval", "工具审批");
+  };
+
   const content = (
     <View
       testID={`approval-card-${props.approval.approval_id}`}
@@ -198,7 +224,7 @@ export function ApprovalCard(props: ApprovalCardProps) {
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Icon name="shield" size={16} tint={isPending() ? colors.warn : colors.muted} />
           <Text style={{ flex: 1, fontSize: 14, fontWeight: "600", color: colors.text }}>
-            {isPending() ? L("Human Approval Required", "需要人工审批") : L("Tool approval", "工具审批")}
+            {headerTitle()}
           </Text>
           <Badge label={statusBadgeLabel()} variant={statusBadgeVariant()} />
         </View>
@@ -240,56 +266,94 @@ export function ApprovalCard(props: ApprovalCardProps) {
       </If>
 
       <If
-        when={isPending() && editingArgs()}
+        when={isCandidateGate()}
         else={
           <If
-            when={!isPending() && hasEditedArgsDiff(props.approval.arguments, props.approval.edited_args)}
-            else={<CodeBlock text={argsJson()} />}
+            when={isPending() && editingArgs()}
+            else={
+              <If
+                when={!isPending() && hasEditedArgsDiff(props.approval.arguments, props.approval.edited_args)}
+                else={<CodeBlock text={argsJson()} />}
+              >
+                <JsonDiffBlock
+                  testID="approval-edited-diff"
+                  oldValue={argsJson()}
+                  newValue={formatJsonPretty(props.approval.edited_args)}
+                  language="json"
+                />
+              </If>
+            }
           >
-            <JsonDiffBlock
-              testID="approval-edited-diff"
-              oldValue={argsJson()}
-              newValue={formatJsonPretty(props.approval.edited_args)}
-              language="json"
-            />
+            <View style={{ gap: 8 }}>
+              <If
+                when={schemaFields().length > 0}
+                else={
+                  <Textarea
+                    testID="approval-edit-args-json"
+                    monospace
+                    minHeight={96}
+                    value={editRawJson()}
+                    onChange={(val) => {
+                      editRawJson.set(val);
+                      editError.set(null);
+                    }}
+                  />
+                }
+              >
+                <SchemaInputForm
+                  fields={schemaFields()}
+                  values={editFormValues()}
+                  onChange={(next) => editFormValues.set(next)}
+                  testIdPrefix={`approval-arg-${props.approval.approval_id}`}
+                  resetKey={props.approval.approval_id}
+                />
+              </If>
+              <If when={Boolean(liveDraftJson() && liveDraftJson() !== argsJson())}>
+                <JsonDiffBlock
+                  testID="approval-edit-preview-diff"
+                  oldValue={argsJson()}
+                  newValue={liveDraftJson()!}
+                  maxHeight={150}
+                />
+              </If>
+              <If when={Boolean(editError())}>
+                <Text style={{ fontSize: 12.5, color: colors.danger }}>{editError()!}</Text>
+              </If>
+            </View>
           </If>
         }
       >
         <View style={{ gap: 8 }}>
-          <If
-            when={schemaFields().length > 0}
-            else={
-              <Textarea
-                testID="approval-edit-args-json"
-                monospace
-                minHeight={96}
-                value={editRawJson()}
-                onChange={(val) => {
-                  editRawJson.set(val);
-                  editError.set(null);
-                }}
-              />
-            }
+          <If when={isEscalationGate()}>
+            <EscalationReviewBlock args={props.approval.arguments} />
+          </If>
+          <If when={isPromoteGate()}>
+            <CandidatePromoteReviewBlock args={props.approval.arguments} />
+          </If>
+          <DisclosureButton
+            expanded={rawPayloadOpen()}
+            testID="approval-raw-args-toggle"
+            accessibilityLabel={L("Toggle raw JSON arguments", "展开或收起原始 JSON 参数")}
+            onPress={() => rawPayloadOpen.update((v) => !v)}
+            style={{
+              alignSelf: "flex-start",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingVertical: 2,
+            }}
           >
-            <SchemaInputForm
-              fields={schemaFields()}
-              values={editFormValues()}
-              onChange={(next) => editFormValues.set(next)}
-              testIdPrefix={`approval-arg-${props.approval.approval_id}`}
-              resetKey={props.approval.approval_id}
-            />
-          </If>
-          <If when={Boolean(liveDraftJson() && liveDraftJson() !== argsJson())}>
-            <JsonDiffBlock
-              testID="approval-edit-preview-diff"
-              oldValue={argsJson()}
-              newValue={liveDraftJson()!}
-              maxHeight={150}
-            />
-          </If>
-          <If when={Boolean(editError())}>
-            <Text style={{ fontSize: 12.5, color: colors.danger }}>{editError()!}</Text>
-          </If>
+            <>
+              <Icon name={rawPayloadOpen() ? "chevron-down" : "chevron"} size={12} tint={colors.faint} />
+              <Text style={{ fontSize: 12, color: colors.faint }}>
+                {rawPayloadOpen() ? L("Hide raw JSON", "收起原始 JSON") : L("Raw JSON", "查看原始 JSON")}
+              </Text>
+            </>
+          </DisclosureButton>
+          <Collapsible
+            open={rawPayloadOpen()}
+            content={<CodeBlock text={argsJson()} />}
+          />
         </View>
       </If>
 
@@ -327,18 +391,20 @@ export function ApprovalCard(props: ApprovalCardProps) {
             onChange={(val) => reason.set(val)}
           />
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-            <Button
-              variant="ghost"
-              size="sm"
-              icon="edit"
-              label={editingArgs() ? L("Cancel edit", "取消修改") : L("Edit arguments", "编辑参数")}
-              testID="approval-edit-args-toggle"
-              onPress={() => {
-                const next = !editingArgs();
-                if (next) resetEditDrafts();
-                editingArgs.set(next);
-              }}
-            />
+            <If when={!isCandidateGate()} else={<View />}>
+              <Button
+                variant="ghost"
+                size="sm"
+                icon="edit"
+                label={editingArgs() ? L("Cancel edit", "取消修改") : L("Edit arguments", "编辑参数")}
+                testID="approval-edit-args-toggle"
+                onPress={() => {
+                  const next = !editingArgs();
+                  if (next) resetEditDrafts();
+                  editingArgs.set(next);
+                }}
+              />
+            </If>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <Button
                 variant="outline"

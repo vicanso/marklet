@@ -186,6 +186,55 @@ export function computeDiffStats(oldValue: string, newValue: string): DiffStats 
   return DiffView.stats(oldValue, newValue);
 }
 
+/** Parse `+added`, `-deleted`, and `@@` hunk counts directly from a unified diff string. */
+export function parseUnifiedDiffStats(unifiedDiff: string): {
+  added: number;
+  deleted: number;
+  hunks: number;
+} {
+  let added = 0;
+  let deleted = 0;
+  let hunks = 0;
+  if (!unifiedDiff) return { added, deleted, hunks };
+  for (const line of unifiedDiff.split(/\r?\n/)) {
+    if (line.startsWith("@@")) {
+      hunks += 1;
+    } else if (line.startsWith("+") && !line.startsWith("+++")) {
+      added += 1;
+    } else if (line.startsWith("-") && !line.startsWith("---")) {
+      deleted += 1;
+    }
+  }
+  return { added, deleted, hunks };
+}
+
+function normalizeUnifiedPatch(patch: string, filePath?: string): string | null {
+  const trimmed = patch.trim();
+  if (!trimmed || !trimmed.includes("@@")) return null;
+  if (trimmed.startsWith("diff --git ") || trimmed.startsWith("--- ")) {
+    return patch;
+  }
+  const safePath = (filePath || "file").replace(/^\/+/, "");
+  return `--- a/${safePath}\n+++ b/${safePath}\n${patch}`;
+}
+
+/** Shared DiffView styling for Marklet inset diff cards. */
+function diffViewStyles() {
+  return {
+    side: { backgroundColor: colors.inset },
+    gutter: { backgroundColor: colors.inset },
+    lineNumber: { color: colors.faint },
+    lineNumberAdded: { color: colors.up },
+    lineNumberDeleted: { color: colors.danger },
+    line: { color: colors.text },
+    lineAdded: { backgroundColor: tints.up },
+    lineDeleted: { backgroundColor: tints.danger },
+    indicatorAdded: { color: colors.up },
+    indicatorDeleted: { color: colors.danger },
+    separator: { color: colors.faint, backgroundColor: alpha(colors.text, 0.03) },
+  };
+}
+
 /** Inline structured text/JSON diff viewer backed by `nsh/base`'s `DiffView`. */
 export function JsonDiffBlock(props: {
   oldValue: string;
@@ -251,20 +300,112 @@ export function JsonDiffBlock(props: {
         fontFamily={mono}
         fontSize={12}
         lineHeight={18}
-        styles={{
-          side: { backgroundColor: colors.inset },
-          gutter: { backgroundColor: colors.inset },
-          lineNumber: { color: colors.faint },
-          lineNumberAdded: { color: colors.up },
-          lineNumberDeleted: { color: colors.danger },
-          line: { color: colors.text },
-          lineAdded: { backgroundColor: tints.up },
-          lineDeleted: { backgroundColor: tints.danger },
-          indicatorAdded: { color: colors.up },
-          indicatorDeleted: { color: colors.danger },
-          separator: { color: colors.faint, backgroundColor: alpha(colors.text, 0.03) },
-        }}
+        styles={diffViewStyles()}
       />
+    </View>
+  );
+}
+
+/** Multi-language file diff block supporting `before`/`after` pairs or `unified_diff` patch text. */
+export function UnifiedDiffBlock(props: {
+  filePath?: string;
+  oldValue?: string | null;
+  newValue?: string | null;
+  patch?: string | null;
+  language?: string;
+  maxHeight?: number;
+  testID?: string;
+}) {
+  const hasBeforeAfter = () =>
+    (props.oldValue !== undefined && props.oldValue !== null) ||
+    (props.newValue !== undefined && props.newValue !== null);
+  const normalizedPatch = () =>
+    props.patch ? normalizeUnifiedPatch(props.patch, props.filePath) : null;
+
+  return (
+    <View
+      testID={props.testID}
+      style={{
+        borderRadius: corner.field,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: cardEdge(),
+        backgroundColor: colors.inset,
+        maxHeight: props.maxHeight ?? 260,
+        overflow: "hidden",
+      }}
+    >
+      {() => {
+        if (hasBeforeAfter()) {
+          return (
+            <DiffView
+              oldValue={props.oldValue ?? ""}
+              newValue={props.newValue ?? ""}
+              language={props.language ?? props.filePath ?? "text"}
+              layout="unified"
+              lineNumbers
+              softWrap
+              contextLines={2}
+              fontFamily={mono}
+              fontSize={12}
+              lineHeight={18}
+              styles={diffViewStyles()}
+            />
+          );
+        }
+        const patchStr = normalizedPatch();
+        if (patchStr) {
+          return (
+            <DiffView
+              patch={patchStr}
+              language={props.language ?? props.filePath ?? "text"}
+              layout="unified"
+              lineNumbers
+              softWrap
+              contextLines={2}
+              fontFamily={mono}
+              fontSize={12}
+              lineHeight={18}
+              styles={diffViewStyles()}
+            />
+          );
+        }
+        const lines = (props.patch ?? "").split(/\r?\n/);
+        return (
+          <View selectable style={{ padding: 10, gap: 2 }}>
+            <Each of={lines} key={(_, idx) => String(idx)}>
+              {(line) => {
+                const isAdd = () => line().startsWith("+") && !line().startsWith("+++");
+                const isDel = () => line().startsWith("-") && !line().startsWith("---");
+                const isHunk = () => line().startsWith("@@");
+                return (
+                  <Text
+                    style={{
+                      fontFamily: mono,
+                      fontSize: 12,
+                      lineHeight: 18,
+                      color: isAdd()
+                        ? colors.up
+                        : isDel()
+                          ? colors.danger
+                          : isHunk()
+                            ? colors.info
+                            : colors.code,
+                      backgroundColor: isAdd()
+                        ? tints.up
+                        : isDel()
+                          ? tints.danger
+                          : "transparent",
+                    }}
+                  >
+                    {line() || " "}
+                  </Text>
+                );
+              }}
+            </Each>
+          </View>
+        );
+      }}
     </View>
   );
 }

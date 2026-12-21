@@ -16,6 +16,7 @@ import {
   getPendingHumanInputs,
   getWorkflowDetail,
   getWorkflows,
+  openEvolveDialog,
   openRunDetail,
   startWorkflowRun,
 } from "../store/appStore";
@@ -442,6 +443,10 @@ export interface RunExecutionViewProps {
   fetchChildDetail?: (traceId: string) => Promise<RunDetail>;
   /** Optional handler for "Re-run with same input" actions on recovery failure callouts. */
   onRerun?: () => Promise<void> | void;
+  /** Optional handler for "Evolve from Run" action on failed runs. */
+  onEvolveRun?: (detail: RunDetail) => void;
+  /** Optional handler for "Evolve" action on negative feedback entries. */
+  onEvolveFeedback?: (entry: FeedbackRecord, detail: RunDetail) => void;
 }
 
 export function RunExecutionView(props: RunExecutionViewProps) {
@@ -927,6 +932,78 @@ export function RunExecutionView(props: RunExecutionViewProps) {
         />
       </If>
 
+      {/* Failed Run -> Evolve from Run action */}
+      <If
+        when={
+          props.detail.run.status === "failed" &&
+          !props.detail.run.workflow_name.startsWith("job:") &&
+          props.detail.run.workflow_name !== "builtin.evolve_workflow"
+        }
+      >
+        <View
+          testID="run-exec-failed-evolve-bar"
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 10,
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+            borderRadius: corner.field,
+            borderCurve: "continuous",
+            borderWidth: 1,
+            borderColor: alpha(colors.warn, 0.35),
+            backgroundColor: tints.warn,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 200, gap: 2 }}>
+            <Text style={{ fontSize: 13, fontWeight: "600", color: colors.text }}>
+              {L("This run failed", "本次运行失败")}
+            </Text>
+            <Text style={{ fontSize: 12, color: colors.muted, numberOfLines: 1 }}>
+              {props.detail.run.error?.trim() ||
+                L(
+                  "Generate an isolated Candidate to fix the failure using this run as seed.",
+                  "可基于本次运行记录，在隔离候选中自动生成修复方案并校验。",
+                )}
+            </Text>
+          </View>
+          <Button
+            size="sm"
+            variant="primary"
+            icon="sparkles"
+            label={L("Evolve from Run", "基于此运行优化")}
+            testID="run-exec-evolve-btn"
+            onPress={() => {
+              const d = props.detail;
+              if (props.onEvolveRun) {
+                props.onEvolveRun(d);
+                return;
+              }
+              const sampleObj =
+                d.run.input_json &&
+                typeof d.run.input_json === "object" &&
+                !Array.isArray(d.run.input_json)
+                  ? (d.run.input_json as Record<string, unknown>)
+                  : undefined;
+              openEvolveDialog({
+                workspaceId: d.run.workspace_id,
+                workflowName: d.run.workflow_name,
+                seedRunId: d.run.trace_id,
+                sampleInput: sampleObj,
+                requirement: d.run.error?.trim()
+                  ? L(
+                      `Fix run failure: ${d.run.error.trim()}`,
+                      `修复运行失败问题：${d.run.error.trim()}`,
+                    )
+                  : "",
+              });
+            }}
+          />
+        </View>
+      </If>
+
       {/* Result-First Output ABOVE Execution when completed or output/error/stream is present */}
       <If when={showOutputAboveSteps()}>
         <View testID={props.outputSectionTestID} style={{ gap: props.compact ? 6 : 0 }}>
@@ -977,10 +1054,16 @@ export function RunExecutionView(props: RunExecutionViewProps) {
         <RunFeedbackSection
           traceId={props.detail.run.trace_id}
           workspaceId={props.detail.run.workspace_id}
+          workflowName={props.detail.run.workflow_name}
           actor={props.detail.run.actor ?? undefined}
           compact={props.compact}
           entries={props.feedbackEntries}
           onSubmitFeedback={props.onSubmitFeedback}
+          onEvolveFeedback={
+            props.onEvolveFeedback
+              ? (entry) => props.onEvolveFeedback!(entry, props.detail)
+              : undefined
+          }
         />
       </If>
 

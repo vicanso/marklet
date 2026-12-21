@@ -1,7 +1,7 @@
 import { computed, effect, linkedSignal, signal, Text, View } from "nsh";
 import { L, localizeActor } from "../lib/i18n";
 import { formatLocalClock } from "../lib/time";
-import { getFeedbackForRun, refreshRunFeedback, submitRunFeedback } from "../store/appStore";
+import { getFeedbackForRun, openEvolveDialog, refreshRunFeedback, submitRunFeedback } from "../store/appStore";
 import type { Actor, FeedbackRating, FeedbackRecord } from "../store/types";
 import {
   alpha,
@@ -21,10 +21,12 @@ import {
 export interface RunFeedbackSectionProps {
   traceId: string;
   workspaceId: string;
+  workflowName?: string;
   actor?: Actor;
   compact?: boolean;
   entries?: FeedbackRecord[];
   onSubmitFeedback?: (rating: FeedbackRating, correction?: string) => Promise<void> | void;
+  onEvolveFeedback?: (entry: FeedbackRecord) => void;
 }
 
 /** Terminal-run 👍/👎 feedback controls, correction composer, and submitted feedback log. */
@@ -267,6 +269,36 @@ export function RunFeedbackSection(props: RunFeedbackSectionProps) {
                       <Text style={{ fontSize: 12.5, lineHeight: 18, color: colors.text }}>
                         {entry().correction!}
                       </Text>
+                    </View>
+                  </If>
+                  <If when={entry().rating === "down"}>
+                    <View style={{ flexDirection: "row", justifyContent: "flex-end", paddingTop: 2 }}>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        icon="sparkles"
+                        label={L("Evolve", "优化修复")}
+                        testID={`run-feedback-evolve-${entry().id}`}
+                        onPress={() => {
+                          const item = entry();
+                          if (props.onEvolveFeedback) {
+                            props.onEvolveFeedback(item);
+                            return;
+                          }
+                          openEvolveDialog({
+                            workspaceId: props.workspaceId,
+                            workflowName: props.workflowName,
+                            feedbackId: item.id,
+                            seedRunId: props.traceId,
+                            requirement: item.correction?.trim()
+                              ? L(
+                                  `Address run feedback: ${item.correction.trim()}`,
+                                  `根据用户反馈修复工作流：${item.correction.trim()}`,
+                                )
+                              : "",
+                          });
+                        }}
+                      />
                     </View>
                   </If>
                 </View>

@@ -6,12 +6,14 @@ import type {
   ActorsConfigDiagnostic,
   AppSection,
   ApprovalRequestRecord,
+  CandidateDetail,
   ConnectionConfig,
   ConnectionConfigDiagnostic,
   DaemonHealth,
   EvalFileDiagnostic,
   EvalRunSummary,
   EvalSuiteSummary,
+  EvolveDialogLaunchIntent,
   A2aPeerConfig,
   A2aPeerStatus,
   FeedbackRecord,
@@ -32,6 +34,9 @@ import type {
   PanelStateSnapshot,
   ProblemWorkflowItem,
   QuickRunLaunchIntent,
+  RevisionDetail,
+  RevisionSummary,
+  RevisionsDialogLaunchIntent,
   RunDetail,
   RunRecord,
   RunTestsSummary,
@@ -214,6 +219,16 @@ export const storeSignals = {
   workflowEditorInputMode: signal<"form" | "json">("form"),
   workflowEditorFormFields: signal<Record<string, string>>({}),
   workflowEditorRawJson: signal("{}"),
+
+  evolveDialogOpen: signal(false),
+  evolveLaunchIntent: signal<EvolveDialogLaunchIntent | null>(null),
+  revisionsDialogOpen: signal(false),
+  revisionsLaunchIntent: signal<RevisionsDialogLaunchIntent | null>(null),
+  revisions: signal<RevisionSummary[]>([]),
+  revisionsLoading: signal(false),
+  selectedRevisionDetail: signal<RevisionDetail | null>(null),
+  stagedRevertCandidate: signal<CandidateDetail | null>(null),
+  activeCandidateById: signal<Record<string, CandidateDetail>>({}),
 };
 
 let workflowDraftRevision = 0;
@@ -431,6 +446,16 @@ export const isRunDetailOpen = () => storeSignals.runDetailOpen();
 export const isWorkflowEditorOpen = () => storeSignals.workflowEditorOpen();
 export const isWorkflowChooserOpen = () => storeSignals.workflowChooserOpen();
 export const getSettingsTab = () => storeSignals.settingsTab();
+
+export const isEvolveDialogOpen = () => storeSignals.evolveDialogOpen();
+export const getEvolveLaunchIntent = () => storeSignals.evolveLaunchIntent();
+export const isRevisionsDialogOpen = () => storeSignals.revisionsDialogOpen();
+export const getRevisionsLaunchIntent = () => storeSignals.revisionsLaunchIntent();
+export const getRevisions = () => storeSignals.revisions();
+export const isRevisionsLoading = () => storeSignals.revisionsLoading();
+export const getSelectedRevisionDetail = () => storeSignals.selectedRevisionDetail();
+export const getStagedRevertCandidate = () => storeSignals.stagedRevertCandidate();
+export const getActiveCandidateById = () => storeSignals.activeCandidateById();
 
 export function setWindowVisible(next: boolean) {
   storeSignals.windowVisible.set(next);

@@ -19,6 +19,8 @@ import {
   getWorkflows,
   isSidebarOpen,
   isWorkflowEditorOpen,
+  openEvolveDialog,
+  openRevisionsDialog,
   openWorkflow,
   openWorkflowEditor,
   openWorkflowRunHistory,
@@ -40,12 +42,15 @@ import {
   colors,
   confirmDestructiveAction,
   corner,
+  DropdownMenu,
   duration,
   Empty,
   fill,
   focusRing,
   Icon,
   IconButton,
+  MenuRow,
+  MenuSep,
   mono,
   PageBar,
   press,
@@ -705,30 +710,23 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                             onPress={() => void handleQuickRunFromList(wf())}
                           />
                           <IconButton
+                            icon="sparkles"
+                            size="sm"
+                            label={L("Evolve", "优化")}
+                            testID={`wf-evolve-${wf().name}`}
+                            onPress={() =>
+                              openEvolveDialog({
+                                workspaceId: getActiveWorkspaceId(),
+                                workflowName: wf().name,
+                              })
+                            }
+                          />
+                          <IconButton
                             icon="activity"
                             size="sm"
                             label={L("Run history", "运行记录")}
                             testID={`wf-runs-${wf().name}`}
                             onPress={() => void openWorkflowRunHistory(wf().name)}
-                          />
-                          <IconButton
-                            icon="copy"
-                            size="sm"
-                            label={L("Duplicate", "复制工作流")}
-                            testID={`wf-duplicate-${wf().name}`}
-                            onPress={() => void handleDuplicateWorkflow(wf())}
-                          />
-                          <IconButton
-                            icon="bookmark"
-                            size="sm"
-                            label={L("Save as template", "存为模板")}
-                            testID={`wf-save-template-${wf().name}`}
-                            onPress={() =>
-                              void props.onOpenSaveTemplate({
-                                name: wf().name,
-                                description: wf().description,
-                              })
-                            }
                           />
                           <IconButton
                             icon="trash"
@@ -737,6 +735,50 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                             testID={`wf-delete-${wf().name}`}
                             onPress={() => void handleDeleteWorkflow(wf())}
                           />
+                          <DropdownMenu
+                            placement="bottom"
+                            align="end"
+                            trigger={
+                              <IconButton
+                                icon="more"
+                                size="sm"
+                                hasPopup
+                                label={L("More actions", "更多操作")}
+                                testID={`wf-more-${wf().name}`}
+                              />
+                            }
+                          >
+                            <>
+                              <MenuRow
+                                icon="history"
+                                label={L("Revisions…", "修订历史…")}
+                                testID={`wf-revisions-${wf().name}`}
+                                onSelect={() =>
+                                  openRevisionsDialog({
+                                    workspaceId: getActiveWorkspaceId(),
+                                    workflowName: wf().name,
+                                  })
+                                }
+                              />
+                              <MenuRow
+                                icon="copy"
+                                label={L("Duplicate", "复制工作流")}
+                                testID={`wf-duplicate-${wf().name}`}
+                                onSelect={() => void handleDuplicateWorkflow(wf())}
+                              />
+                              <MenuRow
+                                icon="bookmark"
+                                label={L("Save as template", "存为模板")}
+                                testID={`wf-save-template-${wf().name}`}
+                                onSelect={() =>
+                                  void props.onOpenSaveTemplate({
+                                    name: wf().name,
+                                    description: wf().description,
+                                  })
+                                }
+                              />
+                            </>
+                          </DropdownMenu>
                         </View>
                       </View>
                     );
@@ -756,14 +798,24 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
         sidebarOpen={isSidebarOpen()}
         onOpenSidebar={() => setSidebarOpen(true)}
       >
-        <Button
-          size="sm"
-          variant="primary"
-          icon="plus"
-          label={L("New workflow", "新建工作流")}
-          testID="new-workflow-btn"
-          onPress={props.onOpenNewWorkflow}
-        />
+        <>
+          <Button
+            size="sm"
+            variant="outline"
+            icon="history"
+            label={L("Revisions", "修订历史")}
+            testID="wf-dir-revisions-btn"
+            onPress={() => openRevisionsDialog({ workspaceId: getActiveWorkspaceId() })}
+          />
+          <Button
+            size="sm"
+            variant="primary"
+            icon="plus"
+            label={L("New workflow", "新建工作流")}
+            testID="new-workflow-btn"
+            onPress={props.onOpenNewWorkflow}
+          />
+        </>
       </PageBar>
     </View>
   );

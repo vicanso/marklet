@@ -46,6 +46,7 @@ import {
   isSessionsLoading,
   isSidebarOpen,
   loadMoreSessions,
+  openEvolveDialog,
   openRunDetail,
   openWorkflowEditor,
   refreshSessions,
@@ -1343,7 +1344,13 @@ export function SessionsPage() {
                   onPress={() => void handleCancelRun()}
                 />
               </If>
-              <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
+              <If
+                when={
+                  Boolean(detail()) &&
+                  !detail()!.run.workflow_name.startsWith("job:") &&
+                  detail()!.run.workflow_name !== "builtin.evolve_workflow"
+                }
+              >
                 <Button
                   variant="ghost"
                   size="sm"
@@ -1353,6 +1360,47 @@ export function SessionsPage() {
                   onPress={() =>
                     void openWorkflowEditor(detail()!.run.workflow_name, detail()!.run.workspace_id)
                   }
+                />
+              </If>
+              <If
+                when={
+                  Boolean(detail()) &&
+                  !detail()!.run.workflow_name.startsWith("job:") &&
+                  detail()!.run.workflow_name !== "builtin.evolve_workflow"
+                }
+              >
+                <Button
+                  variant={detail()!.run.status === "failed" ? "primary" : "ghost"}
+                  size="sm"
+                  icon="sparkles"
+                  label={
+                    detail()!.run.status === "failed"
+                      ? L("Evolve from Run", "基于此运行优化")
+                      : L("Evolve", "优化")
+                  }
+                  testID="run-evolve-btn"
+                  onPress={() => {
+                    const d = detail()!;
+                    const sampleObj =
+                      d.run.input_json &&
+                      typeof d.run.input_json === "object" &&
+                      !Array.isArray(d.run.input_json)
+                        ? (d.run.input_json as Record<string, unknown>)
+                        : undefined;
+                    openEvolveDialog({
+                      workspaceId: d.run.workspace_id,
+                      workflowName: d.run.workflow_name,
+                      seedRunId: d.run.trace_id,
+                      sampleInput: sampleObj,
+                      requirement:
+                        d.run.status === "failed" && d.run.error?.trim()
+                          ? L(
+                              `Fix run failure: ${d.run.error.trim()}`,
+                              `修复运行失败问题：${d.run.error.trim()}`,
+                            )
+                          : "",
+                    });
+                  }}
                 />
               </If>
               <Button
@@ -1365,7 +1413,13 @@ export function SessionsPage() {
                 testID="run-rerun-btn"
                 onPress={() => void handleRerun()}
               />
-              <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
+              <If
+                when={
+                  Boolean(detail()) &&
+                  !detail()!.run.workflow_name.startsWith("job:") &&
+                  detail()!.run.workflow_name !== "builtin.evolve_workflow"
+                }
+              >
                 <Button
                   variant="ghost"
                   size="sm"
@@ -1377,7 +1431,13 @@ export function SessionsPage() {
                   onPress={() => void handleSaveAsTest()}
                 />
               </If>
-              <If when={Boolean(detail()) && !detail()!.run.workflow_name.startsWith("job:")}>
+              <If
+                when={
+                  Boolean(detail()) &&
+                  !detail()!.run.workflow_name.startsWith("job:") &&
+                  detail()!.run.workflow_name !== "builtin.evolve_workflow"
+                }
+              >
                 <Button
                   variant="ghost"
                   size="sm"

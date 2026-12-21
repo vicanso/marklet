@@ -44,9 +44,12 @@ import {
   getWorkspaceEvalSuites,
   getWorkspaceTestSuites,
   isSidebarOpen,
+  openEvolveDialog,
+  openRevisionsDialog,
   openWorkflowRunHistory,
   reconnectMcpServer,
   refreshWorkflows,
+  resumeWorkflowAutorun,
   selectSection,
   setSettingsTab,
   setSidebarOpen,
@@ -67,6 +70,7 @@ import {
   DropdownMenu,
   type EditorDiagnostic,
   Empty,
+  Icon,
   IconButton,
   MenuRow,
   MenuSep,
@@ -132,6 +136,7 @@ export interface WorkflowEditorViewProps {
 export function WorkflowEditorView(props: WorkflowEditorViewProps) {
   const problemsOpen = signal(false);
   const reconnectingMcp = signal(false);
+  const resumingAutorun = signal(false);
   const focusTargetRequest = signal<{ target: ConfigureTarget; seq: number } | null>(null);
 
   const allDiagnostics = () => getWorkflowDetail()?.diagnostics ?? [];
@@ -725,6 +730,35 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
           </If>
           <Button
             size="sm"
+            variant="outline"
+            icon="sparkles"
+            label={L("Evolve", "优化")}
+            testID="wf-editor-evolve-btn"
+            disabled={!currentWfCanonicalName()}
+            onPress={() => {
+              const name = currentWfCanonicalName();
+              if (!name) return;
+              openEvolveDialog({
+                workspaceId: getActiveWorkspaceId(),
+                workflowName: name,
+              });
+            }}
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            icon="history"
+            label={L("Revisions", "修订历史")}
+            testID="wf-editor-revisions-btn"
+            onPress={() =>
+              openRevisionsDialog({
+                workspaceId: getActiveWorkspaceId(),
+                workflowName: currentWfCanonicalName() || undefined,
+              })
+            }
+          />
+          <Button
+            size="sm"
             variant={props.isDirty ? "primary" : "outline"}
             icon="save"
             label={L("Save", "保存")}
@@ -735,6 +769,100 @@ export function WorkflowEditorView(props: WorkflowEditorViewProps) {
           />
         </>
       </PageBar>
+
+      {/* Auto-run Suspension Banner */}
+      <If when={Boolean(getWorkflowDetail()?.autorun_state?.suspended)}>
+        {() => {
+          const st = () => getWorkflowDetail()!.autorun_state!;
+          const wfName = () => currentWfCanonicalName();
+          return (
+            <View
+              testID="wf-editor-autorun-suspended-banner"
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 10,
+                paddingHorizontal: 16,
+                paddingVertical: 10,
+                borderBottomWidth: 1,
+                borderBottomColor: alpha(colors.danger, 0.3),
+                backgroundColor: tints.danger,
+              }}
+            >
+              <View style={{ flex: 1, minWidth: 220, gap: 2 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Icon name="alert" size={14} tint={colors.danger} />
+                  <Text style={{ fontSize: 13, fontWeight: "600", color: colors.danger }}>
+                    {L(
+                      `Auto-run suspended after ${st().consecutive_failures} consecutive failures`,
+                      `连续失败 ${st().consecutive_failures} 次，已挂起自动运行`,
+                    )}
+                  </Text>
+                </View>
+                <If when={Boolean(st().last_failure_error)}>
+                  <Text style={{ fontSize: 12, color: colors.muted, numberOfLines: 1 }}>
+                    {st().last_failure_error!}
+                  </Text>
+                </If>
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon="sparkles"
+                  label={L("Evolve Fix", "生成修复候选")}
+                  testID="wf-editor-suspended-evolve-btn"
+                  onPress={() =>
+                    openEvolveDialog({
+                      workspaceId: getActiveWorkspaceId(),
+                      workflowName: wfName(),
+                      seedRunId: st().last_failure_trace_id ?? undefined,
+                      requirement: st().last_failure_error
+                        ? L(
+                            `Fix recurring auto-run failure: ${st().last_failure_error}`,
+                            `修复自动运行连续失败问题：${st().last_failure_error}`,
+                          )
+                        : L(
+                            "Investigate and fix the recurring auto-run failure.",
+                            "排查并修复导致自动运行连续失败的问题。",
+                          ),
+                    })
+                  }
+                />
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon="history"
+                  label={L("Revisions", "修订历史")}
+                  testID="wf-editor-suspended-revisions-btn"
+                  onPress={() =>
+                    openRevisionsDialog({
+                      workspaceId: getActiveWorkspaceId(),
+                      workflowName: wfName(),
+                    })
+                  }
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  label={L("Resume", "恢复自动运行")}
+                  testID="wf-editor-suspended-resume-btn"
+                  loading={resumingAutorun()}
+                  onPress={() => {
+                    if (resumingAutorun()) return;
+                    resumingAutorun.set(true);
+                    void resumeWorkflowAutorun(wfName(), getActiveWorkspaceId()).finally(() =>
+                      resumingAutorun.set(false),
+                    );
+                  }}
+                />
+              </View>
+            </View>
+          );
+        }}
+      </If>
 
       {/* Top-Level Body */}
       <If when={props.topTab === "flow"}>
