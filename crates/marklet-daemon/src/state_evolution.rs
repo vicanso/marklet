@@ -7,7 +7,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use marklet_core::config::actors::Actor;
 use marklet_core::config::models::ModelKind;
 use marklet_core::config::workflow::{
-    parse_workflow_markdown, resolve_builtin_workflow, BUILTIN_EVOLVE_WORKFLOW_NAME,
+    parse_workflow_markdown, resolve_builtin_workflow, ParsedWorkflow, BUILTIN_EVOLVE_WORKFLOW_NAME,
 };
 use marklet_core::engine::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
 use marklet_core::engine::runner::{
@@ -281,36 +281,10 @@ impl DaemonState {
 
         // Intercept RunFinished on an internal channel so runtime hot-reload finishes BEFORE
         // subscribers observe RunFinished.
-        let (inner_tx, mut inner_rx) = broadcast::channel::<RunEvent>(128);
-        let state_fwd = self.clone();
-        let candidate_id_fwd = candidate.candidate_id.clone();
-        let ws_id_fwd = rt.workspace.id.clone();
-        let fwd_handle = tokio::spawn(async move {
-            loop {
-                match inner_rx.recv().await {
-                    Ok(evt) => {
-                        if let RunEvent::RunFinished { ref run, .. } = evt {
-                            if run.status == RunStatus::Completed {
-                                let promoted = get_candidate(
-                                    &state_fwd.store,
-                                    &state_fwd.marklet_home,
-                                    &ws_id_fwd,
-                                    &candidate_id_fwd,
-                                )
-                                .await
-                                .is_ok_and(|c| c.status == CandidateStatus::Promoted);
-                                if promoted {
-                                    let _ = state_fwd.reload_after_evolution(&ws_id_fwd).await;
-                                }
-                            }
-                        }
-                        let _ = state_fwd.events_tx.send(evt);
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
+        let (inner_tx, fwd_handle) = self.spawn_evolution_event_forwarder(
+            rt.workspace.id.clone(),
+            candidate.candidate_id.clone(),
+        );
 
         let state_c = self.clone();
         let trace_id_c = trace_id.clone();
@@ -365,6 +339,71 @@ impl DaemonState {
             candidate_id: candidate.candidate_id,
             target_workflow,
         })
+    }
+
+    /// Intercepts `RunFinished` on an internal channel so `reload_after_evolution` completes
+    /// before `events_tx` subscribers observe the terminal event when a candidate was promoted.
+    pub(crate) fn spawn_evolution_event_forwarder(
+        self: &Arc<Self>,
+        workspace_id: String,
+        candidate_id: String,
+    ) -> (broadcast::Sender<RunEvent>, tokio::task::JoinHandle<()>) {
+        let (inner_tx, mut inner_rx) = broadcast::channel::<RunEvent>(128);
+        let state_fwd = self.clone();
+        let fwd_handle = tokio::spawn(async move {
+            loop {
+                match inner_rx.recv().await {
+                    Ok(evt) => {
+                        if let RunEvent::RunFinished { ref run, .. } = evt {
+                            if run.status == RunStatus::Completed {
+                                let promoted = get_candidate(
+                                    &state_fwd.store,
+                                    &state_fwd.marklet_home,
+                                    &workspace_id,
+                                    &candidate_id,
+                                )
+                                .await
+                                .is_ok_and(|c| c.status == CandidateStatus::Promoted);
+                                if promoted {
+                                    let _ = state_fwd.reload_after_evolution(&workspace_id).await;
+                                }
+                            }
+                        }
+                        let _ = state_fwd.events_tx.send(evt);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        (inner_tx, fwd_handle)
+    }
+
+    /// Wraps `events_tx` with the evolution hot-reload forwarder when recovering a built-in
+    /// evolution run carrying a `candidate_id` in its input.
+    pub(crate) fn wrap_recovery_events_tx(
+        self: &Arc<Self>,
+        workflow: &ParsedWorkflow,
+        workspace_id: &str,
+        input: &Value,
+    ) -> (
+        broadcast::Sender<RunEvent>,
+        Option<tokio::task::JoinHandle<()>>,
+    ) {
+        if workflow.is_builtin
+            && let Some(candidate_id) = input
+                .get("candidate_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let (tx, handle) = self.spawn_evolution_event_forwarder(
+                workspace_id.to_string(),
+                candidate_id.to_string(),
+            );
+            return (tx, Some(handle));
+        }
+        (self.events_tx.clone(), None)
     }
 
     pub async fn get_workspace_candidate(
