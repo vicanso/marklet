@@ -41,6 +41,8 @@ pub const BUILTIN_RENDER_TABLE: &str = "builtin.render_table";
 pub const BUILTIN_FEEDBACK: &str = "builtin.feedback";
 pub const BUILTIN_KV: &str = "builtin.kv";
 pub const BUILTIN_NOTIFY: &str = "builtin.notify";
+pub const BUILTIN_EVOLVE: &str = "builtin.evolve";
+pub const BUILTIN_APPROVAL: &str = "builtin.approval";
 
 const CALC_TIMEOUT_MS: u64 = 1_000;
 const CALC_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -53,6 +55,7 @@ pub struct BuiltinToolDef {
     pub name: &'static str,
     pub description: &'static str,
     pub parameters: Value,
+    pub side_effect: bool,
     pub timeout_ms: u64,
     pub max_output_chars: usize,
 }
@@ -73,6 +76,7 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
                 },
                 "additionalProperties": false
             }),
+            side_effect: false,
             timeout_ms: 2_000,
             max_output_chars: 4_096,
         },
@@ -88,6 +92,7 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
                 "required": ["expression"],
                 "additionalProperties": false
             }),
+            side_effect: false,
             timeout_ms: CALC_TIMEOUT_MS,
             max_output_chars: 32_768,
         },
@@ -103,6 +108,7 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
                 "required": ["url"],
                 "additionalProperties": false
             }),
+            side_effect: false,
             timeout_ms: WEB_FETCH_TIMEOUT_MS,
             max_output_chars: 131_072,
         },
@@ -138,6 +144,7 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
                 "required": ["query"],
                 "additionalProperties": false
             }),
+            side_effect: false,
             timeout_ms: 20_000,
             max_output_chars: 65_536,
         },
@@ -165,6 +172,7 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
                 "required": ["rows"],
                 "additionalProperties": false
             }),
+            side_effect: false,
             timeout_ms: 5_000,
             max_output_chars: 131_072,
         },
@@ -191,6 +199,7 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
                 "required": ["rating"],
                 "additionalProperties": false
             }),
+            side_effect: false,
             timeout_ms: 5_000,
             max_output_chars: 16_384,
         },
@@ -229,6 +238,7 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
                 "required": ["op", "key"],
                 "additionalProperties": false
             }),
+            side_effect: false,
             timeout_ms: 5_000,
             max_output_chars: 65_536,
         },
@@ -266,8 +276,145 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
                 "required": ["message"],
                 "additionalProperties": false
             }),
+            side_effect: false,
             timeout_ms: 5_000,
             max_output_chars: 16_384,
+        },
+        BuiltinToolDef {
+            name: BUILTIN_EVOLVE,
+            description: "Trigger asynchronous workflow evolution (`builtin.evolve_workflow`) from a `/su` command or requirement, enforcing optional sender allowlists and attaching the latest seed run",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Raw `/su ...` command message (e.g. `/su fix timeout` or `/su @subworkflow fix timeout`)"
+                    },
+                    "requirement": {
+                        "type": "string",
+                        "description": "Explicit optimization requirement (used if `command` is omitted or already stripped of `/su`)"
+                    },
+                    "default_workflow": {
+                        "type": "string",
+                        "description": "Default target workflow when no `@<workflow>` is specified in `command` (falls back to calling workflow)"
+                    },
+                    "target_workflow": {
+                        "type": "string",
+                        "description": "Explicit target workflow override"
+                    },
+                    "sender": {
+                        "type": "string",
+                        "description": "External chat sender name or ID"
+                    },
+                    "allowed_senders": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Allowlisted sender names/IDs (entries may be comma-separated or `*`)"
+                    },
+                    "seed_run_id": {
+                        "type": "string",
+                        "description": "Optional Run `trace_id` to attach; when omitted, automatically queries latest non-eval, non-debug top-level Run"
+                    },
+                    "notify": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Emit a local desktop notification banner when true (default true)"
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional chat model override from `models.yaml`"
+                    },
+                    "notify_tool": {
+                        "type": "string",
+                        "description": "Optional non-approval tool name used to push approval requests and terminal outcomes back to chat"
+                    },
+                    "notify_args": {
+                        "type": "object",
+                        "description": "Optional base arguments object passed when invoking `notify_tool`"
+                    }
+                },
+                "additionalProperties": false
+            }),
+            side_effect: true,
+            timeout_ms: 15_000,
+            max_output_chars: 32_768,
+        },
+        BuiltinToolDef {
+            name: BUILTIN_APPROVAL,
+            description: "List or decide pending workspace approvals directly from chat watcher messages (`/授权` / `/拒绝`) or explicit approval commands",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": ["list", "decide", "decide_from_messages"],
+                        "description": "Approval operation (`list`, `decide`, or `decide_from_messages`)"
+                    },
+                    "chats": {
+                        "description": "Chat messages payload (`wecom-messages` output, `[{ group, messages }]`, or JSON string)"
+                    },
+                    "messages_json": {
+                        "description": "Alias for `chats`"
+                    },
+                    "groups": {
+                        "type": "string",
+                        "description": "Optional comma-separated group names to match (normalizes trailing `(N)` unread suffix)"
+                    },
+                    "self_name": {
+                        "type": "string",
+                        "description": "Current user's display name for matching when `is_self` is absent/null"
+                    },
+                    "allowed_senders": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Allowlisted sender names/IDs when `is_self` is absent/null (entries may be comma-separated or `*`)"
+                    },
+                    "workflow_names": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of workflow names to filter pending approvals"
+                    },
+                    "tool_names": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of tool names to filter pending approvals"
+                    },
+                    "max_age_minutes": {
+                        "type": "number",
+                        "minimum": 0,
+                        "default": 30,
+                        "description": "Maximum age in minutes for pending approvals and chat commands (default 30)"
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "Approval command text for `op: decide` (e.g. `/授权`, `/拒绝 原因`, `/授权 cand_xxx`)"
+                    },
+                    "approved": {
+                        "type": "boolean",
+                        "description": "Explicit approval decision for `op: decide`"
+                    },
+                    "target_id": {
+                        "type": "string",
+                        "description": "Optional explicit target ID (`apr_...`, `cand_...`, or `trc_...`) for `op: decide`"
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional decision reason"
+                    },
+                    "sender": {
+                        "type": "string",
+                        "description": "Optional sender name/ID for `op: decide`"
+                    },
+                    "is_self": {
+                        "type": "boolean",
+                        "description": "Optional `is_self` ownership flag for `op: decide`"
+                    }
+                },
+                "additionalProperties": false
+            }),
+            side_effect: true,
+            timeout_ms: 15_000,
+            max_output_chars: 32_768,
         },
     ]
 }
@@ -365,6 +512,14 @@ pub async fn execute_builtin_tool_with_context(
                 Box::pin(exec_builtin_notify(args, ctx));
             fut.await
         }
+        BUILTIN_EVOLVE => ToolExecOutcome::Error(
+            "evolve_requires_workflow_run: `builtin.evolve` must be executed inside a workflow run"
+                .to_string(),
+        ),
+        BUILTIN_APPROVAL => ToolExecOutcome::Error(
+            "approval_requires_workflow_run: `builtin.approval` must be executed inside a workflow run"
+                .to_string(),
+        ),
         _ => ToolExecOutcome::Error(format!("unknown builtin tool `{name}`")),
     }
 }
@@ -940,8 +1095,7 @@ async fn exec_builtin_notify(args: &Value, ctx: &BuiltinExecContext<'_>) -> Tool
         .and_then(|v| v.as_str())
         .map(str::trim)
         .unwrap_or("");
-    let message = ctx.redactor.redact_str(raw_message);
-    if message.trim().is_empty() {
+    if raw_message.is_empty() {
         return ToolExecOutcome::ValidationError("notify message cannot be empty".to_string());
     }
 
@@ -951,14 +1105,12 @@ async fn exec_builtin_notify(args: &Value, ctx: &BuiltinExecContext<'_>) -> Tool
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Marklet");
-    let title = ctx.redactor.redact_str(raw_title);
 
     let raw_subtitle = args
         .get("subtitle")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .unwrap_or("");
-    let subtitle = ctx.redactor.redact_str(raw_subtitle);
 
     let run_state = current_run_state();
     let default_id = run_state
@@ -971,11 +1123,41 @@ async fn exec_builtin_notify(args: &Value, ctx: &BuiltinExecContext<'_>) -> Tool
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&default_id);
-    let id = ctx.redactor.redact_str(raw_id);
 
     let sound = args.get("sound").and_then(|v| v.as_str()).map(str::trim);
     let is_silent = args.get("silent").and_then(|v| v.as_bool()).unwrap_or(false)
         || sound.is_some_and(str::is_empty);
+
+    dispatch_desktop_notification(
+        raw_id,
+        raw_title,
+        raw_subtitle,
+        raw_message,
+        is_silent,
+        sound,
+        ctx.redactor,
+    )
+    .await
+}
+
+/// Dispatches a local desktop notification banner, automatically dry-running in
+/// `TestSandbox`, `EvalSandbox`, or when `MARKLET_NOTIFY_DRY_RUN=1`.
+pub(crate) async fn dispatch_desktop_notification(
+    raw_id: &str,
+    raw_title: &str,
+    raw_subtitle: &str,
+    raw_message: &str,
+    is_silent: bool,
+    sound: Option<&str>,
+    redactor: &SecretRedactor,
+) -> ToolExecOutcome {
+    let message = redactor.redact_str(raw_message.trim());
+    if message.trim().is_empty() {
+        return ToolExecOutcome::ValidationError("notify message cannot be empty".to_string());
+    }
+    let title = redactor.redact_str(raw_title.trim());
+    let subtitle = redactor.redact_str(raw_subtitle.trim());
+    let id = redactor.redact_str(raw_id.trim());
 
     if current_test_sandbox().is_some()
         || current_eval_sandbox().is_some()

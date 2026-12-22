@@ -658,6 +658,7 @@ async fn run_offline_direct(
             recovery: None,
             already_inserted: false,
             rerun_seed,
+            evolve_dispatcher: None,
         },
     )
     .await?;

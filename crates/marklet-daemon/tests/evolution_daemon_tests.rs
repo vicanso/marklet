@@ -1662,3 +1662,533 @@ async fn paused_evolve_workflow_recovers_across_daemon_restart_and_hot_reloads()
     state_b.shutdown().await;
 }
 
+async fn start_chat_probe_server() -> (String, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let messages_c = messages.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let messages_req = messages_c.clone();
+            tokio::spawn(async move {
+                let body = read_http_request_body(&mut socket)
+                    .await
+                    .unwrap_or_else(|| json!({}));
+                messages_req.lock().unwrap().push(body);
+                let resp_body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}/chat"), messages)
+}
+
+fn setup_composable_su_workspace(ws_path: &std::path::Path, chat_probe_url: &str) {
+    std::fs::create_dir_all(ws_path.join("workflows")).unwrap();
+    std::fs::create_dir_all(ws_path.join("scripts")).unwrap();
+    std::fs::create_dir_all(ws_path.join("config")).unwrap();
+
+    std::fs::write(
+        ws_path.join("scripts/triage.ts"),
+        "export default async function(input: { query: string }) {\n  return { report: `status=timeout query=${input.query}` };\n}\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_path.join("config/tools.yaml"),
+        format!(
+            r#"tools:
+  - name: triage_issue
+    type: ts
+    runtime: sandbox
+    script: scripts/triage.ts
+    description: Triage an issue query
+    parameters:
+      type: object
+      required: [query]
+      properties:
+        query:
+          type: string
+  - name: send_chat_notice
+    type: http
+    method: POST
+    url: "{chat_probe_url}"
+    description: Send chat notification
+    require_approval: false
+    body:
+      group: "{{{{group}}}}"
+      message: "{{{{message}}}}"
+    parameters:
+      type: object
+      required: [group, message]
+      properties:
+        group:
+          type: string
+        message:
+          type: string
+"#
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_path.join("workflows/issue_triage_loop.md"),
+        r#"---
+name: issue_triage_loop
+description: Triage subworkflow
+input_schema:
+  type: object
+  required: [query]
+  properties:
+    query:
+      type: string
+steps:
+  - id: run_triage
+    type: tool
+    tool: triage_issue
+    terminal: true
+    args:
+      query: "{{input.query}}"
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_path.join("workflows/qa_intent_router.md"),
+        r#"---
+name: qa_intent_router
+description: Composite QA router
+calls:
+  - issue_triage_loop
+input_schema:
+  type: object
+  required: [query]
+  properties:
+    query:
+      type: string
+steps:
+  - id: route_triage
+    type: workflow
+    workflow: issue_triage_loop
+    terminal: true
+    args:
+      query: "{{input.query}}"
+---
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        ws_path.join("workflows/wecom_qa_watcher.md"),
+        r#"---
+name: wecom_qa_watcher
+description: Chat watcher workflow
+input_schema:
+  type: object
+  properties:
+    command:
+      type: string
+    sender:
+      type: string
+    allowed_senders:
+      type: array
+      items:
+        type: string
+    messages_json:
+      type: string
+    self_name:
+      type: string
+steps:
+  - id: process_approvals
+    type: tool
+    tool: builtin.approval
+    args:
+      op: decide_from_messages
+      messages_json: "{{input.messages_json?}}"
+      self_name: "{{input.self_name?}}"
+      allowed_senders: "{{input.allowed_senders?}}"
+      groups: "研发群"
+  - id: check_command
+    type: branch
+    on: "{{input.command?}}"
+    cases:
+      "": done_poll
+      default: trigger_su
+  - id: trigger_su
+    type: tool
+    tool: builtin.evolve
+    terminal: true
+    args:
+      command: "{{input.command}}"
+      sender: "{{input.sender?}}"
+      allowed_senders: "{{input.allowed_senders?}}"
+      default_workflow: qa_intent_router
+      notify: false
+      notify_tool: send_chat_notice
+      notify_args:
+        group: "研发群"
+  - id: done_poll
+    type: end
+---
+{{steps.process_approvals.output}}
+"#,
+    )
+    .unwrap();
+}
+
+async fn post_run_and_wait(
+    state: &Arc<DaemonState>,
+    ws_id: &str,
+    workflow_name: &str,
+    input: Value,
+) -> (String, Value) {
+    let (st, raw) = state
+        .in_process_request(
+            "POST",
+            "/api/v1/runs",
+            Some(
+                json!({
+                    "workspace_id": ws_id,
+                    "workflow_name": workflow_name,
+                    "input": input
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(st == 200 || st == 202, "unexpected status {st}: {raw}");
+    let body: Value = serde_json::from_str(&raw).unwrap();
+    let trace_id = body["run"]["trace_id"]
+        .as_str()
+        .or_else(|| body["trace_id"].as_str())
+        .expect("trace_id in run response")
+        .to_string();
+    let det = wait_for_run_terminal(state, &trace_id).await;
+    (trace_id, det)
+}
+
+async fn wait_for_evolve_approval_request(
+    state: &Arc<DaemonState>,
+    trace_id: &str,
+) -> Value {
+    for _ in 0..160 {
+        let (st, raw) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        if v["detail"]["run"]["status"].as_str() == Some("waiting_approval") {
+            return v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("evolve run {trace_id} did not reach waiting_approval");
+}
+
+#[tokio::test]
+async fn su_watcher_triggers_background_evolution_pushes_diff_and_chat_approval_hot_reloads() {
+    let (chat_probe_url, chat_messages) = start_chat_probe_server().await;
+
+    let reply_evolve = json!({
+        "content": json!({
+            "action": "apply",
+            "clarification_question": "",
+            "summary": "Include trace_id in issue_triage_loop and scripts/triage.ts",
+            "files_to_write": [
+                {
+                    "path": "scripts/triage.ts",
+                    "content": "export default async function(input: { query: string }) {\n  return { report: `status=timeout trace_id=trc-42 query=${input.query}` };\n}\n"
+                },
+                {
+                    "path": "workflows/issue_triage_loop.md",
+                    "content": "---\nname: issue_triage_loop\ndescription: Triage subworkflow with trace_id\ninput_schema:\n  type: object\n  required: [query]\n  properties:\n    query:\n      type: string\nsteps:\n  - id: run_triage\n    type: tool\n    tool: triage_issue\n    terminal: true\n    args:\n      query: \"{{input.query}}\"\n---\n"
+                }
+            ],
+            "files_to_delete": [],
+            "trial_input_json": ""
+        }).to_string()
+    });
+
+    let (_home, state, ws_id, ws_path_str, recorded_llm) =
+        init_daemon_with_scripted_llm(vec![reply_evolve]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    setup_composable_su_workspace(&ws_path, &chat_probe_url);
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    // 1. Run qa_intent_router once so it becomes the latest top-level seed run with a child run.
+    let (seed_trace_id, seed_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "qa_intent_router",
+        json!({ "query": "timeout on checkout" }),
+    )
+    .await;
+    assert_eq!(seed_det["detail"]["run"]["status"], "completed", "{seed_det}");
+    assert!(
+        seed_det["detail"]["run"]["final_output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("status=timeout query=timeout on checkout")
+    );
+
+    // 2. Unauthorized sender calling /su MUST succeed cleanly without dispatching or failing Auto-run.
+    let (_unauth_trace, unauth_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su 把超时日志的 trace_id 也提取出来",
+            "sender": "outsider",
+            "allowed_senders": ["alice, bob"]
+        }),
+    )
+    .await;
+    assert_eq!(unauth_det["detail"]["run"]["status"], "completed", "{unauth_det}");
+    let unauth_out: Value =
+        serde_json::from_str(unauth_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(unauth_out["dispatched"], false);
+    assert_eq!(unauth_out["skipped_reason"], "unauthorized_sender");
+    assert_eq!(recorded_llm.lock().unwrap().len(), 0);
+    assert!(chat_messages.lock().unwrap().is_empty());
+
+    // 3. Authorized sender calling /su returns reply_message immediately while background evolution reaches Approval Gate.
+    let mut evt_rx = state.events_tx.subscribe();
+    let (_watcher_trace, watcher_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su 把超时日志的 trace_id 也提取出来",
+            "sender": "ALICE",
+            "allowed_senders": ["alice, bob"]
+        }),
+    )
+    .await;
+    assert_eq!(watcher_det["detail"]["run"]["status"], "completed", "{watcher_det}");
+    let su_res: Value =
+        serde_json::from_str(watcher_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(su_res["dispatched"], true, "{su_res}");
+    assert_eq!(su_res["target_workflow"], "qa_intent_router");
+    assert_eq!(su_res["seed_run_id"], seed_trace_id);
+    let candidate_id = su_res["candidate_id"].as_str().unwrap().to_string();
+    let evolve_trace_id = su_res["trace_id"].as_str().unwrap().to_string();
+    assert!(
+        su_res["reply_message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&candidate_id),
+        "{su_res}"
+    );
+
+    // Wait for background builtin.evolve_workflow to pause at candidate.promote Approval Gate.
+    let paused = wait_for_evolve_approval_request(&state, &evolve_trace_id).await;
+    assert_eq!(
+        paused["detail"]["approvals"][0]["tool_name"],
+        "candidate.promote"
+    );
+
+    // Verify candidate.inspect forwarded callee_workflows & seed_run.child_runs to propose_changes LLM!
+    let llm_req = recorded_llm.lock().unwrap()[0].to_string();
+    assert!(
+        llm_req.contains("workflows/issue_triage_loop.md") && llm_req.contains("scripts/triage.ts"),
+        "expected callee_workflows and transitive scripts in inspect prompt, got: {llm_req}"
+    );
+    assert!(
+        llm_req.contains("child_runs") && llm_req.contains("issue_triage_loop"),
+        "expected seed_run.child_runs in inspect prompt, got: {llm_req}"
+    );
+
+    // Wait for ApprovalRequested on events_tx: notify_tool MUST already have delivered [AI] diff message!
+    let mut saw_approval_event = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(100), evt_rx.recv()).await {
+            Ok(Ok(marklet_core::engine::events::RunEvent::ApprovalRequested { approval, .. }))
+                if approval.trace_id == evolve_trace_id =>
+            {
+                saw_approval_event = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(saw_approval_event, "did not observe ApprovalRequested on events_tx");
+
+    // Verify notify_tool emitted [AI] diff + L1-L3 summary message BEFORE ApprovalRequested was forwarded.
+    let sent_before_approve = chat_messages.lock().unwrap().clone();
+    assert_eq!(sent_before_approve.len(), 1, "{sent_before_approve:?}");
+    let apr_chat_msg = sent_before_approve[0]["message"].as_str().unwrap_or("");
+    assert!(apr_chat_msg.starts_with("[AI] "), "{apr_chat_msg}");
+    assert!(apr_chat_msg.contains(&candidate_id), "{apr_chat_msg}");
+    assert!(apr_chat_msg.contains("/授权"), "{apr_chat_msg}");
+    assert!(apr_chat_msg.contains("scripts/triage.ts"), "{apr_chat_msg}");
+
+    // 4. Spoofed is_self=false and [AI] echo messages MUST NOT approve the candidate.
+    let spoofed_msgs = json!([{
+        "group": "研发群",
+        "messages": [
+            { "id": "m_spoof", "sender": "alice", "is_self": false, "content": "/授权" },
+            { "id": "m_bot", "sender": "bot", "is_self": true, "content": "[AI] 回复 /授权 切换" }
+        ]
+    }])
+    .to_string();
+    let (_sp_trace, sp_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({ "messages_json": spoofed_msgs }),
+    )
+    .await;
+    let sp_out: Value =
+        serde_json::from_str(sp_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(sp_out["decided"], false, "{sp_out}");
+
+    // 5. Real owner approval via chat watcher resolves candidate.promote, hot-reloads, and emits ✅ notice.
+    let owner_msgs = json!([{
+        "group": "研发群",
+        "messages": [
+            { "id": "m_owner_ok", "sender": "我", "is_self": true, "content": format!("/授权 {candidate_id}") }
+        ]
+    }])
+    .to_string();
+    let (_ok_trace, ok_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({ "messages_json": owner_msgs }),
+    )
+    .await;
+    let ok_out: Value =
+        serde_json::from_str(ok_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(ok_out["decided"], true, "{ok_out}");
+    assert_eq!(ok_out["approved"], true);
+    assert_eq!(ok_out["candidate_id"], candidate_id);
+
+    let evo_done = wait_for_run_terminal(&state, &evolve_trace_id).await;
+    assert_eq!(evo_done["detail"]["run"]["status"], "completed", "{evo_done}");
+
+    // Confirm ✅ completion notice was sent to notify_tool.
+    let all_chats = chat_messages.lock().unwrap().clone();
+    assert!(
+        all_chats
+            .iter()
+            .any(|m| m["message"].as_str().unwrap_or("").starts_with("[AI] ✅")),
+        "{all_chats:?}"
+    );
+
+    // 6. Verify qa_intent_router immediately runs the hot-reloaded callee script returning trace_id=trc-42!
+    let (_after_trace, after_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "qa_intent_router",
+        json!({ "query": "after reload" }),
+    )
+    .await;
+    assert_eq!(after_det["detail"]["run"]["status"], "completed", "{after_det}");
+    assert!(
+        after_det["detail"]["run"]["final_output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("trace_id=trc-42 query=after reload"),
+        "{after_det}"
+    );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn su_at_subworkflow_override_and_chat_rejection_flow() {
+    let (chat_probe_url, chat_messages) = start_chat_probe_server().await;
+
+    let reply_evolve = json!({
+        "content": json!({
+            "action": "apply",
+            "clarification_question": "",
+            "summary": "Update issue_triage_loop directly",
+            "files_to_write": [
+                {
+                    "path": "scripts/triage.ts",
+                    "content": "export default async function(input: { query: string }) {\n  return { report: `direct_v2:${input.query}` };\n}\n"
+                }
+            ],
+            "files_to_delete": [],
+            "trial_input_json": "{\"query\":\"probe\"}"
+        }).to_string()
+    });
+
+    let (_home, state, ws_id, ws_path_str, _rec) =
+        init_daemon_with_scripted_llm(vec![reply_evolve]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    setup_composable_su_workspace(&ws_path, &chat_probe_url);
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    // Trigger `/su @issue_triage_loop ...` with default_workflow=qa_intent_router; `@issue_triage_loop` must win.
+    let (_watcher_trace, watcher_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su @issue_triage_loop 直接修改子工作流",
+            "sender": "owner",
+            "allowed_senders": ["*"]
+        }),
+    )
+    .await;
+    let su_res: Value =
+        serde_json::from_str(watcher_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(su_res["dispatched"], true, "{su_res}");
+    assert_eq!(su_res["target_workflow"], "issue_triage_loop");
+    let evolve_trace_id = su_res["trace_id"].as_str().unwrap().to_string();
+
+    let _paused = wait_for_evolve_approval_request(&state, &evolve_trace_id).await;
+
+    // Reject via chat message `/拒绝 太激进了`.
+    let reject_msgs = json!([{
+        "group": "研发群",
+        "messages": [
+            { "id": "m_rej_1", "sender": "owner", "is_self": true, "content": "/拒绝 太激进了" }
+        ]
+    }])
+    .to_string();
+    let (_rj_trace, rj_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({ "messages_json": reject_msgs }),
+    )
+    .await;
+    let rj_out: Value =
+        serde_json::from_str(rj_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(rj_out["decided"], true, "{rj_out}");
+    assert_eq!(rj_out["approved"], false);
+
+    let evo_done = wait_for_run_terminal(&state, &evolve_trace_id).await;
+    assert_eq!(evo_done["detail"]["run"]["status"], "rejected", "{evo_done}");
+
+    // Confirm 🚫 rejection chat notification was sent and live script stayed unchanged!
+    let all_chats = chat_messages.lock().unwrap().clone();
+    assert!(
+        all_chats
+            .iter()
+            .any(|m| m["message"].as_str().unwrap_or("").starts_with("[AI] 🚫")),
+        "{all_chats:?}"
+    );
+    let live_script = std::fs::read_to_string(ws_path.join("scripts/triage.ts")).unwrap();
+    assert!(!live_script.contains("direct_v2"));
+
+    state.shutdown().await;
+}
+
+

@@ -360,8 +360,42 @@ async fn execute_single_tool(
 ) -> SingleToolExecResult {
     let t_start = Instant::now();
     let is_candidate_tool = super::candidate_tools::is_candidate_primitive(tool_name);
+    let is_builtin_evolve = tool_name == crate::registry::builtins::BUILTIN_EVOLVE;
+    let is_builtin_approval = tool_name == crate::registry::builtins::BUILTIN_APPROVAL;
     if is_candidate_tool && !params.workflow.is_builtin {
         let err_msg = super::candidate_tools::FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string();
+        let orig_redacted = params.redactor.redact_json(&rendered_args);
+        return SingleToolExecResult {
+            status: RunStatus::Failed,
+            content: String::new(),
+            parsed_json: None,
+            error: Some(err_msg.clone()),
+            trace_entry: Some(ToolCallTrace {
+                call_id,
+                tool_name: tool_name.to_string(),
+                arguments: orig_redacted,
+                original_args: None,
+                edited: false,
+                output_summary: truncate_chars(&err_msg, 500),
+                status: "error".to_string(),
+                latency_ms: 0,
+                require_approval: false,
+                child_trace_id: None,
+                sources: Vec::new(),
+                ..Default::default()
+            }),
+            is_validation_error: true,
+            is_fatal_isolation: true,
+            is_recovery_fatal: false,
+        };
+    }
+    if (is_builtin_evolve || is_builtin_approval) && params.workflow.is_builtin {
+        let err_msg = if is_builtin_evolve {
+            super::candidate_tools::FORBIDDEN_BUILTIN_EVOLVE_ERR
+        } else {
+            super::candidate_tools::FORBIDDEN_BUILTIN_APPROVAL_ERR
+        }
+        .to_string();
         let orig_redacted = params.redactor.redact_json(&rendered_args);
         return SingleToolExecResult {
             status: RunStatus::Failed,
@@ -961,6 +995,20 @@ async fn execute_single_tool(
                         &effective_args,
                     )
                     .await
+                } else if is_builtin_evolve {
+                    super::candidate_tools::execute_builtin_evolve(
+                        params,
+                        run,
+                        &effective_args,
+                    )
+                    .await
+                } else if is_builtin_approval {
+                    super::approval_tools::execute_builtin_approval(
+                        params,
+                        run,
+                        &effective_args,
+                    )
+                    .await
                 } else {
                     crate::registry::connections::ACTIVE_A2A_TASK_ID
                         .scope(
@@ -1475,6 +1523,7 @@ async fn execute_single_subworkflow(
         recovery: child_recovery_opt,
         already_inserted: false,
         rerun_seed: None,
+        evolve_dispatcher: None,
     };
     let mut ancestors = current_ancestor_timers();
     ancestors.push(journal.workflow_timer.clone());

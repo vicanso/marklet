@@ -207,7 +207,15 @@ pub(super) async fn collect_llm_step_tools(
             .list_tools()
             .await
             .into_iter()
-            .filter(|info| is_allowed_tool(&step_def.tools, &info.name))
+            .filter(|info| {
+                is_allowed_tool(&step_def.tools, &info.name)
+                    && (!params.workflow.is_builtin
+                        || !matches!(
+                            info.name.as_str(),
+                            crate::registry::builtins::BUILTIN_EVOLVE
+                                | crate::registry::builtins::BUILTIN_APPROVAL
+                        ))
+            })
             .collect();
         if params.workflow.is_builtin {
             let candidate_patterns: Vec<String> = step_def
@@ -288,8 +296,19 @@ pub(super) async fn execute_llm_tool_call(
 ) -> LlmToolCallResult {
     let sandbox_opt = current_test_sandbox();
     let t0 = Instant::now();
-    if super::candidate_tools::is_candidate_primitive(&tc.function.name) && !params.workflow.is_builtin {
-        let msg = super::candidate_tools::FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string();
+    let is_builtin_evolve = tc.function.name == crate::registry::builtins::BUILTIN_EVOLVE;
+    let is_builtin_approval = tc.function.name == crate::registry::builtins::BUILTIN_APPROVAL;
+    if (super::candidate_tools::is_candidate_primitive(&tc.function.name) && !params.workflow.is_builtin)
+        || ((is_builtin_evolve || is_builtin_approval) && params.workflow.is_builtin)
+    {
+        let msg = if is_builtin_evolve {
+            super::candidate_tools::FORBIDDEN_BUILTIN_EVOLVE_ERR
+        } else if is_builtin_approval {
+            super::candidate_tools::FORBIDDEN_BUILTIN_APPROVAL_ERR
+        } else {
+            super::candidate_tools::FORBIDDEN_CANDIDATE_PRIMITIVE_ERR
+        }
+        .to_string();
         return (
             tc.id.clone(),
             msg.clone(),
@@ -685,6 +704,7 @@ async fn execute_llm_callable_workflow(
             recovery: child_recovery_opt,
             already_inserted: false,
             rerun_seed: None,
+            evolve_dispatcher: None,
         };
         let mut ancestors = current_ancestor_timers();
         ancestors.push(journal.workflow_timer.clone());
@@ -865,8 +885,19 @@ async fn execute_llm_registered_tool(
     t0: Instant,
 ) -> LlmToolCallResult {
     let is_candidate_tool = super::candidate_tools::is_candidate_primitive(&tc.function.name);
-    if is_candidate_tool && !params.workflow.is_builtin {
-        let msg = super::candidate_tools::FORBIDDEN_CANDIDATE_PRIMITIVE_ERR.to_string();
+    let is_builtin_evolve = tc.function.name == crate::registry::builtins::BUILTIN_EVOLVE;
+    let is_builtin_approval = tc.function.name == crate::registry::builtins::BUILTIN_APPROVAL;
+    if (is_candidate_tool && !params.workflow.is_builtin)
+        || ((is_builtin_evolve || is_builtin_approval) && params.workflow.is_builtin)
+    {
+        let msg = if is_builtin_evolve {
+            super::candidate_tools::FORBIDDEN_BUILTIN_EVOLVE_ERR
+        } else if is_builtin_approval {
+            super::candidate_tools::FORBIDDEN_BUILTIN_APPROVAL_ERR
+        } else {
+            super::candidate_tools::FORBIDDEN_CANDIDATE_PRIMITIVE_ERR
+        }
+        .to_string();
         let orig_redacted = params.redactor.redact_json(&parsed_args);
         return (
             tc.id.clone(),
@@ -1416,6 +1447,20 @@ async fn execute_llm_registered_tool(
                     params,
                     run,
                     &tc.function.name,
+                    &effective_args,
+                )
+                .await
+            } else if is_builtin_evolve {
+                super::candidate_tools::execute_builtin_evolve(
+                    params,
+                    run,
+                    &effective_args,
+                )
+                .await
+            } else if is_builtin_approval {
+                super::approval_tools::execute_builtin_approval(
+                    params,
+                    run,
                     &effective_args,
                 )
                 .await

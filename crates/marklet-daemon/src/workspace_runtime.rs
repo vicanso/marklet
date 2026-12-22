@@ -269,6 +269,7 @@ impl DaemonState {
             network_eval_cache: RwLock::new(crate::state_networks::NetworkEvalCache::default()),
             storage_cleanup_lock: tokio::sync::Mutex::new(()),
             shutdown_done: Arc::new(AtomicBool::new(false)),
+            self_weak: std::sync::OnceLock::new(),
             _watcher_stop: RwLock::new(None),
             watcher_reg_tx: RwLock::new(None),
             _trigger_watcher_stop: RwLock::new(None),
@@ -295,6 +296,7 @@ impl DaemonState {
             active_panel_workbench: RwLock::new(HashMap::new()),
             _panel_events_stop: RwLock::new(None),
         });
+        let _ = state.self_weak.set(Arc::downgrade(&state));
 
         let workspaces = state.store.list_workspaces().await?;
         let init_futs = workspaces
@@ -919,6 +921,9 @@ impl DaemonState {
             .await;
         registry.attach_models(cfg.models.clone()).await;
         registry
+            .attach_evolve_dispatcher(self.evolve_dispatcher())
+            .await;
+        registry
             .load_local_and_seed_mcp(&cfg.ws_dir, &cfg.tools_file)
             .await;
 
@@ -1134,6 +1139,9 @@ impl DaemonState {
             )
             .await;
         registry.attach_models(cfg.models.clone()).await;
+        registry
+            .attach_evolve_dispatcher(self.evolve_dispatcher())
+            .await;
 
         let connections_changed = prev_rt
             .as_ref()

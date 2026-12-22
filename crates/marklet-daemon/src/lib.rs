@@ -119,6 +119,7 @@ pub struct DaemonState {
     pub(crate) network_eval_cache: RwLock<state_networks::NetworkEvalCache>,
     pub(crate) storage_cleanup_lock: tokio::sync::Mutex<()>,
     pub(crate) shutdown_done: Arc<AtomicBool>,
+    pub(crate) self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     pub(crate) _watcher_stop: RwLock<Option<tokio::sync::oneshot::Sender<()>>>,
     pub(crate) watcher_reg_tx:
         RwLock<Option<tokio::sync::mpsc::UnboundedSender<(PathBuf, tokio::sync::oneshot::Sender<()>)>>>,

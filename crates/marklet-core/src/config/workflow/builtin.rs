@@ -218,10 +218,11 @@ Workspace context, existing files, and any prior verification diagnostics:
 Instructions:
 1. Only edit or create mutable workspace paths (`workflows/*.md`, `workflows/*.test.yaml`, `workflows/*.eval.yaml`, `prompts/*.md`, `scripts/*`, `config/tools.yaml`, `config/tools/*.yaml`).
 2. Never attempt to modify read-only files (`config/connections*.yaml`, `config/actors.yaml`, `config/models.yaml`, `config/workspace.yaml`, `panels/**`) or alter `published` / `allowed_actors` on workflows.
-3. Provide complete file contents for every entry in `files_to_write`.
-4. If the requirement is genuinely ambiguous and cannot be safely resolved from workspace context and no clarification has been given yet, set `action` to `"clarify"` and ask a concise `clarification_question` with empty `files_to_write` and `files_to_delete`.
-5. Otherwise set `action` to `"apply"`, supply a clear `summary`, populate `files_to_write` and `files_to_delete`, and optionally provide a JSON object string in `trial_input_json` for L3 trial verification (or `""` if existing run inputs or schema defaults suffice).
-6. If prior verification reported L1, L2, or L3 failures in the context above, fix every reported error in your next proposal.
+3. When `target_workflow` is a composed router workflow that delegates to sub-workflows, inspect `callee_workflows` (all transitively called `workflows/*.md`), their `referenced_tools`, `referenced_scripts`, `prompt_files`, `test_and_eval_files`, and `seed_run.child_runs` in the context above; edit the relevant `callee_workflows` and their `referenced_scripts` / `config/tools*.yaml` / tests directly when the requirement targets downstream behavior of a router workflow.
+4. Provide complete file contents for every entry in `files_to_write`.
+5. If the requirement is genuinely ambiguous and cannot be safely resolved from workspace context and no clarification has been given yet, set `action` to `"clarify"` and ask a concise `clarification_question` with empty `files_to_write` and `files_to_delete`.
+6. Otherwise set `action` to `"apply"`, supply a clear `summary`, populate `files_to_write` and `files_to_delete`, and optionally provide a JSON object string in `trial_input_json` for L3 trial verification (or `""` if existing run inputs or schema defaults suffice).
+7. If prior verification reported L1, L2, or L3 failures in the context above, fix every reported error in your next proposal.
 
 ## ask_clarification
 {{steps.propose_changes.output.clarification_question}}

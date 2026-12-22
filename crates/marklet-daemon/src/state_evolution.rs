@@ -1,17 +1,22 @@
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use axum::http::StatusCode;
 use chrono::{Duration as ChronoDuration, Utc};
 use marklet_core::config::actors::Actor;
 use marklet_core::config::models::ModelKind;
 use marklet_core::config::workflow::{
-    parse_workflow_markdown, resolve_builtin_workflow, ParsedWorkflow, BUILTIN_EVOLVE_WORKFLOW_NAME,
+    resolve_builtin_workflow, ParsedWorkflow, BUILTIN_EVOLVE_WORKFLOW_NAME,
 };
 use marklet_core::engine::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
 use marklet_core::engine::runner::{
-    apply_input_defaults, execute_workflow_run_with_options, validate_run_input, ExecuteRunParams,
+    apply_input_defaults, execute_workflow_run_with_options, format_evolve_approval_chat_message,
+    format_evolve_finished_chat_message, resolve_workspace_workflow_name,
+    send_evolve_chat_notification, validate_evolve_notify_tool, validate_run_input,
+    EvolveDispatchRequest, EvolveDispatchResult, EvolveDispatcher, ExecuteRunParams,
     RunExecutionOptions,
 };
 use marklet_core::evolution::{
@@ -26,39 +31,58 @@ use tokio_util::sync::CancellationToken;
 use crate::types::{normalize_opt_string, EvolveWorkflowRequest, EvolveWorkflowResponse};
 use crate::DaemonState;
 
-fn resolve_target_workflow_name(wf_dir: &Path, raw_name: &str) -> Result<String, String> {
-    let trimmed = raw_name.trim();
-    if trimmed.is_empty() {
-        return Err("workflow name is required".to_string());
+#[derive(Debug, Clone)]
+pub(crate) struct EvolutionChatNotifyTarget {
+    pub(crate) target_workflow: String,
+    pub(crate) notify_tool: String,
+    pub(crate) notify_args: Option<Value>,
+}
+
+struct DaemonEvolveDispatcher(Weak<DaemonState>);
+
+impl EvolveDispatcher for DaemonEvolveDispatcher {
+    fn dispatch_evolve<'a>(
+        &'a self,
+        req: EvolveDispatchRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(state) = self.0.upgrade() else {
+                return Err("daemon shutting down".to_string());
+            };
+            let evolve_req = EvolveWorkflowRequest {
+                requirement: req.requirement,
+                seed_run_id: req.seed_run_id,
+                feedback_id: None,
+                gap_query: None,
+                sample_input: None,
+                model: req.model,
+                notify_tool: req.notify_tool,
+                notify_args: req.notify_args,
+            };
+            let resp = state
+                .start_evolve_workflow(&req.workspace_id, &req.target_workflow, evolve_req)
+                .await
+                .map_err(|(_, msg)| msg)?;
+            Ok(EvolveDispatchResult {
+                trace_id: resp.trace_id,
+                session_id: resp.session_id,
+                candidate_id: resp.candidate_id,
+                target_workflow: resp.target_workflow,
+            })
+        })
     }
-    let clean = trimmed.trim_end_matches(".md");
-    let direct = wf_dir.join(format!("{clean}.md"));
-    if direct.is_file() {
-        if let Ok(raw) = std::fs::read_to_string(&direct)
-            && let Ok(parsed) = parse_workflow_markdown(&raw)
-            && !parsed.name.trim().is_empty()
-        {
-            return Ok(parsed.name);
-        }
-        return Ok(clean.to_string());
+
+    fn reload_workspace<'a>(
+        &'a self,
+        workspace_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(state) = self.0.upgrade() else {
+                return Err("daemon shutting down".to_string());
+            };
+            state.reload_after_evolution(workspace_id).await
+        })
     }
-    if wf_dir.is_dir()
-        && let Ok(entries) = std::fs::read_dir(wf_dir)
-    {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("md") {
-                continue;
-            }
-            if let Ok(raw) = std::fs::read_to_string(&p)
-                && let Ok(parsed) = parse_workflow_markdown(&raw)
-                && (parsed.name == trimmed || parsed.name == clean)
-            {
-                return Ok(parsed.name);
-            }
-        }
-    }
-    Err(format!("workflow `{trimmed}` not found"))
 }
 
 fn map_candidate_err(err: String) -> (StatusCode, String) {
@@ -72,6 +96,12 @@ fn map_candidate_err(err: String) -> (StatusCode, String) {
 }
 
 impl DaemonState {
+    pub(crate) fn evolve_dispatcher(&self) -> Arc<dyn EvolveDispatcher> {
+        Arc::new(DaemonEvolveDispatcher(
+            self.self_weak.get().cloned().unwrap_or_default(),
+        ))
+    }
+
     /// Clears workflow caches and reloads workspace `ToolRegistry`, workflows, and triggers/watchers
     /// so newly promoted scripts, tools, workflows, and schedules take effect immediately.
     pub async fn reload_after_evolution(&self, workspace_id: &str) -> Result<(), String> {
@@ -134,8 +164,30 @@ impl DaemonState {
             .await
             .map_err(|e| (StatusCode::NOT_FOUND, e))?;
         let wf_dir = Path::new(&rt.workspace.path).join("workflows");
-        let target_workflow = resolve_target_workflow_name(&wf_dir, workflow_name)
+        let target_workflow = resolve_workspace_workflow_name(&wf_dir, workflow_name)
             .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+
+        let notify_args = match req.notify_args {
+            None | Some(Value::Null) => None,
+            Some(v) if v.is_object() => Some(v),
+            Some(_) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "notify_args must be a JSON object".to_string(),
+                ));
+            }
+        };
+        let notify_tool = normalize_opt_string(req.notify_tool);
+        if let Some(ref tool) = notify_tool {
+            validate_evolve_notify_tool(&rt.registry, tool, notify_args.as_ref())
+                .await
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        }
+        let notify_target = notify_tool.map(|tool| EvolutionChatNotifyTarget {
+            target_workflow: target_workflow.clone(),
+            notify_tool: tool,
+            notify_args,
+        });
 
         let model_override = normalize_opt_string(req.model);
         if let Some(ref m) = model_override {
@@ -284,6 +336,7 @@ impl DaemonState {
         let (inner_tx, fwd_handle) = self.spawn_evolution_event_forwarder(
             rt.workspace.id.clone(),
             candidate.candidate_id.clone(),
+            notify_target,
         );
 
         let state_c = self.clone();
@@ -318,6 +371,7 @@ impl DaemonState {
             recovery: None,
             already_inserted: true,
             rerun_seed: None,
+            evolve_dispatcher: Some(state_c.evolve_dispatcher()),
         };
         tokio::spawn(async move {
             let _ = execute_workflow_run_with_options(
@@ -347,6 +401,7 @@ impl DaemonState {
         self: &Arc<Self>,
         workspace_id: String,
         candidate_id: String,
+        notify_target: Option<EvolutionChatNotifyTarget>,
     ) -> (broadcast::Sender<RunEvent>, tokio::task::JoinHandle<()>) {
         let (inner_tx, mut inner_rx) = broadcast::channel::<RunEvent>(128);
         let state_fwd = self.clone();
@@ -354,20 +409,80 @@ impl DaemonState {
             loop {
                 match inner_rx.recv().await {
                     Ok(evt) => {
-                        if let RunEvent::RunFinished { ref run, .. } = evt {
-                            if run.status == RunStatus::Completed {
-                                let promoted = get_candidate(
-                                    &state_fwd.store,
-                                    &state_fwd.marklet_home,
-                                    &workspace_id,
-                                    &candidate_id,
-                                )
-                                .await
-                                .is_ok_and(|c| c.status == CandidateStatus::Promoted);
-                                if promoted {
-                                    let _ = state_fwd.reload_after_evolution(&workspace_id).await;
+                        match &evt {
+                            RunEvent::ApprovalRequested { approval, .. } => {
+                                if let Some(ref target) = notify_target {
+                                    let detail = get_candidate(
+                                        &state_fwd.store,
+                                        &state_fwd.marklet_home,
+                                        &workspace_id,
+                                        &candidate_id,
+                                    )
+                                    .await
+                                    .ok();
+                                    let msg = format_evolve_approval_chat_message(
+                                        approval,
+                                        detail.as_ref(),
+                                        Some(&target.target_workflow),
+                                    );
+                                    let rt_opt =
+                                        state_fwd.runtimes.read().await.get(&workspace_id).cloned();
+                                    if let Some(rt) = rt_opt {
+                                        let _ = send_evolve_chat_notification(
+                                            &rt.registry,
+                                            &rt.resolver,
+                                            &rt.redactor,
+                                            &target.notify_tool,
+                                            target.notify_args.as_ref(),
+                                            &msg,
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
+                            RunEvent::RunFinished { run, .. } => {
+                                let should_fetch = notify_target.is_some()
+                                    || run.status == RunStatus::Completed;
+                                let detail = if should_fetch {
+                                    get_candidate(
+                                        &state_fwd.store,
+                                        &state_fwd.marklet_home,
+                                        &workspace_id,
+                                        &candidate_id,
+                                    )
+                                    .await
+                                    .ok()
+                                } else {
+                                    None
+                                };
+                                let promoted = detail
+                                    .as_ref()
+                                    .is_some_and(|c| c.status == CandidateStatus::Promoted);
+                                if run.status == RunStatus::Completed && promoted {
+                                    let _ = state_fwd.reload_after_evolution(&workspace_id).await;
+                                }
+                                if let Some(ref target) = notify_target {
+                                    let msg = format_evolve_finished_chat_message(
+                                        run,
+                                        detail.as_ref(),
+                                        Some(&target.target_workflow),
+                                    );
+                                    let rt_opt =
+                                        state_fwd.runtimes.read().await.get(&workspace_id).cloned();
+                                    if let Some(rt) = rt_opt {
+                                        let _ = send_evolve_chat_notification(
+                                            &rt.registry,
+                                            &rt.resolver,
+                                            &rt.redactor,
+                                            &target.notify_tool,
+                                            target.notify_args.as_ref(),
+                                            &msg,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         let _ = state_fwd.events_tx.send(evt);
                     }
@@ -400,6 +515,7 @@ impl DaemonState {
             let (tx, handle) = self.spawn_evolution_event_forwarder(
                 workspace_id.to_string(),
                 candidate_id.to_string(),
+                None,
             );
             return (tx, Some(handle));
         }
@@ -499,7 +615,7 @@ impl DaemonState {
             Some(wf) => {
                 let wf_dir = Path::new(&rt.workspace.path).join("workflows");
                 Some(
-                    resolve_target_workflow_name(&wf_dir, wf)
+                    resolve_workspace_workflow_name(&wf_dir, wf)
                         .map_err(|e| (StatusCode::NOT_FOUND, e))?,
                 )
             }

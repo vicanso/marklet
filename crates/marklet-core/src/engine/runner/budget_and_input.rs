@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -28,6 +31,48 @@ tokio::task_local! {
     static ACTIVE_EVAL_SANDBOX: Arc<EvalSandbox>;
     pub(super) static ACTIVE_ANCESTOR_TIMERS: Vec<Arc<PausableActiveTimer>>;
     pub(super) static ACTIVE_LEASE_META: RunLeaseMeta;
+    pub(super) static ACTIVE_EVOLVE_DISPATCHER: Option<Arc<dyn EvolveDispatcher>>;
+}
+
+/// Request passed to an attached daemon `EvolveDispatcher` hook.
+#[derive(Debug, Clone)]
+pub struct EvolveDispatchRequest {
+    pub workspace_id: String,
+    pub target_workflow: String,
+    pub requirement: String,
+    pub seed_run_id: Option<String>,
+    pub model: Option<String>,
+    pub notify_tool: Option<String>,
+    pub notify_args: Option<Value>,
+}
+
+/// Result returned by an attached daemon `EvolveDispatcher` hook.
+#[derive(Debug, Clone)]
+pub struct EvolveDispatchResult {
+    pub trace_id: String,
+    pub session_id: String,
+    pub candidate_id: String,
+    pub target_workflow: String,
+}
+
+/// Hook allowing `DaemonState` to manage `builtin.evolve` async runs and post-promotion hot-reloads.
+pub trait EvolveDispatcher: Send + Sync {
+    fn dispatch_evolve<'a>(
+        &'a self,
+        req: EvolveDispatchRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>;
+
+    fn reload_workspace<'a>(
+        &'a self,
+        workspace_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
+pub(super) fn current_evolve_dispatcher() -> Option<Arc<dyn EvolveDispatcher>> {
+    ACTIVE_EVOLVE_DISPATCHER
+        .try_with(|v| v.clone())
+        .ok()
+        .flatten()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -75,14 +120,28 @@ pub struct LoadedRerunSeed {
     pub last_output: Option<String>,
 }
 
-/// Optional lease and recovery configuration for `execute_workflow_run_with_options`.
-#[derive(Debug, Clone, Default)]
+/// Optional lease, recovery, and daemon hook configuration for `execute_workflow_run_with_options`.
+#[derive(Clone, Default)]
 pub struct RunExecutionOptions {
     pub executor_id: Option<String>,
     pub lease_ttl_ms: Option<u64>,
     pub recovery: Option<RecoveryLaunchContext>,
     pub already_inserted: bool,
     pub rerun_seed: Option<DebugRerunSeed>,
+    pub evolve_dispatcher: Option<Arc<dyn EvolveDispatcher>>,
+}
+
+impl fmt::Debug for RunExecutionOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunExecutionOptions")
+            .field("executor_id", &self.executor_id)
+            .field("lease_ttl_ms", &self.lease_ttl_ms)
+            .field("recovery", &self.recovery)
+            .field("already_inserted", &self.already_inserted)
+            .field("rerun_seed", &self.rerun_seed)
+            .field("evolve_dispatcher", &self.evolve_dispatcher.is_some())
+            .finish()
+    }
 }
 
 /// Loads recorded upstream step outputs from `seed.from_trace_id` up to `seed.from_step_id`

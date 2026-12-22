@@ -317,6 +317,7 @@ impl DaemonState {
             recovery: None,
             already_inserted: true,
             rerun_seed,
+            evolve_dispatcher: Some(state_c.evolve_dispatcher()),
         };
         tokio::spawn(async move {
             if let Ok(finished) = execute_workflow_run_with_options(

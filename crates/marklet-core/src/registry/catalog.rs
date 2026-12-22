@@ -171,7 +171,7 @@ pub(super) fn build_registered_map(
             parameters: def.parameters.clone(),
             output_schema: None,
             require_approval: false,
-            side_effect: false,
+            side_effect: def.side_effect,
             approval_timeout_ms: None,
             timeout_ms: def.timeout_ms,
             max_output_chars: def.max_output_chars,

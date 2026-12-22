@@ -60,7 +60,7 @@ use self::connections::{
 use self::http::execute_http_tool;
 use self::mcp::{McpPool, McpServerState, McpServerStatus};
 use self::ts::{execute_ts_tool_with_context, TsExecContext};
-use crate::engine::runner::{current_eval_sandbox, current_test_sandbox};
+use crate::engine::runner::{current_eval_sandbox, current_test_sandbox, EvolveDispatcher};
 use crate::store::starter::default_marklet_home;
 use crate::store::turso::TursoStore;
 
@@ -125,6 +125,7 @@ pub struct ToolRegistry {
     a2a_pool: Arc<A2aPeerPool>,
     http_client: reqwest::Client,
     store: RwLock<Option<Arc<TursoStore>>>,
+    evolve_dispatcher: RwLock<Option<Arc<dyn EvolveDispatcher>>>,
     rebuild_lock: AsyncMutex<()>,
 }
 
@@ -145,6 +146,7 @@ impl ToolRegistry {
             a2a_pool: Arc::new(A2aPeerPool::new(default_marklet_home())),
             http_client: ts_http::shared_http_client(),
             store: RwLock::new(None),
+            evolve_dispatcher: RwLock::new(None),
             rebuild_lock: AsyncMutex::new(()),
         }
     }
@@ -152,6 +154,14 @@ impl ToolRegistry {
     pub async fn attach_store(&self, workspace_id: String, store: Arc<TursoStore>) {
         *self.workspace_id.write().await = workspace_id;
         *self.store.write().await = Some(store);
+    }
+
+    pub async fn attach_evolve_dispatcher(&self, dispatcher: Arc<dyn EvolveDispatcher>) {
+        *self.evolve_dispatcher.write().await = Some(dispatcher);
+    }
+
+    pub async fn evolve_dispatcher(&self) -> Option<Arc<dyn EvolveDispatcher>> {
+        self.evolve_dispatcher.read().await.clone()
     }
 
     pub async fn attach_marklet_home(&self, marklet_home: PathBuf) {

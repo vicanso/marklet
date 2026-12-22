@@ -1806,3 +1806,1076 @@ steps:
         .unwrap_or("")
         .contains("[from_latest]"));
 }
+
+mod su_evolve_and_approval_tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use marklet_core::config::tools::load_tools_for_workspace;
+    use marklet_core::config::workflow::parse_workflow_markdown;
+    use marklet_core::engine::approval::ApprovalBroker;
+    use marklet_core::engine::events::StepExecutionRecord;
+    use marklet_core::engine::runner::{
+        execute_workflow_run, parse_su_command, EvolveDispatchRequest, EvolveDispatchResult,
+        EvolveDispatcher, ExecuteRunParams,
+    };
+    use marklet_core::evals::{run_workspace_evals, RunWorkspaceEvalsOptions};
+    use marklet_core::registry::ToolRegistry;
+    use marklet_core::testing::{run_workspace_tests, RunWorkspaceTestsOptions};
+    use serde_json::Value;
+    use tokio::sync::broadcast;
+
+    fn mock_models_map() -> BTreeMap<String, ModelConfig> {
+        let mut models = BTreeMap::new();
+        models.insert("mock-chat".to_string(), mock_chat_model("mock-chat"));
+        models
+    }
+
+    async fn build_registry(home: &Path, ws: &Path) -> Arc<ToolRegistry> {
+        let tools_file = load_tools_for_workspace(Some(home), ws).unwrap();
+        let registry = Arc::new(ToolRegistry::new(ws.to_path_buf()));
+        registry.load_local_and_seed_mcp(ws, &tools_file).await;
+        registry
+    }
+
+    fn setup_multi_workflow_workspace(ws: &Path) {
+        std::fs::create_dir_all(ws.join("workflows")).unwrap();
+        std::fs::create_dir_all(ws.join("scripts")).unwrap();
+        std::fs::create_dir_all(ws.join("prompts")).unwrap();
+        std::fs::create_dir_all(ws.join("config")).unwrap();
+
+        std::fs::write(
+            ws.join("prompts/triage.md"),
+            "Always extract trace_id when parsing timeout logs.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("scripts/parse_timeout.ts"),
+            "export default async function(input: { log: string }) { return { parsed: input.log }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("scripts/analyze.ts"),
+            "export default async function(input: { q: string }) { return { req: input.q }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("config/tools.yaml"),
+            r#"tools:
+  - name: inspect_timeout_log
+    type: ts
+    runtime: sandbox
+    script: scripts/parse_timeout.ts
+    description: Parse timeout log
+    parameters:
+      type: object
+      required: [log]
+      properties:
+        log:
+          type: string
+  - name: analyze_req
+    type: ts
+    runtime: sandbox
+    script: scripts/analyze.ts
+    description: Analyze requirement
+    parameters:
+      type: object
+      required: [q]
+      properties:
+        q:
+          type: string
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("workflows/issue_triage_loop.md"),
+            r#"---
+name: issue_triage_loop
+description: Issue triage leaf workflow
+input_schema:
+  type: object
+  required: [log]
+  properties:
+    log:
+      type: string
+steps:
+  - id: parse
+    type: tool
+    tool: inspect_timeout_log
+    args:
+      log: "{{input.log}}"
+  - id: summarize
+    type: llm
+    prompt: prompts/triage.md
+    terminal: true
+---
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("workflows/issue_triage_loop.test.yaml"),
+            r#"workflow: issue_triage_loop
+cases:
+  - name: noop_ok
+    input: { log: "ok" }
+    mocks:
+      tools:
+        inspect_timeout_log:
+          output: { parsed: "ok" }
+      steps:
+        summarize:
+          output: "done"
+    expect:
+      status: completed
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("workflows/req_analysis_loop.md"),
+            r#"---
+name: req_analysis_loop
+description: Req analysis leaf workflow
+input_schema:
+  type: object
+  required: [q]
+  properties:
+    q:
+      type: string
+steps:
+  - id: run_analyze
+    type: tool
+    tool: analyze_req
+    terminal: true
+    args:
+      q: "{{input.q}}"
+---
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("workflows/req_analysis_loop.eval.yaml"),
+            r#"workflow: req_analysis_loop
+cases:
+  - id: eval_case_1
+    input: { q: "hi" }
+    expect:
+      status: completed
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("workflows/qa_intent_router.md"),
+            r#"---
+name: qa_intent_router
+description: Router calling req_analysis_loop and issue_triage_loop
+calls:
+  - req_analysis_loop
+  - issue_triage_loop
+input_schema:
+  type: object
+  required: [log]
+  properties:
+    log:
+      type: string
+steps:
+  - id: dispatch
+    type: branch
+    condition: "{{input.mode?}}"
+    cases:
+      req: call_req
+    default: route
+  - id: call_req
+    type: workflow
+    workflow: req_analysis_loop
+    terminal: true
+    args:
+      q: "{{input.log}}"
+  - id: route
+    type: workflow
+    workflow: issue_triage_loop
+    terminal: true
+    args:
+      log: "{{input.log}}"
+---
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn parse_su_command_cases() {
+        let p1 = parse_su_command("/su 把超时日志的 trace_id 也提取出来");
+        assert!(p1.had_su_prefix);
+        assert_eq!(p1.target_workflow, None);
+        assert_eq!(p1.requirement, "把超时日志的 trace_id 也提取出来");
+
+        let p2 = parse_su_command("/SU @issue_triage_loop: 增加 trace_id 提取");
+        assert!(p2.had_su_prefix);
+        assert_eq!(p2.target_workflow.as_deref(), Some("issue_triage_loop"));
+        assert_eq!(p2.requirement, "增加 trace_id 提取");
+
+        let p3 = parse_su_command("/su@issue_triage_loop：优化超时");
+        assert!(p3.had_su_prefix);
+        assert_eq!(p3.target_workflow.as_deref(), Some("issue_triage_loop"));
+        assert_eq!(p3.requirement, "优化超时");
+
+        let p4 = parse_su_command("/su: 直接优化");
+        assert!(p4.had_su_prefix);
+        assert_eq!(p4.target_workflow, None);
+        assert_eq!(p4.requirement, "直接优化");
+
+        let p5 = parse_su_command("/support how do I reset password?");
+        assert!(!p5.had_su_prefix);
+        assert_eq!(p5.target_workflow, None);
+        assert_eq!(p5.requirement, "/support how do I reset password?");
+
+        let p6 = parse_su_command("@qa_helper 修一下格式");
+        assert!(!p6.had_su_prefix);
+        assert_eq!(p6.target_workflow.as_deref(), Some("qa_helper"));
+        assert_eq!(p6.requirement, "修一下格式");
+
+        let p7 = parse_su_command("/su   ");
+        assert!(p7.had_su_prefix);
+        assert_eq!(p7.target_workflow, None);
+        assert_eq!(p7.requirement, "");
+
+        let p8 = parse_su_command("/su @issue_triage_loop");
+        assert!(p8.had_su_prefix);
+        assert_eq!(p8.target_workflow.as_deref(), Some("issue_triage_loop"));
+        assert_eq!(p8.requirement, "");
+    }
+
+    #[tokio::test]
+    async fn transitive_callee_inspection_and_child_runs_seed_context() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        setup_multi_workflow_workspace(&ws);
+
+        let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+        let ws_rec = make_ws_record("ws-callee", &ws);
+        store.upsert_workspace(&ws_rec).await.unwrap();
+
+        let now = Utc::now().to_rfc3339();
+        let parent_run = RunRecord {
+            trace_id: "trc_seed_router".to_string(),
+            session_id: "sess_seed_1".to_string(),
+            workspace_id: ws_rec.id.clone(),
+            workspace_name: ws_rec.name.clone(),
+            workflow_name: "qa_intent_router".to_string(),
+            source: "manual".to_string(),
+            origin: RunOrigin::default(),
+            actor: Actor::local(),
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Completed,
+            input_json: json!({ "log": "timeout error" }),
+            final_output: Some("status=timeout".to_string()),
+            error: None,
+            total_tokens: TokenUsage::default(),
+            latency_ms: 15,
+            started_at: now.clone(),
+            finished_at: Some(now.clone()),
+            recovery_events: Vec::new(),
+        };
+        store.insert_run(&parent_run).await.unwrap();
+        store.finish_run(&parent_run).await.unwrap();
+
+        let child_run = RunRecord {
+            trace_id: "trc_child_triage".to_string(),
+            session_id: "sess_seed_1".to_string(),
+            workspace_id: ws_rec.id.clone(),
+            workspace_name: ws_rec.name.clone(),
+            workflow_name: "issue_triage_loop".to_string(),
+            source: "workflow".to_string(),
+            origin: RunOrigin::new("workflow_call", None),
+            actor: Actor::local(),
+            parent_trace_id: Some("trc_seed_router".to_string()),
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Completed,
+            input_json: json!({ "log": "timeout error" }),
+            final_output: Some("missing trace_id in timeout parser".to_string()),
+            error: None,
+            total_tokens: TokenUsage::default(),
+            latency_ms: 12,
+            started_at: now.clone(),
+            finished_at: Some(now.clone()),
+            recovery_events: Vec::new(),
+        };
+        store.insert_run(&child_run).await.unwrap();
+        let mut child_step = StepExecutionRecord {
+            id: 0,
+            trace_id: "trc_child_triage".to_string(),
+            step_index: 0,
+            step_id: "parse".to_string(),
+            step_type: "tool".to_string(),
+            status: RunStatus::Completed,
+            model: None,
+            input_summary: "timeout error".to_string(),
+            output_text: "parsed without trace_id".to_string(),
+            output_json: Some(json!({ "parsed": "timeout error" })),
+            tool_calls: Vec::new(),
+            citations: Vec::new(),
+            branch_decision: None,
+            token_usage: TokenUsage::default(),
+            reasoning_text: None,
+            attempts: 1,
+            latency_ms: 5,
+            error: None,
+            started_at: now.clone(),
+            finished_at: Some(now),
+            parallel_group: None,
+        };
+        child_step.id = store.insert_step(&child_step).await.unwrap();
+        store.finish_step(&child_step).await.unwrap();
+        store.finish_run(&child_run).await.unwrap();
+
+        let cand = stage_candidate(
+            &store,
+            &home,
+            &ws_rec,
+            "qa_intent_router",
+            "inspect transitive",
+            Some("trc_evo_inspect"),
+        )
+        .await
+        .unwrap();
+
+        let mut inspect_wf = parse_workflow_markdown(&format!(
+            r#"---
+name: builtin.test_inspect
+description: Inspect candidate
+steps:
+  - id: do_inspect
+    type: tool
+    tool: candidate.inspect
+    terminal: true
+    args:
+      candidate_id: "{}"
+      target_workflow: "qa_intent_router"
+      seed_run_id: "trc_seed_router"
+---
+"#,
+            cand.candidate_id
+        ))
+        .unwrap();
+        inspect_wf.is_builtin = true;
+
+        let (tx, _) = broadcast::channel(16);
+        let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+        let registry = build_registry(&home, &ws).await;
+        let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
+        let redactor = Arc::new(SecretRedactor::new());
+
+        let finished = execute_workflow_run(ExecuteRunParams {
+            trace_id: "trc_evo_inspect".to_string(),
+            session_id: "sess_inspect".to_string(),
+            workspace: ws_rec,
+            workflow: inspect_wf,
+            input: json!({}),
+            source: "evolve".to_string(),
+            models: mock_models_map(),
+            default_model: Some("mock-chat".to_string()),
+            registry,
+            resolver,
+            redactor,
+            store,
+            approval_broker: broker,
+            events_tx: tx,
+            approval_timeout_ms: 5_000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+            actor: None,
+            conversation_key: None,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(finished.status, RunStatus::Completed, "{finished:?}");
+        let out: Value = serde_json::from_str(finished.final_output.as_deref().unwrap()).unwrap();
+
+        let callees = out["callee_workflows"].as_object().unwrap();
+        assert!(callees.contains_key("workflows/issue_triage_loop.md"), "{out}");
+        assert!(callees.contains_key("workflows/req_analysis_loop.md"), "{out}");
+
+        let tools: Vec<&str> = out["referenced_tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert!(tools.contains(&"inspect_timeout_log"), "{tools:?}");
+        assert!(tools.contains(&"analyze_req"), "{tools:?}");
+
+        let scripts = out["referenced_scripts"].as_object().unwrap();
+        assert!(scripts.contains_key("scripts/parse_timeout.ts"), "{scripts:?}");
+        assert!(scripts.contains_key("scripts/analyze.ts"), "{scripts:?}");
+
+        let prompts = out["prompt_files"].as_object().unwrap();
+        assert!(prompts.contains_key("prompts/triage.md"), "{prompts:?}");
+
+        let tests_evals = out["test_and_eval_files"].as_object().unwrap();
+        assert!(
+            tests_evals.contains_key("workflows/issue_triage_loop.test.yaml"),
+            "{tests_evals:?}"
+        );
+        assert!(
+            tests_evals.contains_key("workflows/req_analysis_loop.eval.yaml"),
+            "{tests_evals:?}"
+        );
+
+        let child_runs = out["seed_run"]["child_runs"].as_array().unwrap();
+        assert_eq!(child_runs.len(), 1, "{out}");
+        assert_eq!(child_runs[0]["trace_id"], "trc_child_triage");
+        assert_eq!(child_runs[0]["workflow_name"], "issue_triage_loop");
+        assert!(child_runs[0]["steps"][0]["output_text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("parsed without trace_id"));
+    }
+
+    struct RecordingEvolveDispatcher {
+        requests: Arc<Mutex<Vec<EvolveDispatchRequest>>>,
+    }
+
+    impl EvolveDispatcher for RecordingEvolveDispatcher {
+        fn dispatch_evolve<'a>(
+            &'a self,
+            req: EvolveDispatchRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let target = req.target_workflow.clone();
+                self.requests.lock().unwrap().push(req);
+                Ok(EvolveDispatchResult {
+                    trace_id: "trc_hook_evo_1".to_string(),
+                    session_id: "sess_hook_1".to_string(),
+                    candidate_id: "cand_hook_1".to_string(),
+                    target_workflow: target,
+                })
+            })
+        }
+
+        fn reload_workspace<'a>(
+            &'a self,
+            _workspace_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_evolve_allowlist_seed_resolution_and_dispatch() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        setup_multi_workflow_workspace(&ws);
+
+        std::fs::write(
+            ws.join("workflows/watcher.md"),
+            r#"---
+name: watcher
+description: Watcher calling builtin.evolve
+input_schema:
+  type: object
+  properties:
+    command:
+      type: string
+    sender:
+      type: string
+    allowed_senders:
+      type: array
+      items:
+        type: string
+    target_workflow:
+      type: string
+steps:
+  - id: trigger
+    type: tool
+    tool: builtin.evolve
+    terminal: true
+    args:
+      command: "{{input.command?}}"
+      sender: "{{input.sender?}}"
+      allowed_senders: "{{input.allowed_senders?}}"
+      target_workflow: "{{input.target_workflow?}}"
+      default_workflow: qa_intent_router
+      notify: false
+---
+"#,
+        )
+        .unwrap();
+
+        let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+        let ws_rec = make_ws_record("ws-evo-guard", &ws);
+        store.upsert_workspace(&ws_rec).await.unwrap();
+
+        let t1 = (Utc::now() - Duration::minutes(30)).to_rfc3339();
+        let t2 = (Utc::now() - Duration::minutes(20)).to_rfc3339();
+        let t3 = (Utc::now() - Duration::minutes(10)).to_rfc3339();
+        for (tid, src, orig_kind, started) in [
+            ("trc_valid_seed", "schedule", "schedule", &t1),
+            ("trc_eval_ignore", "eval", "eval", &t2),
+            ("trc_debug_ignore", "manual", "debug", &t3),
+        ] {
+            let r = RunRecord {
+                trace_id: tid.to_string(),
+                session_id: format!("sess_{tid}"),
+                workspace_id: ws_rec.id.clone(),
+                workspace_name: ws_rec.name.clone(),
+                workflow_name: "qa_intent_router".to_string(),
+                source: src.to_string(),
+                origin: RunOrigin::new(orig_kind, None),
+                actor: Actor::local(),
+                parent_trace_id: None,
+                conversation_key: None,
+                conversation_owner: None,
+                status: RunStatus::Completed,
+                input_json: json!({ "log": "seed" }),
+                final_output: Some("ok".to_string()),
+                error: None,
+                total_tokens: TokenUsage::default(),
+                latency_ms: 5,
+                started_at: started.clone(),
+                finished_at: Some(started.clone()),
+                recovery_events: Vec::new(),
+            };
+            store.insert_run(&r).await.unwrap();
+            store.finish_run(&r).await.unwrap();
+        }
+
+        let watcher_wf =
+            parse_workflow_markdown(&std::fs::read_to_string(ws.join("workflows/watcher.md")).unwrap())
+                .unwrap();
+        let (tx, _) = broadcast::channel(32);
+        let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+        let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
+        let redactor = Arc::new(SecretRedactor::new());
+
+        let hook_reqs = Arc::new(Mutex::new(Vec::new()));
+        let dispatcher = Arc::new(RecordingEvolveDispatcher {
+            requests: hook_reqs.clone(),
+        });
+        let registry = build_registry(&home, &ws).await;
+        registry.attach_evolve_dispatcher(dispatcher).await;
+
+        let mk_params = |trace: &str, wf: marklet_core::config::workflow::ParsedWorkflow, input: Value, reg: Arc<ToolRegistry>| {
+            ExecuteRunParams {
+                trace_id: trace.to_string(),
+                session_id: format!("sess_{trace}"),
+                workspace: ws_rec.clone(),
+                workflow: wf,
+                input,
+                source: "manual".to_string(),
+                models: mock_models_map(),
+                default_model: Some("mock-chat".to_string()),
+                registry: reg,
+                resolver: resolver.clone(),
+                redactor: redactor.clone(),
+                store: store.clone(),
+                approval_broker: broker.clone(),
+                events_tx: tx.clone(),
+                approval_timeout_ms: 5_000,
+                cancel_token: None,
+                depth: 0,
+                parent_trace_id: None,
+                actor: None,
+                conversation_key: None,
+            }
+        };
+
+        // 1. Unauthorized sender succeeds with dispatched=false (zero Auto-run error)
+        let unauth = execute_workflow_run(mk_params(
+            "trc_unauth_1",
+            watcher_wf.clone(),
+            json!({
+                "command": "/su fix",
+                "sender": "intruder",
+                "allowed_senders": ["张三, 李四"]
+            }),
+            registry.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(unauth.status, RunStatus::Completed);
+        let unauth_v: Value = serde_json::from_str(unauth.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(unauth_v["dispatched"], false);
+        assert_eq!(unauth_v["skipped_reason"], "unauthorized_sender");
+        assert!(hook_reqs.lock().unwrap().is_empty());
+
+        // 2. Non-empty sender with blank allowlist entry also skips safely
+        let blank_allow = execute_workflow_run(mk_params(
+            "trc_unauth_2",
+            watcher_wf.clone(),
+            json!({
+                "command": "/su fix",
+                "sender": "Bob",
+                "allowed_senders": [""]
+            }),
+            registry.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(blank_allow.status, RunStatus::Completed);
+        let blank_v: Value =
+            serde_json::from_str(blank_allow.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(blank_v["dispatched"], false);
+
+        // 3. Authorized sender dispatches via hook and auto-selects trc_valid_seed (ignoring eval/debug)
+        let auth = execute_workflow_run(mk_params(
+            "trc_auth_1",
+            watcher_wf.clone(),
+            json!({
+                "command": "/su 把超时日志的 trace_id 也提取出来",
+                "sender": "李四",
+                "allowed_senders": ["张三, 李四"]
+            }),
+            registry.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(auth.status, RunStatus::Completed, "{auth:?}");
+        let auth_v: Value = serde_json::from_str(auth.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(auth_v["dispatched"], true);
+        assert_eq!(auth_v["target_workflow"], "qa_intent_router");
+        assert_eq!(auth_v["seed_run_id"], "trc_valid_seed");
+        assert!(auth_v["reply_message"]
+            .as_str()
+            .unwrap()
+            .contains("cand_hook_1"));
+
+        // 4. `/su @issue_triage_loop ...` routes to explicit subworkflow
+        let sub_override = execute_workflow_run(mk_params(
+            "trc_auth_2",
+            watcher_wf.clone(),
+            json!({
+                "command": "/su @issue_triage_loop 只改子工作流",
+                "sender": "anyone",
+                "allowed_senders": ["*"]
+            }),
+            registry.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(sub_override.status, RunStatus::Completed);
+        let sub_v: Value =
+            serde_json::from_str(sub_override.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(sub_v["target_workflow"], "issue_triage_loop");
+
+        // 5. Refuse built-in workflow target or nonexistent workflow
+        let bad_target = execute_workflow_run(mk_params(
+            "trc_bad_target",
+            watcher_wf.clone(),
+            json!({
+                "command": "/su something",
+                "target_workflow": "builtin.evolve_workflow"
+            }),
+            registry.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(bad_target.status, RunStatus::Failed);
+
+        // 6. Refuse builtin.evolve and builtin.approval when called inside is_builtin=true workflow
+        let mut builtin_caller = watcher_wf.clone();
+        builtin_caller.is_builtin = true;
+        let blocked_builtin = execute_workflow_run(mk_params(
+            "trc_builtin_caller",
+            builtin_caller,
+            json!({ "command": "/su test" }),
+            registry.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(blocked_builtin.status, RunStatus::Failed);
+        assert!(blocked_builtin
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("forbidden_builtin_evolve"));
+
+        // 7. In-core async fallback (no EvolveDispatcher attached) spawns source="evolve" run immediately
+        let raw_registry = build_registry(&home, &ws).await;
+        let fallback = execute_workflow_run(mk_params(
+            "trc_fallback_1",
+            watcher_wf,
+            json!({
+                "command": "/su 提取 trace_id",
+                "sender": "张三",
+                "allowed_senders": ["张三"]
+            }),
+            raw_registry,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(fallback.status, RunStatus::Completed, "{fallback:?}");
+        let fb_v: Value = serde_json::from_str(fallback.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(fb_v["dispatched"], true);
+        let evo_trace_id = fb_v["trace_id"].as_str().unwrap();
+        let inserted = store.get_run_detail(evo_trace_id).await.unwrap().unwrap();
+        assert_eq!(inserted.run.source, "evolve");
+        assert_eq!(inserted.run.workflow_name, BUILTIN_EVOLVE_WORKFLOW_NAME);
+        assert_eq!(inserted.run.parent_trace_id, None);
+    }
+
+    #[tokio::test]
+    async fn builtin_evolve_and_approval_test_sandbox_and_eval_sandbox() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        setup_multi_workflow_workspace(&ws);
+
+        std::fs::write(
+            ws.join("workflows/watcher_sb.md"),
+            r#"---
+name: watcher_sb
+description: Calls builtin.approval and builtin.evolve
+input_schema:
+  type: object
+  properties:
+    command:
+      type: string
+steps:
+  - id: approve_poll
+    type: tool
+    tool: builtin.approval
+    args:
+      op: list
+  - id: evo
+    type: tool
+    tool: builtin.evolve
+    terminal: true
+    args:
+      command: "{{input.command?}}"
+      default_workflow: qa_intent_router
+      notify: false
+---
+"#,
+        )
+        .unwrap();
+
+        // 1. TestSandbox: unmocked builtin.approval / builtin.evolve fails with unmocked_side_effect_tool
+        std::fs::write(
+            ws.join("workflows/watcher_sb.test.yaml"),
+            r#"workflow: watcher_sb
+cases:
+  - name: unmocked_evolve_rejected
+    input: { command: "/su fix" }
+    expect:
+      status: failed
+      error_contains: "unmocked_side_effect_tool"
+  - name: mocked_both_passes
+    input: { command: "/su fix" }
+    mocks:
+      tools:
+        builtin.approval:
+          output: { has_pending: false, count: 0, approvals: [] }
+        builtin.evolve:
+          output:
+            dispatched: true
+            skipped_reason: null
+            candidate_id: cand_mock
+            reply_message: "mocked ok"
+    expect:
+      status: completed
+      assertions:
+        - path: output.dispatched
+          equals: true
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            ws.join("workflows/watcher_sb.eval.yaml"),
+            r#"workflow: watcher_sb
+cases:
+  - id: eval_intercepts_side_effects
+    input: { command: "/su optimize router" }
+    expect:
+      status: completed
+      output_contains: ["marklet_eval_blocked"]
+"#,
+        )
+        .unwrap();
+
+        let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+        let ws_rec = make_ws_record("ws-sb-eval", &ws);
+        store.upsert_workspace(&ws_rec).await.unwrap();
+        let registry = build_registry(&home, &ws).await;
+        let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
+        let redactor = Arc::new(SecretRedactor::new());
+
+        let test_summary = run_workspace_tests(RunWorkspaceTestsOptions {
+            workspace: ws_rec.clone(),
+            workflow_filter: Some("watcher_sb".to_string()),
+            case_filter: None,
+            include_callers: false,
+            models: mock_models_map(),
+            default_model: Some("mock-chat".to_string()),
+            registry: registry.clone(),
+            resolver: resolver.clone(),
+            redactor: redactor.clone(),
+            persistent_store: store.clone(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(test_summary.passed, 2, "{test_summary:?}");
+        assert_eq!(test_summary.failed, 0, "{test_summary:?}");
+
+        let eval_summary = run_workspace_evals(RunWorkspaceEvalsOptions {
+            workspace: ws_rec.clone(),
+            workflow_filter: Some("watcher_sb".to_string()),
+            case_filter: None,
+            model_override: None,
+            models: mock_models_map(),
+            default_model: Some("mock-chat".to_string()),
+            registry,
+            resolver,
+            redactor,
+            persistent_store: store.clone(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(eval_summary.passed, 1, "{eval_summary:?}");
+        assert_eq!(eval_summary.failed, 0, "{eval_summary:?}");
+        let intercepted: Vec<&str> = eval_summary.results[0]
+            .intercepted_calls
+            .iter()
+            .map(|c| c.tool.as_str())
+            .collect();
+        assert!(intercepted.contains(&"builtin.approval"), "{intercepted:?}");
+        assert!(intercepted.contains(&"builtin.evolve"), "{intercepted:?}");
+    }
+
+    #[tokio::test]
+    async fn builtin_approval_list_decide_from_messages_guards_and_kv_dedup() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        setup_multi_workflow_workspace(&ws);
+
+        std::fs::write(
+            ws.join("workflows/apr_runner.md"),
+            r#"---
+name: apr_runner
+description: Invokes builtin.approval
+input_schema:
+  type: object
+  required: [op]
+  properties:
+    op:
+      type: string
+    messages_json:
+      type: string
+    allowed_senders:
+      type: array
+      items:
+        type: string
+    groups:
+      type: string
+steps:
+  - id: act
+    type: tool
+    tool: builtin.approval
+    terminal: true
+    args:
+      op: "{{input.op}}"
+      messages_json: "{{input.messages_json?}}"
+      allowed_senders: "{{input.allowed_senders?}}"
+      groups: "{{input.groups?}}"
+---
+"#,
+        )
+        .unwrap();
+
+        let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+        let ws_rec = make_ws_record("ws-apr-core", &ws);
+        store.upsert_workspace(&ws_rec).await.unwrap();
+
+        let wf = parse_workflow_markdown(
+            &std::fs::read_to_string(ws.join("workflows/apr_runner.md")).unwrap(),
+        )
+        .unwrap();
+        let (tx, _) = broadcast::channel(32);
+        let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+        let registry = build_registry(&home, &ws).await;
+        let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
+        let redactor = Arc::new(SecretRedactor::new());
+
+        // Spawn two pending candidate approvals on ApprovalBroker
+        let broker_a = broker.clone();
+        let ws_id = ws_rec.id.clone();
+        let h_a = tokio::spawn(async move {
+            broker_a
+                .request_approval(
+                    "trc_evo_a",
+                    "sess_a",
+                    &ws_id,
+                    "builtin.evolve_workflow",
+                    "promote_changes",
+                    "candidate.promote",
+                    json!({ "candidate_id": "cand_a" }),
+                    10_000,
+                )
+                .await
+        });
+
+        let broker_b = broker.clone();
+        let ws_id_b = ws_rec.id.clone();
+        let h_b = tokio::spawn(async move {
+            broker_b
+                .request_approval(
+                    "trc_evo_b",
+                    "sess_b",
+                    &ws_id_b,
+                    "builtin.evolve_workflow",
+                    "approve_escalation",
+                    "candidate.approve_escalation",
+                    json!({ "candidate_id": "cand_b", "fingerprint": "fp_1" }),
+                    10_000,
+                )
+                .await
+        });
+
+        for _ in 0..50 {
+            if store.list_pending_approvals().await.unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(store.list_pending_approvals().await.unwrap().len(), 2);
+
+        let run_apr = |trace: &str, input: Value| {
+            execute_workflow_run(ExecuteRunParams {
+                trace_id: trace.to_string(),
+                session_id: format!("sess_{trace}"),
+                workspace: ws_rec.clone(),
+                workflow: wf.clone(),
+                input,
+                source: "manual".to_string(),
+                models: mock_models_map(),
+                default_model: Some("mock-chat".to_string()),
+                registry: registry.clone(),
+                resolver: resolver.clone(),
+                redactor: redactor.clone(),
+                store: store.clone(),
+                approval_broker: broker.clone(),
+                events_tx: tx.clone(),
+                approval_timeout_ms: 5_000,
+                cancel_token: None,
+                depth: 0,
+                parent_trace_id: None,
+                actor: None,
+                conversation_key: None,
+            })
+        };
+
+        // 1. List pending approvals
+        let list_res = run_apr("trc_list", json!({ "op": "list" })).await.unwrap();
+        let list_v: Value = serde_json::from_str(list_res.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(list_v["has_pending"], true);
+        assert_eq!(list_v["count"], 2);
+
+        // 2. Spoofed is_self=false, [AI] echo, and unauthorized sender are ALL skipped
+        let guard_msgs = json!([{
+            "group": "研发群(12)",
+            "messages": [
+                { "id": "m_spoof", "sender": "owner", "is_self": false, "content": "/授权 cand_a" },
+                { "id": "m_ai", "sender": "bot", "is_self": true, "content": "[AI] 回复 /授权 cand_a" },
+                { "id": "m_other", "sender": "guest", "content": "/授权 cand_a" }
+            ]
+        }])
+        .to_string();
+        let guarded = run_apr(
+            "trc_guard",
+            json!({
+                "op": "decide_from_messages",
+                "messages_json": guard_msgs,
+                "allowed_senders": ["owner"],
+                "groups": "研发群"
+            }),
+        )
+        .await
+        .unwrap();
+        let guarded_v: Value =
+            serde_json::from_str(guarded.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(guarded_v["decided"], false, "{guarded_v}");
+        assert_eq!(store.list_pending_approvals().await.unwrap().len(), 2);
+
+        // 3. Valid is_self=true approves cand_a
+        let approve_msgs = json!([{
+            "group": "研发群(12)",
+            "messages": [
+                { "id": "m_auth_a", "sender": "我", "is_self": true, "content": "/授权 cand_a" }
+            ]
+        }])
+        .to_string();
+        let ok_a = run_apr(
+            "trc_ok_a",
+            json!({
+                "op": "decide_from_messages",
+                "messages_json": approve_msgs,
+                "allowed_senders": ["owner"],
+                "groups": "研发群"
+            }),
+        )
+        .await
+        .unwrap();
+        let ok_a_v: Value = serde_json::from_str(ok_a.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(ok_a_v["decided"], true, "{ok_a_v}");
+        assert_eq!(ok_a_v["approved"], true);
+        assert_eq!(ok_a_v["candidate_id"], "cand_a");
+        assert!(h_a.await.unwrap().approved);
+
+        // 4. Re-polling m_auth_a is deduped by KV and does not affect cand_b
+        let repoll = run_apr(
+            "trc_repoll",
+            json!({
+                "op": "decide_from_messages",
+                "messages_json": approve_msgs,
+                "allowed_senders": ["owner"],
+                "groups": "研发群"
+            }),
+        )
+        .await
+        .unwrap();
+        let repoll_v: Value = serde_json::from_str(repoll.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(repoll_v["decided"], false, "{repoll_v}");
+        assert_eq!(store.list_pending_approvals().await.unwrap().len(), 1);
+
+        // 5. Authorized non-self owner reject cancels cand_b with reason
+        let reject_msgs = json!([{
+            "group": "研发群",
+            "messages": [
+                { "id": "m_rej_b", "sender": "owner", "content": "/拒绝 cand_b 不安全" }
+            ]
+        }])
+        .to_string();
+        let rej_b = run_apr(
+            "trc_rej_b",
+            json!({
+                "op": "decide_from_messages",
+                "messages_json": reject_msgs,
+                "allowed_senders": ["owner"],
+                "groups": "研发群"
+            }),
+        )
+        .await
+        .unwrap();
+        let rej_b_v: Value = serde_json::from_str(rej_b.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(rej_b_v["decided"], true, "{rej_b_v}");
+        assert_eq!(rej_b_v["approved"], false);
+        assert_eq!(rej_b_v["candidate_id"], "cand_b");
+        let dec_b = h_b.await.unwrap();
+        assert!(!dec_b.approved);
+        assert_eq!(dec_b.reason.as_deref(), Some("不安全"));
+    }
+}

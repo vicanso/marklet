@@ -7,6 +7,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, oneshot};
 
+tokio::task_local! {
+    pub(crate) static ACTIVE_RUN_EVENTS_TX: Option<broadcast::Sender<RunEvent>>;
+}
+
+fn publish_run_event(default_tx: &broadcast::Sender<RunEvent>, event: RunEvent) {
+    if let Ok(Some(tx)) = ACTIVE_RUN_EVENTS_TX.try_with(|v| v.clone()) {
+        let _ = tx.send(event);
+    } else {
+        let _ = default_tx.send(event);
+    }
+}
+
 use crate::store::turso::TursoStore;
 
 use super::events::{ApprovalRequestRecord, ApprovalStatus, HumanInputRequestRecord, RunEvent};
@@ -539,10 +551,13 @@ impl ApprovalBroker {
                 },
             );
         }
-        let _ = self.events_tx.send(RunEvent::ApprovalRequested {
-            approval: record.clone(),
-            rearmed: false,
-        });
+        publish_run_event(
+            &self.events_tx,
+            RunEvent::ApprovalRequested {
+                approval: record.clone(),
+                rearmed: false,
+            },
+        );
 
         let decision =
             match tokio::time::timeout(Duration::from_millis(timeout_ms.max(100)), rx).await {
@@ -570,9 +585,12 @@ impl ApprovalBroker {
                     expired_record.reason = reason.clone();
                     expired_record.decided_by = Some("system:timeout".to_string());
                     expired_record.decided_at = Some(decided_at);
-                    let _ = self.events_tx.send(RunEvent::ApprovalResolved {
-                        approval: expired_record,
-                    });
+                    publish_run_event(
+                        &self.events_tx,
+                        RunEvent::ApprovalResolved {
+                            approval: expired_record,
+                        },
+                    );
                     ApprovalDecision {
                         approved: false,
                         reason,
@@ -612,9 +630,12 @@ impl ApprovalBroker {
             expired_record.reason = reason.clone();
             expired_record.decided_by = Some("system:timeout".to_string());
             expired_record.decided_at = Some(decided_at);
-            let _ = self.events_tx.send(RunEvent::ApprovalResolved {
-                approval: expired_record,
-            });
+            publish_run_event(
+                &self.events_tx,
+                RunEvent::ApprovalResolved {
+                    approval: expired_record,
+                },
+            );
             return ApprovalDecision {
                 approved: false,
                 reason,
@@ -648,10 +669,13 @@ impl ApprovalBroker {
             }
         }
 
-        let _ = self.events_tx.send(RunEvent::ApprovalRequested {
-            approval: existing.clone(),
-            rearmed: true,
-        });
+        publish_run_event(
+            &self.events_tx,
+            RunEvent::ApprovalRequested {
+                approval: existing.clone(),
+                rearmed: true,
+            },
+        );
 
         match tokio::time::timeout(Duration::from_millis((remaining_ms as u64).max(100)), rx).await
         {
@@ -679,9 +703,12 @@ impl ApprovalBroker {
                 expired_record.reason = reason.clone();
                 expired_record.decided_by = Some("system:timeout".to_string());
                 expired_record.decided_at = Some(decided_at);
-                let _ = self.events_tx.send(RunEvent::ApprovalResolved {
-                    approval: expired_record,
-                });
+                publish_run_event(
+                    &self.events_tx,
+                    RunEvent::ApprovalResolved {
+                        approval: expired_record,
+                    },
+                );
                 ApprovalDecision {
                     approved: false,
                     reason,

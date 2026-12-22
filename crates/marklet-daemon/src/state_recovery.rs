@@ -390,6 +390,7 @@ impl DaemonState {
             recovery: Some(recovery),
             already_inserted: true,
             rerun_seed: None,
+            evolve_dispatcher: Some(self.evolve_dispatcher()),
         };
 
         state_c.active_runs.fetch_add(1, Ordering::Relaxed);
@@ -581,6 +582,7 @@ impl DaemonState {
             recovery: fallback_recovery,
             already_inserted: true,
             rerun_seed: None,
+            evolve_dispatcher: Some(self.evolve_dispatcher()),
         };
 
         state_c.active_runs.fetch_add(1, Ordering::Relaxed);

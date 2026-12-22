@@ -26,9 +26,10 @@ use super::super::recovery::{
 };
 use super::action_dispatch::execute_action_step_core;
 use super::budget_and_input::{
-    apply_input_defaults, check_workflow_token_budget, current_eval_sandbox, current_test_sandbox,
-    is_cancelled, load_debug_rerun_seed, resolve_step_llm_model, validate_run_input,
-    ExecuteRunParams, RunExecutionOptions, RunLeaseMeta, ACTIVE_LEASE_META,
+    apply_input_defaults, check_workflow_token_budget, current_eval_sandbox,
+    current_evolve_dispatcher, current_test_sandbox, is_cancelled, load_debug_rerun_seed,
+    resolve_step_llm_model, validate_run_input, ExecuteRunParams, RunExecutionOptions,
+    RunLeaseMeta, ACTIVE_EVOLVE_DISPATCHER, ACTIVE_LEASE_META,
 };
 use super::control_and_state::{
     apply_action_outcome_to_record, build_initial_step_record, execute_control_step,
@@ -592,12 +593,22 @@ async fn execute_workflow_run_with_options_inner(
         executor_id: options.executor_id,
         lease_ttl_ms: options.lease_ttl_ms,
     };
-    ACTIVE_LEASE_META
+    let evolve_dispatcher = options
+        .evolve_dispatcher
+        .or_else(current_evolve_dispatcher);
+    let active_events_tx = Some(params.events_tx.clone());
+    crate::engine::approval::ACTIVE_RUN_EVENTS_TX
         .scope(
-            lease_meta,
-            crate::registry::connections::ACTIVE_RUN_STORE.scope(
-                run_store,
-                crate::registry::connections::ACTIVE_RUN_STATE.scope(state, run_future),
+            active_events_tx,
+            ACTIVE_EVOLVE_DISPATCHER.scope(
+                evolve_dispatcher,
+                ACTIVE_LEASE_META.scope(
+                    lease_meta,
+                    crate::registry::connections::ACTIVE_RUN_STORE.scope(
+                        run_store,
+                        crate::registry::connections::ACTIVE_RUN_STATE.scope(state, run_future),
+                    ),
+                ),
             ),
         )
         .await

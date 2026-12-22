@@ -562,6 +562,10 @@ pub struct EvolveWorkflowRequest {
     pub sample_input: Option<Value>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub notify_tool: Option<String>,
+    #[serde(default)]
+    pub notify_args: Option<Value>,
 }
 
 /// Response payload for `POST /api/v1/workspaces/{id}/workflows/{name}/evolve`.
