@@ -12141,6 +12141,8 @@ Say ok.
                 workflow_title: None,
                 actor: None,
                 origin: None,
+                candidate_id: None,
+                target_workflow: None,
             },
             "0",
         )

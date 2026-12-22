@@ -68,6 +68,26 @@ pub struct EvolveDispatchResult {
     pub target_workflow: String,
 }
 
+/// Request passed to `EvolveDispatcher::dispatch_workspace_query` for read-only `/su` Q&A.
+#[derive(Debug, Clone)]
+pub struct WorkspaceQueryDispatchRequest {
+    pub workspace_id: String,
+    pub question: String,
+    pub target_workflow: Option<String>,
+    pub seed_run_id: Option<String>,
+    pub model: Option<String>,
+    pub notify_tool: Option<String>,
+    pub notify_args: Option<Value>,
+}
+
+/// Result returned by `EvolveDispatcher::dispatch_workspace_query`.
+#[derive(Debug, Clone)]
+pub struct WorkspaceQueryDispatchResult {
+    pub trace_id: String,
+    pub session_id: String,
+    pub target_workflow: String,
+}
+
 /// Hook allowing `DaemonState` to manage `builtin.evolve` async runs and post-promotion hot-reloads.
 pub trait EvolveDispatcher: Send + Sync {
     fn dispatch_evolve<'a>(
@@ -80,10 +100,27 @@ pub trait EvolveDispatcher: Send + Sync {
         req: EvolveRevertDispatchRequest,
     ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>;
 
+    fn dispatch_workspace_query<'a>(
+        &'a self,
+        _req: WorkspaceQueryDispatchRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkspaceQueryDispatchResult, String>> + Send + 'a>>
+    {
+        Box::pin(async {
+            Err("dispatch_workspace_query not supported by this dispatcher".to_string())
+        })
+    }
+
     fn reload_workspace<'a>(
         &'a self,
         workspace_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    fn cancel_run<'a>(
+        &'a self,
+        _trace_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Err("cancel_run not supported by this dispatcher".to_string()) })
+    }
 }
 
 pub(super) fn current_evolve_dispatcher() -> Option<Arc<dyn EvolveDispatcher>> {

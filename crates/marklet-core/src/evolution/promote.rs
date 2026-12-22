@@ -122,6 +122,11 @@ pub async fn promote_candidate(
     }
 
     let final_diffs = build_candidate_diffs(Some(&cand_dir), &stored.base_files, &cand_files);
+    if final_diffs.is_empty() {
+        return Err(format!(
+            "no_effective_changes: candidate `{candidate_id}` has no file changes against live workspace"
+        ));
+    }
     let mut writes = BTreeMap::new();
     let mut deletes = Vec::new();
     for d in &final_diffs {

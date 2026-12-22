@@ -164,6 +164,10 @@ pub struct HumanInputRequestRecord {
     pub actor: Option<crate::config::actors::Actor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<RunOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_workflow: Option<String>,
 }
 
 fn default_attempts() -> u32 {

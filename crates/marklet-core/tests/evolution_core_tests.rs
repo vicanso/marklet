@@ -1813,12 +1813,15 @@ mod su_evolve_and_approval_tests {
     use std::pin::Pin;
     use std::sync::Mutex;
     use marklet_core::config::tools::load_tools_for_workspace;
-    use marklet_core::config::workflow::parse_workflow_markdown;
+    use marklet_core::config::workflow::{
+        parse_workflow_markdown, BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME,
+    };
     use marklet_core::engine::approval::ApprovalBroker;
     use marklet_core::engine::events::StepExecutionRecord;
     use marklet_core::engine::runner::{
-        execute_workflow_run, parse_su_command, EvolveDispatchRequest, EvolveDispatchResult,
-        EvolveDispatcher, EvolveRevertDispatchRequest, ExecuteRunParams,
+        execute_workflow_run, parse_su_command, resolve_workspace_workflow_name,
+        EvolveDispatchRequest, EvolveDispatchResult, EvolveDispatcher, EvolveRevertDispatchRequest,
+        ExecuteRunParams, WorkspaceQueryDispatchRequest, WorkspaceQueryDispatchResult,
     };
     use marklet_core::evals::{run_workspace_evals, RunWorkspaceEvalsOptions};
     use marklet_core::registry::ToolRegistry;
@@ -3349,5 +3352,903 @@ steps:
                 .unwrap()
                 .contains("return { parsed: input.log }")
         );
+    }
+
+    #[tokio::test]
+    async fn candidate_inspect_omits_oversized_tools_yaml_and_blocks_empty_diff_apply_and_promote() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        setup_multi_workflow_workspace(&ws);
+
+        // Append unrelated dummy tools so `config/tools.yaml` exceeds 24,000 chars.
+        let mut big_tools = std::fs::read_to_string(ws.join("config/tools.yaml")).unwrap();
+        for i in 0..180 {
+            big_tools.push_str(&format!(
+                "  - name: unrelated_dummy_tool_{i}\n    type: ts\n    runtime: sandbox\n    script: scripts/parse_timeout.ts\n    description: \"{}\"\n    parameters:\n      type: object\n      properties: {{}}\n",
+                "x".repeat(120)
+            ));
+        }
+        assert!(big_tools.chars().count() > 25_000);
+        std::fs::write(ws.join("config/tools.yaml"), &big_tools).unwrap();
+
+        let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+        let ws_rec = make_ws_record("ws-big-tools", &ws);
+        store.upsert_workspace(&ws_rec).await.unwrap();
+
+        let cand = stage_candidate(
+            &store,
+            &home,
+            &ws_rec,
+            "qa_intent_router",
+            "inspect big tools",
+            Some("trc_big_inspect"),
+        )
+        .await
+        .unwrap();
+
+        let mut inspect_wf = parse_workflow_markdown(&format!(
+            r#"---
+name: builtin.test_inspect_big
+description: Inspect candidate with large tools.yaml
+steps:
+  - id: do_inspect
+    type: tool
+    tool: candidate.inspect
+    terminal: true
+    args:
+      candidate_id: "{}"
+      target_workflow: "qa_intent_router"
+---
+"#,
+            cand.candidate_id
+        ))
+        .unwrap();
+        inspect_wf.is_builtin = true;
+
+        let (tx, _) = broadcast::channel(16);
+        let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+        let registry = build_registry(&home, &ws).await;
+        let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
+        let redactor = Arc::new(SecretRedactor::new());
+
+        let inspect_res = execute_workflow_run(ExecuteRunParams {
+            trace_id: "trc_big_inspect".to_string(),
+            session_id: "sess_big_inspect".to_string(),
+            workspace: ws_rec.clone(),
+            workflow: inspect_wf,
+            input: json!({}),
+            source: "evolve".to_string(),
+            models: mock_models_map(),
+            default_model: Some("mock-chat".to_string()),
+            registry: registry.clone(),
+            resolver: resolver.clone(),
+            redactor: redactor.clone(),
+            store: store.clone(),
+            approval_broker: broker.clone(),
+            events_tx: tx.clone(),
+            approval_timeout_ms: 5_000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+            actor: None,
+            conversation_key: None,
+        })
+        .await
+        .unwrap();
+
+        let payload: Value =
+            serde_json::from_str(inspect_res.final_output.as_deref().unwrap()).unwrap();
+        assert!(
+            payload["tools_yaml_files"].get("config/tools.yaml").is_none(),
+            "oversized tools.yaml should be omitted from inline tools_yaml_files: {}",
+            payload["tools_yaml_files"]
+        );
+        let omitted = &payload["omitted_large_tools_yaml_files"]["config/tools.yaml"];
+        assert!(
+            omitted["chars"].as_u64().unwrap_or(0) > 24_000,
+            "{omitted}"
+        );
+        assert!(
+            omitted["tool_count"].as_u64().unwrap_or(0) >= 182,
+            "{omitted}"
+        );
+        let ref_tools = payload["referenced_tools"].as_array().unwrap();
+        assert!(ref_tools.iter().any(|t| t["name"] == "inspect_timeout_log"));
+        assert!(ref_tools.iter().any(|t| t["name"] == "analyze_req"));
+        assert!(payload["referenced_scripts"]
+            .get("scripts/parse_timeout.ts")
+            .is_some());
+        assert!(payload["referenced_scripts"]
+            .get("scripts/analyze.ts")
+            .is_some());
+
+        // Applying an empty diff via `candidate.apply_changes` must fail with `no_effective_changes`.
+        let mut empty_apply_wf = parse_workflow_markdown(&format!(
+            r#"---
+name: builtin.test_empty_apply
+steps:
+  - id: do_apply
+    type: tool
+    tool: candidate.apply_changes
+    terminal: true
+    args:
+      candidate_id: "{}"
+      summary: "Empty"
+      files_to_write: []
+      files_to_delete: []
+---
+"#,
+            cand.candidate_id
+        ))
+        .unwrap();
+        empty_apply_wf.is_builtin = true;
+        let apply_res = execute_workflow_run(ExecuteRunParams {
+            trace_id: "trc_empty_apply".to_string(),
+            session_id: "sess_empty_apply".to_string(),
+            workspace: ws_rec.clone(),
+            workflow: empty_apply_wf,
+            input: json!({}),
+            source: "evolve".to_string(),
+            models: mock_models_map(),
+            default_model: Some("mock-chat".to_string()),
+            registry,
+            resolver: resolver.clone(),
+            redactor: redactor.clone(),
+            store: store.clone(),
+            approval_broker: broker,
+            events_tx: tx,
+            approval_timeout_ms: 5_000,
+            cancel_token: None,
+            depth: 0,
+            parent_trace_id: None,
+            actor: None,
+            conversation_key: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(apply_res.status, RunStatus::Failed);
+        assert!(
+            apply_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no_effective_changes"),
+            "{apply_res:?}"
+        );
+
+        // Even if verified directly, `promote_candidate` refuses zero-diff candidates.
+        std::fs::write(
+            ws.join("workflows/simple_noop.md"),
+            "---\nname: simple_noop\nsteps:\n  - id: done\n    type: end\n---\n## done\nok\n",
+        )
+        .unwrap();
+        let cand_zero = stage_candidate(
+            &store,
+            &home,
+            &ws_rec,
+            "simple_noop",
+            "zero diff verify",
+            Some("trc_zero_verify"),
+        )
+        .await
+        .unwrap();
+        let rep = verify_candidate(
+            &store,
+            &home,
+            &ws_rec,
+            &mock_models_map(),
+            Some("mock-chat"),
+            &resolver,
+            &redactor,
+            &cand_zero.candidate_id,
+            VerifyCandidateOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(rep.passed, "{rep:?}");
+        let promote_err =
+            promote_candidate(&store, &home, &ws_rec, &cand_zero.candidate_id, None)
+                .await
+                .unwrap_err();
+        assert!(promote_err.contains("no_effective_changes"), "{promote_err}");
+    }
+
+    #[tokio::test]
+    async fn builtin_approval_and_su_history_handle_pending_evolve_human_inputs() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        setup_multi_workflow_workspace(&ws);
+
+        std::fs::write(
+            ws.join("workflows/router_hi.md"),
+            r#"---
+name: router_hi
+input_schema:
+  type: object
+  properties:
+    command: { type: string, default: "" }
+    apr_cmd: { type: string, default: "" }
+    messages_json: { type: string, default: "" }
+steps:
+  - id: route
+    type: branch
+    on: "empty:{{input.command?}}"
+    cases:
+      "empty:": do_apr
+      default: do_su
+  - id: do_su
+    type: tool
+    tool: builtin.evolve
+    terminal: true
+    args:
+      command: "{{input.command}}"
+      default_workflow: "qa_intent_router"
+      sender: "alice"
+      allowed_senders: "alice"
+      notify: false
+  - id: do_apr
+    type: tool
+    tool: builtin.approval
+    terminal: true
+    args:
+      op: "{{input.apr_cmd}}"
+      messages_json: "{{input.messages_json?}}"
+      allowed_senders: ["owner"]
+      groups: "研发群"
+---
+"#,
+        )
+        .unwrap();
+
+        let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+        let ws_rec = make_ws_record("ws-hi-core", &ws);
+        store.upsert_workspace(&ws_rec).await.unwrap();
+
+        let wf = parse_workflow_markdown(
+            &std::fs::read_to_string(ws.join("workflows/router_hi.md")).unwrap(),
+        )
+        .unwrap();
+        let (tx, _) = broadcast::channel(32);
+        let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+        let registry = build_registry(&home, &ws).await;
+        let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
+        let redactor = Arc::new(SecretRedactor::new());
+
+        let now = Utc::now().to_rfc3339();
+        for (trace_id, cand_id) in [
+            ("trc_hi_clarify", "cand_hi_clarify"),
+            ("trc_hi_sample", "cand_hi_sample"),
+        ] {
+            store
+                .insert_run(&RunRecord {
+                    trace_id: trace_id.to_string(),
+                    session_id: format!("sess_{trace_id}"),
+                    workspace_id: ws_rec.id.clone(),
+                    workspace_name: ws_rec.name.clone(),
+                    workflow_name: BUILTIN_EVOLVE_WORKFLOW_NAME.to_string(),
+                    source: "evolve".to_string(),
+                    origin: RunOrigin::new("manual", None),
+                    actor: Actor::local(),
+                    parent_trace_id: None,
+                    conversation_key: None,
+                    conversation_owner: None,
+                    status: RunStatus::WaitingInput,
+                    input_json: json!({
+                        "candidate_id": cand_id,
+                        "target_workflow": "qa_intent_router",
+                        "requirement": "test"
+                    }),
+                    final_output: None,
+                    error: None,
+                    total_tokens: TokenUsage::default(),
+                    latency_ms: 0,
+                    started_at: now.clone(),
+                    finished_at: None,
+                    recovery_events: Vec::new(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let broker_c = broker.clone();
+        let ws_id_c = ws_rec.id.clone();
+        let h1 = tokio::spawn(async move {
+            broker_c
+                .human_inputs
+                .request_input_with_position(
+                    "trc_hi_clarify",
+                    "sess_trc_hi_clarify",
+                    &ws_id_c,
+                    BUILTIN_EVOLVE_WORKFLOW_NAME,
+                    "ask_clarification",
+                    "s:ask_clarification#v1/input",
+                    json!({
+                        "type": "object",
+                        "required": ["answer"],
+                        "properties": { "answer": { "type": "string" } }
+                    }),
+                    Some("Need detail".to_string()),
+                    10_000,
+                )
+                .await
+        });
+
+        let broker_s = broker.clone();
+        let ws_id_s = ws_rec.id.clone();
+        let h2 = tokio::spawn(async move {
+            broker_s
+                .human_inputs
+                .request_input_with_position(
+                    "trc_hi_sample",
+                    "sess_trc_hi_sample",
+                    &ws_id_s,
+                    BUILTIN_EVOLVE_WORKFLOW_NAME,
+                    "ask_sample_input",
+                    "s:ask_sample_input#v1/input",
+                    json!({
+                        "type": "object",
+                        "required": ["sample_input_json"],
+                        "properties": { "sample_input_json": { "type": "string" } }
+                    }),
+                    Some("Need JSON".to_string()),
+                    10_000,
+                )
+                .await
+        });
+
+        for _ in 0..50 {
+            if store.list_pending_human_inputs().await.unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(store.list_pending_human_inputs().await.unwrap().len(), 2);
+
+        let run_wf = |trace: &str, input: Value| {
+            execute_workflow_run(ExecuteRunParams {
+                trace_id: trace.to_string(),
+                session_id: format!("sess_{trace}"),
+                workspace: ws_rec.clone(),
+                workflow: wf.clone(),
+                input,
+                source: "manual".to_string(),
+                models: mock_models_map(),
+                default_model: Some("mock-chat".to_string()),
+                registry: registry.clone(),
+                resolver: resolver.clone(),
+                redactor: redactor.clone(),
+                store: store.clone(),
+                approval_broker: broker.clone(),
+                events_tx: tx.clone(),
+                approval_timeout_ms: 5_000,
+                cancel_token: None,
+                depth: 0,
+                parent_trace_id: None,
+                actor: None,
+                conversation_key: None,
+            })
+        };
+
+        // 1. `builtin.approval` list includes pending `human_inputs` hydrated with candidate_id
+        let list_run = run_wf("trc_list_hi", json!({ "apr_cmd": "list" })).await.unwrap();
+        let list_v: Value = serde_json::from_str(list_run.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(list_v["has_pending"], true, "{list_v}");
+        assert_eq!(list_v["count"], 2, "{list_v}");
+        let hi_arr = list_v["human_inputs"].as_array().unwrap();
+        assert_eq!(hi_arr.len(), 2);
+        assert!(hi_arr.iter().any(|x| x["candidate_id"] == "cand_hi_clarify"));
+        assert!(hi_arr.iter().any(|x| x["candidate_id"] == "cand_hi_sample"));
+
+        // 2. `/su 历史` includes WaitingInput candidates
+        let hist_run = run_wf("trc_hist_hi", json!({ "command": "/su 历史" })).await.unwrap();
+        let hist_v: Value = serde_json::from_str(hist_run.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(hist_v["pending_count"], 2, "{hist_v}");
+        let hist_msg = hist_v["reply_message"].as_str().unwrap();
+        assert!(hist_msg.contains("cand_hi_clarify"), "{hist_msg}");
+        assert!(hist_msg.contains("cand_hi_sample"), "{hist_msg}");
+        assert!(hist_msg.contains("ask_clarification"), "{hist_msg}");
+        assert!(hist_msg.contains("ask_sample_input"), "{hist_msg}");
+        assert!(hist_msg.contains("/回复"), "{hist_msg}");
+
+        // 3. Invalid non-JSON `/回复` for `ask_sample_input` does NOT consume or resolve it
+        let bad_sample = run_wf(
+            "trc_bad_sample",
+            json!({
+                "apr_cmd": "decide_from_messages",
+                "messages_json": json!([{
+                    "group": "研发群",
+                    "messages": [{ "id": "m_bad_json", "sender": "owner", "is_self": true, "content": "/回复 cand_hi_sample not_json" }]
+                }]).to_string()
+            }),
+        )
+        .await
+        .unwrap();
+        let bad_v: Value = serde_json::from_str(bad_sample.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(bad_v["decided"], false, "{bad_v}");
+        assert_eq!(store.list_pending_human_inputs().await.unwrap().len(), 2);
+
+        // 4. `/回复 cand_hi_clarify ...` submits clarification answer
+        let ok_clarify = run_wf(
+            "trc_ok_clarify",
+            json!({
+                "apr_cmd": "decide_from_messages",
+                "messages_json": json!([{
+                    "group": "研发群",
+                    "messages": [{ "id": "m_reply_1", "sender": "owner", "is_self": true, "content": "/回复 cand_hi_clarify 这是补充说明" }]
+                }]).to_string()
+            }),
+        )
+        .await
+        .unwrap();
+        let ok_v: Value = serde_json::from_str(ok_clarify.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(ok_v["decided"], true, "{ok_v}");
+        assert_eq!(ok_v["action"], "input_submitted", "{ok_v}");
+        assert_eq!(ok_v["candidate_id"], "cand_hi_clarify");
+        let (_, out1) = h1.await.unwrap();
+        match out1 {
+            marklet_core::engine::approval::HumanInputOutcome::Submitted(val) => {
+                assert_eq!(val["answer"], "这是补充说明");
+            }
+            other => panic!("expected Submitted, got {other:?}"),
+        }
+
+        // 5. `/拒绝 cand_hi_sample 取消了` cancels pending sample input run
+        let rej_sample = run_wf(
+            "trc_rej_sample",
+            json!({
+                "apr_cmd": "decide_from_messages",
+                "messages_json": json!([{
+                    "group": "研发群",
+                    "messages": [{ "id": "m_rej_s", "sender": "owner", "is_self": true, "content": "/拒绝 cand_hi_sample 取消了" }]
+                }]).to_string()
+            }),
+        )
+        .await
+        .unwrap();
+        let rj_v: Value = serde_json::from_str(rej_sample.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(rj_v["decided"], true, "{rj_v}");
+        assert_eq!(rj_v["action"], "input_rejected", "{rj_v}");
+        assert_eq!(rj_v["approved"], false);
+        assert_eq!(rj_v["candidate_id"], "cand_hi_sample");
+        let (_, out2) = h2.await.unwrap();
+        assert!(matches!(
+            out2,
+            marklet_core::engine::approval::HumanInputOutcome::Cancelled
+        ));
+    }
+
+    #[tokio::test]
+    async fn workspace_readonly_primitives_catalog_search_read_and_path_isolation() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(ws.join("workflows")).unwrap();
+        std::fs::create_dir_all(ws.join("scripts")).unwrap();
+        std::fs::create_dir_all(ws.join("prompts")).unwrap();
+        std::fs::create_dir_all(ws.join("config")).unwrap();
+
+        std::fs::write(ws.join(".env"), "TOP_SECRET=super_sensitive_token\n").unwrap();
+        std::fs::write(
+            ws.join("config/connections.yaml"),
+            "connections:\n  - name: db_conn\n    kind: postgres\n    url: postgres://user:pass@localhost/db\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("config/tools.yaml"),
+            r#"tools:
+  - name: save_todos_cache
+    type: ts
+    runtime: sandbox
+    description: Persist todos cache and emit Team assignment alert
+    code: |
+      export default async function(input: { teamId: string }) {
+        const title = "【Team 新转派提醒】";
+        const link = `https://devops.example.com/_team/item/${input.teamId}`;
+        return { title, link, notified: true };
+      }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("workflows/sync_todos.md"),
+            r#"---
+name: sync_todos
+description: Sync team todos and alert newly assigned items
+schedule:
+  cron: "*/5 * * * *"
+steps:
+  - id: save_cache
+    type: tool
+    tool: save_todos_cache
+    terminal: true
+    args:
+      teamId: "T-100"
+---
+"#,
+        )
+        .unwrap();
+
+        let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+        let ws_rec = make_ws_record("ws-ro-prims", &ws);
+        store.upsert_workspace(&ws_rec).await.unwrap();
+        let registry = build_registry(&home, &ws).await;
+        let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
+        let redactor = Arc::new(SecretRedactor::new());
+        let (tx, _) = broadcast::channel(32);
+        let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+
+        let run_builtin_wf = |trace: &str, yaml_body: &str, input: Value| {
+            let mut wf = parse_workflow_markdown(yaml_body).unwrap();
+            wf.is_builtin = true;
+            ExecuteRunParams {
+                trace_id: trace.to_string(),
+                session_id: format!("sess_{trace}"),
+                workspace: ws_rec.clone(),
+                workflow: wf,
+                input,
+                source: "query".to_string(),
+                models: mock_models_map(),
+                default_model: Some("mock-chat".to_string()),
+                registry: registry.clone(),
+                resolver: resolver.clone(),
+                redactor: redactor.clone(),
+                store: store.clone(),
+                approval_broker: broker.clone(),
+                events_tx: tx.clone(),
+                approval_timeout_ms: 5_000,
+                cancel_token: None,
+                depth: 0,
+                parent_trace_id: None,
+                actor: None,
+                conversation_key: None,
+            }
+        };
+
+        // 1. workspace_catalog
+        let cat_run = execute_workflow_run(run_builtin_wf(
+            "trc_cat",
+            r#"---
+name: test.cat
+steps:
+  - id: cat
+    type: tool
+    tool: candidate.workspace_catalog
+    terminal: true
+    args:
+      question: "Team 新转派提醒"
+---
+"#,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(cat_run.status, RunStatus::Completed, "{cat_run:?}");
+        let cat_v: Value = serde_json::from_str(cat_run.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(cat_v["total_workflows"], 1, "{cat_v}");
+        assert_eq!(cat_v["workflows"][0]["name"], "sync_todos", "{cat_v}");
+        assert_eq!(
+            cat_v["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "save_todos_cache")
+                .and_then(|t| t["has_inline_code"].as_bool()),
+            Some(true),
+            "{cat_v}"
+        );
+
+        // 2. workspace_search finds inline tool in config/tools.yaml with hint_tool_name
+        let search_run = execute_workflow_run(run_builtin_wf(
+            "trc_search",
+            r#"---
+name: test.search
+steps:
+  - id: s
+    type: tool
+    tool: candidate.workspace_search
+    terminal: true
+    args:
+      query: "Team 新转派提醒"
+---
+"#,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(search_run.status, RunStatus::Completed, "{search_run:?}");
+        let search_v: Value =
+            serde_json::from_str(search_run.final_output.as_deref().unwrap()).unwrap();
+        let hits = search_v["matches"].as_array().unwrap();
+        assert!(!hits.is_empty(), "{search_v}");
+        assert_eq!(hits[0]["path"], "config/tools.yaml", "{hits:?}");
+        assert_eq!(hits[0]["hint_tool_name"], "save_todos_cache", "{hits:?}");
+
+        // 3. workspace_read reads inline tool definition and workflow definition
+        let read_tool_run = execute_workflow_run(run_builtin_wf(
+            "trc_read_tool",
+            r#"---
+name: test.read_tool
+steps:
+  - id: r
+    type: tool
+    tool: candidate.workspace_read
+    terminal: true
+    args:
+      tool_name: "save_todos_cache"
+---
+"#,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(read_tool_run.status, RunStatus::Completed, "{read_tool_run:?}");
+        let rt_v: Value =
+            serde_json::from_str(read_tool_run.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(rt_v["mode"], "tool");
+        assert_eq!(rt_v["source_file"], "config/tools.yaml");
+        assert!(
+            rt_v["tool"]["code"]
+                .as_str()
+                .unwrap_or("")
+                .contains("【Team 新转派提醒】"),
+            "{rt_v}"
+        );
+
+        let read_wf_run = execute_workflow_run(run_builtin_wf(
+            "trc_read_wf",
+            r#"---
+name: test.read_wf
+steps:
+  - id: r
+    type: tool
+    tool: candidate.workspace_read
+    terminal: true
+    args:
+      workflow_name: "sync_todos"
+---
+"#,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(read_wf_run.status, RunStatus::Completed, "{read_wf_run:?}");
+        let rwf_v: Value =
+            serde_json::from_str(read_wf_run.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(rwf_v["mode"], "workflow");
+        assert_eq!(rwf_v["path"], "workflows/sync_todos.md");
+        assert!(rwf_v["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("save_todos_cache"));
+
+        // 4. Sensitive and escaping paths are strictly refused
+        for (idx, bad_path) in [".env", "config/connections.yaml", "../outside.md"]
+            .into_iter()
+            .enumerate()
+        {
+            let err_run = execute_workflow_run(run_builtin_wf(
+                &format!("trc_bad_read_{idx}"),
+                &format!(
+                    "---\nname: test.bad_read\nsteps:\n  - id: r\n    type: tool\n    tool: candidate.workspace_read\n    terminal: true\n    args:\n      path: \"{bad_path}\"\n---\n"
+                ),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(err_run.status, RunStatus::Failed, "{bad_path}: {err_run:?}");
+            let msg = err_run.error.as_deref().unwrap_or("");
+            assert!(
+                msg.contains("forbidden_read_path") || msg.contains("unsafe_path"),
+                "{bad_path} unexpected error: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_evolve_su_query_mode_routing_vs_evolve() {
+        struct DualRecorder {
+            evolve_reqs: Arc<Mutex<Vec<EvolveDispatchRequest>>>,
+            query_reqs: Arc<Mutex<Vec<WorkspaceQueryDispatchRequest>>>,
+        }
+
+        impl EvolveDispatcher for DualRecorder {
+            fn dispatch_evolve<'a>(
+                &'a self,
+                req: EvolveDispatchRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    let target = req.target_workflow.clone();
+                    self.evolve_reqs.lock().unwrap().push(req);
+                    Ok(EvolveDispatchResult {
+                        trace_id: "trc_rec_evo".to_string(),
+                        session_id: "sess_rec_evo".to_string(),
+                        candidate_id: "cand_rec_evo".to_string(),
+                        target_workflow: target,
+                    })
+                })
+            }
+
+            fn dispatch_evolve_revert<'a>(
+                &'a self,
+                req: EvolveRevertDispatchRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    Ok(EvolveDispatchResult {
+                        trace_id: "trc_rec_rev".to_string(),
+                        session_id: "sess_rec_rev".to_string(),
+                        candidate_id: req.candidate_id,
+                        target_workflow: req.target_workflow,
+                    })
+                })
+            }
+
+            fn dispatch_workspace_query<'a>(
+                &'a self,
+                req: WorkspaceQueryDispatchRequest,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<WorkspaceQueryDispatchResult, String>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    let target = req.target_workflow.clone().unwrap_or_default();
+                    self.query_reqs.lock().unwrap().push(req);
+                    Ok(WorkspaceQueryDispatchResult {
+                        trace_id: "trc_rec_query".to_string(),
+                        session_id: "sess_rec_query".to_string(),
+                        target_workflow: target,
+                    })
+                })
+            }
+
+            fn reload_workspace<'a>(
+                &'a self,
+                _workspace_id: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        setup_multi_workflow_workspace(&ws);
+        std::fs::write(
+            ws.join("workflows/watcher.md"),
+            r#"---
+name: watcher
+input_schema:
+  type: object
+  properties:
+    command:
+      type: string
+steps:
+  - id: ev
+    type: tool
+    tool: builtin.evolve
+    terminal: true
+    args:
+      command: "{{input.command?}}"
+      default_workflow: qa_intent_router
+      sender: alice
+      allowed_senders: ["alice"]
+      notify: false
+---
+"#,
+        )
+        .unwrap();
+
+        let wf_dir = ws.join("workflows");
+        assert!(resolve_workspace_workflow_name(&wf_dir, BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME).is_err());
+
+        let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+        let ws_rec = make_ws_record("ws-su-q", &ws);
+        store.upsert_workspace(&ws_rec).await.unwrap();
+        let evolve_reqs = Arc::new(Mutex::new(Vec::new()));
+        let query_reqs = Arc::new(Mutex::new(Vec::new()));
+        let registry = build_registry(&home, &ws).await;
+        registry
+            .attach_evolve_dispatcher(Arc::new(DualRecorder {
+                evolve_reqs: evolve_reqs.clone(),
+                query_reqs: query_reqs.clone(),
+            }))
+            .await;
+        let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
+        let redactor = Arc::new(SecretRedactor::new());
+        let (tx, _) = broadcast::channel(32);
+        let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+        let watcher_wf =
+            parse_workflow_markdown(&std::fs::read_to_string(ws.join("workflows/watcher.md")).unwrap())
+                .unwrap();
+
+        let run_cmd = |trace: &str, cmd: &str| {
+            execute_workflow_run(ExecuteRunParams {
+                trace_id: trace.to_string(),
+                session_id: format!("sess_{trace}"),
+                workspace: ws_rec.clone(),
+                workflow: watcher_wf.clone(),
+                input: json!({ "command": cmd }),
+                source: "manual".to_string(),
+                models: mock_models_map(),
+                default_model: Some("mock-chat".to_string()),
+                registry: registry.clone(),
+                resolver: resolver.clone(),
+                redactor: redactor.clone(),
+                store: store.clone(),
+                approval_broker: broker.clone(),
+                events_tx: tx.clone(),
+                approval_timeout_ms: 5_000,
+                cancel_token: None,
+                depth: 0,
+                parent_trace_id: None,
+                actor: None,
+                conversation_key: None,
+            })
+        };
+
+        // 1. Bare `/su 查` returns usage guide (`query_help`) without dispatch
+        let r_help = run_cmd("trc_qh", "/su 查").await.unwrap();
+        let v_help: Value = serde_json::from_str(r_help.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(v_help["action"], "query_help");
+        assert_eq!(v_help["dispatched"], false);
+        assert_eq!(v_help["should_reply"], true);
+        assert!(v_help["reply_message"].as_str().unwrap().ends_with("\n🌳 [AI]"));
+
+        // 2. Explicit `/su 查 ...` routes to whole-workspace query (no default_workflow leak)
+        let r_q1 = run_cmd(
+            "trc_q1",
+            "/su 查 Team 新转派提醒 这个是哪个工作流，其大致实现逻辑这样吗",
+        )
+        .await
+        .unwrap();
+        let v_q1: Value = serde_json::from_str(r_q1.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(v_q1["action"], "query");
+        assert_eq!(v_q1["dispatched"], true);
+        assert_eq!(v_q1["candidate_id"], "");
+        assert_eq!(v_q1["target_workflow"], "");
+        assert_eq!(query_reqs.lock().unwrap().len(), 1);
+        assert_eq!(evolve_reqs.lock().unwrap().len(), 0);
+
+        // 3. Natural-language `/su ...` without `查`, even with a quoted mutation keyword in quote block
+        let r_q2 = run_cmd(
+            "trc_q2",
+            "/su Team 新转派提醒 这个是哪个工作流，其大致实现逻辑这样吗\n\n[企微引用消息]\n标题：需要优化接口\n【Team 新转派提醒】",
+        )
+        .await
+        .unwrap();
+        let v_q2: Value = serde_json::from_str(r_q2.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(v_q2["action"], "query");
+        assert_eq!(v_q2["dispatched"], true);
+        assert!(v_q2["requirement"]
+            .as_str()
+            .unwrap()
+            .contains("[企微引用消息]"));
+
+        // 4. Scoped `/su 查 @issue_triage_loop` populates target_workflow & non-empty question
+        let r_q3 = run_cmd("trc_q3", "/su 查 @issue_triage_loop").await.unwrap();
+        let v_q3: Value = serde_json::from_str(r_q3.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(v_q3["action"], "query");
+        assert_eq!(v_q3["target_workflow"], "issue_triage_loop");
+        assert!(!v_q3["requirement"].as_str().unwrap().trim().is_empty());
+
+        // 5. Real optimization commands still dispatch to `evolve`
+        let r_e1 = run_cmd("trc_e1", "/su 把超时日志的 trace_id 也提取出来").await.unwrap();
+        let v_e1: Value = serde_json::from_str(r_e1.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(v_e1["action"], "evolve");
+        let r_e2 = run_cmd("trc_e2", "/su @issue_triage_loop 优化输出结构").await.unwrap();
+        let v_e2: Value = serde_json::from_str(r_e2.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(v_e2["action"], "evolve");
+        assert_eq!(evolve_reqs.lock().unwrap().len(), 2);
+        assert_eq!(query_reqs.lock().unwrap().len(), 3);
     }
 }

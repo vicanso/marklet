@@ -40,6 +40,8 @@ pub(super) fn row_to_stored_human_input(row: &Row) -> Result<StoredHumanInputRow
             workflow_title: None,
             actor: None,
             origin: None,
+            candidate_id: None,
+            target_workflow: None,
         },
         call_position: row_str(row, 6)?,
         status: row_str(row, 9)?,

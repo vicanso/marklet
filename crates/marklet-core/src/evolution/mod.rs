@@ -7,7 +7,8 @@ pub mod verify;
 pub use candidate::{
     apply_candidate_changes, candidate_dir_path, collect_workspace_mutable_files,
     compute_files_fingerprint, compute_unified_diff, delete_candidate_file, discard_candidate,
-    get_candidate, read_candidate_file, stage_candidate, write_candidate_files,
+    get_candidate, is_mutable_rel_path, normalize_rel_path, read_candidate_file, stage_candidate,
+    write_candidate_files,
 };
 pub use escalation::{
     approve_candidate_escalation, compute_escalation_fingerprint, detect_candidate_escalations,

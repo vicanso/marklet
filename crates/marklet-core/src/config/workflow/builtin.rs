@@ -4,6 +4,9 @@ use super::types::ParsedWorkflow;
 /// Name of the engine-embedded Built-in Workflow for ADR-0021 workflow evolution.
 pub const BUILTIN_EVOLVE_WORKFLOW_NAME: &str = "builtin.evolve_workflow";
 
+/// Name of the engine-embedded Built-in Workflow for read-only `/su` workspace search & Q&A.
+pub const BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME: &str = "builtin.query_workspace";
+
 /// Embedded Markdown definition for `builtin.evolve_workflow`.
 pub const BUILTIN_EVOLVE_WORKFLOW_MD: &str = r#"---
 name: builtin.evolve_workflow
@@ -41,7 +44,6 @@ steps:
   - id: inspect_workspace
     type: tool
     tool: candidate.inspect
-    append_context: true
     args:
       candidate_id: "{{input.candidate_id}}"
       target_workflow: "{{input.target_workflow}}"
@@ -71,7 +73,7 @@ steps:
       properties:
         action:
           type: string
-          enum: ["apply", "clarify"]
+          enum: ["apply", "clarify", "cancel"]
         clarification_question:
           type: string
         summary:
@@ -101,7 +103,19 @@ steps:
     on: "{{steps.propose_changes.output.action}}"
     cases:
       clarify: ask_clarification
+      cancel: discard_cancelled
       default: apply_changes
+
+  - id: discard_cancelled
+    type: tool
+    tool: candidate.discard
+    next: cancelled_no_changes
+    args:
+      candidate_id: "{{input.candidate_id}}"
+      reason: "{{steps.propose_changes.output.summary}}"
+
+  - id: cancelled_no_changes
+    type: end
 
   - id: ask_clarification
     type: input
@@ -212,17 +226,22 @@ Operator clarification (if provided): {{state.clarification_answer?}}
 Sample trial input (if provided): {{state.sample_input_json?}}
 Previous apply_changes error (if any): {{steps.apply_changes.error?}}
 
-Workspace context, existing files, and any prior verification diagnostics:
+Workspace context and existing files:
+{{steps.inspect_workspace.output}}
+
+Prior clarification, apply, and verification loop history (if any):
 {{context}}
 
 Instructions:
 1. Only edit or create mutable workspace paths (`workflows/*.md`, `workflows/*.test.yaml`, `workflows/*.eval.yaml`, `prompts/*.md`, `scripts/*`, `config/tools.yaml`, `config/tools/*.yaml`).
 2. Never attempt to modify read-only files (`config/connections*.yaml`, `config/actors.yaml`, `config/models.yaml`, `config/workspace.yaml`, `panels/**`) or alter `published` / `allowed_actors` on workflows.
-3. When `target_workflow` is a composed router workflow that delegates to sub-workflows, inspect `callee_workflows` (all transitively called `workflows/*.md`), their `referenced_tools`, `referenced_scripts`, `prompt_files`, `test_and_eval_files`, and `seed_run.child_runs` in the context above; edit the relevant `callee_workflows` and their `referenced_scripts` / `config/tools*.yaml` / tests directly when the requirement targets downstream behavior of a router workflow.
-4. Provide complete file contents for every entry in `files_to_write`.
-5. If the requirement is genuinely ambiguous and cannot be safely resolved from workspace context and no clarification has been given yet, set `action` to `"clarify"` and ask a concise `clarification_question` with empty `files_to_write` and `files_to_delete`.
-6. Otherwise set `action` to `"apply"`, supply a clear `summary`, populate `files_to_write` and `files_to_delete`, and optionally provide a JSON object string in `trial_input_json` for L3 trial verification (or `""` if existing run inputs or schema defaults suffice).
-7. If prior verification reported L1, L2, or L3 failures in the context above, fix every reported error in your next proposal.
+3. If `omitted_large_tools_yaml_files` lists an oversized `config/tools.yaml`, add any new tool definitions in modular `config/tools/<name>.yaml` files (or read targeted files via `candidate.read_file`) rather than overwriting `config/tools.yaml`.
+4. When `target_workflow` is a composed router workflow that delegates to sub-workflows, inspect `callee_workflows` (all transitively called `workflows/*.md`), their `referenced_tools`, `referenced_scripts`, `prompt_files`, `test_and_eval_files`, and `seed_run.child_runs` in the context above; edit the relevant `callee_workflows` and their `referenced_scripts` / `config/tools*.yaml` / tests directly when the requirement targets downstream behavior of a router workflow.
+5. Provide complete file contents for every entry in `files_to_write`.
+6. If the requirement is genuinely ambiguous and cannot be safely resolved from workspace context and no clarification has been given yet, set `action` to `"clarify"` and ask a concise `clarification_question` with empty `files_to_write` and `files_to_delete`.
+7. If the requirement or operator clarification states that this request was a test, should be ignored/cancelled, or requires no workflow modifications, set `action` to `"cancel"`, explain why in `summary`, and leave `files_to_write` and `files_to_delete` empty. Never submit empty `files_to_write` and `files_to_delete` with `action: "apply"`.
+8. Otherwise set `action` to `"apply"`, supply a clear `summary`, populate `files_to_write` and `files_to_delete`, and optionally provide a JSON object string in `trial_input_json` for L3 trial verification (or `""` if existing run inputs or schema defaults suffice).
+9. If prior verification reported L1, L2, or L3 failures in the context above, fix every reported error in your next proposal.
 
 ## ask_clarification
 {{steps.propose_changes.output.clarification_question}}
@@ -232,8 +251,79 @@ L3 trial verification needs sample input values for `{{input.target_workflow}}`.
 Missing required fields: {{steps.verify_changes.output.missing_trial_input_fields?}}
 Please enter a JSON object matching the workflow input schema.
 
+## cancelled_no_changes
+Evolution cancelled without modifying live workspace files for `{{input.target_workflow}}` (candidate `{{input.candidate_id}}`): {{steps.propose_changes.output.summary}}
+
 ## budget_exhausted
 Evolution stopped after reaching the repair budget without passing L1/L2/L3 verification for `{{input.target_workflow}}` (candidate `{{input.candidate_id}}`). Live workspace files were not modified.
+"#;
+
+/// Embedded Markdown definition for `builtin.query_workspace` (read-only cross-workspace search & Q&A).
+pub const BUILTIN_QUERY_WORKSPACE_WORKFLOW_MD: &str = r#"---
+name: builtin.query_workspace
+title: Query Workspace Workflows
+description: Built-in read-only workflow for searching across workspace workflows, tools, and implementation logic.
+max_tool_steps: 12
+max_workflow_steps: 20
+max_context_chars: 120000
+input_schema:
+  type: object
+  required:
+    - question
+  properties:
+    question:
+      type: string
+    target_workflow:
+      type: string
+      default: ""
+    seed_run_id:
+      type: string
+      default: ""
+steps:
+  - id: catalog_workspace
+    type: tool
+    tool: candidate.workspace_catalog
+    args:
+      question: "{{input.question}}"
+      target_workflow: "{{input.target_workflow?}}"
+      seed_run_id: "{{input.seed_run_id?}}"
+
+  - id: investigate_and_answer
+    type: llm
+    tools:
+      - candidate.workspace_search
+      - candidate.workspace_read
+    next: answer_ready
+
+  - id: answer_ready
+    type: end
+---
+## investigate_and_answer
+You are inspecting a Marklet workspace in strict READ-ONLY mode to answer the user's question accurately.
+
+User question:
+{{input.question}}
+
+Optional workflow scope hint:
+{{input.target_workflow?}}
+
+Workspace catalog and run context:
+{{steps.catalog_workspace.output}}
+
+Instructions:
+1. Never propose edits, diffs, or mutations—only inspect what actually exists in this workspace.
+2. Remember that many Marklet tools have inline implementations embedded inside `config/tools.yaml` or `config/tools/*.yaml` (`code`, `url`, `command`, `query`, `headers`) in addition to separate scripts (`scripts/...`) and `workflows/*.md`.
+3. Use `candidate.workspace_search` with concrete keywords from the user's question (alert titles, Chinese/English phrases, endpoints, tool names, cache/dedupe keys, or step names) to locate relevant workflows, inline tools, and scripts.
+4. Before explaining any logic, use `candidate.workspace_read` (by `path` and optional `start_line`/`end_line`, or by `tool_name` in `config/tools*.yaml`, or by `workflow_name`) to inspect the actual definitions and trace the call chain (`workflow`, `tool`, triggers, filters, dedupe/state persistence, notification targets).
+5. Output a clear, accurate, concise Markdown answer directly in Chinese (unless the user asked in English) covering:
+   - Which workflow(s) handle it (`workflows/<file>.md` + canonical workflow name)
+   - Trigger / schedule / upstream callers
+   - Step-by-step data flow and core implementation logic (including inline `config/tools*.yaml` tools or external scripts)
+   - Exact file paths and symbol/tool/step names referenced
+6. If nothing in the workspace matches after searching, clearly list the searched keywords and conclude that no matching implementation was found without guessing.
+
+## answer_ready
+{{steps.investigate_and_answer.output}}
 "#;
 
 /// Resolves an engine-embedded Built-in Workflow by name, setting `is_builtin = true`.
@@ -245,15 +335,24 @@ pub fn resolve_builtin_workflow(name: &str) -> Option<ParsedWorkflow> {
             parsed.is_builtin = true;
             Some(parsed)
         }
+        BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME => {
+            let mut parsed = parse_workflow_markdown(BUILTIN_QUERY_WORKSPACE_WORKFLOW_MD).ok()?;
+            parsed.is_builtin = true;
+            Some(parsed)
+        }
         _ => None,
     }
 }
 
 /// Lists all engine-embedded Built-in Workflows.
 pub fn list_builtin_workflows() -> Vec<ParsedWorkflow> {
-    resolve_builtin_workflow(BUILTIN_EVOLVE_WORKFLOW_NAME)
-        .into_iter()
-        .collect()
+    [
+        BUILTIN_EVOLVE_WORKFLOW_NAME,
+        BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME,
+    ]
+    .into_iter()
+    .filter_map(resolve_builtin_workflow)
+    .collect()
 }
 
 #[cfg(test)]
@@ -263,26 +362,33 @@ mod tests {
 
     #[test]
     fn builtin_evolve_workflow_parses_and_passes_structural_validation() {
-        let wf = resolve_builtin_workflow(BUILTIN_EVOLVE_WORKFLOW_NAME)
-            .expect("builtin.evolve_workflow must resolve");
-        assert!(wf.is_builtin);
-        assert_eq!(wf.name, BUILTIN_EVOLVE_WORKFLOW_NAME);
+        for (expected_name, desc) in [
+            (BUILTIN_EVOLVE_WORKFLOW_NAME, "builtin.evolve_workflow"),
+            (BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME, "builtin.query_workspace"),
+        ] {
+            let wf = resolve_builtin_workflow(expected_name)
+                .unwrap_or_else(|| panic!("{desc} must resolve"));
+            assert!(wf.is_builtin);
+            assert_eq!(wf.name, expected_name);
 
-        let diags = validate_workflow_with_options(
-            &wf,
-            &WorkflowValidationOptions {
-                default_model: Some("mock-smart"),
-                ..Default::default()
-            },
-        );
-        let errs_or_warns: Vec<_> = diags
-            .iter()
-            .filter(|d| matches!(d.severity, DiagnosticSeverity::Error | DiagnosticSeverity::Warning))
-            .collect();
-        assert!(
-            errs_or_warns.is_empty(),
-            "builtin.evolve_workflow should have zero errors/warnings, got: {errs_or_warns:?}"
-        );
+            let diags = validate_workflow_with_options(
+                &wf,
+                &WorkflowValidationOptions {
+                    default_model: Some("mock-smart"),
+                    ..Default::default()
+                },
+            );
+            let errs_or_warns: Vec<_> = diags
+                .iter()
+                .filter(|d| matches!(d.severity, DiagnosticSeverity::Error | DiagnosticSeverity::Warning))
+                .collect();
+            assert!(
+                errs_or_warns.is_empty(),
+                "{desc} should have zero errors/warnings, got: {errs_or_warns:?}"
+            );
+        }
+
+        assert_eq!(list_builtin_workflows().len(), 2);
 
         let normal = parse_workflow_markdown("---\nname: normal\nsteps:\n  - id: a\n    type: end\n---\n")
             .expect("parse normal");

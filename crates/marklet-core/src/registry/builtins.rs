@@ -282,7 +282,7 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
         },
         BuiltinToolDef {
             name: BUILTIN_EVOLVE,
-            description: "Handle `/su` command modes (help guide, revision history/pending status, validated chat-gated revert, or asynchronous `builtin.evolve_workflow` evolution), enforcing optional sender allowlists and attaching the latest seed run",
+            description: "Handle `/su` command modes (help guide, revision history/pending status, read-only workspace search & logic Q&A, validated chat-gated revert, or asynchronous `builtin.evolve_workflow` evolution), enforcing optional sender allowlists and attaching the latest seed run",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -341,7 +341,7 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
         },
         BuiltinToolDef {
             name: BUILTIN_APPROVAL,
-            description: "List or decide pending workspace approvals directly from chat watcher messages (`/授权` / `/拒绝`) or explicit approval commands",
+            description: "List or decide pending workspace approvals and `builtin.evolve_workflow` human inputs directly from chat watcher messages (`/授权`, `/拒绝`, or `/回复` / `/补充` / `/澄清` / `/reply`) or explicit commands",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -387,7 +387,7 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
                     },
                     "command": {
                         "type": "string",
-                        "description": "Approval command text for `op: decide` (e.g. `/授权`, `/拒绝 原因`, `/授权 cand_xxx`)"
+                        "description": "Approval or input command text for `op: decide` (e.g. `/授权`, `/拒绝 原因`, `/授权 cand_xxx`, `/回复 cand_xxx 补充说明`)"
                     },
                     "approved": {
                         "type": "boolean",
@@ -395,7 +395,7 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
                     },
                     "target_id": {
                         "type": "string",
-                        "description": "Optional explicit target ID (`apr_...`, `cand_...`, or `trc_...`) for `op: decide`"
+                        "description": "Optional explicit target ID (`apr_...`, `inp_...`, `cand_...`, or `trc_...`) for `op: decide`"
                     },
                     "reason": {
                         "type": "string",

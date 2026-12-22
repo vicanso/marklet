@@ -1016,6 +1016,7 @@ impl DaemonState {
         let (ws_names, wf_titles) = self.collect_workspace_titles_and_names(&ws_ids).await;
         let mut current_hashes = HashMap::new();
         let mut stored_hashes = HashMap::new();
+        let mut run_cache: HashMap<String, Option<RunRecord>> = HashMap::new();
         for inp in inputs {
             if inp.workspace_name.is_none() {
                 inp.workspace_name = ws_names.get(&inp.workspace_id).cloned();
@@ -1024,6 +1025,37 @@ impl DaemonState {
                 inp.workflow_title = wf_titles
                     .get(&(inp.workspace_id.clone(), inp.workflow_name.clone()))
                     .cloned();
+            }
+            if inp.workflow_name == BUILTIN_EVOLVE_WORKFLOW_NAME
+                && (inp.candidate_id.is_none() || inp.target_workflow.is_none())
+            {
+                let run_opt = if let Some(cached) = run_cache.get(&inp.trace_id) {
+                    cached.clone()
+                } else {
+                    let loaded = self.store.get_run_record(&inp.trace_id).await.ok().flatten();
+                    run_cache.insert(inp.trace_id.clone(), loaded.clone());
+                    loaded
+                };
+                if let Some(run_rec) = run_opt {
+                    if inp.candidate_id.is_none() {
+                        inp.candidate_id = run_rec
+                            .input_json
+                            .get("candidate_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                    }
+                    if inp.target_workflow.is_none() {
+                        inp.target_workflow = run_rec
+                            .input_json
+                            .get("target_workflow")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                    }
+                }
             }
             inp.definition_changed = self
                 .definition_changed_with_cache(

@@ -4,9 +4,13 @@ use std::time::Instant;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use serde_json::{json, Value};
 
+use crate::config::workflow::BUILTIN_EVOLVE_WORKFLOW_NAME;
 use crate::engine::approval::{ApprovalDecision, DecideError};
-use crate::engine::events::{ApprovalRequestRecord, ApprovalStatus, RunEvent, RunRecord, RunStatus};
+use crate::engine::events::{
+    ApprovalRequestRecord, ApprovalStatus, HumanInputRequestRecord, RunEvent, RunRecord, RunStatus,
+};
 use crate::evolution::candidate::sha256_hex;
+use crate::evolution::{discard_candidate, get_candidate, CandidateStatus};
 use crate::registry::bash::ToolExecOutcome;
 use crate::registry::builtins::{builtin_tool_defs, BUILTIN_APPROVAL};
 use crate::registry::ToolDetailedResult;
@@ -15,16 +19,23 @@ use crate::store::turso::tool_kv::{KvScope, KvSetOptions};
 
 use super::budget_and_input::ExecuteRunParams;
 use super::candidate_tools::{
-    effective_evolve_dispatcher, non_empty_str, normalize_builtin_optional_args,
-    parse_string_list, FORBIDDEN_BUILTIN_APPROVAL_ERR,
+    effective_evolve_dispatcher, hydrate_human_input_candidate_fields, non_empty_str,
+    normalize_builtin_optional_args, parse_string_list, FORBIDDEN_BUILTIN_APPROVAL_ERR,
 };
 
 const APPROVAL_DEDUP_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const APPROVAL_PROMOTE_WAIT_TIMEOUT_MS: u64 = 5_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalCommandKind {
+    Approve,
+    Reject,
+    Reply,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedApprovalCommand {
-    pub approved: bool,
+    pub kind: ApprovalCommandKind,
     pub target_id: Option<String>,
     pub reason: Option<String>,
 }
@@ -71,7 +82,10 @@ fn split_group_tokens(raw: &str) -> Vec<String> {
 }
 
 fn is_valid_target_id_token(tok: &str) -> bool {
-    (tok.starts_with("cand_") || tok.starts_with("apr_") || tok.starts_with("trc_"))
+    (tok.starts_with("cand_")
+        || tok.starts_with("apr_")
+        || tok.starts_with("inp_")
+        || tok.starts_with("trc_"))
         && tok.len() > 4
         && tok
             .chars()
@@ -120,19 +134,30 @@ pub(crate) fn parse_approval_command(raw: &str) -> Option<ParsedApprovalCommand>
         ("/驳回", false),
         ("/reject", true),
     ];
+    let reply_prefixes = [
+        ("/回复", false),
+        ("/补充", false),
+        ("/澄清", false),
+        ("/reply", true),
+    ];
 
-    let (rest, approved) = if let Some((r, _)) = match_command_prefix(trimmed, &approve_prefixes) {
-        (r, true)
+    let (rest, kind) = if let Some((r, _)) = match_command_prefix(trimmed, &approve_prefixes) {
+        (r, ApprovalCommandKind::Approve)
     } else if let Some((r, _)) = match_command_prefix(trimmed, &reject_prefixes) {
-        (r, false)
+        (r, ApprovalCommandKind::Reject)
+    } else if let Some((r, _)) = match_command_prefix(trimmed, &reply_prefixes) {
+        (r, ApprovalCommandKind::Reply)
     } else {
         return None;
     };
 
     let after_sep = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '：');
     if after_sep.is_empty() {
+        if kind == ApprovalCommandKind::Reply {
+            return None;
+        }
         return Some(ParsedApprovalCommand {
-            approved,
+            kind,
             target_id: None,
             reason: None,
         });
@@ -148,15 +173,21 @@ pub(crate) fn parse_approval_command(raw: &str) -> Option<ParsedApprovalCommand>
         let remainder = after_sep[split_idx..]
             .trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '：')
             .trim();
+        if kind == ApprovalCommandKind::Reply && remainder.is_empty() {
+            return None;
+        }
         Some(ParsedApprovalCommand {
-            approved,
+            kind,
             target_id: Some(first_tok.to_string()),
             reason: (!remainder.is_empty()).then(|| remainder.to_string()),
         })
     } else {
         let full = after_sep.trim();
+        if kind == ApprovalCommandKind::Reply && full.is_empty() {
+            return None;
+        }
         Some(ParsedApprovalCommand {
-            approved,
+            kind,
             target_id: None,
             reason: (!full.is_empty()).then(|| full.to_string()),
         })
@@ -421,6 +452,69 @@ async fn load_filtered_pending_approvals(
     Ok(rows)
 }
 
+async fn load_filtered_pending_human_inputs(
+    params: &ExecuteRunParams,
+    workflow_names: &[String],
+    tool_names: &[String],
+    max_age_minutes: f64,
+) -> Result<Vec<HumanInputRequestRecord>, String> {
+    if !tool_names.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !workflow_names.is_empty()
+        && !workflow_names
+            .iter()
+            .any(|w| w == BUILTIN_EVOLVE_WORKFLOW_NAME)
+    {
+        return Ok(Vec::new());
+    }
+    let mut rows = params.store.list_pending_human_inputs().await?;
+    let now = Utc::now();
+    let cutoff = if max_age_minutes > 0.0 {
+        Some(now - chrono::Duration::milliseconds((max_age_minutes * 60_000.0) as i64))
+    } else {
+        None
+    };
+    rows.retain(|inp| {
+        if inp.workspace_id != params.workspace.id
+            || inp.workflow_name != BUILTIN_EVOLVE_WORKFLOW_NAME
+        {
+            return false;
+        }
+        let not_expired = DateTime::parse_from_rfc3339(&inp.expires_at)
+            .map(|dt| dt.with_timezone(&Utc) > now)
+            .unwrap_or(false);
+        if !not_expired {
+            return false;
+        }
+        if let Some(min_created) = cutoff {
+            let within_age = DateTime::parse_from_rfc3339(&inp.created_at)
+                .map(|dt| dt.with_timezone(&Utc) >= min_created)
+                .unwrap_or(false);
+            if !within_age {
+                return false;
+            }
+        }
+        true
+    });
+    let marklet_home = params.resolver.marklet_home();
+    for inp in &mut rows {
+        hydrate_human_input_candidate_fields(&params.store, marklet_home, &params.workspace.id, inp)
+            .await;
+    }
+    rows.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    Ok(rows)
+}
+
+fn created_at_is_before_or_near_msg(created_at: &str, msg_ts: Option<(i64, i64)>) -> bool {
+    if let Some((msg_ms, tol_ms)) = msg_ts
+        && let Ok(created_dt) = DateTime::parse_from_rfc3339(created_at)
+    {
+        return created_dt.timestamp_millis() <= msg_ms + tol_ms + 5_000;
+    }
+    true
+}
+
 fn match_pending_approval<'a>(
     pending: &'a [ApprovalRequestRecord],
     target_id: Option<&str>,
@@ -437,16 +531,216 @@ fn match_pending_approval<'a>(
                     .is_some_and(|c| c == tid)
         });
     }
-    let newest = pending.first()?;
-    if let Some((msg_ms, tol_ms)) = msg_ts {
-        if let Ok(created_dt) = DateTime::parse_from_rfc3339(&newest.created_at) {
-            let created_ms = created_dt.timestamp_millis();
-            if created_ms > msg_ms + tol_ms + 5_000 {
-                return None;
+    pending
+        .iter()
+        .find(|apr| created_at_is_before_or_near_msg(&apr.created_at, msg_ts))
+}
+
+fn match_pending_human_input<'a>(
+    pending: &'a [HumanInputRequestRecord],
+    target_id: Option<&str>,
+    msg_ts: Option<(i64, i64)>,
+) -> Option<&'a HumanInputRequestRecord> {
+    if let Some(tid) = target_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return pending.iter().find(|inp| {
+            inp.request_id == tid
+                || inp.trace_id == tid
+                || inp.candidate_id.as_deref() == Some(tid)
+        });
+    }
+    pending
+        .iter()
+        .find(|inp| created_at_is_before_or_near_msg(&inp.created_at, msg_ts))
+}
+
+enum PendingRejectTarget<'a> {
+    Approval(&'a ApprovalRequestRecord),
+    HumanInput(&'a HumanInputRequestRecord),
+}
+
+fn match_pending_reject_target<'a>(
+    pending_approvals: &'a [ApprovalRequestRecord],
+    pending_inputs: &'a [HumanInputRequestRecord],
+    target_id: Option<&str>,
+    msg_ts: Option<(i64, i64)>,
+) -> Option<PendingRejectTarget<'a>> {
+    if let Some(tid) = target_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(apr) = match_pending_approval(pending_approvals, Some(tid), msg_ts) {
+            return Some(PendingRejectTarget::Approval(apr));
+        }
+        return match_pending_human_input(pending_inputs, Some(tid), msg_ts)
+            .map(PendingRejectTarget::HumanInput);
+    }
+    let apr_opt = match_pending_approval(pending_approvals, None, msg_ts);
+    let inp_opt = match_pending_human_input(pending_inputs, None, msg_ts);
+    match (apr_opt, inp_opt) {
+        (Some(apr), Some(inp)) => {
+            let apr_ms = DateTime::parse_from_rfc3339(&apr.created_at)
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(0);
+            let inp_ms = DateTime::parse_from_rfc3339(&inp.created_at)
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(0);
+            if inp_ms > apr_ms {
+                Some(PendingRejectTarget::HumanInput(inp))
+            } else {
+                Some(PendingRejectTarget::Approval(apr))
             }
         }
+        (Some(apr), None) => Some(PendingRejectTarget::Approval(apr)),
+        (None, Some(inp)) => Some(PendingRejectTarget::HumanInput(inp)),
+        (None, None) => None,
     }
-    Some(newest)
+}
+
+fn build_human_input_reply_values(step_id: &str, content: &str) -> Result<Value, String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err("invalid_reply_content: reply content must not be empty".to_string());
+    }
+    if step_id == "ask_sample_input" {
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Object(_)) => Ok(json!({ "sample_input_json": trimmed })),
+            _ => Err(
+                "invalid_sample_input: `/回复` for `ask_sample_input` must provide a valid JSON object"
+                    .to_string(),
+            ),
+        }
+    } else {
+        Ok(json!({ "answer": trimmed }))
+    }
+}
+
+async fn apply_human_input_reply(
+    params: &ExecuteRunParams,
+    target: &HumanInputRequestRecord,
+    values: Value,
+    group: &str,
+    remaining_pending_count: usize,
+) -> Result<Value, String> {
+    let record = params
+        .approval_broker
+        .human_inputs
+        .submit(&target.request_id, values)
+        .await
+        .map_err(|e| match e {
+            DecideError::NotFound(m) | DecideError::Conflict(m) => format!("input_conflict: {m}"),
+            DecideError::Validation(m) => format!("input_validation_error: {m}"),
+            DecideError::Internal(m) => format!("input_internal_error: {m}"),
+        })?;
+
+    let cid = target
+        .candidate_id
+        .clone()
+        .or_else(|| record.candidate_id.clone())
+        .unwrap_or_default();
+    let display_target = if cid.is_empty() {
+        record.request_id.clone()
+    } else {
+        cid.clone()
+    };
+    let step_label = if record.step_id == "ask_sample_input" {
+        "试跑样例输入"
+    } else {
+        "补充说明"
+    };
+    let msg = format!(
+        "已提交{step_label}至 {display_target}（输入 {}，工作流：{}，步骤：{}）",
+        record.request_id, record.workflow_name, record.step_id
+    );
+
+    Ok(json!({
+        "decided": true,
+        "action": "input_submitted",
+        "skipped_reason": Value::Null,
+        "approved": Value::Null,
+        "approval_id": "",
+        "request_id": record.request_id,
+        "candidate_id": cid,
+        "trace_id": record.trace_id,
+        "workflow_name": record.workflow_name,
+        "step_id": record.step_id,
+        "tool_name": "",
+        "group": group,
+        "remaining_pending_count": remaining_pending_count,
+        "message": msg,
+    }))
+}
+
+async fn apply_human_input_reject(
+    params: &ExecuteRunParams,
+    target: &HumanInputRequestRecord,
+    reason: Option<String>,
+    group: &str,
+    remaining_pending_count: usize,
+) -> Result<Value, String> {
+    let cancel_reason = reason.unwrap_or_else(|| "Rejected by reviewer".to_string());
+    let mut cancelled_via_dispatcher = false;
+    if let Some(dispatcher) = effective_evolve_dispatcher(params).await
+        && dispatcher.cancel_run(&target.trace_id).await.is_ok()
+    {
+        cancelled_via_dispatcher = true;
+    }
+    params.approval_broker.cancel_for_trace(&target.trace_id).await;
+    if !cancelled_via_dispatcher {
+        let now = Utc::now().to_rfc3339();
+        let _ = params
+            .store
+            .cancel_run_row(&target.trace_id, &cancel_reason, &now)
+            .await;
+    }
+
+    let cid = target.candidate_id.clone().unwrap_or_default();
+    if !cid.is_empty()
+        && let Ok(det) = get_candidate(
+            &params.store,
+            params.resolver.marklet_home(),
+            &params.workspace.id,
+            &cid,
+        )
+        .await
+        && !matches!(
+            det.status,
+            CandidateStatus::Promoted | CandidateStatus::Discarded
+        )
+    {
+        let _ = discard_candidate(
+            &params.store,
+            params.resolver.marklet_home(),
+            &params.workspace.id,
+            &cid,
+        )
+        .await;
+    }
+
+    let msg = if cid.is_empty() {
+        format!(
+            "已取消待输入请求 {}（工作流：{}，步骤：{}）",
+            target.request_id, target.workflow_name, target.step_id
+        )
+    } else {
+        format!(
+            "已取消候选 {cid}（输入 {}，工作流：{}，步骤：{}）",
+            target.request_id, target.workflow_name, target.step_id
+        )
+    };
+
+    Ok(json!({
+        "decided": true,
+        "action": "input_rejected",
+        "skipped_reason": Value::Null,
+        "approved": false,
+        "approval_id": "",
+        "request_id": target.request_id,
+        "candidate_id": cid,
+        "trace_id": target.trace_id,
+        "workflow_name": target.workflow_name,
+        "step_id": target.step_id,
+        "tool_name": "",
+        "group": group,
+        "remaining_pending_count": remaining_pending_count,
+        "message": msg,
+    }))
 }
 
 async fn apply_approval_decision(
@@ -710,6 +1004,11 @@ async fn execute_builtin_approval_inner(
     let pending = load_filtered_pending_approvals(params, &workflow_names, &tool_names, max_age_minutes)
         .await
         .map_err(|e| (false, e))?;
+    let pending_inputs =
+        load_filtered_pending_human_inputs(params, &workflow_names, &tool_names, max_age_minutes)
+            .await
+            .map_err(|e| (false, e))?;
+    let total_pending = pending.len() + pending_inputs.len();
 
     match op {
         "list" => {
@@ -727,15 +1026,16 @@ async fn execute_builtin_approval_inner(
                 })
                 .collect();
             Ok(json!({
-                "has_pending": !items.is_empty(),
-                "count": items.len(),
+                "has_pending": total_pending > 0,
+                "count": total_pending,
                 "approvals": items,
+                "human_inputs": pending_inputs,
             }))
         }
         "decide" => {
             let is_self_opt = args.get("is_self").and_then(|v| v.as_bool());
             if is_self_opt == Some(false) {
-                return Ok(skipped_approval_result("not_self", pending.len()));
+                return Ok(skipped_approval_result("not_self", total_pending));
             }
             let sender = non_empty_str(args, "sender").unwrap_or("");
             let self_name = non_empty_str(args, "self_name").unwrap_or("");
@@ -755,15 +1055,22 @@ async fn execute_builtin_approval_inner(
                         allowed_senders.iter().any(|a| a.to_lowercase() == s_low)
                     };
                     if !matches_self && !matches_allowlist {
-                        return Ok(skipped_approval_result("unauthorized_sender", pending.len()));
+                        return Ok(skipped_approval_result("unauthorized_sender", total_pending));
                     }
                 }
             }
 
             let parsed_cmd = non_empty_str(args, "command").and_then(parse_approval_command);
             let explicit_approved = args.get("approved").and_then(|v| v.as_bool());
-            let approved = explicit_approved
-                .or_else(|| parsed_cmd.as_ref().map(|c| c.approved))
+            let kind = explicit_approved
+                .map(|b| {
+                    if b {
+                        ApprovalCommandKind::Approve
+                    } else {
+                        ApprovalCommandKind::Reject
+                    }
+                })
+                .or_else(|| parsed_cmd.as_ref().map(|c| c.kind))
                 .ok_or_else(|| {
                     (
                         true,
@@ -778,32 +1085,68 @@ async fn execute_builtin_approval_inner(
                 .map(str::to_string)
                 .or_else(|| parsed_cmd.as_ref().and_then(|c| c.reason.clone()));
 
-            if pending.is_empty() {
+            if total_pending == 0 {
                 return Ok(skipped_approval_result("no_pending_approvals", 0));
             }
-            let Some(target) = match_pending_approval(&pending, target_id.as_deref(), None) else {
-                return Ok(skipped_approval_result(
-                    "no_matching_pending_approval",
-                    pending.len(),
-                ));
-            };
-
-            let remaining = pending.len().saturating_sub(1);
+            let remaining = total_pending.saturating_sub(1);
             let decided_by = resolve_decided_by(sender, self_name);
-            apply_approval_decision(
-                params,
-                target,
-                approved,
-                reason,
-                decided_by,
-                "",
-                remaining,
-            )
-            .await
-            .map_err(|e| (false, e))
+
+            match kind {
+                ApprovalCommandKind::Approve => {
+                    let Some(target) = match_pending_approval(&pending, target_id.as_deref(), None)
+                    else {
+                        return Ok(skipped_approval_result(
+                            "no_matching_pending_approval",
+                            total_pending,
+                        ));
+                    };
+                    apply_approval_decision(params, target, true, reason, decided_by, "", remaining)
+                        .await
+                        .map_err(|e| (false, e))
+                }
+                ApprovalCommandKind::Reply => {
+                    let Some(target) =
+                        match_pending_human_input(&pending_inputs, target_id.as_deref(), None)
+                    else {
+                        return Ok(skipped_approval_result(
+                            "no_matching_pending_human_input",
+                            total_pending,
+                        ));
+                    };
+                    let content = reason.as_deref().unwrap_or("");
+                    let values = build_human_input_reply_values(&target.step_id, content)
+                        .map_err(|e| (true, e))?;
+                    apply_human_input_reply(params, target, values, "", remaining)
+                        .await
+                        .map_err(|e| (false, e))
+                }
+                ApprovalCommandKind::Reject => {
+                    match match_pending_reject_target(
+                        &pending,
+                        &pending_inputs,
+                        target_id.as_deref(),
+                        None,
+                    ) {
+                        Some(PendingRejectTarget::Approval(target)) => apply_approval_decision(
+                            params, target, false, reason, decided_by, "", remaining,
+                        )
+                        .await
+                        .map_err(|e| (false, e)),
+                        Some(PendingRejectTarget::HumanInput(target)) => {
+                            apply_human_input_reject(params, target, reason, "", remaining)
+                                .await
+                                .map_err(|e| (false, e))
+                        }
+                        None => Ok(skipped_approval_result(
+                            "no_matching_pending_approval",
+                            total_pending,
+                        )),
+                    }
+                }
+            }
         }
         "decide_from_messages" => {
-            if pending.is_empty() {
+            if total_pending == 0 {
                 return Ok(skipped_approval_result("no_pending_approvals", 0));
             }
 
@@ -811,7 +1154,7 @@ async fn execute_builtin_approval_inner(
             let fallback_groups = non_empty_str(args, "groups").map(split_group_tokens).unwrap_or_default();
             let chat_list = unwrap_chats_list(raw_chats, fallback_groups.first().map(String::as_str));
             if chat_list.is_empty() {
-                return Ok(skipped_approval_result("no_messages", pending.len()));
+                return Ok(skipped_approval_result("no_messages", total_pending));
             }
 
             let self_name = non_empty_str(args, "self_name").unwrap_or("");
@@ -971,42 +1314,127 @@ async fn execute_builtin_approval_inner(
                     continue;
                 }
 
-                let Some(target) =
-                    match_pending_approval(&pending, cmd.target_id.as_deref(), msg.parsed_ts)
-                else {
-                    continue;
-                };
-
-                if !check_and_mark_consumed(params, &kv_key, true)
-                    .await
-                    .map_err(|e| (false, e))?
-                {
-                    continue;
-                }
-
-                let _ = msg.is_self;
-                let remaining = pending.len().saturating_sub(1);
+                let remaining = total_pending.saturating_sub(1);
                 let decided_by = resolve_decided_by(&msg.sender, self_name);
-                match apply_approval_decision(
-                    params,
-                    target,
-                    cmd.approved,
-                    cmd.reason,
-                    decided_by,
-                    &msg.group,
-                    remaining,
-                )
-                .await
-                {
-                    Ok(res) => return Ok(res),
-                    Err(err) if err.starts_with("approval_conflict:") => continue,
-                    Err(err) => return Err((false, err)),
+                let _ = msg.is_self;
+
+                match cmd.kind {
+                    ApprovalCommandKind::Approve => {
+                        let Some(target) = match_pending_approval(
+                            &pending,
+                            cmd.target_id.as_deref(),
+                            msg.parsed_ts,
+                        ) else {
+                            continue;
+                        };
+                        if !check_and_mark_consumed(params, &kv_key, true)
+                            .await
+                            .map_err(|e| (false, e))?
+                        {
+                            continue;
+                        }
+                        match apply_approval_decision(
+                            params,
+                            target,
+                            true,
+                            cmd.reason,
+                            decided_by,
+                            &msg.group,
+                            remaining,
+                        )
+                        .await
+                        {
+                            Ok(res) => return Ok(res),
+                            Err(err) if err.starts_with("approval_conflict:") => continue,
+                            Err(err) => return Err((false, err)),
+                        }
+                    }
+                    ApprovalCommandKind::Reply => {
+                        let Some(target) = match_pending_human_input(
+                            &pending_inputs,
+                            cmd.target_id.as_deref(),
+                            msg.parsed_ts,
+                        ) else {
+                            continue;
+                        };
+                        let Ok(values) = build_human_input_reply_values(
+                            &target.step_id,
+                            cmd.reason.as_deref().unwrap_or(""),
+                        ) else {
+                            continue;
+                        };
+                        if !check_and_mark_consumed(params, &kv_key, true)
+                            .await
+                            .map_err(|e| (false, e))?
+                        {
+                            continue;
+                        }
+                        match apply_human_input_reply(
+                            params,
+                            target,
+                            values,
+                            &msg.group,
+                            remaining,
+                        )
+                        .await
+                        {
+                            Ok(res) => return Ok(res),
+                            Err(err) if err.starts_with("input_conflict:") => continue,
+                            Err(err) => return Err((false, err)),
+                        }
+                    }
+                    ApprovalCommandKind::Reject => {
+                        let Some(target) = match_pending_reject_target(
+                            &pending,
+                            &pending_inputs,
+                            cmd.target_id.as_deref(),
+                            msg.parsed_ts,
+                        ) else {
+                            continue;
+                        };
+                        if !check_and_mark_consumed(params, &kv_key, true)
+                            .await
+                            .map_err(|e| (false, e))?
+                        {
+                            continue;
+                        }
+                        match target {
+                            PendingRejectTarget::Approval(apr) => {
+                                match apply_approval_decision(
+                                    params,
+                                    apr,
+                                    false,
+                                    cmd.reason,
+                                    decided_by,
+                                    &msg.group,
+                                    remaining,
+                                )
+                                .await
+                                {
+                                    Ok(res) => return Ok(res),
+                                    Err(err) if err.starts_with("approval_conflict:") => continue,
+                                    Err(err) => return Err((false, err)),
+                                }
+                            }
+                            PendingRejectTarget::HumanInput(inp) => {
+                                return apply_human_input_reject(
+                                    params,
+                                    inp,
+                                    cmd.reason,
+                                    &msg.group,
+                                    remaining,
+                                )
+                                .await
+                                .map_err(|e| (false, e));
+                            }
+                        }
+                    }
                 }
             }
 
             Ok(skipped_approval_result(
                 "no_matching_approval_command",
-                pending.len(),
+                total_pending,
             ))
         }
         other => Err((true, format!("unknown builtin.approval op `{other}`"))),

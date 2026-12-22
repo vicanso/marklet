@@ -2607,4 +2607,606 @@ async fn paused_evolve_revert_recovers_across_daemon_restart_and_hot_reloads() {
     state_b.shutdown().await;
 }
 
+async fn wait_for_evolve_human_input_request(
+    state: &Arc<DaemonState>,
+    trace_id: &str,
+) -> Value {
+    for _ in 0..160 {
+        let (st, raw) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{trace_id}"), None)
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        if v["detail"]["run"]["status"].as_str() == Some("waiting_input") {
+            return v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("evolve run {trace_id} did not reach waiting_input");
+}
+
+#[tokio::test]
+async fn su_chat_clarification_reply_cancel_discards_candidate_without_revisions() {
+    let (chat_probe_url, chat_messages) = start_chat_probe_server().await;
+
+    let reply_clarify = json!({
+        "content": json!({
+            "action": "clarify",
+            "clarification_question": "请确认是否需要真实修改？",
+            "summary": "",
+            "files_to_write": [],
+            "files_to_delete": [],
+            "trial_input_json": ""
+        }).to_string()
+    });
+    let reply_cancel = json!({
+        "content": json!({
+            "action": "cancel",
+            "clarification_question": "",
+            "summary": "操作员确认忽略该测试指令，无需修改工作流",
+            "files_to_write": [],
+            "files_to_delete": [],
+            "trial_input_json": ""
+        }).to_string()
+    });
+
+    let (_home, state, ws_id, ws_path_str, _rec) =
+        init_daemon_with_scripted_llm(vec![reply_clarify, reply_cancel]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    setup_composable_su_workspace(&ws_path, &chat_probe_url);
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    let orig_triage = std::fs::read_to_string(ws_path.join("scripts/triage.ts")).unwrap();
+    let orig_router = std::fs::read_to_string(ws_path.join("workflows/qa_intent_router.md")).unwrap();
+
+    let (_w_trc, w_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su I am Iron Man.",
+            "sender": "owner",
+            "allowed_senders": ["*"]
+        }),
+    )
+    .await;
+    let su_res: Value =
+        serde_json::from_str(w_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(su_res["dispatched"], true, "{su_res}");
+    let cand_id = su_res["candidate_id"].as_str().unwrap().to_string();
+    let evolve_trace_id = su_res["trace_id"].as_str().unwrap().to_string();
+
+    let _paused = wait_for_evolve_human_input_request(&state, &evolve_trace_id).await;
+
+    // Verify `/api/v1/human-inputs` hydrates candidate_id & target_workflow and `[AI] 💬` was pushed.
+    let (hi_st, hi_raw) = state
+        .in_process_request("GET", "/api/v1/human-inputs", None)
+        .await
+        .unwrap();
+    assert_eq!(hi_st, 200, "{hi_raw}");
+    let hi_v: Value = serde_json::from_str(&hi_raw).unwrap();
+    let hi_arr = hi_v["human_inputs"].as_array().unwrap();
+    assert!(
+        hi_arr
+            .iter()
+            .any(|h| h["candidate_id"] == cand_id && h["target_workflow"] == "qa_intent_router"),
+        "{hi_v}"
+    );
+
+    let mut saw_clarify_push = false;
+    for _ in 0..40 {
+        if chat_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m["message"].as_str().unwrap_or("").starts_with("[AI] 💬"))
+        {
+            saw_clarify_push = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(saw_clarify_push, "{:?}", chat_messages.lock().unwrap());
+
+    // Reply via chat watcher `/回复 忽略吧，只是测试`
+    let reply_msgs = json!([{
+        "group": "研发群",
+        "messages": [
+            { "id": "m_rep_cancel", "sender": "owner", "is_self": true, "content": "/回复 忽略吧，只是测试" }
+        ]
+    }])
+    .to_string();
+    let (_rep_trc, rep_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({ "messages_json": reply_msgs }),
+    )
+    .await;
+    let rep_out: Value =
+        serde_json::from_str(rep_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(rep_out["decided"], true, "{rep_out}");
+    assert_eq!(rep_out["action"], "input_submitted");
+    assert_eq!(rep_out["candidate_id"], cand_id);
+
+    let done = wait_for_run_terminal(&state, &evolve_trace_id).await;
+    assert_eq!(done["detail"]["run"]["status"], "completed", "{done}");
+    assert!(
+        done["detail"]["run"]["final_output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Evolution cancelled without modifying live workspace files"),
+        "{done}"
+    );
+
+    let mut saw_cancel_push = false;
+    for _ in 0..40 {
+        if chat_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m["message"].as_str().unwrap_or("").starts_with("[AI] ℹ️"))
+        {
+            saw_cancel_push = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(saw_cancel_push, "{:?}", chat_messages.lock().unwrap());
+
+    // Candidate must be discarded, 0 revisions created, and live files untouched.
+    let (cand_st, cand_raw) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/candidates/{cand_id}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cand_st, 200, "{cand_raw}");
+    let cand_v: Value = serde_json::from_str(&cand_raw).unwrap();
+    assert_eq!(cand_v["candidate"]["status"], "discarded", "{cand_v}");
+
+    let (rev_st, rev_raw) = state
+        .in_process_request("GET", &format!("/api/v1/workspaces/{ws_id}/revisions"), None)
+        .await
+        .unwrap();
+    assert_eq!(rev_st, 200, "{rev_raw}");
+    let rev_v: Value = serde_json::from_str(&rev_raw).unwrap();
+    assert_eq!(rev_v["revisions"].as_array().unwrap().len(), 0, "{rev_v}");
+
+    assert_eq!(
+        std::fs::read_to_string(ws_path.join("scripts/triage.ts")).unwrap(),
+        orig_triage
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws_path.join("workflows/qa_intent_router.md")).unwrap(),
+        orig_router
+    );
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn su_chat_clarification_sample_input_and_reject_full_chat_flow() {
+    let (chat_probe_url, chat_messages) = start_chat_probe_server().await;
+
+    // Part A replies: clarify -> apply (leaving trial_input_json empty so ask_sample_input fires)
+    // Part B reply: clarify (will be rejected directly via `/拒绝`)
+    let reply_a_clarify = json!({
+        "content": json!({
+            "action": "clarify",
+            "clarification_question": "需要包含前缀吗？",
+            "summary": "",
+            "files_to_write": [],
+            "files_to_delete": [],
+            "trial_input_json": ""
+        }).to_string()
+    });
+    let reply_a_apply = json!({
+        "content": json!({
+            "action": "apply",
+            "clarification_question": "",
+            "summary": "Add PREFIX to req_wf output",
+            "files_to_write": [{
+                "path": "workflows/req_wf.md",
+                "content": "---\nname: req_wf\ndescription: Requires user_id\ninput_schema:\n  type: object\n  required: [user_id]\n  properties:\n    user_id:\n      type: string\nsteps:\n  - id: reply\n    type: end\n---\n## reply\nPREFIX:{{input.user_id}}\n"
+            }],
+            "files_to_delete": [],
+            "trial_input_json": ""
+        }).to_string()
+    });
+    let reply_b_clarify = json!({
+        "content": json!({
+            "action": "clarify",
+            "clarification_question": "确认修改？",
+            "summary": "",
+            "files_to_write": [],
+            "files_to_delete": [],
+            "trial_input_json": ""
+        }).to_string()
+    });
+
+    let (_home, state, ws_id, ws_path_str, _rec) =
+        init_daemon_with_scripted_llm(vec![reply_a_clarify, reply_a_apply, reply_b_clarify]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    setup_composable_su_workspace(&ws_path, &chat_probe_url);
+    std::fs::write(
+        ws_path.join("workflows/req_wf.md"),
+        "---\nname: req_wf\ndescription: Requires user_id\ninput_schema:\n  type: object\n  required: [user_id]\n  properties:\n    user_id:\n      type: string\nsteps:\n  - id: reply\n    type: end\n---\n## reply\nPLAIN:{{input.user_id}}\n",
+    )
+    .unwrap();
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    // Part A: `/su @req_wf 添加前缀`
+    let (_wa_trc, wa_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su @req_wf 添加前缀",
+            "sender": "owner",
+            "allowed_senders": ["*"]
+        }),
+    )
+    .await;
+    let su_a: Value =
+        serde_json::from_str(wa_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    let cand_a = su_a["candidate_id"].as_str().unwrap().to_string();
+    let trc_a = su_a["trace_id"].as_str().unwrap().to_string();
+
+    let p1 = wait_for_evolve_human_input_request(&state, &trc_a).await;
+    assert_eq!(
+        p1["detail"]["pending_human_inputs"][0]["step_id"],
+        "ask_clarification"
+    );
+
+    // Chat reply for ask_clarification
+    let (_r1_trc, r1_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "messages_json": json!([{
+                "group": "研发群",
+                "messages": [{ "id": "m_a_clarify", "sender": "owner", "is_self": true, "content": "/回复 加上 PREFIX:" }]
+            }]).to_string()
+        }),
+    )
+    .await;
+    let r1_out: Value =
+        serde_json::from_str(r1_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(r1_out["action"], "input_submitted");
+
+    // Wait for `ask_sample_input` pause and `[AI] 🧪` notification
+    let mut p2 = None;
+    for _ in 0..160 {
+        let (st, raw) = state
+            .in_process_request("GET", &format!("/api/v1/runs/{trc_a}"), None)
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        if v["detail"]["run"]["status"] == "waiting_input"
+            && v["detail"]["pending_human_inputs"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty() && a[0]["step_id"] == "ask_sample_input")
+        {
+            p2 = Some(v);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(p2.is_some(), "expected ask_sample_input pause");
+
+    let mut saw_sample_push = false;
+    for _ in 0..40 {
+        if chat_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m["message"].as_str().unwrap_or("").starts_with("[AI] 🧪"))
+        {
+            saw_sample_push = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(saw_sample_push, "{:?}", chat_messages.lock().unwrap());
+
+    // Chat reply for ask_sample_input
+    let (_r2_trc, r2_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "messages_json": json!([{
+                "group": "研发群",
+                "messages": [{ "id": "m_a_sample", "sender": "owner", "is_self": true, "content": format!("/回复 {cand_a} {{\"user_id\":\"u_42\"}}") }]
+            }]).to_string()
+        }),
+    )
+    .await;
+    let r2_out: Value =
+        serde_json::from_str(r2_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(r2_out["action"], "input_submitted", "{r2_out}");
+
+    // Wait for promotion gate and approve via `/授权`
+    let _paused_promote = wait_for_evolve_approval_request(&state, &trc_a).await;
+    let (_ap_trc, ap_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "messages_json": json!([{
+                "group": "研发群",
+                "messages": [{ "id": "m_a_apr", "sender": "owner", "is_self": true, "content": "/授权" }]
+            }]).to_string()
+        }),
+    )
+    .await;
+    let ap_out: Value =
+        serde_json::from_str(ap_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(ap_out["decided"], true, "{ap_out}");
+    assert_eq!(ap_out["approved"], true);
+
+    let done_a = wait_for_run_terminal(&state, &trc_a).await;
+    assert_eq!(done_a["detail"]["run"]["status"], "completed", "{done_a}");
+
+    // Verify hot-reloaded `req_wf` outputs `PREFIX:u_42`
+    let (_run_trc, run_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "req_wf",
+        json!({ "user_id": "u_42" }),
+    )
+    .await;
+    assert!(
+        run_det["detail"]["run"]["final_output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("PREFIX:u_42"),
+        "{run_det}"
+    );
+
+    // Part B: `/su @req_wf 另一个需求` pauses at ask_clarification, then `/拒绝` cancels run & discards candidate
+    chat_messages.lock().unwrap().clear();
+    let (_wb_trc, wb_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su @req_wf 另一个需求",
+            "sender": "owner",
+            "allowed_senders": ["*"]
+        }),
+    )
+    .await;
+    let su_b: Value =
+        serde_json::from_str(wb_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    let cand_b = su_b["candidate_id"].as_str().unwrap().to_string();
+    let trc_b = su_b["trace_id"].as_str().unwrap().to_string();
+
+    let _pb = wait_for_evolve_human_input_request(&state, &trc_b).await;
+
+    let (_rb_trc, rb_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "messages_json": json!([{
+                "group": "研发群",
+                "messages": [{ "id": "m_b_rej", "sender": "owner", "is_self": true, "content": "/拒绝 不要改了" }]
+            }]).to_string()
+        }),
+    )
+    .await;
+    let rb_out: Value =
+        serde_json::from_str(rb_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(rb_out["decided"], true, "{rb_out}");
+    assert_eq!(rb_out["action"], "input_rejected", "{rb_out}");
+    assert_eq!(rb_out["approved"], false);
+    assert_eq!(rb_out["candidate_id"], cand_b);
+
+    let done_b = wait_for_run_terminal(&state, &trc_b).await;
+    assert_eq!(done_b["detail"]["run"]["status"], "cancelled", "{done_b}");
+
+    let mut saw_x_push = false;
+    for _ in 0..40 {
+        if chat_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m["message"].as_str().unwrap_or("").starts_with("[AI] ❌"))
+        {
+            saw_x_push = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(saw_x_push, "{:?}", chat_messages.lock().unwrap());
+
+    let (cb_st, cb_raw) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/candidates/{cand_b}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_st, 200, "{cb_raw}");
+    let cb_v: Value = serde_json::from_str(&cb_raw).unwrap();
+    assert_eq!(cb_v["candidate"]["status"], "discarded", "{cb_v}");
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn su_watcher_readonly_workspace_query_searches_inline_tools_and_replies_to_chat() {
+    let (chat_probe_url, chat_messages) = start_chat_probe_server().await;
+
+    let reply_search = json!({
+        "tool_calls": [{
+            "id": "tc_q_search",
+            "type": "function",
+            "function": {
+                "name": "candidate.workspace_search",
+                "arguments": serde_json::to_string(&json!({ "query": "Team 新转派提醒" })).unwrap()
+            }
+        }]
+    });
+    let reply_reads = json!({
+        "tool_calls": [
+            {
+                "id": "tc_q_read_tool",
+                "type": "function",
+                "function": {
+                    "name": "candidate.workspace_read",
+                    "arguments": serde_json::to_string(&json!({ "tool_name": "save_my_todos_cache" })).unwrap()
+                }
+            },
+            {
+                "id": "tc_q_read_wf",
+                "type": "function",
+                "function": {
+                    "name": "candidate.workspace_read",
+                    "arguments": serde_json::to_string(&json!({ "workflow_name": "sync_my_todos" })).unwrap()
+                }
+            }
+        ]
+    });
+    let reply_answer = json!({
+        "content": "「Team 新转派提醒」位于工作流 `sync_my_todos`（`workflows/sync_my_todos.md`），核心实现由内联 TS 工具 `save_my_todos_cache`（`config/tools.yaml`）完成：定时拉取待办、按新转派记录去重并在命中新项时推送 `【Team 新转派提醒】`。"
+    });
+
+    let (_home, state, ws_id, ws_path_str, recorded_llm) =
+        init_daemon_with_scripted_llm(vec![reply_search, reply_reads, reply_answer]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    setup_composable_su_workspace(&ws_path, &chat_probe_url);
+
+    let mut tools_yaml = std::fs::read_to_string(ws_path.join("config/tools.yaml")).unwrap();
+    tools_yaml.push_str(
+        r#"  - name: save_my_todos_cache
+    type: ts
+    runtime: sandbox
+    description: Save todos cache and notify newly assigned Team items
+    code: |
+      export default async function(input: { teamId: string }) {
+        const msg = `【Team 新转派提醒】\nhttps://devops.example.com/_team/item/${input.teamId}`;
+        return { msg, notified: true };
+      }
+"#,
+    );
+    std::fs::write(ws_path.join("config/tools.yaml"), tools_yaml).unwrap();
+    std::fs::write(
+        ws_path.join("workflows/sync_my_todos.md"),
+        r#"---
+name: sync_my_todos
+description: Sync my todos and send Team assignment reminders
+schedule:
+  cron: "*/5 * * * *"
+steps:
+  - id: save_cache
+    type: tool
+    tool: save_my_todos_cache
+    terminal: true
+    args:
+      teamId: "T-200"
+---
+"#,
+    )
+    .unwrap();
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    // 1. Trigger read-only /su query using natural-language phrasing without changing files
+    let (_w_trc, w_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su Team 新转派提醒 这个是哪个工作流，其大致实现逻辑这样吗",
+            "sender": "alice",
+            "allowed_senders": ["alice"]
+        }),
+    )
+    .await;
+    assert_eq!(w_det["detail"]["run"]["status"], "completed", "{w_det}");
+    let su_out: Value =
+        serde_json::from_str(w_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(su_out["action"], "query", "{su_out}");
+    assert_eq!(su_out["dispatched"], true, "{su_out}");
+    assert_eq!(su_out["candidate_id"], "", "{su_out}");
+    let query_trace_id = su_out["trace_id"].as_str().unwrap().to_string();
+
+    // 2. Async `builtin.query_workspace` run completes cleanly
+    let q_done = wait_for_run_terminal(&state, &query_trace_id).await;
+    assert_eq!(q_done["detail"]["run"]["status"], "completed", "{q_done}");
+    assert_eq!(
+        q_done["detail"]["run"]["workflow_name"],
+        "builtin.query_workspace"
+    );
+    assert_eq!(q_done["detail"]["run"]["source"], "query");
+
+    // 3. Chat probe receives final read-only answer push prefixed with `[AI] 🔍`
+    let mut final_msg = None;
+    for _ in 0..40 {
+        if let Some(found) = chat_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| {
+                m["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("[AI] 🔍")
+            })
+            .cloned()
+        {
+            final_msg = Some(found["message"].as_str().unwrap().to_string());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let final_msg = final_msg.expect("expected `[AI] 🔍` query result notification");
+    assert!(final_msg.contains("sync_my_todos"), "{final_msg}");
+    assert!(final_msg.contains("save_my_todos_cache"), "{final_msg}");
+    assert!(final_msg.contains(&query_trace_id), "{final_msg}");
+
+    // Verify LLM actually received search + read tool results before answering
+    let llm_calls = recorded_llm.lock().unwrap();
+    assert_eq!(llm_calls.len(), 3, "{llm_calls:?}");
+    let second_req_str = llm_calls[1].to_string();
+    assert!(second_req_str.contains("save_my_todos_cache"), "{second_req_str}");
+    let third_req_str = llm_calls[2].to_string();
+    assert!(third_req_str.contains("【Team 新转派提醒】"), "{third_req_str}");
+
+    // 4. Zero revisions or candidates were created
+    let (rev_st, rev_raw) = state
+        .in_process_request(
+            "GET",
+            &format!("/api/v1/workspaces/{ws_id}/revisions"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_st, 200);
+    let rev_v: Value = serde_json::from_str(&rev_raw).unwrap();
+    assert_eq!(rev_v["revisions"].as_array().unwrap().len(), 0, "{rev_v}");
+
+    // 5. Attempting to evolve built-in `builtin.query_workspace` via HTTP is rejected
+    let (ev_st, ev_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/workflows/builtin.query_workspace/evolve"),
+            Some(json!({ "requirement": "change query prompt" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ev_st, 400, "{ev_raw}");
+    assert!(ev_raw.contains("cannot evolve built-in system workflow"), "{ev_raw}");
+
+    state.shutdown().await;
+}
+
 

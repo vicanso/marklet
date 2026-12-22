@@ -10,15 +10,17 @@ use marklet_core::config::actors::Actor;
 use marklet_core::config::models::ModelKind;
 use marklet_core::config::workflow::{
     resolve_builtin_workflow, ParsedWorkflow, BUILTIN_EVOLVE_WORKFLOW_NAME,
+    BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME,
 };
 use marklet_core::engine::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
 use marklet_core::engine::runner::{
     apply_input_defaults, execute_workflow_run_with_options, format_evolve_approval_chat_message,
-    format_evolve_finished_chat_message, resolve_workspace_workflow_name,
-    run_candidate_promote_approval_run, send_evolve_chat_notification,
-    validate_evolve_notify_tool, validate_run_input, CandidatePromoteApprovalParams,
-    EvolveDispatchRequest, EvolveDispatchResult, EvolveDispatcher, EvolveRevertDispatchRequest,
-    ExecuteRunParams, RunExecutionOptions,
+    format_evolve_finished_chat_message, format_evolve_human_input_chat_message,
+    format_workspace_query_finished_chat_message, resolve_workspace_workflow_name,
+    run_candidate_promote_approval_run, send_evolve_chat_notification, validate_evolve_notify_tool,
+    validate_run_input, CandidatePromoteApprovalParams, EvolveDispatchRequest, EvolveDispatchResult,
+    EvolveDispatcher, EvolveRevertDispatchRequest, ExecuteRunParams, RunExecutionOptions,
+    WorkspaceQueryDispatchRequest, WorkspaceQueryDispatchResult,
 };
 use marklet_core::evolution::{
     create_manual_revision, discard_candidate, get_candidate, get_revision, list_revisions,
@@ -88,6 +90,22 @@ impl EvolveDispatcher for DaemonEvolveDispatcher {
         })
     }
 
+    fn dispatch_workspace_query<'a>(
+        &'a self,
+        req: WorkspaceQueryDispatchRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkspaceQueryDispatchResult, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let Some(state) = self.0.upgrade() else {
+                return Err("daemon shutting down".to_string());
+            };
+            state
+                .start_workspace_query(req)
+                .await
+                .map_err(|(_, msg)| msg)
+        })
+    }
+
     fn reload_workspace<'a>(
         &'a self,
         workspace_id: &'a str,
@@ -97,6 +115,18 @@ impl EvolveDispatcher for DaemonEvolveDispatcher {
                 return Err("daemon shutting down".to_string());
             };
             state.reload_after_evolution(workspace_id).await
+        })
+    }
+
+    fn cancel_run<'a>(
+        &'a self,
+        trace_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(state) = self.0.upgrade() else {
+                return Err("daemon shutting down".to_string());
+            };
+            state.cancel_run(trace_id).await.map(|_| ())
         })
     }
 }
@@ -168,7 +198,7 @@ impl DaemonState {
                 "requirement must not be empty".to_string(),
             ));
         }
-        if workflow_name.trim() == BUILTIN_EVOLVE_WORKFLOW_NAME {
+        if resolve_builtin_workflow(workflow_name.trim()).is_some() {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "cannot evolve built-in system workflow".to_string(),
@@ -411,6 +441,261 @@ impl DaemonState {
         })
     }
 
+    /// Dispatches an asynchronous read-only Run of `builtin.query_workspace` for `/su` search & Q&A.
+    pub async fn start_workspace_query(
+        self: &Arc<Self>,
+        req: WorkspaceQueryDispatchRequest,
+    ) -> Result<WorkspaceQueryDispatchResult, (StatusCode, String)> {
+        let question = req.question.trim().to_string();
+        if question.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "question must not be empty".to_string(),
+            ));
+        }
+
+        let rt = self
+            .ensure_runtime(&req.workspace_id)
+            .await
+            .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+        let wf_dir = Path::new(&rt.workspace.path).join("workflows");
+        let target_workflow = match normalize_opt_string(req.target_workflow) {
+            Some(raw_tw) => resolve_workspace_workflow_name(&wf_dir, &raw_tw)
+                .map_err(|e| (StatusCode::NOT_FOUND, e))?,
+            None => String::new(),
+        };
+
+        let notify_args = match req.notify_args {
+            None | Some(Value::Null) => None,
+            Some(v) if v.is_object() => Some(v),
+            Some(_) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "notify_args must be a JSON object".to_string(),
+                ));
+            }
+        };
+        let notify_tool = normalize_opt_string(req.notify_tool);
+        if let Some(ref tool) = notify_tool {
+            validate_evolve_notify_tool(&rt.registry, tool, notify_args.as_ref())
+                .await
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        }
+        let notify_target = notify_tool.map(|tool| EvolutionChatNotifyTarget {
+            target_workflow: target_workflow.clone(),
+            notify_tool: tool,
+            notify_args,
+        });
+
+        let model_override = normalize_opt_string(req.model);
+        if let Some(ref m) = model_override {
+            let Some(cfg) = rt.models.get(m) else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown_model: model `{m}` is not configured"),
+                ));
+            };
+            if cfg.kind == ModelKind::Embedding {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid_model_kind: model `{m}` must have `kind: chat`"),
+                ));
+            }
+        } else {
+            let Some(dm) = rt
+                .default_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "no_model_resolved: configure a default model in models.yaml or pass `model`"
+                        .to_string(),
+                ));
+            };
+            if !rt.models.contains_key(dm) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown_default_model: default model `{dm}` is not configured"),
+                ));
+            }
+        }
+
+        let mut builtin_wf =
+            resolve_builtin_workflow(BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME).ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "built-in workflow `builtin.query_workspace` failed to resolve".to_string(),
+                )
+            })?;
+        if let Some(m) = model_override {
+            builtin_wf.model = Some(m);
+        }
+
+        let seed_run_id = normalize_opt_string(req.seed_run_id);
+        let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+        let session_id = format!(
+            "sess_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        let raw_input = json!({
+            "question": question,
+            "target_workflow": target_workflow,
+            "seed_run_id": seed_run_id.unwrap_or_default(),
+        });
+        let input = apply_input_defaults(&builtin_wf, &raw_input);
+        validate_run_input(&builtin_wf, &input).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+        let run_origin = RunOrigin::new("manual", None);
+        let preview_actor =
+            Actor::default_for_origin("manual", Some("query")).with_resolved_groups(&rt.actors_file);
+        let initial_preview = RunRecord {
+            trace_id: trace_id.clone(),
+            session_id: session_id.clone(),
+            workspace_id: rt.workspace.id.clone(),
+            workspace_name: rt.workspace.name.clone(),
+            workflow_name: builtin_wf.name.clone(),
+            source: "query".to_string(),
+            origin: run_origin.clone(),
+            actor: preview_actor,
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Running,
+            input_json: rt.redactor.redact_json(&input),
+            final_output: None,
+            error: None,
+            total_tokens: Default::default(),
+            latency_ms: 0,
+            started_at: Utc::now().to_rfc3339(),
+            finished_at: None,
+            recovery_events: Vec::new(),
+        };
+
+        self.store
+            .insert_run(&initial_preview)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let lease_exp =
+            (Utc::now() + ChronoDuration::milliseconds(self.lease_ttl_ms as i64)).to_rfc3339();
+        let _ = self
+            .store
+            .set_run_lease_and_meta(
+                &initial_preview.trace_id,
+                Some(&self.executor_id),
+                Some(&lease_exp),
+                None,
+            )
+            .await;
+
+        let cancel_token = CancellationToken::new();
+        {
+            let mut guard = self.running_cancels.write().await;
+            guard.insert(trace_id.clone(), cancel_token.clone());
+        }
+
+        let (inner_tx, fwd_handle) =
+            self.spawn_workspace_query_event_forwarder(rt.workspace.id.clone(), notify_target);
+
+        let state_c = self.clone();
+        let trace_id_c = trace_id.clone();
+        let params = ExecuteRunParams {
+            trace_id: trace_id.clone(),
+            session_id: session_id.clone(),
+            workspace: rt.workspace.clone(),
+            workflow: builtin_wf,
+            input,
+            source: "query".to_string(),
+            models: rt.models.clone(),
+            default_model: rt.default_model.clone(),
+            registry: rt.registry.clone(),
+            resolver: rt.resolver.clone(),
+            redactor: rt.redactor.clone(),
+            store: self.store.clone(),
+            approval_broker: self.approval_broker.clone(),
+            events_tx: inner_tx,
+            approval_timeout_ms: self.approval_timeout_ms,
+            cancel_token: Some(cancel_token),
+            depth: 0,
+            parent_trace_id: None,
+            actor: None,
+            conversation_key: None,
+        };
+
+        state_c.active_runs.fetch_add(1, Ordering::Relaxed);
+        let exec_opts = RunExecutionOptions {
+            executor_id: Some(state_c.executor_id.clone()),
+            lease_ttl_ms: Some(state_c.lease_ttl_ms),
+            recovery: None,
+            already_inserted: true,
+            rerun_seed: None,
+            evolve_dispatcher: Some(state_c.evolve_dispatcher()),
+        };
+        tokio::spawn(async move {
+            let _ = execute_workflow_run_with_options(
+                params,
+                Some(run_origin),
+                None,
+                exec_opts,
+            )
+            .await;
+            let _ = fwd_handle.await;
+            state_c.active_runs.fetch_sub(1, Ordering::Relaxed);
+            let mut guard = state_c.running_cancels.write().await;
+            guard.remove(&trace_id_c);
+        });
+
+        Ok(WorkspaceQueryDispatchResult {
+            trace_id,
+            session_id,
+            target_workflow,
+        })
+    }
+
+    pub(crate) fn spawn_workspace_query_event_forwarder(
+        self: &Arc<Self>,
+        workspace_id: String,
+        notify_target: Option<EvolutionChatNotifyTarget>,
+    ) -> (broadcast::Sender<RunEvent>, tokio::task::JoinHandle<()>) {
+        let (inner_tx, mut inner_rx) = broadcast::channel::<RunEvent>(128);
+        let state_fwd = self.clone();
+        let fwd_handle = tokio::spawn(async move {
+            loop {
+                match inner_rx.recv().await {
+                    Ok(evt) => {
+                        if let RunEvent::RunFinished { ref run, .. } = evt
+                            && let Some(ref target) = notify_target
+                        {
+                            let msg = format_workspace_query_finished_chat_message(
+                                run,
+                                Some(target.target_workflow.as_str())
+                                    .filter(|s| !s.trim().is_empty()),
+                            );
+                            let rt_opt =
+                                state_fwd.runtimes.read().await.get(&workspace_id).cloned();
+                            if let Some(rt) = rt_opt {
+                                let _ = send_evolve_chat_notification(
+                                    &rt.registry,
+                                    &rt.resolver,
+                                    &rt.redactor,
+                                    &target.notify_tool,
+                                    target.notify_args.as_ref(),
+                                    &msg,
+                                )
+                                .await;
+                            }
+                        }
+                        let _ = state_fwd.events_tx.send(evt);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        (inner_tx, fwd_handle)
+    }
+
     /// Spawns a `builtin.evolve_workflow`-compatible (`source = "evolve-revert"`) approval-gated
     /// promotion run for an already-staged and verified revert Candidate.
     pub async fn start_evolve_revert_approval(
@@ -604,7 +889,67 @@ impl DaemonState {
                                     }
                                 }
                             }
+                            RunEvent::HumanInputRequested {
+                                request_id,
+                                trace_id,
+                                step_id,
+                                prompt,
+                                ..
+                            } => {
+                                if let Some(ref target) = notify_target {
+                                    let detail = get_candidate(
+                                        &state_fwd.store,
+                                        &state_fwd.marklet_home,
+                                        &workspace_id,
+                                        &candidate_id,
+                                    )
+                                    .await
+                                    .ok();
+                                    let msg = format_evolve_human_input_chat_message(
+                                        request_id,
+                                        trace_id,
+                                        step_id,
+                                        prompt.as_deref(),
+                                        detail.as_ref(),
+                                        Some(&target.target_workflow),
+                                    );
+                                    let rt_opt =
+                                        state_fwd.runtimes.read().await.get(&workspace_id).cloned();
+                                    if let Some(rt) = rt_opt {
+                                        let _ = send_evolve_chat_notification(
+                                            &rt.registry,
+                                            &rt.resolver,
+                                            &rt.redactor,
+                                            &target.notify_tool,
+                                            target.notify_args.as_ref(),
+                                            &msg,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
                             RunEvent::RunFinished { run, .. } => {
+                                if matches!(run.status, RunStatus::Cancelled | RunStatus::Rejected)
+                                    && let Ok(det) = get_candidate(
+                                        &state_fwd.store,
+                                        &state_fwd.marklet_home,
+                                        &workspace_id,
+                                        &candidate_id,
+                                    )
+                                    .await
+                                    && !matches!(
+                                        det.status,
+                                        CandidateStatus::Promoted | CandidateStatus::Discarded
+                                    )
+                                {
+                                    let _ = discard_candidate(
+                                        &state_fwd.store,
+                                        &state_fwd.marklet_home,
+                                        &workspace_id,
+                                        &candidate_id,
+                                    )
+                                    .await;
+                                }
                                 let should_fetch = notify_target.is_some()
                                     || run.status == RunStatus::Completed;
                                 let detail = if should_fetch {

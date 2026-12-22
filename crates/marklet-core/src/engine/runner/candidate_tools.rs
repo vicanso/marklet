@@ -16,13 +16,14 @@ use crate::config::tools::{parse_tools_yaml, ToolType, TsRuntime};
 use crate::config::workflow::{
     extract_workflow_call_targets, parse_workflow_markdown, resolve_builtin_workflow,
     ParsedWorkflow, StepDefinition, StepType, BUILTIN_EVOLVE_WORKFLOW_NAME,
+    BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME,
 };
 use crate::evolution::{
     apply_candidate_changes, approve_candidate_escalation, collect_workspace_mutable_files,
-    detect_candidate_escalations, discard_candidate, get_candidate, get_revision, list_revisions,
-    promote_candidate, read_candidate_file, stage_candidate, stage_revert_candidate,
-    verify_candidate, CandidateDetail, CandidateStatus, RevertMode, RevisionKind,
-    VerifyCandidateOptions,
+    detect_candidate_escalations, discard_candidate, get_candidate, get_revision,
+    is_mutable_rel_path, list_revisions, normalize_rel_path, promote_candidate,
+    read_candidate_file, stage_candidate, stage_revert_candidate, verify_candidate,
+    CandidateDetail, CandidateStatus, RevertMode, RevisionKind, VerifyCandidateOptions,
 };
 use crate::registry::bash::{truncate_chars, validate_tool_args, ToolExecOutcome};
 use crate::registry::builtins::{
@@ -34,13 +35,14 @@ use crate::store::turso::{RunListFilter, TursoStore, WorkspaceRecord};
 
 use super::super::approval::{ApprovalBroker, ACTIVE_RUN_EVENTS_TX};
 use super::super::events::{
-    ApprovalRequestRecord, ApprovalStatus, RunEvent, RunOrigin, RunRecord, RunRecoveryEvent,
-    RunStatus, StepExecutionRecord, ToolCallTrace,
+    ApprovalRequestRecord, ApprovalStatus, HumanInputRequestRecord, RunEvent, RunOrigin, RunRecord,
+    RunRecoveryEvent, RunStatus, StepExecutionRecord, ToolCallTrace,
 };
 use super::budget_and_input::{
     apply_input_defaults, current_eval_sandbox, current_evolve_dispatcher, current_lease_meta,
     current_test_sandbox, validate_run_input, EvolveDispatchRequest, EvolveDispatcher,
     EvolveRevertDispatchRequest, ExecuteRunParams, RunExecutionOptions,
+    WorkspaceQueryDispatchRequest,
 };
 use super::orchestrator::execute_workflow_run_with_options;
 
@@ -50,6 +52,10 @@ pub const CANDIDATE_APPLY_CHANGES: &str = "candidate.apply_changes";
 pub const CANDIDATE_APPROVE_ESCALATION: &str = "candidate.approve_escalation";
 pub const CANDIDATE_VERIFY: &str = "candidate.verify";
 pub const CANDIDATE_PROMOTE: &str = "candidate.promote";
+pub const CANDIDATE_DISCARD: &str = "candidate.discard";
+pub const CANDIDATE_WORKSPACE_CATALOG: &str = "candidate.workspace_catalog";
+pub const CANDIDATE_WORKSPACE_SEARCH: &str = "candidate.workspace_search";
+pub const CANDIDATE_WORKSPACE_READ: &str = "candidate.workspace_read";
 
 pub(super) const FORBIDDEN_CANDIDATE_PRIMITIVE_ERR: &str =
     "forbidden_builtin_primitive: candidate.* tools are restricted to built-in system workflows";
@@ -230,6 +236,96 @@ pub(super) fn candidate_tool_defs() -> Vec<UnifiedToolInfo> {
             timeout_ms: 30_000,
             max_output_chars: 65_536,
         },
+        UnifiedToolInfo {
+            name: CANDIDATE_DISCARD.to_string(),
+            display_name: Some("Candidate Discard".to_string()),
+            source: UnifiedToolSource::Builtin,
+            description: "Discard an isolated Candidate staging directory when the evolution task is cancelled or no changes are required.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "required": ["candidate_id"],
+                "properties": {
+                    "candidate_id": { "type": "string" },
+                    "reason": { "type": "string" }
+                }
+            }),
+            output_schema: None,
+            require_approval: false,
+            side_effect: false,
+            approval_timeout_ms: None,
+            timeout_ms: 15_000,
+            max_output_chars: 16_384,
+        },
+        UnifiedToolInfo {
+            name: CANDIDATE_WORKSPACE_CATALOG.to_string(),
+            display_name: Some("Workspace Read-Only Catalog".to_string()),
+            source: UnifiedToolSource::Builtin,
+            description: "Read-only catalog of workspace workflows, tools, scripts, prompts, tests/evals, call relationships, and optional run/workflow focus.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string" },
+                    "target_workflow": { "type": "string" },
+                    "seed_run_id": { "type": "string" }
+                }
+            }),
+            output_schema: None,
+            require_approval: false,
+            side_effect: false,
+            approval_timeout_ms: None,
+            timeout_ms: 20_000,
+            max_output_chars: 120_000,
+        },
+        UnifiedToolInfo {
+            name: CANDIDATE_WORKSPACE_SEARCH.to_string(),
+            display_name: Some("Workspace Read-Only Search".to_string()),
+            source: UnifiedToolSource::Builtin,
+            description: "Read-only case-insensitive search across workflows, inline/config tools (`config/tools*.yaml`), scripts, and prompts.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string" },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["all", "workflows", "tools", "scripts", "prompts"]
+                    },
+                    "max_matches": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100
+                    }
+                }
+            }),
+            output_schema: None,
+            require_approval: false,
+            side_effect: false,
+            approval_timeout_ms: None,
+            timeout_ms: 15_000,
+            max_output_chars: 65_536,
+        },
+        UnifiedToolInfo {
+            name: CANDIDATE_WORKSPACE_READ.to_string(),
+            display_name: Some("Workspace Read-Only File & Tool Reader".to_string()),
+            source: UnifiedToolSource::Builtin,
+            description: "Read-only targeted reader for workspace workflow files, scripts, prompts, line ranges, or specific tool definitions in `config/tools*.yaml`.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "tool_name": { "type": "string" },
+                    "workflow_name": { "type": "string" },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 }
+                }
+            }),
+            output_schema: None,
+            require_approval: false,
+            side_effect: false,
+            approval_timeout_ms: None,
+            timeout_ms: 10_000,
+            max_output_chars: 65_536,
+        },
     ]
 }
 
@@ -291,6 +387,10 @@ pub(super) async fn execute_candidate_tool(
         CANDIDATE_APPROVE_ESCALATION => exec_candidate_approve_escalation(params, args).await,
         CANDIDATE_VERIFY => exec_candidate_verify(params, args).await,
         CANDIDATE_PROMOTE => exec_candidate_promote(params, args).await,
+        CANDIDATE_DISCARD => exec_candidate_discard(params, args).await,
+        CANDIDATE_WORKSPACE_CATALOG => exec_candidate_workspace_catalog(params, args).await,
+        CANDIDATE_WORKSPACE_SEARCH => exec_candidate_workspace_search(params, args).await,
+        CANDIDATE_WORKSPACE_READ => exec_candidate_workspace_read(params, args).await,
         _ => Err(format!("unknown_candidate_primitive: `{tool_name}`")),
     };
 
@@ -539,13 +639,39 @@ async fn exec_candidate_inspect(params: &ExecuteRunParams, args: &Value) -> Resu
         }
     }
 
+    const MAX_INLINE_TOOLS_YAML_CHARS: usize = 24_000;
     let mut tool_yaml_files = BTreeMap::new();
+    let mut omitted_large_tools_yaml_files = BTreeMap::new();
     let mut referenced_scripts = BTreeMap::new();
     let mut all_tool_configs = Vec::new();
     for (path, content) in &mutable_files {
         if path == "config/tools.yaml" || (path.starts_with("config/tools/") && path.ends_with(".yaml")) {
-            tool_yaml_files.insert(path.clone(), content.clone());
-            if let Ok(tf) = parse_tools_yaml(content, path) {
+            let char_count = content.chars().count();
+            let parsed_tf = parse_tools_yaml(content, path).ok();
+            if char_count <= MAX_INLINE_TOOLS_YAML_CHARS {
+                tool_yaml_files.insert(path.clone(), content.clone());
+            } else {
+                let tool_count = parsed_tf.as_ref().map(|tf| tf.tools.len()).unwrap_or(0);
+                let mcp_servers: Vec<String> = parsed_tf
+                    .as_ref()
+                    .map(|tf| tf.mcp_servers.iter().map(|m| m.name.clone()).collect())
+                    .unwrap_or_default();
+                let sandbox_allowed_hosts: Vec<String> = parsed_tf
+                    .as_ref()
+                    .map(|tf| tf.sandbox_network.allowed_hosts.clone())
+                    .unwrap_or_default();
+                omitted_large_tools_yaml_files.insert(
+                    path.clone(),
+                    json!({
+                        "chars": char_count,
+                        "tool_count": tool_count,
+                        "mcp_servers": mcp_servers,
+                        "sandbox_allowed_hosts": sandbox_allowed_hosts,
+                        "note": "Omitted from inline context because file exceeds inline size cap; referenced tool definitions appear in `referenced_tools`. Add new tools in modular `config/tools/<name>.yaml` files or read targeted files via `candidate.read_file`."
+                    }),
+                );
+            }
+            if let Some(tf) = parsed_tf {
                 for t in tf.tools {
                     all_tool_configs.push(t);
                 }
@@ -737,6 +863,7 @@ async fn exec_candidate_inspect(params: &ExecuteRunParams, args: &Value) -> Resu
         "target_parse_errors": target_parse_errors,
         "callee_workflows": callee_workflows,
         "tools_yaml_files": tool_yaml_files,
+        "omitted_large_tools_yaml_files": omitted_large_tools_yaml_files,
         "referenced_tools": referenced_tools,
         "referenced_scripts": referenced_scripts,
         "prompt_files": prompt_files,
@@ -927,6 +1054,12 @@ async fn exec_candidate_apply_changes(
         &files_to_delete,
     )
     .await?;
+    if detail.diffs.is_empty() {
+        return Err(
+            "no_effective_changes: candidate has zero file differences against live workspace; modify at least one mutable file or set `action` to `\"cancel\"` if no change is needed"
+                .to_string(),
+        );
+    }
     let escalation = detect_candidate_escalations(
         &params.store,
         marklet_home,
@@ -1065,6 +1198,541 @@ async fn exec_candidate_promote(params: &ExecuteRunParams, args: &Value) -> Resu
     serde_json::to_value(&rev_detail.revision).map_err(|e| e.to_string())
 }
 
+async fn exec_candidate_discard(params: &ExecuteRunParams, args: &Value) -> Result<Value, String> {
+    let candidate_id = required_str(args, "candidate_id")?;
+    enforce_run_candidate_scope(params, candidate_id)?;
+    let reason = non_empty_str(args, "reason").unwrap_or("");
+    let marklet_home = params.resolver.marklet_home();
+    let detail =
+        get_candidate(&params.store, marklet_home, &params.workspace.id, candidate_id).await?;
+    if detail.status != CandidateStatus::Discarded {
+        discard_candidate(&params.store, marklet_home, &params.workspace.id, candidate_id).await?;
+    }
+    Ok(json!({
+        "discarded": true,
+        "candidate_id": candidate_id,
+        "reason": reason,
+    }))
+}
+
+fn is_tools_config_path(path: &str) -> bool {
+    path == "config/tools.yaml" || (path.starts_with("config/tools/") && path.ends_with(".yaml"))
+}
+
+fn matches_workspace_search_scope(path: &str, scope: &str) -> bool {
+    match scope {
+        "workflows" => path.starts_with("workflows/"),
+        "tools" => is_tools_config_path(path),
+        "scripts" => path.starts_with("scripts/"),
+        "prompts" => path.starts_with("prompts/"),
+        _ => true,
+    }
+}
+
+fn extract_yaml_tool_name_near_line(lines: &[&str], line_idx: usize) -> Option<String> {
+    let mut pending_name: Option<String> = None;
+    for i in (0..=line_idx).rev() {
+        let trimmed = lines[i].trim_start();
+        if trimmed == "tools:" || trimmed == "mcp_servers:" {
+            break;
+        }
+        if let Some(after) = trimmed.strip_prefix("- name:") {
+            let val = after.trim().trim_matches(|c| c == '"' || c == '\'');
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+        if trimmed.starts_with('-') && pending_name.is_some() {
+            return pending_name;
+        }
+        if let Some(after) = trimmed.strip_prefix("name:") {
+            let indent = lines[i].len() - trimmed.len();
+            if indent <= 6 {
+                let val = after.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !val.is_empty() {
+                    pending_name = Some(val.to_string());
+                }
+            }
+        }
+    }
+    pending_name
+}
+
+fn read_safe_workspace_text_file(ws_path: &Path, raw_path: &str) -> Result<(String, String), String> {
+    let norm = normalize_rel_path(raw_path)?;
+    if !is_mutable_rel_path(&norm) {
+        return Err(format!(
+            "forbidden_read_path: `{norm}` is outside readable workspace workflows/prompts/scripts/tools"
+        ));
+    }
+    let canon_root = ws_path
+        .canonicalize()
+        .map_err(|e| format!("workspace root unreadable: {e}"))?;
+    let target = ws_path.join(&norm);
+    let meta = std::fs::symlink_metadata(&target)
+        .map_err(|_| format!("file_not_found: `{norm}` does not exist in workspace"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "forbidden_read_path: `{norm}` must be a regular workspace file"
+        ));
+    }
+    let canon_target = target
+        .canonicalize()
+        .map_err(|e| format!("path resolution failed for `{norm}`: {e}"))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(format!(
+            "unsafe_path: `{norm}` resolves outside workspace root"
+        ));
+    }
+    let content = std::fs::read_to_string(&canon_target)
+        .map_err(|e| format!("failed to read `{norm}` as UTF-8 text: {e}"))?;
+    Ok((norm, content))
+}
+
+fn slice_workspace_file_lines(
+    content: &str,
+    start_line_arg: Option<usize>,
+    end_line_arg: Option<usize>,
+) -> (usize, usize, usize, bool, bool, String) {
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+    if total_lines == 0 {
+        return (0, 1, 0, false, false, String::new());
+    }
+    let start_line = start_line_arg.unwrap_or(1).max(1).min(total_lines);
+    let max_window = 400usize;
+    let default_end = if start_line_arg.is_none() && end_line_arg.is_none() {
+        start_line.saturating_add(249)
+    } else {
+        start_line.saturating_add(max_window - 1)
+    };
+    let end_line = end_line_arg
+        .unwrap_or(default_end)
+        .max(start_line)
+        .min(start_line.saturating_add(max_window - 1))
+        .min(total_lines);
+
+    let slice = lines[start_line - 1..end_line].join("\n");
+    let max_chars = 24_000usize;
+    let truncated_chars = slice.chars().count() > max_chars;
+    let bounded = if truncated_chars {
+        truncate_chars(&slice, max_chars)
+    } else {
+        slice
+    };
+    let has_more = end_line < total_lines;
+    (
+        total_lines,
+        start_line,
+        end_line,
+        has_more,
+        truncated_chars,
+        bounded,
+    )
+}
+
+async fn exec_candidate_workspace_catalog(
+    params: &ExecuteRunParams,
+    args: &Value,
+) -> Result<Value, String> {
+    let ws_path = Path::new(&params.workspace.path);
+    let mutable_files = collect_workspace_mutable_files(ws_path)?;
+
+    let mut workflow_entries = Vec::new();
+    let mut workflow_reverse_callers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut scripts = Vec::new();
+    let mut prompts = Vec::new();
+    let mut tests_and_evals = Vec::new();
+    let mut tools = Vec::new();
+
+    for (path, content) in &mutable_files {
+        if path.starts_with("workflows/") && path.ends_with(".md") {
+            if let Ok(parsed) = parse_workflow_markdown(content) {
+                if resolve_builtin_workflow(&parsed.name).is_some() {
+                    continue;
+                }
+                let callees: Vec<String> =
+                    extract_workflow_call_targets(&parsed).into_iter().collect();
+                for callee in &callees {
+                    workflow_reverse_callers
+                        .entry(callee.clone())
+                        .or_default()
+                        .push(parsed.name.clone());
+                }
+                let mut ref_tools = BTreeSet::new();
+                collect_workflow_referenced_tools(&parsed, &mut ref_tools);
+                let ref_tools_vec: Vec<String> = ref_tools.into_iter().collect();
+                workflow_entries.push(json!({
+                    "name": parsed.name,
+                    "path": path,
+                    "title": parsed.title,
+                    "description": parsed.description.as_deref().map(|s| truncate_chars(s.trim(), 200)),
+                    "schedule": parsed.schedule.as_ref().and_then(|_| serde_json::to_value(&parsed.schedule).ok()),
+                    "triggers": if parsed.triggers.is_empty() {
+                        Value::Array(Vec::new())
+                    } else {
+                        serde_json::to_value(&parsed.triggers).unwrap_or_else(|_| Value::Array(Vec::new()))
+                    },
+                    "step_count": parsed.steps.len(),
+                    "calls_workflows": callees,
+                    "referenced_tools": ref_tools_vec,
+                }));
+            }
+        } else if is_tools_config_path(path) {
+            if let Ok(parsed_tools) = parse_tools_yaml(content, path) {
+                for tool in parsed_tools.tools {
+                    if tools.len() >= 250 {
+                        break;
+                    }
+                    tools.push(json!({
+                        "name": tool.name,
+                        "display_name": tool.display_name,
+                        "type": tool.tool_type,
+                        "runtime": tool.runtime,
+                        "description": truncate_chars(tool.description.trim(), 160),
+                        "script": tool.script,
+                        "has_inline_code": tool.code.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                        "connection": tool.connection,
+                        "source_file": path,
+                    }));
+                }
+            }
+        } else if path.starts_with("scripts/") {
+            scripts.push(path.clone());
+        } else if path.starts_with("prompts/") {
+            prompts.push(path.clone());
+        } else if path.starts_with("workflows/")
+            && (path.ends_with(".test.yaml") || path.ends_with(".eval.yaml"))
+        {
+            tests_and_evals.push(path.clone());
+        }
+    }
+
+    let total_workflows = workflow_entries.len();
+    if workflow_entries.len() > 120 {
+        workflow_entries.truncate(120);
+    }
+
+    let focused_workflow = if let Some(target_hint) = non_empty_str(args, "target_workflow") {
+        if let Some((wf_path, wf_raw, wf_parsed_opt)) =
+            find_target_workflow_entry(&mutable_files, target_hint)
+        {
+            let callers = wf_parsed_opt
+                .as_ref()
+                .and_then(|wf| workflow_reverse_callers.get(&wf.name))
+                .cloned()
+                .unwrap_or_default();
+            let step_ids: Vec<String> = wf_parsed_opt
+                .as_ref()
+                .map(|wf| wf.steps.iter().map(|s| s.id.clone()).collect())
+                .unwrap_or_default();
+            Some(json!({
+                "path": wf_path,
+                "name": wf_parsed_opt.as_ref().map(|w| w.name.as_str()).unwrap_or(target_hint),
+                "step_ids": step_ids,
+                "reverse_callers": callers,
+                "content_preview": truncate_chars(wf_raw, 4000),
+            }))
+        } else {
+            Some(json!({
+                "requested": target_hint,
+                "found": false,
+            }))
+        }
+    } else {
+        None
+    };
+
+    let seed_run_ctx = if let Some(seed_id) = non_empty_str(args, "seed_run_id") {
+        if let Ok(Some(det)) = params.store.get_run_detail(seed_id).await {
+            Some(summarize_run_with_children(&params.store, &det).await)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(json!({
+        "workspace_id": params.workspace.id,
+        "workspace_name": params.workspace.name,
+        "question": non_empty_str(args, "question").unwrap_or(""),
+        "total_workflows": total_workflows,
+        "workflows": workflow_entries,
+        "tools": tools,
+        "scripts": scripts,
+        "prompts": prompts,
+        "tests_and_evals": tests_and_evals,
+        "focused_workflow": focused_workflow,
+        "seed_run": seed_run_ctx,
+    }))
+}
+
+async fn exec_candidate_workspace_search(
+    params: &ExecuteRunParams,
+    args: &Value,
+) -> Result<Value, String> {
+    let query = required_str(args, "query")?;
+    let scope = non_empty_str(args, "scope").unwrap_or("all");
+    let max_matches = args
+        .get("max_matches")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, 100))
+        .unwrap_or(25);
+
+    let ws_path = Path::new(&params.workspace.path);
+    let mutable_files = collect_workspace_mutable_files(ws_path)?;
+    let query_lower = query.to_ascii_lowercase();
+
+    let mut searched_files = 0usize;
+    let mut workflow_names_by_path: BTreeMap<String, String> = BTreeMap::new();
+    let mut filtered_files: Vec<(&str, &str)> = Vec::new();
+    for (path, content) in &mutable_files {
+        if !matches_workspace_search_scope(path, scope) {
+            continue;
+        }
+        if path.starts_with("workflows/")
+            && path.ends_with(".md")
+            && let Ok(parsed) = parse_workflow_markdown(content)
+        {
+            if resolve_builtin_workflow(&parsed.name).is_some() {
+                continue;
+            }
+            workflow_names_by_path.insert(path.clone(), parsed.name);
+        }
+        searched_files += 1;
+        filtered_files.push((path.as_str(), content.as_str()));
+    }
+
+    let make_hit = |path: &str,
+                    lines: &[&str],
+                    idx: usize,
+                    match_kind: &str,
+                    score: usize|
+     -> Value {
+        let start = idx.saturating_sub(2);
+        let end = (idx + 2).min(lines.len().saturating_sub(1));
+        let snippet_raw = lines[start..=end].join("\n");
+        let hint_tool_name = if is_tools_config_path(path) {
+            extract_yaml_tool_name_near_line(lines, idx)
+        } else {
+            None
+        };
+        let hint_workflow_name = workflow_names_by_path.get(path).cloned();
+        json!({
+            "path": path,
+            "line": idx + 1,
+            "end_line": end + 1,
+            "match_kind": match_kind,
+            "score": score,
+            "hint_workflow_name": hint_workflow_name,
+            "hint_tool_name": hint_tool_name,
+            "snippet": truncate_chars(&snippet_raw, 800),
+        })
+    };
+
+    let mut hits: Vec<Value> = Vec::new();
+    let mut total_matches = 0usize;
+
+    for (path, content) in &filtered_files {
+        let lines: Vec<&str> = content.lines().collect();
+        let mut file_hits = 0usize;
+        let mut next_allowed_idx = 0usize;
+        for (idx, line) in lines.iter().enumerate() {
+            if idx < next_allowed_idx {
+                continue;
+            }
+            if line.to_ascii_lowercase().contains(&query_lower) {
+                total_matches += 1;
+                if file_hits < 6 && hits.len() < max_matches {
+                    hits.push(make_hit(path, &lines, idx, "exact", 100));
+                    file_hits += 1;
+                }
+                next_allowed_idx = idx.saturating_add(3);
+            }
+        }
+    }
+
+    if hits.is_empty() {
+        let tokens: Vec<String> = query
+            .split(|c: char| c.is_whitespace() || matches!(c, '，' | '、' | ',' | ';' | '；'))
+            .map(str::trim)
+            .filter(|t| t.chars().count() >= 2)
+            .map(|t| t.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        if !tokens.is_empty() {
+            let mut scored: Vec<(usize, Value)> = Vec::new();
+            for (path, content) in &filtered_files {
+                let lines: Vec<&str> = content.lines().collect();
+                let mut file_hits = 0usize;
+                let mut next_allowed_idx = 0usize;
+                for (idx, line) in lines.iter().enumerate() {
+                    if idx < next_allowed_idx {
+                        continue;
+                    }
+                    let lower_line = line.to_ascii_lowercase();
+                    let matched_tokens = tokens
+                        .iter()
+                        .filter(|tok| lower_line.contains(tok.as_str()))
+                        .count();
+                    if matched_tokens > 0 {
+                        total_matches += 1;
+                        if file_hits < 5 {
+                            scored.push((
+                                matched_tokens,
+                                make_hit(path, &lines, idx, "tokens", matched_tokens),
+                            ));
+                            file_hits += 1;
+                        }
+                        next_allowed_idx = idx.saturating_add(3);
+                    }
+                }
+            }
+            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            hits = scored
+                .into_iter()
+                .take(max_matches)
+                .map(|(_, val)| val)
+                .collect();
+        }
+    }
+
+    Ok(json!({
+        "query": query,
+        "scope": scope,
+        "searched_files": searched_files,
+        "total_matches": total_matches,
+        "truncated": total_matches > hits.len(),
+        "matches": hits,
+    }))
+}
+
+async fn exec_candidate_workspace_read(
+    params: &ExecuteRunParams,
+    args: &Value,
+) -> Result<Value, String> {
+    let ws_path = Path::new(&params.workspace.path);
+    let path_arg = non_empty_str(args, "path");
+    let tool_name_arg = non_empty_str(args, "tool_name");
+    let workflow_name_arg = non_empty_str(args, "workflow_name");
+    let start_line = args
+        .get("start_line")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    let end_line = args
+        .get("end_line")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+
+    if let Some(tool_name) = tool_name_arg {
+        let mutable_files = collect_workspace_mutable_files(ws_path)?;
+        let mut exact_match: Option<(String, Value)> = None;
+        let mut ci_match: Option<(String, Value)> = None;
+        let mut partial_names = Vec::new();
+        let target_lower = tool_name.to_ascii_lowercase();
+
+        for (path, content) in &mutable_files {
+            if !is_tools_config_path(path) {
+                continue;
+            }
+            let Ok(parsed_tools) = parse_tools_yaml(content, path) else {
+                continue;
+            };
+            for tool in parsed_tools.tools {
+                if tool.name == tool_name {
+                    let val = serde_json::to_value(&tool).map_err(|e| e.to_string())?;
+                    exact_match = Some((path.clone(), val));
+                    break;
+                }
+                if ci_match.is_none() && tool.name.eq_ignore_ascii_case(tool_name) {
+                    let val = serde_json::to_value(&tool).map_err(|e| e.to_string())?;
+                    ci_match = Some((path.clone(), val));
+                } else if tool.name.to_ascii_lowercase().contains(&target_lower)
+                    && partial_names.len() < 10
+                {
+                    partial_names.push(tool.name);
+                }
+            }
+            if exact_match.is_some() {
+                break;
+            }
+        }
+
+        if let Some((source_file, tool_val)) = exact_match.or(ci_match) {
+            return Ok(json!({
+                "mode": "tool",
+                "source_file": source_file,
+                "tool": tool_val,
+            }));
+        }
+        return Err(format!(
+            "tool_not_found: `{tool_name}` not found in `config/tools*.yaml`{}",
+            if partial_names.is_empty() {
+                String::new()
+            } else {
+                format!(" (similar tools: {})", partial_names.join(", "))
+            }
+        ));
+    }
+
+    if let Some(raw_path) = path_arg {
+        let (norm, content) = read_safe_workspace_text_file(ws_path, raw_path)?;
+        let (total_lines, s_line, e_line, has_more, truncated, bounded) =
+            slice_workspace_file_lines(&content, start_line, end_line);
+        return Ok(json!({
+            "mode": "file",
+            "path": norm,
+            "total_lines": total_lines,
+            "start_line": s_line,
+            "end_line": e_line,
+            "has_more": has_more,
+            "truncated": truncated,
+            "content": bounded,
+        }));
+    }
+
+    if let Some(wf_name) = workflow_name_arg {
+        if resolve_builtin_workflow(wf_name).is_some() {
+            return Err(format!(
+                "forbidden_read_path: built-in workflow `{wf_name}` cannot be inspected as a workspace file"
+            ));
+        }
+        let mutable_files = collect_workspace_mutable_files(ws_path)?;
+        let Some((wf_path, content, parsed_opt)) =
+            find_target_workflow_entry(&mutable_files, wf_name)
+        else {
+            return Err(format!("workflow `{wf_name}` not found in workspace"));
+        };
+        let canonical = parsed_opt
+            .as_ref()
+            .map(|w| w.name.as_str())
+            .unwrap_or(wf_name);
+        if resolve_builtin_workflow(canonical).is_some() {
+            return Err(format!(
+                "forbidden_read_path: built-in workflow `{canonical}` cannot be inspected as a workspace file"
+            ));
+        }
+        let (total_lines, s_line, e_line, has_more, truncated, bounded) =
+            slice_workspace_file_lines(content, start_line, end_line);
+        return Ok(json!({
+            "mode": "workflow",
+            "workflow_name": canonical,
+            "path": wf_path,
+            "total_lines": total_lines,
+            "start_line": s_line,
+            "end_line": e_line,
+            "has_more": has_more,
+            "truncated": truncated,
+            "content": bounded,
+        }));
+    }
+
+    Err("invalid_args: provide at least one of `path`, `tool_name`, or `workflow_name`".to_string())
+}
+
 /// Parsed representation of a `/su` command message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSuCommand {
@@ -1141,15 +1809,15 @@ pub fn parse_su_command(raw: &str) -> ParsedSuCommand {
 }
 
 /// Resolves a workspace workflow name (or `.md` stem) against `<workspace>/workflows/*.md`,
-/// refusing built-in workflows such as `builtin.evolve_workflow`.
+/// refusing engine built-in workflows such as `builtin.evolve_workflow` and `builtin.query_workspace`.
 pub fn resolve_workspace_workflow_name(wf_dir: &Path, raw_name: &str) -> Result<String, String> {
     let trimmed = raw_name.trim();
     if trimmed.is_empty() {
         return Err("target workflow name is required".to_string());
     }
-    if trimmed == BUILTIN_EVOLVE_WORKFLOW_NAME {
+    if resolve_builtin_workflow(trimmed).is_some() {
         return Err(format!(
-            "cannot evolve built-in workflow `{BUILTIN_EVOLVE_WORKFLOW_NAME}`"
+            "cannot evolve built-in workflow `{trimmed}`"
         ));
     }
     let clean = trimmed.trim_end_matches(".md");
@@ -1159,9 +1827,10 @@ pub fn resolve_workspace_workflow_name(wf_dir: &Path, raw_name: &str) -> Result<
             && let Ok(parsed) = parse_workflow_markdown(&raw)
             && !parsed.name.trim().is_empty()
         {
-            if parsed.name == BUILTIN_EVOLVE_WORKFLOW_NAME {
+            if resolve_builtin_workflow(&parsed.name).is_some() {
                 return Err(format!(
-                    "cannot evolve built-in workflow `{BUILTIN_EVOLVE_WORKFLOW_NAME}`"
+                    "cannot evolve built-in workflow `{}`",
+                    parsed.name
                 ));
             }
             return Ok(parsed.name);
@@ -1180,9 +1849,10 @@ pub fn resolve_workspace_workflow_name(wf_dir: &Path, raw_name: &str) -> Result<
                 && let Ok(parsed) = parse_workflow_markdown(&raw)
                 && (parsed.name == trimmed || parsed.name == clean)
             {
-                if parsed.name == BUILTIN_EVOLVE_WORKFLOW_NAME {
+                if resolve_builtin_workflow(&parsed.name).is_some() {
                     return Err(format!(
-                        "cannot evolve built-in workflow `{BUILTIN_EVOLVE_WORKFLOW_NAME}`"
+                        "cannot evolve built-in workflow `{}`",
+                        parsed.name
                     ));
                 }
                 return Ok(parsed.name);
@@ -1372,7 +2042,98 @@ pub fn format_evolve_approval_chat_message(
     )
 }
 
-/// Formats a terminal `RunFinished` chat message (`✅`, `🚫`, or `❌`) prefixed with `[AI]`.
+/// Formats a Human Input pause prompt (`ask_clarification` or `ask_sample_input`)
+/// prefixed with `[AI]` so external chat watchers ignore their own bot messages.
+pub fn format_evolve_human_input_chat_message(
+    request_id: &str,
+    trace_id: &str,
+    step_id: &str,
+    prompt: Option<&str>,
+    detail: Option<&CandidateDetail>,
+    target_workflow: Option<&str>,
+) -> String {
+    let cand_id = detail
+        .map(|d| d.candidate_id.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("-");
+    let target = detail
+        .map(|d| d.target_workflow.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| target_workflow.filter(|s| !s.trim().is_empty()))
+        .unwrap_or(BUILTIN_EVOLVE_WORKFLOW_NAME);
+    let clean_prompt = prompt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("请提供补充信息以继续优化。");
+
+    if step_id == "ask_sample_input" {
+        return format!(
+            "[AI] 🧪 工作流优化需要试跑样例输入\n\
+目标工作流: {target}\n\
+候选: {cand_id} (request: {request_id}, trace: {trace_id})\n\
+说明: {}\n\
+请管理员回复 /回复 {cand_id} {{\"字段\":\"值\"}}（仅一个待处理时可直接回复 /回复 {{\"字段\":\"值\"}}），或回复 /拒绝 {cand_id} [原因] 取消。",
+            truncate_chars(clean_prompt, 500)
+        );
+    }
+
+    format!(
+        "[AI] 💬 工作流优化需要补充说明\n\
+目标工作流: {target}\n\
+候选: {cand_id} (request: {request_id}, trace: {trace_id})\n\
+问题: {}\n\
+请管理员回复 /回复 {cand_id} <补充说明>（仅一个待处理时可直接回复 /回复 <补充说明>），或回复 /拒绝 {cand_id} [原因] 取消。",
+        truncate_chars(clean_prompt, 500)
+    )
+}
+
+/// Formats a terminal `RunFinished` chat message for read-only `/su` workspace query runs,
+/// prefixed with `[AI]` so chat watchers do not re-trigger on bot replies.
+pub fn format_workspace_query_finished_chat_message(
+    run: &RunRecord,
+    target_workflow: Option<&str>,
+) -> String {
+    let scope_line = target_workflow
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| format!("检索范围: `{t}`\n"))
+        .unwrap_or_else(|| "检索范围: 全工作区工作流/工具/脚本\n".to_string());
+
+    if run.status == RunStatus::Completed {
+        let answer = run
+            .final_output
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 3500))
+            .unwrap_or_else(|| "未在当前工作区检索到明确匹配的实现内容。".to_string());
+        return format!(
+            "[AI] 🔍 工作流只读检索结果\n{scope_line}trace_id: {}\n\n{answer}",
+            run.trace_id
+        );
+    }
+
+    if run.status == RunStatus::Cancelled {
+        return format!(
+            "[AI] 🚫 工作流只读检索已取消\n{scope_line}trace_id: {}\n工作区文件未做任何修改。",
+            run.trace_id
+        );
+    }
+
+    let reason = run
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 400))
+        .unwrap_or_else(|| format!("status={}", run.status.as_str()));
+    format!(
+        "[AI] ❌ 工作流只读检索失败\n{scope_line}trace_id: {}\n原因: {reason}",
+        run.trace_id
+    )
+}
+
+/// Formats a terminal `RunFinished` chat message (`✅`, `🚫`, `ℹ️`, or `❌`) prefixed with `[AI]`.
 pub fn format_evolve_finished_chat_message(
     run: &RunRecord,
     candidate: Option<&CandidateDetail>,
@@ -1410,6 +2171,29 @@ pub fn format_evolve_finished_chat_message(
     if run.status == RunStatus::Rejected {
         return format!(
             "[AI] 🚫 {subject}已拒绝\n目标工作流: {target}\n候选: {cand_id}\ntrace_id: {}\n本次候选已放弃，原线上工作流未受影响。",
+            run.trace_id
+        );
+    }
+
+    if run.status == RunStatus::Completed
+        && !promoted
+        && candidate.is_some_and(|d| d.status == CandidateStatus::Discarded)
+    {
+        let reason = run
+            .final_output
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 300))
+            .or_else(|| {
+                candidate
+                    .map(|d| d.summary.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_chars(s, 300))
+            })
+            .unwrap_or_else(|| "无需变更，候选已丢弃，原线上工作流未受影响。".to_string());
+        return format!(
+            "[AI] ℹ️ {subject}已取消（无需变更）\n目标工作流: {target}\n候选: {cand_id}\ntrace_id: {}\n说明: {reason}",
             run.trace_id
         );
     }
@@ -1584,7 +2368,63 @@ fn spawn_in_core_evolve_event_forwarder(
                                 .await;
                             }
                         }
+                        RunEvent::HumanInputRequested {
+                            request_id,
+                            trace_id,
+                            step_id,
+                            prompt,
+                            ..
+                        } => {
+                            if let Some(ref tool) = notify_tool {
+                                let detail = get_candidate(
+                                    &store,
+                                    &marklet_home,
+                                    &workspace_id,
+                                    &candidate_id,
+                                )
+                                .await
+                                .ok();
+                                let msg = format_evolve_human_input_chat_message(
+                                    request_id,
+                                    trace_id,
+                                    step_id,
+                                    prompt.as_deref(),
+                                    detail.as_ref(),
+                                    Some(&target_workflow),
+                                );
+                                let _ = send_evolve_chat_notification(
+                                    &registry,
+                                    &resolver,
+                                    &redactor,
+                                    tool,
+                                    notify_args.as_ref(),
+                                    &msg,
+                                )
+                                .await;
+                            }
+                        }
                         RunEvent::RunFinished { run, .. } => {
+                            if matches!(run.status, RunStatus::Cancelled | RunStatus::Rejected)
+                                && let Ok(det) = get_candidate(
+                                    &store,
+                                    &marklet_home,
+                                    &workspace_id,
+                                    &candidate_id,
+                                )
+                                .await
+                                && !matches!(
+                                    det.status,
+                                    CandidateStatus::Promoted | CandidateStatus::Discarded
+                                )
+                            {
+                                let _ = discard_candidate(
+                                    &store,
+                                    &marklet_home,
+                                    &workspace_id,
+                                    &candidate_id,
+                                )
+                                .await;
+                            }
                             if let Some(ref tool) = notify_tool {
                                 let detail = get_candidate(
                                     &store,
@@ -1769,6 +2609,179 @@ async fn dispatch_in_core_evolve(
     });
 
     Ok((trace_id, session_id, candidate.candidate_id))
+}
+
+fn spawn_in_core_query_event_forwarder(
+    params: &ExecuteRunParams,
+    target_workflow: Option<String>,
+    notify_tool: Option<String>,
+    notify_args: Option<Value>,
+) -> (broadcast::Sender<RunEvent>, tokio::task::JoinHandle<()>) {
+    let (inner_tx, mut inner_rx) = broadcast::channel::<RunEvent>(128);
+    let registry = params.registry.clone();
+    let resolver = params.resolver.clone();
+    let redactor = params.redactor.clone();
+    let outer_tx = params.events_tx.clone();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            match inner_rx.recv().await {
+                Ok(evt) => {
+                    if let RunEvent::RunFinished { ref run, .. } = evt
+                        && let Some(ref tool) = notify_tool
+                    {
+                        let msg = format_workspace_query_finished_chat_message(
+                            run,
+                            target_workflow.as_deref(),
+                        );
+                        let _ = send_evolve_chat_notification(
+                            &registry,
+                            &resolver,
+                            &redactor,
+                            tool,
+                            notify_args.as_ref(),
+                            &msg,
+                        )
+                        .await;
+                    }
+                    let _ = outer_tx.send(evt);
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    (inner_tx, handle)
+}
+
+async fn dispatch_in_core_workspace_query(
+    params: &ExecuteRunParams,
+    question: &str,
+    target_workflow: Option<&str>,
+    seed_run_id: Option<&str>,
+    model_override: Option<&str>,
+    notify_tool: Option<&str>,
+    notify_args: Option<&Value>,
+) -> Result<(String, String), String> {
+    let mut builtin_wf =
+        resolve_builtin_workflow(BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME).ok_or_else(|| {
+            format!("built-in workflow `{BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME}` not available")
+        })?;
+    if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(cfg) = params.models.get(m) else {
+            return Err(format!("unknown model `{m}` in models.yaml"));
+        };
+        if cfg.kind == ModelKind::Embedding {
+            return Err(format!("invalid_model_kind: model `{m}` must have `kind: chat`"));
+        }
+        builtin_wf.model = Some(m.to_string());
+    }
+
+    let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+    let session_id = format!(
+        "sess_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    );
+    let raw_input = json!({
+        "question": question,
+        "target_workflow": target_workflow.unwrap_or_default(),
+        "seed_run_id": seed_run_id.unwrap_or_default(),
+    });
+    let input = apply_input_defaults(&builtin_wf, &raw_input);
+    validate_run_input(&builtin_wf, &input)?;
+
+    let run_origin = RunOrigin::new("manual", None);
+    let actor = Actor::default_for_origin("manual", Some("query"));
+    let initial_preview = RunRecord {
+        trace_id: trace_id.clone(),
+        session_id: session_id.clone(),
+        workspace_id: params.workspace.id.clone(),
+        workspace_name: params.workspace.name.clone(),
+        workflow_name: builtin_wf.name.clone(),
+        source: "query".to_string(),
+        origin: run_origin.clone(),
+        actor: actor.clone(),
+        parent_trace_id: None,
+        conversation_key: None,
+        conversation_owner: None,
+        status: RunStatus::Running,
+        input_json: params.redactor.redact_json(&input),
+        final_output: None,
+        error: None,
+        total_tokens: Default::default(),
+        latency_ms: 0,
+        started_at: Utc::now().to_rfc3339(),
+        finished_at: None,
+        recovery_events: Vec::new(),
+    };
+
+    params.store.insert_run(&initial_preview).await?;
+
+    let lease_meta = current_lease_meta();
+    let lease_exp = lease_meta
+        .lease_ttl_ms
+        .map(|ttl| (Utc::now() + chrono::Duration::milliseconds(ttl as i64)).to_rfc3339());
+    let _ = params
+        .store
+        .set_run_lease_and_meta(
+            &initial_preview.trace_id,
+            lease_meta.executor_id.as_deref(),
+            lease_exp.as_deref(),
+            None,
+        )
+        .await;
+
+    let (events_tx, fwd_handle) = spawn_in_core_query_event_forwarder(
+        params,
+        target_workflow.map(str::to_string),
+        notify_tool.map(str::to_string),
+        notify_args.cloned(),
+    );
+
+    let child_params = ExecuteRunParams {
+        trace_id: trace_id.clone(),
+        session_id: session_id.clone(),
+        workspace: params.workspace.clone(),
+        workflow: builtin_wf,
+        input,
+        source: "query".to_string(),
+        models: params.models.clone(),
+        default_model: params.default_model.clone(),
+        registry: params.registry.clone(),
+        resolver: params.resolver.clone(),
+        redactor: params.redactor.clone(),
+        store: params.store.clone(),
+        approval_broker: params.approval_broker.clone(),
+        events_tx,
+        approval_timeout_ms: params.approval_timeout_ms,
+        cancel_token: None,
+        depth: 0,
+        parent_trace_id: None,
+        actor: Some(actor),
+        conversation_key: None,
+    };
+    let child_opts = RunExecutionOptions {
+        executor_id: lease_meta.executor_id,
+        lease_ttl_ms: lease_meta.lease_ttl_ms,
+        recovery: None,
+        already_inserted: true,
+        rerun_seed: None,
+        evolve_dispatcher: effective_evolve_dispatcher(params).await,
+    };
+
+    tokio::spawn(async move {
+        let _ = execute_workflow_run_with_options(
+            child_params,
+            Some(run_origin),
+            None,
+            child_opts,
+        )
+        .await;
+        let _ = fwd_handle.await;
+    });
+
+    Ok((trace_id, session_id))
 }
 
 /// Parameters for driving a `candidate.promote` approval-gated Run (`source = "evolve-revert"`)
@@ -2250,11 +3263,247 @@ fn list_workspace_workflow_names(wf_dir: &Path) -> Vec<String> {
     let mut names = BTreeSet::new();
     for entry in crate::testing::load_unique_workspace_workflows(wf_dir) {
         let name = entry.canonical_name.trim().to_string();
-        if !name.is_empty() && name != BUILTIN_EVOLVE_WORKFLOW_NAME {
+        if !name.is_empty() && resolve_builtin_workflow(&name).is_none() {
             names.insert(name);
         }
     }
     names.into_iter().collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSuQuery {
+    target_workflow: Option<String>,
+    question: String,
+    explicit: bool,
+}
+
+fn looks_like_readonly_su_question(text: &str) -> bool {
+    let primary = text
+        .split("\n[企微引用消息]")
+        .next()
+        .unwrap_or(text)
+        .trim();
+    if primary.is_empty() {
+        return false;
+    }
+    let lower = primary.to_ascii_lowercase();
+
+    let mutation_keywords = [
+        "修改",
+        "优化",
+        "改动",
+        "更改",
+        "改成",
+        "改为",
+        "变更",
+        "新增",
+        "加一个",
+        "加个",
+        "增加",
+        "添加",
+        "加上",
+        "补充",
+        "删除",
+        "删掉",
+        "移除",
+        "去掉",
+        "调整",
+        "修复",
+        "重构",
+        "重命名",
+        "替换",
+        "改一下",
+        "优化一下",
+        "帮我改",
+        "提取出来",
+        "末尾补充",
+        "modify ",
+        "update ",
+        "refactor ",
+        "fix ",
+        "remove ",
+        "delete ",
+    ];
+    if mutation_keywords.iter().any(|kw| lower.contains(kw)) {
+        return false;
+    }
+
+    let interrogative_phrases = [
+        "哪个工作流",
+        "哪一个工作流",
+        "哪个脚本",
+        "哪个工具",
+        "是哪个",
+        "在哪个",
+        "在哪里",
+        "在哪",
+        "是什么",
+        "怎么实现",
+        "如何实现",
+        "实现逻辑",
+        "大致逻辑",
+        "大致实现",
+        "处理逻辑",
+        "工作原理",
+        "工作流程",
+        "调用链",
+        "谁调用",
+        "被谁调用",
+        "什么时候触发",
+        "多久执行",
+        "触发条件",
+    ];
+    if interrogative_phrases.iter().any(|p| primary.contains(p)) {
+        return true;
+    }
+
+    let query_openers = [
+        "帮忙看",
+        "帮我看",
+        "帮忙查",
+        "帮我查",
+        "帮忙解释",
+        "帮我解释",
+        "解释一下",
+        "介绍一下",
+        "分析一下",
+        "what is ",
+        "which workflow",
+        "how does ",
+        "where is ",
+    ];
+    if query_openers.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+
+    let ends_with_question = primary.ends_with('?')
+        || primary.ends_with('？')
+        || primary.ends_with("吗")
+        || primary.ends_with("吗？")
+        || primary.ends_with("吗?");
+    if ends_with_question
+        && [
+            "逻辑", "流程", "工作流", "怎么", "为什么", "为何", "在哪", "哪个", "哪些",
+            "是不是", "对不对", "这样吗", "如何", "what ", "which ", "how ", "where ",
+            "why ",
+        ]
+        .iter()
+        .any(|cue| lower.contains(cue))
+    {
+        return true;
+    }
+
+    false
+}
+
+fn parse_su_query_mode(
+    wf_dir: &Path,
+    cmd_target: Option<&str>,
+    effective_arg: &str,
+) -> Result<Option<ParsedSuQuery>, (bool, String)> {
+    let trimmed = effective_arg.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let explicit_prefixes = [
+        "查一下",
+        "查下",
+        "查找",
+        "查询",
+        "查看",
+        "检索",
+        "搜索",
+        "请问",
+        "问一下",
+        "问下",
+        "找一下",
+        "找下",
+        "查",
+        "问",
+        "找",
+        "query",
+        "search",
+        "ask",
+        "find",
+        "?",
+        "？",
+    ];
+
+    for prefix in explicit_prefixes {
+        let matched = if prefix.is_ascii() {
+            trimmed
+                .as_bytes()
+                .get(..prefix.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+        } else {
+            trimmed.starts_with(prefix)
+        };
+        if !matched {
+            continue;
+        }
+        let after = &trimmed[prefix.len()..];
+        let boundary_ok = match prefix {
+            "query" | "search" | "ask" | "find" => after.is_empty() || after.chars().next().is_some_and(is_su_delimiter),
+            "问" | "找" => after.is_empty() || after.chars().next().is_some_and(|c| is_su_delimiter(c) || c == '@'),
+            _ => true,
+        };
+        if !boundary_ok {
+            continue;
+        }
+
+        let mut resolved_target = if let Some(raw_t) = cmd_target {
+            Some(resolve_workspace_workflow_name(wf_dir, raw_t).map_err(|e| (true, e))?)
+        } else {
+            None
+        };
+
+        let mut rest = after.trim_start_matches(is_su_delimiter).trim().to_string();
+        if resolved_target.is_none()
+            && let Some(after_at) = rest.strip_prefix('@')
+        {
+            let (wf_tok, after_wf) = match after_at.find(is_su_delimiter) {
+                Some(idx) => (
+                    after_at[..idx].trim(),
+                    after_at[idx..].trim_start_matches(is_su_delimiter).trim(),
+                ),
+                None => (after_at.trim(), ""),
+            };
+            if !wf_tok.is_empty()
+                && let Ok(resolved) = resolve_workspace_workflow_name(wf_dir, wf_tok)
+            {
+                resolved_target = Some(resolved);
+                rest = after_wf.to_string();
+            }
+        }
+
+        if rest.trim().is_empty()
+            && let Some(ref wf) = resolved_target
+        {
+            rest = format!("请说明工作流 `{wf}` 的触发条件、主要步骤与核心实现逻辑。");
+        }
+
+        return Ok(Some(ParsedSuQuery {
+            target_workflow: resolved_target,
+            question: rest,
+            explicit: true,
+        }));
+    }
+
+    if looks_like_readonly_su_question(trimmed) {
+        let resolved_target = if let Some(raw_t) = cmd_target {
+            Some(resolve_workspace_workflow_name(wf_dir, raw_t).map_err(|e| (true, e))?)
+        } else {
+            None
+        };
+        return Ok(Some(ParsedSuQuery {
+            target_workflow: resolved_target,
+            question: trimmed.to_string(),
+            explicit: false,
+        }));
+    }
+
+    Ok(None)
 }
 
 fn format_su_help_reply(wf_dir: &Path, default_target: &str) -> String {
@@ -2282,13 +3531,18 @@ fn format_su_help_reply(wf_dir: &Path, default_target: &str) -> String {
 2. **指定目标工作流定向优化**（使用 `@工作流名` 精确定位）\n\
 - `/su @{sample_wf} 优化输出结构并补充单元测试`\n\
 - 当前可用工作流：{wf_list_str}（默认目标：`{default_target}`）\n\n\
-3. **查看修订历史与待审批候选**（免审批，零 Token）\n\
+3. **只读检索工作区工作流与脚本逻辑**（不修改文件、免审批，直接群内答疑）\n\
+- `/su 查 某提醒或功能是哪个工作流，大致实现逻辑是什么`\n\
+- `/su 某功能是哪个工作流，大致逻辑这样吗`\n\
+- `/su @工作流名 查 这个工作流有哪些步骤和工具`\n\n\
+4. **查看修订历史与待审批候选**（免审批，零 Token）\n\
 - `/su 历史` / `/su 版本`\n\n\
-4. **校验回退历史版本**（先经隔离候选 L1/L2 校验防共享脚本冲突，需审批切换）\n\
+5. **校验回退历史版本**（先经隔离候选 L1/L2 校验防共享脚本冲突，需审批切换）\n\
 - `/su 回退`（回退最近一次变更）\n\
 - `/su 回退 <revision_id>`\n\n\
-5. **群内回复审批**（仅限管理员本人）\n\
+6. **群内回复审批**（仅限管理员本人）\n\
 - `/授权` 或 `/授权 <cand_id>`：批准切换上线（或放行提权试跑）\n\
+- `/回复 <说明或JSON>` 或 `/回复 <cand_id> <说明或JSON>`：补充需求澄清或试跑样例输入\n\
 - `/拒绝` 或 `/拒绝 <原因>`：放弃候选修改，线上保持不变\n\n\
 直接发送 `/su` 或 `/su 帮助` 可随时查看本说明。\n🌳 [AI]"
     )
@@ -2302,6 +3556,57 @@ fn format_revision_timestamp(raw: &str) -> String {
                 .to_string()
         })
         .unwrap_or_else(|_| raw.to_string())
+}
+
+pub(super) async fn hydrate_human_input_candidate_fields(
+    store: &Arc<TursoStore>,
+    marklet_home: &Path,
+    workspace_id: &str,
+    inp: &mut HumanInputRequestRecord,
+) {
+    let mut cand_id = inp
+        .candidate_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut target_wf = inp
+        .target_workflow
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if (cand_id.is_none() || target_wf.is_none())
+        && let Ok(Some(run_rec)) = store.get_run_record(&inp.trace_id).await
+    {
+        if cand_id.is_none() {
+            cand_id = run_rec
+                .input_json
+                .get("candidate_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if target_wf.is_none() {
+            target_wf = run_rec
+                .input_json
+                .get("target_workflow")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+    if target_wf.is_none()
+        && let Some(ref cid) = cand_id
+        && let Ok(det) = get_candidate(store, marklet_home, workspace_id, cid).await
+        && !det.target_workflow.trim().is_empty()
+    {
+        target_wf = Some(det.target_workflow);
+    }
+    inp.candidate_id = cand_id;
+    inp.target_workflow = target_wf;
 }
 
 async fn format_su_history_reply(
@@ -2324,15 +3629,31 @@ async fn format_su_history_reply(
         })
         .collect();
 
+    let all_pending_inputs = store.list_pending_human_inputs().await?;
+    let mut pending_inputs: Vec<HumanInputRequestRecord> = all_pending_inputs
+        .into_iter()
+        .filter(|inp| {
+            inp.workspace_id == workspace_id
+                && inp.workflow_name == BUILTIN_EVOLVE_WORKFLOW_NAME
+                && DateTime::parse_from_rfc3339(&inp.expires_at)
+                    .map(|dt| dt.with_timezone(&Utc) > now)
+                    .unwrap_or(false)
+        })
+        .collect();
+    for inp in &mut pending_inputs {
+        hydrate_human_input_candidate_fields(store, marklet_home, workspace_id, inp).await;
+    }
+
+    let total_pending = pending.len() + pending_inputs.len();
     let revisions = list_revisions(store, workspace_id, None, 5).await?;
 
     let mut lines = vec![
         "### `/su` 工作流修订与审批状态".to_string(),
         String::new(),
-        format!("**待审批候选（{}）**", pending.len()),
+        format!("**待审批候选（{total_pending}）**"),
     ];
 
-    if pending.is_empty() {
+    if total_pending == 0 {
         lines.push("- 暂无待审批候选".to_string());
     } else {
         for apr in &pending {
@@ -2369,6 +3690,22 @@ async fn format_su_history_reply(
                 "- `{cand_id}` | 目标：`{target_str}` | 阶段：{stage}（`/授权 {cand_id}` 或 `/拒绝 {cand_id}`）"
             ));
         }
+
+        for inp in &pending_inputs {
+            let display_id = inp
+                .candidate_id
+                .as_deref()
+                .unwrap_or(inp.request_id.as_str());
+            let target_str = inp.target_workflow.as_deref().unwrap_or("-");
+            let stage = match inp.step_id.as_str() {
+                "ask_clarification" => "待补充澄清 (ask_clarification)".to_string(),
+                "ask_sample_input" => "待补充试跑入参 (ask_sample_input)".to_string(),
+                other => format!("待补充输入 ({other})"),
+            };
+            lines.push(format!(
+                "- `{display_id}` | 目标：`{target_str}` | 阶段：{stage}（`/回复 {display_id} <内容>` 或 `/拒绝 {display_id}`）"
+            ));
+        }
     }
 
     lines.push(String::new());
@@ -2399,7 +3736,7 @@ async fn format_su_history_reply(
 
     lines.push(String::new());
     lines.push("可使用 `/su 回退` 或 `/su 回退 <revision_id>` 发起校验回退。\n🌳 [AI]".to_string());
-    Ok((lines.join("\n"), pending.len(), revisions.len()))
+    Ok((lines.join("\n"), total_pending, revisions.len()))
 }
 
 fn format_revert_verification_errors(cand: &CandidateDetail) -> String {
@@ -2780,6 +4117,102 @@ async fn execute_builtin_evolve_inner(
             "revision_id": rev_id,
             "requirement": effective_arg,
             "seed_run_id": "",
+            "reply_message": reply_message,
+        }));
+    }
+
+    // Mode Q — Read-Only Cross-Workspace Search & Logic Q&A
+    if let Some(parsed_query) = parse_su_query_mode(&wf_dir, cmd_target, &effective_arg)? {
+        if parsed_query.question.trim().is_empty() {
+            let reply_message = "### `/su` 只读检索用法\n\n请补充要检索的关键词或问题（不会修改工作区文件，也无需审批），例如：\n- `/su 查 Team 新转派提醒 这个是哪个工作流，大致实现逻辑是什么`\n- `/su @工作流名 查 这个工作流做了什么`\n🌳 [AI]".to_string();
+            return Ok(json!({
+                "dispatched": false,
+                "should_reply": true,
+                "action": "query_help",
+                "skipped_reason": Value::Null,
+                "sender": sender,
+                "candidate_id": "",
+                "trace_id": "",
+                "session_id": "",
+                "target_workflow": parsed_query.target_workflow.unwrap_or_default(),
+                "requirement": effective_arg,
+                "seed_run_id": "",
+                "reply_message": reply_message,
+            }));
+        }
+
+        let explicit_target = if let Some(t) = parsed_query.target_workflow {
+            Some(t)
+        } else if let Some(arg_target) = non_empty_str(args, "target_workflow") {
+            Some(resolve_workspace_workflow_name(&wf_dir, arg_target).map_err(|e| (true, e))?)
+        } else {
+            None
+        };
+
+        let seed_run_id = match non_empty_str(args, "seed_run_id") {
+            Some(explicit) => Some(explicit.to_string()),
+            None => match explicit_target.as_deref() {
+                Some(tw) => resolve_latest_seed_run_id(
+                    &params.store,
+                    &params.workspace.id,
+                    tw,
+                    &run.trace_id,
+                )
+                .await,
+                None => None,
+            },
+        };
+
+        let model = non_empty_str(args, "model").map(str::to_string);
+        let (trace_id, session_id) =
+            if let Some(dispatcher) = effective_evolve_dispatcher(params).await {
+                let res = dispatcher
+                    .dispatch_workspace_query(WorkspaceQueryDispatchRequest {
+                        workspace_id: params.workspace.id.clone(),
+                        question: parsed_query.question.clone(),
+                        target_workflow: explicit_target.clone(),
+                        seed_run_id: seed_run_id.clone(),
+                        model: model.clone(),
+                        notify_tool: notify_tool.clone(),
+                        notify_args: notify_args.clone(),
+                    })
+                    .await
+                    .map_err(|e| (false, e))?;
+                (res.trace_id, res.session_id)
+            } else {
+                dispatch_in_core_workspace_query(
+                    params,
+                    &parsed_query.question,
+                    explicit_target.as_deref(),
+                    seed_run_id.as_deref(),
+                    model.as_deref(),
+                    notify_tool.as_deref(),
+                    notify_args.as_ref(),
+                )
+                .await
+                .map_err(|e| (false, e))?
+            };
+
+        let scope_label = explicit_target
+            .as_deref()
+            .map(|t| format!("目标：`{t}`"))
+            .unwrap_or_else(|| "范围：全工作区".to_string());
+        let reply_message = format!(
+            "已收到工作流只读检索请求（{scope_label}），正在检索工作流与脚本逻辑，完成后将直接回复。\n🌳 [AI]"
+        );
+
+        return Ok(json!({
+            "dispatched": true,
+            "should_reply": true,
+            "action": "query",
+            "skipped_reason": Value::Null,
+            "sender": sender,
+            "candidate_id": "",
+            "trace_id": trace_id,
+            "session_id": session_id,
+            "target_workflow": explicit_target.unwrap_or_default(),
+            "requirement": parsed_query.question,
+            "seed_run_id": seed_run_id.unwrap_or_default(),
             "reply_message": reply_message,
         }));
     }

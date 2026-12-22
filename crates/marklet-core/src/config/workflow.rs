@@ -12,7 +12,8 @@ mod validate_steps;
 
 pub use builtin::{
     list_builtin_workflows, resolve_builtin_workflow, BUILTIN_EVOLVE_WORKFLOW_MD,
-    BUILTIN_EVOLVE_WORKFLOW_NAME,
+    BUILTIN_EVOLVE_WORKFLOW_NAME, BUILTIN_QUERY_WORKSPACE_WORKFLOW_MD,
+    BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME,
 };
 
 pub use inference::{

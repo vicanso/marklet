@@ -181,6 +181,8 @@ impl HumanInputBroker {
             workflow_title: None,
             actor: None,
             origin: None,
+            candidate_id: None,
+            target_workflow: None,
         };
         let _ = self.store.insert_human_input(&record, call_position).await;
         let (tx, rx) = oneshot::channel();
@@ -194,18 +196,21 @@ impl HumanInputBroker {
                 },
             );
         }
-        let _ = self.events_tx.send(RunEvent::HumanInputRequested {
-            request_id: request_id.clone(),
-            trace_id: trace_id.to_string(),
-            session_id: session_id.to_string(),
-            workspace_id: workspace_id.to_string(),
-            workflow_name: workflow_name.to_string(),
-            step_id: step_id.to_string(),
-            form_schema,
-            prompt,
-            expires_at: expires.to_rfc3339(),
-            rearmed: false,
-        });
+        publish_run_event(
+            &self.events_tx,
+            RunEvent::HumanInputRequested {
+                request_id: request_id.clone(),
+                trace_id: trace_id.to_string(),
+                session_id: session_id.to_string(),
+                workspace_id: workspace_id.to_string(),
+                workflow_name: workflow_name.to_string(),
+                step_id: step_id.to_string(),
+                form_schema,
+                prompt,
+                expires_at: expires.to_rfc3339(),
+                rearmed: false,
+            },
+        );
 
         let outcome = match tokio::time::timeout(Duration::from_millis(timeout_ms.max(50)), rx).await
         {
@@ -220,11 +225,14 @@ impl HumanInputBroker {
                     .store
                     .resolve_human_input_row(&request_id, "expired", None, &resolved_at)
                     .await;
-                let _ = self.events_tx.send(RunEvent::HumanInputResolved {
-                    request_id: request_id.clone(),
-                    trace_id: trace_id.to_string(),
-                    status: "expired".to_string(),
-                });
+                publish_run_event(
+                    &self.events_tx,
+                    RunEvent::HumanInputResolved {
+                        request_id: request_id.clone(),
+                        trace_id: trace_id.to_string(),
+                        status: "expired".to_string(),
+                    },
+                );
                 HumanInputOutcome::TimedOut
             }
         };
@@ -276,18 +284,21 @@ impl HumanInputBroker {
                 };
             }
         }
-        let _ = self.events_tx.send(RunEvent::HumanInputRequested {
-            request_id: existing.request_id.clone(),
-            trace_id: existing.trace_id.clone(),
-            session_id: existing.session_id.clone(),
-            workspace_id: existing.workspace_id.clone(),
-            workflow_name: existing.workflow_name.clone(),
-            step_id: existing.step_id.clone(),
-            form_schema: existing.form_schema.clone(),
-            prompt: existing.prompt.clone(),
-            expires_at: existing.expires_at.clone(),
-            rearmed: true,
-        });
+        publish_run_event(
+            &self.events_tx,
+            RunEvent::HumanInputRequested {
+                request_id: existing.request_id.clone(),
+                trace_id: existing.trace_id.clone(),
+                session_id: existing.session_id.clone(),
+                workspace_id: existing.workspace_id.clone(),
+                workflow_name: existing.workflow_name.clone(),
+                step_id: existing.step_id.clone(),
+                form_schema: existing.form_schema.clone(),
+                prompt: existing.prompt.clone(),
+                expires_at: existing.expires_at.clone(),
+                rearmed: true,
+            },
+        );
 
         match tokio::time::timeout(Duration::from_millis((remaining_ms as u64).max(50)), rx).await {
             Ok(Ok(outcome)) => outcome,
@@ -301,11 +312,14 @@ impl HumanInputBroker {
                     .store
                     .resolve_human_input_row(&request_id, "expired", None, &resolved_at)
                     .await;
-                let _ = self.events_tx.send(RunEvent::HumanInputResolved {
-                    request_id,
-                    trace_id,
-                    status: "expired".to_string(),
-                });
+                publish_run_event(
+                    &self.events_tx,
+                    RunEvent::HumanInputResolved {
+                        request_id,
+                        trace_id,
+                        status: "expired".to_string(),
+                    },
+                );
                 HumanInputOutcome::TimedOut
             }
         }
