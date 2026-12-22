@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
-use marklet_core::config::workflow::{resolve_builtin_workflow, ParsedWorkflow};
+use marklet_core::config::workflow::{
+    resolve_builtin_workflow, ParsedWorkflow, BUILTIN_EVOLVE_WORKFLOW_NAME,
+};
 use marklet_core::engine::conversation::QueuedRunTicket;
 use marklet_core::engine::events::{
     ApprovalRequestRecord, ApprovalStatus, HumanInputRequestRecord, RunDetail, RunEvent,
@@ -16,9 +18,10 @@ use marklet_core::engine::recovery::{
     effective_lease_renew_interval_ms,
 };
 use marklet_core::engine::runner::{
-    execute_workflow_run_with_options, ExecuteRunParams, RecoveryLaunchContext,
-    RunExecutionOptions,
+    execute_workflow_run_with_options, run_candidate_promote_approval_run,
+    CandidatePromoteApprovalParams, ExecuteRunParams, RecoveryLaunchContext, RunExecutionOptions,
 };
+use marklet_core::evolution::{get_candidate, CandidateStatus};
 use marklet_core::store::turso::ExpiredRunRecord;
 use tokio_util::sync::CancellationToken;
 
@@ -300,6 +303,13 @@ impl DaemonState {
             }
         };
 
+        if item.run.source == "evolve-revert"
+            && item.run.workflow_name == BUILTIN_EVOLVE_WORKFLOW_NAME
+        {
+            self.adopt_evolve_revert_run(item, rt, workflow).await;
+            return;
+        }
+
         let queued_ticket = if let Some(ref conv_key) = item.run.conversation_key {
             if workflow.conversation.is_some() {
                 match self.store.conversation_coordinator().try_enqueue(
@@ -421,6 +431,153 @@ impl DaemonState {
                 {
                     state_c.emit_failed_recovery_run(failed, true).await;
                 }
+            }
+            state_c.active_runs.fetch_sub(1, Ordering::Relaxed);
+            let mut guard = state_c.running_cancels.write().await;
+            guard.remove(&trace_id_c);
+        });
+    }
+
+    async fn adopt_evolve_revert_run(
+        self: &Arc<Self>,
+        item: ExpiredRunRecord,
+        rt: Arc<WorkspaceRuntime>,
+        workflow: ParsedWorkflow,
+    ) {
+        let trace_id = item.run.trace_id.clone();
+        let now = Utc::now().to_rfc3339();
+        let Some(candidate_id) = item
+            .run
+            .input_json
+            .get("candidate_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            if let Ok(Some(failed)) = self
+                .store
+                .fail_run_tree_interrupted(
+                    &trace_id,
+                    "replay_diverged: evolve-revert run missing candidate_id",
+                    "system:interrupted",
+                    &now,
+                )
+                .await
+            {
+                self.emit_failed_recovery_run(failed, true).await;
+            }
+            return;
+        };
+
+        let candidate = match get_candidate(
+            &self.store,
+            &self.marklet_home,
+            &rt.workspace.id,
+            &candidate_id,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                if let Ok(Some(failed)) = self
+                    .store
+                    .fail_run_tree_interrupted(
+                        &trace_id,
+                        &format!("replay_diverged: revert candidate unavailable: {err}"),
+                        "system:interrupted",
+                        &now,
+                    )
+                    .await
+                {
+                    self.emit_failed_recovery_run(failed, true).await;
+                }
+                return;
+            }
+        };
+
+        if candidate.status == CandidateStatus::Promoted {
+            let mut run = item.run.clone();
+            run.status = RunStatus::Completed;
+            run.finished_at = Some(now);
+            let _ = self.store.finish_run(&run).await;
+            let _ = self.reload_after_evolution(&rt.workspace.id).await;
+            let _ = self.events_tx.send(RunEvent::RunFinished {
+                run,
+                autorun_streak: None,
+            });
+            return;
+        }
+        if matches!(
+            candidate.status,
+            CandidateStatus::Discarded | CandidateStatus::Failed
+        ) {
+            if let Ok(Some(failed)) = self
+                .store
+                .fail_run_tree_interrupted(
+                    &trace_id,
+                    "replay_diverged: revert candidate was discarded before promotion",
+                    "system:interrupted",
+                    &now,
+                )
+                .await
+            {
+                self.emit_failed_recovery_run(failed, true).await;
+            }
+            return;
+        }
+
+        let approvals = self
+            .store
+            .list_all_approvals_with_position_for_trace(&trace_id)
+            .await
+            .unwrap_or_default();
+        let mut rearm_approval = None;
+        let mut already_decided_approval = None;
+        if let Some((apr, _)) = approvals
+            .into_iter()
+            .find(|(a, _)| a.tool_name == "candidate.promote")
+        {
+            if apr.status == ApprovalStatus::Pending {
+                rearm_approval = Some(apr);
+            } else {
+                already_decided_approval = Some(apr);
+            }
+        }
+
+        let cancel_token = CancellationToken::new();
+        {
+            let mut guard = self.running_cancels.write().await;
+            guard.insert(trace_id.clone(), cancel_token.clone());
+        }
+
+        let (exec_events_tx, fwd_handle) =
+            self.wrap_recovery_events_tx(&workflow, &rt.workspace.id, &item.run.input_json);
+
+        let prev_status = item.run.status.as_str().to_string();
+        let state_c = self.clone();
+        let trace_id_c = trace_id.clone();
+        let approval_params = CandidatePromoteApprovalParams {
+            store: self.store.clone(),
+            marklet_home: self.marklet_home.clone(),
+            workspace: rt.workspace.clone(),
+            redactor: rt.redactor.clone(),
+            approval_broker: self.approval_broker.clone(),
+            events_tx: exec_events_tx,
+            approval_timeout_ms: self.approval_timeout_ms,
+            cancel_token: Some(cancel_token),
+            candidate,
+            run: item.run,
+            rearm_approval,
+            already_decided_approval,
+            recovery_info: Some((prev_status, "daemon_restart".to_string())),
+        };
+
+        state_c.active_runs.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(async move {
+            run_candidate_promote_approval_run(approval_params).await;
+            if let Some(handle) = fwd_handle {
+                let _ = handle.await;
             }
             state_c.active_runs.fetch_sub(1, Ordering::Relaxed);
             let mut guard = state_c.running_cancels.write().await;

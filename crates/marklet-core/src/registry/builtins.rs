@@ -282,7 +282,7 @@ pub fn builtin_tool_defs() -> Vec<BuiltinToolDef> {
         },
         BuiltinToolDef {
             name: BUILTIN_EVOLVE,
-            description: "Trigger asynchronous workflow evolution (`builtin.evolve_workflow`) from a `/su` command or requirement, enforcing optional sender allowlists and attaching the latest seed run",
+            description: "Handle `/su` command modes (help guide, revision history/pending status, validated chat-gated revert, or asynchronous `builtin.evolve_workflow` evolution), enforcing optional sender allowlists and attaching the latest seed run",
             parameters: json!({
                 "type": "object",
                 "properties": {

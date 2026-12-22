@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::actors::Actor;
 use crate::config::connections::load_connections_yaml;
@@ -18,8 +19,10 @@ use crate::config::workflow::{
 };
 use crate::evolution::{
     apply_candidate_changes, approve_candidate_escalation, collect_workspace_mutable_files,
-    detect_candidate_escalations, get_candidate, promote_candidate, read_candidate_file,
-    stage_candidate, verify_candidate, CandidateDetail, CandidateStatus, VerifyCandidateOptions,
+    detect_candidate_escalations, discard_candidate, get_candidate, get_revision, list_revisions,
+    promote_candidate, read_candidate_file, stage_candidate, stage_revert_candidate,
+    verify_candidate, CandidateDetail, CandidateStatus, RevertMode, RevisionKind,
+    VerifyCandidateOptions,
 };
 use crate::registry::bash::{truncate_chars, validate_tool_args, ToolExecOutcome};
 use crate::registry::builtins::{
@@ -27,13 +30,17 @@ use crate::registry::builtins::{
 };
 use crate::registry::ts_modules::{resolve_sandbox_bundle, TsEntry};
 use crate::registry::{ToolDetailedResult, ToolRegistry, UnifiedToolInfo, UnifiedToolSource};
-use crate::store::turso::{RunListFilter, TursoStore};
+use crate::store::turso::{RunListFilter, TursoStore, WorkspaceRecord};
 
-use super::super::events::{ApprovalRequestRecord, RunEvent, RunOrigin, RunRecord, RunStatus};
+use super::super::approval::{ApprovalBroker, ACTIVE_RUN_EVENTS_TX};
+use super::super::events::{
+    ApprovalRequestRecord, ApprovalStatus, RunEvent, RunOrigin, RunRecord, RunRecoveryEvent,
+    RunStatus, StepExecutionRecord, ToolCallTrace,
+};
 use super::budget_and_input::{
     apply_input_defaults, current_eval_sandbox, current_evolve_dispatcher, current_lease_meta,
     current_test_sandbox, validate_run_input, EvolveDispatchRequest, EvolveDispatcher,
-    ExecuteRunParams, RunExecutionOptions,
+    EvolveRevertDispatchRequest, ExecuteRunParams, RunExecutionOptions,
 };
 use super::orchestrator::execute_workflow_run_with_options;
 
@@ -1094,7 +1101,7 @@ pub fn parse_su_command(raw: &str) -> ParsedSuCommand {
             || after
                 .chars()
                 .next()
-                .is_some_and(|c| is_su_delimiter(c) || c == '@');
+                .is_some_and(|c| is_su_delimiter(c) || matches!(c, '@' | '?' | '？'));
         if boundary_ok {
             had_su_prefix = true;
             rest = after.trim_start_matches(is_su_delimiter).trim();
@@ -1254,9 +1261,15 @@ pub fn format_evolve_approval_chat_message(
         .unwrap_or("-");
     let target = detail
         .map(|d| d.target_workflow.as_str())
-        .or(target_workflow)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(approval.workflow_name.as_str());
+        .or_else(|| target_workflow.filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| {
+            if detail.is_some_and(|d| d.revert_of_revision_id.is_some()) {
+                "(workspace snapshot)"
+            } else {
+                approval.workflow_name.as_str()
+            }
+        });
 
     if approval.tool_name == CANDIDATE_APPROVE_ESCALATION {
         let mut lines = vec![
@@ -1288,15 +1301,24 @@ pub fn format_evolve_approval_chat_message(
     }
 
     if approval.tool_name == CANDIDATE_PROMOTE {
+        let revert_rev = detail.and_then(|d| d.revert_of_revision_id.as_deref());
+        let header = if revert_rev.is_some() {
+            "[AI] 🔔 工作流版本回退等待上线审批".to_string()
+        } else {
+            "[AI] 🔔 工作流优化等待上线审批".to_string()
+        };
         let summary = detail
             .map(|d| d.summary.as_str())
             .or_else(|| approval.arguments.get("summary").and_then(|v| v.as_str()))
             .unwrap_or("");
         let mut lines = vec![
-            "[AI] 🔔 工作流优化等待上线审批".to_string(),
+            header,
             format!("目标工作流: {target}"),
             format!("候选: {cand_id} (approval: {}, trace: {})", approval.approval_id, approval.trace_id),
         ];
+        if let Some(rev_id) = revert_rev {
+            lines.push(format!("回退目标版本: {rev_id}"));
+        }
         if !summary.trim().is_empty() {
             lines.push(format!("摘要: {}", truncate_chars(summary.trim(), 240)));
         }
@@ -1356,13 +1378,22 @@ pub fn format_evolve_finished_chat_message(
     candidate: Option<&CandidateDetail>,
     target_workflow: Option<&str>,
 ) -> String {
+    let is_revert = candidate.is_some_and(|d| d.revert_of_revision_id.is_some())
+        || run.source == "evolve-revert";
     let target = candidate
         .map(|d| d.target_workflow.as_str())
-        .or(target_workflow)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(run.workflow_name.as_str());
+        .or_else(|| target_workflow.filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| {
+            if is_revert {
+                "(workspace snapshot)"
+            } else {
+                run.workflow_name.as_str()
+            }
+        });
     let cand_id = candidate.map(|d| d.candidate_id.as_str()).unwrap_or("-");
     let promoted = candidate.is_some_and(|d| d.status == CandidateStatus::Promoted);
+    let subject = if is_revert { "工作流版本回退" } else { "工作流优化" };
 
     if run.status == RunStatus::Completed && promoted {
         let summary = candidate
@@ -1370,7 +1401,7 @@ pub fn format_evolve_finished_chat_message(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("候选版本已提升并热加载生效");
         return format!(
-            "[AI] ✅ 工作流优化已上线\n目标工作流: {target}\n候选: {cand_id}\ntrace_id: {}\n摘要: {}",
+            "[AI] ✅ {subject}已上线\n目标工作流: {target}\n候选: {cand_id}\ntrace_id: {}\n摘要: {}",
             run.trace_id,
             truncate_chars(summary.trim(), 300)
         );
@@ -1378,7 +1409,7 @@ pub fn format_evolve_finished_chat_message(
 
     if run.status == RunStatus::Rejected {
         return format!(
-            "[AI] 🚫 工作流优化已拒绝\n目标工作流: {target}\n候选: {cand_id}\ntrace_id: {}\n本次候选已放弃，原线上工作流未受影响。",
+            "[AI] 🚫 {subject}已拒绝\n目标工作流: {target}\n候选: {cand_id}\ntrace_id: {}\n本次候选已放弃，原线上工作流未受影响。",
             run.trace_id
         );
     }
@@ -1408,11 +1439,11 @@ pub fn format_evolve_finished_chat_message(
         .unwrap_or_else(|| format!("status={}", run.status.as_str()));
 
     let headline = if run.status == RunStatus::Cancelled {
-        "[AI] ❌ 工作流优化已取消"
+        format!("[AI] ❌ {subject}已取消")
     } else if run.status == RunStatus::Completed {
-        "[AI] ❌ 工作流优化未上线（校验未通过或预算耗尽）"
+        format!("[AI] ❌ {subject}未上线（校验未通过或预算耗尽）")
     } else {
-        "[AI] ❌ 工作流优化失败"
+        format!("[AI] ❌ {subject}失败")
     };
     format!(
         "{headline}\n目标工作流: {target}\n候选: {cand_id}\ntrace_id: {}\n原因: {detail_reason}",
@@ -1740,6 +1771,681 @@ async fn dispatch_in_core_evolve(
     Ok((trace_id, session_id, candidate.candidate_id))
 }
 
+/// Parameters for driving a `candidate.promote` approval-gated Run (`source = "evolve-revert"`)
+/// used by both the in-core fallback and `DaemonState` (including crash recovery).
+pub struct CandidatePromoteApprovalParams {
+    pub store: Arc<TursoStore>,
+    pub marklet_home: PathBuf,
+    pub workspace: WorkspaceRecord,
+    pub redactor: Arc<SecretRedactor>,
+    pub approval_broker: Arc<ApprovalBroker>,
+    pub events_tx: broadcast::Sender<RunEvent>,
+    pub approval_timeout_ms: u64,
+    pub cancel_token: Option<CancellationToken>,
+    pub candidate: CandidateDetail,
+    pub run: RunRecord,
+    pub rearm_approval: Option<ApprovalRequestRecord>,
+    pub already_decided_approval: Option<ApprovalRequestRecord>,
+    pub recovery_info: Option<(String, String)>,
+}
+
+async fn wait_optional_cancel(tok: &Option<CancellationToken>) {
+    match tok {
+        Some(c) => c.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Executes or recovers an approval-gated `candidate.promote` lifecycle recorded under
+/// `workflow_name = "builtin.evolve_workflow"` and `source = "evolve-revert"`.
+pub async fn run_candidate_promote_approval_run(params: CandidatePromoteApprovalParams) {
+    let CandidatePromoteApprovalParams {
+        store,
+        marklet_home,
+        workspace,
+        redactor,
+        approval_broker,
+        events_tx,
+        approval_timeout_ms,
+        cancel_token,
+        candidate,
+        mut run,
+        rearm_approval,
+        already_decided_approval,
+        recovery_info,
+    } = params;
+
+    ACTIVE_RUN_EVENTS_TX
+        .scope(Some(events_tx.clone()), async move {
+            let run_start = Instant::now();
+            let is_recovering = recovery_info.is_some();
+
+            if let Some((prev_status, reason)) = recovery_info {
+                let rec_evt = RunRecoveryEvent {
+                    recovered_at: Utc::now().to_rfc3339(),
+                    step_id: "promote_changes".to_string(),
+                    step_index: 0,
+                    previous_status: prev_status,
+                    reason,
+                };
+                let _ = store
+                    .append_run_recovery_event(&run.trace_id, &rec_evt)
+                    .await;
+                let _ = events_tx.send(RunEvent::RunRecovered {
+                    trace_id: run.trace_id.clone(),
+                    workspace_id: run.workspace_id.clone(),
+                    workflow_name: run.workflow_name.clone(),
+                    event: rec_evt,
+                });
+            } else {
+                let _ = events_tx.send(RunEvent::RunStarted { run: run.clone() });
+            }
+
+            let target_display = if candidate.target_workflow.trim().is_empty() {
+                "(workspace snapshot)".to_string()
+            } else {
+                candidate.target_workflow.clone()
+            };
+            let unexec = candidate
+                .verification
+                .as_ref()
+                .map(|v| v.unexecuted_side_effect_scripts.clone())
+                .unwrap_or_default();
+            let promote_args = redactor.redact_json(&json!({
+                "candidate_id": candidate.candidate_id,
+                "target_workflow": target_display,
+                "summary": candidate.summary,
+                "diffs": candidate.diffs,
+                "verification": candidate.verification,
+                "unexecuted_side_effect_scripts": unexec,
+            }));
+            let promote_schema = candidate_tool_info(CANDIDATE_PROMOTE).map(|t| t.parameters);
+
+            let existing_step = if is_recovering {
+                store
+                    .list_steps_for_trace(&run.trace_id)
+                    .await
+                    .ok()
+                    .and_then(|steps| steps.into_iter().find(|s| s.step_id == "promote_changes"))
+            } else {
+                None
+            };
+
+            let step_start = Instant::now();
+            let mut step_record = if let Some(mut s) = existing_step {
+                s.status = RunStatus::Running;
+                s
+            } else {
+                let s = StepExecutionRecord {
+                    id: 0,
+                    trace_id: run.trace_id.clone(),
+                    step_index: 0,
+                    step_id: "promote_changes".to_string(),
+                    step_type: "tool".to_string(),
+                    status: RunStatus::Running,
+                    model: None,
+                    input_summary: truncate_chars(&candidate.summary, 200),
+                    output_text: String::new(),
+                    output_json: None,
+                    tool_calls: Vec::new(),
+                    citations: Vec::new(),
+                    branch_decision: None,
+                    token_usage: Default::default(),
+                    reasoning_text: None,
+                    attempts: 1,
+                    latency_ms: 0,
+                    error: None,
+                    started_at: Utc::now().to_rfc3339(),
+                    finished_at: None,
+                    parallel_group: None,
+                };
+                let _ = events_tx.send(RunEvent::StepStarted {
+                    trace_id: run.trace_id.clone(),
+                    session_id: run.session_id.clone(),
+                    step_id: s.step_id.clone(),
+                    step_type: s.step_type.clone(),
+                    step_index: s.step_index,
+                });
+                let inserted_id = store.insert_step(&s).await.unwrap_or(0);
+                let mut s_with_id = s;
+                s_with_id.id = inserted_id;
+                s_with_id
+            };
+
+            let decision_opt = if let Some(decided) = already_decided_approval {
+                Some(crate::engine::approval::ApprovalDecision {
+                    approved: decided.status == ApprovalStatus::Approved,
+                    reason: decided.reason,
+                    decided_by: decided.decided_by.unwrap_or_default(),
+                    edited_args: decided.edited_args,
+                })
+            } else {
+                let _ = store
+                    .update_run_status(&run.trace_id, RunStatus::WaitingApproval)
+                    .await;
+                let res = if let Some(existing) = rearm_approval {
+                    tokio::select! {
+                        _ = wait_optional_cancel(&cancel_token) => None,
+                        d = approval_broker.rearm_approval(existing, promote_schema) => Some(d),
+                    }
+                } else {
+                    tokio::select! {
+                        _ = wait_optional_cancel(&cancel_token) => None,
+                        (_, d) = approval_broker.request_approval_with_position(
+                            &run.trace_id,
+                            &run.session_id,
+                            &run.workspace_id,
+                            BUILTIN_EVOLVE_WORKFLOW_NAME,
+                            "promote_changes",
+                            CANDIDATE_PROMOTE,
+                            promote_args.clone(),
+                            promote_schema,
+                            Some("s:promote_changes#v1/a:1/approval"),
+                            approval_timeout_ms,
+                        ) => Some(d),
+                    }
+                };
+                let _ = store
+                    .update_run_status(&run.trace_id, RunStatus::Running)
+                    .await;
+                res
+            };
+
+            let call_id = format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+            match decision_opt {
+                None => {
+                    approval_broker.cancel_for_trace(&run.trace_id).await;
+                    let _ = discard_candidate(
+                        &store,
+                        &marklet_home,
+                        &workspace.id,
+                        &candidate.candidate_id,
+                    )
+                    .await;
+                    let err_msg = "Cancelled by user".to_string();
+                    run.status = RunStatus::Cancelled;
+                    run.error = Some(err_msg.clone());
+                    step_record.status = RunStatus::Cancelled;
+                    step_record.error = Some(err_msg);
+                }
+                Some(decision) if !decision.approved => {
+                    let _ = discard_candidate(
+                        &store,
+                        &marklet_home,
+                        &workspace.id,
+                        &candidate.candidate_id,
+                    )
+                    .await;
+                    let reason = decision
+                        .reason
+                        .unwrap_or_else(|| "Rejected by reviewer".to_string());
+                    let err_msg = format!("Approval rejected: {reason}");
+                    run.status = RunStatus::Rejected;
+                    run.error = Some(err_msg.clone());
+                    step_record.status = RunStatus::Rejected;
+                    step_record.error = Some(err_msg);
+                    step_record.tool_calls.push(ToolCallTrace {
+                        call_id,
+                        tool_name: CANDIDATE_PROMOTE.to_string(),
+                        arguments: promote_args,
+                        output_summary: format!("APPROVAL_DENIED: {reason}"),
+                        status: "rejected".to_string(),
+                        latency_ms: step_start.elapsed().as_millis() as u64,
+                        require_approval: true,
+                        ..Default::default()
+                    });
+                }
+                Some(_) => {
+                    match promote_candidate(
+                        &store,
+                        &marklet_home,
+                        &workspace,
+                        &candidate.candidate_id,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(rev_detail) => {
+                            let out_json = serde_json::to_value(&rev_detail.revision).ok();
+                            let out_text = serde_json::to_string_pretty(&rev_detail.revision)
+                                .unwrap_or_default();
+                            let redacted_out = redactor.redact_str(&out_text);
+                            run.status = RunStatus::Completed;
+                            run.final_output = Some(redacted_out.clone());
+                            step_record.status = RunStatus::Completed;
+                            step_record.output_text = redacted_out.clone();
+                            step_record.output_json = out_json;
+                            step_record.tool_calls.push(ToolCallTrace {
+                                call_id,
+                                tool_name: CANDIDATE_PROMOTE.to_string(),
+                                arguments: promote_args,
+                                output_summary: truncate_chars(&redacted_out, 300),
+                                status: "completed".to_string(),
+                                latency_ms: step_start.elapsed().as_millis() as u64,
+                                require_approval: true,
+                                ..Default::default()
+                            });
+                        }
+                        Err(err) => {
+                            let _ = discard_candidate(
+                                &store,
+                                &marklet_home,
+                                &workspace.id,
+                                &candidate.candidate_id,
+                            )
+                            .await;
+                            let redacted_err = redactor.redact_str(&err);
+                            run.status = RunStatus::Failed;
+                            run.error = Some(redacted_err.clone());
+                            step_record.status = RunStatus::Failed;
+                            step_record.error = Some(redacted_err.clone());
+                            step_record.tool_calls.push(ToolCallTrace {
+                                call_id,
+                                tool_name: CANDIDATE_PROMOTE.to_string(),
+                                arguments: promote_args,
+                                output_summary: truncate_chars(&redacted_err, 300),
+                                status: "failed".to_string(),
+                                latency_ms: step_start.elapsed().as_millis() as u64,
+                                require_approval: true,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+
+            step_record.latency_ms = step_start.elapsed().as_millis() as u64;
+            step_record.finished_at = Some(Utc::now().to_rfc3339());
+            if step_record.id > 0 {
+                let _ = store.finish_step(&step_record).await;
+            }
+            let _ = events_tx.send(RunEvent::StepFinished {
+                trace_id: run.trace_id.clone(),
+                session_id: run.session_id.clone(),
+                step: step_record,
+            });
+
+            run.latency_ms = if is_recovering {
+                DateTime::parse_from_rfc3339(&run.started_at)
+                    .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_milliseconds().max(0) as u64)
+                    .unwrap_or_else(|_| run_start.elapsed().as_millis() as u64)
+            } else {
+                run_start.elapsed().as_millis() as u64
+            };
+            run.finished_at = Some(Utc::now().to_rfc3339());
+            if let Ok(Some(latest)) = store.get_run_record(&run.trace_id).await {
+                run.recovery_events = latest.recovery_events;
+            }
+            let _ = store.finish_run(&run).await;
+            let _ = events_tx.send(RunEvent::RunFinished {
+                run,
+                autorun_streak: None,
+            });
+        })
+        .await;
+}
+
+async fn dispatch_in_core_evolve_revert(
+    params: &ExecuteRunParams,
+    candidate: CandidateDetail,
+    revision_id: &str,
+    revision_summary: &str,
+    notify_tool: Option<&str>,
+    notify_args: Option<&Value>,
+) -> Result<(String, String, String), String> {
+    let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+    let session_id = format!("sess_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let target_display = if candidate.target_workflow.trim().is_empty() {
+        "(workspace snapshot)".to_string()
+    } else {
+        candidate.target_workflow.clone()
+    };
+
+    let raw_input = json!({
+        "candidate_id": candidate.candidate_id,
+        "target_workflow": target_display,
+        "requirement": format!("Revert revision {revision_id}: {revision_summary}"),
+        "revert_of_revision_id": revision_id,
+    });
+    let run_origin = RunOrigin::new("manual", None);
+    let actor = Actor::default_for_origin("manual", Some("evolve-revert"));
+    let initial_preview = RunRecord {
+        trace_id: trace_id.clone(),
+        session_id: session_id.clone(),
+        workspace_id: params.workspace.id.clone(),
+        workspace_name: params.workspace.name.clone(),
+        workflow_name: BUILTIN_EVOLVE_WORKFLOW_NAME.to_string(),
+        source: "evolve-revert".to_string(),
+        origin: run_origin,
+        actor,
+        parent_trace_id: None,
+        conversation_key: None,
+        conversation_owner: None,
+        status: RunStatus::Running,
+        input_json: params.redactor.redact_json(&raw_input),
+        final_output: None,
+        error: None,
+        total_tokens: Default::default(),
+        latency_ms: 0,
+        started_at: Utc::now().to_rfc3339(),
+        finished_at: None,
+        recovery_events: Vec::new(),
+    };
+
+    params.store.insert_run(&initial_preview).await?;
+    let lease_meta = current_lease_meta();
+    let lease_exp = lease_meta
+        .lease_ttl_ms
+        .map(|ttl| (Utc::now() + chrono::Duration::milliseconds(ttl as i64)).to_rfc3339());
+    let _ = params
+        .store
+        .set_run_lease_and_meta(
+            &initial_preview.trace_id,
+            lease_meta.executor_id.as_deref(),
+            lease_exp.as_deref(),
+            None,
+        )
+        .await;
+
+    let cand_id = candidate.candidate_id.clone();
+    let (events_tx, fwd_handle) = spawn_in_core_evolve_event_forwarder(
+        params,
+        cand_id.clone(),
+        target_display,
+        notify_tool.map(str::to_string),
+        notify_args.cloned(),
+    );
+
+    let approval_params = CandidatePromoteApprovalParams {
+        store: params.store.clone(),
+        marklet_home: params.resolver.marklet_home().to_path_buf(),
+        workspace: params.workspace.clone(),
+        redactor: params.redactor.clone(),
+        approval_broker: params.approval_broker.clone(),
+        events_tx,
+        approval_timeout_ms: params.approval_timeout_ms,
+        cancel_token: None,
+        candidate,
+        run: initial_preview,
+        rearm_approval: None,
+        already_decided_approval: None,
+        recovery_info: None,
+    };
+
+    tokio::spawn(async move {
+        run_candidate_promote_approval_run(approval_params).await;
+        let _ = fwd_handle.await;
+    });
+
+    Ok((trace_id, session_id, cand_id))
+}
+
+fn is_su_help_arg(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "help"
+            | "帮助"
+            | "说明"
+            | "菜单"
+            | "命令"
+            | "指令"
+            | "用法"
+            | "使用说明"
+            | "?"
+            | "？"
+            | "-h"
+            | "--help"
+    )
+}
+
+fn is_su_history_arg(arg: &str) -> bool {
+    matches!(
+        arg.trim().to_ascii_lowercase().as_str(),
+        "历史" | "版本" | "修订" | "状态" | "history" | "revisions" | "status"
+    )
+}
+
+fn parse_su_revert_arg(arg: &str) -> Option<Option<String>> {
+    let trimmed = arg.trim();
+    for prefix in ["回退", "恢复", "回滚", "revert", "rollback"] {
+        let matched = if prefix.is_ascii() {
+            trimmed
+                .as_bytes()
+                .get(..prefix.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+        } else {
+            trimmed.starts_with(prefix)
+        };
+        if !matched {
+            continue;
+        }
+        let rest = &trimmed[prefix.len()..];
+        if rest.is_empty() {
+            return Some(None);
+        }
+        let first_ch = rest.chars().next()?;
+        if !first_ch.is_whitespace() {
+            continue;
+        }
+        let id_part = rest.trim();
+        if id_part.is_empty() {
+            return Some(None);
+        }
+        if id_part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Some(Some(id_part.to_string()));
+        }
+        return None;
+    }
+    None
+}
+
+fn list_workspace_workflow_names(wf_dir: &Path) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for entry in crate::testing::load_unique_workspace_workflows(wf_dir) {
+        let name = entry.canonical_name.trim().to_string();
+        if !name.is_empty() && name != BUILTIN_EVOLVE_WORKFLOW_NAME {
+            names.insert(name);
+        }
+    }
+    names.into_iter().collect()
+}
+
+fn format_su_help_reply(wf_dir: &Path, default_target: &str) -> String {
+    let workflows = list_workspace_workflow_names(wf_dir);
+    let wf_list_str = if workflows.is_empty() {
+        format!("`{default_target}`")
+    } else {
+        workflows
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    let sample_wf = workflows
+        .iter()
+        .find(|n| n.as_str() != default_target)
+        .map(String::as_str)
+        .unwrap_or(default_target);
+
+    format!(
+        "### `/su` 指令使用指南\n\n\
+1. **优化默认工作流及下游调用树**（后台隔离修改 + L1/L2/L3 三层校验，需群内或工作台审批切换）\n\
+- `/su 把超时日志的 trace_id 也提取出来`\n\
+- `/su 回答末尾补充下一步排查建议`\n\n\
+2. **指定目标工作流定向优化**（使用 `@工作流名` 精确定位）\n\
+- `/su @{sample_wf} 优化输出结构并补充单元测试`\n\
+- 当前可用工作流：{wf_list_str}（默认目标：`{default_target}`）\n\n\
+3. **查看修订历史与待审批候选**（免审批，零 Token）\n\
+- `/su 历史` / `/su 版本`\n\n\
+4. **校验回退历史版本**（先经隔离候选 L1/L2 校验防共享脚本冲突，需审批切换）\n\
+- `/su 回退`（回退最近一次变更）\n\
+- `/su 回退 <revision_id>`\n\n\
+5. **群内回复审批**（仅限管理员本人）\n\
+- `/授权` 或 `/授权 <cand_id>`：批准切换上线（或放行提权试跑）\n\
+- `/拒绝` 或 `/拒绝 <原因>`：放弃候选修改，线上保持不变\n\n\
+直接发送 `/su` 或 `/su 帮助` 可随时查看本说明。\n🌳 [AI]"
+    )
+}
+
+fn format_revision_timestamp(raw: &str) -> String {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| {
+            dt.with_timezone(&Utc)
+                .format("%Y-%m-%d %H:%M:%S UTC")
+                .to_string()
+        })
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+async fn format_su_history_reply(
+    store: &Arc<TursoStore>,
+    marklet_home: &Path,
+    workspace_id: &str,
+) -> Result<(String, usize, usize), String> {
+    let now = Utc::now();
+    let all_pending = store.list_pending_approvals().await?;
+    let pending: Vec<ApprovalRequestRecord> = all_pending
+        .into_iter()
+        .filter(|apr| {
+            apr.workspace_id == workspace_id
+                && apr.status == ApprovalStatus::Pending
+                && (apr.workflow_name == BUILTIN_EVOLVE_WORKFLOW_NAME
+                    || apr.tool_name.starts_with("candidate."))
+                && DateTime::parse_from_rfc3339(&apr.expires_at)
+                    .map(|dt| dt.with_timezone(&Utc) > now)
+                    .unwrap_or(false)
+        })
+        .collect();
+
+    let revisions = list_revisions(store, workspace_id, None, 5).await?;
+
+    let mut lines = vec![
+        "### `/su` 工作流修订与审批状态".to_string(),
+        String::new(),
+        format!("**待审批候选（{}）**", pending.len()),
+    ];
+
+    if pending.is_empty() {
+        lines.push("- 暂无待审批候选".to_string());
+    } else {
+        for apr in &pending {
+            let cand_id = apr
+                .arguments
+                .get("candidate_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(apr.approval_id.as_str());
+            let mut target_wf = apr
+                .arguments
+                .get("target_workflow")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if target_wf.is_none()
+                && !cand_id.is_empty()
+                && let Ok(det) = get_candidate(store, marklet_home, workspace_id, cand_id).await
+                && !det.target_workflow.trim().is_empty()
+            {
+                target_wf = Some(det.target_workflow);
+            }
+            let target_str = target_wf.unwrap_or_else(|| "-".to_string());
+            let stage = match apr.tool_name.as_str() {
+                CANDIDATE_PROMOTE => "待上线审批 (candidate.promote)".to_string(),
+                CANDIDATE_APPROVE_ESCALATION => {
+                    "待权限升级审批 (candidate.approve_escalation)".to_string()
+                }
+                other => other.to_string(),
+            };
+            lines.push(format!(
+                "- `{cand_id}` | 目标：`{target_str}` | 阶段：{stage}（`/授权 {cand_id}` 或 `/拒绝 {cand_id}`）"
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(format!("**最近修订历史（{}）**", revisions.len()));
+    if revisions.is_empty() {
+        lines.push("- 暂无历史修订记录".to_string());
+    } else {
+        for rev in &revisions {
+            let target_str = rev
+                .target_workflow
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-");
+            let ts = format_revision_timestamp(&rev.created_at);
+            let sum = truncate_chars(rev.summary.trim(), 80);
+            lines.push(format!(
+                "- `{}` | `{}` | `{}` | {} 文件 | {} | {}",
+                rev.revision_id,
+                rev.kind.as_str(),
+                target_str,
+                rev.changed_files.len(),
+                ts,
+                sum
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push("可使用 `/su 回退` 或 `/su 回退 <revision_id>` 发起校验回退。\n🌳 [AI]".to_string());
+    Ok((lines.join("\n"), pending.len(), revisions.len()))
+}
+
+fn format_revert_verification_errors(cand: &CandidateDetail) -> String {
+    let Some(ref v) = cand.verification else {
+        return "未生成验证报告".to_string();
+    };
+    let mut parts = Vec::new();
+    if !v.l1_errors.is_empty() {
+        parts.push(format!("L1 错误: {}", v.l1_errors.join("; ")));
+    }
+    if !v.l2_eval_regressions.is_empty() {
+        parts.push(format!("L2 回归: {}", v.l2_eval_regressions.join("; ")));
+    }
+    if !v.l2_passed && v.l2_eval_regressions.is_empty() {
+        if let Some(ref s) = v.l2_tests_summary {
+            parts.push(format!("L2 测试未通过: {s}"));
+        } else {
+            parts.push("L2 测试未通过".to_string());
+        }
+    }
+    if let Some(ref err) = v.l3_trial_error {
+        parts.push(format!("L3 试跑错误: {err}"));
+    } else if let Some(ref reason) = v.l3_skipped_reason
+        && !v.l3_passed
+    {
+        parts.push(format!("L3/校验中止: {reason}"));
+    }
+    if parts.is_empty() {
+        "候选校验未通过".to_string()
+    } else {
+        truncate_chars(&parts.join(" | "), 500)
+    }
+}
+
+fn validate_evolve_notify_args(args: &Value) -> Result<(Option<String>, Option<Value>), (bool, String)> {
+    let notify_args = match args.get("notify_args") {
+        None | Some(Value::Null) => None,
+        Some(v) if v.is_object() => Some(v.clone()),
+        Some(_) => {
+            return Err((true, "notify_args must be a JSON object".to_string()));
+        }
+    };
+    let notify_tool = non_empty_str(args, "notify_tool").map(str::to_string);
+    Ok((notify_tool, notify_args))
+}
+
 async fn execute_builtin_evolve_inner(
     params: &ExecuteRunParams,
     run: &RunRecord,
@@ -1750,6 +2456,8 @@ async fn execute_builtin_evolve_inner(
     if !is_sender_allowed(&sender, &allowed_senders) {
         return Ok(json!({
             "dispatched": false,
+            "should_reply": false,
+            "action": "skipped",
             "skipped_reason": "unauthorized_sender",
             "sender": sender,
             "candidate_id": "",
@@ -1762,63 +2470,328 @@ async fn execute_builtin_evolve_inner(
         }));
     }
 
+    // Prioritize parsing `command` (when non-empty) BEFORE falling back to `requirement`
+    // so workflow `input_schema` defaults on `question` never clobber bare `command: "/su"`.
     let raw_cmd = non_empty_str(args, "command");
     let raw_req = non_empty_str(args, "requirement");
-    let parsed_cmd = raw_cmd.map(parse_su_command);
-    let parsed_req = raw_req.map(parse_su_command);
-
-    let cmd_target = parsed_cmd
+    let parsed = raw_cmd.or(raw_req).map(parse_su_command);
+    let cmd_target = parsed
         .as_ref()
-        .and_then(|p| p.target_workflow.as_deref())
-        .or_else(|| parsed_req.as_ref().and_then(|p| p.target_workflow.as_deref()));
-
-    let requirement = if let Some(p_req) = parsed_req.as_ref() {
-        if p_req.requirement.is_empty() {
-            parsed_cmd
-                .as_ref()
-                .map(|p| p.requirement.clone())
-                .unwrap_or_default()
-        } else {
-            p_req.requirement.clone()
-        }
-    } else {
-        parsed_cmd
-            .as_ref()
-            .map(|p| p.requirement.clone())
-            .unwrap_or_default()
-    };
-
-    let raw_target = non_empty_str(args, "target_workflow")
-        .or(cmd_target)
-        .or_else(|| non_empty_str(args, "default_workflow"))
-        .unwrap_or(params.workflow.name.as_str());
+        .and_then(|p| p.target_workflow.as_deref());
+    let effective_arg = parsed
+        .as_ref()
+        .map(|p| p.requirement.trim())
+        .unwrap_or("")
+        .to_string();
 
     let wf_dir = Path::new(&params.workspace.path).join("workflows");
-    let target_workflow = resolve_workspace_workflow_name(&wf_dir, raw_target)
-        .map_err(|e| (true, e))?;
+    let raw_default = non_empty_str(args, "default_workflow").unwrap_or(run.workflow_name.as_str());
+    let default_target = resolve_workspace_workflow_name(&wf_dir, raw_default)
+        .unwrap_or_else(|_| raw_default.to_string());
 
-    let trimmed_req = requirement.trim().to_string();
-    if trimmed_req.is_empty() {
-        return Err((
-            true,
-            "optimization requirement is required (provide non-empty `command` or `requirement`)"
-                .to_string(),
-        ));
+    // Mode A — Help
+    if is_su_help_arg(&effective_arg) {
+        let reply_message = format_su_help_reply(&wf_dir, &default_target);
+        return Ok(json!({
+            "dispatched": false,
+            "should_reply": true,
+            "action": "help",
+            "skipped_reason": Value::Null,
+            "sender": sender,
+            "candidate_id": "",
+            "trace_id": "",
+            "session_id": "",
+            "target_workflow": default_target,
+            "requirement": effective_arg,
+            "seed_run_id": "",
+            "reply_message": reply_message,
+        }));
     }
 
-    let notify_args = match args.get("notify_args") {
-        None | Some(Value::Null) => None,
-        Some(v) if v.is_object() => Some(v.clone()),
-        Some(_) => {
-            return Err((true, "notify_args must be a JSON object".to_string()));
-        }
-    };
-    let notify_tool = non_empty_str(args, "notify_tool").map(str::to_string);
+    // Mode B — History & Pending Status
+    if is_su_history_arg(&effective_arg) {
+        let (reply_message, pending_count, revision_count) = format_su_history_reply(
+            &params.store,
+            params.resolver.marklet_home(),
+            &params.workspace.id,
+        )
+        .await
+        .map_err(|e| (false, e))?;
+        return Ok(json!({
+            "dispatched": false,
+            "should_reply": true,
+            "action": "history",
+            "skipped_reason": Value::Null,
+            "sender": sender,
+            "candidate_id": "",
+            "trace_id": "",
+            "session_id": "",
+            "target_workflow": "",
+            "requirement": effective_arg,
+            "seed_run_id": "",
+            "pending_count": pending_count,
+            "revision_count": revision_count,
+            "reply_message": reply_message,
+        }));
+    }
+
+    let (notify_tool, notify_args) = validate_evolve_notify_args(args)?;
     if let Some(ref tool) = notify_tool {
         validate_evolve_notify_tool(&params.registry, tool, notify_args.as_ref())
             .await
             .map_err(|e| (true, e))?;
     }
+
+    // Mode C — Validated Chat-Gated Revert
+    if let Some(explicit_rev_opt) = parse_su_revert_arg(&effective_arg) {
+        let (rev_id, mode, rev_summary) = match explicit_rev_opt {
+            Some(id) => match get_revision(&params.store, &params.workspace.id, &id).await {
+                Ok(det) => {
+                    let m = if matches!(
+                        det.revision.kind,
+                        RevisionKind::Baseline | RevisionKind::Manual
+                    ) {
+                        RevertMode::RestoreSnapshot
+                    } else {
+                        RevertMode::UndoRevision
+                    };
+                    (det.revision.revision_id, m, det.revision.summary)
+                }
+                Err(err) => {
+                    let reply_message = format!(
+                        "### `/su` 版本回退已阻止\n\n目标版本：`{id}`\n原因：{err}\n在线工作流文件未做任何修改；可发送 `/su 历史` 查看可回退版本。\n🌳 [AI]"
+                    );
+                    return Ok(json!({
+                        "dispatched": false,
+                        "should_reply": true,
+                        "action": "revert_blocked",
+                        "skipped_reason": "revision_not_found",
+                        "sender": sender,
+                        "candidate_id": "",
+                        "trace_id": "",
+                        "session_id": "",
+                        "target_workflow": "",
+                        "revision_id": id,
+                        "requirement": effective_arg,
+                        "seed_run_id": "",
+                        "reply_message": reply_message,
+                    }));
+                }
+            },
+            None => {
+                let revs = list_revisions(&params.store, &params.workspace.id, None, 50)
+                    .await
+                    .map_err(|e| (false, e))?;
+                let Some(chosen) = revs
+                    .iter()
+                    .find(|r| r.kind == RevisionKind::Promoted)
+                    .or_else(|| revs.first())
+                else {
+                    let reply_message = "### `/su` 版本回退\n\n当前工作区暂无可回退的修订记录。可先通过 `/su <需求>` 完成优化上线或创建版本快照。\n🌳 [AI]".to_string();
+                    return Ok(json!({
+                        "dispatched": false,
+                        "should_reply": true,
+                        "action": "revert_empty",
+                        "skipped_reason": "no_revisions",
+                        "sender": sender,
+                        "candidate_id": "",
+                        "trace_id": "",
+                        "session_id": "",
+                        "target_workflow": "",
+                        "revision_id": "",
+                        "requirement": effective_arg,
+                        "seed_run_id": "",
+                        "reply_message": reply_message,
+                    }));
+                };
+                let m = if matches!(chosen.kind, RevisionKind::Baseline | RevisionKind::Manual) {
+                    RevertMode::RestoreSnapshot
+                } else {
+                    RevertMode::UndoRevision
+                };
+                (chosen.revision_id.clone(), m, chosen.summary.clone())
+            }
+        };
+
+        let staged = match stage_revert_candidate(
+            &params.store,
+            params.resolver.marklet_home(),
+            &params.workspace,
+            &params.models,
+            params.default_model.as_deref(),
+            &params.resolver,
+            &params.redactor,
+            &rev_id,
+            mode,
+        )
+        .await
+        {
+            Ok(cand) => cand,
+            Err(err) => {
+                let skipped = if err.starts_with("revert_conflict:") {
+                    "revert_conflict"
+                } else {
+                    "revert_stage_error"
+                };
+                let reply_message = format!(
+                    "### `/su` 版本回退已阻止\n\n目标版本：`{rev_id}`\n原因：{err}\n在线工作流文件未做任何修改；如因共享脚本被后续修改导致冲突，可先发送 `/su 历史` 查看修订或恢复基准快照。\n🌳 [AI]"
+                );
+                return Ok(json!({
+                    "dispatched": false,
+                    "should_reply": true,
+                    "action": "revert_blocked",
+                    "skipped_reason": skipped,
+                    "sender": sender,
+                    "candidate_id": "",
+                    "trace_id": "",
+                    "session_id": "",
+                    "target_workflow": "",
+                    "revision_id": rev_id,
+                    "requirement": effective_arg,
+                    "seed_run_id": "",
+                    "reply_message": reply_message,
+                }));
+            }
+        };
+
+        let passed = staged.verification.as_ref().is_some_and(|v| v.passed);
+        if !passed {
+            let err_summary = format_revert_verification_errors(&staged);
+            let _ = discard_candidate(
+                &params.store,
+                params.resolver.marklet_home(),
+                &params.workspace.id,
+                &staged.candidate_id,
+            )
+            .await;
+            let reply_message = format!(
+                "### `/su` 版本回退校验未通过（已拦截）\n\n目标版本：`{rev_id}`\n校验问题：{err_summary}\n在线工作流文件未做任何修改。\n🌳 [AI]"
+            );
+            return Ok(json!({
+                "dispatched": false,
+                "should_reply": true,
+                "action": "revert_blocked",
+                "skipped_reason": "verification_failed",
+                "sender": sender,
+                "candidate_id": "",
+                "trace_id": "",
+                "session_id": "",
+                "target_workflow": staged.target_workflow,
+                "revision_id": rev_id,
+                "requirement": effective_arg,
+                "seed_run_id": "",
+                "reply_message": reply_message,
+            }));
+        }
+
+        if staged.diffs.is_empty() {
+            let _ = discard_candidate(
+                &params.store,
+                params.resolver.marklet_home(),
+                &params.workspace.id,
+                &staged.candidate_id,
+            )
+            .await;
+            let reply_message = format!(
+                "### `/su` 版本回退提示\n\n目标版本：`{rev_id}` 与当前工作区文件完全一致，无需变更。\n🌳 [AI]"
+            );
+            return Ok(json!({
+                "dispatched": false,
+                "should_reply": true,
+                "action": "revert_blocked",
+                "skipped_reason": "no_changes",
+                "sender": sender,
+                "candidate_id": "",
+                "trace_id": "",
+                "session_id": "",
+                "target_workflow": staged.target_workflow,
+                "revision_id": rev_id,
+                "requirement": effective_arg,
+                "seed_run_id": "",
+                "reply_message": reply_message,
+            }));
+        }
+
+        let target_wf = staged.target_workflow.clone();
+        let target_display = if target_wf.trim().is_empty() {
+            "(workspace snapshot)".to_string()
+        } else {
+            target_wf.clone()
+        };
+        let diff_count = staged.diffs.len();
+        let cand_id = staged.candidate_id.clone();
+
+        let (trace_id, session_id, candidate_id) =
+            if let Some(dispatcher) = effective_evolve_dispatcher(params).await {
+                let res = dispatcher
+                    .dispatch_evolve_revert(EvolveRevertDispatchRequest {
+                        workspace_id: params.workspace.id.clone(),
+                        candidate_id: cand_id,
+                        target_workflow: target_wf.clone(),
+                        revision_id: rev_id.clone(),
+                        revision_summary: rev_summary,
+                        notify_tool: notify_tool.clone(),
+                        notify_args: notify_args.clone(),
+                    })
+                    .await
+                    .map_err(|e| (false, e))?;
+                (res.trace_id, res.session_id, res.candidate_id)
+            } else {
+                dispatch_in_core_evolve_revert(
+                    params,
+                    staged,
+                    &rev_id,
+                    &rev_summary,
+                    notify_tool.as_deref(),
+                    notify_args.as_ref(),
+                )
+                .await
+                .map_err(|e| (false, e))?
+            };
+
+        let reply_message = format!(
+            "已暂存版本回退候选并校验通过（目标版本：`{rev_id}`，目标工作流：`{target_display}`，候选：`{candidate_id}`，变更文件：{diff_count} 个）。\n请管理员回复 `/授权 {candidate_id}`（或 `/授权`）确认回退上线，或回复 `/拒绝` 取消；也可到 Marklet 工作台审批。\n🌳 [AI]"
+        );
+
+        if args.get("notify").and_then(|v| v.as_bool()).unwrap_or(true) {
+            let subtitle = format!("版本：{rev_id} | 候选：{candidate_id}");
+            let _ = dispatch_desktop_notification(
+                &candidate_id,
+                "Marklet 工作流版本回退待审批",
+                &subtitle,
+                &reply_message,
+                false,
+                None,
+                &params.redactor,
+            )
+            .await;
+        }
+
+        return Ok(json!({
+            "dispatched": true,
+            "should_reply": true,
+            "action": "revert",
+            "skipped_reason": Value::Null,
+            "sender": sender,
+            "candidate_id": candidate_id,
+            "trace_id": trace_id,
+            "session_id": session_id,
+            "target_workflow": target_wf,
+            "revision_id": rev_id,
+            "requirement": effective_arg,
+            "seed_run_id": "",
+            "reply_message": reply_message,
+        }));
+    }
+
+    // Mode D — Optimization Requirement
+    let raw_target = non_empty_str(args, "target_workflow")
+        .or(cmd_target)
+        .or_else(|| non_empty_str(args, "default_workflow"))
+        .unwrap_or(params.workflow.name.as_str());
+
+    let target_workflow = resolve_workspace_workflow_name(&wf_dir, raw_target)
+        .map_err(|e| (true, e))?;
 
     let seed_run_id = match non_empty_str(args, "seed_run_id") {
         Some(explicit) => Some(explicit.to_string()),
@@ -1840,7 +2813,7 @@ async fn execute_builtin_evolve_inner(
                 .dispatch_evolve(EvolveDispatchRequest {
                     workspace_id: params.workspace.id.clone(),
                     target_workflow: target_workflow.clone(),
-                    requirement: trimmed_req.clone(),
+                    requirement: effective_arg.clone(),
                     seed_run_id: seed_run_id.clone(),
                     model: model.clone(),
                     notify_tool: notify_tool.clone(),
@@ -1853,7 +2826,7 @@ async fn execute_builtin_evolve_inner(
             dispatch_in_core_evolve(
                 params,
                 &target_workflow,
-                &trimmed_req,
+                &effective_arg,
                 seed_run_id.as_deref(),
                 model.as_deref(),
                 notify_tool.as_deref(),
@@ -1883,13 +2856,15 @@ async fn execute_builtin_evolve_inner(
 
     Ok(json!({
         "dispatched": true,
+        "should_reply": true,
+        "action": "evolve",
         "skipped_reason": Value::Null,
         "sender": sender,
         "candidate_id": candidate_id,
         "trace_id": trace_id,
         "session_id": session_id,
         "target_workflow": target_workflow,
-        "requirement": trimmed_req,
+        "requirement": effective_arg,
         "seed_run_id": seed_run_id.unwrap_or_default(),
         "reply_message": reply_message,
     }))

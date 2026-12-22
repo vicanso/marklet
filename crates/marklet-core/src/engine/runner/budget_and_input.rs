@@ -46,6 +46,19 @@ pub struct EvolveDispatchRequest {
     pub notify_args: Option<Value>,
 }
 
+/// Request passed to `EvolveDispatcher::dispatch_evolve_revert` after a revert candidate
+/// has been staged and passed L1/L2 verification.
+#[derive(Debug, Clone)]
+pub struct EvolveRevertDispatchRequest {
+    pub workspace_id: String,
+    pub candidate_id: String,
+    pub target_workflow: String,
+    pub revision_id: String,
+    pub revision_summary: String,
+    pub notify_tool: Option<String>,
+    pub notify_args: Option<Value>,
+}
+
 /// Result returned by an attached daemon `EvolveDispatcher` hook.
 #[derive(Debug, Clone)]
 pub struct EvolveDispatchResult {
@@ -60,6 +73,11 @@ pub trait EvolveDispatcher: Send + Sync {
     fn dispatch_evolve<'a>(
         &'a self,
         req: EvolveDispatchRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>;
+
+    fn dispatch_evolve_revert<'a>(
+        &'a self,
+        req: EvolveRevertDispatchRequest,
     ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>;
 
     fn reload_workspace<'a>(

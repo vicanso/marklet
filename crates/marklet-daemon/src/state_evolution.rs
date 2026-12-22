@@ -15,9 +15,10 @@ use marklet_core::engine::events::{RunEvent, RunOrigin, RunRecord, RunStatus};
 use marklet_core::engine::runner::{
     apply_input_defaults, execute_workflow_run_with_options, format_evolve_approval_chat_message,
     format_evolve_finished_chat_message, resolve_workspace_workflow_name,
-    send_evolve_chat_notification, validate_evolve_notify_tool, validate_run_input,
-    EvolveDispatchRequest, EvolveDispatchResult, EvolveDispatcher, ExecuteRunParams,
-    RunExecutionOptions,
+    run_candidate_promote_approval_run, send_evolve_chat_notification,
+    validate_evolve_notify_tool, validate_run_input, CandidatePromoteApprovalParams,
+    EvolveDispatchRequest, EvolveDispatchResult, EvolveDispatcher, EvolveRevertDispatchRequest,
+    ExecuteRunParams, RunExecutionOptions,
 };
 use marklet_core::evolution::{
     create_manual_revision, discard_candidate, get_candidate, get_revision, list_revisions,
@@ -69,6 +70,21 @@ impl EvolveDispatcher for DaemonEvolveDispatcher {
                 candidate_id: resp.candidate_id,
                 target_workflow: resp.target_workflow,
             })
+        })
+    }
+
+    fn dispatch_evolve_revert<'a>(
+        &'a self,
+        req: EvolveRevertDispatchRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(state) = self.0.upgrade() else {
+                return Err("daemon shutting down".to_string());
+            };
+            state
+                .start_evolve_revert_approval(req)
+                .await
+                .map_err(|(_, msg)| msg)
         })
     }
 
@@ -392,6 +408,154 @@ impl DaemonState {
             session_id,
             candidate_id: candidate.candidate_id,
             target_workflow,
+        })
+    }
+
+    /// Spawns a `builtin.evolve_workflow`-compatible (`source = "evolve-revert"`) approval-gated
+    /// promotion run for an already-staged and verified revert Candidate.
+    pub async fn start_evolve_revert_approval(
+        self: &Arc<Self>,
+        req: EvolveRevertDispatchRequest,
+    ) -> Result<EvolveDispatchResult, (StatusCode, String)> {
+        let rt = self
+            .ensure_runtime(&req.workspace_id)
+            .await
+            .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+        let candidate = get_candidate(
+            &self.store,
+            &self.marklet_home,
+            &req.workspace_id,
+            &req.candidate_id,
+        )
+        .await
+        .map_err(map_candidate_err)?;
+
+        let notify_args = match req.notify_args {
+            None | Some(Value::Null) => None,
+            Some(v) if v.is_object() => Some(v),
+            Some(_) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "notify_args must be a JSON object".to_string(),
+                ));
+            }
+        };
+        let notify_tool = normalize_opt_string(req.notify_tool);
+        if let Some(ref tool) = notify_tool {
+            validate_evolve_notify_tool(&rt.registry, tool, notify_args.as_ref())
+                .await
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        }
+
+        let target_display = if req.target_workflow.trim().is_empty() {
+            "(workspace snapshot)".to_string()
+        } else {
+            req.target_workflow.clone()
+        };
+        let notify_target = notify_tool.map(|tool| EvolutionChatNotifyTarget {
+            target_workflow: target_display.clone(),
+            notify_tool: tool,
+            notify_args,
+        });
+
+        let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
+        let session_id = format!(
+            "sess_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        let raw_input = json!({
+            "candidate_id": candidate.candidate_id,
+            "target_workflow": target_display,
+            "requirement": format!("Revert revision {}: {}", req.revision_id, req.revision_summary),
+            "revert_of_revision_id": req.revision_id,
+        });
+
+        let run_origin = RunOrigin::new("manual", None);
+        let actor = Actor::default_for_origin("manual", Some("evolve-revert"))
+            .with_resolved_groups(&rt.actors_file);
+        let initial_preview = RunRecord {
+            trace_id: trace_id.clone(),
+            session_id: session_id.clone(),
+            workspace_id: rt.workspace.id.clone(),
+            workspace_name: rt.workspace.name.clone(),
+            workflow_name: BUILTIN_EVOLVE_WORKFLOW_NAME.to_string(),
+            source: "evolve-revert".to_string(),
+            origin: run_origin,
+            actor,
+            parent_trace_id: None,
+            conversation_key: None,
+            conversation_owner: None,
+            status: RunStatus::Running,
+            input_json: rt.redactor.redact_json(&raw_input),
+            final_output: None,
+            error: None,
+            total_tokens: Default::default(),
+            latency_ms: 0,
+            started_at: Utc::now().to_rfc3339(),
+            finished_at: None,
+            recovery_events: Vec::new(),
+        };
+
+        self.store
+            .insert_run(&initial_preview)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let lease_exp =
+            (Utc::now() + ChronoDuration::milliseconds(self.lease_ttl_ms as i64)).to_rfc3339();
+        let _ = self
+            .store
+            .set_run_lease_and_meta(
+                &initial_preview.trace_id,
+                Some(&self.executor_id),
+                Some(&lease_exp),
+                None,
+            )
+            .await;
+
+        let cancel_token = CancellationToken::new();
+        {
+            let mut guard = self.running_cancels.write().await;
+            guard.insert(trace_id.clone(), cancel_token.clone());
+        }
+
+        let (inner_tx, fwd_handle) = self.spawn_evolution_event_forwarder(
+            rt.workspace.id.clone(),
+            candidate.candidate_id.clone(),
+            notify_target,
+        );
+
+        let state_c = self.clone();
+        let trace_id_c = trace_id.clone();
+        let approval_params = CandidatePromoteApprovalParams {
+            store: self.store.clone(),
+            marklet_home: self.marklet_home.clone(),
+            workspace: rt.workspace.clone(),
+            redactor: rt.redactor.clone(),
+            approval_broker: self.approval_broker.clone(),
+            events_tx: inner_tx,
+            approval_timeout_ms: self.approval_timeout_ms,
+            cancel_token: Some(cancel_token),
+            candidate,
+            run: initial_preview,
+            rearm_approval: None,
+            already_decided_approval: None,
+            recovery_info: None,
+        };
+
+        state_c.active_runs.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(async move {
+            run_candidate_promote_approval_run(approval_params).await;
+            let _ = fwd_handle.await;
+            state_c.active_runs.fetch_sub(1, Ordering::Relaxed);
+            let mut guard = state_c.running_cancels.write().await;
+            guard.remove(&trace_id_c);
+        });
+
+        Ok(EvolveDispatchResult {
+            trace_id,
+            session_id,
+            candidate_id: req.candidate_id,
+            target_workflow: req.target_workflow,
         })
     }
 

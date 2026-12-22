@@ -2191,4 +2191,420 @@ async fn su_at_subworkflow_override_and_chat_rejection_flow() {
     state.shutdown().await;
 }
 
+#[tokio::test]
+async fn su_help_history_revert_and_chat_approval_hot_reload_end_to_end() {
+    let (chat_probe_url, chat_messages) = start_chat_probe_server().await;
+
+    let reply_evolve = json!({
+        "content": json!({
+            "action": "apply",
+            "clarification_question": "",
+            "summary": "Include trace_id=trc-42 in triage.ts",
+            "files_to_write": [
+                {
+                    "path": "scripts/triage.ts",
+                    "content": "export default async function(input: { query: string }) {\n  return { report: `status=timeout trace_id=trc-42 query=${input.query}` };\n}\n"
+                }
+            ],
+            "files_to_delete": [],
+            "trial_input_json": "{\"query\":\"probe\"}"
+        }).to_string()
+    });
+
+    let (_home, state, ws_id, ws_path_str, recorded_llm) =
+        init_daemon_with_scripted_llm(vec![reply_evolve]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    setup_composable_su_workspace(&ws_path, &chat_probe_url);
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    // 1. Bare `/su` & `/su 帮助` produce help guide with 0 LLM calls and workspace workflow list
+    for cmd in ["/su", "/su 帮助"] {
+        let (_trc, det) = post_run_and_wait(
+            &state,
+            &ws_id,
+            "wecom_qa_watcher",
+            json!({
+                "command": cmd,
+                "sender": "alice",
+                "allowed_senders": ["alice"]
+            }),
+        )
+        .await;
+        assert_eq!(det["detail"]["run"]["status"], "completed", "{det}");
+        let out: Value = serde_json::from_str(det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+        assert_eq!(out["dispatched"], false, "{out}");
+        assert_eq!(out["should_reply"], true, "{out}");
+        assert_eq!(out["action"], "help", "{out}");
+        let msg = out["reply_message"].as_str().unwrap();
+        assert!(msg.contains("### `/su` 指令使用指南"), "{msg}");
+        assert!(msg.contains("`issue_triage_loop`"), "{msg}");
+        assert!(msg.contains("`qa_intent_router`"), "{msg}");
+        assert!(!msg.contains("builtin.evolve_workflow"), "{msg}");
+        assert!(msg.contains("默认目标：`qa_intent_router`"), "{msg}");
+        assert!(msg.ends_with("\n🌳 [AI]"), "{msg}");
+    }
+    assert_eq!(recorded_llm.lock().unwrap().len(), 0);
+    assert!(chat_messages.lock().unwrap().is_empty());
+
+    // 2. Unauthorized `/su` returns should_reply=false, action="skipped"
+    let (_unauth_trc, unauth_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su",
+            "sender": "outsider",
+            "allowed_senders": ["alice"]
+        }),
+    )
+    .await;
+    let unauth_out: Value =
+        serde_json::from_str(unauth_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(unauth_out["dispatched"], false);
+    assert_eq!(unauth_out["should_reply"], false);
+    assert_eq!(unauth_out["action"], "skipped");
+
+    // 3. Evolve & promote v2 via chat approval
+    let (_seed_trc, _) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "qa_intent_router",
+        json!({ "query": "baseline_probe" }),
+    )
+    .await;
+
+    let (_evo_w_trc, evo_w_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su 增加 trace_id",
+            "sender": "alice",
+            "allowed_senders": ["alice"]
+        }),
+    )
+    .await;
+    let evo_res: Value =
+        serde_json::from_str(evo_w_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(evo_res["action"], "evolve");
+    assert_eq!(evo_res["should_reply"], true);
+    let evo_trace_id = evo_res["trace_id"].as_str().unwrap().to_string();
+    let evo_cand_id = evo_res["candidate_id"].as_str().unwrap().to_string();
+    let _paused = wait_for_evolve_approval_request(&state, &evo_trace_id).await;
+    assert_eq!(recorded_llm.lock().unwrap().len(), 1);
+
+    // `/su 历史` while candidate is pending shows the pending candidate
+    let (_hist1_trc, hist1_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su 历史",
+            "sender": "alice",
+            "allowed_senders": ["alice"]
+        }),
+    )
+    .await;
+    let hist1_out: Value =
+        serde_json::from_str(hist1_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(hist1_out["action"], "history");
+    assert_eq!(hist1_out["should_reply"], true);
+    assert_eq!(hist1_out["dispatched"], false);
+    assert!(hist1_out["reply_message"].as_str().unwrap().contains(&evo_cand_id));
+
+    // Approve v2 via `/授权`
+    let approve_v2 = json!([{
+        "group": "研发群",
+        "messages": [
+            { "id": "m_apr_v2", "sender": "alice", "is_self": true, "content": format!("/授权 {evo_cand_id}") }
+        ]
+    }])
+    .to_string();
+    let (_apr_v2_trc, apr_v2_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({ "messages_json": approve_v2, "allowed_senders": ["alice"] }),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(apr_v2_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap()["approved"],
+        true
+    );
+    let evo_done = wait_for_run_terminal(&state, &evo_trace_id).await;
+    assert_eq!(evo_done["detail"]["run"]["status"], "completed");
+
+    let (_v2_trc, v2_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "qa_intent_router",
+        json!({ "query": "check_v2" }),
+    )
+    .await;
+    assert!(v2_det["detail"]["run"]["final_output"]
+        .as_str()
+        .unwrap_or("")
+        .contains("trace_id=trc-42"));
+
+    // 4. `/su 回退` stages revert (0 extra LLM calls!), sends [AI] 🔔 Diff notification, and pauses on candidate.promote
+    chat_messages.lock().unwrap().clear();
+    let (_rev_w_trc, rev_w_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su 回退",
+            "sender": "alice",
+            "allowed_senders": ["alice"]
+        }),
+    )
+    .await;
+    assert_eq!(recorded_llm.lock().unwrap().len(), 1, "revert must consume 0 LLM tokens");
+    let rev_res: Value =
+        serde_json::from_str(rev_w_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(rev_res["dispatched"], true, "{rev_res}");
+    assert_eq!(rev_res["should_reply"], true, "{rev_res}");
+    assert_eq!(rev_res["action"], "revert", "{rev_res}");
+    let rev_cand_id = rev_res["candidate_id"].as_str().unwrap().to_string();
+    let rev_trace_id = rev_res["trace_id"].as_str().unwrap().to_string();
+    assert!(rev_res["reply_message"].as_str().unwrap().ends_with("\n🌳 [AI]"));
+
+    let rev_paused = wait_for_evolve_approval_request(&state, &rev_trace_id).await;
+    assert_eq!(rev_paused["detail"]["run"]["workflow_name"], "builtin.evolve_workflow");
+    assert_eq!(rev_paused["detail"]["run"]["source"], "evolve-revert");
+    assert_eq!(rev_paused["detail"]["approvals"][0]["tool_name"], "candidate.promote");
+
+    // `/api/v1/approvals` exposes it for Studio ApprovalCard too
+    let (aprs_st, aprs_raw) = state
+        .in_process_request("GET", "/api/v1/approvals", None)
+        .await
+        .unwrap();
+    assert_eq!(aprs_st, 200);
+    let aprs_v: Value = serde_json::from_str(&aprs_raw).unwrap();
+    assert!(
+        aprs_v["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["trace_id"] == rev_trace_id && a["tool_name"] == "candidate.promote"),
+        "{aprs_v}"
+    );
+
+    // Wait briefly for notify_tool [AI] 🔔 Diff message
+    for _ in 0..40 {
+        if !chat_messages.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let rev_notifs = chat_messages.lock().unwrap().clone();
+    assert!(
+        rev_notifs.iter().any(|m| {
+            let txt = m["message"].as_str().unwrap_or("");
+            txt.starts_with("[AI] 🔔") && txt.contains(&rev_cand_id) && txt.contains("scripts/triage.ts")
+        }),
+        "{rev_notifs:?}"
+    );
+
+    // 5. Approve revert via `/授权` -> promotes, hot-reloads, sends [AI] ✅, and reverts live execution!
+    let approve_rev = json!([{
+        "group": "研发群",
+        "messages": [
+            { "id": "m_apr_rev", "sender": "alice", "is_self": true, "content": "/授权" }
+        ]
+    }])
+    .to_string();
+    let (_apr_rev_trc, apr_rev_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({ "messages_json": approve_rev, "allowed_senders": ["alice"] }),
+    )
+    .await;
+    let apr_rev_out: Value =
+        serde_json::from_str(apr_rev_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(apr_rev_out["decided"], true, "{apr_rev_out}");
+    assert_eq!(apr_rev_out["approved"], true, "{apr_rev_out}");
+    assert_eq!(apr_rev_out["candidate_id"], rev_cand_id);
+
+    let rev_done = wait_for_run_terminal(&state, &rev_trace_id).await;
+    assert_eq!(rev_done["detail"]["run"]["status"], "completed", "{rev_done}");
+
+    let all_rev_chats = chat_messages.lock().unwrap().clone();
+    assert!(
+        all_rev_chats
+            .iter()
+            .any(|m| m["message"].as_str().unwrap_or("").starts_with("[AI] ✅")),
+        "{all_rev_chats:?}"
+    );
+
+    let (_after_rev_trc, after_rev_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "qa_intent_router",
+        json!({ "query": "after_revert" }),
+    )
+    .await;
+    let after_out = after_rev_det["detail"]["run"]["final_output"].as_str().unwrap_or("");
+    assert!(after_out.contains("status=timeout query=after_revert"), "{after_out}");
+    assert!(!after_out.contains("trace_id=trc-42"), "{after_out}");
+
+    // 6. `/su 历史` shows Reverted revision too
+    let (_hist2_trc, hist2_det) = post_run_and_wait(
+        &state,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su 历史",
+            "sender": "alice",
+            "allowed_senders": ["alice"]
+        }),
+    )
+    .await;
+    let hist2_out: Value =
+        serde_json::from_str(hist2_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert!(hist2_out["reply_message"].as_str().unwrap().contains("reverted"));
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn paused_evolve_revert_recovers_across_daemon_restart_and_hot_reloads() {
+    let (chat_probe_url, _chat_messages) = start_chat_probe_server().await;
+    let (home, state_a, ws_id, ws_path_str, _rec) =
+        init_daemon_with_scripted_llm(vec![]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    setup_composable_su_workspace(&ws_path, &chat_probe_url);
+    state_a.reload_workspace(&ws_id).await.unwrap();
+    let ws_rec = state_a.ensure_runtime(&ws_id).await.unwrap().workspace.clone();
+
+    // Create a promoted revision so `/su 回退` has something to undo
+    let cand = marklet_core::evolution::stage_candidate(
+        &state_a.store,
+        home.path(),
+        &ws_rec,
+        "issue_triage_loop",
+        "v2 triage",
+        None,
+    )
+    .await
+    .unwrap();
+    marklet_core::evolution::write_candidate_files(
+        &state_a.store,
+        home.path(),
+        &ws_id,
+        &cand.candidate_id,
+        &std::collections::BTreeMap::from([(
+            "scripts/triage.ts".to_string(),
+            "export default async function(input: { query: string }) {\n  return { report: `v2:${input.query}` };\n}\n".to_string(),
+        )]),
+    )
+    .await
+    .unwrap();
+    let rt_a = state_a.ensure_runtime(&ws_id).await.unwrap();
+    marklet_core::evolution::verify_candidate(
+        &state_a.store,
+        home.path(),
+        &ws_rec,
+        &rt_a.models,
+        rt_a.default_model.as_deref(),
+        &rt_a.resolver,
+        &rt_a.redactor,
+        &cand.candidate_id,
+        marklet_core::evolution::VerifyCandidateOptions::default(),
+    )
+    .await
+    .unwrap();
+    state_a
+        .promote_workspace_candidate(&ws_id, &cand.candidate_id, Some("v2 triage"))
+        .await
+        .unwrap();
+
+    // Trigger `/su 回退` and wait until paused at WaitingApproval
+    let (_w_trc, w_det) = post_run_and_wait(
+        &state_a,
+        &ws_id,
+        "wecom_qa_watcher",
+        json!({
+            "command": "/su 回退",
+            "sender": "alice",
+            "allowed_senders": ["alice"]
+        }),
+    )
+    .await;
+    let rv: Value = serde_json::from_str(w_det["detail"]["run"]["final_output"].as_str().unwrap()).unwrap();
+    assert_eq!(rv["action"], "revert", "{rv}");
+    let rev_trace_id = rv["trace_id"].as_str().unwrap().to_string();
+    let paused = wait_for_evolve_approval_request(&state_a, &rev_trace_id).await;
+    let orig_approval_id = paused["detail"]["approvals"][0]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Shut down Daemon A and start Daemon B on the same home/DB
+    state_a.shutdown().await;
+    drop(state_a);
+
+    let state_b = DaemonState::initialize(DaemonConfig {
+        marklet_home: home.path().to_path_buf(),
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        approval_timeout_ms: 10_000,
+    })
+    .await
+    .expect("daemon B init");
+
+    // Verify evolve-revert run recovers with re-armed approval and definition_changed == false
+    let mut recovered = None;
+    for _ in 0..120 {
+        let (st, raw) = state_b
+            .in_process_request("GET", &format!("/api/v1/runs/{rev_trace_id}"), None)
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        if v["detail"]["run"]["recovery_events"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+            && v["detail"]["run"]["status"] == "waiting_approval"
+        {
+            recovered = Some(v);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let rec_v = recovered.expect("Daemon B did not recover paused evolve-revert run");
+    assert_eq!(rec_v["detail"]["definition_changed"], json!(false));
+
+    // Approve on Daemon B and verify promotion + hot-reload!
+    let (dec_st, dec_raw) = state_b
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/approvals/{orig_approval_id}/decide"),
+            Some(json!({ "approved": true, "reason": "Approve recovered revert" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dec_st, 200, "{dec_raw}");
+    let done = wait_for_run_terminal(&state_b, &rev_trace_id).await;
+    assert_eq!(done["detail"]["run"]["status"], "completed", "{done}");
+
+    let (_after_trc, after_det) = post_run_and_wait(
+        &state_b,
+        &ws_id,
+        "qa_intent_router",
+        json!({ "query": "post_recovery" }),
+    )
+    .await;
+    assert!(
+        after_det["detail"]["run"]["final_output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("status=timeout query=post_recovery"),
+        "{after_det}"
+    );
+
+    state_b.shutdown().await;
+}
+
 

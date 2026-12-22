@@ -1818,7 +1818,7 @@ mod su_evolve_and_approval_tests {
     use marklet_core::engine::events::StepExecutionRecord;
     use marklet_core::engine::runner::{
         execute_workflow_run, parse_su_command, EvolveDispatchRequest, EvolveDispatchResult,
-        EvolveDispatcher, ExecuteRunParams,
+        EvolveDispatcher, EvolveRevertDispatchRequest, ExecuteRunParams,
     };
     use marklet_core::evals::{run_workspace_evals, RunWorkspaceEvalsOptions};
     use marklet_core::registry::ToolRegistry;
@@ -2044,6 +2044,16 @@ steps:
         assert!(p8.had_su_prefix);
         assert_eq!(p8.target_workflow.as_deref(), Some("issue_triage_loop"));
         assert_eq!(p8.requirement, "");
+
+        let p9 = parse_su_command("/su?");
+        assert!(p9.had_su_prefix);
+        assert_eq!(p9.target_workflow, None);
+        assert_eq!(p9.requirement, "?");
+
+        let p10 = parse_su_command("/su？");
+        assert!(p10.had_su_prefix);
+        assert_eq!(p10.target_workflow, None);
+        assert_eq!(p10.requirement, "？");
     }
 
     #[tokio::test]
@@ -2261,6 +2271,21 @@ steps:
             })
         }
 
+        fn dispatch_evolve_revert<'a>(
+            &'a self,
+            req: EvolveRevertDispatchRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<EvolveDispatchResult, String>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                Ok(EvolveDispatchResult {
+                    trace_id: "trc_hook_rev_1".to_string(),
+                    session_id: "sess_hook_rev_1".to_string(),
+                    candidate_id: req.candidate_id,
+                    target_workflow: req.target_workflow,
+                })
+            })
+        }
+
         fn reload_workspace<'a>(
             &'a self,
             _workspace_id: &'a str,
@@ -2406,6 +2431,8 @@ steps:
         assert_eq!(unauth.status, RunStatus::Completed);
         let unauth_v: Value = serde_json::from_str(unauth.final_output.as_deref().unwrap()).unwrap();
         assert_eq!(unauth_v["dispatched"], false);
+        assert_eq!(unauth_v["should_reply"], false);
+        assert_eq!(unauth_v["action"], "skipped");
         assert_eq!(unauth_v["skipped_reason"], "unauthorized_sender");
         assert!(hook_reqs.lock().unwrap().is_empty());
 
@@ -2426,6 +2453,8 @@ steps:
         let blank_v: Value =
             serde_json::from_str(blank_allow.final_output.as_deref().unwrap()).unwrap();
         assert_eq!(blank_v["dispatched"], false);
+        assert_eq!(blank_v["should_reply"], false);
+        assert_eq!(blank_v["action"], "skipped");
 
         // 3. Authorized sender dispatches via hook and auto-selects trc_valid_seed (ignoring eval/debug)
         let auth = execute_workflow_run(mk_params(
@@ -2443,6 +2472,8 @@ steps:
         assert_eq!(auth.status, RunStatus::Completed, "{auth:?}");
         let auth_v: Value = serde_json::from_str(auth.final_output.as_deref().unwrap()).unwrap();
         assert_eq!(auth_v["dispatched"], true);
+        assert_eq!(auth_v["should_reply"], true);
+        assert_eq!(auth_v["action"], "evolve");
         assert_eq!(auth_v["target_workflow"], "qa_intent_router");
         assert_eq!(auth_v["seed_run_id"], "trc_valid_seed");
         assert!(auth_v["reply_message"]
@@ -2877,5 +2908,446 @@ steps:
         let dec_b = h_b.await.unwrap();
         assert!(!dec_b.approved);
         assert_eq!(dec_b.reason.as_deref(), Some("不安全"));
+    }
+
+    #[tokio::test]
+    async fn builtin_evolve_command_modes_help_history_revert_and_unauthorized() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        setup_multi_workflow_workspace(&ws);
+        // Make issue_triage_loop.md & qa_intent_router.md valid for L1 candidate verification.
+        std::fs::write(
+            ws.join("workflows/issue_triage_loop.md"),
+            r#"---
+name: issue_triage_loop
+description: Issue triage leaf workflow
+input_schema:
+  type: object
+  required: [log]
+  properties:
+    log:
+      type: string
+steps:
+  - id: parse
+    type: tool
+    tool: inspect_timeout_log
+    terminal: true
+    args:
+      log: "{{input.log}}"
+---
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("workflows/issue_triage_loop.test.yaml"),
+            r#"workflow: issue_triage_loop
+cases:
+  - name: noop_ok
+    input: { log: "ok" }
+    mocks:
+      tools:
+        inspect_timeout_log:
+          output: { parsed: "ok" }
+    expect:
+      status: completed
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("workflows/qa_intent_router.md"),
+            r#"---
+name: qa_intent_router
+description: Router calling req_analysis_loop and issue_triage_loop
+calls:
+  - req_analysis_loop
+  - issue_triage_loop
+input_schema:
+  type: object
+  required: [log]
+  properties:
+    log:
+      type: string
+steps:
+  - id: dispatch
+    type: branch
+    on: "{{input.mode?}}"
+    cases:
+      req: call_req
+      default: route
+  - id: call_req
+    type: workflow
+    workflow: req_analysis_loop
+    terminal: true
+    args:
+      q: "{{input.log}}"
+  - id: route
+    type: workflow
+    workflow: issue_triage_loop
+    terminal: true
+    args:
+      log: "{{input.log}}"
+---
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            ws.join("workflows/router_like.md"),
+            r#"---
+name: router_like
+description: Router mimicking qa_intent_router input_schema defaults on question
+input_schema:
+  type: object
+  properties:
+    command:
+      type: string
+      default: ""
+    question:
+      type: string
+      default: "帮我分析订单退款业务流程并画流程图"
+    sender:
+      type: string
+      default: "alice"
+    allowed_senders:
+      type: string
+      default: "alice"
+    apr_cmd:
+      type: string
+      default: ""
+steps:
+  - id: maybe_apr
+    type: branch
+    on: "{{input.apr_cmd?}}"
+    cases:
+      "": call_evolve
+      default: call_apr
+  - id: call_apr
+    type: tool
+    tool: builtin.approval
+    terminal: true
+    args:
+      op: decide
+      command: "{{input.apr_cmd}}"
+      sender: "{{input.sender}}"
+      allowed_senders: ["{{input.allowed_senders}}"]
+      workflow_names: ["builtin.evolve_workflow"]
+  - id: call_evolve
+    type: tool
+    tool: builtin.evolve
+    terminal: true
+    args:
+      command: "{{input.command?}}"
+      requirement: "{{input.question}}"
+      default_workflow: qa_intent_router
+      sender: "{{input.sender}}"
+      allowed_senders: ["{{input.allowed_senders}}"]
+      notify: false
+---
+"#,
+        )
+        .unwrap();
+
+        let store = Arc::new(TursoStore::open_in_memory().await.unwrap());
+        let ws_rec = make_ws_record("ws-su-modes", &ws);
+        store.upsert_workspace(&ws_rec).await.unwrap();
+        let wf = parse_workflow_markdown(
+            &std::fs::read_to_string(ws.join("workflows/router_like.md")).unwrap(),
+        )
+        .unwrap();
+
+        let (tx, _) = broadcast::channel(64);
+        let broker = Arc::new(ApprovalBroker::new(tx.clone(), store.clone()));
+        let registry = build_registry(&home, &ws).await;
+        let resolver = Arc::new(SecretResolver::new(home.clone(), Some(&ws)));
+        let redactor = Arc::new(SecretRedactor::new());
+
+        let run_router = |trace: &str, input: Value| {
+            execute_workflow_run(ExecuteRunParams {
+                trace_id: trace.to_string(),
+                session_id: format!("sess_{trace}"),
+                workspace: ws_rec.clone(),
+                workflow: wf.clone(),
+                input,
+                source: "manual".to_string(),
+                models: mock_models_map(),
+                default_model: Some("mock-chat".to_string()),
+                registry: registry.clone(),
+                resolver: resolver.clone(),
+                redactor: redactor.clone(),
+                store: store.clone(),
+                approval_broker: broker.clone(),
+                events_tx: tx.clone(),
+                approval_timeout_ms: 5_000,
+                cancel_token: None,
+                depth: 0,
+                parent_trace_id: None,
+                actor: None,
+                conversation_key: None,
+            })
+        };
+
+        // 1. Unauthorized sender returns should_reply: false, action: "skipped", zero LLM calls
+        for (i, cmd) in ["/su", "/su 帮助", "/su 历史", "/su 回退"].iter().enumerate() {
+            let unauth = run_router(
+                &format!("trc_unauth_mode_{i}"),
+                json!({
+                    "command": cmd,
+                    "sender": "stranger",
+                    "allowed_senders": "alice"
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(unauth.status, RunStatus::Completed);
+            let v: Value = serde_json::from_str(unauth.final_output.as_deref().unwrap()).unwrap();
+            assert_eq!(v["dispatched"], false, "{cmd}: {v}");
+            assert_eq!(v["should_reply"], false, "{cmd}: {v}");
+            assert_eq!(v["action"], "skipped", "{cmd}: {v}");
+            assert_eq!(v["skipped_reason"], "unauthorized_sender", "{cmd}: {v}");
+            assert_eq!(v["reply_message"], "");
+            assert_eq!(unauth.total_tokens.total_tokens, 0);
+        }
+
+        // 2. Bare `/su` must NOT be clobbered by `question` input_schema default; returns `/su` guide!
+        for (i, cmd) in ["/su", "/su 帮助", "/su?", "/su？", "/su -h", "/su --HELP"]
+            .iter()
+            .enumerate()
+        {
+            let help_run = run_router(
+                &format!("trc_help_{i}"),
+                json!({
+                    "command": cmd,
+                    "sender": "alice",
+                    "allowed_senders": "alice"
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(help_run.status, RunStatus::Completed, "{cmd}: {help_run:?}");
+            assert_eq!(help_run.total_tokens.total_tokens, 0);
+            let hv: Value = serde_json::from_str(help_run.final_output.as_deref().unwrap()).unwrap();
+            assert_eq!(hv["dispatched"], false, "{cmd}: {hv}");
+            assert_eq!(hv["should_reply"], true, "{cmd}: {hv}");
+            assert_eq!(hv["action"], "help", "{cmd}: {hv}");
+            let msg = hv["reply_message"].as_str().unwrap();
+            assert!(msg.contains("### `/su` 指令使用指南"), "{msg}");
+            assert!(msg.contains("`qa_intent_router`"), "{msg}");
+            assert!(msg.contains("`issue_triage_loop`"), "{msg}");
+            assert!(!msg.contains(BUILTIN_EVOLVE_WORKFLOW_NAME), "{msg}");
+            assert!(msg.contains("默认目标：`qa_intent_router`"), "{msg}");
+            assert!(msg.contains("/su 历史"), "{msg}");
+            assert!(msg.contains("/su 回退"), "{msg}");
+            assert!(msg.contains("/授权"), "{msg}");
+            assert!(msg.ends_with("\n🌳 [AI]"), "{msg}");
+        }
+
+        // 3. `/su 回退` with zero revisions returns action: "revert_empty"
+        let empty_rev = run_router(
+            "trc_rev_empty",
+            json!({
+                "command": "/su 回退",
+                "sender": "alice",
+                "allowed_senders": "alice"
+            }),
+        )
+        .await
+        .unwrap();
+        let ev_v: Value = serde_json::from_str(empty_rev.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(ev_v["dispatched"], false);
+        assert_eq!(ev_v["should_reply"], true);
+        assert_eq!(ev_v["action"], "revert_empty");
+        assert!(ev_v["reply_message"].as_str().unwrap().ends_with("\n🌳 [AI]"));
+
+        // 4. Create a promoted revision and a pending candidate approval, then test `/su 历史`
+        let cand_promoted = stage_candidate(&store, &home, &ws_rec, "issue_triage_loop", "Add trace_id", None)
+            .await
+            .unwrap();
+        write_candidate_files(
+            &store,
+            &home,
+            &ws_rec.id,
+            &cand_promoted.candidate_id,
+            &BTreeMap::from([(
+                "scripts/parse_timeout.ts".to_string(),
+                "export default async function (input: { log: string }) {\n  return { parsed: `v2:${input.log}` };\n}\n".to_string(),
+            )]),
+        )
+        .await
+        .unwrap();
+        let rep1 = verify_candidate(
+            &store,
+            &home,
+            &ws_rec,
+            &mock_models_map(),
+            Some("mock-chat"),
+            &resolver,
+            &redactor,
+            &cand_promoted.candidate_id,
+            VerifyCandidateOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(rep1.passed, "{rep1:?}");
+        let rev1 = promote_candidate(&store, &home, &ws_rec, &cand_promoted.candidate_id, Some("Add trace_id v2"))
+            .await
+            .unwrap();
+        assert!(std::fs::read_to_string(ws.join("scripts/parse_timeout.ts")).unwrap().contains("v2:"));
+
+        // Spawn a dummy pending candidate.promote approval so `/su 历史` lists it
+        let broker_pend = broker.clone();
+        let ws_id_pend = ws_rec.id.clone();
+        let pend_handle = tokio::spawn(async move {
+            broker_pend
+                .request_approval(
+                    "trc_pend_hist",
+                    "sess_pend_hist",
+                    &ws_id_pend,
+                    BUILTIN_EVOLVE_WORKFLOW_NAME,
+                    "promote_changes",
+                    "candidate.promote",
+                    json!({ "candidate_id": "cand_hist_pending", "target_workflow": "qa_intent_router" }),
+                    10_000,
+                )
+                .await
+        });
+        for _ in 0..50 {
+            if !store.list_pending_approvals().await.unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let hist_run = run_router(
+            "trc_hist_1",
+            json!({
+                "command": "/su 历史",
+                "sender": "alice",
+                "allowed_senders": "alice"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hist_run.total_tokens.total_tokens, 0);
+        let hist_v: Value = serde_json::from_str(hist_run.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(hist_v["dispatched"], false);
+        assert_eq!(hist_v["should_reply"], true);
+        assert_eq!(hist_v["action"], "history");
+        let h_msg = hist_v["reply_message"].as_str().unwrap();
+        assert!(h_msg.contains("cand_hist_pending"), "{h_msg}");
+        assert!(h_msg.contains(&rev1.revision.revision_id), "{h_msg}");
+        assert!(h_msg.contains("Add trace_id v2"), "{h_msg}");
+        assert!(h_msg.contains("promoted"), "{h_msg}");
+        assert!(h_msg.ends_with("\n🌳 [AI]"), "{h_msg}");
+
+        // Reject dummy pending approval before testing revert
+        let _ = run_router(
+            "trc_reject_dummy",
+            json!({
+                "apr_cmd": "/拒绝 cand_hist_pending cleanup",
+                "sender": "alice",
+                "allowed_senders": "alice"
+            }),
+        )
+        .await
+        .unwrap();
+        let _ = pend_handle.await;
+
+        // 5. `/su 回退` stages revert candidate (0 LLM tokens) and creates `evolve-revert` Run awaiting `/授权`
+        let rev_cmd = run_router(
+            "trc_su_revert_1",
+            json!({
+                "command": "/su 回退",
+                "sender": "alice",
+                "allowed_senders": "alice"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rev_cmd.status, RunStatus::Completed, "{rev_cmd:?}");
+        assert_eq!(rev_cmd.total_tokens.total_tokens, 0);
+        let rv: Value = serde_json::from_str(rev_cmd.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(rv["dispatched"], true, "{rv}");
+        assert_eq!(rv["should_reply"], true, "{rv}");
+        assert_eq!(rv["action"], "revert", "{rv}");
+        let rev_cand_id = rv["candidate_id"].as_str().unwrap().to_string();
+        let rev_trace_id = rv["trace_id"].as_str().unwrap().to_string();
+        assert!(rv["reply_message"].as_str().unwrap().ends_with("\n🌳 [AI]"));
+
+        // Live file MUST remain untouched until `/授权`!
+        assert!(std::fs::read_to_string(ws.join("scripts/parse_timeout.ts")).unwrap().contains("v2:"));
+
+        // Wait until the background revert run enters WaitingApproval with candidate.promote
+        for _ in 0..80 {
+            if let Ok(Some(det)) = store.get_run_detail(&rev_trace_id).await
+                && det.run.status == RunStatus::WaitingApproval
+                && !det.approvals.is_empty()
+            {
+                assert_eq!(det.run.workflow_name, BUILTIN_EVOLVE_WORKFLOW_NAME);
+                assert_eq!(det.run.source, "evolve-revert");
+                assert_eq!(det.approvals[0].tool_name, "candidate.promote");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        // 6. Approve via `builtin.approval` `/授权` -> promotes revert and records Reverted revision!
+        let apr_res = run_router(
+            "trc_apr_rev_1",
+            json!({
+                "apr_cmd": "/授权",
+                "sender": "alice",
+                "allowed_senders": "alice"
+            }),
+        )
+        .await
+        .unwrap();
+        let apr_v: Value = serde_json::from_str(apr_res.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(apr_v["decided"], true, "{apr_v}");
+        assert_eq!(apr_v["approved"], true, "{apr_v}");
+        assert_eq!(apr_v["candidate_id"], rev_cand_id);
+
+        for _ in 0..80 {
+            if let Ok(Some(rec)) = store.get_run_record(&rev_trace_id).await
+                && rec.status == RunStatus::Completed
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        let finished_rev_run = store.get_run_record(&rev_trace_id).await.unwrap().unwrap();
+        assert_eq!(finished_rev_run.status, RunStatus::Completed);
+        assert!(
+            std::fs::read_to_string(ws.join("scripts/parse_timeout.ts"))
+                .unwrap()
+                .contains("return { parsed: input.log }")
+        );
+        let latest_revs = list_revisions(&store, &ws_rec.id, None, 5).await.unwrap();
+        assert_eq!(latest_revs[0].kind, RevisionKind::Reverted);
+
+        // 7. Calling `/su 回退 <rev1>` now MUST fail safely with action: "revert_blocked" (revert_conflict)
+        let blocked_rev = run_router(
+            "trc_rev_blocked",
+            json!({
+                "command": format!("/su 回退 {}", rev1.revision.revision_id),
+                "sender": "alice",
+                "allowed_senders": "alice"
+            }),
+        )
+        .await
+        .unwrap();
+        let bv: Value = serde_json::from_str(blocked_rev.final_output.as_deref().unwrap()).unwrap();
+        assert_eq!(bv["dispatched"], false, "{bv}");
+        assert_eq!(bv["should_reply"], true, "{bv}");
+        assert_eq!(bv["action"], "revert_blocked", "{bv}");
+        assert_eq!(bv["skipped_reason"], "revert_conflict", "{bv}");
+        assert!(bv["reply_message"].as_str().unwrap().contains("revert_conflict"));
+        assert!(bv["reply_message"].as_str().unwrap().ends_with("\n🌳 [AI]"));
+        assert!(
+            std::fs::read_to_string(ws.join("scripts/parse_timeout.ts"))
+                .unwrap()
+                .contains("return { parsed: input.log }")
+        );
     }
 }
