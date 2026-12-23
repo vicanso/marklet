@@ -10,7 +10,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::actors::Actor;
 use crate::config::connections::load_connections_yaml;
-use crate::config::models::ModelKind;
 use crate::config::secrets::{SecretRedactor, SecretResolver};
 use crate::config::tools::{parse_tools_yaml, ToolType, TsRuntime};
 use crate::config::workflow::{
@@ -22,8 +21,9 @@ use crate::evolution::{
     apply_candidate_changes, approve_candidate_escalation, collect_workspace_mutable_files,
     detect_candidate_escalations, discard_candidate, get_candidate, get_revision,
     is_mutable_rel_path, list_revisions, normalize_rel_path, promote_candidate,
-    read_candidate_file, stage_candidate, stage_revert_candidate, verify_candidate,
-    CandidateDetail, CandidateStatus, RevertMode, RevisionKind, VerifyCandidateOptions,
+    read_candidate_file, resolve_evolution_chat_model, stage_candidate, stage_revert_candidate,
+    verify_candidate, CandidateDetail, CandidateStatus, RevertMode, RevisionKind,
+    VerifyCandidateOptions,
 };
 use crate::registry::bash::{truncate_chars, validate_tool_args, ToolExecOutcome};
 use crate::registry::builtins::{
@@ -871,6 +871,8 @@ async fn exec_candidate_inspect(params: &ExecuteRunParams, args: &Value) -> Resu
         "reverse_callers": reverse_callers,
         "mutable_file_paths": mutable_files.keys().cloned().collect::<Vec<_>>(),
         "readonly_context": {
+            "default_model": params.default_model,
+            "optimizer_model": params.workflow.model.as_deref().or(params.default_model.as_deref()),
             "models": params.models.keys().cloned().collect::<Vec<_>>(),
             "connections": connections_summary,
         },
@@ -2472,18 +2474,19 @@ async fn dispatch_in_core_evolve(
     notify_tool: Option<&str>,
     notify_args: Option<&Value>,
 ) -> Result<(String, String, String), String> {
+    let resolved_model = resolve_evolution_chat_model(
+        model_override,
+        params.default_model.as_deref(),
+        &params.models,
+        &params.resolver,
+        Some(Path::new(&params.workspace.path)),
+        Some(target_workflow),
+        "`model`",
+    )?;
     let mut builtin_wf = resolve_builtin_workflow(BUILTIN_EVOLVE_WORKFLOW_NAME).ok_or_else(|| {
         format!("built-in workflow `{BUILTIN_EVOLVE_WORKFLOW_NAME}` not available")
     })?;
-    if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
-        let Some(cfg) = params.models.get(m) else {
-            return Err(format!("unknown model `{m}` in models.yaml"));
-        };
-        if cfg.kind == ModelKind::Embedding {
-            return Err(format!("invalid_model_kind: model `{m}` must have `kind: chat`"));
-        }
-        builtin_wf.model = Some(m.to_string());
-    }
+    builtin_wf.model = Some(resolved_model);
 
     let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
     let session_id = format!("sess_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
@@ -2664,19 +2667,20 @@ async fn dispatch_in_core_workspace_query(
     notify_tool: Option<&str>,
     notify_args: Option<&Value>,
 ) -> Result<(String, String), String> {
+    let resolved_model = resolve_evolution_chat_model(
+        model_override,
+        params.default_model.as_deref(),
+        &params.models,
+        &params.resolver,
+        Some(Path::new(&params.workspace.path)),
+        target_workflow,
+        "`model`",
+    )?;
     let mut builtin_wf =
         resolve_builtin_workflow(BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME).ok_or_else(|| {
             format!("built-in workflow `{BUILTIN_QUERY_WORKSPACE_WORKFLOW_NAME}` not available")
         })?;
-    if let Some(m) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
-        let Some(cfg) = params.models.get(m) else {
-            return Err(format!("unknown model `{m}` in models.yaml"));
-        };
-        if cfg.kind == ModelKind::Embedding {
-            return Err(format!("invalid_model_kind: model `{m}` must have `kind: chat`"));
-        }
-        builtin_wf.model = Some(m.to_string());
-    }
+    builtin_wf.model = Some(resolved_model);
 
     let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
     let session_id = format!(

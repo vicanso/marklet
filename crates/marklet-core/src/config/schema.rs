@@ -115,6 +115,7 @@ fn models_schema() -> Value {
                         "api_key": { "type": "string" },
                         "structured_output": { "type": "string", "enum": ["auto", "native", "prompt"] },
                         "max_tokens": { "type": "integer", "minimum": 1 },
+                        "context_window": { "type": "integer", "minimum": 1024, "maximum": 10000000 },
                         "timeout_ms": { "type": "integer", "minimum": 100 },
                         "input_cost_per_1m": { "type": "number", "minimum": 0 },
                         "output_cost_per_1m": { "type": "number", "minimum": 0 },
@@ -429,7 +430,8 @@ fn workflow_frontmatter_schema() -> Value {
                 "properties": {
                     "max_turns": { "type": "integer", "minimum": 1, "maximum": 50 },
                     "ttl": duration_pattern(),
-                    "max_chars": { "type": "integer", "minimum": 500, "maximum": 100000 }
+                    "max_chars": { "type": "integer", "minimum": 500, "maximum": 100000 },
+                    "compact": { "type": "boolean" }
                 }
             },
             "input_schema": { "type": "object" },

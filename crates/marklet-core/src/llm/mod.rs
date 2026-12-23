@@ -1,3 +1,4 @@
+pub mod compaction;
 mod embeddings;
 pub mod genai_adapter;
 pub mod mock;
@@ -195,6 +196,29 @@ pub fn build_provider(
     }
 }
 
+async fn complete_with_overflow_retry(
+    provider: &dyn LlmProvider,
+    mut req: LlmCompletionRequest,
+) -> Result<(LlmCompletionResponse, Vec<ChatMessage>), LlmError> {
+    let mut attempt = 0usize;
+    loop {
+        match provider.complete(req.clone()).await {
+            Ok(resp) => return Ok((resp, req.messages)),
+            Err(err)
+                if attempt < 2 && compaction::is_context_length_exceeded_error(&err) =>
+            {
+                attempt += 1;
+                if let Some(compacted) = compaction::emergency_compact_for_retry(&req.messages, attempt) {
+                    req.messages = compacted;
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 pub async fn complete_with_structured_fallback(
     provider: &dyn LlmProvider,
     model: &ModelConfig,
@@ -206,8 +230,9 @@ pub async fn complete_with_structured_fallback(
     stream_tx: Option<mpsc::UnboundedSender<String>>,
 ) -> Result<LlmCompletionResponse, LlmError> {
     let Some(schema) = output_schema else {
-        return provider
-            .complete(LlmCompletionRequest {
+        let (resp, _) = complete_with_overflow_retry(
+            provider,
+            LlmCompletionRequest {
                 messages: base_messages,
                 tools,
                 disable_tool_calls,
@@ -215,8 +240,10 @@ pub async fn complete_with_structured_fallback(
                 response_format_mode: None,
                 temperature,
                 stream_tx,
-            })
-            .await;
+            },
+        )
+        .await?;
+        return Ok(resp);
     };
 
     let validator = crate::config::schema_cache::cached_validator(schema)
@@ -237,8 +264,9 @@ pub async fn complete_with_structured_fallback(
         inject_schema_instruction(&mut messages, schema);
     }
 
-    let first_res = provider
-        .complete(LlmCompletionRequest {
+    let first_res = complete_with_overflow_retry(
+        provider,
+        LlmCompletionRequest {
             messages: messages.clone(),
             tools: tools.clone(),
             disable_tool_calls,
@@ -246,11 +274,12 @@ pub async fn complete_with_structured_fallback(
             response_format_mode: Some(initial_mode),
             temperature,
             stream_tx: stream_tx.clone(),
-        })
-        .await;
+        },
+    )
+    .await;
 
-    let mut resp = match first_res {
-        Ok(r) => r,
+    let (mut resp, effective_messages) = match first_res {
+        Ok(pair) => pair,
         Err(LlmError::Http(400, msg))
             if model.structured_output == StructuredOutputMode::Auto
                 && initial_mode == ResponseFormatChoice::JsonSchema =>
@@ -258,17 +287,19 @@ pub async fn complete_with_structured_fallback(
             let _ = msg;
             let mut downgraded_msgs = base_messages.clone();
             inject_schema_instruction(&mut downgraded_msgs, schema);
-            provider
-                .complete(LlmCompletionRequest {
-                    messages: downgraded_msgs.clone(),
+            complete_with_overflow_retry(
+                provider,
+                LlmCompletionRequest {
+                    messages: downgraded_msgs,
                     tools: tools.clone(),
                     disable_tool_calls,
                     output_schema: Some(schema.clone()),
                     response_format_mode: Some(ResponseFormatChoice::JsonObject),
                     temperature,
                     stream_tx: stream_tx.clone(),
-                })
-                .await?
+                },
+            )
+            .await?
         }
         Err(err) => return Err(err),
     };
@@ -279,7 +310,7 @@ pub async fn complete_with_structured_fallback(
 
     // Local JSON Schema validation + 1 automatic self-healing retry
     if let Err(validation_err) = parse_and_validate_json(&resp.content, &validator) {
-        let mut retry_msgs = messages;
+        let mut retry_msgs = effective_messages;
         retry_msgs.push(ChatMessage {
             role: "assistant".to_string(),
             content: Some(resp.content.clone()),
@@ -298,8 +329,9 @@ pub async fn complete_with_structured_fallback(
             initial_mode
         };
 
-        let mut retry_resp = provider
-            .complete(LlmCompletionRequest {
+        let (mut retry_resp, _) = complete_with_overflow_retry(
+            provider,
+            LlmCompletionRequest {
                 messages: retry_msgs,
                 tools,
                 disable_tool_calls,
@@ -307,8 +339,9 @@ pub async fn complete_with_structured_fallback(
                 response_format_mode: Some(retry_mode),
                 temperature,
                 stream_tx,
-            })
-            .await?;
+            },
+        )
+        .await?;
 
         total_usage.add(&retry_resp.usage);
         parse_and_validate_json(&retry_resp.content, &validator)

@@ -13699,6 +13699,168 @@ test(
   60_000,
 );
 
+test(
+  "WorkflowEvolveDialog resolves ready non-mock chat model when workspace default is unset and guides to Model settings when unconfigured",
+  async () => {
+    const evolveCalls: Array<{
+      workflow: string;
+      body: Record<string, unknown>;
+      traceId?: string;
+    }> = [];
+
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1320,
+      height: 840,
+      modules: {
+        "marklet-native": {
+          "MarkletNative.request": async (method: string, path: string, body?: string) => {
+            const raw = await MarkletNative.request(method, path, body);
+            const evolveMatch = path.match(/^\/api\/v1\/workspaces\/[^/]+\/workflows\/([^/]+)\/evolve$/);
+            if (method === "POST" && evolveMatch) {
+              const parsedBody = body ? (JSON.parse(body) as Record<string, unknown>) : {};
+              const parsedResp = JSON.parse(raw) as { trace_id?: string };
+              evolveCalls.push({
+                workflow: decodeURIComponent(evolveMatch[1]!),
+                body: parsedBody,
+                traceId: parsedResp.trace_id,
+              });
+            }
+            return raw;
+          },
+        },
+      },
+    });
+
+    let createdWorkspaceId: string | null = null;
+    try {
+      // 1. Create a fresh blank workspace with zero configured ready chat models and no `default:`
+      await app.waitFor("id:nav-settings", { timeout: 15_000 });
+      await app.press("id:nav-settings");
+      await app.waitFor("id:settings-tab-workspaces", { timeout: 10_000 });
+      await app.press("id:settings-tab-workspaces");
+      await app.waitFor("id:settings-new-workspace-btn", { timeout: 10_000 });
+      await app.press("id:settings-new-workspace-btn");
+
+      await app.waitFor("id:new-ws-name-input", { timeout: 10_000 });
+      await app.type("id:new-ws-name-input", "Evolve Model Probe");
+      await app.waitUntil(
+        () =>
+          app.texts().some((t) => t.includes("/evolve-model-probe") || t.includes("\\evolve-model-probe")),
+        { timeout: 10_000 },
+      );
+      await app.press("id:new-ws-submit");
+      await app.waitUntil(
+        () =>
+          !app.shows("id:new-workspace-dialog") &&
+          app.accessibility("id:workspace-switcher")?.label === "Evolve Model Probe",
+        { timeout: 15_000 },
+      );
+
+      const wsRaw = await MarkletNative.request("GET", "/api/v1/workspaces", undefined);
+      const wsList = (JSON.parse(wsRaw) as { workspaces: { id: string; name: string }[] })
+        .workspaces;
+      const created = wsList.find(
+        (w) => w.name === "Evolve Model Probe" && w.id.startsWith("evolve-model-probe"),
+      );
+      expect(created).toBeTruthy();
+      createdWorkspaceId = created!.id;
+
+      // 2. Seed a tool-only workflow without `model:` in frontmatter
+      const createWfRes = await MarkletNative.request(
+        "POST",
+        `/api/v1/workspaces/${encodeURIComponent(createdWorkspaceId)}/workflows`,
+        JSON.stringify({
+          name: "gh_issue_sync",
+          content:
+            "---\nname: gh_issue_sync\ndescription: Issue sync\nsteps:\n  - id: done\n    type: end\n---\n## done\nok\n",
+        }),
+      );
+      expect(JSON.parse(createWfRes).error).toBeUndefined();
+
+      // 3. Open WorkflowEvolveDialog: verify setup banner is shown (no false "Workspace default" option)
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:wf-evolve-gh_issue_sync", { timeout: 10_000 });
+      await app.press("id:wf-evolve-gh_issue_sync");
+      await app.waitFor("id:workflow-evolve-dialog", { timeout: 10_000 });
+      await app.waitFor("id:evolve-model-setup-banner", { timeout: 5_000 });
+      expect(app.shows("id:evolve-open-model-settings-btn")).toBe(true);
+      expect(
+        app.texts().some((t) => t === "工作区默认模型" || t === "Workspace default"),
+      ).toBe(false);
+
+      // 4. Jump straight to Settings › Models and configure a ready non-mock chat model (still without setting `default:`)
+      await app.press("id:evolve-open-model-settings-btn");
+      await app.waitFor("id:workflow-evolve-dialog", { state: "gone", timeout: 10_000 });
+      await app.waitFor("id:add-model-btn", { timeout: 10_000 });
+
+      await app.press("id:add-model-btn");
+      await app.waitFor("id:model-editor-dialog", { timeout: 10_000 });
+      await app.press("id:model-preset-ollama");
+      await app.clear("id:model-name-input");
+      await app.type("id:model-name-input", "local-evolve-llm");
+      await app.clear("id:model-base-url-input");
+      await app.paste("id:model-base-url-input", { text: "http://127.0.0.1:9/v1" });
+      await app.press("id:model-save-btn");
+      await app.waitUntil(() => !app.shows("id:model-editor-dialog"), { timeout: 10_000 });
+      await app.waitFor("id:model-row-local-evolve-llm", { timeout: 10_000 });
+
+      // 5. Re-open WorkflowEvolveDialog: verify auto-selected `local-evolve-llm`, no setup banner, and submit succeeds!
+      await app.press("id:nav-workflows");
+      await app.waitFor("id:wf-evolve-gh_issue_sync", { timeout: 10_000 });
+      await app.press("id:wf-evolve-gh_issue_sync");
+      await app.waitFor("id:workflow-evolve-dialog", { timeout: 10_000 });
+      expect(app.shows("id:evolve-model-setup-banner")).toBe(false);
+      await app.waitUntil(
+        () => app.texts().some((t) => t.includes("local-evolve-llm")),
+        { timeout: 5_000 },
+      );
+
+      await app.type("id:evolve-requirement-input", "Retry gh issue list on transient EOF");
+      await app.press("id:evolve-submit-btn");
+
+      await app.waitFor("id:run-detail-scroll", { timeout: 15_000 });
+      expect(app.shows("id:evolve-dialog-error")).toBe(false);
+      expect(evolveCalls.length).toBe(1);
+      expect(evolveCalls[0]?.workflow).toBe("gh_issue_sync");
+      expect(evolveCalls[0]?.body.model).toBe("local-evolve-llm");
+      expect(Boolean(evolveCalls[0]?.traceId)).toBe(true);
+    } finally {
+      for (const call of evolveCalls) {
+        if (call.traceId) {
+          try {
+            await MarkletNative.request(
+              "POST",
+              `/api/v1/runs/${encodeURIComponent(call.traceId)}/cancel`,
+              undefined,
+            );
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+      }
+      try {
+        await MarkletNative.request(
+          "PUT",
+          "/api/v1/preferences",
+          JSON.stringify({ active_workspace_id: "starter" }),
+        );
+        if (createdWorkspaceId) {
+          await MarkletNative.request(
+            "DELETE",
+            `/api/v1/workspaces/${encodeURIComponent(createdWorkspaceId)}`,
+            undefined,
+          );
+        }
+      } catch {
+        // ignore cleanup errors
+      }
+      app.dispose();
+    }
+  },
+  60_000,
+);
+
 
 
 

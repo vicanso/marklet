@@ -444,6 +444,7 @@ async fn execute_workflow_run_with_options_inner(
                         key,
                         policy.max_turns,
                         policy.max_chars,
+                        policy.compact,
                     ))
                 } else if let Some(eb) = &eb_opt {
                     Some(eb.load_conversation(
@@ -451,6 +452,7 @@ async fn execute_workflow_run_with_options_inner(
                         key,
                         policy.max_turns,
                         policy.max_chars,
+                        policy.compact,
                     ))
                 } else {
                     let rows = params
@@ -463,11 +465,25 @@ async fn execute_workflow_run_with_options_inner(
                             policy.max_turns,
                         )
                         .await?;
+                    let summary = if policy.compact {
+                        params
+                            .store
+                            .load_conversation_summary(
+                                &params.workspace.id,
+                                &params.workflow.name,
+                                key,
+                            )
+                            .await?
+                    } else {
+                        None
+                    };
                     Some(ConversationContext {
                         key: key.clone(),
                         owner_workflow: params.workflow.name.clone(),
                         max_chars: policy.max_chars,
                         turns: rows.into_iter().map(|r| r.into_view()).collect(),
+                        summary,
+                        compact: policy.compact,
                     })
                 }
             }

@@ -11,7 +11,9 @@ use marklet_core::config::workflow::{
 };
 use marklet_core::engine::approval::ApprovalBroker;
 use marklet_core::engine::events::{RunEvent, RunStatus};
-use marklet_core::engine::runner::{execute_workflow_run, ExecuteRunParams};
+use marklet_core::engine::runner::{
+    execute_workflow_run, ExecuteRunParams, WorkspaceQueryDispatchRequest,
+};
 use marklet_core::evolution::stage_candidate;
 use marklet_daemon::{DaemonConfig, DaemonState};
 use serde_json::{json, Value};
@@ -264,6 +266,7 @@ async fn candidate_primitives_are_hidden_and_forbidden_in_regular_workflows() {
             model_id: "scripted".to_string(),
             structured_output: StructuredOutputMode::JsonObject,
             temperature: Some(0.0),
+            context_window: None,
             headers: BTreeMap::new(),
             pricing: None,
         },
@@ -3205,6 +3208,141 @@ steps:
         .unwrap();
     assert_eq!(ev_st, 400, "{ev_raw}");
     assert!(ev_raw.contains("cannot evolve built-in system workflow"), "{ev_raw}");
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn evolve_and_query_resolve_ready_chat_model_without_workspace_default() {
+    let reply_cancel = json!({
+        "content": json!({
+            "action": "cancel",
+            "clarification_question": "",
+            "summary": "Cancelled regression test run",
+            "files_to_write": [],
+            "files_to_delete": [],
+            "trial_input_json": ""
+        }).to_string()
+    });
+    let reply_query = json!({
+        "content": "gh_sync ends immediately with ok."
+    });
+
+    let (_home, state, ws_id, ws_path_str, recorded) =
+        init_daemon_with_scripted_llm(vec![reply_cancel, reply_query]).await;
+    let ws_path = PathBuf::from(&ws_path_str);
+    let rt = state.ensure_runtime(&ws_id).await.unwrap();
+    let base_url = rt
+        .models
+        .get("scripted-llm")
+        .and_then(|m| m.base_url.clone())
+        .expect("scripted-llm base_url");
+
+    // Configure models.yaml WITHOUT `default:` — includes one unready secret-gated model,
+    // one ready non-mock chat model (`scripted-llm`), and `mock-smart`.
+    std::fs::write(
+        ws_path.join("config/models.yaml"),
+        format!(
+            r#"models:
+  unconfigured-openai:
+    kind: chat
+    provider: openai_compatible
+    base_url: https://api.openai.com/v1
+    api_key: "${{MISSING_E2E_OPENAI_KEY}}"
+    model_id: gpt-4o-mini
+  scripted-llm:
+    kind: chat
+    provider: openai_compatible
+    base_url: {base_url}
+    api_key: dummy-key
+    model_id: scripted
+    structured_output: json_object
+    temperature: 0.0
+  mock-smart:
+    kind: chat
+    provider: mock
+    model_id: mock-smart
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        ws_path.join("workflows/gh_sync.md"),
+        "---\nname: gh_sync\ndescription: Tool-only sync workflow\nsteps:\n  - id: done\n    type: end\n---\n## done\nok\n",
+    )
+    .unwrap();
+    let rt = state.reload_workspace(&ws_id).await.unwrap();
+    assert!(rt.default_model.is_none());
+
+    // 1. Evolve without `model` resolves ready non-mock chat model `scripted-llm`
+    let (st, raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/workflows/gh_sync/evolve"),
+            Some(json!({ "requirement": "Cancel test request" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st, 202, "evolve without default model should succeed: {raw}");
+    let ev_resp: Value = serde_json::from_str(&raw).unwrap();
+    let evolve_trace_id = ev_resp["trace_id"].as_str().unwrap().to_string();
+
+    let ev_done = wait_for_run_terminal(&state, &evolve_trace_id).await;
+    assert_eq!(ev_done["detail"]["run"]["status"], "completed", "{ev_done}");
+    let llm_step = ev_done["detail"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step_id"] == "propose_changes")
+        .expect("propose_changes step");
+    assert_eq!(llm_step["model"], "scripted-llm", "{llm_step}");
+
+    // 2. Workspace query without `model` also resolves `scripted-llm`
+    let q_res = state
+        .start_workspace_query(WorkspaceQueryDispatchRequest {
+            workspace_id: ws_id.clone(),
+            question: "What does gh_sync do?".to_string(),
+            target_workflow: Some("gh_sync".to_string()),
+            seed_run_id: None,
+            model: None,
+            notify_tool: None,
+            notify_args: None,
+        })
+        .await
+        .expect("query without default model should succeed");
+    let q_done = wait_for_run_terminal(&state, &q_res.trace_id).await;
+    assert_eq!(q_done["detail"]["run"]["status"], "completed", "{q_done}");
+    assert_eq!(recorded.lock().unwrap().len(), 2);
+
+    // 3. When NO ready non-mock chat model exists (only mock-smart + unconfigured secret), reject with `no_model_resolved`
+    std::fs::write(
+        ws_path.join("config/models.yaml"),
+        r#"models:
+  unconfigured-openai:
+    kind: chat
+    provider: openai_compatible
+    base_url: https://api.openai.com/v1
+    api_key: "${MISSING_E2E_OPENAI_KEY}"
+    model_id: gpt-4o-mini
+  mock-smart:
+    kind: chat
+    provider: mock
+    model_id: mock-smart
+"#,
+    )
+    .unwrap();
+    state.reload_workspace(&ws_id).await.unwrap();
+
+    let (fail_st, fail_raw) = state
+        .in_process_request(
+            "POST",
+            &format!("/api/v1/workspaces/{ws_id}/workflows/gh_sync/evolve"),
+            Some(json!({ "requirement": "Should fail without ready model" }).to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_st, 400, "{fail_raw}");
+    assert!(fail_raw.contains("no_model_resolved"), "{fail_raw}");
 
     state.shutdown().await;
 }

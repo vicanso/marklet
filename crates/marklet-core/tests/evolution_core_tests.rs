@@ -38,6 +38,7 @@ fn mock_chat_model(name: &str) -> ModelConfig {
         model_id: name.to_string(),
         structured_output: StructuredOutputMode::Auto,
         temperature: Some(0.0),
+        context_window: None,
         headers: BTreeMap::new(),
         pricing: None,
     }

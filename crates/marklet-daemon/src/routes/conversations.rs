@@ -56,6 +56,15 @@ pub(super) async fn get_conversation_route(
         )
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let summary = if policy.compact {
+        state
+            .store
+            .load_conversation_summary(&workspace_id, &workflow.name, trimmed_key)
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    } else {
+        None
+    };
 
     let turns_view: Vec<ConversationTurnView> =
         records.into_iter().map(|r| r.into_view()).collect();
@@ -64,6 +73,8 @@ pub(super) async fn get_conversation_route(
         owner_workflow: workflow.name.clone(),
         max_chars: policy.max_chars,
         turns: turns_view,
+        summary,
+        compact: policy.compact,
     };
 
     Ok(Json(json!({
@@ -74,6 +85,7 @@ pub(super) async fn get_conversation_route(
         "turns": conv_ctx.template_turns_value(),
         "last": conv_ctx.template_last_value(),
         "markdown": conv_ctx.format_markdown(),
+        "summary": conv_ctx.summary,
     })))
 }
 

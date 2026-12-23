@@ -17,13 +17,18 @@ export function WorkflowConversationSection(props: WorkflowConversationSectionPr
   const ttlValue = () => policy().ttl ?? "24h";
   const isTtlValid = () => VALID_TTL_RE.test(ttlValue().trim());
 
-  const updatePolicy = (patch: Partial<{ max_turns: number; ttl: string; max_chars: number }>) => {
+  const updatePolicy = (
+    patch: Partial<{ max_turns: number; ttl: string; max_chars: number; compact: boolean }>,
+  ) => {
     props.onUpdateDoc((prev) => ({
       ...prev,
       conversation: {
         max_turns: patch.max_turns ?? prev.conversation?.max_turns ?? 10,
         ttl: patch.ttl ?? prev.conversation?.ttl ?? "24h",
         max_chars: patch.max_chars ?? prev.conversation?.max_chars ?? 8000,
+        ...(typeof (patch.compact ?? prev.conversation?.compact) === "boolean"
+          ? { compact: patch.compact ?? prev.conversation?.compact }
+          : {}),
       },
     }));
   };

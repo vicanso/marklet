@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use clap::ValueEnum;
 use futures::StreamExt;
-use marklet_core::config::models::{load_default_model_for_workspace, load_models_for_workspace, ModelKind};
+use marklet_core::config::models::{load_default_model_for_workspace, load_models_for_workspace};
 use marklet_core::config::secrets::{SecretRedactor, SecretResolver};
 use marklet_core::config::tools::load_tools_for_workspace;
 use marklet_core::config::workflow::{
@@ -18,8 +18,8 @@ use marklet_core::engine::runner::{
 };
 use marklet_core::evolution::{
     create_manual_revision, discard_candidate, get_candidate, get_revision, list_revisions,
-    promote_candidate, stage_candidate, stage_revert_candidate, CandidateDetail, RevertMode,
-    RevisionDetail, RevisionSummary,
+    promote_candidate, resolve_evolution_chat_model, stage_candidate, stage_revert_candidate,
+    CandidateDetail, RevertMode, RevisionDetail, RevisionSummary,
 };
 use marklet_core::registry::ToolRegistry;
 use marklet_core::store::starter::{default_marklet_home, ensure_starter_workspace};
@@ -727,24 +727,15 @@ async fn evolve_offline_direct(
     let default_model =
         load_default_model_for_workspace(marklet_home, Some(&ws_dir)).map_err(|e| e.to_string())?;
 
-    if let Some(ref m) = model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let Some(cfg) = models.get(*m) else {
-            return Err(format!("unknown_model: model `{m}` is not configured"));
-        };
-        if cfg.kind == ModelKind::Embedding {
-            return Err(format!("invalid_model_kind: model `{m}` must have `kind: chat`"));
-        }
-    } else if default_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        return Err(
-            "no_model_resolved: configure a default model in models.yaml or pass `--model`"
-                .to_string(),
-        );
-    }
+    let resolved_model = resolve_evolution_chat_model(
+        model.as_deref(),
+        default_model.as_deref(),
+        &models,
+        &resolver,
+        Some(&ws_dir),
+        Some(&target_workflow),
+        "`--model`",
+    )?;
 
     let registry = Arc::new(ToolRegistry::new(ws_dir.clone()));
     registry.attach_store(ws.id.clone(), store.clone()).await;
@@ -758,9 +749,7 @@ async fn evolve_offline_direct(
 
     let mut builtin_wf = resolve_builtin_workflow(BUILTIN_EVOLVE_WORKFLOW_NAME)
         .ok_or_else(|| "built-in workflow `builtin.evolve_workflow` failed to resolve".to_string())?;
-    if let Some(m) = model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        builtin_wf.model = Some(m.to_string());
-    }
+    builtin_wf.model = Some(resolved_model);
 
     let trace_id = format!("trc_{}", uuid::Uuid::new_v4().simple());
     let session_id = format!(

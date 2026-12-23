@@ -2,7 +2,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::engine::conversation::ConversationTurnView;
+use crate::engine::conversation::{
+    fold_turns_into_rolling_summary, ConversationTurnView,
+    DEFAULT_MAX_CONVERSATION_SUMMARY_CHARS,
+};
 
 use super::rows::{query_all, query_optional, row_i64, row_str};
 use crate::store::db::{params, Row, Value};
@@ -55,8 +58,34 @@ fn row_to_conv_turn(row: &Row) -> Result<ConversationTurnRecord, String> {
 }
 
 impl TursoStore {
+    /// Loads persisted rolling conversation summary for `(workspace_id, workflow, key)` if present.
+    pub async fn load_conversation_summary(
+        &self,
+        workspace_id: &str,
+        workflow: &str,
+        key: &str,
+    ) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().await;
+        let text = query_optional(
+            &conn,
+            "SELECT summary_text FROM conversation_summaries
+             WHERE workspace_id = ?1 AND workflow = ?2 AND conversation_key = ?3",
+            params![workspace_id, workflow, key],
+            |row| row_str(row, 0),
+        )
+        .await?;
+        Ok(text.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }))
+    }
+
     /// Loads chronological turns for `(workspace_id, workflow, key)`.
-    /// Performs lazy TTL reset: if `now - latest.created_at > ttl_ms`, deletes all rows for that key and returns empty.
+    /// Performs lazy TTL reset: if `now - latest.created_at > ttl_ms`, deletes all rows and summary for that key and returns empty.
     pub async fn load_conversation_turns(
         &self,
         workspace_id: &str,
@@ -83,6 +112,12 @@ impl TursoStore {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "DELETE FROM conversation_summaries WHERE workspace_id = ?1 AND workflow = ?2 AND conversation_key = ?3",
+                    params![workspace_id, workflow, key],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
                 return Ok(Vec::new());
             }
         }
@@ -93,7 +128,8 @@ impl TursoStore {
         Ok(rows)
     }
 
-    /// Appends a completed turn for `(workspace_id, workflow, key)` and trims stored history to newest `max_turns`.
+    /// Appends a completed turn for `(workspace_id, workflow, key)`, folds any evicted older turns
+    /// into `conversation_summaries`, and trims stored turns to newest `max_turns`.
     #[allow(clippy::too_many_arguments)]
     pub async fn append_conversation_turn(
         &self,
@@ -143,19 +179,80 @@ impl TursoStore {
         let inserted_id = conn.last_insert_rowid();
 
         let keep_n = max_turns.max(1) as i64;
-        conn.execute(
-            "DELETE FROM conversation_turns
+        let overflow_sql = format!(
+            "SELECT {CONV_TURN_SELECT_COLS} FROM conversation_turns
              WHERE workspace_id = ?1 AND workflow = ?2 AND conversation_key = ?3
                AND id NOT IN (
                    SELECT id FROM conversation_turns
                    WHERE workspace_id = ?1 AND workflow = ?2 AND conversation_key = ?3
                    ORDER BY turn_index DESC, id DESC
                    LIMIT ?4
-               )",
+               )
+             ORDER BY turn_index ASC, id ASC"
+        );
+        let overflow_rows = query_all(
+            &conn,
+            &overflow_sql,
             params![workspace_id, workflow, key, keep_n],
+            row_to_conv_turn,
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
+
+        if !overflow_rows.is_empty() {
+            let max_evicted_turn = overflow_rows
+                .iter()
+                .map(|r| r.turn_index as i64)
+                .max()
+                .unwrap_or(0);
+            let existing_summary = query_optional(
+                &conn,
+                "SELECT summary_text FROM conversation_summaries
+                 WHERE workspace_id = ?1 AND workflow = ?2 AND conversation_key = ?3",
+                params![workspace_id, workflow, key],
+                |row| row_str(row, 0),
+            )
+            .await?;
+            let evicted_views: Vec<ConversationTurnView> =
+                overflow_rows.into_iter().map(|r| r.into_view()).collect();
+            let next_summary = fold_turns_into_rolling_summary(
+                existing_summary.as_deref(),
+                &evicted_views,
+                DEFAULT_MAX_CONVERSATION_SUMMARY_CHARS,
+            );
+            if !next_summary.is_empty() {
+                conn.execute(
+                    "INSERT INTO conversation_summaries (workspace_id, workflow, conversation_key, summary_text, compacted_through_turn, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(workspace_id, workflow, conversation_key) DO UPDATE SET
+                       summary_text = excluded.summary_text,
+                       compacted_through_turn = MAX(conversation_summaries.compacted_through_turn, excluded.compacted_through_turn),
+                       updated_at = excluded.updated_at",
+                    params![
+                        workspace_id,
+                        workflow,
+                        key,
+                        next_summary,
+                        max_evicted_turn,
+                        created_at
+                    ],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+            conn.execute(
+                "DELETE FROM conversation_turns
+                 WHERE workspace_id = ?1 AND workflow = ?2 AND conversation_key = ?3
+                   AND id NOT IN (
+                       SELECT id FROM conversation_turns
+                       WHERE workspace_id = ?1 AND workflow = ?2 AND conversation_key = ?3
+                       ORDER BY turn_index DESC, id DESC
+                       LIMIT ?4
+                   )",
+                params![workspace_id, workflow, key, keep_n],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        }
 
         Ok(ConversationTurnRecord {
             id: inserted_id,
@@ -171,7 +268,7 @@ impl TursoStore {
         })
     }
 
-    /// Deletes all stored turns for `(workspace_id, workflow, key)` and returns deleted row count.
+    /// Deletes all stored turns and rolling summary for `(workspace_id, workflow, key)` and returns deleted turn count.
     pub async fn delete_conversation(
         &self,
         workspace_id: &str,
@@ -186,6 +283,12 @@ impl TursoStore {
             )
             .await
             .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM conversation_summaries WHERE workspace_id = ?1 AND workflow = ?2 AND conversation_key = ?3",
+            params![workspace_id, workflow, key],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(deleted)
     }
 

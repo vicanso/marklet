@@ -242,6 +242,9 @@ export function parsedToEditableDoc(
           max_turns: parsed.conversation.max_turns ?? 10,
           ttl: parsed.conversation.ttl ?? "24h",
           max_chars: parsed.conversation.max_chars ?? 8000,
+          ...(typeof parsed.conversation.compact === "boolean"
+            ? { compact: parsed.conversation.compact }
+            : {}),
         }
       : null,
     input_schema: inputSchema,
@@ -529,6 +532,9 @@ export function serializeWorkflowMarkdown(doc: EditableWorkflowDoc): string {
     }
     if (typeof doc.conversation.max_chars === "number") {
       fm.push(`  max_chars: ${Math.round(doc.conversation.max_chars)}`);
+    }
+    if (doc.conversation.compact === false) {
+      fm.push("  compact: false");
     }
   }
 

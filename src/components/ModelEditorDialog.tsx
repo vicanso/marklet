@@ -225,6 +225,7 @@ export function ModelEditorDialog(props: {
   const secretValue = signal("");
   const structuredOutput = signal<string | null>("auto");
   const temperature = signal<number | null>(null);
+  const contextWindow = signal<number | null>(null);
   const headersText = signal("");
   const pricingCurrency = signal<PricingCurrency>("USD");
   const inputPrice = signal<number | null>(null);
@@ -253,6 +254,13 @@ export function ModelEditorDialog(props: {
       structuredOutput.set(init.structured_output || "auto");
       temperature.set(
         typeof init.temperature === "number" && Number.isFinite(init.temperature) ? init.temperature : null,
+      );
+      contextWindow.set(
+        typeof init.context_window === "number" &&
+          Number.isFinite(init.context_window) &&
+          init.context_window > 0
+          ? init.context_window
+          : null,
       );
       const formattedHeaders = formatKeyValueLines(init.headers, ":");
       headersText.set(formattedHeaders);
@@ -285,6 +293,7 @@ export function ModelEditorDialog(props: {
       apiKeyRef.set("${OPENAI_API_KEY}");
       structuredOutput.set("auto");
       temperature.set(null);
+      contextWindow.set(null);
       headersText.set("");
       pricingCurrency.set("USD");
       inputPrice.set(0.15);
@@ -353,6 +362,7 @@ export function ModelEditorDialog(props: {
       const existing = new Set(getModels().map((m) => m.name));
       name.set(pickAvailableModelName(preset.name, existing));
       modelId.set(preset.model_id);
+      contextWindow.set(null);
     } else if (!modelId().trim() && preset.model_id) {
       modelId.set(preset.model_id);
     }
@@ -409,6 +419,26 @@ export function ModelEditorDialog(props: {
       return;
     }
 
+    const rawContextWindow = kind() === "embedding" ? null : contextWindow();
+    let parsedContextWindow: number | null = null;
+    if (rawContextWindow !== null) {
+      if (
+        !Number.isFinite(rawContextWindow) ||
+        !Number.isInteger(rawContextWindow) ||
+        rawContextWindow < 1024 ||
+        rawContextWindow > 10_000_000
+      ) {
+        errorMsg.set(
+          mL(
+            "Context window must be an integer between 1024 and 10000000.",
+            "上下文窗口必须为 1024 到 10000000 之间的整数。",
+          ),
+        );
+        return;
+      }
+      parsedContextWindow = rawContextWindow;
+    }
+
     let parsedPricing: ModelPricing | null = null;
     const rawIn = inputPrice();
     const rawOut = outputPrice();
@@ -459,6 +489,7 @@ export function ModelEditorDialog(props: {
       model_id: trimmedModelId,
       structured_output: kind() === "embedding" ? "auto" : (structuredOutput() ?? "auto"),
       temperature: kind() === "embedding" ? null : parsedTemp,
+      context_window: kind() === "embedding" ? null : parsedContextWindow,
       headers: Object.keys(parsedHeaders).length > 0 ? parsedHeaders : {},
       pricing: parsedPricing,
     };
@@ -786,38 +817,55 @@ export function ModelEditorDialog(props: {
               </View>
             </If>
 
-            {/* Structured Output & Temperature (chat models only) */}
+            {/* Structured Output, Temperature & Context Window (chat models only) */}
             <If when={kind() !== "embedding"}>
-              <View style={{ flexDirection: "row", gap: 12 }}>
-                <View style={{ flex: 1 }}>
-                  <Field
-                    label={mL("Structured Output", "结构化输出模式")}
-                    description={mL("Used when steps define output_schema", "步骤声明 output_schema 时的输出策略")}
-                  >
-                    <SelectField
-                      testID="model-structured-output-select"
-                      value={structuredOutput()}
-                      items={STRUCTURED_OUTPUT_OPTIONS}
-                      onChange={(val) => structuredOutput.set(val)}
-                    />
-                  </Field>
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Field
-                    label={mL("Default Temperature (optional)", "默认温度（可选）")}
-                    description={mL("0.0 – 2.0, blank for provider default", "0.0 – 2.0，留空使用提供方默认值")}
-                  >
-                    <NumberField
-                      allowEmpty
-                      testID="model-temperature-input"
-                      value={temperature()}
-                      min={0}
-                      max={2}
-                      step={0.1}
-                      placeholder={mL("Provider default", "提供方默认")}
-                      onChange={(val) => temperature.set(val)}
-                    />
-                  </Field>
+              <View style={{ gap: 12 }}>
+                <Field
+                  label={mL("Structured Output", "结构化输出模式")}
+                  description={mL("Used when steps define output_schema", "步骤声明 output_schema 时的输出策略")}
+                >
+                  <SelectField
+                    testID="model-structured-output-select"
+                    value={structuredOutput()}
+                    items={STRUCTURED_OUTPUT_OPTIONS}
+                    onChange={(val) => structuredOutput.set(val)}
+                  />
+                </Field>
+                <View style={{ flexDirection: "row", gap: 12 }}>
+                  <View style={{ flex: 1 }}>
+                    <Field
+                      label={mL("Default Temperature (optional)", "默认温度（可选）")}
+                      description={mL("0.0 – 2.0, blank for provider default", "0.0 – 2.0，留空使用提供方默认值")}
+                    >
+                      <NumberField
+                        allowEmpty
+                        testID="model-temperature-input"
+                        value={temperature()}
+                        min={0}
+                        max={2}
+                        step={0.1}
+                        placeholder={mL("Provider default", "提供方默认")}
+                        onChange={(val) => temperature.set(val)}
+                      />
+                    </Field>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Field
+                      label={mL("Context Window (optional)", "上下文窗口（Token，可选）")}
+                      description={mL("Tokens, defaults to 128k auto-compact", "留空默认按 128k 自动压缩")}
+                    >
+                      <NumberField
+                        allowEmpty
+                        testID="model-context-window-input"
+                        value={contextWindow()}
+                        min={1024}
+                        max={10000000}
+                        step={1024}
+                        placeholder="128000"
+                        onChange={(val) => contextWindow.set(val)}
+                      />
+                    </Field>
+                  </View>
                 </View>
               </View>
             </If>

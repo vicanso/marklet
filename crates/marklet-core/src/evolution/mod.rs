@@ -1,5 +1,6 @@
 pub mod candidate;
 pub mod escalation;
+pub mod model_resolution;
 pub mod promote;
 pub mod types;
 pub mod verify;
@@ -14,6 +15,7 @@ pub use escalation::{
     approve_candidate_escalation, compute_escalation_fingerprint, detect_candidate_escalations,
     detect_escalations_between_tools,
 };
+pub use model_resolution::{is_chat_model_ready, resolve_evolution_chat_model};
 pub use promote::{
     create_manual_revision, get_revision, list_revisions, promote_candidate,
     stage_revert_candidate,

@@ -102,6 +102,10 @@ pub const DEFAULT_CONVERSATION_MAX_TURNS: usize = 10;
 pub const DEFAULT_CONVERSATION_TTL: &str = "24h";
 pub const DEFAULT_CONVERSATION_MAX_CHARS: usize = 8_000;
 
+fn default_conversation_compact() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationPolicyInput {
     #[serde(default)]
@@ -110,6 +114,8 @@ pub struct ConversationPolicyInput {
     pub ttl: Option<String>,
     #[serde(default)]
     pub max_chars: Option<i64>,
+    #[serde(default)]
+    pub compact: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +124,8 @@ pub struct ConversationPolicy {
     pub ttl: String,
     pub ttl_ms: u64,
     pub max_chars: usize,
+    #[serde(default = "default_conversation_compact")]
+    pub compact: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -690,6 +698,7 @@ pub fn parse_conversation_policy(
         ttl: norm_ttl,
         ttl_ms,
         max_chars: max_chars_i64 as usize,
+        compact: input.compact.unwrap_or(true),
     })
 }
 

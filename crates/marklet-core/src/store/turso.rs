@@ -194,6 +194,16 @@ CREATE TABLE IF NOT EXISTS conversation_turns (
 CREATE INDEX IF NOT EXISTS idx_conv_turns_scope
     ON conversation_turns(workspace_id, workflow, conversation_key, turn_index);
 
+CREATE TABLE IF NOT EXISTS conversation_summaries (
+    workspace_id TEXT NOT NULL,
+    workflow TEXT NOT NULL,
+    conversation_key TEXT NOT NULL,
+    summary_text TEXT NOT NULL,
+    compacted_through_turn INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, workflow, conversation_key)
+);
+
 CREATE TABLE IF NOT EXISTS eval_runs (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL,

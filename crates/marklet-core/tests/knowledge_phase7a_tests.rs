@@ -29,6 +29,7 @@ fn embed_model_cfg(name: &str, base_url: Option<String>, provider: ModelProvider
         model_id: "mock-embed".to_string(),
         structured_output: StructuredOutputMode::Auto,
         temperature: None,
+        context_window: None,
         headers: BTreeMap::new(),
         pricing: None,
     }

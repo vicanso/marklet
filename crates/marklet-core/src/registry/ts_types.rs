@@ -25,6 +25,7 @@ interface ConversationView {
   readonly key: string;
   readonly turns: readonly ConversationTurnView[];
   readonly last: ConversationTurnView | null;
+  readonly summary: string | null;
 }
 
 interface HttpConn {

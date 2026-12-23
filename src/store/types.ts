@@ -413,6 +413,7 @@ export interface ConversationPolicy {
   ttl?: string | null;
   ttl_ms?: number | null;
   max_chars?: number | null;
+  compact?: boolean | null;
 }
 
 export interface ConversationTurnView {
@@ -433,10 +434,12 @@ export interface ConversationResponse {
     ttl: string;
     ttl_ms: number;
     max_chars: number;
+    compact?: boolean;
   };
   turns: ConversationTurnView[];
   last: ConversationTurnView | null;
   markdown: string;
+  summary?: string | null;
 }
 
 export interface ParsedWorkflow {
@@ -951,6 +954,7 @@ export interface ModelConfig {
   model_id: string;
   structured_output: string;
   temperature?: number | null;
+  context_window?: number | null;
   headers?: Record<string, string>;
   pricing?: ModelPricing | null;
 }

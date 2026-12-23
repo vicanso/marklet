@@ -18,7 +18,7 @@ import {
   startWorkflowRun,
 } from "../../store/appStore";
 import type { ConversationTurnView, RunDetail, WorkflowDetail } from "../../store/types";
-import { Button, cardEdge, colors, Input, pushToast } from "../../ui";
+import { alpha, Button, cardEdge, Collapsible, colors, corner, Input, pushToast } from "../../ui";
 import {
   buildChatPayload,
   type ChatTurnRow,
@@ -35,6 +35,7 @@ export interface WorkflowChatPanelProps {
   /** Optional preloaded turns/details for standalone UI harnesses/tests. */
   prefetchedTurns?: ConversationTurnView[];
   prefetchedRunDetails?: Record<string, RunDetail>;
+  prefetchedSummary?: string | null;
 }
 
 export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
@@ -44,6 +45,8 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
   const draftMessage = signal("");
   const sending = signal(false);
   const fetchedTurns = signal<ConversationTurnView[]>([]);
+  const fetchedSummary = signal<string | null>(null);
+  const showSummary = signal(false);
   const loadingTurns = signal(false);
   const loadError = signal<string | null>(null);
   const optimisticTurns = signal<OptimisticChatTurn[]>([]);
@@ -80,6 +83,7 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
   effect(() => {
     if (props.prefetchedTurns !== undefined) {
       fetchedTurns.set(props.prefetchedTurns);
+      fetchedSummary.set(props.prefetchedSummary ?? null);
       loadingTurns.set(false);
       loadError.set(null);
       return;
@@ -90,6 +94,8 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
     void getConversationRevision();
     if (!wsId || !wf || !key || !props.detail?.parsed?.conversation) {
       fetchedTurns.set([]);
+      fetchedSummary.set(null);
+      showSummary.set(false);
       loadingTurns.set(false);
       loadError.set(null);
       return;
@@ -101,10 +107,14 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
       .then((res) => {
         if (seq !== turnsFetchSeq) return;
         fetchedTurns.set(Array.isArray(res.turns) ? res.turns : []);
+        fetchedSummary.set(
+          typeof res.summary === "string" && res.summary.trim() ? res.summary.trim() : null,
+        );
         loadingTurns.set(false);
       })
       .catch((err) => {
         if (seq !== turnsFetchSeq) return;
+        fetchedSummary.set(null);
         loadError.set(String(err));
         loadingTurns.set(false);
       });
@@ -332,6 +342,57 @@ export function WorkflowChatPanel(props: WorkflowChatPanelProps) {
               `读取对话历史失败：${loadError()}`,
             )}
           </Text>
+        </View>
+      </If>
+
+      <If when={Boolean(fetchedSummary())}>
+        <View
+          testID="wf-chat-compacted-summary"
+          style={{
+            marginHorizontal: 16,
+            marginTop: 8,
+            borderRadius: corner.field,
+            borderCurve: "continuous",
+            borderWidth: 1,
+            borderColor: cardEdge(),
+            backgroundColor: alpha(colors.text, 0.025),
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            gap: 6,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.muted }}>
+              {L("Compacted earlier context", "已自动压缩早期对话摘要")}
+            </Text>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={showSummary() ? "chevron-down" : "chevron"}
+              expanded={showSummary()}
+              testID="wf-chat-summary-toggle"
+              label={showSummary() ? L("Hide", "收起") : L("Show", "查看")}
+              onPress={() => showSummary.set(!showSummary())}
+            />
+          </View>
+          <Collapsible
+            open={showSummary()}
+            content={
+              <Text
+                testID="wf-chat-summary-text"
+                style={{ fontSize: 12, color: colors.text, lineHeight: 18 }}
+              >
+                {fetchedSummary() ?? ""}
+              </Text>
+            }
+          />
         </View>
       </If>
 

@@ -67,6 +67,8 @@ pub struct ModelConfigEntry {
     pub structured_output: StructuredOutputMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +91,8 @@ pub struct ModelConfig {
     pub structured_output: StructuredOutputMode,
     #[serde(default)]
     pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -191,6 +195,13 @@ pub fn validate_model_entry(name: &str, entry: &ModelConfigEntry) -> Result<(), 
             )));
         }
     }
+    if let Some(cw) = entry.context_window {
+        if !(1_024..=10_000_000).contains(&cw) {
+            return Err(ModelConfigError::Validation(format!(
+                "model `{name}` context_window must be between 1024 and 10000000"
+            )));
+        }
+    }
     if let Some(pricing) = &entry.pricing {
         if !pricing.input_per_1m.is_finite()
             || pricing.input_per_1m < 0.0
@@ -235,6 +246,7 @@ pub fn config_to_entry(config: &ModelConfig) -> ModelConfigEntry {
         model_id: config.model_id.clone(),
         structured_output: config.structured_output,
         temperature: config.temperature,
+        context_window: config.context_window,
         headers: config.headers.clone(),
         pricing: config.pricing.clone(),
     }
@@ -250,6 +262,7 @@ pub fn builtin_mock_model() -> ModelConfig {
         model_id: "mock-smart".to_string(),
         structured_output: StructuredOutputMode::JsonSchema,
         temperature: Some(0.0),
+        context_window: None,
         headers: BTreeMap::new(),
         pricing: None,
     }
@@ -345,6 +358,7 @@ fn entry_to_config(name: String, entry: ModelConfigEntry) -> ModelConfig {
         model_id: entry.model_id,
         structured_output: entry.structured_output,
         temperature: entry.temperature,
+        context_window: entry.context_window,
         headers: entry.headers,
         pricing: entry.pricing,
     }

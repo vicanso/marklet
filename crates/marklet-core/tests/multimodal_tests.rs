@@ -158,6 +158,7 @@ fn chat_model(base_url: String) -> ModelConfig {
         model_id: "vision-chat".to_string(),
         structured_output: StructuredOutputMode::Auto,
         temperature: Some(0.0),
+        context_window: None,
         headers: BTreeMap::new(),
         pricing: None,
     }

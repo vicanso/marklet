@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use serde_json::Value;
 
-use crate::engine::conversation::{ConversationContext, ConversationTurnView};
+use crate::engine::conversation::{
+    fold_turns_into_rolling_summary, ConversationContext, ConversationTurnView,
+    DEFAULT_MAX_CONVERSATION_SUMMARY_CHARS,
+};
 use crate::store::turso::tool_kv::{InMemoryKvOverlay, KvScope, KvSetOptions};
 use crate::testing::TestConversationTurn;
 
@@ -21,6 +24,7 @@ pub struct EvalSandbox {
     max_tokens: Option<u64>,
     kv_overlay: Mutex<InMemoryKvOverlay>,
     conversation_turns: Mutex<HashMap<(String, String), Vec<ConversationTurnView>>>,
+    conversation_summaries: Mutex<HashMap<(String, String), String>>,
 }
 
 impl EvalSandbox {
@@ -40,6 +44,7 @@ impl EvalSandbox {
             max_tokens,
             kv_overlay: Mutex::new(InMemoryKvOverlay::default()),
             conversation_turns: Mutex::new(HashMap::new()),
+            conversation_summaries: Mutex::new(HashMap::new()),
         }
     }
 
@@ -180,22 +185,52 @@ impl EvalSandbox {
         key: &str,
         max_turns: usize,
         max_chars: usize,
+        compact: bool,
     ) -> ConversationContext {
+        let scope = (workflow_name.to_string(), key.to_string());
         let mut turns = self
             .conversation_turns
             .lock()
             .ok()
-            .and_then(|g| g.get(&(workflow_name.to_string(), key.to_string())).cloned())
+            .and_then(|g| g.get(&scope).cloned())
             .unwrap_or_default();
-        if max_turns > 0 && turns.len() > max_turns {
+        let stored_summary = if compact {
+            self.conversation_summaries
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&scope).cloned())
+        } else {
+            None
+        };
+        let evicted = if max_turns > 0 && turns.len() > max_turns {
             let drain_count = turns.len() - max_turns;
-            turns.drain(..drain_count);
-        }
+            turns.drain(..drain_count).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let summary = if !compact {
+            None
+        } else if evicted.is_empty() {
+            stored_summary
+        } else {
+            let folded = fold_turns_into_rolling_summary(
+                stored_summary.as_deref(),
+                &evicted,
+                DEFAULT_MAX_CONVERSATION_SUMMARY_CHARS,
+            );
+            if folded.trim().is_empty() {
+                None
+            } else {
+                Some(folded)
+            }
+        };
         ConversationContext {
             key: key.to_string(),
             owner_workflow: workflow_name.to_string(),
             max_chars,
             turns,
+            summary,
+            compact,
         }
     }
 
@@ -211,10 +246,10 @@ impl EvalSandbox {
         at: &str,
         max_turns: usize,
     ) {
+        let scope = (workflow_name.to_string(), key.to_string());
+        let mut evicted = Vec::new();
         if let Ok(mut guard) = self.conversation_turns.lock() {
-            let entry = guard
-                .entry((workflow_name.to_string(), key.to_string()))
-                .or_default();
+            let entry = guard.entry(scope.clone()).or_default();
             let next_idx = entry.iter().map(|t| t.turn_index).max().unwrap_or(0) + 1;
             entry.push(ConversationTurnView {
                 turn_index: next_idx,
@@ -226,7 +261,20 @@ impl EvalSandbox {
             });
             if max_turns > 0 && entry.len() > max_turns {
                 let drain_count = entry.len() - max_turns;
-                entry.drain(..drain_count);
+                evicted = entry.drain(..drain_count).collect();
+            }
+        }
+        if !evicted.is_empty()
+            && let Ok(mut sum_guard) = self.conversation_summaries.lock()
+        {
+            let prev = sum_guard.get(&scope).map(String::as_str);
+            let next_summary = fold_turns_into_rolling_summary(
+                prev,
+                &evicted,
+                DEFAULT_MAX_CONVERSATION_SUMMARY_CHARS,
+            );
+            if !next_summary.is_empty() {
+                sum_guard.insert(scope, next_summary);
             }
         }
     }

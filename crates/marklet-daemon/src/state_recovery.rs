@@ -21,7 +21,7 @@ use marklet_core::engine::runner::{
     execute_workflow_run_with_options, run_candidate_promote_approval_run,
     CandidatePromoteApprovalParams, ExecuteRunParams, RecoveryLaunchContext, RunExecutionOptions,
 };
-use marklet_core::evolution::{get_candidate, CandidateStatus};
+use marklet_core::evolution::{get_candidate, resolve_evolution_chat_model, CandidateStatus};
 use marklet_core::store::turso::ExpiredRunRecord;
 use tokio_util::sync::CancellationToken;
 
@@ -280,7 +280,7 @@ impl DaemonState {
             }
         };
 
-        let workflow = match self
+        let mut workflow = match self
             .resolve_workflow_for_recovery(
                 &item.run.workspace_id,
                 &item.run.workflow_name,
@@ -309,6 +309,14 @@ impl DaemonState {
             self.adopt_evolve_revert_run(item, rt, workflow).await;
             return;
         }
+
+        self.hydrate_recovered_builtin_workflow_model(
+            &trace_id,
+            &item.run.input_json,
+            &rt,
+            &mut workflow,
+        )
+        .await;
 
         let queued_ticket = if let Some(ref conv_key) = item.run.conversation_key {
             if workflow.conversation.is_some() {
@@ -620,7 +628,7 @@ impl DaemonState {
             }
         };
 
-        let workflow = match self
+        let mut workflow = match self
             .resolve_workflow_for_recovery(
                 &item.run.workspace_id,
                 &item.run.workflow_name,
@@ -642,6 +650,14 @@ impl DaemonState {
                 return;
             }
         };
+
+        self.hydrate_recovered_builtin_workflow_model(
+            &trace_id,
+            &item.run.input_json,
+            &rt,
+            &mut workflow,
+        )
+        .await;
 
         let queued_ticket = if let Some(ref conv_key) = item.run.conversation_key {
             if workflow.conversation.is_some() {
@@ -768,6 +784,40 @@ impl DaemonState {
             let mut guard = state_c.running_cancels.write().await;
             guard.remove(&trace_id_c);
         });
+    }
+
+    /// Restores the model alias on recovered `builtin.*` runs so recovery works without `default:` in `models.yaml`.
+    async fn hydrate_recovered_builtin_workflow_model(
+        &self,
+        trace_id: &str,
+        input_json: &serde_json::Value,
+        rt: &WorkspaceRuntime,
+        workflow: &mut ParsedWorkflow,
+    ) {
+        if !workflow.is_builtin || workflow.model.is_some() {
+            return;
+        }
+        if let Ok(Some(detail)) = self.store.get_run_detail(trace_id).await
+            && let Some(prev_model) = detail
+                .steps
+                .iter()
+                .rev()
+                .filter_map(|s| s.model.as_deref().map(str::trim))
+                .find(|m| !m.is_empty() && rt.models.contains_key(*m))
+        {
+            workflow.model = Some(prev_model.to_string());
+            return;
+        }
+        workflow.model = resolve_evolution_chat_model(
+            None,
+            rt.default_model.as_deref(),
+            &rt.models,
+            &rt.resolver,
+            Some(Path::new(&rt.workspace.path)),
+            input_json.get("target_workflow").and_then(|v| v.as_str()),
+            "`model`",
+        )
+        .ok();
     }
 
     async fn resolve_workflow_for_recovery(

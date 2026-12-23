@@ -432,6 +432,14 @@ pub fn lookup_path_in_scope<'a>(
                     .unwrap_or(Value::Null),
             ));
         }
+        if rest == "summary" {
+            return Some(Cow::Owned(Value::String(
+                ctx.conversation
+                    .as_ref()
+                    .and_then(|c| c.summary.clone())
+                    .unwrap_or_default(),
+            )));
+        }
         if rest == "turns" {
             return Some(Cow::Owned(
                 ctx.conversation

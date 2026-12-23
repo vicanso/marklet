@@ -264,6 +264,7 @@ pub(super) async fn execute_llm_attempt(
     let mut reasoning_parts: Vec<String> = Vec::new();
     let mut attempt_tool_calls: Vec<ToolCallTrace> = Vec::new();
     let mut attempt_usage = TokenUsage::default();
+    let mut last_token_calibration: Option<(u64, u64)> = None;
 
     let max_rounds = params.workflow.max_tool_steps.max(1);
     for round in 0..=max_rounds {
@@ -305,6 +306,19 @@ pub(super) async fn execute_llm_attempt(
         } else {
             allowed_tools.clone()
         };
+
+        let (compacted_msgs, did_compact) =
+            crate::llm::compaction::maybe_proactively_compact_messages(
+                &messages,
+                &active_tools,
+                &m_cfg,
+                last_token_calibration,
+            );
+        if did_compact {
+            messages = compacted_msgs;
+        }
+        let round_estimated_tokens =
+            crate::llm::compaction::estimate_request_tokens(&messages, &active_tools);
 
         let llm_pos = format!("{attempt_prefix}/llm:r{round}");
         let comp_res_opt: Option<Result<LlmCompletionResponse, String>> = match journal.lookup_call(
@@ -405,6 +419,10 @@ pub(super) async fn execute_llm_attempt(
                 break;
             }
             Ok(resp) => {
+                if resp.usage.prompt_tokens > 0 && round_estimated_tokens > 0 {
+                    last_token_calibration =
+                        Some((resp.usage.prompt_tokens, round_estimated_tokens));
+                }
                 attempt_usage.add(&resp.usage);
                 run.total_tokens.add(&resp.usage);
                 run_token_delta.add(&resp.usage);

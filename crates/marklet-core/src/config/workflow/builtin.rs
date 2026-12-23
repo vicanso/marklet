@@ -240,7 +240,7 @@ Instructions:
 5. Provide complete file contents for every entry in `files_to_write`.
 6. If the requirement is genuinely ambiguous and cannot be safely resolved from workspace context and no clarification has been given yet, set `action` to `"clarify"` and ask a concise `clarification_question` with empty `files_to_write` and `files_to_delete`.
 7. If the requirement or operator clarification states that this request was a test, should be ignored/cancelled, or requires no workflow modifications, set `action` to `"cancel"`, explain why in `summary`, and leave `files_to_write` and `files_to_delete` empty. Never submit empty `files_to_write` and `files_to_delete` with `action: "apply"`.
-8. Otherwise set `action` to `"apply"`, supply a clear `summary`, populate `files_to_write` and `files_to_delete`, and optionally provide a JSON object string in `trial_input_json` for L3 trial verification (or `""` if existing run inputs or schema defaults suffice).
+8. Otherwise set `action` to `"apply"`, supply a clear `summary`, populate `files_to_write` and `files_to_delete`, and optionally provide a JSON object string in `trial_input_json` for L3 trial verification (or `""` if existing run inputs or schema defaults suffice). If `readonly_context.default_model` is `null`, ensure any created or modified workflow or step of `type: llm` explicitly declares `model` (such as `readonly_context.optimizer_model`).
 9. If prior verification reported L1, L2, or L3 failures in the context above, fix every reported error in your next proposal.
 
 ## ask_clarification

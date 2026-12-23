@@ -159,6 +159,7 @@ async fn mock_provider_embedding_is_deterministic() {
         model_id: "mock-embed".to_string(),
         structured_output: StructuredOutputMode::Auto,
         temperature: None,
+        context_window: None,
         headers: BTreeMap::new(),
         pricing: None,
     };
