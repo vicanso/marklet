@@ -239,7 +239,8 @@ export function cleanSingleLinePreview(text?: string | null): string {
   const sample = text.length > 600 ? text.slice(0, 600) : text;
   return sample
     .replace(/^[#>*\s]+/gm, "")
-    .replace(/[`*_~]+/g, "")
+    .replace(/(^|[^A-Za-z0-9_`])(___|__|_)(?=\S)([\s\S]*?\S)\2(?=[^A-Za-z0-9_`]|$)/g, "$1$3")
+    .replace(/[`*~]+/g, "")
     .replace(/\s+/g, " ")
     .trim();
 }

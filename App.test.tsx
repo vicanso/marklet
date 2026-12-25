@@ -2252,6 +2252,14 @@ test("formatIntComma, formatTokenUsageParts, and computeEffectiveRunMetrics form
   expect(parts[3] === "reasoning 733" || parts[3] === "推理 733").toBe(true);
 
   expect(cleanSingleLinePreview("## Summary\n`check` **ok**")).toBe("Summary check ok");
+  expect(
+    cleanSingleLinePreview(
+      "ERROR: Error: kv_invalid_ttl: duration `45d` exceeds maximum allowed 2592000000ms",
+    ),
+  ).toBe("ERROR: Error: kv_invalid_ttl: duration 45d exceeds maximum allowed 2592000000ms");
+  expect(
+    cleanSingleLinePreview("_italic_ and __bold__ keep trace_id, global.__marklet_kv_set, and `__init__`"),
+  ).toBe("italic and bold keep trace_id, global.__marklet_kv_set, and __init__");
   expect(localizeOriginKind("schedule", { kind: "schedule" }).length).toBeGreaterThan(0);
   expect(formatLocalClock("2026-12-03T13:34:05Z", true)).toMatch(/^\d{2}:\d{2}:\d{2}$/);
 
