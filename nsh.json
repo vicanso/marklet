@@ -40,7 +40,7 @@
     "marklet-native": {
       "path": "ext/marklet-native"
     },
-    "nsh-icon": "^0.2.5",
-    "nsh-icon-lucide": "^0.2.5"
+    "nsh-icon": "^0.2.6",
+    "nsh-icon-lucide": "^0.2.6"
   }
 }

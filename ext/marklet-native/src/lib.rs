@@ -193,13 +193,11 @@ impl MarkletNative {
     /// Opens the native cross-platform folder picker dialog and returns the selected
     /// directory path, or `null` if cancelled or unavailable.
     pub async fn pick_directory() -> Result<Option<String>, String> {
-        let picked = nsh_core::prelude::pick_paths(
-            nsh_core::file_dialog::OpenDialog::folders().title("Select Marklet Workspace Directory"),
-        )
-        .await?;
-        Ok(picked
-            .and_then(|mut paths| paths.drain(..).next())
-            .map(|p| p.to_string_lossy().into_owned()))
+        let picked = nsh_core::file_dialog::FileDialog::new()
+            .title("Select Marklet Workspace Directory")
+            .open_folder()
+            .await?;
+        Ok(picked.map(|p| p.to_string_lossy().into_owned()))
     }
 
     /// Reveals an existing local file or directory in the OS file manager (Finder / Explorer / etc.).

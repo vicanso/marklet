@@ -1,4 +1,4 @@
-import { isAvailable as desktopAvailable, pickSavePath } from "nsh/desktop";
+import { FileDialog, isAvailable as desktopAvailable } from "nsh/desktop";
 import { MarkletNative } from "marklet-native";
 import { L } from "./i18n";
 import { pushToast } from "../ui";
@@ -68,7 +68,7 @@ export async function exportTextWithSaveDialog(opts: {
 }): Promise<string | null> {
   if (!desktopAvailable) return null;
   try {
-    const dest = await pickSavePath({
+    const dest = await FileDialog.saveFile({
       title: opts.title ?? L("Export Markdown Copy", "导出 Markdown 副本"),
       fileName: opts.fileName,
       directory: opts.directory ?? undefined,
