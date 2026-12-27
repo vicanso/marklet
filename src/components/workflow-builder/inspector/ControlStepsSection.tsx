@@ -3,6 +3,7 @@ import { L } from "../../../lib/i18n";
 import type { EditableWorkflowDoc, InputFieldSchemaRow } from "../../../lib/workflowSerializer";
 import type { StepDefinition } from "../../../store/types";
 import {
+  ActionSurface,
   alpha,
   Button,
   cardEdge,
@@ -244,8 +245,7 @@ export function ControlStepsSection(props: ControlStepsSectionProps) {
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
                 <Each of={branchOnChips()} key={(c) => c}>
                   {(chip) => (
-                    <View
-                      role="button"
+                    <ActionSurface
                       accessibilityLabel={chip()}
                       onPress={() => props.onUpdateStep((s) => ({ ...s, on: chip() }))}
                       hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
@@ -261,7 +261,7 @@ export function ControlStepsSection(props: ControlStepsSectionProps) {
                       <Text style={{ fontFamily: mono, fontSize: 11.5, color: colors.code }}>
                         {chip()}
                       </Text>
-                    </View>
+                    </ActionSurface>
                   )}
                 </Each>
               </View>

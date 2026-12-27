@@ -16,6 +16,7 @@ import {
 import {
   AlertDialog,
   Command,
+  type CommandEntry,
   type CommandItem,
   Dialog as BaseDialog,
   Menu as BaseMenu,
@@ -462,6 +463,101 @@ export async function confirmDestructiveAction(opts: {
   return res.action === "confirm";
 }
 
+/** Searchable grouped command list wrapping `nsh/base`'s `Command` with Marklet chrome tokens. */
+export function CommandList(props: {
+  items: CommandItem[];
+  query?: string;
+  defaultQuery?: string;
+  onQueryChange?: (query: string) => void;
+  onSelect?: (id: string) => void;
+  onCancel?: () => void;
+  autoFocus?: boolean;
+  placeholder?: string;
+  emptyText?: string;
+  maxHeight?: number;
+  compact?: boolean;
+  testID?: string;
+  accessibilityLabel?: string;
+  searchAccessibilityLabel?: string;
+  renderItem?: (entry: CommandEntry) => JSX.Element;
+  style?: ViewStyle;
+}) {
+  const compact = () => Boolean(props.compact);
+
+  return (
+    <Command
+      testID={props.testID}
+      items={props.items}
+      query={props.query}
+      defaultQuery={props.defaultQuery}
+      autoFocus={props.autoFocus}
+      placeholder={props.placeholder ?? L("Search commands…", "搜索命令…")}
+      accessibilityLabel={props.accessibilityLabel ?? L("Commands", "命令列表")}
+      searchAccessibilityLabel={props.searchAccessibilityLabel ?? L("Filter commands", "筛选命令")}
+      onQueryChange={props.onQueryChange ? (e) => props.onQueryChange?.(e.query) : undefined}
+      onSelect={props.onSelect ? (e) => props.onSelect?.(e.id) : undefined}
+      onCancel={props.onCancel}
+      searchPrefix={<Icon name="search" size={compact() ? 14 : 15} tint={colors.faint} />}
+      searchBarStyle={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: compact() ? 8 : 10,
+        paddingHorizontal: compact() ? 11 : 14,
+        height: compact() ? 38 : 46,
+        borderBottomWidth: 0.5,
+        borderBottomColor: colors.line,
+      }}
+      searchStyle={{
+        flex: 1,
+        color: colors.text,
+        placeholderColor: colors.faint,
+        fontSize: compact() ? 13 : 14.5,
+        backgroundColor: "transparent",
+      }}
+      listStyle={{ maxHeight: props.maxHeight ?? 340, padding: 6 }}
+      itemClass="group rounded-[7px] focus:bg-accent hover:bg-accent/60 disabled:opacity-45"
+      groupStyle={{
+        paddingHorizontal: 8,
+        paddingTop: compact() ? 6 : 10,
+        paddingBottom: 4,
+        fontSize: 11,
+        letterSpacing: tracking.eyebrow,
+        fontWeight: "600",
+        color: colors.faint,
+      }}
+      separatorStyle={{ height: 0.5, marginVertical: 4, marginHorizontal: 6, backgroundColor: colors.line }}
+      renderItem={
+        props.renderItem ??
+        ((entry) => (
+          <View
+            style={{
+              height: 34,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              paddingHorizontal: 10,
+            }}
+          >
+            <Text style={{ flex: 1, fontSize: 13.5, color: colors.text, numberOfLines: 1 }}>{entry.label}</Text>
+            <If when={entry.shortcutLabel}>
+              <Kbd keys={entry.shortcutLabel!} />
+            </If>
+          </View>
+        ))
+      }
+      empty={
+        <View style={{ padding: compact() ? 18 : 24, alignItems: "center" }}>
+          <Text style={{ fontSize: compact() ? 13 : 13.5, color: colors.faint }}>
+            {props.emptyText ?? L("No matching commands", "没有匹配的命令")}
+          </Text>
+        </View>
+      }
+      style={props.style}
+    />
+  );
+}
+
 /** Centered command palette modal for quick workspace jumps & actions. */
 export function CommandPalette(props: {
   open: boolean;
@@ -513,80 +609,27 @@ export function CommandPalette(props: {
             ...presence.style,
           }}
         >
-          <Command
+          <CommandList
             items={props.items}
             query={query()}
             autoFocus
             placeholder={props.placeholder ?? L("Search commands, workflows, runs…", "搜索命令、工作流、运行记录…")}
+            emptyText={props.emptyText ?? L("No matching commands", "没有匹配的命令")}
             accessibilityLabel={props.accessibilityLabel ?? L("Command Palette", "命令面板")}
             searchAccessibilityLabel={props.searchAccessibilityLabel ?? L("Filter commands", "筛选命令")}
-            onQueryChange={(e) => {
-              lastQuery = e.query;
-              query.set(e.query);
+            onQueryChange={(q) => {
+              lastQuery = q;
+              query.set(q);
             }}
-            onSelect={(e) => {
+            onSelect={(id) => {
               resetQuery();
               props.onOpenChange(false);
-              props.onSelect?.(e.id);
+              props.onSelect?.(id);
             }}
             onCancel={() => {
               resetQuery();
               props.onOpenChange(false);
             }}
-            searchPrefix={<Icon name="search" size={15} tint={colors.faint} />}
-            searchBarStyle={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 10,
-              paddingHorizontal: 14,
-              height: 46,
-              borderBottomWidth: 0.5,
-              borderBottomColor: colors.line,
-            }}
-            searchStyle={{
-              flex: 1,
-              color: colors.text,
-              fontSize: 14.5,
-              backgroundColor: "transparent",
-            }}
-            listStyle={{ maxHeight: 340, padding: 6 }}
-            groupStyle={{
-              paddingHorizontal: 10,
-              paddingTop: 10,
-              paddingBottom: 4,
-              fontSize: 11.5,
-              letterSpacing: tracking.eyebrow,
-              fontWeight: "600",
-              color: colors.faint,
-            }}
-            separatorStyle={{ height: 0.5, marginVertical: 4, marginHorizontal: 8, backgroundColor: colors.line }}
-            renderItem={(entry) => (
-              <View
-                hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-                style={{
-                  height: 34,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  paddingHorizontal: 10,
-                  borderRadius: corner.item,
-                  borderCurve: "continuous",
-                }}
-              >
-                <Text style={{ flex: 1, fontSize: 13.5, color: colors.text, numberOfLines: 1 }}>{entry.label}</Text>
-                <If when={entry.shortcutLabel}>
-                  <Kbd keys={entry.shortcutLabel!} />
-                </If>
-              </View>
-            )}
-            empty={
-              <View style={{ padding: 24, alignItems: "center" }}>
-                <Text style={{ fontSize: 13.5, color: colors.faint }}>
-                  {props.emptyText ?? L("No matching commands", "没有匹配的命令")}
-                </Text>
-              </View>
-            }
           />
         </View>
       </BaseDialog>
@@ -618,4 +661,4 @@ export function DropdownMenu(props: {
   );
 }
 
-export type { CommandItem };
+export type { CommandEntry, CommandItem };

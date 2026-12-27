@@ -45,6 +45,8 @@ import {
   pushToast,
   Segmented,
   Spinner,
+  SplitPane,
+  SplitPaneGroup,
   tints,
 } from "../ui";
 import { CandidateDiffList, CandidateVerificationSummary } from "./CandidateReviewSection";
@@ -469,25 +471,23 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
         {/* Master-Detail Area */}
         <View
           style={{
-            flexDirection: "row",
-            gap: 12,
             height: 440,
             minHeight: 360,
+            borderRadius: corner.field,
+            borderCurve: "continuous",
+            borderWidth: 1,
+            borderColor: cardEdge(),
+            overflow: "hidden",
           }}
         >
-          {/* Left: RevisionSummary List */}
-          <View
-            style={{
-              width: 280,
-              flexShrink: 0,
-              borderRadius: corner.field,
-              borderCurve: "continuous",
-              borderWidth: 1,
-              borderColor: cardEdge(),
-              backgroundColor: colors.inset,
-              overflow: "hidden",
-            }}
-          >
+          <SplitPaneGroup axis="horizontal">
+            {/* Left: RevisionSummary List */}
+            <SplitPane
+              size={280}
+              minSize={220}
+              maxSize={380}
+              style={{ backgroundColor: colors.inset }}
+            >
             <If
               when={!isRevisionsLoading() || revisionsList().length > 0}
               else={
@@ -613,21 +613,13 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
                 </Scroll>
               </If>
             </If>
-          </View>
+            </SplitPane>
 
-          {/* Right: RevisionDetail or Staged Revert Candidate Review */}
-          <View
-            style={{
-              flex: 1,
-              minWidth: 0,
-              borderRadius: corner.field,
-              borderCurve: "continuous",
-              borderWidth: 1,
-              borderColor: cardEdge(),
-              backgroundColor: colors.background,
-              overflow: "hidden",
-            }}
-          >
+            {/* Right: RevisionDetail or Staged Revert Candidate Review */}
+            <SplitPane
+              minSize={360}
+              style={{ minWidth: 0, backgroundColor: colors.background }}
+            >
             <If
               when={Boolean(currentStagedCandidate())}
               else={
@@ -934,7 +926,8 @@ export function WorkflowRevisionsDialog(props: WorkflowRevisionsDialogProps) {
                 );
               }}
             </If>
-          </View>
+            </SplitPane>
+          </SplitPaneGroup>
         </View>
       </View>
     </ModalDialog>

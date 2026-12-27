@@ -7,6 +7,7 @@ import type {
   WorkflowSummary,
 } from "../../../store/types";
 import {
+  ActionSurface,
   alpha,
   Badge,
   Button,
@@ -282,8 +283,7 @@ export function ToolBasicSection(props: ToolBasicSectionProps) {
                           {(chip, chipIdx) => {
                             const isActive = () => draftValue() === chip();
                             return (
-                              <View
-                                role="button"
+                              <ActionSurface
                                 testID={`wf-tool-arg-chip-${entry().key}-${chipIdx()}`}
                                 accessibilityLabel={chip()}
                                 onPress={() => {
@@ -343,7 +343,7 @@ export function ToolBasicSection(props: ToolBasicSectionProps) {
                                 >
                                   {chip()}
                                 </Text>
-                              </View>
+                              </ActionSurface>
                             );
                           }}
                         </Each>
@@ -446,8 +446,7 @@ export function SubworkflowBasicSection(props: SubworkflowBasicSectionProps) {
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             <Each of={workspaceWorkflowOptions()} key={(opt) => opt.value}>
               {(opt) => (
-                <View
-                  role="button"
+                <ActionSurface
                   accessibilityLabel={opt().value}
                   onPress={() =>
                     props.onUpdateStep((s) => ({ ...s, workflow: opt().value }))
@@ -481,7 +480,7 @@ export function SubworkflowBasicSection(props: SubworkflowBasicSectionProps) {
                   <Text style={{ fontFamily: mono, fontSize: 11.5, color: colors.code }}>
                     {opt().value}
                   </Text>
-                </View>
+                </ActionSurface>
               )}
             </Each>
           </View>

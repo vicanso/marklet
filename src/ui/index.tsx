@@ -205,47 +205,45 @@ export function Inset(props: { gap?: number; padding?: number; children: JSX.Ele
 
 /** A row inside an inset, with a hairline above all but the first. */
 export function Row(props: { first?: boolean; onPress?: () => void; children: JSX.Element }) {
-  return (
-    <View
-      onPress={props.onPress}
-      role={props.onPress ? "button" : undefined}
-      hoverStyle={
-        props.onPress
-          ? { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
-          : undefined
-      }
-      activeStyle={
-        props.onPress
-          ? reduceMotion()
+  const sharedStyle: ViewStyle = {
+    minHeight: density.row,
+    paddingVertical: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    borderTopWidth: props.first ? 0 : 1,
+    borderTopColor: colors.line,
+  };
+
+  if (props.onPress) {
+    return (
+      <BaseButton
+        onPress={props.onPress}
+        hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+        activeStyle={
+          reduceMotion()
             ? { backgroundColor: colors.raised }
             : { backgroundColor: colors.raised, transform: [{ scale: press.row }] }
-          : undefined
-      }
-      focusVisibleStyle={props.onPress ? focusRing() : undefined}
-      style={{
-        minHeight: density.row,
-        paddingVertical: 8,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 12,
-        borderTopWidth: props.first ? 0 : 1,
-        borderTopColor: colors.line,
-        ...(props.onPress
-          ? {
-              transitionProperty: reduceMotion()
-                ? "background-color"
-                : "background-color, transform",
-              transitionDuration: duration.press,
-              transitionTimingFunction: reduceMotion()
-                ? "ease-out"
-                : springTiming(spring.press),
-            }
-          : {}),
-      }}
-    >
-      {props.children}
-    </View>
-  );
+        }
+        focusVisibleStyle={focusRing()}
+        style={{
+          ...sharedStyle,
+          cursor: "default",
+          transitionProperty: reduceMotion()
+            ? "background-color"
+            : "background-color, transform",
+          transitionDuration: duration.press,
+          transitionTimingFunction: reduceMotion()
+            ? "ease-out"
+            : springTiming(spring.press),
+        }}
+      >
+        {props.children}
+      </BaseButton>
+    );
+  }
+
+  return <View style={sharedStyle}>{props.children}</View>;
 }
 
 /** A ring turning with its top arc in `tint`: work going on. */

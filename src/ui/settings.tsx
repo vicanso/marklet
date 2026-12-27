@@ -1,7 +1,7 @@
 /** Settings: a titled group of items, each item a row that answers the pointer. */
 import type { JSX, ViewStyle } from "nsh";
 import { reduceMotion, Text, View } from "nsh";
-import { Radio, RadioGroup } from "nsh/base";
+import { Button as BaseButton, Radio, RadioGroup } from "nsh/base";
 import { getHighContrast } from "../lib/preferences";
 import { Icon } from "./icons";
 import { alpha, colors, focusRing, spring, springTiming } from "./theme";
@@ -76,47 +76,49 @@ export function SettingsItem(props: {
   onPress?: () => void;
   children: JSX.Element;
 }) {
-  return (
-    <View
-      testID={props.testID}
-      onPress={props.onPress}
-      role={props.onPress ? "button" : undefined}
-      hoverStyle={
-        props.onPress
-          ? { backgroundColor: alpha(colors.text, fill.ghostHover / 2) }
-          : undefined
-      }
-      activeStyle={
-        props.onPress
-          ? reduceMotion()
+  const sharedStyle: ViewStyle = {
+    gap: props.compact ? 10 : 12,
+    paddingHorizontal: props.compact ? 14 : 16,
+    paddingVertical: props.compact ? 10 : 14,
+    borderTopWidth: props.first ? 0 : 1,
+    borderTopColor: cardEdge(),
+  };
+
+  if (props.onPress) {
+    return (
+      <BaseButton
+        testID={props.testID}
+        onPress={props.onPress}
+        hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
+        activeStyle={
+          reduceMotion()
             ? { backgroundColor: alpha(colors.text, fill.ghostPress / 2) }
             : {
                 backgroundColor: alpha(colors.text, fill.ghostPress / 2),
                 transform: [{ scale: press.row }],
               }
-          : undefined
-      }
-      focusVisibleStyle={props.onPress ? focusRing() : undefined}
-      style={{
-        gap: props.compact ? 10 : 12,
-        paddingHorizontal: props.compact ? 14 : 16,
-        paddingVertical: props.compact ? 10 : 14,
-        borderTopWidth: props.first ? 0 : 1,
-        borderTopColor: cardEdge(),
-        ...(props.onPress
-          ? {
-              transitionProperty: reduceMotion()
-                ? "background-color"
-                : "background-color, transform",
-              transitionDuration: duration.press,
-              transitionTimingFunction: reduceMotion()
-                ? "ease-out"
-                : springTiming(spring.press),
-            }
-          : {}),
-        ...props.style,
-      }}
-    >
+        }
+        focusVisibleStyle={focusRing()}
+        style={{
+          ...sharedStyle,
+          cursor: "default",
+          transitionProperty: reduceMotion()
+            ? "background-color"
+            : "background-color, transform",
+          transitionDuration: duration.press,
+          transitionTimingFunction: reduceMotion()
+            ? "ease-out"
+            : springTiming(spring.press),
+          ...props.style,
+        }}
+      >
+        {props.children}
+      </BaseButton>
+    );
+  }
+
+  return (
+    <View testID={props.testID} style={{ ...sharedStyle, ...props.style }}>
       {props.children}
     </View>
   );

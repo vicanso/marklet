@@ -36,6 +36,7 @@ import {
   Indicator,
   Input,
   Kbd,
+  LogTerminal,
   menuGlass,
   Popover,
   projectMomentum,
@@ -48,6 +49,7 @@ import {
   SettingsGroup,
   SettingsItem,
   Sheet,
+  ShortcutField,
   spring,
   Switch,
   Table,
@@ -616,6 +618,7 @@ export function UiGalleryPage() {
   const textareaVal = signal('{\n  "order_id": "ORD-2026001"\n}');
   const selectVal = signal<string | null>("after_sale_qa");
   const comboVal = signal("Asia/Shanghai");
+  const shortcutVal = signal("mod+shift+k");
   const switchVal = signal(true);
   const segVal = signal<"all" | "waiting" | "running">("all");
   const checkPrimary = signal(true);
@@ -769,6 +772,13 @@ export function UiGalleryPage() {
             />
           </Field>
           <Textarea value={textareaVal()} monospace onChange={(val) => textareaVal.set(val)} />
+          <Field label={L("Keyboard shortcut", "快捷键录制")} description={L("Click to capture any chord cleanly via ShortcutInput.", "点击即可直接录制组合键（基于 ShortcutInput）。")}>
+            <ShortcutField
+              testID="gallery-shortcut-field"
+              value={shortcutVal()}
+              onChange={(v) => shortcutVal.set(v)}
+            />
+          </Field>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
             <Text style={{ fontSize: 13.5, color: colors.text }}>{L("Auto-expand last step", "自动展开最后一步")}</Text>
             <Switch checked={switchVal()} onChange={(v) => switchVal.set(v)} />
@@ -1248,6 +1258,20 @@ export function UiGalleryPage() {
             )}
           </Text>
         </Sheet>
+      </Section>
+
+      <Section
+        title={L("Service Log Terminal", "服务终端日志")}
+        note="LogTerminal · Terminal readOnly · ANSI scrollback"
+      >
+        <LogTerminal
+          testID="gallery-log-terminal"
+          lines={[
+            "\x1b[32m✓\x1b[0m [daemon] starter-workspace ready (port 8787)",
+            "\x1b[36mℹ\x1b[0m [mcp] registered 4 workspace tools",
+            "\x1b[33m!\x1b[0m [cache] warming vector index (128 docs)",
+          ]}
+        />
       </Section>
 
       <Section

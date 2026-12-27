@@ -1,13 +1,16 @@
-import { effect, keymap, platform, reduceMotion, Scroll, signal, Text, View } from "nsh";
+import { platform, reduceMotion, signal, Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import { stepTypeLabel } from "../../lib/workflowI18n";
 import type { EditableWorkflowDoc } from "../../lib/workflowSerializer";
 import type { StepDefinition, UnifiedToolInfo, WorkflowSummary } from "../../store/types";
 import {
+  ActionSurface,
   alpha,
   Badge,
   cardEdge,
   colors,
+  CommandList,
+  type CommandItem,
   corner,
   duration,
   fill,
@@ -17,8 +20,6 @@ import {
   mono,
   Popover,
   press,
-  SearchField,
-  Separator,
   spring,
   springTiming,
   tints,
@@ -84,6 +85,22 @@ function toolPriority(t: UnifiedToolInfo): number {
   return 4;
 }
 
+type PickerEntry =
+  | {
+      kind: "step";
+      id: string;
+      group: string;
+      item: PickerItem;
+    }
+  | {
+      kind: "tool";
+      id: string;
+      testID: string;
+      group: string;
+      tool: UnifiedToolInfo;
+      onPick: () => void;
+    };
+
 /**
  * Unified `"+"` insertion button opening a searchable Popover with Actions (including
  * 1-click workspace/connection tools), Controls (Branch/End), and Common Patterns (`Loop evaluate`).
@@ -92,7 +109,6 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
   const open = signal(false);
   const hovered = signal(false);
   const query = signal("");
-  const highlightedIdx = signal(0);
   const isTouchDevice = platform.os === "ios" || platform.os === "android";
 
   const workflowNames = () =>
@@ -234,73 +250,57 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
     });
   };
 
-  const filteredActions = () =>
-    filterByQuery(actionItems(), (it) => `${it.title} ${it.subtitle} ${it.keywords}`);
+  const pickerEntries = (): PickerEntry[] => {
+    const actionsGroup = L("Actions", "执行动作");
+    const controlsGroup = L("Controls", "流程控制");
+    const patternsGroup = L("Common Patterns", "常用编排模式");
+    const toolsGroup = L("Workspace & Connection Tools", "快速绑定工具");
 
-  const filteredControls = () =>
-    filterByQuery(controlItems(), (it) => `${it.title} ${it.subtitle} ${it.keywords}`);
-
-  const filteredPatterns = () =>
-    filterByQuery(patternItems(), (it) => `${it.title} ${it.subtitle} ${it.keywords}`);
-
-  const filteredTools = () => {
-    const matching = filterByQuery(
-      sortedTools(),
-      (t) => `${t.name} ${t.display_name ?? ""} ${t.description ?? ""} ${toolSourceTag(t)}`,
-    );
-    return query().trim() ? matching : matching.slice(0, 8);
+    return [
+      ...actionItems().map((item) => ({ kind: "step" as const, id: item.id, group: actionsGroup, item })),
+      ...controlItems().map((item) => ({ kind: "step" as const, id: item.id, group: controlsGroup, item })),
+      ...patternItems().map((item) => ({ kind: "step" as const, id: item.id, group: patternsGroup, item })),
+      ...sortedTools().map((tool) => ({
+        kind: "tool" as const,
+        id: `tool:${tool.name}`,
+        testID: `wf-insert-pick-tool-${tool.name}`,
+        group: toolsGroup,
+        tool,
+        onPick: () => pickSpecificTool(tool),
+      })),
+    ];
   };
 
-  const totalMatches = () =>
-    filteredActions().length +
-    filteredControls().length +
-    filteredPatterns().length +
-    filteredTools().length;
-
-  const selectableEntries = (): { id: string; onPick: () => void }[] => [
-    ...filteredActions().map((it) => ({ id: it.id, onPick: it.onPick })),
-    ...filteredTools().map((t) => ({ id: `tool:${t.name}`, onPick: () => pickSpecificTool(t) })),
-    ...filteredControls().map((it) => ({ id: it.id, onPick: it.onPick })),
-    ...filteredPatterns().map((it) => ({ id: it.id, onPick: it.onPick })),
-  ];
-
-  const safeHighlightIdx = () => {
-    const count = selectableEntries().length;
-    if (count === 0) return -1;
-    return Math.max(0, Math.min(highlightedIdx(), count - 1));
+  const entryById = () => {
+    const map = new Map<string, PickerEntry>();
+    for (const entry of pickerEntries()) {
+      map.set(entry.id, entry);
+    }
+    return map;
   };
 
-  const activeEntryId = () => {
-    const idx = safeHighlightIdx();
-    const list = selectableEntries();
-    return idx >= 0 ? list[idx]?.id ?? null : null;
-  };
-
-  const pickHighlightedMatch = () => {
-    const idx = safeHighlightIdx();
-    const list = selectableEntries();
-    const target = idx >= 0 ? list[idx] : list[0];
-    target?.onPick();
-  };
-
-  effect(() => {
-    if (!open()) return;
-    return keymap.bind(
-      {
-        down: () => {
-          const count = selectableEntries().length;
-          if (count === 0) return;
-          highlightedIdx.set((safeHighlightIdx() + 1) % count);
-        },
-        up: () => {
-          const count = selectableEntries().length;
-          if (count === 0) return;
-          highlightedIdx.set((safeHighlightIdx() - 1 + count) % count);
-        },
-      },
-      { when: "always", repeat: true },
-    );
-  });
+  const commandItems = (): CommandItem[] =>
+    pickerEntries().map((entry) => {
+      if (entry.kind === "step") {
+        const it = entry.item;
+        return {
+          id: entry.id,
+          label: it.title,
+          group: entry.group,
+          keywords: [it.subtitle, it.keywords, ...(it.badge ? [it.badge] : [])],
+        };
+      }
+      const t = entry.tool;
+      const sourceTag = toolSourceTag(t);
+      const displayName = t.display_name?.trim() || "";
+      const desc = t.description?.trim() || "";
+      return {
+        id: entry.id,
+        label: displayName || t.name,
+        group: entry.group,
+        keywords: [t.name, desc, sourceTag, `${t.name} ${displayName} ${desc} ${sourceTag}`],
+      };
+    });
 
   const isTerminalSlot = () =>
     props.variant === "end" || props.variant === "empty";
@@ -324,95 +324,24 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
       ? `${props.testIDOverride}-search`
       : `wf-insert-search-${props.insertIndex}`;
 
-  const renderGroupRow = (item: () => PickerItem) => {
-    const highlighted = () => activeEntryId() === item().id;
-    return (
-      <View
-        role="button"
-        testID={item().testID}
-        accessibilityLabel={item().title}
-        accessibilityState={{ selected: highlighted() }}
-        onPress={() => item().onPick()}
-        hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-        activeStyle={
-          reduceMotion()
-            ? { backgroundColor: alpha(colors.text, fill.ghostPress) }
-            : {
-                backgroundColor: alpha(colors.text, fill.ghostPress),
-                transform: [{ scale: press.row }],
-              }
-        }
-        focusStyle={focusRing()}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 10,
-          paddingHorizontal: 8,
-          paddingVertical: 7,
-          borderRadius: corner.icon,
-          borderCurve: "continuous",
-          backgroundColor: highlighted() ? alpha(colors.text, fill.ghostHover) : "transparent",
-          transitionProperty: reduceMotion()
-            ? "background-color"
-            : "background-color, transform",
-          transitionDuration: duration.press,
-          transitionTimingFunction: reduceMotion()
-            ? "ease-out"
-            : springTiming(spring.press),
-        }}
-      >
-      <View
-        style={{
-          width: 26,
-          height: 26,
-          borderRadius: corner.icon,
-          borderCurve: "continuous",
-          backgroundColor: alpha(colors.text, fill.rest),
-          alignItems: "center",
-          justifyContent: "center",
-          flexShrink: 0,
-        }}
-      >
-        <Icon name={item().icon} size={14} tint={colors.text} />
-      </View>
-      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
-            {item().title}
-          </Text>
-          <If when={Boolean(item().badge)}>
-            <Badge size="sm" variant="info" label={item().badge!} />
-          </If>
-        </View>
-        <Text style={{ fontSize: 11.5, color: colors.muted, numberOfLines: 1 }}>
-          {item().subtitle}
-        </Text>
-      </View>
-    </View>
-    );
-  };
-
   return (
     <Popover
       open={open()}
       onOpenChange={(next) => {
         open.set(next);
-        highlightedIdx.set(0);
         if (!next) query.set("");
       }}
       placement="bottom"
       align="center"
-      minWidth={330}
+      minWidth={340}
       maxWidth={400}
-      padding={8}
+      padding={0}
       testID={popoverTestID()}
       accessibilityLabel={L("Insert workflow step", "插入工作流步骤")}
       trigger={
-        <View
-          role="button"
+        <ActionSurface
           testID={triggerTestID()}
           accessibilityLabel={triggerLabel()}
-          accessibilityState={{ expanded: open() }}
           onMouseEnter={() => hovered.set(true)}
           onMouseLeave={() => hovered.set(false)}
           hoverStyle={{ backgroundColor: tints.info, borderColor: alpha(colors.info, 0.45) }}
@@ -468,231 +397,158 @@ export function StepInsertPicker(props: StepInsertPickerProps) {
               : springTiming(spring.press),
           }}
         >
-          <Icon
-            name="plus"
-            size={props.compactTrigger ? 11 : 12}
-            tint={open() || hovered() ? colors.info : colors.muted}
-          />
-          <If when={Boolean(isTerminalSlot() || props.triggerText)}>
-            <Text
-              style={{
-                fontSize: props.triggerText ? 11.5 : 12,
-                fontWeight: "500",
-                color: open() || hovered() ? colors.info : colors.muted,
-              }}
-            >
-              {props.triggerText ??
-                (props.variant === "empty"
-                  ? L("Add first step", "添加第一个步骤")
-                  : L("Add step", "添加步骤"))}
-            </Text>
-          </If>
-        </View>
+          <>
+            <Icon
+              name="plus"
+              size={props.compactTrigger ? 11 : 12}
+              tint={open() || hovered() ? colors.info : colors.muted}
+            />
+            <If when={Boolean(isTerminalSlot() || props.triggerText)}>
+              <Text
+                style={{
+                  fontSize: props.triggerText ? 11.5 : 12,
+                  fontWeight: "500",
+                  color: open() || hovered() ? colors.info : colors.muted,
+                }}
+              >
+                {props.triggerText ??
+                  (props.variant === "empty"
+                    ? L("Add first step", "添加第一个步骤")
+                    : L("Add step", "添加步骤"))}
+              </Text>
+            </If>
+          </>
+        </ActionSurface>
       }
     >
-      <View style={{ gap: 8 }}>
-        <SearchField
-          testID={searchTestID()}
-          autoFocus={!isTouchDevice}
-          value={query()}
-          onChange={(v) => {
-            query.set(v);
-            highlightedIdx.set(0);
-          }}
-          onSubmit={pickHighlightedMatch}
-          onClear={() => {
-            query.set("");
-            highlightedIdx.set(0);
-          }}
-          placeholder={L("Search steps, tools, patterns…", "搜索步骤、工具或模式…")}
-          clearLabel={L("Clear search", "清空搜索")}
-        />
-
-        <Scroll style={{ maxHeight: 340 }}>
-          <View style={{ gap: 10, paddingVertical: 2 }}>
-            <If
-              when={totalMatches() > 0}
-              else={
-                <View style={{ paddingVertical: 18, alignItems: "center", gap: 4 }}>
-                  <Text style={{ fontSize: 13, color: colors.muted }}>
-                    {L("No matching steps or tools", "未找到匹配的步骤或工具")}
-                  </Text>
-                </View>
-              }
-            >
-              <If when={filteredActions().length > 0}>
-                <View style={{ gap: 2 }}>
-                  <Text
-                    style={{
-                      paddingHorizontal: 8,
-                      paddingBottom: 2,
-                      fontSize: 11,
-                      fontWeight: "600",
-                      color: colors.faint,
-                    }}
-                  >
-                    {L("Actions", "执行动作")}
-                  </Text>
-                  <Each of={filteredActions()} key={(it) => it.id}>
-                    {(it) => renderGroupRow(it)}
-                  </Each>
-                </View>
-              </If>
-
-              <If when={filteredTools().length > 0}>
-                <View style={{ gap: 2 }}>
-                  <Separator />
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      paddingHorizontal: 8,
-                      paddingTop: 4,
-                      paddingBottom: 2,
-                    }}
-                  >
-                    <Text style={{ fontSize: 11, fontWeight: "600", color: colors.faint }}>
-                      {L("Workspace & Connection Tools", "快速绑定工具")}
+      <CommandList
+        compact
+        testID={searchTestID()}
+        autoFocus={!isTouchDevice}
+        query={query()}
+        onQueryChange={(q) => query.set(q)}
+        items={commandItems()}
+        maxHeight={480}
+        placeholder={L("Search steps, tools, patterns…", "搜索步骤、工具或模式…")}
+        emptyText={L("No matching steps or tools", "未找到匹配的步骤或工具")}
+        accessibilityLabel={L("Insert workflow step", "插入工作流步骤")}
+        searchAccessibilityLabel={L("Search steps, tools, patterns", "搜索步骤、工具或模式")}
+        onSelect={(id) => {
+          const entry = entryById().get(id);
+          if (!entry) return;
+          if (entry.kind === "step") {
+            entry.item.onPick();
+          } else {
+            entry.onPick();
+          }
+        }}
+        onCancel={() => {
+          open.set(false);
+          query.set("");
+        }}
+        renderItem={(commandEntry) => {
+          const entry = entryById().get(commandEntry.id);
+          if (entry?.kind === "tool") {
+            const t = entry.tool;
+            return (
+              <View
+                testID={entry.testID}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  paddingHorizontal: 8,
+                  paddingVertical: 6,
+                }}
+              >
+                <Icon name="plug" size={13} tint={colors.muted} />
+                <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <Text
+                      style={{
+                        flexShrink: 1,
+                        minWidth: 0,
+                        fontSize: 12.5,
+                        fontWeight: "500",
+                        color: colors.text,
+                        numberOfLines: 1,
+                      }}
+                    >
+                      {t.display_name?.trim() || t.name}
                     </Text>
-                    <If when={!query().trim() && (props.tools?.length ?? 0) > 8}>
-                      <Text style={{ fontSize: 11, color: colors.faint }}>
-                        {L(
-                          `Type to search ${props.tools!.length}`,
-                          `输入搜索全部 ${props.tools!.length} 项`,
-                        )}
+                    <If when={Boolean(t.display_name?.trim()) && t.display_name !== t.name}>
+                      <Text
+                        style={{
+                          flexShrink: 2,
+                          minWidth: 0,
+                          fontFamily: mono,
+                          fontSize: 11,
+                          color: colors.faint,
+                          numberOfLines: 1,
+                        }}
+                      >
+                        {t.name}
                       </Text>
                     </If>
                   </View>
-                  <Each of={filteredTools()} key={(t) => t.name}>
-                    {(t) => {
-                      const highlighted = () => activeEntryId() === `tool:${t().name}`;
-                      return (
-                      <View
-                        role="button"
-                        testID={`wf-insert-pick-tool-${t().name}`}
-                        accessibilityLabel={t().display_name?.trim() || t().name}
-                        accessibilityState={{ selected: highlighted() }}
-                        onPress={() => pickSpecificTool(t())}
-                        hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover) }}
-                        activeStyle={
-                          reduceMotion()
-                            ? { backgroundColor: alpha(colors.text, fill.ghostPress) }
-                            : {
-                                backgroundColor: alpha(colors.text, fill.ghostPress),
-                                transform: [{ scale: press.row }],
-                              }
-                        }
-                        focusStyle={focusRing()}
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 8,
-                          paddingHorizontal: 8,
-                          paddingVertical: 6,
-                          borderRadius: corner.icon,
-                          borderCurve: "continuous",
-                          backgroundColor: highlighted() ? alpha(colors.text, fill.ghostHover) : "transparent",
-                          transitionProperty: reduceMotion()
-                            ? "background-color"
-                            : "background-color, transform",
-                          transitionDuration: duration.press,
-                          transitionTimingFunction: reduceMotion()
-                            ? "ease-out"
-                            : springTiming(spring.press),
-                        }}
-                      >
-                        <Icon name="plug" size={13} tint={colors.muted} />
-                        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
-                            <Text
-                              style={{
-                                flexShrink: 1,
-                                minWidth: 0,
-                                fontSize: 12.5,
-                                fontWeight: "500",
-                                color: colors.text,
-                                numberOfLines: 1,
-                              }}
-                            >
-                              {t().display_name?.trim() || t().name}
-                            </Text>
-                            <If when={Boolean(t().display_name?.trim()) && t().display_name !== t().name}>
-                              <Text
-                                style={{
-                                  flexShrink: 2,
-                                  minWidth: 0,
-                                  fontFamily: mono,
-                                  fontSize: 11,
-                                  color: colors.faint,
-                                  numberOfLines: 1,
-                                }}
-                              >
-                                {t().name}
-                              </Text>
-                            </If>
-                          </View>
-                          <If when={Boolean(t().description?.trim())}>
-                            <Text style={{ fontSize: 11, color: colors.muted, numberOfLines: 1 }}>
-                              {t().description}
-                            </Text>
-                          </If>
-                        </View>
-                        <View style={{ flexShrink: 0 }}>
-                          <Badge size="sm" variant="neutral" label={toolSourceTag(t())} />
-                        </View>
-                      </View>
-                      );
-                    }}
-                  </Each>
+                  <If when={Boolean(t.description?.trim())}>
+                    <Text style={{ fontSize: 11, color: colors.muted, numberOfLines: 1 }}>
+                      {t.description}
+                    </Text>
+                  </If>
                 </View>
-              </If>
+                <View style={{ flexShrink: 0 }}>
+                  <Badge size="sm" variant="neutral" label={toolSourceTag(t)} />
+                </View>
+              </View>
+            );
+          }
 
-              <If when={filteredControls().length > 0}>
-                <View style={{ gap: 2 }}>
-                  <Separator />
-                  <Text
-                    style={{
-                      paddingHorizontal: 8,
-                      paddingTop: 4,
-                      paddingBottom: 2,
-                      fontSize: 11,
-                      fontWeight: "600",
-                      color: colors.faint,
-                    }}
-                  >
-                    {L("Controls", "流程控制")}
+          const it = entry?.kind === "step" ? entry.item : null;
+          return (
+            <View
+              testID={it?.testID}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 10,
+                paddingHorizontal: 8,
+                paddingVertical: 5,
+              }}
+            >
+              <View
+                style={{
+                  width: 24,
+                  height: 24,
+                  borderRadius: corner.icon,
+                  borderCurve: "continuous",
+                  backgroundColor: alpha(colors.text, fill.rest),
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                }}
+              >
+                <Icon name={it?.icon ?? "tools"} size={13} tint={colors.text} />
+              </View>
+              <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
+                    {it?.title ?? commandEntry.label}
                   </Text>
-                  <Each of={filteredControls()} key={(it) => it.id}>
-                    {(it) => renderGroupRow(it)}
-                  </Each>
+                  <If when={Boolean(it?.badge)}>
+                    <Badge size="sm" variant="info" label={it!.badge!} />
+                  </If>
                 </View>
-              </If>
-
-              <If when={filteredPatterns().length > 0}>
-                <View style={{ gap: 2 }}>
-                  <Separator />
-                  <Text
-                    style={{
-                      paddingHorizontal: 8,
-                      paddingTop: 4,
-                      paddingBottom: 2,
-                      fontSize: 11,
-                      fontWeight: "600",
-                      color: colors.faint,
-                    }}
-                  >
-                    {L("Common Patterns", "常用编排模式")}
+                <If when={Boolean(it?.subtitle)}>
+                  <Text style={{ fontSize: 11.5, color: colors.muted, numberOfLines: 1 }}>
+                    {it!.subtitle}
                   </Text>
-                  <Each of={filteredPatterns()} key={(it) => it.id}>
-                    {(it) => renderGroupRow(it)}
-                  </Each>
-                </View>
-              </If>
-            </If>
-          </View>
-        </Scroll>
-      </View>
+                </If>
+              </View>
+            </View>
+          );
+        }}
+      />
     </Popover>
   );
 }

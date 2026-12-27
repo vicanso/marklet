@@ -28,6 +28,7 @@ import {
   setSidebarOpen,
 } from "../../store/appStore";
 import {
+  ActionSurface,
   alpha,
   Badge,
   Button,
@@ -197,11 +198,10 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                   const tplCount = () =>
                     goal().id === "templates" ? getCustomTemplates().length : 0;
                   return (
-                    <View
-                      role="button"
+                    <ActionSurface
                       testID={goal().testID}
                       accessibilityLabel={L(goal().titleEn, goal().titleZh)}
-                      accessibilityState={{ selected: selected() }}
+                      selected={selected()}
                       onPress={() => props.onChangeGoal(goal().id)}
                       hoverStyle={
                         selected()
@@ -241,62 +241,64 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                           : springTiming(spring.press),
                       }}
                     >
-                      <View
-                        style={{
-                          width: 30,
-                          height: 30,
-                          borderRadius: corner.icon,
-                          borderCurve: "continuous",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          flexShrink: 0,
-                          backgroundColor: selected()
-                            ? alpha(colors.info, 0.16)
-                            : alpha(colors.text, fill.rest),
-                        }}
-                      >
-                        <Icon
-                          name={goal().icon}
-                          size={15}
-                          tint={selected() ? colors.info : colors.muted}
-                        />
-                      </View>
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <>
                         <View
                           style={{
-                            flexDirection: "row",
+                            width: 30,
+                            height: 30,
+                            borderRadius: corner.icon,
+                            borderCurve: "continuous",
                             alignItems: "center",
-                            gap: 8,
-                            flexWrap: "wrap",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                            backgroundColor: selected()
+                              ? alpha(colors.info, 0.16)
+                              : alpha(colors.text, fill.rest),
                           }}
                         >
-                          <Text
+                          <Icon
+                            name={goal().icon}
+                            size={15}
+                            tint={selected() ? colors.info : colors.muted}
+                          />
+                        </View>
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <View
                             style={{
-                              fontSize: 14,
-                              fontWeight: selected() ? "600" : "500",
-                              color: colors.text,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 8,
+                              flexWrap: "wrap",
                             }}
                           >
-                            {L(goal().titleEn, goal().titleZh)}
+                            <Text
+                              style={{
+                                fontSize: 14,
+                                fontWeight: selected() ? "600" : "500",
+                                color: colors.text,
+                              }}
+                            >
+                              {L(goal().titleEn, goal().titleZh)}
+                            </Text>
+                            <If when={tplCount() > 0}>
+                              <Badge
+                                size="sm"
+                                variant={selected() ? "info" : "neutral"}
+                                label={String(tplCount())}
+                              />
+                            </If>
+                          </View>
+                          <Text style={{ fontSize: 12.5, color: colors.muted, numberOfLines: 2 }}>
+                            {L(goal().summaryEn, goal().summaryZh)}
                           </Text>
-                          <If when={tplCount() > 0}>
-                            <Badge
-                              size="sm"
-                              variant={selected() ? "info" : "neutral"}
-                              label={String(tplCount())}
-                            />
+                        </View>
+                        <View style={{ width: 20, alignItems: "center", flexShrink: 0 }}>
+                          <If when={selected()}>
+                            <Icon name="check" size={16} tint={colors.info} />
                           </If>
                         </View>
-                        <Text style={{ fontSize: 12.5, color: colors.muted, numberOfLines: 2 }}>
-                          {L(goal().summaryEn, goal().summaryZh)}
-                        </Text>
-                      </View>
-                      <View style={{ width: 20, alignItems: "center", flexShrink: 0 }}>
-                        <If when={selected()}>
-                          <Icon name="check" size={16} tint={colors.info} />
-                        </If>
-                      </View>
-                    </View>
+                      </>
+                    </ActionSurface>
                   );
                 }}
               </Each>
@@ -514,11 +516,10 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
               )}
             >
               <View>
-                <View
-                  role="button"
+                <ActionSurface
                   testID="wf-chooser-trigger-webhook"
                   accessibilityLabel="Webhook"
-                  accessibilityState={{ selected: props.triggerPreset === "webhook" }}
+                  selected={props.triggerPreset === "webhook"}
                   onPress={() => props.onChangeTriggerPreset("webhook")}
                   hoverStyle={
                     props.triggerPreset === "webhook"
@@ -559,32 +560,33 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                       : springTiming(spring.press),
                   }}
                 >
-                  <Icon
-                    name="globe"
-                    size={16}
-                    tint={props.triggerPreset === "webhook" ? colors.info : colors.muted}
-                  />
-                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
-                      Webhook
-                    </Text>
-                    <Text style={{ fontSize: 12.5, color: colors.muted }}>
-                      {L(
-                        "Starts on an authenticated HTTP POST request to this workflow's webhook URL.",
-                        "当外部系统向工作流专属地址发送带密钥的 HTTP POST 请求时自动运行。",
-                      )}
-                    </Text>
-                  </View>
-                  <If when={props.triggerPreset === "webhook"}>
-                    <Icon name="check" size={16} tint={colors.info} />
-                  </If>
-                </View>
+                  <>
+                    <Icon
+                      name="globe"
+                      size={16}
+                      tint={props.triggerPreset === "webhook" ? colors.info : colors.muted}
+                    />
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
+                        Webhook
+                      </Text>
+                      <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                        {L(
+                          "Starts on an authenticated HTTP POST request to this workflow's webhook URL.",
+                          "当外部系统向工作流专属地址发送带密钥的 HTTP POST 请求时自动运行。",
+                        )}
+                      </Text>
+                    </View>
+                    <If when={props.triggerPreset === "webhook"}>
+                      <Icon name="check" size={16} tint={colors.info} />
+                    </If>
+                  </>
+                </ActionSurface>
 
-                <View
-                  role="button"
+                <ActionSurface
                   testID="wf-chooser-trigger-file-watch"
                   accessibilityLabel={L("File watch", "文件监听")}
-                  accessibilityState={{ selected: props.triggerPreset === "file_watch" }}
+                  selected={props.triggerPreset === "file_watch"}
                   onPress={() => props.onChangeTriggerPreset("file_watch")}
                   hoverStyle={
                     props.triggerPreset === "file_watch"
@@ -627,26 +629,28 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                       : springTiming(spring.press),
                   }}
                 >
-                  <Icon
-                    name="folder"
-                    size={16}
-                    tint={props.triggerPreset === "file_watch" ? colors.info : colors.muted}
-                  />
-                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
-                      {L("File watch", "文件监听")}
-                    </Text>
-                    <Text style={{ fontSize: 12.5, color: colors.muted }}>
-                      {L(
-                        "Starts automatically when files matching a path pattern are created or modified.",
-                        "当工作区内匹配指定通配路径的文件新增或修改时自动运行。",
-                      )}
-                    </Text>
-                  </View>
-                  <If when={props.triggerPreset === "file_watch"}>
-                    <Icon name="check" size={16} tint={colors.info} />
-                  </If>
-                </View>
+                  <>
+                    <Icon
+                      name="folder"
+                      size={16}
+                      tint={props.triggerPreset === "file_watch" ? colors.info : colors.muted}
+                    />
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>
+                        {L("File watch", "文件监听")}
+                      </Text>
+                      <Text style={{ fontSize: 12.5, color: colors.muted }}>
+                        {L(
+                          "Starts automatically when files matching a path pattern are created or modified.",
+                          "当工作区内匹配指定通配路径的文件新增或修改时自动运行。",
+                        )}
+                      </Text>
+                    </View>
+                    <If when={props.triggerPreset === "file_watch"}>
+                      <Icon name="check" size={16} tint={colors.info} />
+                    </If>
+                  </>
+                </ActionSurface>
 
                 <If when={props.triggerPreset === "file_watch"}>
                   <View
@@ -717,11 +721,10 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                             backgroundColor: selected() ? tints.info : "transparent",
                           }}
                         >
-                          <View
-                            role="button"
+                          <ActionSurface
                             testID={`wf-custom-tpl-${tpl().id}`}
                             accessibilityLabel={tpl().name}
-                            accessibilityState={{ selected: selected() }}
+                            selected={selected()}
                             onPress={() =>
                               props.onChangeSelectedCustomTemplateId(tpl().id)
                             }
@@ -764,35 +767,37 @@ export function NewWorkflowChooserView(props: NewWorkflowChooserViewProps) {
                                 : springTiming(spring.press),
                             }}
                           >
-                            <Icon
-                              name={selected() ? "check" : "bookmark"}
-                              size={15}
-                              tint={selected() ? colors.info : colors.muted}
-                            />
-                            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                              <Text
-                                style={{
-                                  fontSize: 13.5,
-                                  fontWeight: selected() ? "600" : "500",
-                                  color: colors.text,
-                                  numberOfLines: 1,
-                                }}
-                              >
-                                {tpl().name}
-                              </Text>
-                              <If when={Boolean(tpl().description)}>
+                            <>
+                              <Icon
+                                name={selected() ? "check" : "bookmark"}
+                                size={15}
+                                tint={selected() ? colors.info : colors.muted}
+                              />
+                              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                                 <Text
                                   style={{
-                                    fontSize: 12,
-                                    color: colors.muted,
+                                    fontSize: 13.5,
+                                    fontWeight: selected() ? "600" : "500",
+                                    color: colors.text,
                                     numberOfLines: 1,
                                   }}
                                 >
-                                  {tpl().description}
+                                  {tpl().name}
                                 </Text>
-                              </If>
-                            </View>
-                          </View>
+                                <If when={Boolean(tpl().description)}>
+                                  <Text
+                                    style={{
+                                      fontSize: 12,
+                                      color: colors.muted,
+                                      numberOfLines: 1,
+                                    }}
+                                  >
+                                    {tpl().description}
+                                  </Text>
+                                </If>
+                              </View>
+                            </>
+                          </ActionSurface>
                           <IconButton
                             icon="trash"
                             size="sm"

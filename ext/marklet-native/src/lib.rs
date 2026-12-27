@@ -190,62 +190,6 @@ impl MarkletNative {
         }))
     }
 
-    /// Opens the native cross-platform folder picker dialog and returns the selected
-    /// directory path, or `null` if cancelled or unavailable.
-    pub async fn pick_directory() -> Result<Option<String>, String> {
-        let picked = nsh_core::file_dialog::FileDialog::new()
-            .title("Select Marklet Workspace Directory")
-            .open_folder()
-            .await?;
-        Ok(picked.map(|p| p.to_string_lossy().into_owned()))
-    }
-
-    /// Reveals an existing local file or directory in the OS file manager (Finder / Explorer / etc.).
-    pub async fn reveal_path(path: String) -> Result<(), String> {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return Err("revealPath requires a non-empty path".to_string());
-        }
-        nsh_core::prelude::reveal_path(std::path::PathBuf::from(trimmed)).await
-    }
-
-    /// Opens a local file or directory using the system default application.
-    pub async fn open_path(path: String) -> Result<(), String> {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return Err("openPath requires a non-empty path".to_string());
-        }
-        nsh_core::prelude::open_path(std::path::PathBuf::from(trimmed)).await
-    }
-
-    /// Moves a local file or directory to the system Trash / Recycle Bin, returning the
-    /// resulting trash path where provided by the platform.
-    pub async fn move_to_trash(path: String) -> Result<Option<String>, String> {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return Err("moveToTrash requires a non-empty path".to_string());
-        }
-        let moved = nsh_core::prelude::move_to_trash(std::path::PathBuf::from(trimmed)).await?;
-        Ok(moved.map(|p| p.to_string_lossy().into_owned()))
-    }
-
-    /// Writes exported UTF-8 text content to a user-selected absolute destination file path.
-    pub async fn write_export_file(path: String, content: String) -> Result<(), String> {
-        let trimmed = path.trim().to_string();
-        if trimmed.is_empty() || !std::path::Path::new(&trimmed).is_absolute() {
-            return Err("writeExportFile requires an absolute destination path".to_string());
-        }
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio_rt().spawn(async move {
-            let res = tokio::fs::write(&trimmed, content.as_bytes())
-                .await
-                .map_err(|e| format!("failed to write export file '{trimmed}': {e}"));
-            let _ = tx.send(res);
-        });
-        rx.await
-            .map_err(|e| format!("writeExportFile cancelled: {e}"))?
-    }
-
     /// Gracefully shuts down the in-process daemon (stopping managed services and background tasks).
     pub async fn shutdown() -> Result<(), String> {
         let (tx, rx) = tokio::sync::oneshot::channel();

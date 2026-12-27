@@ -12,6 +12,7 @@ import {
 import { formatDuration, formatLocalClock, since } from "../../lib/time";
 import type { Actor, RunOrigin, RunRecord, RunStatus, SessionSummary, TokenUsage } from "../../store/types";
 import {
+  ActionSurface,
   alpha,
   Badge,
   colors,
@@ -168,8 +169,7 @@ export function SessionListRow(props: SessionListRowProps) {
       : `session-row-${props.session?.session_id ?? traceId()}`);
 
   return (
-    <View
-      role="button"
+    <ActionSurface
       testID={rowTestID()}
       accessibilityLabel={`${resolvedTitle()} ${runStatusLabel(status())} ${previewText()}`}
       onPress={() => props.onOpen(traceId())}
@@ -202,10 +202,11 @@ export function SessionListRow(props: SessionListRowProps) {
           : springTiming(spring.press),
       }}
     >
-      <If when={props.showTopSeparator}>
-        <Separator top inset={28} />
-      </If>
-      <Indicator status={runStatusIndicator(status())} />
+      <>
+        <If when={props.showTopSeparator}>
+          <Separator top inset={28} />
+        </If>
+        <Indicator status={runStatusIndicator(status())} />
       <View style={{ flex: 1, minWidth: 0, gap: props.compact ? 2 : 4 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <Text
@@ -315,6 +316,7 @@ export function SessionListRow(props: SessionListRowProps) {
           {tokenBreakdownMeta()}
         </Text>
       </View>
-    </View>
+      </>
+    </ActionSurface>
   );
 }

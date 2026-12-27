@@ -10,11 +10,14 @@ import type {
   WorkflowSummary,
 } from "../../../store/types";
 import {
+  ActionSurface,
   alpha,
   Badge,
   Button,
+  Collapsible,
   colors,
   corner,
+  DisclosureButton,
   duration,
   Field,
   fill,
@@ -66,8 +69,7 @@ export function VariableChipStrip(props: VariableChipStripProps) {
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
           <Each of={props.chips} key={(c) => c}>
             {(chip) => (
-              <View
-                role="button"
+              <ActionSurface
                 accessibilityLabel={chip()}
                 onPress={() => props.onInsert(chip())}
                 hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
@@ -99,7 +101,7 @@ export function VariableChipStrip(props: VariableChipStripProps) {
                 <Text style={{ fontFamily: mono, fontSize: 11.5, color: colors.code }}>
                   {chip()}
                 </Text>
-              </View>
+              </ActionSurface>
             )}
           </Each>
         </View>
@@ -219,20 +221,11 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
             justifyContent: "space-between",
           }}
         >
-          <View
-            role="button"
-            accessibilityState={{ expanded: imagesOpen() }}
+          <DisclosureButton
+            expanded={imagesOpen()}
+            accessibilityLabel={L("Images (multimodal)", "附带图片（多模态）")}
             onPress={() => imagesOpen.update((v) => !v)}
             hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
-            activeStyle={
-              reduceMotion()
-                ? { backgroundColor: alpha(colors.text, fill.ghostPress / 2) }
-                : {
-                    backgroundColor: alpha(colors.text, fill.ghostPress / 2),
-                    transform: [{ scale: press.control }],
-                  }
-            }
-            focusVisibleStyle={focusRing()}
             style={{
               flexDirection: "row",
               alignItems: "center",
@@ -241,34 +234,29 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
               paddingHorizontal: 4,
               borderRadius: corner.icon,
               borderCurve: "continuous",
-              transitionProperty: reduceMotion()
-                ? "background-color"
-                : "background-color, transform",
-              transitionDuration: duration.press,
-              transitionTimingFunction: reduceMotion()
-                ? "ease-out"
-                : springTiming(spring.press),
             }}
           >
-            <View
-              style={{
-                transform: [{ rotate: imagesOpen() ? "90deg" : "0deg" }],
-                transitionProperty: reduceMotion() ? "none" : "transform",
-                transitionDuration: reduceMotion() ? 0 : duration.settle,
-                transitionTimingFunction: reduceMotion()
-                  ? "ease-out"
-                  : springTiming(spring.control),
-              }}
-            >
-              <Icon name="chevron" size={13} tint={colors.faint} />
-            </View>
-            <Text style={{ fontSize: 13, fontWeight: "500", color: colors.muted }}>
-              {L("Images (multimodal)", "附带图片（多模态）")}
-            </Text>
-            <If when={(props.step.images?.length ?? 0) > 0}>
-              <Badge size="sm" variant="info" label={String(props.step.images?.length ?? 0)} />
-            </If>
-          </View>
+            <>
+              <View
+                style={{
+                  transform: [{ rotate: imagesOpen() ? "90deg" : "0deg" }],
+                  transitionProperty: reduceMotion() ? "none" : "transform",
+                  transitionDuration: reduceMotion() ? 0 : duration.settle,
+                  transitionTimingFunction: reduceMotion()
+                    ? "ease-out"
+                    : springTiming(spring.control),
+                }}
+              >
+                <Icon name="chevron" size={13} tint={colors.faint} />
+              </View>
+              <Text style={{ fontSize: 13, fontWeight: "500", color: colors.muted }}>
+                {L("Images (multimodal)", "附带图片（多模态）")}
+              </Text>
+              <If when={(props.step.images?.length ?? 0) > 0}>
+                <Badge size="sm" variant="info" label={String(props.step.images?.length ?? 0)} />
+              </If>
+            </>
+          </DisclosureButton>
 
           <Button
             size="sm"
@@ -286,99 +274,101 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
           />
         </View>
 
-        <If when={imagesOpen()}>
-          <View style={{ gap: 8 }}>
-            <If when={imageVariableChips().length > 0}>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
-                <Each of={imageVariableChips()} key={(c) => c}>
-                  {(chip) => (
-                    <View
-                      role="button"
-                      accessibilityLabel={chip()}
-                      onPress={() => appendImageSpec(chip())}
-                      hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
-                      activeStyle={
-                        reduceMotion()
-                          ? { backgroundColor: alpha(colors.text, fill.press) }
-                          : {
-                              backgroundColor: alpha(colors.text, fill.press),
-                              transform: [{ scale: press.control }],
-                            }
-                      }
-                      focusVisibleStyle={focusRing()}
-                      style={{
-                        height: 24,
-                        paddingHorizontal: 8,
-                        justifyContent: "center",
-                        borderRadius: corner.badge,
-                        borderCurve: "continuous",
-                        backgroundColor: alpha(colors.text, fill.rest),
-                        transitionProperty: reduceMotion()
-                          ? "background-color"
-                          : "background-color, transform",
-                        transitionDuration: duration.press,
-                        transitionTimingFunction: reduceMotion()
-                          ? "ease-out"
-                          : springTiming(spring.press),
-                      }}
-                    >
-                      <Text style={{ fontFamily: mono, fontSize: 11.5, color: colors.code }}>
-                        {chip()}
-                      </Text>
-                    </View>
-                  )}
-                </Each>
-              </View>
-            </If>
+        <Collapsible
+          open={imagesOpen()}
+          content={
+            <View style={{ gap: 8 }}>
+              <If when={imageVariableChips().length > 0}>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+                  <Each of={imageVariableChips()} key={(c) => c}>
+                    {(chip) => (
+                      <ActionSurface
+                        accessibilityLabel={chip()}
+                        onPress={() => appendImageSpec(chip())}
+                        hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
+                        activeStyle={
+                          reduceMotion()
+                            ? { backgroundColor: alpha(colors.text, fill.press) }
+                            : {
+                                backgroundColor: alpha(colors.text, fill.press),
+                                transform: [{ scale: press.control }],
+                              }
+                        }
+                        focusVisibleStyle={focusRing()}
+                        style={{
+                          height: 24,
+                          paddingHorizontal: 8,
+                          justifyContent: "center",
+                          borderRadius: corner.badge,
+                          borderCurve: "continuous",
+                          backgroundColor: alpha(colors.text, fill.rest),
+                          transitionProperty: reduceMotion()
+                            ? "background-color"
+                            : "background-color, transform",
+                          transitionDuration: duration.press,
+                          transitionTimingFunction: reduceMotion()
+                            ? "ease-out"
+                            : springTiming(spring.press),
+                        }}
+                      >
+                        <Text style={{ fontFamily: mono, fontSize: 11.5, color: colors.code }}>
+                          {chip()}
+                        </Text>
+                      </ActionSurface>
+                    )}
+                  </Each>
+                </View>
+              </If>
 
-            <If
-              when={(props.step.images?.length ?? 0) > 0}
-              else={
-                <Text style={{ fontSize: 12.5, color: colors.faint }}>
-                  {L(
-                    "Attach {{input.*}} fields, local file paths, or <files_conn>:<path> references.",
-                    "支持 {{input.*}} 变量、本地图片路径或 <files连接名>:<相对路径>。",
-                  )}
-                </Text>
-              }
-            >
-              <Each of={props.step.images ?? []} key={(_, i) => String(i)}>
-                {(item, idx) => (
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <Input
-                        testID={`wf-step-image-input-${idx()}`}
-                        value={item()}
-                        placeholder="{{input.screenshot}} or files_conn:receipt.png"
-                        onChange={(val) =>
+              <If
+                when={(props.step.images?.length ?? 0) > 0}
+                else={
+                  <Text style={{ fontSize: 12.5, color: colors.faint }}>
+                    {L(
+                      "Attach {{input.*}} fields, local file paths, or <files_conn>:<path> references.",
+                      "支持 {{input.*}} 变量、本地图片路径或 <files连接名>:<相对路径>。",
+                    )}
+                  </Text>
+                }
+              >
+                <Each of={props.step.images ?? []} key={(_, i) => String(i)}>
+                  {(item, idx) => (
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Input
+                          testID={`wf-step-image-input-${idx()}`}
+                          value={item()}
+                          placeholder="{{input.screenshot}} or files_conn:receipt.png"
+                          onChange={(val) =>
+                            props.onUpdateStep((s) => {
+                              const next = [...(s.images ?? [])];
+                              next[idx()] = val;
+                              return { ...s, images: next };
+                            })
+                          }
+                        />
+                      </View>
+                      <IconButton
+                        icon="trash"
+                        size="sm"
+                        label={L("Remove image", "删除图片")}
+                        onPress={() =>
                           props.onUpdateStep((s) => {
-                            const next = [...(s.images ?? [])];
-                            next[idx()] = val;
-                            return { ...s, images: next };
+                            const next = (s.images ?? []).filter((_, i) => i !== idx());
+                            return {
+                              ...s,
+                              images: next.length > 0 ? next : undefined,
+                            };
                           })
                         }
                       />
                     </View>
-                    <IconButton
-                      icon="trash"
-                      size="sm"
-                      label={L("Remove image", "删除图片")}
-                      onPress={() =>
-                        props.onUpdateStep((s) => {
-                          const next = (s.images ?? []).filter((_, i) => i !== idx());
-                          return {
-                            ...s,
-                            images: next.length > 0 ? next : undefined,
-                          };
-                        })
-                      }
-                    />
-                  </View>
-                )}
-              </Each>
-            </If>
-          </View>
-        </If>
+                  )}
+                </Each>
+              </If>
+            </View>
+          }
+        />
         <InlineFieldDiagnosticCallout
           summary={props.fieldDiagnostics?.images}
           onApplyQuickFix={props.onApplyQuickFix}
@@ -395,20 +385,11 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
             justifyContent: "space-between",
           }}
         >
-          <View
-            role="button"
-            accessibilityState={{ expanded: outputSchemaOpen() }}
+          <DisclosureButton
+            expanded={outputSchemaOpen()}
+            accessibilityLabel={L("Structured output_schema (JSON)", "结构化输出 output_schema (JSON)")}
             onPress={() => outputSchemaOpen.update((v) => !v)}
             hoverStyle={{ backgroundColor: alpha(colors.text, fill.ghostHover / 2) }}
-            activeStyle={
-              reduceMotion()
-                ? { backgroundColor: alpha(colors.text, fill.ghostPress / 2) }
-                : {
-                    backgroundColor: alpha(colors.text, fill.ghostPress / 2),
-                    transform: [{ scale: press.control }],
-                  }
-            }
-            focusVisibleStyle={focusRing()}
             style={{
               flexDirection: "row",
               alignItems: "center",
@@ -417,34 +398,29 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
               paddingHorizontal: 4,
               borderRadius: corner.icon,
               borderCurve: "continuous",
-              transitionProperty: reduceMotion()
-                ? "background-color"
-                : "background-color, transform",
-              transitionDuration: duration.press,
-              transitionTimingFunction: reduceMotion()
-                ? "ease-out"
-                : springTiming(spring.press),
             }}
           >
-            <View
-              style={{
-                transform: [{ rotate: outputSchemaOpen() ? "90deg" : "0deg" }],
-                transitionProperty: reduceMotion() ? "none" : "transform",
-                transitionDuration: reduceMotion() ? 0 : duration.settle,
-                transitionTimingFunction: reduceMotion()
-                  ? "ease-out"
-                  : springTiming(spring.control),
-              }}
-            >
-              <Icon name="chevron" size={13} tint={colors.faint} />
-            </View>
-            <Text style={{ fontSize: 13, fontWeight: "500", color: colors.muted }}>
-              {L("Structured output_schema (JSON)", "结构化输出 output_schema (JSON)")}
-            </Text>
-            <If when={Boolean(props.step.output_schema)}>
-              <Badge size="sm" variant="info" label="JSON" />
-            </If>
-          </View>
+            <>
+              <View
+                style={{
+                  transform: [{ rotate: outputSchemaOpen() ? "90deg" : "0deg" }],
+                  transitionProperty: reduceMotion() ? "none" : "transform",
+                  transitionDuration: reduceMotion() ? 0 : duration.settle,
+                  transitionTimingFunction: reduceMotion()
+                    ? "ease-out"
+                    : springTiming(spring.control),
+                }}
+              >
+                <Icon name="chevron" size={13} tint={colors.faint} />
+              </View>
+              <Text style={{ fontSize: 13, fontWeight: "500", color: colors.muted }}>
+                {L("Structured output_schema (JSON)", "结构化输出 output_schema (JSON)")}
+              </Text>
+              <If when={Boolean(props.step.output_schema)}>
+                <Badge size="sm" variant="info" label="JSON" />
+              </If>
+            </>
+          </DisclosureButton>
 
           <View style={{ flexDirection: "row", gap: 6 }}>
             <If when={!props.step.output_schema}>
@@ -481,41 +457,44 @@ export function LlmBasicSection(props: LlmBasicSectionProps) {
           </View>
         </View>
 
-        <If when={outputSchemaOpen()}>
-          <Field
-            label={L("JSON Schema", "JSON Schema 定义")}
-            error={outputSchemaError() ?? undefined}
-          >
-            <Textarea
-              monospace
-              minHeight={120}
-              value={outputSchemaDraft()}
-              placeholder={DEFAULT_OUTPUT_SCHEMA_TEMPLATE}
-              onChange={(val) => {
-                outputSchemaDraft.set(val);
-                const trimmed = val.trim();
-                if (!trimmed) {
-                  outputSchemaError.set(null);
-                  props.onUpdateStep((s) => ({ ...s, output_schema: undefined }));
-                  return;
-                }
-                try {
-                  const parsed = JSON.parse(trimmed);
-                  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-                    outputSchemaError.set(L("Must be a JSON object", "必须是 JSON 对象"));
+        <Collapsible
+          open={outputSchemaOpen()}
+          content={
+            <Field
+              label={L("JSON Schema", "JSON Schema 定义")}
+              error={outputSchemaError() ?? undefined}
+            >
+              <Textarea
+                monospace
+                minHeight={120}
+                value={outputSchemaDraft()}
+                placeholder={DEFAULT_OUTPUT_SCHEMA_TEMPLATE}
+                onChange={(val) => {
+                  outputSchemaDraft.set(val);
+                  const trimmed = val.trim();
+                  if (!trimmed) {
+                    outputSchemaError.set(null);
+                    props.onUpdateStep((s) => ({ ...s, output_schema: undefined }));
                     return;
                   }
-                  outputSchemaError.set(null);
-                  props.onUpdateStep((s) => ({ ...s, output_schema: parsed }));
-                } catch (err) {
-                  outputSchemaError.set(
-                    err instanceof Error ? err.message : L("Invalid JSON", "JSON 格式无效"),
-                  );
-                }
-              }}
-            />
-          </Field>
-        </If>
+                  try {
+                    const parsed = JSON.parse(trimmed);
+                    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                      outputSchemaError.set(L("Must be a JSON object", "必须是 JSON 对象"));
+                      return;
+                    }
+                    outputSchemaError.set(null);
+                    props.onUpdateStep((s) => ({ ...s, output_schema: parsed }));
+                  } catch (err) {
+                    outputSchemaError.set(
+                      err instanceof Error ? err.message : L("Invalid JSON", "JSON 格式无效"),
+                    );
+                  }
+                }}
+              />
+            </Field>
+          }
+        />
         <InlineFieldDiagnosticCallout
           summary={props.fieldDiagnostics?.output_schema}
           onApplyQuickFix={props.onApplyQuickFix}

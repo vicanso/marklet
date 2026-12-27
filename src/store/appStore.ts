@@ -1,6 +1,7 @@
 import { batch, Notifications, untracked } from "nsh";
 import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
 import { MarkletNative } from "marklet-native";
+import { pickWorkspaceDirectory } from "../lib/desktopFiles";
 import { initPreferences, L, setI18nStorageNamespace } from "../lib/i18n";
 import {
   getLastOverviewVisitAt,
@@ -1130,7 +1131,7 @@ export async function registerWorkspacePath(path: string, name?: string): Promis
 }
 
 export async function pickAndAddWorkspace(): Promise<void> {
-  const chosen = await MarkletNative.pickDirectory();
+  const chosen = await pickWorkspaceDirectory();
   if (chosen) {
     await registerWorkspacePath(chosen);
   }

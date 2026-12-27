@@ -10181,7 +10181,17 @@ test(
       await app.waitFor("id:quick-run-shortcut-mod-shift-m", { timeout: 10_000 });
       await app.press("id:quick-run-shortcut-mod-shift-m");
       await app.waitFor("id:quick-run-shortcut-input", { timeout: 5_000 });
-      expect(app.value("id:quick-run-shortcut-input")).toBe("mod+shift+m");
+      expect(app.texts("id:quick-run-shortcut-input").join("")).toMatch(/(⌘|Ctrl).*M/i);
+      await app.press("id:quick-run-shortcut-clear");
+      await app.waitUntil(
+        () => !/(⌘|Ctrl).*M/i.test(app.texts("id:quick-run-shortcut-input").join("")),
+        { timeout: 5_000 },
+      );
+      await app.press("id:quick-run-shortcut-mod-shift-m");
+      await app.waitUntil(
+        () => /(⌘|Ctrl).*M/i.test(app.texts("id:quick-run-shortcut-input").join("")),
+        { timeout: 5_000 },
+      );
 
       // Open via marklet:// deep link (even with &autorun=1, it must NOT start without confirmation)
       await app.openWithUrl("marklet://run/after_sale_qa?order_id=ORD-DEEP-1&autorun=1");

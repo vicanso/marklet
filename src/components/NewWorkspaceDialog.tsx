@@ -1,5 +1,5 @@
 import { effect, signal, Text, View } from "nsh";
-import { MarkletNative } from "marklet-native";
+import { pickWorkspaceDirectory } from "../lib/desktopFiles";
 import { L } from "../lib/i18n";
 import {
   createWorkspace,
@@ -65,7 +65,7 @@ export function NewWorkspaceDialog() {
 
   const handleChooseDir = async () => {
     try {
-      const picked = await MarkletNative.pickDirectory();
+      const picked = await pickWorkspaceDirectory();
       if (picked) {
         customPath.set(picked);
         errorMsg.set(null);

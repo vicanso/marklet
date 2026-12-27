@@ -11,6 +11,7 @@ import {
   Badge,
   Button,
   cardEdge,
+  Collapsible,
   colors,
   Column,
   corner,
@@ -206,13 +207,16 @@ export function ConnectionsListView(props: {
                       </View>
                     </View>
 
-                    <If when={kbExpanded()}>
-                      <KnowledgeConnectionPanel
-                        connection={conn()}
-                        status={kbStatus()}
-                        testIdPrefix={`kb-${conn().name}`}
-                      />
-                    </If>
+                    <Collapsible
+                      open={kbExpanded()}
+                      content={
+                        <KnowledgeConnectionPanel
+                          connection={conn()}
+                          status={kbStatus()}
+                          testIdPrefix={`kb-${conn().name}`}
+                        />
+                      }
+                    />
 
                     <If when={Boolean(latestTest())}>
                       <View

@@ -815,6 +815,8 @@ export function NumberField(
 /** Semantic interactive surface wrapping `nsh/base`'s `Button` for custom-layout clickable rows and triggers. */
 export function ActionSurface(props: {
   onPress?: () => void;
+  onMouseEnter?: () => void;
+  onMouseLeave?: () => void;
   selected?: boolean;
   expanded?: boolean;
   hasPopup?: boolean;
@@ -839,6 +841,8 @@ export function ActionSurface(props: {
       hasPopup={props.hasPopup}
       disabled={props.disabled}
       onPress={props.onPress ? () => !props.disabled && props.onPress?.() : undefined}
+      onMouseEnter={props.onMouseEnter}
+      onMouseLeave={props.onMouseLeave}
       hoverStyle={props.disabled ? undefined : props.hoverStyle}
       activeStyle={props.disabled ? undefined : props.activeStyle}
       focusStyle={props.focusStyle}

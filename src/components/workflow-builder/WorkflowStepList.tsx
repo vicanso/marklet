@@ -12,6 +12,7 @@ import type {
   WorkflowSummary,
 } from "../../store/types";
 import {
+  ActionSurface,
   alpha,
   Badge,
   cardEdge,
@@ -340,11 +341,11 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
                           </View>
 
                           {/* Selectable body — sibling to IconButtons (never nested!) */}
-                          <View
-                            role="button"
+                          <ActionSurface
                             testID={`wf-step-node-${st().id}`}
                             accessibilityLabel={stepDisplayLabel(st())}
-                            accessibilityState={{ selected: isSelected(), expanded: isExpanded() }}
+                            selected={isSelected()}
+                            expanded={isExpanded()}
                             onPress={() => props.onSelectStepToggle(st().id)}
                             hoverStyle={
                               isSelected()
@@ -364,132 +365,134 @@ export function WorkflowStepList(props: WorkflowStepListProps) {
                               borderRadius: corner.icon,
                             }}
                           >
-                            <Icon
-                              name={isExpanded() ? "chevron-down" : "chevron"}
-                              size={12}
-                              tint={isSelected() ? colors.info : colors.faint}
-                            />
-                            <Badge
-                              size="sm"
-                              label={stepTypeLabel(st().type)}
-                              variant={
-                                st().type === "branch"
-                                  ? "info"
-                                  : st().type === "workflow"
-                                    ? "accent"
-                                    : "neutral"
-                              }
-                            />
-                            <Text
-                              style={{
-                                fontSize: 13.5,
-                                fontWeight: isSelected() ? "600" : "500",
-                                color: colors.text,
-                                numberOfLines: 1,
-                              }}
-                            >
-                              {stepDisplayLabel(st())}
-                            </Text>
-                            <If when={Boolean(st().title?.trim())}>
+                            <>
+                              <Icon
+                                name={isExpanded() ? "chevron-down" : "chevron"}
+                                size={12}
+                                tint={isSelected() ? colors.info : colors.faint}
+                              />
+                              <Badge
+                                size="sm"
+                                label={stepTypeLabel(st().type)}
+                                variant={
+                                  st().type === "branch"
+                                    ? "info"
+                                    : st().type === "workflow"
+                                      ? "accent"
+                                      : "neutral"
+                                }
+                              />
                               <Text
                                 style={{
-                                  fontFamily: mono,
-                                  fontSize: 11.5,
-                                  color: colors.faint,
+                                  fontSize: 13.5,
+                                  fontWeight: isSelected() ? "600" : "500",
+                                  color: colors.text,
                                   numberOfLines: 1,
                                 }}
                               >
-                                {st().id}
+                                {stepDisplayLabel(st())}
                               </Text>
-                            </If>
-                            <If when={errCount() > 0}>
-                              <View
-                                testID={`wf-step-err-badge-${st().id}`}
-                                style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-                              >
-                                <View
+                              <If when={Boolean(st().title?.trim())}>
+                                <Text
                                   style={{
-                                    width: 7,
-                                    height: 7,
-                                    borderRadius: 3.5,
-                                    backgroundColor: colors.danger,
+                                    fontFamily: mono,
+                                    fontSize: 11.5,
+                                    color: colors.faint,
+                                    numberOfLines: 1,
                                   }}
-                                />
+                                >
+                                  {st().id}
+                                </Text>
+                              </If>
+                              <If when={errCount() > 0}>
+                                <View
+                                  testID={`wf-step-err-badge-${st().id}`}
+                                  style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                                >
+                                  <View
+                                    style={{
+                                      width: 7,
+                                      height: 7,
+                                      borderRadius: 3.5,
+                                      backgroundColor: colors.danger,
+                                    }}
+                                  />
+                                  <Badge
+                                    size="sm"
+                                    variant="danger"
+                                    label={L(`${errCount()} error`, `${errCount()} 处错误`)}
+                                  />
+                                </View>
+                              </If>
+                              <If when={errCount() === 0 && warnCount() > 0}>
+                                <View testID={`wf-step-warn-badge-${st().id}`}>
+                                  <Badge
+                                    size="sm"
+                                    variant="warn"
+                                    label={L(`${warnCount()} warn`, `${warnCount()} 处警告`)}
+                                  />
+                                </View>
+                              </If>
+                              <If when={Boolean(stepSummary())}>
+                                <Text
+                                  style={{
+                                    flexShrink: 1,
+                                    minWidth: 0,
+                                    fontSize: 12,
+                                    color: colors.muted,
+                                    numberOfLines: 1,
+                                  }}
+                                >
+                                  {stepSummary()}
+                                </Text>
+                              </If>
+                              <View style={{ flex: 1 }} />
+                              <If when={setStateCount() > 0}>
                                 <Badge
                                   size="sm"
-                                  variant="danger"
-                                  label={L(`${errCount()} error`, `${errCount()} 处错误`)}
+                                  variant="info"
+                                  label={L("Sets state", "写入状态")}
                                 />
-                              </View>
-                            </If>
-                            <If when={errCount() === 0 && warnCount() > 0}>
-                              <View testID={`wf-step-warn-badge-${st().id}`}>
+                              </If>
+                              <If when={Boolean(node().loopBudget)}>
+                                <LoopBudgetBanner
+                                  labelEn={node().loopBudget!.labelEn}
+                                  labelZh={node().loopBudget!.labelZh}
+                                />
+                              </If>
+                              <If when={node().isFanOut}>
                                 <Badge
                                   size="sm"
-                                  variant="warn"
-                                  label={L(`${warnCount()} warn`, `${warnCount()} 处警告`)}
+                                  variant="info"
+                                  label={L("Run per item", "对每一项执行")}
                                 />
-                              </View>
-                            </If>
-                            <If when={Boolean(stepSummary())}>
-                              <Text
-                                style={{
-                                  flexShrink: 1,
-                                  minWidth: 0,
-                                  fontSize: 12,
-                                  color: colors.muted,
-                                  numberOfLines: 1,
-                                }}
-                              >
-                                {stepSummary()}
-                              </Text>
-                            </If>
-                            <View style={{ flex: 1 }} />
-                            <If when={setStateCount() > 0}>
-                              <Badge
-                                size="sm"
-                                variant="info"
-                                label={L("Sets state", "写入状态")}
-                              />
-                            </If>
-                            <If when={Boolean(node().loopBudget)}>
-                              <LoopBudgetBanner
-                                labelEn={node().loopBudget!.labelEn}
-                                labelZh={node().loopBudget!.labelZh}
-                              />
-                            </If>
-                            <If when={node().isFanOut}>
-                              <Badge
-                                size="sm"
-                                variant="info"
-                                label={L("Run per item", "对每一项执行")}
-                              />
-                            </If>
-                            <If when={Boolean(st().parallel && st().parallel!.trim())}>
-                              <Badge
-                                size="sm"
-                                variant="info"
-                                label={L(
-                                  `Parallel · ${st().parallel!.trim()}`,
-                                  `并行 · ${st().parallel!.trim()}`,
-                                )}
-                              />
-                            </If>
-                            <If when={Boolean(st().append_context)}>
-                              <Badge
-                                size="sm"
-                                variant="neutral"
-                                label={L("Saves context", "记录上下文")}
-                              />
-                            </If>
-                            <If when={node().isTerminal}>
-                              <Badge
-                                size="sm"
-                                variant="accent"
-                                label={L("Ends run", "运行终点")}
-                              />
-                            </If>
-                          </View>
+                              </If>
+                              <If when={Boolean(st().parallel && st().parallel!.trim())}>
+                                <Badge
+                                  size="sm"
+                                  variant="info"
+                                  label={L(
+                                    `Parallel · ${st().parallel!.trim()}`,
+                                    `并行 · ${st().parallel!.trim()}`,
+                                  )}
+                                />
+                              </If>
+                              <If when={Boolean(st().append_context)}>
+                                <Badge
+                                  size="sm"
+                                  variant="neutral"
+                                  label={L("Saves context", "记录上下文")}
+                                />
+                              </If>
+                              <If when={node().isTerminal}>
+                                <Badge
+                                  size="sm"
+                                  variant="accent"
+                                  label={L("Ends run", "运行终点")}
+                                />
+                              </If>
+                            </>
+                          </ActionSurface>
 
                           {/* Reorder / Duplicate / Delete sibling actions */}
                           <View

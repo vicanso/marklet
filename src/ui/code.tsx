@@ -1,10 +1,12 @@
-import { type JSX, Text, token, View, type ViewStyle } from "nsh";
+import { effect, type JSX, signal, Text, token, View, type ViewStyle } from "nsh";
 import {
   DiffView,
   type DiffStats,
   Editor as BaseEditor,
   type EditorDiagnostic,
   type EditorRef,
+  Terminal as BaseTerminal,
+  type TerminalRef,
   TextView as BaseTextView,
 } from "nsh/base";
 import { L } from "../lib/i18n";
@@ -406,6 +408,87 @@ export function UnifiedDiffBlock(props: {
           </View>
         );
       }}
+    </View>
+  );
+}
+
+/** Read-only ANSI terminal output viewer wrapping `nsh/base`'s `Terminal` for background service logs. */
+export function LogTerminal(props: {
+  lines: string[];
+  maxHeight?: number;
+  minHeight?: number;
+  scrollback?: number;
+  accessibilityLabel?: string;
+  testID?: string;
+  style?: ViewStyle;
+}) {
+  const termRef = signal<TerminalRef | null>(null);
+  let writtenLines: string[] = [];
+  const normalizeLine = (line: string) => line.replace(/\r?\n/g, "\r\n");
+
+  effect(() => {
+    const ref = termRef();
+    const next = props.lines;
+    if (!ref) return;
+
+    const isAppendOnly =
+      next.length >= writtenLines.length &&
+      writtenLines.every((prev, idx) => prev === next[idx]);
+
+    if (isAppendOnly) {
+      if (next.length > writtenLines.length) {
+        const delta = next
+          .slice(writtenLines.length)
+          .map((line) => `${normalizeLine(line)}\r\n`)
+          .join("");
+        ref.write(delta);
+      }
+    } else {
+      ref.reset();
+      if (next.length > 0) {
+        const full = next.map((line) => `${normalizeLine(line)}\r\n`).join("");
+        ref.write(full);
+      }
+    }
+    writtenLines = next.slice();
+  });
+
+  const computedHeight = () =>
+    Math.min(props.maxHeight ?? 200, Math.max(props.minHeight ?? 64, props.lines.length * 19 + 16));
+
+  return (
+    <View
+      testID={props.testID}
+      style={{
+        height: computedHeight(),
+        borderRadius: corner.field,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: colors.line,
+        backgroundColor: colors.inset,
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        overflow: "hidden",
+        ...props.style,
+      }}
+    >
+      <BaseTerminal
+        ref={(ref) => {
+          writtenLines = [];
+          termRef.set(ref);
+        }}
+        readOnly
+        scrollback={props.scrollback ?? 2000}
+        fontFamily={mono}
+        fontSize={12.5}
+        lineHeight={19}
+        accessibilityLabel={props.accessibilityLabel ?? L("Service output log", "服务输出日志")}
+        palette={{
+          background: colors.inset,
+          foreground: colors.code,
+        }}
+        style={{ flex: 1 }}
+      />
     </View>
   );
 }

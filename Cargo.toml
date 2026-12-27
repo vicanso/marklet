@@ -41,7 +41,7 @@ md-5 = "0.11"
 mimalloc = { version = "3.7.3", default-features = false }
 notify = "9"
 notify-rust = "4.19"
-nsh-core = "0.11.0"
+nsh-core = "0.11.1"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSError", "NSObject", "NSString", "std"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter", "block2", "std"] }

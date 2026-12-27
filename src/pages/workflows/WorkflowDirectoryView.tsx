@@ -34,6 +34,7 @@ import {
 import { apiJson } from "../../store/state";
 import type { TriggerConfig, WorkflowDetail, WorkflowSummary } from "../../store/types";
 import {
+  ActionSurface,
   alpha,
   Badge,
   Button,
@@ -475,8 +476,7 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                         }}
                       >
                         {/* Main row pressable — sibling to Auto-run toggle and action IconButtons */}
-                        <View
-                          role="button"
+                        <ActionSurface
                           testID={`workflow-item-${wf().name}`}
                           accessibilityLabel={primaryLabel()}
                           onPress={() => void openWorkflowEditor(wf().name)}
@@ -508,67 +508,69 @@ export function WorkflowDirectoryView(props: WorkflowDirectoryViewProps) {
                               : springTiming(spring.press),
                           }}
                         >
-                          <Icon name="document" size={17} tint={colors.muted} />
-                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
-                              <Text
-                                style={{
-                                  flexShrink: 1,
-                                  fontFamily: hasDistinctTitle() ? undefined : mono,
-                                  fontSize: isCompact() ? 13.5 : 14.5,
-                                  fontWeight: "500",
-                                  color: colors.text,
-                                  numberOfLines: 1,
-                                }}
-                              >
-                                {primaryLabel()}
-                              </Text>
-                              <If when={hasDistinctTitle()}>
+                          <>
+                            <Icon name="document" size={17} tint={colors.muted} />
+                            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
                                 <Text
                                   style={{
                                     flexShrink: 1,
-                                    fontFamily: mono,
-                                    fontSize: 12,
-                                    color: colors.faint,
+                                    fontFamily: hasDistinctTitle() ? undefined : mono,
+                                    fontSize: isCompact() ? 13.5 : 14.5,
+                                    fontWeight: "500",
+                                    color: colors.text,
                                     numberOfLines: 1,
                                   }}
                                 >
-                                  {wf().name}
+                                  {primaryLabel()}
+                                </Text>
+                                <If when={hasDistinctTitle()}>
+                                  <Text
+                                    style={{
+                                      flexShrink: 1,
+                                      fontFamily: mono,
+                                      fontSize: 12,
+                                      color: colors.faint,
+                                      numberOfLines: 1,
+                                    }}
+                                  >
+                                    {wf().name}
+                                  </Text>
+                                </If>
+                                <If when={Boolean(wf().published)}>
+                                  <Badge
+                                    testID={`wf-published-badge-${wf().name}`}
+                                    size="sm"
+                                    variant="info"
+                                    label={
+                                      wf().published_mcp_eligible
+                                        ? L("Published · MCP", "已发布 · MCP")
+                                        : L("Published", "已发布")
+                                    }
+                                  />
+                                </If>
+                              </View>
+                              <If when={Boolean(wf().description)}>
+                                <Text style={{ fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>
+                                  {wf().description!}
                                 </Text>
                               </If>
-                              <If when={Boolean(wf().published)}>
-                                <Badge
-                                  testID={`wf-published-badge-${wf().name}`}
-                                  size="sm"
-                                  variant="info"
-                                  label={
-                                    wf().published_mcp_eligible
-                                      ? L("Published · MCP", "已发布 · MCP")
-                                      : L("Published", "已发布")
-                                  }
-                                />
-                              </If>
-                            </View>
-                            <If when={Boolean(wf().description)}>
-                              <Text style={{ fontSize: 12.5, color: colors.muted, numberOfLines: 1 }}>
-                                {wf().description!}
+                              <Text
+                                style={{
+                                  fontSize: 11.5,
+                                  color: colors.faint,
+                                  fontVariant: ["tabular-nums"],
+                                  numberOfLines: 1,
+                                }}
+                              >
+                                {L(
+                                  `${wf().model || "default"} · ${wf().step_count} steps`,
+                                  `${wf().model || "默认"} · ${wf().step_count} 步`,
+                                )}
                               </Text>
-                            </If>
-                            <Text
-                              style={{
-                                fontSize: 11.5,
-                                color: colors.faint,
-                                fontVariant: ["tabular-nums"],
-                                numberOfLines: 1,
-                              }}
-                            >
-                              {L(
-                                `${wf().model || "default"} · ${wf().step_count} steps`,
-                                `${wf().model || "默认"} · ${wf().step_count} 步`,
-                              )}
-                            </Text>
-                          </View>
-                        </View>
+                            </View>
+                          </>
+                        </ActionSurface>
 
                         {/* Auto-run column (Schedule + Webhook / File watch chips & quick schedule toggle) */}
                         <View

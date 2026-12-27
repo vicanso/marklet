@@ -42,13 +42,13 @@ import {
   colors,
   confirmDestructiveAction,
   IconButton,
-  Input,
   mono,
   pushToast,
   Segmented,
   SettingsChoices,
   SettingsGroup,
   SettingsItem,
+  ShortcutField,
   Switch,
 } from "../../ui";
 
@@ -68,7 +68,6 @@ export function isValidShortcutChord(raw: string): boolean {
 export function GeneralSettingsTab() {
   const notif = () => getNotificationPrefs();
   const savedShortcut = computed(() => getQuickRunShortcut());
-  const shortcutDraft = linkedSignal(() => savedShortcut());
   const shortcutError = linkedSignal<string | null>(() => {
     void savedShortcut();
     return null;
@@ -87,7 +86,6 @@ export function GeneralSettingsTab() {
     }
     shortcutError.set(null);
     setQuickRunShortcut(trimmed);
-    shortcutDraft.set(trimmed);
   };
 
   return (
@@ -348,30 +346,22 @@ export function GeneralSettingsTab() {
                 />
               </View>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <Input
+                <ShortcutField
                   testID="quick-run-shortcut-input"
-                  value={shortcutDraft()}
-                  placeholder="mod+shift+m"
-                  onChange={(v) => {
-                    shortcutDraft.set(v);
-                    shortcutError.set(null);
-                  }}
-                  onSubmit={() => applyShortcut(shortcutDraft())}
+                  value={getQuickRunShortcut()}
+                  placeholder={L("Click and press keys…", "点击后按下快捷键…")}
+                  recordingPlaceholder={L("Press shortcut… (Esc cancels)", "按下快捷键…（Esc 取消）")}
+                  invalid={Boolean(shortcutError())}
+                  accessibilityLabel={L("Quick Run global shortcut", "快速运行全局快捷键")}
+                  onChange={applyShortcut}
                   style={{ flex: 1 }}
-                />
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  label={L("Apply", "应用")}
-                  testID="quick-run-shortcut-apply"
-                  onPress={() => applyShortcut(shortcutDraft())}
                 />
                 <Button
                   size="sm"
                   variant="ghost"
                   label={L("Clear", "清空")}
                   testID="quick-run-shortcut-clear"
-                  disabled={!getQuickRunShortcut() && !shortcutDraft().trim()}
+                  disabled={!getQuickRunShortcut()}
                   onPress={() => applyShortcut("")}
                 />
               </View>

@@ -10,6 +10,7 @@ import {
   Select as BaseSelect,
   type SelectEntry,
   type SelectItem,
+  ShortcutInput as BaseShortcutInput,
   TimeField as BaseTimeField,
   type TimePrecision,
   Toggle as BaseToggle,
@@ -859,6 +860,82 @@ export function TimeField(props: {
         backgroundColor: colors.field,
         opacity: props.disabled ? 0.45 : 1,
         transitionProperty: "border-color, opacity",
+        transitionDuration: duration.quick,
+        ...props.style,
+      }}
+    />
+  );
+}
+
+/** Interactive keyboard shortcut recorder wrapping `nsh/base`'s `ShortcutInput`. */
+export function ShortcutField(props: {
+  value?: string | null;
+  defaultValue?: string | null;
+  onChange?: (value: string) => void;
+  onFocus?: () => void;
+  onBlur?: () => void;
+  placeholder?: string;
+  recordingPlaceholder?: string;
+  disabled?: boolean;
+  invalid?: boolean;
+  size?: "sm" | "md";
+  accessibilityLabel?: string;
+  testID?: string;
+  style?: ViewStyle;
+}) {
+  const sm = () => props.size === "sm";
+  const recording = signal(false);
+
+  return (
+    <BaseShortcutInput
+      testID={props.testID}
+      accessibilityLabel={props.accessibilityLabel ?? props.placeholder ?? L("Keyboard shortcut", "快捷键")}
+      value={props.value}
+      defaultValue={props.defaultValue}
+      placeholder={
+        recording()
+          ? (props.recordingPlaceholder ?? L("Press shortcut… (Esc cancels)", "按下快捷键…（Esc 取消）"))
+          : (props.placeholder ?? L("Click to record shortcut…", "点击录制快捷键…"))
+      }
+      disabled={props.disabled}
+      onChange={(event) => props.onChange?.(event.value)}
+      onFocus={() => {
+        recording.set(true);
+        props.onFocus?.();
+      }}
+      onBlur={() => {
+        recording.set(false);
+        props.onBlur?.();
+      }}
+      class="text-[13.5px] font-medium text-foreground data-empty:font-normal data-empty:text-faint"
+      hoverStyle={
+        props.disabled
+          ? undefined
+          : { borderColor: props.invalid ? colors.danger : alpha(colors.text, edge.hover) }
+      }
+      focusStyle={
+        props.disabled
+          ? undefined
+          : {
+              borderColor: props.invalid ? colors.danger : colors.info,
+              backgroundColor: alpha(colors.info, 0.08),
+              ...focusRing(),
+            }
+      }
+      focusVisibleStyle={props.disabled ? undefined : focusRing()}
+      style={{
+        height: sm() ? size.controlSm : size.field,
+        minHeight: sm() ? size.controlSm : size.field,
+        flexDirection: "row",
+        alignItems: "center",
+        paddingHorizontal: sm() ? space.md : space.lg,
+        borderRadius: sm() ? corner.control : corner.field,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: props.invalid ? colors.danger : colors.fieldBorder,
+        backgroundColor: colors.field,
+        opacity: props.disabled ? 0.45 : 1,
+        transitionProperty: "border-color, background-color, opacity",
         transitionDuration: duration.quick,
         ...props.style,
       }}

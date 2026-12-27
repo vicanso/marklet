@@ -1,4 +1,4 @@
-import { List, Text, View } from "nsh";
+import { Text, View } from "nsh";
 import { L } from "../../lib/i18n";
 import {
   serviceBadgeVariant,
@@ -21,6 +21,7 @@ import {
   corner,
   IconButton,
   Indicator,
+  LogTerminal,
   mono,
   SettingsGroup,
   SettingsItem,
@@ -289,30 +290,10 @@ export function BackgroundServicesView(props: BackgroundServicesViewProps) {
                           when={recentLogs().length > 0}
                           else={<CodeBlock text={L("No output captured yet.", "暂无输出日志。")} />}
                         >
-                          <View
-                            style={{
-                              borderRadius: corner.field,
-                              borderCurve: "continuous",
-                              backgroundColor: colors.inset,
-                              paddingHorizontal: 12,
-                              paddingVertical: 6,
-                            }}
-                          >
-                            <List
-                              each={recentLogs()}
-                              keyExtractor={(_line, i) => String(i)}
-                              initialScrollAtEnd
-                              style={{
-                                height: Math.min(200, Math.max(48, recentLogs().length * 20 + 12)),
-                              }}
-                            >
-                              {(line) => (
-                                <Text style={{ fontFamily: mono, fontSize: 12.5, lineHeight: 20, color: colors.code }}>
-                                  {line()}
-                                </Text>
-                              )}
-                            </List>
-                          </View>
+                          <LogTerminal
+                            lines={recentLogs()}
+                            accessibilityLabel={L(`${svc().name} output logs`, `${svc().name} 输出日志`)}
+                          />
                         </If>
                       </View>
                     </If>

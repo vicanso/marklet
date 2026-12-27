@@ -1,5 +1,11 @@
-import { FileDialog, isAvailable as desktopAvailable } from "nsh/desktop";
-import { MarkletNative } from "marklet-native";
+import { writeFile } from "fs/promises";
+import {
+  FileDialog,
+  isAvailable as desktopAvailable,
+  moveToTrash,
+  openPath,
+  revealPath,
+} from "nsh/desktop";
 import { L } from "./i18n";
 import { pushToast } from "../ui";
 
@@ -11,11 +17,21 @@ export function joinLocalPath(baseDir: string, relativePath: string): string {
   return trimmedBase ? `${trimmedBase}${sep}${normalizedRel}` : normalizedRel;
 }
 
+/** Open the native cross-platform folder picker dialog and return the chosen path, or `null`. */
+export async function pickWorkspaceDirectory(title?: string): Promise<string | null> {
+  if (!desktopAvailable) return null;
+  return await FileDialog.openFolder({
+    title: title ?? L("Select Marklet Workspace Directory", "选择 Marklet 工作区目录"),
+  });
+}
+
 /** Show a local file or directory in the OS file manager (Finder / File Explorer). */
 export async function revealLocalPath(path: string): Promise<boolean> {
   if (!desktopAvailable) return false;
   try {
-    await MarkletNative.revealPath(path);
+    const trimmed = path.trim();
+    if (!trimmed) throw new Error("revealPath requires a non-empty path");
+    await revealPath(trimmed);
     return true;
   } catch (err) {
     pushToast({
@@ -31,7 +47,9 @@ export async function revealLocalPath(path: string): Promise<boolean> {
 export async function openLocalPath(path: string): Promise<boolean> {
   if (!desktopAvailable) return false;
   try {
-    await MarkletNative.openPath(path);
+    const trimmed = path.trim();
+    if (!trimmed) throw new Error("openPath requires a non-empty path");
+    await openPath(trimmed);
     return true;
   } catch (err) {
     pushToast({
@@ -47,7 +65,9 @@ export async function openLocalPath(path: string): Promise<boolean> {
 export async function trashLocalPath(path: string): Promise<boolean> {
   if (!desktopAvailable) return false;
   try {
-    await MarkletNative.moveToTrash(path);
+    const trimmed = path.trim();
+    if (!trimmed) throw new Error("moveToTrash requires a non-empty path");
+    await moveToTrash(trimmed);
     return true;
   } catch (err) {
     pushToast({
@@ -75,7 +95,7 @@ export async function exportTextWithSaveDialog(opts: {
       filters: [{ name: "Markdown", extensions: ["md", "markdown"] }],
     });
     if (!dest) return null;
-    await MarkletNative.writeExportFile(dest, opts.content);
+    await writeFile(dest, opts.content);
     pushToast({
       title: L("Exported Markdown copy", "已导出 Markdown 副本"),
       description: dest,
